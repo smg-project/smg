@@ -7,7 +7,8 @@ use llm_tokenizer::{
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent},
     common::{
-        AudioUrl, ContentPart, ImageUrl, InputAudio, JsonSchemaFormat, ResponseFormat, VideoUrl,
+        AudioUrl, ContentPart, ImageUrl, InputAudio, JsonSchemaFormat, ResponseFormat,
+        ToolChoiceValue, VideoUrl,
     },
     profile::ProviderProfile,
 };
@@ -1979,11 +1980,13 @@ fn test_generate_tool_call_id_kimi_k3_opaque_format() {
     // `:`) as the separator, and a history offset that keeps ids unique
     // across turns.
     assert_eq!(
-        generate_tool_call_id("moonshotai/Kimi-K3", "get_weather", 0, 0),
+        CallIdFamily::of("moonshotai/Kimi-K3")
+            .unwrap()
+            .id("get_weather", 0, 0),
         "get_weather_0"
     );
     assert_eq!(
-        generate_tool_call_id("kimi_k3", "get_weather", 1, 5),
+        CallIdFamily::of("kimi_k3").unwrap().id("get_weather", 1, 5),
         "get_weather_6"
     );
 }
@@ -1995,10 +1998,10 @@ fn test_generate_tool_call_id_kimi_k3_continues_across_turns() {
     // K3 matches tool results back to calls by opaque id equality, so a
     // repeated id would be ambiguous to any caller correlating by id.
     let first: Vec<String> = (0..3)
-        .map(|i| generate_tool_call_id("Kimi-K3", "get_weather", i, 0))
+        .map(|i| CallIdFamily::of("Kimi-K3").unwrap().id("get_weather", i, 0))
         .collect();
     let second: Vec<String> = (0..3)
-        .map(|i| generate_tool_call_id("Kimi-K3", "get_weather", i, 3))
+        .map(|i| CallIdFamily::of("Kimi-K3").unwrap().id("get_weather", i, 3))
         .collect();
 
     assert_eq!(first, ["get_weather_0", "get_weather_1", "get_weather_2"]);
@@ -2013,20 +2016,20 @@ fn test_generate_tool_call_id_kimi_k3_continues_across_turns() {
 fn test_generate_tool_call_id_kimi_k2_unchanged() {
     // K2 keeps the globally unique `functions.{name}:{history + index}` form.
     assert_eq!(
-        generate_tool_call_id("moonshotai/Kimi-K2-Instruct", "get_weather", 0, 0),
+        CallIdFamily::of("moonshotai/Kimi-K2-Instruct")
+            .unwrap()
+            .id("get_weather", 0, 0),
         "functions.get_weather:0"
     );
     assert_eq!(
-        generate_tool_call_id("Kimi-K2", "get_weather", 1, 2),
+        CallIdFamily::of("Kimi-K2").unwrap().id("get_weather", 1, 2),
         "functions.get_weather:3"
     );
 }
 
 #[test]
-fn test_generate_tool_call_id_non_kimi_uses_uuid() {
-    let id = generate_tool_call_id("gpt-4o", "get_weather", 0, 0);
-    assert!(id.starts_with("call_"), "got: {id}");
-    assert!(!id.contains("get_weather"), "got: {id}");
+fn non_kimi_models_do_not_use_numbered_call_ids() {
+    assert!(CallIdFamily::of("gpt-4o").is_none());
 }
 
 // --- render -> encode contract -------------------------------------------
@@ -3816,6 +3819,34 @@ fn content_parts_of_every_role_reach_a_string_template_as_one_text() {
             .unwrap_or_else(|| panic!("no text: {turn}"));
         assert!(text.contains("first") && text.contains("second"), "{turn}");
     }
+}
+
+/// A tool result of text parts alone reaches a renderer of the openai content
+/// format as its parts: a template's render joins them (the tokenizer crate),
+/// and a native renderer reads them by its own rule; under the string format
+/// the parts are one text, joined by a newline.
+#[test]
+fn a_tool_result_of_text_parts_reaches_the_renderer_as_its_parts() {
+    let parts = json!([
+        {"type": "text", "text": "Sunny, "},
+        {"type": "text", "text": "21 C"}
+    ]);
+    let messages: Vec<ChatMessage> = serde_json::from_value(json!([
+        {"role": "user", "content": parts.clone()},
+        {"role": "tool", "tool_call_id": "call_1", "content": parts},
+        {"role": "tool", "tool_call_id": "call_2", "content": [
+            {"type": "text", "text": "you see"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQ=="}}
+        ]}
+    ]))
+    .unwrap();
+    let turns = process_content_format(&messages, ChatTemplateContentFormat::OpenAI, None).unwrap();
+    assert_eq!(turns[1]["content"][1]["text"], json!("21 C"));
+    assert!(turns[0]["content"].is_array(), "{}", turns[0]);
+    assert!(turns[2]["content"].is_array(), "{}", turns[2]);
+    let turns =
+        process_content_format(&messages[..2], ChatTemplateContentFormat::String, None).unwrap();
+    assert_eq!(turns[1]["content"], json!("Sunny, \n21 C"));
 }
 
 /// A root message reaches the template with its date and its location beside

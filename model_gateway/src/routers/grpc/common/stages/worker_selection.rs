@@ -23,7 +23,7 @@ use smg_worker::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
-    pd::prepared_input,
+    pd::{encode, prepared_input},
 };
 use tracing::{debug, error, warn};
 
@@ -4208,7 +4208,7 @@ impl WorkerSelectionStage {
                     .any(|e| capable(e) && compatible(e, worker))
         };
         let decode_vision = |worker: &dyn Worker| {
-            worker.metadata().spec.runtime_type != RuntimeType::Vllm
+            !worker.metadata().spec.runtime_type.decode_held_to_vision()
                 || worker.worker_type() != &WorkerType::Decode
                 || vision_capable(worker)
         };
@@ -4537,16 +4537,10 @@ struct EpdDemands {
     partition: CachePartitionDemand,
 }
 
-/// A configured connector must explicitly support the selected E/P role.
+/// A configured connector must explicitly support the selected E/P role:
+/// the worker crate's rule over the worker's labels.
 fn ec_role(worker: &dyn Worker, role: &str) -> bool {
-    let labels = &worker.metadata().spec.labels;
-    multimodal::worker_supports_ec_transfer(worker)
-        && labels
-            .get("ec_role")
-            .is_some_and(|value| value == role || value == "ec_both")
-        && labels
-            .get("ec_connector")
-            .is_some_and(|value| !value.is_empty())
+    encode::ec_role(&worker.metadata().spec.labels, role)
 }
 
 /// EC producers and consumers must speak the same transfer protocol.
@@ -4840,51 +4834,19 @@ fn prepared_decode_is_served(encoders: &[Arc<dyn Worker>], worker: &dyn Worker) 
 
 /// The contract a worker states to Grand Central under a prepared input:
 /// the four words the classic rule holds equal between an encoder and a
-/// prefill, as one text ([`contract_text`]). An encoder or a prefill whose
-/// capability that rule takes on no side states none, and so does a worker
-/// that holds no capability: it hands to nobody, or takes from nobody.
+/// prefill, as one text. An encoder or a prefill whose capability that rule
+/// takes on no side states none, and so does a worker that holds no
+/// capability: it hands to nobody, or takes from nobody.
 ///
-/// Which capability the rule takes is the rule's own answer
+/// The rule is the worker crate's, over the worker's capability and role:
+/// which capability it takes is the pair rule's own answer
 /// ([`prepared_input::PreparedInputCapability::serves`]), asked of the
 /// worker against the other side stating the worker's own words. So an
 /// encoder and a prefill of one runtime state one contract exactly where
 /// the classic lines find the encoder to serve the prefill.
 fn prepared_contract(worker: &dyn Worker) -> Option<String> {
     let stated = worker.prepared_input()?;
-    let mut other = stated.clone();
-    let taken = match worker.worker_type() {
-        WorkerType::Encode => {
-            "prefill".clone_into(&mut other.role);
-            stated.serves(&other, "prefill")
-        }
-        WorkerType::Prefill => {
-            "encoder".clone_into(&mut other.role);
-            other.serves(stated, "prefill")
-        }
-        _ => false,
-    };
-    taken.then(|| {
-        contract_text([
-            &stated.model_revision,
-            &stated.processor_contract,
-            &stated.embedding_dtype,
-            &stated.embedding_backend,
-        ])
-    })
-}
-
-/// The words of a contract as one text: each word behind its length, so no
-/// word runs into the next and two lists of words are one text only where
-/// they are word for word the same.
-fn contract_text(words: [&str; 4]) -> String {
-    use std::fmt::Write as _;
-
-    let mut text = String::new();
-    for word in words {
-        // Writing to a `String` cannot fail.
-        let _ = write!(text, "{}:{word};", word.len());
-    }
-    text
+    encode::prepared_contract(stated, *worker.worker_type())
 }
 
 /// A worker's end of the encode handoff as Grand Central's class rule
@@ -5162,6 +5124,10 @@ mod callers;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/holds.rs"]
 mod holds;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/holds_by_tokens.rs"]
+mod holds_by_tokens;
 
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_callers.rs"]
@@ -6249,8 +6215,8 @@ mod tests {
     }
 
     /// The regular stage of a gateway under a controller, on the two targets
-    /// that build a controller's client. Each case runs the stage's own
-    /// entry, so the read of who decides a request is the stage's.
+    /// that build a controller. Each case runs the stage's own entry, so
+    /// the read of who decides a request is the stage's.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     mod under_controller {
         use std::sync::mpsc;
@@ -6272,7 +6238,8 @@ mod tests {
             app_context::{
                 worker_follower_tests::{
                     binding_the_tenant_alone, controller_config, gateway_following, link,
-                    tell_over, until, until_one_waits, Apart, MODEL, PUSHED,
+                    proven_from_its_first_lead, tell_over, until, until_one_waits, Apart, MODEL,
+                    PUSHED,
                 },
                 AppContext,
             },
@@ -6765,11 +6732,14 @@ mod tests {
         /// worker, so the case asks until one is shed, a thousand requests
         /// at most. A stage that asked nobody would decide each request in
         /// no time, and a loop with no end would never hand the turn back
-        /// to the clock that bounds it.
+        /// to the clock that bounds it. The controller's list is proven
+        /// from its first lead: under an unproven list it would answer
+        /// `Busy`, and shed nothing for want of a worker.
         #[tokio::test]
         async fn a_controllers_shed_is_a_grpc_single_requests_answer() {
             const OWN: &str = "grpc://127.0.0.1:8392";
             let (controller, _spec) = controller_with_a_spec().await;
+            proven_from_its_first_lead(&controller);
             let address = controller
                 .addresses()
                 .of(Scope::Gateway)
@@ -7474,10 +7444,13 @@ mod tests {
         /// asked, and the prefill admission keeps no claim. A pair whose
         /// answer came behind the wait is decided here and takes those
         /// two, so the case asks until one is shed, a thousand pairs at
-        /// most.
+        /// most. The controller's list is proven from its first lead:
+        /// under an unproven list it would answer `Busy`, and shed nothing
+        /// for want of a worker.
         #[tokio::test]
         async fn a_controllers_shed_is_a_grpc_pairs_answer() {
             let (controller, _spec) = controller_with_a_pair_spec().await;
+            proven_from_its_first_lead(&controller);
             let address = controller
                 .addresses()
                 .of(Scope::Gateway)
@@ -7592,12 +7565,19 @@ mod tests {
             let spec = PolicySpec::pair_presets("round_robin", "round_robin");
             let mut spec = spec.expect("the pair presets");
             let judging = serde_json::json!({
-                "enabled": true,
-                "priority": { "min": 0, "max": 0 },
-                "load_limits": [{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 8 }],
-                "queue_timeout_ms": 60000,
-                "queue_size": 8,
-                "retry_after_s": { "min": 1, "max": 2 },
+                "load_limits": [{
+                    "pool": "prefill",
+                    "used": { "sent.requests": 1 },
+                    "capacity_per_worker": 8,
+                }],
+                "scheduler": {
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": { "min": 0, "max": 0 },
+                        "size": 8,
+                        "timeout_ms": 60000,
+                    }],
+                },
             });
             let judging = serde_json::from_value(judging).expect("an admission");
             spec.admissions.insert("batch".to_owned(), judging);
@@ -9308,7 +9288,6 @@ mod tests {
             root_request_id: None,
             request_id: None,
             cache_trace: None,
-            parser: None,
             attempt: 0,
             ledger: AttemptLedger::default(),
             tried: Vec::new(),
@@ -11414,14 +11393,13 @@ mod tests {
         }
     }
 
-    /// Three fleets on which the classic lines place a request that carries
+    /// Two fleets on which the classic lines place a request that carries
     /// an item and names its worker, and Grand Central's first ask places
-    /// nobody. That ask counts the number among the workers the route's
-    /// rules take ([`states_runtime`], [`prepared_decode_is_served`]), and
-    /// the classic lines among the workers an available encoder serves.
+    /// nobody. Both sides of the pair run consistent hashing. That ask
+    /// counts the number among the workers the route's rules take
+    /// ([`states_runtime`], [`prepared_decode_is_served`]), and the classic
+    /// lines among the workers an available encoder serves.
     ///
-    /// - The decode's side alone runs consistent hashing. The engine
-    ///   counts no number of an encode request's decode side.
     /// - The first prefill is on a connector no encoder is on. The classic
     ///   number passes it over. The engine's reaches it, and its encode
     ///   pass takes no prefill there.
@@ -11432,29 +11410,21 @@ mod tests {
     /// Each request names the worker at 0, and any number is counted so.
     /// Behind each miss the classic lines name no gap, and the stage asks
     /// the engine once more with their filter as the request's rule
-    /// ([`WorkerSelectionStage::encode_selection_over`]). On the last two
-    /// fleets the number is then counted as those lines count it, and the
-    /// engine places their pair.
+    /// ([`WorkerSelectionStage::encode_selection_over`]). The number is
+    /// then counted as those lines count it, and the engine places their
+    /// pair. The same request with no number is placed by the engine on
+    /// the classic lines' pair on each fleet: the miss is the count's.
     ///
-    /// On the first fleet the engine places nobody again, and the request
-    /// is refused: 503 `no_available_workers`. The lines ask the engine for
-    /// the pair alone there. That pair is placed and let go, so the answer
-    /// names no policy: another case hears the release
-    /// (`items_the_engine_places_nobody_for_read_one_503_whatever_their_count`).
-    /// The same request with no number is placed by the engine on the
-    /// classic lines' pair on every fleet: the miss is the count's.
-    #[tokio::test]
-    async fn a_named_item_request_is_counted_as_the_classic_lines_count_it_behind_a_miss() {
+    /// Where the decode's side alone runs consistent hashing the engine's
+    /// first ask counts the decode's number as the classic lines do
+    /// (`a_named_item_request_goes_to_the_decode_at_its_number_behind_a_prefill_that_takes_turns`).
+    #[test]
+    fn a_named_item_request_is_counted_as_the_classic_lines_count_it_behind_a_miss() {
         let model = "epd-named-apart";
-        let (ring, turn) = (PolicyConfig::ConsistentHashing, PolicyConfig::RoundRobin);
+        let ring = PolicyConfig::ConsistentHashing;
         let vllm = RuntimeType::Vllm;
         let (cpu, other) = ("ECCPUConnector", "ECOtherConnector");
         type Fleet<'a> = &'a [(WorkerType, RuntimeType, &'a str, bool)];
-        let hashed_decode: Fleet<'_> = &[
-            (WorkerType::Encode, vllm, cpu, true),
-            (WorkerType::Prefill, vllm, cpu, true),
-            (WorkerType::Decode, vllm, cpu, true),
-        ];
         let unserved_prefill: Fleet<'_> = &[
             (WorkerType::Encode, vllm, cpu, true),
             (WorkerType::Prefill, vllm, other, true),
@@ -11467,39 +11437,24 @@ mod tests {
             (WorkerType::Decode, vllm, cpu, false),
             (WorkerType::Decode, vllm, cpu, true),
         ];
-        // What sets the two counts apart, the prefill's policy, the fleet,
-        // whether the decode is held to images, where the classic lines'
-        // prefill and decode stand, and whether the engine places them
-        // behind its miss.
+        // What sets the two counts apart, the fleet, whether the decode is
+        // held to images, and where the classic lines' prefill and decode
+        // stand.
         let fleets = [
             (
-                "the decode's side alone hashes",
-                &turn,
-                hashed_decode,
-                false,
-                (1, 2),
-                false,
-            ),
-            (
                 "the first prefill is on a connector no encoder is on",
-                &ring,
                 unserved_prefill,
                 false,
                 (2, 3),
-                true,
             ),
             (
                 "the first decode takes no images",
-                &ring,
                 sightless_decode,
                 true,
                 (1, 3),
-                true,
             ),
         ];
-        for (port, (what, prefill_policy, workers, sees, classic, again)) in
-            (9520u16..).step_by(10).zip(fleets)
-        {
+        for (port, (what, workers, sees, classic)) in (9530u16..).step_by(10).zip(fleets) {
             let url = |at: u16| format!("grpc://127.0.0.1:{}", port + at);
             let headers = naming("0");
             let inputs = || PlacementInputs {
@@ -11509,28 +11464,14 @@ mod tests {
             let stage = |engine: bool| {
                 WorkerSelectionStage::new(
                     named_fleet(model, port, workers),
-                    Arc::new(pair_side_policies(engine, prefill_policy, &ring)),
+                    Arc::new(pair_side_policies(engine, &ring, &ring)),
                     WorkerSelectionMode::EncodePrefillDecode,
                     None,
                 )
             };
-            let (encoders, prefill, decode, _) = stage(false)
-                .select_encode_prefill_decode_workers(
-                    model,
-                    inputs(),
-                    &[vec![1]],
-                    one_image(sees),
-                    None,
-                )
-                .unwrap_or_else(|_| panic!("the classic lines place the request: {what}"));
-            assert_eq!(encoders.len(), 1, "{what}");
-            assert_eq!(
-                (prefill.url(), decode.url()),
-                (url(classic.0).as_str(), url(classic.1).as_str()),
-                "{what}"
-            );
-            if again {
-                let (encoders, prefill, decode, _) = stage(true)
+            // The classic lines, and then the engine behind its miss.
+            for engine in [false, true] {
+                let (encoders, prefill, decode, _) = stage(engine)
                     .select_encode_prefill_decode_workers(
                         model,
                         inputs(),
@@ -11538,31 +11479,12 @@ mod tests {
                         one_image(sees),
                         None,
                     )
-                    .unwrap_or_else(|_| panic!("the engine places it behind its miss: {what}"));
-                assert_eq!(encoders.len(), 1, "{what}");
+                    .unwrap_or_else(|_| panic!("the request is placed, engine {engine}: {what}"));
+                assert_eq!(encoders.len(), 1, "engine {engine}: {what}");
                 assert_eq!(
                     (prefill.url(), decode.url()),
                     (url(classic.0).as_str(), url(classic.1).as_str()),
-                    "{what}"
-                );
-            } else {
-                let refusal = stage(true)
-                    .admit_encode_prefill_decode_workers(
-                        model,
-                        inputs(),
-                        None,
-                        &[vec![1]],
-                        one_image(sees),
-                        || pictured(1),
-                    )
-                    .await
-                    .err()
-                    .unwrap_or_else(|| panic!("the engine refuses the request: {what}"));
-                assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE, "{what}");
-                assert_eq!(
-                    error::extract_error_code_from_response(&refusal),
-                    "no_available_workers",
-                    "{what}"
+                    "engine {engine}: {what}"
                 );
             }
             // With no number the engine places the request on that pair.
@@ -11581,6 +11503,213 @@ mod tests {
                 (url(classic.0).as_str(), url(classic.1).as_str()),
                 "{what}"
             );
+        }
+    }
+
+    /// A request that carries an item and names its worker goes to the
+    /// decode at its number where the decode's side alone runs consistent
+    /// hashing, whichever places it. The prefill's side takes turns, and
+    /// the number counts the decodes the request can go to behind that
+    /// prefill. Grand Central counts it at its first ask, among the decodes
+    /// the route's rules take ([`states_runtime`],
+    /// [`prepared_decode_is_served`]) and its encode pass admits. The
+    /// classic lines count among the open partners their filter takes.
+    ///
+    /// Each fleet holds one encoder, two prefills and three decodes.
+    ///
+    /// - The first decode takes no images. A request that holds its decode
+    ///   to no images counts all three decodes, and one that holds it to
+    ///   images passes over the first. So does one whose image is forwarded
+    ///   as a reference: it prefers a decode that takes images.
+    /// - The first decode is not ready: each number passes over it.
+    /// - The first decode states no runtime, so the route's first rule
+    ///   refuses it: each number passes over it.
+    ///
+    /// A number past the decodes it counts, and a text that is no number,
+    /// reach nobody under either: 503 `no_available_workers`.
+    #[tokio::test]
+    async fn a_named_item_request_goes_to_the_decode_at_its_number_behind_a_prefill_that_takes_turns(
+    ) {
+        /// What `stage` answers each number of a request that asks `asks`:
+        /// the decode of `counted` at that number, behind each of the two
+        /// prefills in turn, and nobody past them.
+        async fn counts(
+            stage: &WorkerSelectionStage,
+            model: &str,
+            asks: fn() -> EpdDemands,
+            counted: &[String],
+            what: &str,
+        ) {
+            let mut prefills = std::collections::HashSet::new();
+            for (number, decode) in counted.iter().enumerate() {
+                for _ in 0..2 {
+                    let headers = naming(&number.to_string());
+                    let inputs = PlacementInputs {
+                        headers: Some(&headers),
+                        ..PlacementInputs::default()
+                    };
+                    let (encoders, prefill, placed, _) = stage
+                        .select_encode_prefill_decode_workers(
+                            model,
+                            inputs,
+                            &[vec![1]],
+                            asks(),
+                            None,
+                        )
+                        .unwrap_or_else(|_| panic!("{what}: {number} reaches a decode"));
+                    assert_eq!(encoders.len(), 1, "{what}: {number}");
+                    assert_eq!(placed.url(), decode.as_str(), "{what}: {number}");
+                    prefills.insert(prefill.url().to_owned());
+                }
+            }
+            assert_eq!(prefills.len(), 2, "{what}: the prefill takes its turns");
+            for number in [counted.len().to_string(), "one".to_owned()] {
+                let headers = naming(&number);
+                let inputs = PlacementInputs {
+                    headers: Some(&headers),
+                    ..PlacementInputs::default()
+                };
+                let refusal = stage
+                    .admit_encode_prefill_decode_workers(
+                        model,
+                        inputs,
+                        None,
+                        &[vec![1]],
+                        asks(),
+                        || pictured(1),
+                    )
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{what}: {number} reaches nobody"));
+                assert_eq!(
+                    refusal.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{what}: {number}"
+                );
+                assert_eq!(
+                    error::extract_error_code_from_response(&refusal),
+                    "no_available_workers",
+                    "{what}: {number}"
+                );
+            }
+        }
+
+        /// The decodes of `stage`'s pool in the order a number counts in,
+        /// less the one at `passed` where the numbers pass over it.
+        fn decodes_of(
+            stage: &WorkerSelectionStage,
+            model: &str,
+            passed: Option<&str>,
+        ) -> Vec<String> {
+            let pool = stage
+                .worker_registry
+                .get_routing_pool(model, RoutingPool::GrpcDecode);
+            let decodes = pool.iter().map(|decode| decode.url().to_owned());
+            decodes
+                .filter(|decode| passed != Some(decode.as_str()))
+                .collect()
+        }
+
+        use openai_protocol::worker::WorkerStatus;
+
+        let model = "epd-named-decode";
+        let (ring, turn) = (PolicyConfig::ConsistentHashing, PolicyConfig::RoundRobin);
+        let (vllm, cpu) = (RuntimeType::Vllm, "ECCPUConnector");
+        let (blind, unstated) = ((vllm, false), (RuntimeType::Unspecified, true));
+        // What a fleet's first decode states, whether it is not ready, what
+        // the request asks, and whether its numbers pass over that decode.
+        type Row = (
+            &'static str,
+            (RuntimeType, bool),
+            bool,
+            fn() -> EpdDemands,
+            bool,
+        );
+        let rows: [Row; 4] = [
+            (
+                "a decode held to no images",
+                blind,
+                false,
+                || one_image(false),
+                false,
+            ),
+            (
+                "a decode held to images",
+                blind,
+                false,
+                || one_image(true),
+                true,
+            ),
+            (
+                "a first decode that is not ready",
+                (vllm, true),
+                true,
+                || one_image(false),
+                true,
+            ),
+            (
+                "a first decode that states no runtime",
+                unstated,
+                false,
+                || one_image(false),
+                true,
+            ),
+        ];
+        for (port, (what, first, down, asks, passes)) in (9700u16..).step_by(10).zip(rows) {
+            let first_decode = format!("grpc://127.0.0.1:{}", port + 3);
+            let workers = [
+                (WorkerType::Encode, vllm, cpu, true),
+                (WorkerType::Prefill, vllm, cpu, true),
+                (WorkerType::Prefill, vllm, cpu, true),
+                (WorkerType::Decode, first.0, cpu, first.1),
+                (WorkerType::Decode, vllm, cpu, true),
+                (WorkerType::Decode, vllm, cpu, true),
+            ];
+            for engine in [false, true] {
+                let registry = named_fleet(model, port, &workers);
+                if down {
+                    let decode = registry.get_by_url(&first_decode);
+                    decode
+                        .expect("the first decode")
+                        .set_status(WorkerStatus::NotReady);
+                }
+                let stage = WorkerSelectionStage::new(
+                    registry,
+                    Arc::new(pair_side_policies(engine, &turn, &ring)),
+                    WorkerSelectionMode::EncodePrefillDecode,
+                    None,
+                );
+                let passed = passes.then_some(first_decode.as_str());
+                let counted = decodes_of(&stage, model, passed);
+                let what = format!("engine {engine}, {what}");
+                assert_eq!(counted.len(), 3 - usize::from(passes), "{what}");
+                counts(&stage, model, asks, &counted, &what).await;
+            }
+        }
+
+        // An image forwarded as a reference, over encoders that take
+        // references: the first decode takes no images.
+        let (model, one, port) = ("epd-named-decode-refs", "one", 9750u16);
+        let fleet = [
+            (port, WorkerType::Encode, cpu, one, false),
+            (port + 1, WorkerType::Prefill, cpu, one, true),
+            (port + 2, WorkerType::Prefill, cpu, one, true),
+            (port + 3, WorkerType::Decode, cpu, one, false),
+            (port + 4, WorkerType::Decode, cpu, one, true),
+            (port + 5, WorkerType::Decode, cpu, one, true),
+        ];
+        let first_decode = format!("grpc://127.0.0.1:{}", port + 3);
+        for engine in [false, true] {
+            let stage = WorkerSelectionStage::new(
+                hints_fleet(model, &fleet),
+                Arc::new(pair_side_policies(engine, &turn, &ring)),
+                WorkerSelectionMode::EncodePrefillDecode,
+                None,
+            );
+            let counted = decodes_of(&stage, model, Some(&first_decode));
+            let what = format!("engine {engine}, an image forwarded as a reference");
+            assert_eq!(counted.len(), 2, "{what}");
+            counts(&stage, model, || image_reference(false), &counted, &what).await;
         }
     }
 
@@ -11909,10 +12038,30 @@ mod tests {
 
     /// Two contracts that differ in one word differ in their text, and so
     /// do two whose words run into each other differently. The same words
-    /// are the same text.
+    /// are the same text. Each text is the contract of an encoder that
+    /// states the four words ([`prepared_contract`]).
     #[test]
     fn two_contracts_that_differ_in_one_word_differ_in_their_text() {
-        let text = contract_text;
+        let text = |words: [&str; 4]| {
+            let names = [
+                "model_revision",
+                "processor_contract",
+                "embedding_dtype",
+                "embedding_backend",
+            ];
+            let mut capability = sample_capability(WorkerType::Encode);
+            for (name, word) in names.into_iter().zip(words) {
+                capability[name] = word.into();
+            }
+            let encoder = prepared_worker(
+                "epd-contract-text",
+                9480,
+                WorkerType::Encode,
+                Some(&capability),
+                None,
+            );
+            prepared_contract(encoder.as_ref()).expect("an encoder's contract")
+        };
         let sample = ["weights", "processor", "bfloat16", "backend"];
         assert_eq!(text(sample), text(sample));
         for at in 0..4 {
@@ -18220,13 +18369,10 @@ mod tests {
             templates: Arc::new(Templates::new(Arc::new(TokenizerRegistry::new()))),
             tokenizer_registry: Arc::new(TokenizerRegistry::new()),
             worker_registry: registry,
-            tool_parser_factory: Default::default(),
-            reasoning_parser_factory: Default::default(),
             parser_resolver: utils::ParserResolver::disabled(),
             multimodal: None,
             tokenizer_autoload: true,
             tokenizer_load_failures: Arc::default(),
-            parser: crate::config::ParserChoice::Legacy,
         });
         let mut ctx = RequestContext::for_generate(
             Arc::new(request),

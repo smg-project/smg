@@ -82,8 +82,8 @@ Under `merged` and a `tree` index, a request that is not one side of a [prefill-
 
 Cache events are blocks of tokens, so a request that has only its text is never matched against them.
 Under this preset an SMG gateway keeps two such trees, one of token ids and one of text.
-A standalone service keeps one tree for both kinds of request, and the stage reads it only while the index holds no block.
-While the index holds a block, a request with only its text has no holder at such a service.
+A standalone service keeps one tree for both kinds of request.
+The stage reads it for a request with token ids only while the index holds no block, and for a request with only its text whatever the index holds.
 [The `index` block](#the-index-block) bounds those trees.
 
 The exception is a profile with a [plugin](policy-spec.md#plugins)'s stage: it reads no such tree, and for the last two rows it reads the record of sent prefixes.
@@ -162,7 +162,8 @@ A worker is warming while it is young or its cache is thin, and the settings say
 | `miss_share` | 0.3 | The cached share of a prompt at or under which a request is a miss. |
 
 A warming worker gets a miss only while its load is under the spill bounds of the profile's `prefix-affinity`.
-While the model's index of cache events is empty, a request that is not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode) warms nobody.
+While the model's index of cache events is empty, nobody warms: not a single request, and not one side of a [prefill-decode pair](policy-spec.md#prefill-and-decode).
+A request of text, or one that states no prompt, warms nobody either.
 
 ## `prefix_hash`
 
@@ -305,6 +306,10 @@ In remote mode the gateway asks a standalone service for most decisions.
 Under a `tree` index, that service keeps its own tree of the prompts it sent, one for each model.
 It bounds each tree at `max_size` divided by the spec's `block_size`, counted in blocks.
 A prompt shorter than one block is not recorded there.
+
+A gateway there hears no cache event, so it hashes a prompt's token ids by the spec's `view.block_size`, or by 16 tokens where the spec states none.
+Set that field to the size of your workers' cache blocks.
+With another size no block of a prompt matches the service's index of cache events, for any stage.
 
 A gateway that has no token ids for a request hashes its text instead, in windows of a fixed number of bytes.
 The service records such a request by its windows, and a window counts as a block.

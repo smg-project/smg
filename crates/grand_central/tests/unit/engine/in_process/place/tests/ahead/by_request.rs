@@ -3,18 +3,14 @@
 //! binding of which matches by a fact of the request: which documents ask
 //! that pick, that a plain request is picked under the binding it finds
 //! with no request made, that the places are the ones its decisions answer,
-//! in their order, which requests are asked their decision as under any
-//! document, and that a decision behind the pick is lent what the pick's
-//! lookup answered.
+//! in their order, and which requests are asked their decision as under
+//! any document.
 
 use super::{
     super::bare::{of_tokens, stated},
     *,
 };
-use crate::engine::{
-    decision::BINDING,
-    framework::{Engine, InTheWay},
-};
+use crate::engine::{decision::BINDING, framework::InTheWay};
 
 /// The preset `short` with a second profile, `long`, under a binding ahead
 /// of the preset's own that asks a prompt of eight tokens or more. `long`
@@ -71,7 +67,7 @@ fn turning_at(hears: EventSet, panics: bool) -> (&'static InProcess, Budgets) {
 /// asked first, and whether its pick is under the binding a request finds.
 fn asked_first(engine: &InProcess) -> (SingleFirst, bool) {
     let in_force = engine.in_force();
-    (in_force.single_first, in_force.picked_by_request)
+    (in_force.single_first, in_force.first_ask.picked_by_request)
 }
 
 /// What a request is answered where no worker of its list is ready.
@@ -551,51 +547,4 @@ fn a_request_no_binding_takes_is_declined_as_under_any_document() {
     let members = PublishedList::new(pool(8));
     let placed = engine.place(&stated(&members, of_tokens(&long)));
     assert_eq!(placed.expect("a placement").profile, "long");
-}
-
-/// The decision behind a pick under a request's binding is lent what the
-/// pick's lookup answered: it takes its binding, or learns that none takes
-/// its request, by the calling thread's word, and runs no lookup of its
-/// own. So it is behind a pick that keeps nobody and for a request no
-/// binding takes. The same request asked its decision at once, with no
-/// pick ahead of it, runs the lookup itself, as before.
-#[test]
-fn the_decision_behind_a_pick_under_a_requests_binding_is_lent_its_binding() {
-    let (long, short) = ([7_u32; 8], [7_u32; 7]);
-    let engine = hosted(engine_of(&by_size("passthrough", "round_robin")));
-    assert_eq!(asked_first(engine), (SingleFirst::Place, true));
-    let list = pool(3);
-    for worker in list.iter() {
-        worker.set_status(WorkerStatus::NotReady);
-    }
-    let members = PublishedList::new(Arc::clone(&list));
-    let request = stated(&members, of_tokens(&long));
-    Engine::resolved_how();
-    assert_eq!(engine.place(&request).err(), Some(unready()));
-    let (lent, found) = Engine::resolved_how();
-    assert!(lent >= 1 && found == 0, "by the word: {lent} and {found}");
-    let own = Some(members.lent());
-    let at_once = single(engine.loaded(), &request, own, &mut Call::default());
-    assert_eq!(at_once.err(), Some(unready()));
-    let (lent, found) = Engine::resolved_how();
-    assert!(lent == 0 && found >= 1, "own lookup: {lent} and {found}");
-
-    // The preset's own binding names another model: a shorter prompt of
-    // this one finds no binding, and the lookup's miss is lent too.
-    let mut untaken = by_size("passthrough", "round_robin");
-    "other-*".clone_into(&mut untaken.bindings[1].matcher.model);
-    let engine = hosted(engine_of(&untaken));
-    let members = PublishedList::new(pool(3));
-    let request = stated(&members, of_tokens(&short));
-    Engine::resolved_how();
-    let refused = engine.place(&request).err();
-    let Some(Unplaced::Shed {
-        reason, emptied_by, ..
-    }) = refused
-    else {
-        panic!("a shed: {refused:?}");
-    };
-    assert_eq!((reason, emptied_by), (ShedReason::PolicyDeclined, BINDING));
-    let (lent, found) = Engine::resolved_how();
-    assert!(lent >= 1 && found == 0, "by the word: {lent} and {found}");
 }

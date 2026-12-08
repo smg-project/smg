@@ -317,8 +317,7 @@ async fn a_handlers_taken_meta_leaves_the_request() {
 }
 
 /// The cases of a typed request whose headers its route states to a served
-/// controller. They stand on the two targets that build the controller's
-/// client.
+/// controller. They stand on the two targets that build a controller.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod under_controller {
     use std::collections::BTreeSet;
@@ -401,17 +400,22 @@ mod under_controller {
         (worker.to_owned(), row["policy"] == "controller")
     }
 
-    /// Asks chats ([`keyed_chat`]) until the controller's answer places
-    /// one, [`WITHIN`] at most, and answers that chat's worker. An answer
-    /// that comes behind the wait leaves its chat to the gateway's own
-    /// engine, which is no fault: the case asks again. A wait that runs out
-    /// says the last chat's answer.
-    async fn the_controller_places(router: &Router, stated: &HeaderMap) -> String {
+    /// Asks chats through `chat` until the controller's answer places one,
+    /// [`WITHIN`] at most, and answers what that chat said. `chat` asks one
+    /// chat: what it said, and whether its controller's answer placed it.
+    /// An answer that comes behind the wait leaves its chat to the
+    /// gateway's own engine, which is no fault: the case asks again. A wait
+    /// that runs out says the last chat's answer.
+    async fn the_controller_places<T, F>(chat: impl Fn() -> F) -> T
+    where
+        T: std::fmt::Debug,
+        F: Future<Output = (T, bool)>,
+    {
         let mut last = None;
         let asked = async {
             loop {
-                match keyed_chat(router, stated).await {
-                    (worker, true) => break worker,
+                match chat().await {
+                    (said, true) => break said,
                     other => last = Some(other),
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -457,7 +461,8 @@ mod under_controller {
                     let mut keyed = BTreeSet::new();
                     for n in 0..16 {
                         let stated = stating(tier, kept, varied, n);
-                        keyed.insert(the_controller_places(&router, &stated).await);
+                        let chat = || keyed_chat(&router, &stated);
+                        keyed.insert(the_controller_places(chat).await);
                     }
                     let row = format!("x-tier: {tier:?}, one value of {kept}");
                     assert_eq!(keyed.len() == 1, kept == own, "{row}: {keyed:?}");
@@ -501,8 +506,9 @@ mod under_controller {
     ///
     /// An answer that comes behind the route's wait leaves its chat to the
     /// gateway's own engine, which runs the same spec. So the case asks
-    /// until the controller's own answer places a chat, and a wait that
-    /// runs out says the last answer. What is bound holds whoever decides.
+    /// until the controller's own answer places a chat
+    /// ([`the_controller_places`]), and a wait that runs out says the last
+    /// answer. What is bound holds whoever decides.
     #[tokio::test]
     async fn a_chat_under_a_controller_is_taken_by_the_binding_its_band_names() {
         let spec: PolicySpec = serde_json::from_str(BANDS).expect("a policy spec");
@@ -521,22 +527,11 @@ mod under_controller {
             let in_force = || engine.spec().digest() == Some(pushed);
             until("the controller's spec in force", in_force).await;
 
-            let mut last = None;
-            let theirs = async {
-                loop {
-                    let placed = banded_chat(&router, Some("interactive")).await;
-                    if placed.1 == Some(true) {
-                        break;
-                    }
-                    last = Some(placed);
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
+            let theirs = || async {
+                let said = banded_chat(&router, Some("interactive")).await;
+                (said, said.1 == Some(true))
             };
-            let theirs = tokio::time::timeout(WITHIN, theirs).await;
-            assert!(
-                theirs.is_ok(),
-                "its controller places the band: last {last:?}"
-            );
+            the_controller_places(theirs).await;
             for class in ["interactive", "system"] {
                 let (status, placed) = banded_chat(&router, Some(class)).await;
                 assert!(placed.is_some(), "under {class}: {status}");

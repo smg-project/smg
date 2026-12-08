@@ -17,7 +17,7 @@
 //! client certificate, and a followed worker's breaker takes the gateway's
 //! settings.
 //!
-//! The cases stand on the two targets that build the follower.
+//! The cases stand on the two targets that build a controller.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::{
@@ -95,8 +95,10 @@ use crate::{
     tenant::{RouteRequestMeta, TenantKey},
 };
 
+mod heard_cache_events;
 mod limit_count_only;
 mod limit_trued_up;
+mod unproven_list;
 
 pub(crate) const MODEL: &str = "sample-model";
 /// The path a worker answers a transcription on.
@@ -485,6 +487,30 @@ fn in_force(app: &AppContext) -> (u64, impl PartialEq + std::fmt::Debug) {
         .expect("the gateway's own engine");
     let spec = engine.spec();
     (spec.generation(), spec.digest())
+}
+
+/// What the page of a gateway's own engine shows of its spec: the number
+/// the engine runs it under, the specs it put in force and the specs
+/// refused.
+fn spec_counted(app: &AppContext) -> (u64, u64, u64) {
+    let engine = app
+        .policy_registry
+        .engine()
+        .expect("the gateway's own engine");
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let read = |row: &str| {
+        let shown = page
+            .lines()
+            .find_map(|line| line.strip_prefix(row)?.strip_prefix(' '));
+        let shown = shown.unwrap_or_else(|| panic!("no row {row}: {page}"));
+        shown.parse::<u64>().expect("a count")
+    };
+    (
+        read("smg_policy_spec_generation"),
+        read(r#"smg_policy_spec_apply_total{result="applied"}"#),
+        read(r#"smg_policy_spec_apply_total{result="rejected"}"#),
+    )
 }
 
 /// A spec that binds the requests of another model alone: a request of
@@ -934,6 +960,11 @@ async fn a_decision_kept_behind_a_push_is_found_by_the_id_the_response_shows() {
 /// gateway's own check refuses is answered refused, in the check's words,
 /// and the spec before stands by its number and its digest. The reader
 /// reads on behind that refusal: the file's next spec is put in force.
+///
+/// The gateway's page follows each push. Its gauge reads its own engine's
+/// number, which is none of the controller's. Its count of the specs put
+/// in force stands at one for its start's spec and rises by one at each
+/// push it takes, and the push it refuses counts one refusal alone.
 #[tokio::test]
 async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushes() {
     let file = tempfile::NamedTempFile::new().expect("a spec file");
@@ -976,6 +1007,7 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
             .expect("a gateway of its own flags starts");
         let (own_number, own) = in_force(&alone);
         assert!(!alone.policy_registry.runs_supplied_document());
+        assert_eq!(spec_counted(&alone), (own_number, 1, 0));
 
         let config = RouterConfig {
             grand_central_address: Some(address.to_string()),
@@ -992,6 +1024,10 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
         .await;
         let first = in_force(&app).1;
         assert_ne!(first, own);
+        until("the first push counted", || {
+            spec_counted(&app) == (own_number + 1, 2, 0)
+        })
+        .await;
 
         // A worker the controller alone is told, and a request placed on it
         // under the pushed spec.
@@ -1032,6 +1068,10 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
         })
         .await;
         assert_ne!(in_force(&app).1, first);
+        until("the second push counted", || {
+            spec_counted(&app) == (own_number + 2, 3, 0)
+        })
+        .await;
         assert_eq!(generate(&router).await, StatusCode::OK);
         assert_eq!(sent.load(Ordering::SeqCst), 2);
 
@@ -1054,6 +1094,7 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
         let refusal = refusal_the_controller_holds(control).await;
         assert!(refusal.contains("x-smg-tenant-id"), "{refusal}");
         assert_eq!(in_force(&app), standing);
+        assert_eq!(spec_counted(&app), (own_number + 3, 4, 1));
 
         // The reader reads on behind a refusal: the file's next spec is in
         // force under the gateway's next number, and the request is served.
@@ -1064,6 +1105,10 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
         .await;
         assert_eq!(generate(&router).await, StatusCode::OK);
         assert_eq!(sent.load(Ordering::SeqCst), 3);
+        until("the push behind the refused one counted", || {
+            spec_counted(&app) == (own_number + 4, 5, 1)
+        })
+        .await;
 
         stop.send(()).expect("the controller still serves");
     };
@@ -1502,12 +1547,27 @@ fn tell_reached(
     url: &str,
     role: Role,
     model: &str,
+    stated: (WireModes, Reachability),
+) {
+    tell_life(store, holder, url, role, model, stated, 1);
+}
+
+/// [`tell_reached`] for the worker's life `life`. A row's id is its key
+/// and its life, so a later life of one address stands under another id,
+/// as a registration door of a later term numbers it.
+fn tell_life(
+    store: &MemoryStore,
+    holder: &Objects<worker_host::Members>,
+    url: &str,
+    role: Role,
+    model: &str,
     (wire_modes, reachable_from): (WireModes, Reachability),
+    life: u64,
 ) {
     let stated = WorkerFacts {
         key: url.to_owned(),
         engine: url.to_owned(),
-        incarnation: 1,
+        incarnation: life,
         role,
         models: vec![model.to_owned()],
         dp_size: 1,
@@ -1525,6 +1585,24 @@ fn tell_reached(
         .id();
     let revision = holder.read_row(id).expect("the row stands").revision;
     holder.connect_row(store, id, revision);
+}
+
+/// Tells `controller` a worker of another model ahead of its first lead,
+/// so that the list it leads is proven from that lead on: a row that
+/// stands at a replica's first take leaves its list proven. Over no row
+/// that list is unproven, and until it is proven the controller answers
+/// `Busy` to a request that finds no worker, since the worker may still
+/// register. A case that stands on the refusal of such a request asks so
+/// before its controller serves.
+///
+/// The worker is the host-local one of a gateway that is no case's: a
+/// case's gateway lays no object of it, and lists the workers it listed.
+pub(crate) fn proven_from_its_first_lead(controller: &Controller) {
+    let (store, holder) = (controller.store(), controller.workers());
+    let another = Reachability::Gateway(GatewayId(u64::MAX));
+    let reached = (WireModes::default(), another);
+    let url = "http://of-another-gateway.invalid:1";
+    tell_reached(&store, &holder, url, Role::Single, "another-model", reached);
 }
 
 /// The two words a gateway's routes read of the spec in force: whether
@@ -1695,7 +1773,11 @@ pub(crate) async fn gateway_following(address: SocketAddr, url: &str) -> Arc<App
 
 /// [`gateway_following`], with the gateway's other settings as `settings`
 /// state them.
-async fn gateway_of(settings: RouterConfig, address: SocketAddr, url: &str) -> Arc<AppContext> {
+pub(crate) async fn gateway_of(
+    settings: RouterConfig,
+    address: SocketAddr,
+    url: &str,
+) -> Arc<AppContext> {
     let config = RouterConfig {
         grand_central: true,
         grand_central_address: Some(address.to_string()),
@@ -1867,6 +1949,20 @@ async fn a_gateway_under_a_controller_asks_it_for_a_single_requests_worker() {
     served.expect("the controller stops clean");
 }
 
+/// A new folder for a case's lease file and its spec, removed with the
+/// value. A lease file's write returns once the file and its folder are
+/// synced, and a busy filesystem holds such a sync past the renew
+/// deadline: the run that elects over it then leads nobody for a time,
+/// and a case that holds how soon a watch opens reads the filesystem's
+/// speed. The folder stands in memory where the host has a place for one
+/// (`/dev/shm`), where a sync waits on nothing. A host with none gets a
+/// folder under the temp folder.
+fn lease_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir())
+        .expect("a temp dir")
+}
+
 /// A controller of the stock shape ([`controller_config`]) whose lease is
 /// the file `lease`, which another replica can take, on the spec file
 /// `spec`. Its gateway and control listeners take a caller's name as told.
@@ -1946,10 +2042,12 @@ async fn holding_worker() -> (String, Arc<AtomicUsize>, Arc<Notify>) {
     (format!("http://{address}"), taken, let_go)
 }
 
-/// What `wanted` reads of the single leases a controller holds, as its
-/// operator reads them on `control`, the controller's control listener.
+/// What `wanted` reads of the leases a controller holds, as its operator
+/// reads them on `control`, the controller's control listener. The rows
+/// name each side in flight: a single's lease is one row, and a pair's is
+/// two rows of one id while both its sides are in flight.
 /// The call is asked until `wanted` answers, and `what` names the wait.
-async fn leases_the_controller_holds<T>(
+pub(crate) async fn leases_the_controller_holds<T>(
     control: SocketAddr,
     what: &str,
     wanted: impl Fn(&[LeaseRow]) -> Option<T>,
@@ -1984,6 +2082,21 @@ async fn leases_the_controller_holds<T>(
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
 }
 
+/// A reader for [`leases_the_controller_holds`]: the id of the one lease on
+/// the controller's file, once that lease stands there in `sides` rows and
+/// each of them dispatched. A single's lease has one side, and a pair's
+/// has two.
+pub(crate) fn dispatched_whole(sides: usize) -> impl Fn(&[LeaseRow]) -> Option<u64> {
+    move |rows| {
+        let id = rows.first()?.lease.as_ref()?.id;
+        let of_it = |row: &LeaseRow| {
+            let lease = row.lease.as_ref();
+            row.dispatched && lease.is_some_and(|lease| lease.id == id)
+        };
+        (rows.len() == sides && rows.iter().all(of_it)).then_some(id)
+    }
+}
+
 /// A request that runs crosses a change of leader. The gateway dials one
 /// address, which stands ahead of its controller's replicas as a service's
 /// does ([`front_address`]). The first controller's answer places a request
@@ -2009,7 +2122,7 @@ async fn leases_the_controller_holds<T>(
 /// lets every other one end and asks again.
 #[tokio::test]
 async fn a_new_leader_holds_the_lease_of_a_request_that_runs() {
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = lease_dir();
     let (lease, spec) = (dir.path().join("lease"), dir.path().join("policy.yaml"));
     std::fs::write(&spec, PUSHED[1]).expect("the spec is written");
     let first = replica_over(&lease, &spec).await;
@@ -2121,6 +2234,108 @@ async fn a_new_leader_holds_the_lease_of_a_request_that_runs() {
     served.expect("the first controller stops clean");
 }
 
+/// A request in flight keeps its count on its worker through the list of a
+/// controller that starts anew. A gateway counts a request on its worker's
+/// object, by a guard, from the request's placing to its end. The first
+/// controller stops while the request's worker holds its answer. A second
+/// one, started over the same lease file, is told the worker under its
+/// next life, as a registration door of a later term numbers it
+/// ([`tell_life`]): the worker's address stands under another id there.
+/// The gateway's watch takes that run's list and lays the new row's object
+/// in the standing one's place.
+///
+/// The object that then stands for the worker's address is another one,
+/// and it still reads the request in flight. The worker then answers: the
+/// request ends in its answer, and both objects read no request.
+#[tokio::test]
+async fn a_request_in_flight_keeps_its_count_through_a_controller_that_starts_anew() {
+    let dir = lease_dir();
+    let (lease, spec) = (dir.path().join("lease"), dir.path().join("policy.yaml"));
+    std::fs::write(&spec, PUSHED[1]).expect("the spec is written");
+    let first = replica_over(&lease, &spec).await;
+    let addresses = first.addresses();
+    let address = addresses
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = first.readiness();
+    let (store, holder) = (first.store(), first.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = first.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, taken, let_go) = holding_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let (front, behind) = front_address(address).await;
+        let app = gateway_following(front, &url).await;
+        let router = Router::new(&app).await.expect("the HTTP router");
+        let standing = || {
+            let followed = app.worker_registry.get_by_url(&url);
+            followed.expect("the followed worker")
+        };
+
+        // A request runs: its worker holds its answer, and the gateway's
+        // object of that worker counts it.
+        let mut running = Box::pin(generate(&router));
+        let at_its_worker = until("the request at its worker", || {
+            taken.load(Ordering::SeqCst) == 1
+        });
+        let Either::Right(_) = select(running.as_mut(), Box::pin(at_its_worker)).await else {
+            panic!("the worker holds its answer");
+        };
+        let before = standing();
+        assert_eq!(before.load(), 1, "the request the guard counts");
+
+        // The first controller stops, and nobody stands behind the
+        // gateway's address.
+        stop.send(()).expect("the first controller still serves");
+        until("the session's end", || !link(&app).stands()).await;
+
+        // The second controller takes the lease. It is told the worker
+        // under its next life, and then stands behind the gateway's
+        // address.
+        let second = replica_over(&lease, &spec).await;
+        let addresses = second.addresses();
+        let address = addresses
+            .of(Scope::Gateway)
+            .expect("the gateway scope is mounted");
+        let mut readiness = second.readiness();
+        let (store, holder) = (second.store(), second.workers());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let served = second.serve(async {
+            let _ = stopped.await;
+        });
+        let under_it = async {
+            let leads = tokio::time::timeout(WITHIN, readiness.wait_for(State::Leader)).await;
+            assert_eq!(leads, Ok(Some(State::Leader)), "it takes the lease");
+            let stated = (WireModes::default(), Reachability::Any);
+            tell_life(&store, &holder, &url, Role::Single, MODEL, stated, 2);
+            behind.send_replace(address);
+            until("the session with the new run", || link(&app).stands()).await;
+
+            // The gateway's watch lays the new run's row: another object
+            // stands for the worker's address, and it reads the request.
+            let laid = || !Arc::ptr_eq(&standing(), &before);
+            until("the new run's row of the worker", laid).await;
+            let after = standing();
+            assert_eq!(after.load(), 1, "the request in flight");
+
+            // The worker answers: the request ends, and so does its count.
+            let_go.notify_one();
+            assert_eq!(running.await, StatusCode::OK);
+            until("the request's end on its worker", || after.load() == 0).await;
+            assert_eq!(before.load(), 0, "the object that left reads none");
+            stop.send(()).expect("the second controller still serves");
+        };
+        let (served, ()) = tokio::join!(served, under_it);
+        served.expect("the second controller stops clean");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the first controller stops clean");
+}
+
 /// The lines the case's own thread logs, each with the instant of its
 /// write. A controller served on that thread writes there, and so does the
 /// gateway's link keeper.
@@ -2128,11 +2343,27 @@ async fn a_new_leader_holds_the_lease_of_a_request_that_runs() {
 struct Stamped(Arc<std::sync::Mutex<Vec<(Instant, String)>>>);
 
 impl Stamped {
+    /// The first line that `says` holds of, `from` on, with the instant of
+    /// its write.
+    fn line(&self, from: Instant, says: impl Fn(&str) -> bool) -> Option<(Instant, String)> {
+        let lines = self.0.lock().expect("the lines");
+        let held = |(at, line): &&(Instant, String)| *at >= from && says(line);
+        lines.iter().find(held).cloned()
+    }
+
     /// When the first line that holds `words` was written, `from` on.
     fn at(&self, words: &str, from: Instant) -> Option<Instant> {
+        self.line(from, |line| line.contains(words))
+            .map(|(at, _)| at)
+    }
+
+    /// When the last line that holds `words` was written, `from` on and
+    /// ahead of `to`.
+    fn last(&self, words: &str, from: Instant, to: Instant) -> Option<Instant> {
         let lines = self.0.lock().expect("the lines");
-        let held = |(at, line): &&(Instant, String)| *at >= from && line.contains(words);
-        lines.iter().find(held).map(|(at, _)| *at)
+        let held =
+            |(at, line): &&(Instant, String)| *at >= from && *at < to && line.contains(words);
+        lines.iter().rev().find(held).map(|(at, _)| *at)
     }
 }
 
@@ -2157,6 +2388,35 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Stamped {
     }
 }
 
+/// A run that a starved runner kept from a bound of the host's clock says
+/// so: one line, with the run's own event that told the runner. The line
+/// goes to the standard error by its handle: the test harness keeps what a
+/// passing case prints by the print macros, and this line is the only
+/// trace of a run that held no such bound.
+fn excused(case: &str, why: &str) {
+    use std::io::Write as _;
+
+    // Not the print macros: the harness captures those.
+    drop(writeln!(
+        std::io::stderr(),
+        "{case}: a bound is not asserted in this run: {why}"
+    ));
+}
+
+/// The keeper's line that it heard its controller's word to start again:
+/// the watch it held, or the next it opened, lost its place by that word.
+const HEARD: &str = "Lost the controller's worker watch position";
+
+/// The keeper's line that it tries its watch again behind its wait: an open
+/// of the watch failed, or the session under it ended.
+const RETRYING: &str = "Retrying the controller's worker watch";
+
+/// The words of a controller that turns a gateway away because it does not
+/// lead at that instant. A run whose lease renewal lands late leads nobody
+/// from its renew deadline until a renewal lands again, and says so to each
+/// call that reads its fence meanwhile.
+const NOT_LED: [&str; 2] = ["does not lead", "no longer leads"];
+
 /// A controller that starts anew leads a list of workers nobody has proven.
 /// It holds the watch of a gateway that followed the run before, answers no
 /// request until its list is proven, and then tells that watch to start
@@ -2179,6 +2439,21 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Stamped {
 ///
 /// The case holds how soon the watch opens behind the word, and then one
 /// request that the new run's answer places. It shows no dropped answer.
+///
+/// It holds the gateway's own answer too, under the same bound: from the
+/// keeper's line that it heard the word to the watch it opens behind it. A
+/// gateway that slept its wait breaks that span in every run.
+///
+/// A starved runner breaks the first span with no fault of the gateway's,
+/// and the run's own lines tell it. A new run whose lease renewal lands
+/// late leads nobody for a time: it ends the gateway's watch, or refuses
+/// one, in those words. The keeper says that refusal in a line of its own
+/// and waits its wait by right: the watch the new run opens next is the
+/// keeper's next try, however long behind the word. Such a run says so in
+/// one line and holds the gateway's own answer alone. A refusal counts
+/// where no watch opened between it and the word: a watch that the new run
+/// held at its word hears it at once.
+///
 /// It tells each run the worker under a life that the helper states, the
 /// same in both, where a controller's door numbers a life under its
 /// term. So the worker stands under one record id in both runs, as the
@@ -2186,6 +2461,9 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Stamped {
 /// answers ahead of that open too.
 #[tokio::test]
 async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() {
+    const CASE: &str = "a gateway reads a restarted controller's list at once behind its word";
+    // How soon a watch opens behind the word.
+    const AT_ONCE: Duration = Duration::from_millis(2500);
     let lines = Stamped::default();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
@@ -2197,7 +2475,7 @@ async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() 
     let _kept = tracing::subscriber::set_default(subscriber);
     let began = Instant::now();
 
-    let dir = tempfile::tempdir().expect("a temp dir");
+    let dir = lease_dir();
     let (lease, spec) = (dir.path().join("lease"), dir.path().join("policy.yaml"));
     std::fs::write(&spec, PUSHED[1]).expect("the spec is written");
     let first = replica_over(&lease, &spec).await;
@@ -2268,13 +2546,49 @@ async fn a_gateway_reads_a_restarted_controllers_list_at_once_behind_its_word() 
             let said = || word().is_some();
             until("the new run's word that its list is proven", said).await;
             let told = word().expect("the word's line");
-            let open = || lines.at("watch opened", told);
-            let opened = || open().is_some();
-            until("the watch the new run opens behind its word", opened).await;
-            let span = open().expect("the open's line").duration_since(told);
+            // The gateway hears the word on the watch it holds, or on the
+            // next it opens, and opens one more at once behind it.
+            let hears = || lines.at(HEARD, told);
+            until("the keeper's line that it heard the word", || {
+                hears().is_some()
+            })
+            .await;
+            let heard = hears().expect("the keeper's line");
+            let answer = || lines.at("watch opened", heard);
+            until("the watch the gateway opens behind the word", || {
+                answer().is_some()
+            })
+            .await;
+            let answered = answer().expect("the open's line").duration_since(heard);
+            let opened = lines.at("watch opened", told).expect("the open's line");
+            let span = opened.duration_since(told);
+            // The new run's own refusal behind the last watch it opened
+            // ahead of its word, up to that open: the keeper's line that
+            // it tries its watch again because the run did not lead. The
+            // gateway then held no watch at the word. The watch that
+            // opened is the keeper's next try behind its wait, and the
+            // span holds that wait.
+            let refusal = |line: &str| {
+                line.contains(RETRYING) && NOT_LED.iter().any(|words| line.contains(words))
+            };
+            let held = lines.last("watch opened", stood, told).unwrap_or(stood);
+            let refused = lines.line(held, refusal).filter(|(at, _)| *at <= opened);
+            match refused {
+                Some((_, line)) if span >= AT_ONCE => excused(
+                    CASE,
+                    &format!(
+                        "the new run opened a watch {span:?} behind its word, behind the keeper's wait: it did not lead when the gateway's watch came ({}); the gateway opened its watch {answered:?} behind the word it heard",
+                        line.trim()
+                    ),
+                ),
+                _ => assert!(
+                    span < AT_ONCE,
+                    "the watch opens again at once behind the word: {span:?}"
+                ),
+            }
             assert!(
-                span < Duration::from_millis(2500),
-                "the watch opens again at once behind the word: {span:?}"
+                answered < AT_ONCE,
+                "the gateway opens its watch again at once behind the word it heard: {answered:?}"
             );
             the_controller_places(&app).await;
             stop.send(()).expect("the second run still serves");
@@ -2569,8 +2883,9 @@ async fn a_transcription_whose_audio_is_held_goes_where_the_controller_decides()
 /// hand: checked over the table of the same settings with no address, and
 /// handed to the registry's own door for a push
 /// ([`PolicyRegistry::put_pushed`]) under the engine's next number. The
-/// keeper dials and waits, so every ask of the controller finds no answer
-/// and the gateway's own engine decides the request.
+/// keeper dials and waits, so every ask of the controller finds no answer.
+/// The gateway's own engine then decides a request of no held band, and a
+/// request of a held band waits its whole wait for a turn nobody tells.
 pub(crate) async fn gateway_no_controller_answers(
     settings: RouterConfig,
     spec: PolicySpec,
@@ -2665,18 +2980,18 @@ async fn a_request_no_controller_answers_waits_though_its_line_has_room() {
     assert_eq!(reached, 0, "a held request is sent nowhere");
 }
 
-/// An entry of an admission's `bands` gives its band its own longest wait
+/// A queue of an admission's scheduler gives its band its own longest wait
 /// under a controller's address too. The spec holds every band up to zero
-/// for a minute, and its entry gives the band -100 three tenths of a
+/// for a minute, and its queue gives the band -100 three tenths of a
 /// second ([`banded_spec`]). No controller answers, so a request of the
 /// class `bulk`, that band, takes a ticket of the gateway's own. It waits
-/// the entry's time in its route and is answered 429 under the wait's own
+/// the queue's time in its route and is answered 429 under the wait's own
 /// code, with the admission's hint. A request of no class, the band zero,
-/// still waits a second later: no entry names its band. No byte of either
+/// still waits a second later: its queue waits a minute. No byte of either
 /// reaches the worker.
 #[tokio::test]
 async fn a_request_no_controller_answers_waits_its_bands_own_wait() {
-    let spec = banded_spec(serde_json::json!({ "queue_timeout_ms": 300 }));
+    let spec = banded_spec(serde_json::json!({ "timeout_ms": 300 }));
     let app = gateway_no_controller_answers(RouterConfig::default(), spec).await;
     let (url, sent) = counting_worker().await;
     hold_here(&app, &url);
@@ -2695,9 +3010,9 @@ async fn a_request_no_controller_answers_waits_its_bands_own_wait() {
     assert_eq!(reached, 0, "a held request is sent nowhere");
 }
 
-/// An entry of an admission's `bands` gives its band its own cap under a
+/// A queue of an admission's scheduler gives its band its own cap under a
 /// controller's address too. The spec keeps two tickets for a minute, and
-/// its entry gives the band -100 one ([`banded_spec`]). No controller
+/// its queue gives the band -100 one ([`banded_spec`]). No controller
 /// answers, so each request takes a ticket of the gateway's own. The first
 /// request of the class `bulk` waits. The next one of that class is
 /// refused: its route answers 429 under the full hold's own code, with the
@@ -2705,7 +3020,7 @@ async fn a_request_no_controller_answers_waits_its_bands_own_wait() {
 /// ticket and waits. No byte of the three reaches the worker.
 #[tokio::test]
 async fn a_request_no_controller_answers_is_refused_at_its_bands_own_cap() {
-    let spec = banded_spec(serde_json::json!({ "queue_size": 1 }));
+    let spec = banded_spec(serde_json::json!({ "size": 1 }));
     let app = gateway_no_controller_answers(RouterConfig::default(), spec).await;
     let (url, sent) = counting_worker().await;
     hold_here(&app, &url);
@@ -2719,7 +3034,7 @@ async fn a_request_no_controller_answers_is_refused_at_its_bands_own_cap() {
     let full = (limit, placement::HOLD_FULL_CODE, Some("3"));
     assert_eq!(placement::hold::read(&refusal), full);
     let other = tokio::time::timeout(HELD, generate(&router)).await;
-    assert!(other.is_err(), "a band that no entry names takes a ticket");
+    assert!(other.is_err(), "a band of another queue takes a ticket");
     let reached = sent.load(Ordering::SeqCst);
     assert_eq!(reached, 0, "a held request is sent nowhere");
 }
@@ -2761,16 +3076,16 @@ async fn a_request_no_controller_answers_is_cut_to_its_tenants_highest_band() {
 
 /// A request its controller holds waits its band's own longest wait. The
 /// controller's spec holds every band up to zero for a minute, and its
-/// entry of `bands` gives the band -100 one second ([`banded_spec`]). The
+/// queue of the band -100 gives it one second ([`banded_spec`]). The
 /// gateway takes that spec. A placement ahead keeps the worker's one send,
 /// so a request of the class `bulk` takes a ticket and waits on it: the
 /// controller's, or one of the gateway's own where the controller's
-/// answer came late. Either states the entry's time. At that time the
+/// answer came late. Either states the queue's time. At that time the
 /// request's route answers 429 under the wait's own code, with the
 /// admission's hint, and no byte of it reaches the worker.
 #[tokio::test]
 async fn a_request_its_controller_holds_waits_its_bands_own_wait() {
-    let spec = banded_spec(serde_json::json!({ "queue_timeout_ms": 1_000 }));
+    let spec = banded_spec(serde_json::json!({ "timeout_ms": 1_000 }));
     let pushed = spec.digest().expect("the spec's digest");
     // The file's reader takes JSON as it takes YAML.
     let written = serde_json::to_vec(&spec).expect("the spec's text");
@@ -3069,20 +3384,21 @@ async fn a_request_its_controller_holds_waits_where_this_gateways_spec_holds_not
 }
 
 /// [`holding_spec`] behind a load limit of two sends a worker, at a `share` of
-/// one half: a host that reads the share may use half of that room, one
-/// send.
-fn holding_spec_at_half_a_share() -> PolicySpec {
+/// one quarter: a host that reads the share places one request there, and
+/// holds the second, since one request beside it is over a quarter of that
+/// room. At a half it would place both, its half and one request more.
+fn holding_spec_at_a_quarter_share() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
-    batch["load_limits"][0]["capacity"] = 2.into();
-    batch["share"] = 0.5.into();
+    batch["load_limits"][0]["capacity_per_worker"] = 2.into();
+    batch["share"] = 0.25.into();
     serde_json::from_value(text).expect("a policy spec")
 }
 
 /// A controller judges an admission's load limit at the whole `share`, whatever
 /// its spec states: it keeps one room for every gateway. Its spec holds a
-/// request behind two sends on a worker at a `share` of one half
-/// ([`holding_spec_at_half_a_share`]), and the gateway takes that spec. A
+/// request behind two sends on a worker at a `share` of one quarter
+/// ([`holding_spec_at_a_quarter_share`]), and the gateway takes that spec. A
 /// host that reads the share holds a request behind one send there. The
 /// controller places two requests and holds both leases at once: each
 /// placement keeps its send. The next request is answered the
@@ -3096,7 +3412,7 @@ fn holding_spec_at_half_a_share() -> PolicySpec {
 /// on the controller's file together.
 #[tokio::test]
 async fn a_controller_fills_a_lines_whole_room_at_a_share_under_one() {
-    let spec = holding_spec_at_half_a_share();
+    let spec = holding_spec_at_a_quarter_share();
     let pushed = spec.digest().expect("the spec's digest");
     let file = tempfile::NamedTempFile::new().expect("a spec file");
     let written = serde_json::to_vec(&spec).expect("the spec's text");
@@ -3160,23 +3476,31 @@ async fn a_controller_fills_a_lines_whole_room_at_a_share_under_one() {
     served.expect("the controller stops clean");
 }
 
-/// [`holding_spec`] behind a load limit of two sends a worker, whose entry
-/// of `bands` for the band zero reserves half of it: the band -100 reads
-/// one of the two sends. The entry is laid into the spec's text and the
-/// text is read back, so a build that does not know the word refuses the
-/// spec here.
+/// [`holding_spec`] behind a load limit of two sends a worker, whose queue
+/// of the band zero alone reserves half of it: the band -100 reads one of
+/// the two sends. The bands under zero wait in a queue of their own, on
+/// the same ticket and for the same minute. The queues are laid into the
+/// spec's text and the text is read back, so a build that does not know
+/// the word refuses the spec here.
 fn reserving_spec() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
-    batch["load_limits"][0]["capacity"] = 2.into();
-    let entry = serde_json::json!({ "priority": { "min": 0, "max": 0 }, "reserved_share": 0.5 });
-    batch["bands"] = serde_json::json!([entry]);
+    batch["load_limits"][0]["capacity_per_worker"] = 2.into();
+    let under = serde_json::json!({ "priority": { "max": -1 }, "size": 1, "timeout_ms": 60_000 });
+    let own = serde_json::json!({
+        "priority": { "min": 0, "max": 0 },
+        "size": 1,
+        "timeout_ms": 60_000,
+        "reserved_share": 0.5,
+    });
+    batch["scheduler"]["size"] = 1.into();
+    batch["scheduler"]["queues"] = serde_json::json!([under, own]);
     serde_json::from_value(text).expect("a spec with a reserve")
 }
 
-/// A controller keeps an entry's reserve from the bands under the entry.
-/// Its spec holds a request behind two sends on a worker, and its entry of
-/// `bands` for the band zero reserves half of that load limit
+/// A controller keeps a queue's reserve from the bands under the queue.
+/// Its spec holds a request behind two sends on a worker, and its queue of
+/// the band zero alone reserves half of that load limit
 /// ([`reserving_spec`]). The gateway takes that spec. A placement of the
 /// band -100 keeps one send, so a request of the class `bulk` takes a
 /// ticket and waits on it, with one of the worker's two sends free. A
@@ -3218,7 +3542,7 @@ async fn a_controller_keeps_a_bands_reserve_from_the_bands_under_it() {
 /// whole fleet's held requests.
 fn fleet_spec() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(2_000, false)).expect("the spec's text");
-    let size = &mut text["admissions"]["batch"]["queue_size"];
+    let size = &mut text["admissions"]["batch"]["scheduler"]["queues"][0]["size"];
     assert_eq!(*size, 1, "the queue the helper writes");
     *size = 512.into();
     serde_json::from_value(text).expect("a policy spec")
@@ -3350,7 +3674,7 @@ async fn a_fleets_queue_over_each_gateways_bound_holds_no_request_of_a_higher_ba
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
 )]
-async fn front_that_ends(behind: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
+pub(crate) async fn front_that_ends(behind: SocketAddr) -> (SocketAddr, watch::Sender<bool>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a loopback port");
@@ -3374,6 +3698,25 @@ async fn front_that_ends(behind: SocketAddr) -> (SocketAddr, watch::Sender<bool>
         }
     });
     (address, end)
+}
+
+/// A link keeper that says `Hello` to the controller at `address` under
+/// `name`, as the start of the gateway of that name would once its process
+/// started again. A keeper is the part of a gateway that says its `Hello`.
+/// This one holds nothing, and its `Hello` says so. It is answered once its
+/// session stands: the controller's welcome counts no restored lease.
+pub(crate) async fn keeper_under(address: SocketAddr, name: String) -> LinkKeeper {
+    let under_its_name = WorkerFollowerSettings::of(address.to_string(), None, name);
+    let registry = Arc::new(WorkerRegistry::new());
+    let again = LinkKeeper::start(
+        under_its_name,
+        Arc::new(MemoryStore::new()),
+        Arc::new(Objects::new(registry)),
+        || {},
+    );
+    until("the session under the name", || again.link().stands()).await;
+    assert_eq!(again.link().welcome().leases_restored, 0);
+    again
 }
 
 /// A gateway that starts again under its name gives its controller's load
@@ -3441,10 +3784,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_send_it_left() 
         let at_the_worker = || taken.load(Ordering::SeqCst);
         // The id of the one lease on the controller's file, once that
         // lease stands dispatched.
-        let dispatched = |rows: &[LeaseRow]| match rows {
-            [row] if row.dispatched => row.lease.as_ref().map(|lease| lease.id),
-            _ => None,
-        };
+        let dispatched = dispatched_whole(1);
 
         // The process before: its request runs on the worker, and the
         // controller holds the request's lease, dispatched.
@@ -3458,7 +3798,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_send_it_left() 
         let Either::Right(_) = select(running.as_mut(), Box::pin(sent)).await else {
             panic!("the worker holds its answer");
         };
-        let left = leases_the_controller_holds(control, "the running lease", dispatched).await;
+        let left = leases_the_controller_holds(control, "the running lease", &dispatched).await;
 
         // Another gateway's request waits behind that send. Under port 0
         // that gateway states a name of its own.
@@ -3480,19 +3820,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_send_it_left() 
         // The first gateway goes with no word. Inside the grace period a
         // keeper says `Hello` under its name, and holds nothing.
         end.send_replace(true);
-        let under_its_name = WorkerFollowerSettings::of(address.to_string(), None, name);
-        let registry = Arc::new(WorkerRegistry::new());
-        let again = LinkKeeper::start(
-            under_its_name,
-            Arc::new(MemoryStore::new()),
-            Arc::new(Objects::new(registry)),
-            || {},
-        );
-        until("the session under the first one's name", || {
-            again.link().stands()
-        })
-        .await;
-        assert_eq!(again.link().welcome().leases_restored, 0);
+        let again = keeper_under(address, name).await;
 
         // The controller released the lease that the process before left,
         // and its send ended there: the request that waited is told its
@@ -3504,7 +3832,7 @@ async fn a_gateway_that_starts_again_gives_a_load_limit_back_the_send_it_left() 
         let Either::Right(_) = select(held.as_mut(), Box::pin(passed)).await else {
             panic!("the worker holds this answer too");
         };
-        let later = leases_the_controller_holds(control, "the later lease", dispatched).await;
+        let later = leases_the_controller_holds(control, "the later lease", &dispatched).await;
         assert_ne!(later, left, "the lease of the process before is gone");
 
         // The worker answers both.
@@ -3659,6 +3987,18 @@ impl Apart {
     /// Serves a controller on a thread of its own over the spec `written`,
     /// and waits until it leads.
     pub(crate) async fn serving(written: Vec<u8>) -> Self {
+        Self::serving_behind(written, |_| {}).await
+    }
+
+    /// [`Self::serving`] for a controller whose list of workers is proven
+    /// from its first lead ([`proven_from_its_first_lead`]).
+    pub(crate) async fn serving_proven(written: Vec<u8>) -> Self {
+        Self::serving_behind(written, proven_from_its_first_lead).await
+    }
+
+    /// [`Self::serving`] behind `ahead`, which is handed the controller
+    /// once it is bound, before it serves.
+    async fn serving_behind(written: Vec<u8>, ahead: fn(&Controller)) -> Self {
         let spec = tempfile::NamedTempFile::new().expect("a spec file");
         std::fs::write(spec.path(), written).expect("the spec is written");
         let path = spec.path().to_owned();
@@ -3674,6 +4014,7 @@ impl Apart {
                 let mut controller = Controller::bind(controller_config())
                     .await
                     .expect("the controller binds");
+                ahead(&controller);
                 controller
                     .identity_as_told("gateway")
                     .expect("a listener of the configuration");
@@ -3751,9 +4092,9 @@ impl Apart {
 /// gateway's own engine places, is answered by its worker.
 #[tokio::test]
 async fn a_controller_that_answers_nothing_holds_no_request_past_the_gateways_room() {
-    let mut spec = holding_spec(60_000, false);
-    let batch = spec.admissions.get_mut("batch");
-    batch.expect("the spec's admission").queue_size = Some(8);
+    let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
+    text["admissions"]["batch"]["scheduler"]["queues"][0]["size"] = 8.into();
+    let spec: PolicySpec = serde_json::from_value(text).expect("a spec of eight tickets");
     let pushed = spec.digest().expect("the spec's digest");
     let written = serde_json::to_vec(&spec).expect("the spec's text");
     let apart = Apart::serving(written).await;
@@ -3807,13 +4148,17 @@ async fn a_controller_that_answers_nothing_holds_no_request_past_the_gateways_ro
 ///
 /// The request is not polled while the worker leaves, so it meets its turn
 /// behind the gateway's own removal.
+///
+/// The controller's list is proven from its first lead
+/// ([`proven_from_its_first_lead`]). Under an unproven list a pool left
+/// with no worker is answered `Busy`, and its tickets keep waiting.
 #[tokio::test]
 async fn a_streamed_request_that_waited_is_answered_where_it_misses() {
     let spec = holding_spec(60_000, false);
     let pushed = spec.digest().expect("the spec's digest");
     // The file's reader takes JSON as it takes YAML.
     let written = serde_json::to_vec(&spec).expect("the spec's text");
-    let apart = Apart::serving(written).await;
+    let apart = Apart::serving_proven(written).await;
     let (store, holder) = (&apart.store, &apart.holder);
     let (url, sent) = counting_worker().await;
     tell(store, holder, &url, Role::Single, MODEL);
@@ -3856,10 +4201,10 @@ async fn a_streamed_request_that_waited_is_answered_where_it_misses() {
 const HOLDS_BY_A_REPORT: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "view":{"max_report_age_ms":15000},
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
-    "admissions":{"batch":{"enabled":true,"mode":"enforce","priority":{"max":0},
-        "load_limits":[{"used":{"load.queued":1,"sent.requests":1},"capacity":4}],
-        "queue_timeout_ms":300,"queue_size":1,
-        "retry_after_s":{"min":3,"max":3}}},
+    "admissions":{"batch":{
+        "load_limits":[{"used":{"load.queued":1,"sent.requests":1},"capacity_per_worker":4}],
+        "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+            "queues":[{"priority":{"max":0},"size":1,"timeout_ms":300}]}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
 
 /// With no answer of its controller, a gateway places no request of a
@@ -3924,7 +4269,9 @@ async fn a_held_request_no_controller_answers_waits_its_whole_wait() {
 /// asked. A shed is no decline of an unbound request, which answers 501. A
 /// request whose answer came behind the wait is decided here and answered
 /// by that worker, so the case asks until one is shed, and every 200 is one
-/// request at the worker.
+/// request at the worker. The controller's list is proven from its first
+/// lead ([`proven_from_its_first_lead`]): under an unproven list it would
+/// answer `Busy`, and shed nothing for want of a worker.
 #[tokio::test]
 async fn a_controllers_shed_is_the_requests_answer() {
     let file = tempfile::NamedTempFile::new().expect("a spec file");
@@ -3932,6 +4279,7 @@ async fn a_controllers_shed_is_the_requests_answer() {
     let mut controller = Controller::bind(controller_config())
         .await
         .expect("the controller binds");
+    proven_from_its_first_lead(&controller);
     controller
         .identity_as_told("gateway")
         .expect("a listener of the configuration");
@@ -5618,6 +5966,98 @@ pub(crate) fn limits_refusal((status, code, hint): Refusal) {
     let secs = hint.expect("a hint").parse::<u16>();
     let secs = secs.expect("whole seconds");
     assert!((1..=60).contains(&secs), "{secs}");
+}
+
+/// The sides of a pair's first decision, as a controller's page names
+/// them.
+pub(crate) const SIDES: [&str; 2] = ["prefill", "decode"];
+
+/// A spec, in a spec's words, whose one pair binding names a shadow on
+/// each side: `twin`, a twin of its live profile `live`. Where `canary`
+/// gives a canary's rule, the binding names a canary by it too: its
+/// profile `next` takes each side of the pairs that rule names, and each
+/// side's shadow is asked beside every pair the canary does not decide.
+/// Each profile takes its workers in turn. The binding is under the plan
+/// `pd-pair`, or under `epd` where `epd` says so: its encode side then
+/// runs the live profile.
+pub(crate) fn shadowed_pair(epd: bool, canary: Option<serde_json::Value>) -> serde_json::Value {
+    let in_turn = || serde_json::json!({ "filter": ["healthy"], "pick": "round-robin" });
+    let on_each_side = |profile: &str| serde_json::json!({ "prefill": profile, "decode": profile });
+    let mut profiles = serde_json::json!({ "live": in_turn(), "twin": in_turn() });
+    let mut binding = serde_json::json!({
+        "match": { "model": "*" },
+        "plan": if epd { "epd" } else { "pd-pair" },
+        "profiles": on_each_side("live"),
+        "shadow": on_each_side("twin"),
+    });
+    if epd {
+        binding["profiles"]["encode"] = "live".into();
+    }
+    if let Some(rule) = canary {
+        profiles["next"] = in_turn();
+        binding["canary"] = rule;
+        binding["canary"]["profiles"] = on_each_side("next");
+    }
+    serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": profiles,
+        "bindings": [binding],
+    })
+}
+
+/// What `page`, a read of a controller's admin page, tells of the series
+/// family `family`: the sum of the family's rows that hold every label of
+/// `labels`.
+pub(crate) fn counted_in(page: &str, family: &str, labels: &[&str]) -> u64 {
+    let held = |row: &&str| labels.iter().all(|label| row.contains(*label));
+    let rows = page
+        .lines()
+        .filter(|row| row.starts_with(family))
+        .filter(held);
+    let count = |row: &str| -> u64 {
+        let count = row.rsplit(' ').next().and_then(|count| count.parse().ok());
+        count.expect("a series row ends in its count")
+    };
+    rows.map(count).sum()
+}
+
+/// The shadow decisions `page` tells of the first binding's `single` side
+/// ([`side_shadows_in`]).
+pub(crate) fn shadows_in(page: &str, kind: Option<&str>) -> u64 {
+    side_shadows_in(page, "single", kind)
+}
+
+/// The shadow decisions `page` tells of the first binding's side `side`
+/// ([`counted_in`]): under `kind` where one is named, and else under every
+/// kind.
+pub(crate) fn side_shadows_in(page: &str, side: &str, kind: Option<&str>) -> u64 {
+    let side = format!(r#"side="{side}""#);
+    let kind = kind.map(|kind| format!(r#"kind="{kind}""#));
+    let mut labels = vec![r#"binding="0""#, side.as_str()];
+    labels.extend(kind.as_deref());
+    counted_in(page, "smg_policy_shadow_decisions_total{", &labels)
+}
+
+/// Holds what `page` tells of each side's shadow of a pair: one decision
+/// for each pair the controller decided, `least` at the least and `asked`
+/// at the most, and none that picked another worker or made another
+/// outcome.
+pub(crate) fn each_side_is_shadowed(page: &str, least: u64, asked: u64) {
+    for side in SIDES {
+        let all = side_shadows_in(page, side, None);
+        assert!(
+            (least..=asked).contains(&all),
+            "one {side} shadow for each pair its controller decides: {all} of {asked} asked"
+        );
+        let apart = ["other-target", "other-outcome"];
+        let apart = apart.map(|kind| side_shadows_in(page, side, Some(kind)));
+        assert_eq!(
+            apart,
+            [0, 0],
+            "the {side} twin picks its live side's worker"
+        );
+    }
 }
 
 /// A controller that holds `spec`, bound and not served yet, with the

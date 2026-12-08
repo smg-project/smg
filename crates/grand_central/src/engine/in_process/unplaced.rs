@@ -11,8 +11,8 @@ use std::num::NonZeroU16;
 use super::request::Ticket;
 use crate::engine::{
     decision::{
-        PairSide, ShedReason, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT, BINDING,
-        PROFILE_OVERRIDE, TARGET_WORKER,
+        PairSide, ShedReason, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT, ADMISSION_PREEMPTED,
+        BINDING, PROFILE_OVERRIDE, TARGET_WORKER,
     },
     decision_engine::DecisionRefused,
 };
@@ -103,10 +103,10 @@ pub enum Unplaced {
         /// the crate: [`BINDING`], [`PROFILE_OVERRIDE`] for a named
         /// profile its binding cannot take, and [`TARGET_WORKER`], under
         /// which a shed is a decline whatever its reason: one method
-        /// reads the three ([`Unplaced::declined`]). Three names are read
+        /// reads the three ([`Unplaced::declined`]). Four names are read
         /// as a type instead ([`Unplaced::refusal`]): a limit's refusal,
-        /// a full hold's and a closed step's. A caller's refusal line can
-        /// name it.
+        /// a full hold's, a closed step's, and that of a request an
+        /// arrival put out. A caller's refusal line can name it.
         emptied_by: &'static str,
         /// The seconds after which a retry may find room: a caller's
         /// retry hint. Under the name `admission-limit` the engine
@@ -227,7 +227,7 @@ pub enum Refusal {
         /// as a hint of zero under this name.
         retry_after: Option<NonZeroU16>,
     },
-    /// An admission of the spec in force holds its `queue_size` tickets,
+    /// An admission of the spec in force holds as many tickets as its cap,
     /// and the request would have taken one: the engine shed it under
     /// [`ADMISSION`]. A caller answers that the hold is full.
     Full {
@@ -243,6 +243,18 @@ pub enum Refusal {
     Closed {
         /// The seconds after which a retry may find the step open again:
         /// a caller's retry hint, and `None` where the engine stated none.
+        retry_after: Option<NonZeroU16>,
+    },
+    /// An arrival put the request out, ahead of the first byte of its
+    /// answer: a queue of its admission's scheduler gives the arrival's
+    /// band that right (`can_preempt`). The request was placed, and its
+    /// host hears this where it waits for it
+    /// ([`Preemptible::preempted`](super::put_out::Preemptible::preempted)):
+    /// the wait ends with a shed under [`ADMISSION_PREEMPTED`]. A caller
+    /// answers that the request was preempted.
+    Preempted {
+        /// The seconds after which a retry may find room: a caller's retry
+        /// hint, one second.
         retry_after: Option<NonZeroU16>,
     },
 }
@@ -273,7 +285,8 @@ pub enum Declined {
 
 impl Unplaced {
     /// The engine's typed word of this refusal, where the name the request
-    /// was shed under has one: a limit's, a full hold's or a closed step's.
+    /// was shed under has one: a limit's, a full hold's, a closed step's,
+    /// or that of a request an arrival put out.
     /// The name alone decides: a shed for the same reason under another
     /// name answers `None`, as every other answer does, and its caller
     /// answers by the reason.
@@ -292,6 +305,7 @@ impl Unplaced {
             ADMISSION_LIMIT => Some(Refusal::Limit { retry_after }),
             ADMISSION => Some(Refusal::Full { retry_after }),
             ADMISSION_CLOSED => Some(Refusal::Closed { retry_after }),
+            ADMISSION_PREEMPTED => Some(Refusal::Preempted { retry_after }),
             _ => None,
         }
     }

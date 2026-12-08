@@ -674,7 +674,8 @@ fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
 /// ([`Engine::match_requests`]). A range's bound left out stands at the end
 /// of its numbers. A field this build does not hold is noted by its path
 /// and asks nothing: the tenant and the band under a host that states
-/// neither, and the estimate under a host that takes none.
+/// neither, and the estimate under a host that takes none of a request of
+/// the binding's plan ([`Stated::estimates_under`]).
 fn check_matcher(
     b: &BindingSpec,
     cx: &BindingContext<'_>,
@@ -722,9 +723,11 @@ fn check_matcher(
         check_bounds(uncached, &at.sub("uncached_tokens"))?;
         // The engine's own placing calls take the estimate, of a request
         // over any lists, and their catalog says so
-        // (`StageRegistry::asking_by_placing_calls`). Under any other host
-        // no request states one: the field is refused under every plan.
-        if cx.stated.estimates {
+        // (`StageRegistry::asking_by_placing_calls`). A host whose requests
+        // are made of frames takes it of a single request's frame alone.
+        // Under any other host no request states one: the field is
+        // refused under every plan.
+        if cx.stated.estimates_under(b.plan.unwrap_or_default()) {
             let least = uncached.min.unwrap_or(0);
             asked.uncached = Some((least, uncached.max.unwrap_or(u32::MAX)));
         } else {
@@ -803,6 +806,11 @@ struct Stated {
     /// placing calls take themselves
     /// (`StageRegistry::estimating_uncached_tokens`).
     estimates: bool,
+    /// Whether the host's requests are made of frames
+    /// ([`StageRegistry::states_places_by_frames`]). Such a host takes the
+    /// estimate where it decides a frame, and of a single request's frame
+    /// alone ([`Self::estimates_under`]).
+    by_frames: bool,
 }
 
 impl Stated {
@@ -812,7 +820,17 @@ impl Stated {
             tenants: catalog.states_tenants(),
             priorities: catalog.states_priorities(),
             estimates: catalog.estimates_uncached_tokens(),
+            by_frames: catalog.states_places_by_frames(),
         }
+    }
+
+    /// Whether the host takes the estimate of a request that a binding of
+    /// `plan` takes. The placing calls take it of a request over any
+    /// lists. A host whose requests are made of frames takes it of a
+    /// single request alone: no pair's frame and no encode request's is
+    /// estimated where it is decided.
+    fn estimates_under(self, plan: PlanName) -> bool {
+        self.estimates && (!self.by_frames || plan == PlanName::Single)
     }
 }
 
@@ -887,9 +905,18 @@ fn matches_requests(bindings: &[BindingSpec], stated: Stated) -> bool {
         let m = &binding.matcher;
         let tenant = stated.tenants && m.tenant.is_some();
         let priority = stated.priorities && m.priority.is_some();
-        let estimate = stated.estimates && m.uncached_tokens.is_some();
+        let estimate = matches_estimate(binding, stated);
         m.prompt_tokens.is_some() || m.header.is_some() || tenant || priority || estimate
     })
+}
+
+/// Whether `binding` matches by a request's estimated uncached tokens
+/// (`match.uncached_tokens`), under a host that states the estimate for the
+/// binding's plan ([`Stated::estimates_under`]): the one fact of
+/// [`matches_requests`] that a request's decision takes for itself.
+fn matches_estimate(binding: &BindingSpec, stated: Stated) -> bool {
+    let plan = binding.plan.unwrap_or_default();
+    stated.estimates_under(plan) && binding.matcher.uncached_tokens.is_some()
 }
 
 /// What this build lacks beside a binding that matches by a fact of the
@@ -915,9 +942,9 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// document that matches by a fact of the request, as a refusal prints it
 /// behind the field's path ([`note_beside_request_match`]), with the words
 /// of an overload block that differs ([`check_pairs_alike`]). Each names
-/// the plan the binding states. A canary has a word under the `epd` plan
-/// alone: a binding of the `pd-pair` plan takes one. A routing key has
-/// none: a binding of either plan takes one under a host that keys a
+/// the plan the binding states. A canary has none: a binding of either
+/// plan takes one, under a host that takes a pair's canary. A routing key
+/// has none: a binding of either plan takes one under a host that keys a
 /// request by the request's own binding. A shadow has none: a binding of
 /// either plan names one by side, and a side's shadow has the two words
 /// of what its profile may not read. A profile a request names has none:
@@ -931,7 +958,6 @@ struct UnderAPlan {
     ring_rule: &'static str,
     shadow_holders: &'static str,
     shadow_ring: &'static str,
-    canary: Option<&'static str>,
     overload: &'static str,
 }
 
@@ -942,7 +968,6 @@ impl UnderAPlan {
         ring_rule: "a pair's side whose profile reads a hash ring by another rule than its other side's in a document that matches by a fact of the request",
         shadow_holders: "a pair's side whose shadow reads who holds a prompt in a document that matches by a fact of the request",
         shadow_ring: "a pair's side whose shadow reads a hash ring in a document that matches by a fact of the request",
-        canary: None,
         overload: "an overload block chosen by a fact of the request under the pd-pair plan",
     };
     const EPD: Self = Self {
@@ -951,7 +976,6 @@ impl UnderAPlan {
         ring_rule: "a side of the epd plan whose profile reads a hash ring by another rule than another side's in a document that matches by a fact of the request",
         shadow_holders: "a side of the epd plan whose shadow reads who holds a prompt in a document that matches by a fact of the request",
         shadow_ring: "a side of the epd plan whose shadow reads a hash ring in a document that matches by a fact of the request",
-        canary: Some("a canary on a binding of the epd plan in a document that matches by a fact of the request"),
         overload: "an overload block chosen by a fact of the request under the epd plan",
     };
 
@@ -1011,11 +1035,18 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// does not say it the key stays refused, by its own path: the check of
 /// one key reads the bindings' rules, and counts on that refusal.
 ///
-/// A target source in a key that is taken stays refused, by the source's
-/// own path, on every binding of the document. The number a request names
-/// its worker by is read of the model alone, ahead of the request's facts.
-/// Under a model whose first binding asks a fact it would not be read,
-/// and the request would be placed as one that names no worker.
+/// A target source in a key that is taken is taken with it. The number a
+/// request names its worker by is read off the key of the binding that
+/// takes the request, and off no other binding: under a model whose first
+/// binding asks a fact, the engine finds that binding by the request
+/// ahead of its count. Where the key is refused, the source is noted
+/// behind it, by its own path. In a document a binding of which matches
+/// by a request's estimated uncached tokens ([`matches_estimate`]) that
+/// binding is the one the request's whole prompt finds: the number is
+/// read ahead of the call's one estimate, and a request that carries it
+/// takes none. A source that the estimate could choose where the whole
+/// prompt finds another binding stays refused, by its own path and in
+/// words of its own ([`check_estimated_targets`]).
 ///
 /// The shadow of a binding of one profile is taken: the engine asks it of
 /// a request behind the decision that finds the request's binding. One
@@ -1053,12 +1084,10 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// taken on a binding of either plan: the document held for a name
 /// writes it on that one binding's two sides, and the bindings one
 /// model's requests can take may name a decode profile each. Beside a
-/// pair's canary it is taken too: the document held for a name writes no
-/// canary on its binding, so no canary draws a request that names another
-/// profile, and those bindings may name a decode profile each there too
-/// ([`check_pairs_alike`]). A binding of the `epd` plan shares a
-/// request with no binding that names a canary: an `epd` binding's own
-/// is refused, below.
+/// canary it is taken too, under either plan: the document held for a
+/// name writes no canary on its binding, so no canary draws a request
+/// that names another profile, and those bindings may name a decode
+/// profile each there too ([`check_pairs_alike`]).
 ///
 /// A routing key is taken on a binding of either plan too, under a host
 /// that keys by the request's binding. Each of a pair's calls reads the
@@ -1084,16 +1113,16 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// fact: the host's word is said of each request, a pair's and an encode
 /// request's too.
 ///
-/// A canary is taken on a `pd-pair` binding. The pair's first decision
-/// asks the canary of the request's own binding, and a decode decided
-/// again follows what the pair says. Its own request may find another
-/// binding than that first decision did: the pair then runs the decode
-/// profile of that binding's canary, and its own where it names none
-/// ([`check_pairs_alike`]). An `epd` binding's canary stands refused, by
-/// the canary's path and in words that name its plan: no encode
-/// request's pair is decided under one beside such a match yet. Under a
-/// host that takes no pair's canary the canary's own check refuses it
-/// first ([`canary_lacks`]).
+/// A canary is taken on a binding of either plan. The pair's first
+/// decision asks the canary of the request's own binding, and a decode
+/// decided again follows what the pair says. Its own request may find
+/// another binding than that first decision did: the pair then runs the
+/// decode profile of that binding's canary, and its own where it names
+/// none ([`check_pairs_alike`]). An `epd` binding's canary is its pair's:
+/// an encode request's pass decides its pair by the pair's own decision,
+/// and asks the canary of the request's own binding for the profile of
+/// its encode side too. Under a host that takes no pair's canary the
+/// canary's own check refuses it ([`canary_lacks`]).
 fn note_beside_request_match(
     b: &BindingSpec,
     cx: &BindingContext<'_>,
@@ -1130,11 +1159,10 @@ fn note_beside_request_match(
             deferred.note(at.field(field), what);
         }
     }
-    // A key names no target beside its sources. Where the key itself is
-    // refused, its own note stands ahead of this one.
-    let key = b.routing_key.as_ref();
-    let sources = key.map_or(&[][..], |block| &block.sources[..]);
-    if let Some(target) = sources.iter().position(|source| source.target) {
+    // A key that is taken names its target too: the number is read off
+    // the key of the binding that takes the request. Where the key itself
+    // is refused, its own note stands ahead of the target's, as it did.
+    if let Some((target, _)) = target_of(b).filter(|_| unkeyed) {
         let source = At::new(format!("{}.routing_key.sources[{target}]", at.0));
         deferred.note(source.field("target"), TARGET_BESIDE_A_REQUEST_MATCH);
     }
@@ -1196,16 +1224,12 @@ fn note_beside_request_match(
         }
     }
     // A canary's side that reads the ring is refused by the side's own
-    // path, ahead of the canary's.
+    // path. The canary itself is taken, under either plan.
     for (side, profile) in b.canary.iter().flat_map(|canary| &canary.profiles) {
         if rings(profile) {
             let path = at.sub("canary").sub("profiles").field(side);
             deferred.note(path, under.ring);
         }
-    }
-    // The `epd` plan's alone: a pair's binding takes a canary.
-    if let Some(lacks) = under.canary.filter(|_| b.canary.is_some()) {
-        deferred.note(at.field("canary"), lacks);
     }
 }
 
@@ -1427,9 +1451,9 @@ fn check_holders_alike(
 /// profile of the canary that took the pair. The label of such a pair is
 /// asked of its request where two of those bindings name a profile each
 /// for it (`BesideAPair::canary_decodes_apart`, `Engine::canary_decode`).
-/// A binding of the `epd` plan names no canary in a document that comes
-/// here: its canary is refused beside a request match, ahead of this
-/// ([`note_beside_request_match`]).
+/// A binding of the `epd` plan names a canary there as a pair's does: its
+/// canary is its pair's, and the canaries of two such bindings may name an
+/// encode profile each too.
 ///
 /// A field that differs is refused by its path on the later binding, with
 /// the place of the earlier one. `specs` are the document's bindings,
@@ -1550,6 +1574,263 @@ fn check_keys_alike(
         }
     }
     Ok(())
+}
+
+/// What this build lacks where two bindings that a request's estimated
+/// uncached tokens tell apart differ, under a host whose requests are made
+/// of frames ([`check_estimated_alike`]): as a refusal prints it behind
+/// the path of the later binding's field. The last is said of one binding,
+/// behind the path of its `override`.
+const KEY_BY_ESTIMATE: &str = "a key chosen by a request's estimated uncached tokens";
+const RING_BY_ESTIMATE: &str =
+    "a reading of a hash ring chosen by a request's estimated uncached tokens";
+const NAME_BESIDE_AN_ESTIMATE: &str =
+    "a profile that a request names where its estimated uncached tokens choose its binding";
+
+/// Holds the bindings that a request's estimated uncached tokens tell
+/// apart to what a frame states of its request, under a host whose
+/// requests are made of frames
+/// ([`StageRegistry::states_places_by_frames`]). No frame carries an
+/// estimate: such a host takes it where it decides the frame. The frame
+/// was made where none was taken, or another one. Its key, its places on
+/// the ring and the profile it names were read there, off the binding that
+/// the request's whole prompt finds.
+///
+/// Two bindings stand so where the earlier matches by the estimate and one
+/// request can be taken by both ([`BesideAPair::share_a_request`]): a
+/// request that the earlier takes at one end goes on to the later at the
+/// other. The two name the same sources of a key
+/// ([`KeySources::of_binding`]), and their profiles read a hash ring alike
+/// or not at all ([`RingRead::alike`]). Two that differ are refused by the
+/// later binding's field, with the place of the earlier one, as a pair's
+/// field that differs is ([`check_pairs_alike`]).
+///
+/// Neither lets a request name its profile (`override: allowed`). The
+/// document held for a name is found by the binding that the whole prompt
+/// finds, and the request would be decided by the profile of another. The
+/// binding that says the word is refused by the word's own path.
+///
+/// A request's whole prompt may find no binding at all, where the earlier
+/// one states an upper end of the estimate and no binding takes what it
+/// leaves. That end is held alike too ([`check_estimated_alone`]).
+///
+/// `document`'s bindings stand place for place with the built ones
+/// `beside` asks and with `asked`, what each asks of a request. `rings`
+/// holds how each profile reads a ring, by its place, and `positions` each
+/// profile's place by its name.
+///
+/// Each two such bindings name one profile each: the earlier is of the
+/// plan `single`, the one plan whose match by the estimate such a host
+/// takes ([`Stated::estimates_under`]), and two bindings that share a
+/// request state one plan ([`check_pairs_alike`]).
+fn check_estimated_alike(
+    document: &PolicySpec,
+    positions: &BTreeMap<&str, u16>,
+    beside: &BesideAPair<'_>,
+    asked: &[RequestMatch],
+    rings: &[Option<RingRead>],
+) -> Result<(), SpecError> {
+    let specs = &document.bindings;
+    let named = |at: usize, binding: &BindingSpec| {
+        let allowed = binding.profile_override == Override::Allowed;
+        allowed.then(|| SpecError::NotInBuild {
+            path: format!("bindings[{at}].override"),
+            what: NAME_BESIDE_AN_ESTIMATE,
+        })
+    };
+    // How the profile of a name reads a ring, where it reads one.
+    let ring = |name: &String| {
+        let place = positions.get(name.as_str()).copied();
+        place.and_then(|place| rings.get(usize::from(place))?.as_ref())
+    };
+    for (first, earlier) in specs.iter().enumerate() {
+        let Some((_, most)) = asked.get(first).and_then(|asks| asks.uncached) else {
+            continue;
+        };
+        if let Some(refused) = named(first, earlier) {
+            return Err(refused);
+        }
+        let own = KeySources::of_binding(earlier, &document.view);
+        // The end where no binding takes the request states no key and no
+        // place on a ring.
+        if most != u32::MAX && beside.leaves_to_none(first) {
+            let reads_ring = |name: &String| ring(name).is_some();
+            check_estimated_alone(first, earlier, own.is_some(), reads_ring)?;
+        }
+        // No binding behind `last` shares a request with this one.
+        let last = beside.reach_of_a_request(first).min(specs.len() - 1);
+        let behind = specs.iter().enumerate().take(last + 1).skip(first + 1);
+        for (second, later) in behind {
+            if !beside.share_a_request(first, second) {
+                continue;
+            }
+            if let Some(refused) = named(second, later) {
+                return Err(refused);
+            }
+            let at = At::new(format!("bindings[{second}]"));
+            let differs = |path, what| {
+                let other = first;
+                Err(SpecError::NotAlikeInBuild { path, what, other })
+            };
+            if own != KeySources::of_binding(later, &document.view) {
+                let keyed = earlier.routing_key.is_some() || later.routing_key.is_some();
+                let field = if keyed { "routing_key" } else { "sessions" };
+                return differs(at.field(field), KEY_BY_ESTIMATE);
+            }
+            let (Some((one, _)), Some((other, field))) = (own_profile(earlier), own_profile(later))
+            else {
+                continue;
+            };
+            let alike = match (ring(one), ring(other)) {
+                (None, None) => true,
+                (Some(one), Some(other)) => one.alike(other),
+                _ => false,
+            };
+            if one != other && !alike {
+                return differs(at.field(field), RING_BY_ESTIMATE);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`check_estimated_alike`] at the end where no binding takes the
+/// request. The binding at `first` states an upper end of the estimate
+/// (`max`), and no binding takes every request that it leaves
+/// ([`BesideAPair::leaves_to_none`]). A request whose whole prompt lies
+/// over that end takes no binding where its frame is made, so the frame
+/// states no key and no place on a ring. The estimate may still give the
+/// request to this binding. So such a binding names no source of a key
+/// (`keyed`), and its profile reads no hash ring (`reads_ring`). One that
+/// does is refused by its own field.
+fn check_estimated_alone(
+    first: usize,
+    binding: &BindingSpec,
+    keyed: bool,
+    reads_ring: impl Fn(&String) -> bool,
+) -> Result<(), SpecError> {
+    let at = At::new(format!("bindings[{first}]"));
+    let lost = |path, what| Err(SpecError::NotInBuild { path, what });
+    if keyed {
+        let field = if binding.routing_key.is_some() {
+            "routing_key"
+        } else {
+            "sessions"
+        };
+        return lost(at.field(field), KEY_BY_ESTIMATE);
+    }
+    match own_profile(binding) {
+        Some((name, field)) if reads_ring(name) => lost(at.field(field), RING_BY_ESTIMATE),
+        _ => Ok(()),
+    }
+}
+
+/// What this build lacks where a request's estimated uncached tokens can
+/// choose a binding whose target source the request's whole prompt does
+/// not find ([`check_estimated_targets`]): as a refusal prints it behind
+/// the source's own path.
+const TARGET_BY_ESTIMATE: &str = "a target source chosen by a request's estimated uncached tokens";
+
+/// The target source of a binding's routing key: its place among the key's
+/// sources, and its header. `None` for a binding that names none.
+fn target_of(binding: &BindingSpec) -> Option<(usize, &str)> {
+    let sources = &binding.routing_key.as_ref()?.sources;
+    let (at, source) = sources
+        .iter()
+        .enumerate()
+        .find(|(_, source)| source.target)?;
+    Some((at, source.header.as_deref().unwrap_or_default()))
+}
+
+/// Holds a target source to the binding that a request's whole prompt
+/// finds, in a document a binding of which matches by a request's
+/// estimated uncached tokens. The number a request names its worker by is
+/// read ahead of the call's one estimate, off the key of the binding that
+/// the request's whole prompt finds. A request that carries it takes no
+/// estimate, and that binding decides it. A request that carries none
+/// under that key is decided by its estimate, which may give it to another
+/// binding. Were that binding to name a target source of its own, the
+/// request could carry a number that nobody reads.
+///
+/// So a binding that the estimate can give a request names no target
+/// source but the one of the binding that the request's whole prompt
+/// finds. Two bindings stand so where the earlier matches by the estimate
+/// and one request can be taken by both
+/// ([`BesideAPair::share_a_request`]). Where the earlier states an upper
+/// end, the estimate gives it a request whose whole prompt goes on to the
+/// later: the earlier names the later's source, or none. Where it states a
+/// lower end, the whole prompt finds it and the estimate goes on to the
+/// later: the later names the earlier's source, or none. And where the
+/// earlier states an upper end and no binding takes what it leaves
+/// ([`BesideAPair::leaves_to_none`]), a whole prompt may find no binding
+/// at all: the earlier names none.
+///
+/// A source that stands otherwise is refused by its own path, under every
+/// host that states the estimate. `asked` holds what each binding asks of
+/// a request, place for place with the document's bindings and with the
+/// built ones `beside` asks.
+fn check_estimated_targets(
+    document: &PolicySpec,
+    beside: &BesideAPair<'_>,
+    asked: &[RequestMatch],
+) -> Result<(), SpecError> {
+    let specs = &document.bindings;
+    let targets: Vec<_> = specs.iter().map(target_of).collect();
+    if targets.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    let named = |at: usize| targets.get(at).copied().flatten();
+    // Whether the binding at `given` names a target source that the one at
+    // `found` does not name too.
+    let unfound = |given: usize, found: Option<usize>| {
+        let header = |at: usize| named(at).map(|(_, header)| header);
+        let own = header(given);
+        own.is_some() && own != found.and_then(header)
+    };
+    // The refusal of the target source of the binding at `at`.
+    let refused = |at: usize| {
+        let source = named(at).map_or(0, |(source, _)| source);
+        SpecError::NotInBuild {
+            path: format!("bindings[{at}].routing_key.sources[{source}].target"),
+            what: TARGET_BY_ESTIMATE,
+        }
+    };
+    for first in 0..specs.len() {
+        let Some((least, most)) = asked.get(first).and_then(|asks| asks.uncached) else {
+            continue;
+        };
+        let (lower, upper) = (least > 0, most != u32::MAX);
+        if upper && beside.leaves_to_none(first) && unfound(first, None) {
+            return Err(refused(first));
+        }
+        // No binding behind `last` shares a request with this one.
+        let last = beside.reach_of_a_request(first).min(specs.len() - 1);
+        for second in first + 1..=last {
+            // The binding that the estimate gives a request, then the one
+            // that the request's whole prompt finds: at each end stated.
+            let ends = [(upper, first, second), (lower, second, first)];
+            let lost = ends
+                .into_iter()
+                .find(|&(arises, given, found)| arises && unfound(given, Some(found)));
+            if let Some((_, given, _)) = lost.filter(|_| beside.share_a_request(first, second)) {
+                return Err(refused(given));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The profile of a binding of one profile, by its name, with the field
+/// that names it: `profile`, or `profiles.single`. `None` for a binding of
+/// a plan of several sides.
+fn own_profile(b: &BindingSpec) -> Option<(&String, &'static str)> {
+    match &b.profile {
+        Some(name) => Some((name, "profile")),
+        None => {
+            let named = b.profiles.get("single");
+            named.map(|name| (name, "profiles.single"))
+        }
+    }
 }
 
 /// A binding's overload block names no number, with its switch on or off:
@@ -2718,6 +2999,10 @@ impl PolicySpec {
                 let second = || second_ring_of(self, &positions, &beside, &rings);
                 rings_apart = by_request && second().is_some();
             }
+            // A target source that the estimate could choose where the
+            // whole prompt finds another binding is refused first: its
+            // path answers ahead of the rules below.
+            check_estimated_targets(self, &beside, &asked)?;
             // The profiles that read a ring are asked first, ahead of the
             // rules below: a second such profile was refused where the
             // profiles are walked, ahead of them all. A host that states a
@@ -2737,6 +3022,13 @@ impl PolicySpec {
             // each binding's own sources, so its bindings may name two keys.
             if !catalog.keys_by_binding() {
                 check_keys_alike(&self.view, &self.bindings, &beside)?;
+            }
+            // A host whose requests are made of frames takes the estimate
+            // where it decides a frame, and the frame was made where none
+            // was taken. So the bindings that the estimate tells apart
+            // state alike what a frame states of its request.
+            if catalog.states_places_by_frames() {
+                check_estimated_alike(self, &positions, &beside, &asked, &rings)?;
             }
         }
         check_admissions_alike(

@@ -23,7 +23,7 @@ fn by_kind(plain: (Option<u32>, Option<u32>), kinds: [Option<u32>; 3]) -> Limit 
 /// first decision: the request is charged there.
 fn estimated(limits: &[Limit], tokens: u32, cached: u32, now: u64) -> Charged {
     let held = Held::of(tokens, cached);
-    let passed = judge_estimated(limits, NOBODY, held, now).expect("the limits have room");
+    let passed = judge_estimated(limits, NOBODY, held, now, |_| ()).expect("the limits have room");
     Charged::first(limits, 0, passed, NOBODY, tokens).holding(held.cached())
 }
 
@@ -81,13 +81,13 @@ fn a_decision_charges_its_estimate_as_cached_and_the_rest_as_uncached() {
     // A body of eighty with no estimate lacks ten uncached tokens, which a
     // tenth of a minute fills.
     assert_eq!(
-        judge_marking(&limits, NOBODY, 80, MINUTE),
+        judge_marking(&limits, NOBODY, 80, MINUTE, |_| ()),
         Err(out_of(LimitAmount::UncachedTokens, 6))
     );
     // A part of four hundred: the cached budget lacks fifty of them.
     let held = Held::of(410, 400);
     assert_eq!(
-        judge_estimated(&limits, NOBODY, held, MINUTE),
+        judge_estimated(&limits, NOBODY, held, MINUTE, |_| ()),
         Err(out_of(LimitAmount::CachedTokens, 6))
     );
     assert_eq!(
@@ -177,7 +177,7 @@ fn the_look_asks_what_needs_no_estimate_and_takes_nothing() {
     assert!(lacks_ahead(&limits, NOBODY, 1, MINUTE), "a kind in debt");
 
     let logged = [Limit::new(RateLimitBy::Admission, Some(1), None, 1.0)];
-    assert_eq!(logged[0].charge(NOBODY, 0, MINUTE), Answer::Passed);
+    assert_eq!(logged[0].charge(NOBODY, 0, MINUTE, |_| ()), Answer::Passed);
     assert!(
         !lacks_ahead(&logged, NOBODY, 0, MINUTE),
         "a count-only limit refuses nothing"
@@ -205,7 +205,7 @@ fn a_request_that_passes_the_look_may_be_refused_by_its_charge() {
     // which a fifth of a minute fills.
     let held = Held::of(60, 40);
     assert_eq!(
-        judge_estimated(&limits, NOBODY, held, MINUTE),
+        judge_estimated(&limits, NOBODY, held, MINUTE, |_| ()),
         Err(out_of(LimitAmount::UncachedTokens, 12))
     );
     assert_eq!(
@@ -339,7 +339,7 @@ fn a_word_that_ends_untrued_moves_its_estimate_to_the_uncached_budget() {
     untrued(&limits, taking, || MINUTE);
     assert_eq!(spent(&limits[0]), [2.0, 120.0, 0.0, 120.0, 40.0]);
 
-    let passed = judge_marking(&limits, NOBODY, 60, MINUTE).expect("room");
+    let passed = judge_marking(&limits, NOBODY, 60, MINUTE, |_| ()).expect("room");
     let whole = Charged::first(&limits, 0, passed, NOBODY, 60);
     untrued(&limits, whole, || panic!("no clock is read for no part"));
     assert_eq!(spent(&limits[0]), [3.0, 180.0, 0.0, 180.0, 40.0]);
@@ -372,7 +372,7 @@ fn a_limit_with_no_input_kind_is_charged_as_it_was() {
 /// body: it counts the request as one it would refuse under the uncached
 /// budget, where the estimate's part would have fitted.
 #[test]
-fn a_log_only_limit_judges_a_request_the_look_kept_out_by_its_whole_body() {
+fn a_count_only_limit_judges_a_request_the_look_kept_out_by_its_whole_body() {
     // One request a minute in `enforce`, and beside it a count-only limit of
     // fifty uncached tokens.
     let enforced = Limit::new(RateLimitBy::Admission, Some(1), None, 1.0).enforcing(true);
@@ -385,7 +385,7 @@ fn a_log_only_limit_judges_a_request_the_look_kept_out_by_its_whole_body() {
         "the second request"
     );
     assert_eq!(
-        judge_marking(&limits, NOBODY, 60, MINUTE),
+        judge_marking(&limits, NOBODY, 60, MINUTE, |_| ()),
         Err(out_of(LimitAmount::Requests, 60))
     );
     assert_eq!(limits[1].read().would_refuse, [0, 0, 0, 1, 0]);

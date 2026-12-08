@@ -1,6 +1,7 @@
 //! A request of text decided inside its host's string tree: a worker the
 //! index holds a block for, a text of several bytes a char, a partition's
-//! marker, and the target a text is stored for.
+//! marker, and the target a text is stored for. And the warm-up stage,
+//! which takes no turn at a request of text.
 
 use super::*;
 
@@ -165,4 +166,112 @@ fn a_string_tree_stores_a_text_for_the_first_target_its_caller_sends_to() {
         assert_eq!(found.matched_tenants, [TenantId::from(address(at))]);
     }
     assert_eq!(tree.get_tenant_char_count().len(), 2);
+}
+
+/// A request of text takes no turn of the warm-up stage, beside an index
+/// that holds a block. The index speaks of token blocks and states a
+/// text's rows none, and the warm-up stage tells a miss by those blocks
+/// alone: given a turn, a text would be a miss on every row, whatever its
+/// tree matched. Two workers: the index holds a block for the first, so
+/// the second is thin, and the second carries one request more. The
+/// warm-up stage's numbers take every miss for a warming worker and divert
+/// no hit. A text decided inside the lent string tree is still named the
+/// thin worker as warming, and the stages pick the worker the text was
+/// sent to. Where the host lends no string tree the text is named the
+/// warming row and nobody else, and the stages pick the lighter worker. A
+/// request of token ids that nobody holds is a miss over each list, and
+/// goes to the thin worker as before.
+///
+/// The classic policy calls its warm-up slice on its road of cache events
+/// alone, and sends every request of text to its string tree, whatever its
+/// index holds (`select_worker_scanned` and `select_worker_event_driven`
+/// in `model_gateway/src/policies/cache_aware.rs`).
+#[test]
+fn a_request_of_text_takes_no_turn_of_the_warm_up_stage_beside_an_index() {
+    use crate::engine::view::LoadRow;
+
+    // The cache-aware preset under a warm-up stage that takes every miss
+    // and diverts no hit.
+    let spec = || {
+        let stage = WarmupSliceParams {
+            weight: 8.0,
+            share: Some(1.0),
+            blocks: Some(1),
+            thin_ratio: Some(0.5),
+            divert_every: Some(0),
+            ..WarmupSliceParams::default()
+        };
+        ruled_by(stage, |_| {})
+    };
+    // Worker 1 carries one request, and worker 0 none.
+    let mut rows = records(&[WorkerId(1), WorkerId(2)]);
+    for (row, running) in rows.iter_mut().zip([0, 1]) {
+        row.load = Some(LoadRow {
+            running,
+            ..LoadRow::default()
+        });
+        row.load_sampled_at_micros = NOW;
+    }
+    let pool = PoolFacts {
+        pool_size: 2,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    // The row the profile's own stages pick for `facts`, its entry in the
+    // string tree named where the request states `entry`.
+    let placed = |bed: &Bed, facts: &RequestFacts<'_>, entry: Option<&str>| {
+        let mut scratch = Scratch::new();
+        let decision = decide(
+            &bed.affinity,
+            &bed.pool,
+            &bed.spec,
+            &bed.workers,
+            &bed.ids,
+            &mut { *facts },
+            None,
+            |_| None,
+            || {
+                entry.map(|text| TextKey {
+                    text: Cow::Borrowed(text),
+                    marker: 0,
+                })
+            },
+            |_| true,
+            |request| {
+                let engine = bed.spec.engine();
+                engine.decide(request, &pool, &rows, &Constraints::default(), &mut scratch)
+            },
+        );
+        let pick = decision.pick().expect("a pick");
+        pick.targets.first().expect("a target").position
+    };
+    let asked = text(1_000, 8);
+    let (of_text, ids) = (worded(&asked), prompt(2_000, 8));
+
+    // The host lends its string tree, and its index holds a block for
+    // worker 0. The tree is written for worker 0.
+    let (affinity, _tree) = lending_text(true);
+    let lent = Bed::new(affinity, spec(), 2);
+    assert!(lent.worded(&asked, 0, Some(0)).is_empty());
+    let in_tree = lent.worded_whole(&asked, 0, None);
+    assert_eq!(in_tree.holders, [(0, 0, 8)]);
+    assert_eq!(in_tree.warming, [1], "the thin worker is named");
+    let picked = placed(&lent, &request(&of_text, 7, NOW), Some(&asked));
+    assert_eq!(picked, 0, "the worker the tree names");
+    // Token ids nobody holds: a miss, which the thin worker takes.
+    let picked = placed(&lent, &request(&ids, 7, NOW), None);
+    assert_eq!(picked, 1, "a miss of token ids is sliced");
+
+    // A host that lends no string tree, its index holding the same block.
+    let (unlent, _, held) = hosted(true);
+    store(&held.expect("the host's index"), 0, &[7]);
+    let bare = Bed::new(unlent, spec(), 2);
+    let named = bare.decide(&request(&of_text, 7, NOW), None);
+    let named = named.expect("rows named");
+    assert!(named.holders.is_empty(), "no tree lent");
+    assert_eq!(named.warming, [1], "the thin worker is named");
+    let picked = placed(&bare, &request(&of_text, 7, NOW), None);
+    assert_eq!(picked, 0, "the lighter worker");
+    let picked = placed(&bare, &request(&ids, 7, NOW), None);
+    assert_eq!(picked, 1, "a miss of token ids is sliced");
 }

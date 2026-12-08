@@ -12,6 +12,7 @@ use std::{path::PathBuf, process::ExitCode};
 
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use openai_protocol::worker::{MmProcessingMode, TransportMode};
+use tracing_subscriber::fmt::{format::Writer, writer::BoxMakeWriter};
 
 use self::{
     secrets::process_env,
@@ -28,6 +29,7 @@ use crate::{
         AccessLogField, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
         DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
+    observability::log_format::TextFields,
     secrets::SecretFiles,
     server::{self, posture::SecretSources, Extensions, ServerConfig, DEFAULT_SHUTDOWN_GRACE_SECS},
     version,
@@ -824,6 +826,25 @@ struct RoutingArgs {
     /// the exit is then a failure
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     print_policy_spec: bool,
+
+    /// Check the file of --policy-spec as a start of this command line
+    /// checks it, say the result in one line, and exit. The whole line is
+    /// read as a start reads it, since a spec's checks read it too: the
+    /// priority scheduler's flags, the tenant header's and the overload
+    /// thresholds. A spec that a start would take is one line on stdout and
+    /// exit 0. One that a start would refuse is the start's own error line
+    /// on stderr and exit 1. A warning that a start logs while it checks
+    /// the spec is a WARNING row on stderr, and changes no exit. Nothing is
+    /// started: no listener, no worker and no dial of a controller. Needs
+    /// --policy-spec, and is refused beside --print-policy-spec
+    #[arg(
+        long,
+        default_value_t = false,
+        help_heading = "Routing Policy",
+        requires = "policy_spec",
+        conflicts_with = "print_policy_spec"
+    )]
+    check_policy_spec: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -1187,8 +1208,7 @@ struct DiscoveryArgs {
     /// ...) also gives the served model that vendor's contract profile under
     /// both names. An alias that is the name of a checkpoint Symphony lists
     /// gives the served model that checkpoint's table, where the served name
-    /// is not listed, the legacy parsers detect no parser by it and no
-    /// parser name is set for the model; of several such aliases the first
+    /// does not already select a format and no parser name is set for the model; of several such aliases the first
     /// in sorted order gives its table.
     #[arg(long = "model-alias", action = ArgAction::Append, value_parser = parse_model_alias, help_heading = "Service Discovery (Kubernetes)")]
     model_alias: Vec<String>,
@@ -1305,12 +1325,8 @@ struct ServingArgs {
     #[arg(long, value_delimiter = ',', value_parser = parse_access_log_field, help_heading = "Logging")]
     access_log_fields: Vec<AccessLogField>,
 
-    /// Send the response headers that describe how a request was served:
-    /// the worker it went to (x-smg-routed-worker-id) and the parser that
-    /// read the answer (x-smg-parser). Off by default: the worker's header is
-    /// its address, which a client outside the deployment should not see. The
-    /// access log records the worker either way under
-    /// --access-log-fields worker
+    /// Include the routed worker address in the x-smg-routed-worker-id response header.
+    /// The access log can record the worker independently with --access-log-fields worker.
     #[arg(long, default_value_t = false, help_heading = "Logging")]
     debug_headers: bool,
 
@@ -1492,6 +1508,10 @@ struct ServingArgs {
     /// no bound
     #[arg(long, default_value_t = 0, help_heading = "Request Handling")]
     max_connections: usize,
+
+    /// Enable authenticated GET upgrades on /v1/responses for store:false sessions
+    #[arg(long, help_heading = "Request Handling")]
+    enable_responses_websocket: bool,
 
     /// Most client connections the admin listener (--admin-port) holds open
     /// at once, the bound --max-connections puts on the data listener: a
@@ -1737,48 +1757,18 @@ struct ModelArgs {
     tokenizer_cache_l1_max_memory: usize,
 
     // ==================== Parsers ====================
-    /// Parser for reasoning models (e.g., deepseek-r1, qwen3). Under --parser
-    /// symphony, a worker's labels decide for its model, else this flag and
-    /// --tool-call-parser, before Symphony's registry, for every model; a
-    /// name here alone that a table answers to leaves a model the registry
-    /// knows to the registry and reads only the models it does not know: a
-    /// Symphony table's name here (and in
-    /// --tool-call-parser, or there alone) reads them with that table, and
-    /// so does a legacy parser's name whose format a table reads (the
-    /// table's aliases); `hf` reads each with the table its tokenizer's
-    /// response_template compiles into; any other legacy parser's name keeps
-    /// the legacy parsers for them.
+    /// Native Symphony format for reasoning (e.g. qwen3). A known checkpoint keeps
+    /// its native format when only this flag names a format. If both flags name formats,
+    /// --tool-call-parser selects the format for both channels. Worker format labels take
+    /// precedence. Use hf for the tokenizer's response template (the other flag must be hf or unset).
     #[arg(long, help_heading = "Parsers")]
     reasoning_parser: Option<String>,
 
-    /// Parser for tool-call interactions (e.g., json, qwen). Under --parser
-    /// symphony, a worker's labels decide for its model, else this flag, for
-    /// every model, before Symphony's registry, which reads a model it knows
-    /// only where the flags select nothing: a Symphony table's name here (and in
-    /// --reasoning-parser, or here alone) reads them with that table, and
-    /// so does a legacy parser's name whose format a table reads (the
-    /// table's aliases); `hf` reads each with the table its tokenizer's
-    /// response_template compiles into; any other legacy parser's name keeps
-    /// the legacy parsers for them.
+    /// Native Symphony format for tool calls (e.g. json or qwen3). When both flags
+    /// name formats, this format reads both tool calls and reasoning. Worker format labels
+    /// take precedence. Use hf for the tokenizer's response template (the other flag must be hf or unset).
     #[arg(long, help_heading = "Parsers")]
     tool_call_parser: Option<String>,
-
-    /// Which parser reads a chat completion's reasoning and tool calls:
-    /// Symphony (the default) or the per-model parsers (legacy); a model
-    /// whose cards mark a table is read by it under either choice. With
-    /// Symphony, a model's worker labels decide, else --tool-call-parser and
-    /// --reasoning-parser, else Symphony's registry for a model it knows (a
-    /// reasoning name alone that a table answers to comes after the
-    /// registry): a Symphony table's name reads with that table,
-    /// and so does a legacy parser's name whose format a table reads (qwen
-    /// for qwen3, qwen_xml for qwen3_tagged: the table's aliases, so
-    /// existing flags keep a working parser); any other legacy parser's
-    /// name keeps the legacy parsers (the Symphony crate lists each with
-    /// the reason, passthrough among them), and no name leaves the legacy
-    /// parsers to detect. A request's X-SMG-Parser header overrides the
-    /// flag for that request.
-    #[arg(long, default_value = "symphony", value_parser = ["legacy", "symphony"], help_heading = "Parsers")]
-    parser: String,
 
     /// Path to MCP server configuration file
     #[arg(long, help_heading = "Parsers")]
@@ -2226,15 +2216,46 @@ fn refused_print(refusal: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// The subscriber of `--check-policy-spec`'s own run. No logger is up at the
+/// check, so this one writes to `out` each warning that a start logs while
+/// it checks the spec: an event at the warning level or above. A warning is
+/// one row in the shape of the command line's own warnings: the word
+/// `WARNING:`, then the event's message and its fields as a line of a
+/// start's text log ends, `message name=value`. The fields are written by
+/// that log's own format ([`TextFields`]), which spells out a line break,
+/// so a warning stays one row. The word stands where the format writes its
+/// clock, so a row holds no time. It holds no level, source or colour.
+fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
+    let word: fn(&mut Writer<'_>) -> std::fmt::Result = |row| row.write_str("WARNING:");
+    tracing_subscriber::fmt()
+        .with_writer(out)
+        .with_max_level(tracing::Level::WARN)
+        .with_timer(word)
+        .with_level(false)
+        .with_target(false)
+        .with_ansi(false)
+        .fmt_fields(TextFields)
+        .finish()
+}
+
 /// The start-up sequence: parse, resolve the secrets' sources, announce,
 /// configure, serve. The version flags are answered first, before clap sees
 /// the line. `--print-policy-spec` is answered right after the parse, ahead
 /// of the secrets and the banner: its output is the document alone, it
 /// reads no secret, and nothing is started. A refusal of it is a failing
 /// exit with its sentence on stderr; every other failure is the error return.
+///
+/// `--check-policy-spec` is answered behind the secrets' sources and ahead
+/// of the banner. The configuration is built as a start builds it, which
+/// reads the spec's file, and the spec is checked as a start checks it
+/// ([`server::policy_spec_checked`]). A spec that passes is one line on
+/// stdout. A refusal is the error return, so its line is a start's own.
+/// A warning that a start logs in that check is a `WARNING:` row on
+/// stderr ([`warning_rows`]): its subscriber stands from that call to the
+/// answer, and the configuration's build runs ahead of it.
 #[expect(
     clippy::print_stdout,
-    reason = "the answers of the version flags and of --print-policy-spec"
+    reason = "the answers of the version flags and of the two policy spec switches"
 )]
 pub(super) fn main_from_args(
     extensions: Extensions,
@@ -2258,6 +2279,15 @@ pub(super) fn main_from_args(
         });
     }
     cli_args.resolve_secret_sources(&process_env)?;
+    if cli_args.routing.check_policy_spec {
+        let config = cli_args.configure(command_line.prefill_urls, command_line.encode_urls)?;
+        let rows = warning_rows(BoxMakeWriter::new(std::io::stderr));
+        let _rows_until_the_answer = tracing::subscriber::set_default(rows);
+        server::policy_spec_checked(&config, extensions)?;
+        let file = cli_args.routing.policy_spec.as_deref().unwrap_or_default();
+        println!("Grand Central: the policy spec {file} passes this gateway's checks");
+        return Ok(ExitCode::SUCCESS);
+    }
     cli_args.announce(
         igw_enabled_for_discovery,
         &command_line.prefill_urls,
@@ -2280,8 +2310,8 @@ mod tests {
     use crate::{
         config::{
             CacheIndexKind, ConfigError, ConfigResult, ConsulDiscoveryConfig, DiscoveryConfig,
-            FileDiscoveryConfig, ManualAssignmentMode, ParserChoice, PolicyConfig,
-            SlurmDiscoveryConfig, UnhealthyRemovalScope, DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
+            FileDiscoveryConfig, ManualAssignmentMode, PolicyConfig, SlurmDiscoveryConfig,
+            UnhealthyRemovalScope, DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
         },
         server::posture::SecretSource,
     };
@@ -2433,12 +2463,13 @@ mod tests {
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 10] = [
+    const BESIDE_A_DOCUMENT: [&str; 11] = [
         "grand_central",
         "grand_central_address",
         "grand_central_ca_cert_path",
         "policy_spec",
         "print_policy_spec",
+        "check_policy_spec",
         "dp_aware",
         "routing_key_headers",
         "enable_igw",
@@ -3757,6 +3788,17 @@ mod tests {
 
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.max_connections, 0);
+    }
+
+    #[test]
+    fn responses_websocket_requires_the_cli_flag() {
+        let config = |flags: &[&str]| {
+            cli_args_from(flags)
+                .to_router_config(vec![], vec![])
+                .unwrap()
+        };
+        assert!(!config(&[]).enable_responses_websocket);
+        assert!(config(&["--enable-responses-websocket"]).enable_responses_websocket);
     }
 
     /// `--admin-max-connections` is the admin listener's own bound and must
@@ -5196,30 +5238,6 @@ mod tests {
         assert!(!server_config.router_config.engine_metrics);
     }
 
-    /// Symphony is the default parser in both conversions; `--parser legacy`
-    /// selects the per-model parsers, and any other name is refused by clap.
-    #[test]
-    fn parser_defaults_to_symphony_and_legacy_selects_the_legacy_parsers() {
-        let cli = cli_args_from(&[]);
-        let router_config = cli.to_router_config(vec![], vec![]).unwrap();
-        assert_eq!(router_config.parser, ParserChoice::Symphony);
-        let server_config = cli.to_server_config(router_config).unwrap();
-        assert_eq!(server_config.router_config.parser, ParserChoice::Symphony);
-
-        let cli = cli_args_from(&["--parser", "legacy"]);
-        let router_config = cli.to_router_config(vec![], vec![]).unwrap();
-        assert_eq!(router_config.parser, ParserChoice::Legacy);
-        let server_config = cli.to_server_config(router_config).unwrap();
-        assert_eq!(server_config.router_config.parser, ParserChoice::Legacy);
-
-        let cli = cli_args_from(&["--parser", "symphony"]);
-        assert_eq!(
-            cli.to_router_config(vec![], vec![]).unwrap().parser,
-            ParserChoice::Symphony
-        );
-        assert!(Cli::try_parse_from(["smg", "--parser", "fast"]).is_err());
-    }
-
     /// clap rejects out-of-range probe ports at parse time (the `u16`
     /// value_parser), matching `--port` validation — no runtime crash.
     #[test]
@@ -6303,3 +6321,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/cli/warning_rows_tests.rs"]
+mod warning_rows_tests;

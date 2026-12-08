@@ -382,18 +382,15 @@ impl Step3VLProcessor {
                 planes.extend(rest.iter().map(|&pixel| value(pixel)));
             }
         } else {
-            let resized = transforms::resize_bilinear_torch_aa_normalized(
+            transforms::resize_bilinear_torch_aa_normalized(
                 transforms::rgb_pixels(rgb),
                 width,
                 height,
                 side,
                 side,
                 &self.table,
+                planes,
             )?;
-            let (pixels, _) = resized.as_chunks::<3>();
-            for channel in 0..3 {
-                planes.extend(pixels.iter().map(|pixel| pixel[channel]));
-            }
         }
         Ok(())
     }

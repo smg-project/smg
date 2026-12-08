@@ -47,12 +47,12 @@ const SIZES: [usize; 3] = [8, 64, 512];
 /// The rule a document writes: a row holds its resident tokens, the tokens
 /// sent to it since its report and the request, and can hold two hundred
 /// thousand less a twentieth.
-const RULE: &str = r#"{"has-room":{"used":{"load.resident_tokens":1,"sent.tokens":1,"request.prompt_tokens":1},"capacity":200000,"headroom":0.05}}"#;
+const RULE: &str = r#"{"has-room":{"used":{"load.resident_tokens":1,"sent.tokens":1,"request.prompt_tokens":1},"capacity_per_worker":200000,"headroom":0.05}}"#;
 
 /// The rule under signals. A row holds what its signal says is used, the
 /// tokens sent to it since its report, and the request. It can hold its
 /// signal's capacity less a twentieth.
-const SIGNAL_RULE: &str = r#"{"has-room":{"used":{"signal.kv_tokens_used":1,"sent.tokens":1,"request.prompt_tokens":1},"capacity":"signal.kv_tokens_capacity","headroom":0.05}}"#;
+const SIGNAL_RULE: &str = r#"{"has-room":{"used":{"signal.kv_tokens_used":1,"sent.tokens":1,"request.prompt_tokens":1},"capacity_per_worker":"signal.kv_tokens_capacity","headroom":0.05}}"#;
 
 /// The two signals [`SIGNAL_RULE`] names, as a policy spec declares them.
 /// In name order the capacity is column 0 and what is used column 1.

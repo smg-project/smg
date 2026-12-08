@@ -279,6 +279,24 @@ mod tests {
         }
     }
 
+    /// A call header that names no tool reads no call: a tool name is one character or more.
+    #[test]
+    fn a_call_header_with_no_name_reads_no_call() {
+        let output =
+            "<|channel|>analysis<|message|><|end|><|start|>assistant to=<|channel|>analysis \
+                      <|constrain|>xml<|message|><rfl:parameter name=\"city\">\nParis\n\
+                      </rfl:parameter>";
+        let mut engine = Engine::new(beam(), Declared::default());
+        let events = drive(
+            &mut engine,
+            "<|start|>user<|message|>Hi<|end|><|start|>assistant",
+            &[output],
+        );
+        let message = adapt::chat::message(0, &events).message;
+
+        assert_eq!(message.tool_calls.unwrap_or_default().len(), 0, "{output}");
+    }
+
     #[test]
     fn the_table_validates_and_its_layout_fits() {
         let format = beam();

@@ -11,45 +11,50 @@ An admission's fields:
 
 | Field | Meaning | Bounds | Default |
 |---|---|---|---|
-| `enabled` | The switch that main reserves. | | `false` |
-| `mode` | `count-only` judges and counts. `enforce` also holds. | The two words. | `count-only` |
-| `priority` | The bands the admission may hold: `min` and `max`, both inclusive. | `min` at or under `max`. | `{ max: -1 }` |
 | `load_limits` | The load limits. With none, the admission holds no request. | At most 4. | None |
 | `load_limits[].pool` | The side whose pool the load limit reads. | A side of the plan of each binding that names the admission. | The one side of `single` |
 | `load_limits[].used` | Named values and their coefficients, as in `has-room`, and one name of a load limit's own: `sent.uncached_tokens`. | No `request.` or `candidate.` name. No zero coefficient, and none under zero on a `sent.` term. | Required |
-| `load_limits[].capacity` | One worker's capacity: a number, or `signal.<name>`. | Above zero. | Required |
+| `load_limits[].capacity_per_worker` | One worker's capacity: a number, or `signal.<name>`. | Above zero. | Required |
 | `load_limits[].headroom` | The share of the capacity kept free. | 0 to under 1. | 0 |
 | `load_limits[].reopen` | The share of the ceiling at which a crossed load limit clears. | Above 0, at most 1. | 0.9 |
-| `queue_timeout_ms` | The longest a ticket waits, from its issue, where its band's entry states no other. | 1 to 3599999. | Required with a load limit |
-| `queue_size` | The most tickets the admission holds in one host. | 1 to 65535. | Required with a load limit |
-| `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required with a load limit |
-| `bands` | Entries, each a range of bands with a cap and a longest wait of its own. [A scheduler by band](admission.md#a-scheduler-by-band) lists an entry's words. | At most 4. | None |
+| `scheduler` | The queues that hold requests for the load limits. | Written with a load limit, and only with one. | Required with a load limit |
+| `scheduler.mode` | `count-only` judges and counts. `enforce` also holds. | The two words. | `count-only` |
+| `scheduler.retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required |
+| `scheduler.size` | The most tickets the scheduler holds in one host, over all its queues. | 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
+| `scheduler.queues` | The queues, each a range of bands with a size and a longest wait of its own. [A scheduler by band](admission.md#a-scheduler-by-band) lists a queue's words. | 1 to 4. | Required |
 | `share` | The part of a load limit's room one host may use, where several hosts decide alone. Under `count-only` a value below 1 keeps a pass booked until its send. | Above 0, at most 1. | 1 |
 | `rate_limits` | The limits, each a budget for a minute. [The rate limit](rate-limit.md#the-spec) lists a limit's words. | At most 4. | None |
 
 **An admission states `load_limits`, `rate_limits` or both.**
-With no load limit it holds no request, and the hold's words stay out: `mode` and `priority` at their defaults, `queue_timeout_ms`, `queue_size` and `retry_after_s` unwritten, and `bands` with no entry.
+With no load limit it holds no request, and it writes no `scheduler`.
+With a load limit it writes one: the two come together.
 A limit of an admission that is on counts under `count-only` and refuses under `enforce`, and [the rate limit](rate-limit.md) says where.
 
-**A binding's `admission` takes a name of that section.**
-The form main reserves is still read.
+**A binding's `admission` takes a name of that section, and an admission that a binding names is on.**
+One that no binding names is checked for its shape and does nothing: no series, no judging and no cost.
+
+The form v1 reserved is still read.
 `admission: { enabled: false }` names no admission, and so does the key with nothing under it.
 `admission: { enabled: true }` stays refused, and the refusal names the new form.
-So no spec that validates today is refused.
+So a spec that wrote the reserved form still validates.
 
 The validator refuses a field out of its bounds by the field's path.
 It also refuses these:
 
 | Path | What is refused |
 |---|---|
-| `admissions.NAME.mode` | `enforce` under a host whose catalog does not say that it holds requests. |
-| `admissions.NAME.enabled` | `true` with a load limit, under a host that states no band: every request there is in band 0. |
+| `admissions.NAME.scheduler.mode` | `enforce` under a host whose catalog does not say that it holds requests. |
+| `admissions.NAME` | A load limit in an admission that a binding names, under a host that states no band: every request there is in band 0. |
 | `admissions.NAME.load_limits` | Load limits of which none names a `sent.` term. |
-| `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `bands`, `mode`, `priority` | A hold's word with no load limit: the first three where written, `bands` where it lists an entry, the last two where not at their default. |
+| `admissions.NAME.scheduler` | A scheduler with no load limit, and a load limit with no scheduler. |
+| `admissions.NAME.scheduler.queues` | No queue, a fifth queue, and two queues whose ranges leave a band between them. |
+| `admissions.NAME.scheduler.size` | Left out where the queues' sizes sum over 65535. |
+| The eight words of the old layout | Each where it is written, in a text that names its new place: [the field reference](spec-field-reference.md#the-eight-words-of-the-old-layout) lists them, and a ninth of a `has-room` rule. |
 | `admissions.NAME` | An admission that is on with no load limit and no rate limit. |
 | `admissions.NAME.rate_limits` | A fifth limit, and a limit of an admission that is on in a build that counts none: one without the `in-process` feature. |
 | `admissions.NAME.rate_limits[N]` | A limit that states no amount. |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. |
+| `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount times `share` is under 1: the limit would refuse every request. |
 | `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a load limit reads a `load.` name, or that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
@@ -65,18 +70,15 @@ An admission adds three words of that kind, over the bindings that can take one 
 
 - Those of one plan name one admission among them: each names it, or names none.
   Two names would keep two orders over one pool.
+  The rule stands beside labels: two label sets of one model may share a worker, and the engine keeps one admission for a model's list.
 
 - The bindings of one admission that take one model's requests state the same `match.labels`: they read the same workers.
-
-- The rule of one admission stands beside labels.
-  Two label sets of one model may share a worker, and the engine keeps one admission for a model's list.
 
 - Their profiles of one side keep one tally of sends: the same `sent_ttl_ms` and `sent_report_delay_ms`.
 
 More notes:
 
-- An admission with `enabled: false` is checked for shape and does nothing.
-  So is one that no binding names.
+- An admission that no binding names is checked for shape and does nothing.
 
 - An admission with no load limit keeps no order: a binding that names it counts as naming none in the three words above.
 
@@ -89,6 +91,7 @@ More notes:
 A host that links the library runs the two specs below, and so do an SMG gateway and the standalone service.
 Every number in them is an example.
 Each needs a host that states bands and says that it holds requests.
+Each writes only the words that it needs: [the policy spec](policy-spec.md#admissions) shows the block with every word.
 
 **One pool.**
 
@@ -103,14 +106,16 @@ profiles:
     pick: best
 admissions:
   batch:
-    enabled: true
-    mode: enforce
     load_limits:
       - used: { load.queued: 1, sent.requests: 1 }
-        capacity: 4
-    queue_timeout_ms: 60000
-    queue_size: 500
-    retry_after_s: { min: 10, max: 30 }
+        capacity_per_worker: 4
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 10, max: 30 }
+      queues:
+        - priority: { max: -1 }
+          size: 500
+          timeout_ms: 60000
 bindings:
   - match: { model: "*" }
     profile: default
@@ -137,20 +142,21 @@ profiles:
     pick: best
 admissions:
   low_band:
-    enabled: true
-    mode: enforce
-    priority: { max: -1 }
     load_limits:
       - pool: prefill
         used: { load.waiting_uncached_tokens: 1, sent.tokens: 1 }
-        capacity: 200000
+        capacity_per_worker: 200000
       - pool: decode
         used: { load.active_kv_permille: 1 }
-        capacity: 750
+        capacity_per_worker: 750
         reopen: 0.95
-    queue_timeout_ms: 120000
-    queue_size: 1000
-    retry_after_s: { min: 20, max: 60 }
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 20, max: 60 }
+      queues:
+        - priority: { max: -1 }
+          size: 1000
+          timeout_ms: 120000
 bindings:
   - match: { model: "*" }
     plan: pd-pair
@@ -176,6 +182,10 @@ A request in band 0 or above is placed as before.
 
 - **The copy is told each later send and each end.**
   The old tally hands on those that a request still decided under the spec before tells it, so the load limit reads on across the push.
+
+- **With no lease, a send's end is told only while the spec in force at that send stands.**
+  Once a push has replaced that spec, its placement tells no end.
+  The send then counts until a report states the work, or to its time limit.
 
 - **A raised delay finds sends already let go.**
   Each read ahead of the push let sends go by the old delay, and a decision still running under the spec before still does.
@@ -229,7 +239,7 @@ A request in band 0 or above is placed as before.
 - **From that report on**, each earlier send that it does not state counts again, past its own end, until a later report states it.
 
 - **A send decided ahead of such a push and sent behind it** reads as ended from its send on, where it holds a lease.
-  With no lease it counts from its send until a report states the work.
+  With no lease it counts from its send to its request's end, as a send decided behind the push does.
 
 - **The count that `sent.uncached_tokens` reads goes on across a push under its own settings alone**: its floor, its delay and its time limit.
   It credits a send's remainder, so no tally of whole sends goes on in its place.
@@ -304,7 +314,7 @@ No release held either old word, and the wire carries neither.
 - **The entry's own number.**
   A line had a limit: its capacity less its headroom, summed over its pool.
   A load limit's number is its *ceiling*, so no sentence reads "a load limit's limit".
-  The entry's five fields keep their names.
+  The entry's five fields kept their names in that piece, and `capacity` has since become `capacity_per_worker`.
 
 - **`limits` beside it.**
   A bare `limits` beside `load_limits` reads as the general word.

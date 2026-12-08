@@ -96,6 +96,7 @@ A request with no item reads no encoder.
 A draw asks about any worker of its list, so the pair of a labelled binding is asked by no draw (`Engine::hold_to_labels`).
 A labelled pair whose decode's side alone reads a number counts it among the decodes its host lent, whatever their labels, and takes the decode it reaches only where that decode carries them (`Constraints::counted`).
 A number that reaches another sheds the pair under `target-worker`, for the decodes.
+A labelled encode request whose decode's side alone reads a number counts it so too, among the lent decodes that its encode pass admits (`Scratch::counted_places`).
 The validator takes the field under every plan, over a catalog that says its host holds labels (`StageRegistry::holding_labels`): the stock controller's and the SMG gateway's.
 A binding that says `override: allowed` lets a request name the profile that decides it.
 The validator takes that field in the build of a host that says it hands names (`StageRegistry::naming_profiles`), and refuses it in any other.
@@ -166,12 +167,19 @@ A frame that states no tenant is of none, and one that states no band is in band
 The engine of a document that states such a field keeps a table with no place in it.
 Each lookup misses that table, as the lookup of a model no binding names does, and the miss reads the bindings in document order with the request's facts.
 A lookup that finds its binding under any other document runs none of that, so such a document pays nothing for the fields.
+A host's list of one model's workers keeps the bindings its model's requests can take, where each asks a prompt's size, a band or nothing.
+It keeps none where one of them asks a band under a document that states a tenant's highest band, which cuts the band a match reads.
+A plain request of that model that is placed ahead of its maker is then asked by the kept bindings alone, so the document's other bindings cost it nothing.
 A host also asks some things of a model alone.
 They are answered where one binding takes the model's every request.
 Where the model's first binding states such a field, `needs_for` answers the union over the bindings its requests can take, and `place_for` says that no pick alone decides the place.
 A question about who holds a prompt (`affinity_rows_cap`, `warm_up_rule_for`) answers there for the first profile among those bindings that reads holders.
 The validator leaves a model's requests one such profile, or several that are named the same rows.
 Over the catalog of a host that asks by the placing calls it takes two that read rows of their own too: that host keeps a table of holders for each, and these questions answer for the first.
+
+Under a `single` binding whose canary profile alone reads who holds a prompt, the same questions answer for the canary's profile.
+The binding's own profile reads no holder there, so the list's one table is the canary's.
+`Engine::decide` asks no canary, so a host that decides by it names no rows there, and the lookup `overlap::decide` names no holder.
 
 A binding of the `pd-pair` plan or of the `epd` plan may state the prompt's size or a header, in a host's own process and through a served controller.
 A pair's first decision finds its binding by the request's facts, as a single request's does.
@@ -204,8 +212,9 @@ Where none of them takes that request, the first decides: the prefill has run.
 A served controller finds a pair's binding by the request as well, and an encode request's: each frame states the request's facts.
 It keeps a pair's record and its decode call's each under the binding its own frame's facts resolve to.
 
-A `pd-pair` binding's `canary` stands beside a fact of the request that its `match` states.
+A `pd-pair` binding's `canary` stands beside a fact of the request that its `match` states, and so does an `epd` binding's.
 Each binding's canary takes its own pairs at their first decision.
+An encode request's pass asks the canary of the binding its request takes, for its pair and for the profile that places its items.
 A later decode follows what its pair says.
 A pair a canary took reads the canary of the binding its own request finds, and that binding's own decode profile where it names none.
 The canaries of two such bindings may name a decode profile each: a later decode of such a pair runs the canary's profile of the binding its own call's request finds.
@@ -224,11 +233,10 @@ A side's shadow that reads who holds a prompt is refused there, and so is one th
 
 Every host refuses a side that reads who holds a prompt beside such a field, on a binding of either plan.
 A routing key stands there on a binding of either plan, under a host that keys a request by the request's own binding: each of a pair's two decisions reads the key off the sources of the binding its own request takes, and an encode request's pass reads it so too, for its pair's sides alone: an item's own key picks its encoder.
-An `epd` binding's `canary` is refused there too: no encode request's pair is decided under one beside such a field yet.
 A side whose profile reads the hash ring is refused there on a binding that names a canary, the binding's own side and its canary's: no case of this build holds a ring side on such a binding.
 On a binding that names no canary such a side is taken, beside another binding's canary too: what answers the ring's question for such a model names the model's first such profile on a side too, a pair's decode side among them, or, where the model's bindings read the ring by two rules, such a profile of the request's own binding.
 A pair that other canary took walks the ring where its decode is decided again under such a binding.
-`override: allowed` is taken there on a binding of either plan, beside a pair's canary too: the profile a request names decides both sides of its pair.
+`override: allowed` is taken there on a binding of either plan, beside a canary too: the profile a request names decides both sides of its pair.
 
 A binding of either plan matches by a tenant or a band under a host that states that fact, as a binding of one profile does.
 A sessions rule stands on a binding of either plan: each of a pair's decisions reads the rule of the binding its request takes, and so does an encode request's pass.
@@ -356,8 +364,10 @@ A prefix ring names no block size, and the view's default is 16 tokens.
 A ring of fewer tokens has no key in that size, so the controller's check refuses its stage, while the gateway's own policy keys a prompt by that many tokens.
 Where no policy of the document names a size, the settings name one for such a ring: the largest size that every ring's depth and every cache boundary ends on a whole block of.
 One flag gives every ring its depth, so `--prefix-token-count 8` says `view.block_size: 8`, and a request carries one block.
-A controller keeps its own prefix ring and reads a key in the request's blocks, hashed by the size its model's workers state.
-A size above the ring's depth leaves no key, and the next stage places it.
+A controller keeps its own prefix ring, and places on it a frame that does not state where its prompt's heads stand on its gateway's ring (section 8.1).
+That ring reads a key in the request's blocks, hashed by the size its model's workers state.
+There a size above the ring's depth leaves no key, and the next stage places it.
+A frame that states those places is placed on the controller's lay of its gateway's ring, which reads no block.
 The settings name the size only where each of those depths holds no more blocks of it than a request carries (`view.max_block_hashes`, 256 at every size).
 Past that they write the document they wrote, and the check refuses it as it did.
 A size a policy names is never turned: beside `cache_aware` a ring under one block stands as it stood, and the size's own flag at the ring's depth (`--block-size 8`) binds both.
@@ -372,7 +382,8 @@ So they write a prefix ring beside any block size, and both families are bound.
 A gateway says the word at the one place that makes its catalog.
 Every document it checks is checked over that catalog: its start's, a worker label's and the launcher's print, the document that `--print-policy-spec` writes out.
 It lends the ring on every road to the engine: a single request, a pair, three sides, a later attempt and a decode asked again.
-A library host that says no word is answered as it was, and so is a controller, which keeps its own prefix ring.
+A library host that says no word is answered as it was, and so is a controller.
+Its own prefix ring still places a frame that states no place of its prompt's heads.
 
 The print is therefore a gateway's own document.
 A controller's check refuses a ring of it whose depth holds no whole block of the size: 256 tokens under `--block-size 512`.

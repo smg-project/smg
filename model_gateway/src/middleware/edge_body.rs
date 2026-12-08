@@ -34,7 +34,8 @@
 //! finished at once, as it may never be polled.
 
 use std::{
-    pin::Pin,
+    future::Future,
+    pin::{pin, Pin},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, PoisonError,
@@ -48,6 +49,7 @@ use axum::{
     response::Response,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
+use smg_grand_central::engine::Preemptible;
 
 use super::{
     logging::SpanDuty,
@@ -76,6 +78,11 @@ pub(crate) trait Permit: Send {
 pub(crate) struct BodyDuties {
     /// The admission permit: the token bucket's or the priority scheduler's.
     pub(crate) permit: Option<Box<dyn Permit>>,
+    /// The wait of a placed request that an arrival of the policy spec in
+    /// force may put out, until the body's first data frame. The body asks
+    /// it at each quiet poll ahead of that frame, and tells it the frame
+    /// ahead of the permit.
+    pub(crate) placed: Option<Preemptible>,
     /// The SSE keep-alive: a frame after an interval of silence.
     pub(crate) keep_alive: Option<KeepAlive>,
     /// When the response head left the handler: the access-log layer's
@@ -221,6 +228,8 @@ pub(crate) struct EdgeBody {
     progress: BodyProgress,
     span: Option<SpanDuty>,
     permit: Option<Box<dyn Permit>>,
+    /// The placed request's wait, until the first data frame.
+    placed: Option<Preemptible>,
     keep_alive: Option<KeepAlive>,
     /// The response's cell, when the body's producer holds it for its word
     /// on how the body ended.
@@ -231,8 +240,9 @@ pub(crate) struct EdgeBody {
     polled: bool,
     /// The first data frame went out: the permit's one-time hook is done.
     first_data_out: bool,
-    /// Ended by the wrapper itself, on a permit that refused the first frame:
-    /// stays ended, the inner body is not polled again.
+    /// Ended by the wrapper itself, on a permit that refused the first frame
+    /// or on a placed request that was put out ahead of it: stays ended, the
+    /// inner body is not polled again.
     ended: bool,
 }
 
@@ -253,6 +263,7 @@ impl EdgeBody {
             progress,
             span: duties.span.take(),
             permit: duties.permit.take(),
+            placed: duties.placed.take(),
             keep_alive: duties.keep_alive.take(),
             failure: duties.failure.take(),
             polled: false,
@@ -316,13 +327,21 @@ impl EdgeBody {
         self.keep_alive = None;
     }
 
-    /// A data frame is about to go out: whether the permit lets it. Only
-    /// the first one is asked about.
+    /// A data frame is about to go out: whether the placed request's wait
+    /// and the permit let it. Only the first one is asked about.
     fn data_frame_allowed(&mut self) -> bool {
         if self.first_data_out {
             return true;
         }
         self.first_data_out = true;
+        // Put out ahead of this frame, the request's body goes here: the
+        // placement ends with it, and that end hands the request's room on.
+        if let Some(placed) = self.placed.take() {
+            if !placed.first_byte() {
+                self.inner = Body::empty();
+                return false;
+            }
+        }
         self.permit
             .as_mut()
             .is_none_or(|permit| permit.first_data_frame())
@@ -380,6 +399,14 @@ impl HttpBody for EdgeBody {
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Pending => {
+                // Put out while its first frame is awaited: the body goes
+                // here, and the end of its placement hands the room on.
+                let put_out = |placed: &Preemptible| pin!(placed.preempted()).poll(cx).is_ready();
+                if this.placed.as_ref().is_some_and(put_out) {
+                    this.inner = Body::empty();
+                    this.placed = None;
+                    return this.end_before_first_byte();
+                }
                 // The body is quiet: the keep-alive's turn, when there is one.
                 let Some(keep_alive) = &mut this.keep_alive else {
                     return Poll::Pending;

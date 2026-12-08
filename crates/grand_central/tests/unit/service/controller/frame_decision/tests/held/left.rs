@@ -12,7 +12,7 @@ use smg_worker::kv_events::port::BatchOutcome;
 use super::*;
 use crate::{
     engine::{HashSeeds, PromptHashes},
-    service::controller::worker_objects::WorkerObjects,
+    service::controller::workers::worker_objects::WorkerObjects,
     store::Signals,
     worker_host::tests::stored_chain,
 };
@@ -42,21 +42,29 @@ const WHOLE: f64 = 8_192.0;
 /// `capacity` of them a worker. It is validated over the catalog that the
 /// standalone service serves under.
 fn sizing(capacity: u32) -> AppliedSpec {
-    let document = r#"{
-      "apiVersion": "smg.policy/v1",
-      "generation": 1,
-      "profiles": { "p": {
-        "score": [
-          { "least-load": { "mean_prefill_tokens": 64 } },
-          { "prefix-affinity": { "spill": { "uncached_credit": false } } }
-        ],
-        "pick": "best"
-      } },
-      "bindings": [{ "profile": "p" }]
-    }"#;
-    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
-    let load_limits =
-        serde_json::json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": capacity }]);
+    limited_by("sent.uncached_tokens", false, capacity)
+}
+
+/// [`sizing`]'s document, whose one load limit reads the term `used`, and
+/// whose profile credits a send to a holder with the tokens left where
+/// `credit` (`spill.uncached_credit`).
+fn limited_by(used: &str, credit: bool, capacity: u32) -> AppliedSpec {
+    let document = format!(
+        r#"{{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": {{ "p": {{
+            "score": [
+              {{ "least-load": {{ "mean_prefill_tokens": 64 }} }},
+              {{ "prefix-affinity": {{ "spill": {{ "uncached_credit": {credit} }} }} }}
+            ],
+            "pick": "best"
+          }} }},
+          "bindings": [{{ "profile": "p" }}]
+        }}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&document).expect("a document of this build");
+    let load_limits = serde_json::json!([{ "used": { used: 1 }, "capacity_per_worker": capacity }]);
     let served = Controller::served_catalog(StageRegistry::builtin());
     holding_with(document, load_limits, served)
 }
@@ -68,18 +76,21 @@ fn holding_a_head(capacity: u32) -> (Bed, WorkerId) {
     holding_a_chain(capacity, &head)
 }
 
-/// A store under [`sizing`] with one worker that reports cache events. The
+/// [`holding_under`] of [`sizing`]'s document.
+fn holding_a_chain(capacity: u32, chain: &[u64]) -> (Bed, WorkerId) {
+    holding_under(sizing(capacity), chain)
+}
+
+/// A store under `document` with one worker that reports cache events. The
 /// store is lent its holder's indexes, as a controller's build lends them,
 /// and that index says that the worker stored the chain of blocks `chain`,
 /// from the root.
-fn holding_a_chain(capacity: u32, chain: &[u64]) -> (Bed, WorkerId) {
+fn holding_under(document: AppliedSpec, chain: &[u64]) -> (Bed, WorkerId) {
     let store = Arc::new(MemoryStore::new());
     let workers = WorkerObjects::new(Arc::clone(&store));
     store.lend_cache_indexes(workers.cache_indexes());
     let (objects, tables) = (workers.holder(), workers.kv_tables());
-    store
-        .apply(sizing(capacity))
-        .expect("above the unbound start");
+    store.apply(document).expect("above the unbound start");
     let key = "http://events:8000".to_owned();
     let facts = WorkerFacts {
         key: key.clone(),
@@ -254,4 +265,74 @@ fn a_frame_cut_at_another_block_size_counts_whole() {
 
     leased(&bed, cut_frame(2, &tokens, 32));
     assert_eq!(booked_on(store), (vec![2_048.0], 1), "its half is held");
+}
+
+/// The end of a send gives back what the send put in. The worker holds the
+/// first half of two prompts, and both requests are in flight: the load
+/// limit reads the half left of each. The first lease's `Completed` frame
+/// restates nothing, and the upkeep behind it reads the second request's
+/// half. The file lends the end what its record keeps of the pick's
+/// statement, as it lends the dispatch. An end that read no holding took
+/// the whole prompt out, and the load limit then read nothing of the
+/// request in flight.
+#[test]
+fn the_end_of_a_send_to_a_holder_gives_back_the_tokens_left() {
+    let (bed, _) = holding_a_head(16_384);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let first = in_flight(&bed, &hand, prompt_of(1, true, None));
+    in_flight(&bed, &hand, prompt_of(2, true, None));
+    assert_eq!(swept(store), (vec![2.0 * LEFT], 0), "both are in flight");
+
+    completed(store, &hand, &a_completed(first.id.0, first.booked)).expect("the frame reads");
+    let unmoved = (vec![2.0 * LEFT], 0);
+    assert_eq!(booked_on(store), unmoved, "an end restates nothing");
+    assert_eq!(swept(store), (vec![LEFT], 0), "the second's half stands");
+
+    // An end that no dispatch came ahead of ends no send: no count took it,
+    // and it takes nothing of the request in flight.
+    let unsent = leased(&bed, prompt_of(3, true, None));
+    assert_eq!(booked_on(store), (vec![2.0 * LEFT], 1), "a send and a part");
+    completed(store, &hand, &a_completed(unsent.id.0, unsent.booked)).expect("the frame reads");
+    assert_eq!(swept(store), (vec![LEFT], 0), "the second's half counts on");
+}
+
+/// A release that finds its lease dispatched gives back the same. No
+/// `Completed` frame follows a gateway's `Released` frame behind its own
+/// `Dispatched`, so that release ends the send, by the tokens the dispatch
+/// counted. Three requests whose head the worker holds are in flight. One
+/// is released and one completes: the load limit reads the third's half.
+#[test]
+fn a_release_behind_its_dispatch_gives_back_the_tokens_left() {
+    let (bed, _) = holding_a_head(16_384);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let first = in_flight(&bed, &hand, prompt_of(1, true, None));
+    let second = in_flight(&bed, &hand, prompt_of(2, true, None));
+    in_flight(&bed, &hand, prompt_of(3, true, None));
+    assert_eq!(swept(store), (vec![3.0 * LEFT], 0), "three are in flight");
+
+    lifecycle::released(store, &hand, &a_released(first.id.0)).expect("the frame reads");
+    assert_eq!(swept(store), (vec![2.0 * LEFT], 0), "two halves stand");
+    completed(store, &hand, &a_completed(second.id.0, second.booked)).expect("the frame reads");
+    assert_eq!(swept(store), (vec![LEFT], 0), "the third's half stands");
+}
+
+/// A load limit of whole sends reads each end whole under a profile that
+/// credits. The profile writes `spill.uncached_credit: true`, and the load
+/// limit reads `sent.tokens`: its count takes each send whole, whatever
+/// the profile's own count credits. Two requests whose head the worker
+/// holds count two whole prompts, and the first's end leaves one.
+#[test]
+fn a_load_limit_of_whole_sends_reads_whole_under_a_profile_that_credits() {
+    let head: Vec<u64> = (1..=HEAD).collect();
+    let (bed, _) = holding_under(limited_by("sent.tokens", true, 32_768), &head);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let first = in_flight(&bed, &hand, prompt_of(1, true, None));
+    in_flight(&bed, &hand, prompt_of(2, true, None));
+    assert_eq!(swept(store), (vec![2.0 * WHOLE], 0), "both count whole");
+
+    completed(store, &hand, &a_completed(first.id.0, first.booked)).expect("the frame reads");
+    assert_eq!(swept(store), (vec![WHOLE], 0), "one whole prompt stands");
 }

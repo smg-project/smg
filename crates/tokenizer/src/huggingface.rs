@@ -4317,31 +4317,6 @@ fn apply_deepseek_v4(
 // ---------------------------------------------------------------------------
 // DeepSeek V4.1 dispatch shim
 // ---------------------------------------------------------------------------
-/// Attach `tools` to the FIRST message whose role is `system`, wherever it
-/// appears in the conversation — the engine's V4.1 rule. This differs from V3.2/V4's
-/// [`inject_tools_into_messages`], which only rewrites a *leading* system
-/// message. Synthesizes an empty leading system message when none exists.
-fn inject_tools_into_first_system_message(
-    messages: &[serde_json::Value],
-    tools: Option<&[serde_json::Value]>,
-) -> Option<Vec<serde_json::Value>> {
-    let tools = tools?;
-    if tools.is_empty() {
-        return None;
-    }
-    let mut owned: Vec<serde_json::Value> = messages.to_vec();
-    let system_index = owned
-        .iter()
-        .position(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"));
-    let index = system_index.unwrap_or_else(|| {
-        owned.insert(0, serde_json::json!({ "role": "system", "content": "" }));
-        0
-    });
-    if let Some(obj) = owned[index].as_object_mut() {
-        obj.insert("tools".into(), serde_json::Value::Array(tools.to_vec()));
-    }
-    Some(owned)
-}
 
 /// A V4.1 boolean template kwarg (`thinking`, `drop_thinking`): `None` when
 /// absent or JSON `null`; a present value that isn't a JSON boolean is an
@@ -4412,10 +4387,11 @@ fn continues_final_assistant_message(
     params.continue_final_message && final_message_is_assistant(messages)
 }
 
-/// DeepSeek V4.1 chat-template shim. Order: attach tools to the first system
-/// message (the engine's rule) -> resolve `reasoning_effort` -> resolve the
-/// thinking mode -> `drop_thinking` -> stamp `wo_eos` on a trailing assistant
-/// message when `continue_final_message` asks -> encode.
+/// DeepSeek V4.1 chat-template shim. Order: resolve `reasoning_effort` ->
+/// resolve the thinking mode -> `drop_thinking` -> stamp `wo_eos` on a
+/// trailing assistant message when `continue_final_message` asks -> encode,
+/// the encoder rendering the request's tools on the first system message (the
+/// engine's rule).
 ///
 /// `continue_final_message` with a trailing assistant message is the
 /// encoder's `wo_eos` route (no EOS, no generation header). The gateway sends
@@ -4468,9 +4444,9 @@ fn apply_deepseek_v41(
     // A developer message reaches the encoder as written, as the engine's
     // renderer hands it to its tokenizer wrapper (no developer-to-system
     // rewrite on this path, see `apply_deepseek_v4`); the request's tools
-    // ride on the system message the wrapper step attaches them to.
-    let owned = inject_tools_into_first_system_message(messages, params.tools);
-    let mut msgs: Vec<serde_json::Value> = owned.unwrap_or_else(|| messages.to_vec());
+    // go to the encoder as they stand, and it renders them on the first
+    // system message.
+    let mut msgs: Vec<serde_json::Value> = messages.to_vec();
 
     let effort_kwarg = params
         .template_kwargs
@@ -4532,7 +4508,7 @@ fn apply_deepseek_v41(
         reasoning_effort,
         effort_table,
     };
-    deepseek_v41::render_messages(msgs, thinking_mode, &encode_params)
+    deepseek_v41::render_messages(msgs, params.tools, thinking_mode, &encode_params)
         .map_err(|e| Error::msg(format!("DeepSeek V4.1 encode failed: {e}")))
 }
 

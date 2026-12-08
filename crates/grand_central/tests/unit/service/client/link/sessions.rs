@@ -51,7 +51,7 @@ async fn a_session_whose_stream_is_gone_at_its_start_leaves_the_line_standing() 
     let readers = link
         .shared
         .start(
-            seat.session,
+            seat.session(),
             welcome(1, GRACE),
             WELCOME_TERM,
             UnboundedReceiverStream::new(session),
@@ -124,7 +124,7 @@ async fn what_an_ended_session_left_behind_reaches_nothing_of_the_next() {
     let link = peer.link.clone();
     let mut stale = Box::pin(link.ask(request(1), WAIT));
     assert!(poll(stale.as_mut()).is_pending());
-    let first = link.shared.state.lock().session;
+    let first = link.shared.state().session;
     peer.end_session().await;
 
     drop(peer.redial(1));
@@ -149,7 +149,7 @@ async fn what_an_ended_session_left_behind_reaches_nothing_of_the_next() {
         ..ControllerFrame::default()
     };
     shared.read_session(first, above);
-    Shared::end(shared.state.lock(), first, Error::LinkEnded);
+    Shared::end(shared.state(), first, Error::LinkEnded);
     assert!(link.stands() && link.ended().is_none());
     assert_eq!(link.term_floor(), WELCOME_TERM);
     assert!(poll(asked.as_mut()).is_pending());

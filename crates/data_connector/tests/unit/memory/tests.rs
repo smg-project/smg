@@ -2208,6 +2208,180 @@ async fn a_create_copies_its_answer_behind_the_lock() {
     );
 }
 
+/// A record under `id` of `tenant`, open (`in_progress`), with `marker` as
+/// its object's text.
+fn tenant_record(id: &str, tenant: Option<&str>, marker: &str) -> StoredResponse {
+    let mut record = StoredResponse::new(None);
+    record.id = ResponseId::from(id);
+    record.tenant = tenant.map(str::to_string);
+    record.raw_response = json!({"status": "in_progress", "text": marker});
+    record
+}
+
+#[tokio::test]
+async fn a_write_does_not_replace_a_record_of_another_tenant_under_its_id() {
+    let store = MemoryResponseStorage::new();
+    let id = ResponseId::from("resp_shared");
+    store
+        .store_response(tenant_record("resp_shared", Some("a"), "first"))
+        .await
+        .expect("the first record");
+
+    // Another tenant, and a write with no tenant, are refused by both writes
+    // with the storage error; the record of the tenant that holds the id
+    // stays as it was.
+    for writer in [Some("b"), None] {
+        let refused = store
+            .store_response(tenant_record("resp_shared", writer, "second"))
+            .await;
+        assert!(
+            matches!(refused, Err(ResponseStorageError::StorageError(_))),
+            "{writer:?}: {refused:?}"
+        );
+        let refused = store
+            .store_response_if_open(tenant_record("resp_shared", writer, "second"))
+            .await;
+        assert!(
+            matches!(refused, Err(ResponseStorageError::StorageError(_))),
+            "{writer:?}: {refused:?}"
+        );
+    }
+    let kept = store.get_response(&id).await.unwrap().expect("kept");
+    assert_eq!(kept.tenant.as_deref(), Some("a"));
+    assert_eq!(kept.raw_response["text"], "first");
+
+    // The tenant that holds the id replaces it, as before.
+    store
+        .store_response(tenant_record("resp_shared", Some("a"), "again"))
+        .await
+        .expect("the same tenant replaces");
+    assert!(matches!(
+        store
+            .store_response_if_open(tenant_record("resp_shared", Some("a"), "open"))
+            .await,
+        Ok(ConditionalStore::Stored)
+    ));
+    let kept = store.get_response(&id).await.unwrap().expect("kept");
+    assert_eq!(kept.raw_response["text"], "open");
+
+    // An untenanted deployment replaces its records as before.
+    let untenanted = ResponseId::from("resp_plain");
+    for marker in ["first", "second"] {
+        store
+            .store_response(tenant_record("resp_plain", None, marker))
+            .await
+            .expect("no tenant replaces no tenant");
+    }
+    let plain = store
+        .get_response(&untenanted)
+        .await
+        .unwrap()
+        .expect("kept");
+    assert_eq!(plain.raw_response["text"], "second");
+}
+
+/// A record of another tenant past the retention does not refuse a write
+/// under its id: the bounds drop it before the check looks again.
+#[tokio::test]
+async fn an_expired_record_of_another_tenant_does_not_refuse_a_write() {
+    let store = MemoryResponseStorage::with_config(&MemoryConfig {
+        retention_secs: Some(60),
+        ..MemoryConfig::default()
+    });
+    let aged = tenant_record("resp_aged", Some("a"), "old");
+    let written = Utc::now() - TimeDelta::seconds(61);
+    assert!(store.store_response_if_absent_at(aged, written).is_ok());
+
+    store
+        .store_response(tenant_record("resp_aged", Some("b"), "new"))
+        .await
+        .expect("the record past the retention refuses nothing");
+    let kept = store
+        .get_response(&ResponseId::from("resp_aged"))
+        .await
+        .unwrap()
+        .expect("the new record");
+    assert_eq!(kept.tenant.as_deref(), Some("b"));
+    assert_eq!(kept.raw_response["text"], "new");
+    assert_eq!(store.stats().response_count, 1);
+}
+
+/// A write of the same tenant over its record past the retention replaces
+/// it in its place in the order, as any replaced record, so the pass of that
+/// write drops it.
+#[tokio::test]
+async fn a_write_over_an_expired_record_of_its_tenant_keeps_its_place() {
+    let store = MemoryResponseStorage::with_config(&MemoryConfig {
+        retention_secs: Some(60),
+        ..MemoryConfig::default()
+    });
+    let aged = tenant_record("resp_aged", Some("a"), "old");
+    let written = Utc::now() - TimeDelta::seconds(61);
+    assert!(store.store_response_if_absent_at(aged, written).is_ok());
+
+    store
+        .store_response(tenant_record("resp_aged", Some("a"), "new"))
+        .await
+        .expect("the same tenant replaces");
+    assert!(
+        store
+            .get_response(&ResponseId::from("resp_aged"))
+            .await
+            .unwrap()
+            .is_none(),
+        "the replaced record kept the place of the old one"
+    );
+    assert_eq!(store.stats().response_count, 0);
+}
+
+/// A running record the count bound passed over is queued again behind a
+/// newer entry, where the pass of a write ends before it: its own stamp
+/// decides whether it refuses a write of another tenant under its id.
+#[tokio::test]
+async fn a_record_queued_again_is_judged_by_its_own_stamp() {
+    for (age, stored) in [(61, true), (40, false)] {
+        let store = MemoryResponseStorage::with_config(&MemoryConfig {
+            max_responses: 2,
+            retention_secs: Some(60),
+            ..MemoryConfig::default()
+        });
+        let base = Utc::now();
+        let at = |seconds: i64| base - TimeDelta::seconds(age - seconds);
+        let held = tenant_record("resp_held", Some("a"), "old");
+        assert!(store.store_response_if_absent_at(held, at(0)).is_ok());
+        // Two finished records over the bound: the running one is queued
+        // again behind them and the older finished one goes.
+        for (seconds, id) in [(30, "resp_done_1"), (31, "resp_done_2")] {
+            let mut done = tenant_record(id, Some("a"), "done");
+            done.raw_response["status"] = json!("completed");
+            assert!(store.store_response_if_absent_at(done, at(seconds)).is_ok());
+        }
+        assert_eq!(store.stats().response_count, 2);
+
+        let written = store
+            .store_response(tenant_record("resp_held", Some("b"), "new"))
+            .await;
+        let kept = store
+            .get_response(&ResponseId::from("resp_held"))
+            .await
+            .unwrap()
+            .expect("a record under the id");
+        if stored {
+            assert!(written.is_ok(), "{age}: {written:?}");
+            assert_eq!(kept.tenant.as_deref(), Some("b"));
+            assert_eq!(kept.raw_response["text"], "new");
+        } else {
+            assert!(
+                matches!(written, Err(ResponseStorageError::StorageError(_))),
+                "{age}: {written:?}"
+            );
+            assert_eq!(kept.tenant.as_deref(), Some("a"));
+            assert_eq!(kept.raw_response["text"], "old");
+        }
+        assert_eq!(store.stats().response_count, 2);
+    }
+}
+
 /// A conditional write that meets a closed record copies it behind the lock,
 /// as a lookup does: the lock covers the check and one reference count, so a
 /// store or a lookup does not wait for the copy of a large record.

@@ -10,14 +10,15 @@
 use std::{cmp::Ordering, sync::Arc};
 
 use super::{
-    above_zero, at_least_one, at_or_above_zero, named_term, unit_interval, At, Named, NamedHold,
-    StageInputs,
+    above_zero,
+    admission::{CAPACITY_LEFT, NO_CAPACITY, UNSET},
+    at_least_one, at_or_above_zero, named_term, unit_interval, At, Named, NamedHold, StageInputs,
 };
 use crate::{
     document::spec::{
         Capacity, ConsistentHashParams, FilterSpec, FilterStage, HasRoomParams, HashDepth,
         HashDepths, LeastCostParams, Needs, PickSpec, PickStage, ProfileSpec, ScoreSpec,
-        ScoreStage, SpecError, Unreported, ViewSpec, COST_PARAMETER_LIMIT, MAX_SAMPLE,
+        ScoreStage, SpecError, Unreported, ViewSpec, Written, COST_PARAMETER_LIMIT, MAX_SAMPLE,
         RELATIVE_MARGIN_LIMIT, SAMPLING_PICKERS, TYPED_PICKERS,
     },
     engine::framework::{Filter, Picker, Profile, Scorer, WeightedScorer},
@@ -786,39 +787,42 @@ fn filter_of(
     }
 }
 
-/// One worker's capacity as the field `capacity` under `at` writes it: a
+/// One worker's capacity as the field `field` under `at` writes it: a
 /// finite number above zero, or a signal the document declares, with its
 /// column. Under a signal the number is that of a capacity of one: a
-/// row's value scales it. The rule of `has-room` and an admission's load limit
-/// write the field alike.
+/// row's value scales it. The rule of `has-room` and an admission's load
+/// limit each write the field `capacity_per_worker`: the two hold one
+/// value alike.
 pub(super) fn capacity_of(
     capacity: &Capacity,
     signals: &[SignalColumn],
     at: &At,
+    field: &str,
 ) -> Result<(f64, Option<SignalColumn>), SpecError> {
     match capacity {
         Capacity::Fixed(capacity) if capacity.is_finite() && *capacity > 0.0 => {
             Ok((*capacity, None))
         }
-        Capacity::Fixed(capacity) => {
-            Err(at.bad("capacity", capacity, "a finite number above zero"))
-        }
+        Capacity::Fixed(capacity) => Err(at.bad(field, capacity, "a finite number above zero")),
         // A name is a declared signal's: no field of this build holds a
         // capacity.
         Capacity::Field(name) => match signal_named(name) {
             Some(signal) => {
                 let column = column_named(signals, signal)
-                    .ok_or_else(|| at.bad("capacity", name, "a signal the document declares"))?;
+                    .ok_or_else(|| at.bad(field, name, "a signal the document declares"))?;
                 Ok((1.0, Some(column.clone())))
             }
-            None => Err(at.bad("capacity", name, "a declared signal, written signal.<name>")),
+            None => Err(at.bad(field, name, "a declared signal, written signal.<name>")),
         },
     }
 }
 
 /// Check the rule's parameters while resolving the field names into
 /// readers and the signals' names into their columns. Only a term that
-/// reads sends makes the profile's count.
+/// reads sends makes the profile's count. A rule that still writes the
+/// word `capacity` is refused first, by that word's own path: its author
+/// is told where the word is written now, never that the new word is
+/// unset.
 fn has_room_of(
     p: &HasRoomParams,
     signals: &[SignalColumn],
@@ -826,6 +830,9 @@ fn has_room_of(
     max_age_ms: Option<u64>,
     at: &At,
 ) -> Result<Box<dyn Filter>, SpecError> {
+    if let Some(Written(written)) = &p.capacity {
+        return Err(at.bad("capacity", written, CAPACITY_LEFT));
+    }
     // The first name, in name order, which is the map's own: a rule that
     // comes to read nothing of a worker is refused by it.
     let Some(first) = p.used.keys().next().map(String::as_str) else {
@@ -859,7 +866,10 @@ fn has_room_of(
             None => request_tokens = coefficient,
         }
     }
-    let (capacity, capacity_signal) = capacity_of(&p.capacity, signals, at)?;
+    // The word has no default: a rule that leaves it out is refused here.
+    let capacity = p.capacity_per_worker.as_ref();
+    let capacity = capacity.ok_or_else(|| at.bad("capacity_per_worker", UNSET, NO_CAPACITY))?;
+    let (capacity, capacity_signal) = capacity_of(capacity, signals, at, "capacity_per_worker")?;
     // Under a capacity that is a number, the request's own values alone are
     // one answer for every row: such a rule reads nothing of a worker, and
     // it keeps every row or steps aside. A signal in the sum reads a worker,

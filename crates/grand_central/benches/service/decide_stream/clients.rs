@@ -15,9 +15,10 @@ use smg_grand_central::{
     engine::WorkerId,
     service::proto::{
         completed::Class, controller_frame, decide_answer::Answer, decision::Outcome,
-        gateway_frame::Frame, grand_central_client::GrandCentralClient, Completed, ControllerFrame,
-        DecideRequest, Decision, Dispatched, GatewayFrame, HashKind, Hello, Phase as WirePhase,
-        RequestFacts as WireFacts, Side,
+        gateway_frame::Frame, grand_central_client::GrandCentralClient, identity, Completed,
+        ControllerFrame, DecideAnswer, DecideRequest, Decision, Dispatched, EncodeItems,
+        GatewayFrame, HashKind, Hello, Identity, Phase as WirePhase, RequestFacts as WireFacts,
+        Side,
     },
     store::{GatewayId, Hand, MemoryStore},
     tracking::{self, Dispatch, LeaseId, ReleaseReason, Said, Side as LeaseSide, TransportClass},
@@ -57,6 +58,9 @@ const BLOCK_TOKENS: u64 = 16;
 const BODY: u32 = 64;
 const TOKENS_IN: u32 = 64;
 const TOKENS_OUT: u32 = 16;
+/// The band a request of a row under a load limit states: one that the
+/// row's admission holds.
+const HELD_BAND: i32 = -100;
 /// A stream's window of credit, as the `Welcome` states it.
 const WINDOW: u64 = 128;
 /// An offered request handed over this long after it was due is counted
@@ -186,6 +190,9 @@ struct Answered {
     lease: Option<u64>,
     /// The pick's first target: the member a gateway dispatches to.
     served: u64,
+    /// The decode that target names beside itself, where the pick is a
+    /// pair's.
+    decode: Option<u64>,
 }
 
 /// A request that is over, as its stream tells the gateway's session: the
@@ -230,15 +237,38 @@ impl Ends {
     /// frames on their way.
     ///
     /// At the door a lease ends by a release, as a client that went away
-    /// ends one. On the `road` under a limit of tokens it ends by a good
-    /// end with its worker's counts ([`counts`]), the word a limit reads.
+    /// ends one. On a `road` under a limit of tokens it ends by a good end
+    /// with its worker's counts ([`counts`]), the word a limit reads. A
+    /// pair's lease ends a side at a time there, an encode request's too:
+    /// its prefill's good end, which gives no token, then its decode's with
+    /// the request's counts. On a `road` under a load limit the pick is
+    /// told dispatched first, as a gateway tells one, and then ends by a
+    /// good end that states no count: a load limit reads none, and the end
+    /// of its send gives back what the dispatch counted.
     async fn over(&mut self, gateway: GatewayId, pick: &Answered, road: Road) {
         match self {
             Self::Door(store, hand) => {
                 if let Some(lease) = pick.lease {
                     let hand = hand.get_or_insert_with(|| Hand::new(gateway));
                     let ended = if road.limited() {
-                        Said::Completed(counts(pick.served))
+                        let (side, served) = match pick.decode {
+                            Some(decode) => {
+                                let prefill = counts(LeaseSide::Prefill, pick.served, 0);
+                                store.hand(hand, LeaseId(lease), Said::Completed(prefill));
+                                (LeaseSide::Decode, decode)
+                            }
+                            None => {
+                                assert!(!road.pair(), "a pair's pick names its decode");
+                                (LeaseSide::Single, pick.served)
+                            }
+                        };
+                        Said::Completed(counts(side, served, TOKENS_OUT))
+                    } else if road.sent().is_some() {
+                        let mut sent = Dispatch::default();
+                        sent.side = LeaseSide::Single;
+                        store.hand(hand, LeaseId(lease), Said::Dispatched(sent, Instant::now()));
+                        let ended = tracking::Outcome::reported(200, TransportClass::Ok);
+                        Said::Completed(ended.with_served(LeaseSide::Single, WorkerId(pick.served)))
                     } else {
                         Said::Released(None, ReleaseReason::ClientGone)
                     };
@@ -289,14 +319,15 @@ impl Ends {
     }
 }
 
-/// The good end of a request under a limit of tokens, as a session's
-/// `Completed` frame states one: served by the member the pick named, with
-/// the tokens that worker read and the tokens it gave.
-fn counts(served: u64) -> tracking::Outcome {
-    let mut ended = tracking::Outcome::reported(200, TransportClass::Ok)
-        .with_served(LeaseSide::Single, WorkerId(served));
+/// The good end of `side` of a request under a limit of tokens, as a
+/// session's `Completed` frame states one: served by the member the pick
+/// named for that side, with the tokens that worker read and the tokens it
+/// gave, `tokens_out`. A pair's prefill gives none.
+fn counts(side: LeaseSide, served: u64, tokens_out: u32) -> tracking::Outcome {
+    let mut ended =
+        tracking::Outcome::reported(200, TransportClass::Ok).with_served(side, WorkerId(served));
     ended.tokens_in = TOKENS_IN;
-    ended.tokens_out = TOKENS_OUT;
+    ended.tokens_out = tokens_out;
     ended
 }
 
@@ -304,7 +335,8 @@ fn counts(served: u64) -> tracking::Outcome {
 /// the setup drifted, and the row would print another path's numbers.
 /// Reads the decision's place in a stream's tally of ties, by its trace's
 /// three best rows (two score alike where their scores are one value, bit
-/// for bit), the lease its answer carried and its first target.
+/// for bit), the lease its answer carried, its first target and the decode
+/// that a pair's first target names.
 fn answered(decision: &Decision) -> Answered {
     let first = match &decision.outcome {
         Some(Outcome::Pick(pick)) => pick.targets.first(),
@@ -324,6 +356,25 @@ fn answered(decision: &Decision) -> Answered {
         short: top.len() < 3,
         lease: decision.leases.first().map(|lease| lease.id),
         served: first.map_or(0, |target| target.id),
+        decode: first
+            .and_then(|target| target.pair.as_ref())
+            .map(|pair| pair.decode_id),
+    }
+}
+
+/// A pick of an encode plan's row places the request's one item: beside the
+/// pick, the answer names that item's encoder. An answer that names none is
+/// a plain pair's, and the row would print that path's numbers.
+fn item_placed(answer: &DecideAnswer, road: Road) {
+    if road.encodes() {
+        let encoders = answer
+            .encode
+            .as_ref()
+            .map_or(0, |placed| placed.encoders.len());
+        assert_eq!(
+            encoders, 1,
+            "an encode request's pick names its item's encoder"
+        );
     }
 }
 
@@ -340,12 +391,24 @@ fn blocks(prompt: u64) -> Vec<u64> {
         .collect()
 }
 
+/// The one item a request of an encode plan's row carries: a key of the
+/// request's own, as a hash.
+fn item(id: u64) -> EncodeItems {
+    let mut key = Identity::default();
+    key.form = Some(identity::Form::Hash((id << 8) | 1));
+    let mut items = EncodeItems::default();
+    items.keys = vec![key];
+    items
+}
+
 /// Request `id` of a row, for one of its models, as the row's road asks
 /// it: a pair's enters at its prefill, and says so where its decode is sent
-/// later. A hashed row's request carries one of its prompts, in turn, as
-/// blocks of tokens, or as windows of text on that row's road. A request
+/// later. An encode plan's enters at the encode phase with its one item
+/// ([`item`]). A hashed row's request carries one of its prompts, in turn,
+/// as blocks of tokens, or as windows of text on that row's road. A request
 /// under a limit of tokens states the size of its body ([`BODY`]), which
-/// the limit charges it.
+/// the limit charges it. A request under a load limit states a band that
+/// its admission holds ([`HELD_BAND`]), from a host that holds requests.
 ///
 /// With `call`, the lease the request's first answer carried, the frame is
 /// the request's decode call: the request's own frame under that lease. Its
@@ -355,7 +418,9 @@ fn request(id: u64, models: &[String], road: Road, call: Option<u64>) -> DecideR
     let name = models
         .get(slot(id) % models.len().max(1))
         .expect("a model of the row");
-    let phase = if road.pair() {
+    let phase = if road.encodes() {
+        WirePhase::Encode
+    } else if road.pair() {
         WirePhase::Prefill
     } else {
         WirePhase::default()
@@ -391,13 +456,18 @@ fn request(id: u64, models: &[String], road: Road, call: Option<u64>) -> DecideR
         wire_facts.prompt_tokens = prompt_tokens;
         wire_facts.hash_kind = hash_kind;
         wire_facts.block_size = block_size;
+        if road.sent().is_some() {
+            wire_facts.priority = HELD_BAND;
+        }
         wire_facts
     });
     decide_request.constraints = None;
     decide_request.again = false;
     decide_request.decode_later = road.later();
     decide_request.decode_of = call;
+    decide_request.holds_requests = road.sent().is_some();
     decide_request.body_tokens = if road.limited() { BODY } else { 0 };
+    decide_request.encode = road.encodes().then(|| item(id));
     decide_request
 }
 
@@ -501,6 +571,7 @@ pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tall
             continue;
         }
         if let Some(pick) = &pick {
+            item_placed(&answer, shape.road);
             ends.over(gateway, pick, shape.road).await;
         }
         if done == shape.warm {
@@ -628,6 +699,7 @@ pub(super) async fn offer(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Ta
             _ => continue,
         };
         if let Some(pick) = &pick {
+            item_placed(&answer, shape.road);
             ends.over(gateway, pick, shape.road).await;
         }
         let id: [u8; 8] = answer

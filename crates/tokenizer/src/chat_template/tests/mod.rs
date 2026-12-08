@@ -410,6 +410,42 @@ fn a_parts_list_a_template_prints_comes_out_as_the_engine_writes_it() {
     );
 }
 
+/// A template of the openai content format gets a tool result of text parts
+/// alone as one text, its parts joined by a newline, as the engine hands it;
+/// a tool result with a part of another kind keeps its parts.
+#[test]
+fn a_tool_result_of_text_parts_reaches_a_parts_template_as_one_text() {
+    let template = "{%- for m in messages %}<|{{ m.role }}|>\
+                    {%- if m.content is string %}{{ m.content }}\
+                    {%- else %}{%- for part in m.content %}[{{ part.type }}]\
+                    {%- if part.type == 'text' %}{{ part.text }}{%- endif %}{%- endfor %}\
+                    {%- endif %}{%- endfor %}";
+    let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+    assert_eq!(state.content_format(), ChatTemplateContentFormat::OpenAI);
+    let render = |content: JsonValue| {
+        state
+            .apply(
+                &[serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": content})],
+                ChatTemplateParams::default(),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        render(serde_json::json!([
+            {"type": "text", "text": "Sunny, "},
+            {"type": "text", "text": "21 C"}
+        ])),
+        "<|tool|>Sunny, \n21 C"
+    );
+    assert_eq!(
+        render(serde_json::json!([
+            {"type": "text", "text": "chart"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+        ])),
+        "<|tool|>[text]chart[image_url]"
+    );
+}
+
 /// A configuration that ships its templates as a named list is read as
 /// transformers reads it: `default` renders a plain request, `tool_use`
 /// one that declares tools; a string stays the one template; a replacement
@@ -1077,6 +1113,51 @@ fn dict_builds_a_map_from_pairs_as_python_does() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("2 is required"), "{error}");
+}
+
+/// `tojson` spells a float of a message as Python's `json.dumps` does:
+/// an exponent with a sign and two digits at least from 1e16 up and under
+/// 1e-4, positional between.
+#[test]
+fn tojson_spells_a_float_as_python_does() {
+    let messages = [serde_json::json!({
+        "role": "user",
+        "spec": {"maximum": 1e16, "minimum": 1e-5, "step": 1.5e-7, "unit": 0.25},
+    })];
+    let processor =
+        ChatTemplateProcessor::new("{{ messages[0].spec | tojson }}".to_string()).unwrap();
+    let rendered = processor
+        .apply_chat_template(&messages, ChatTemplateParams::default())
+        .unwrap();
+    assert_eq!(
+        rendered,
+        r#"{"maximum": 1e+16, "minimum": 1e-05, "step": 1.5e-07, "unit": 0.25}"#
+    );
+}
+
+/// A float that lies halfway between the two shortest spellings that read
+/// back to it takes the even last digit, in `tojson` and in a printed list
+/// alike: the strings `python3 -c 'print(repr([...]))'` writes.
+#[test]
+fn a_float_halfway_between_two_spellings_takes_the_even_digit() {
+    let messages = [serde_json::json!({
+        "role": "user",
+        // Exactly 1658206780088562.25, 1658206780088562.75,
+        // -1052730259603333.25 and 233115890514796.125.
+        "spec": [1658206780088562.2, 1658206780088562.8, -1052730259603333.2, 233115890514796.12],
+    })];
+    let processor = ChatTemplateProcessor::new(
+        "{{ messages[0].spec | tojson }}|{{ messages[0].spec }}".to_string(),
+    )
+    .unwrap();
+    let rendered = processor
+        .apply_chat_template(&messages, ChatTemplateParams::default())
+        .unwrap();
+    assert_eq!(
+        rendered,
+        "[1658206780088562.2, 1658206780088562.8, -1052730259603333.2, 233115890514796.12]|\
+         [1658206780088562.2, 1658206780088562.8, -1052730259603333.2, 233115890514796.12]"
+    );
 }
 
 /// `tojson` writes the template value straight into its text; the text is

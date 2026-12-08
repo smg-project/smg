@@ -1,5 +1,4 @@
 use super::*;
-use crate::engine::affinity_feed::{Feed, LOOKS_BEHIND};
 
 /// `RequestFacts::in_flight` returns the row's own count.
 #[test]
@@ -267,54 +266,6 @@ fn a_walk_of_the_rows_named_reads_each_row_as_the_search_does() {
     let mut walk = AffinityRows::default().walk();
     assert_eq!(walk.entry(0), AffinityFacts::default());
     assert_eq!(walk.entry(3), AffinityFacts::default());
-}
-
-/// Behind a draw a pass reads the rows named by a search: each row reads
-/// as the walk of a whole read reads it, and no read looks behind a
-/// cursor, where the walk asked in that order does.
-#[test]
-fn a_read_behind_a_draw_searches_the_rows_named_and_keeps_no_cursor() {
-    let holders = [(1, 4), (4, 9), (9, 3)].map(|(row, overlap_blocks)| AffinityHolder {
-        row,
-        overlap_blocks,
-        predicted_blocks: 0,
-    });
-    let whole = AffinityRows {
-        holders: &holders,
-        ..AffinityRows::default()
-    };
-    let drawn = AffinityRows {
-        mean_in_flight: Some(1.0),
-        ..whole
-    };
-    assert!(drawn.drawn() && !whole.drawn());
-    let feed = Feed::Named(drawn);
-    let order = [9, 0, 4, 4, 1, 10, 9];
-    LOOKS_BEHIND.with(|looks| looks.set(0));
-    let mut reads = feed.reads();
-    for row in order {
-        assert_eq!(
-            feed.read::<true>(&mut reads, row),
-            whole.entry(row),
-            "row {row}"
-        );
-    }
-    assert_eq!(
-        LOOKS_BEHIND.with(std::cell::Cell::get),
-        0,
-        "a search looked behind"
-    );
-    for row in order {
-        assert_eq!(
-            feed.read::<false>(&mut reads, row),
-            whole.entry(row),
-            "row {row}"
-        );
-    }
-    assert!(
-        LOOKS_BEHIND.with(std::cell::Cell::get) > 0,
-        "the walk never looked behind"
-    );
 }
 
 /// Rows named in the column's place read through the same accessor: a

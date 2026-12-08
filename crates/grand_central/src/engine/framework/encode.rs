@@ -594,6 +594,19 @@ fn admitted_places<'a>(
     (!held_off).then_some(places.as_slice())
 }
 
+/// Holds the places a decode's number counts
+/// ([`Scratch::counted_places`]) to the decodes that take images, as
+/// [`admitted_places`] holds the side's own.
+///
+/// Cold and out of line: only a request that names its decode by a number
+/// under a binding that lists labels states such places, and the pass
+/// stays laid out as it was for every other request.
+#[cold]
+#[inline(never)]
+fn hold_to_vision(counted: &mut Vec<u32>, decodes: &[Candidate]) {
+    counted.retain(|&at| decodes.get(at as usize).is_some_and(|row| row.vision));
+}
+
 /// What a request wants of an encoder: its media, its wire, and its part
 /// of a hard demand ([`Constraints::demands`] of the encode side). One
 /// value for every test of the pass, so each reads one request.
@@ -1002,9 +1015,13 @@ impl Engine {
     /// `affinity-column`, as the pair entry names it. So does
     /// a column on the request, or rows named on it, before a stage of the
     /// encode side is asked. A number on the decode side
-    /// ([`Constraints::target_worker`]) names `target-worker`: this entry
-    /// counts none. A request's one call holds an encode request to the
-    /// pair it names by the places of that pair's two lists.
+    /// ([`Constraints::target_worker`]) beside no places names
+    /// `target-worker`, as the pair entry names it. Beside places the
+    /// pair's decision counts it among the decodes this pass admits: a
+    /// decode that takes no images takes no number of a request held to
+    /// them. A request's one call holds an encode request to the pair it
+    /// names by the places of that pair's two lists, and lends the decodes'
+    /// places where the decode's side alone reads the number.
     ///
     /// The one list this side hands on in a pool's stead, the encoders it
     /// offers a key, is numbered anew. A mask ([`Constraints::stalled`])
@@ -1085,7 +1102,9 @@ impl Engine {
     /// the pair holds no row, the request is answered there as its pair
     /// alone is, over no candidate ([`Self::decide_over_an_empty_list`]):
     /// with `unmet`, `cx` and `decode_cx` are the request's own
-    /// constraints, with no list's places or mask. The
+    /// constraints, with no list's places or mask. `decode_cx` states no
+    /// number there, where its host stated places and the demand took
+    /// them: a number beside none is declined ahead of the demand. The
     /// encoders' `places` answer waits behind the side's stage, as it
     /// waits behind a gap of the pair's membership. A
     /// request with no item reads no encoder: its caller sheds it ahead of
@@ -1236,12 +1255,20 @@ impl Engine {
             *room = turned_away(ShedReason::PolicyDeclined, AFFINITY_COLUMN, unbound);
             return;
         }
-        // This entry counts no number: one on its decode side is declined.
-        // A request's call holds an encode request to the pair it names by
-        // places.
+        // A number on the decode side beside no places is declined, as the
+        // pair's entry declines it. Beside places the pair's decision
+        // counts it below, among the decodes this pass admits. The road of
+        // a number is said to be the rare one, so that its read of the
+        // places stays behind the test of the number: built as one test
+        // with it, that read costs a decision that states no number five
+        // instructions or more here, and behind a call more still
+        // (counted with Callgrind).
         if decode_cx.target_worker.is_some() {
-            *room = turned_away(ShedReason::PolicyDeclined, TARGET_WORKER, unbound);
-            return;
+            std::hint::cold_path();
+            if decode_cx.places.is_none() {
+                *room = turned_away(ShedReason::PolicyDeclined, TARGET_WORKER, unbound);
+                return;
+            }
         }
         debug_assert_indexed(encode.encoders);
         debug_assert_cells(encode.signal_cells, encode.encoders);
@@ -1463,7 +1490,9 @@ impl Engine {
         // No gap of the pairs' membership stands, and the encoders' places
         // hold the request off every encoder that takes it. The decision
         // says whose places they are ([`Scratch::shed_over`]): a side of
-        // the pair held off below bears the same name, and says no word.
+        // the pair held off below bears the same name. The decodes' side
+        // says its word there too, and the prefills' says none: no call
+        // reads one behind that refusal.
         if held_off {
             scratch.shed_over = Some(ShedOver::Encoders);
             *room = gap(PLACES);
@@ -1508,9 +1537,20 @@ impl Engine {
             let (whole, stated) = (pools.decodes.len(), decode_cx.places);
             let admitted = admitted_places(&mut side.decode_places, whole, stated, sees);
             let Some(places) = admitted else {
+                // The decision says the decodes: a call that lent it the
+                // decodes its request's number counts tells this refusal
+                // from the prefills' by the word.
+                scratch.shed_over = Some(ShedOver::Decodes);
                 *room = gap(PLACES);
                 return;
             };
+            // A number that counts more places than the side may take
+            // ([`Constraints::counted`]) counts the decodes this pass
+            // admits among them, as it does where it counts the side's
+            // own: the list is held in place to those that take images.
+            if decode_cx.counted {
+                hold_to_vision(scratch.counted_places(), pools.decodes);
+            }
             decode_held = Constraints {
                 places: Some(places),
                 ..*decode_cx

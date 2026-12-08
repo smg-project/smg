@@ -19,9 +19,11 @@
 //! words at the engine that issued it: an engine whole, or what a later
 //! engine kept of the stages that stood by the lease's generation. An
 //! engine whole is named as the engine itself, or as a `Stood` under no
-//! generation's bound; what a later engine kept is a `Stood` too. An
-//! engine whole whose requests book their parts on an admission's load limits
-//! is named as a `Holding`, which hears where a booking ends. A
+//! generation's bound; what a later engine kept is a `Stood` too. The
+//! engine itself hears where a booking that a request keeps on an
+//! admission's load limits ends, and a `Stood` hears nothing of one. A
+//! road out of line names the engine itself by a type of its own
+//! (`Apart`), which hears as the engine does. A
 //! host's load reports are told under that feature too, to the stages
 //! that keep a number of them (`Engine::tell_loads`).
 //!
@@ -400,8 +402,13 @@ impl Engine {
             }
             _ => admitted.sent(worker, rank, part),
         }
-        if let Some(key) = stated.booked() {
-            admitted.unbook(key, pool_of(side));
+        // The word of a booked part is asked behind the admissions' own
+        // word that one of them keeps a booking: under any other document
+        // the pick is not read for it.
+        if admitted.holds() {
+            if let Some(key) = stated.booked() {
+                admitted.unbook(key, pool_of(side));
+            }
         }
     }
 
@@ -584,13 +591,25 @@ impl Engine {
         self.seat_flags & super::ADMISSIONS != 0
     }
 
+    /// Whether an end states what its send's worker held of the prompt:
+    /// under an admission's load limit a count of the document credits a
+    /// send's remainder ([`Tells::LoadLimitsHolding`]), as a dispatch
+    /// asks it ([`Self::credit_admitted`]). One byte of the engine, which
+    /// the rule of a lease's words reads ahead of the end's call: an end
+    /// under any other document reads no statement of its decision.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn ends_by_holding(&self) -> bool {
+        self.tells == Tells::LoadLimitsHolding
+    }
+
     /// The end of a send, told to each count of sends that took the send
     /// ([`Self::credit_admitted`]): the send of the side `side` under
     /// `lease` to the worker and the rank its dispatch counted it on,
     /// made at the lease's issue. Each count gives back the size it took
-    /// of the send: `holding` states what the send's worker held of its
-    /// prompt, and is asked where a count credits a send's remainder, as
-    /// the send's dispatch asked it ([`Tells::LoadLimitsHolding`]).
+    /// of the send: `held` states what the send's worker held of its
+    /// prompt where a count credits a send's remainder
+    /// ([`Self::ends_by_holding`]), and nothing under any other document.
     /// The rank's row keeps it among its ended sends
     /// ([`DispatchCredit::send_ended`]), and an admission's load limits read
     /// the row's sends less them. No stage hears an end: each reads a
@@ -606,20 +625,34 @@ impl Engine {
     /// ([`Self::ends_sends`]).
     #[cfg(feature = "in-process")]
     #[inline(never)]
-    pub(crate) fn send_ended(
-        &self,
-        lease: &Lease,
-        went: (WorkerId, u16),
-        side: Side,
-        holding: impl FnOnce() -> u32,
-    ) {
-        let held = if self.tells == Tells::LoadLimitsHolding {
-            holding()
+    pub(crate) fn send_ended(&self, lease: &Lease, went: (WorkerId, u16), side: Side, held: u32) {
+        for credit in &self.sent_credits {
+            credit.send_ended(self.generation, went, lease, side, held);
+        }
+    }
+
+    /// The end of a send that no lease states ([`Self::sent`]), told to
+    /// each count of sends that took the send ([`Self::sent_admitted`]).
+    /// This engine's own document counted the send, so each count
+    /// reckons the end by this engine's generation. Each gives back
+    /// the size it took of the send, by the share the send states where a
+    /// count credits a send's remainder ([`Self::ends_by_holding`]), as
+    /// the send was counted ([`DispatchCredit::sent_from`]). The rank's
+    /// row keeps it among its ended sends, and an admission's load limits
+    /// read the row's sends less them: a load limit reads the send from
+    /// its dispatch to its request's end. The row is asked of the send's
+    /// issue, as a lease's end asks it ([`Self::send_ended`]).
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    pub(crate) fn sent_ended(&self, sent: RankSend) {
+        debug_assert!(self.ends_sends(), "an end is told under a load limit alone");
+        let held = if self.ends_by_holding() {
+            sent.held()
         } else {
             0
         };
         for credit in &self.sent_credits {
-            credit.send_ended(self.generation, went, lease, side, held);
+            credit.sent_ended(self.generation, sent, held);
         }
     }
 
@@ -679,10 +712,12 @@ impl Engine {
     /// ([`Self::credit_admitted`]): by its worker as a tally names it,
     /// and by the size a tally counts. The send is of a place that holds
     /// no lease beside the admission ([`Self::owes_sends_unadmitted`]),
-    /// or of a placement made under the document before. No word ends
-    /// such a send, and no count takes an end of it: each records it
-    /// whole, and a load limit reads it as a stage does, until its worker's
-    /// next report states it.
+    /// or of a placement made under the document before. Each count
+    /// records it whole. Its placement tells its end while this document
+    /// stands ([`Self::sent_ended`]): a load limit reads it from its
+    /// dispatch to its request's end. A send still in flight when a push
+    /// succeeds this document is ended by no word, and a load limit reads
+    /// it as a stage does, until its worker's next report states it.
     ///
     /// [`Admitted::sent`]: super::admission::Admitted::sent
     #[cfg(feature = "in-process")]
@@ -889,18 +924,20 @@ impl<F: Fn() -> u32> Stated for F {
 /// ([`Lifecycle::lasting_part`]). The rule of a lease's words tells either in
 /// its one order ([`lease_events`](crate::engine::lease_events)).
 ///
-/// One hearer more is an engine whole whose requests book their parts on
-/// an admission's load limits ([`Holding`]). It says so by a constant
-/// ([`Self::BOOKS`]), and the rule tells it where a booking ends
-/// ([`Self::unbooked`]). The rule's test is of that constant: as every
-/// other hearer runs it, the rule holds no instruction of a booking.
+/// The engine itself says by a constant that its requests may book their
+/// parts on an admission's load limits ([`Self::BOOKS`]), and the rule
+/// tells it where a booking ends ([`Self::unbooked`]). A [`Stood`] says
+/// no: as that hearer runs it, the rule holds no instruction of a
+/// booking.
 #[cfg(feature = "in-process")]
 pub(crate) trait Issuing: Copy {
     /// Whether the requests of this hearer's engine book their parts on
     /// an admission's load limits: the rule of a lease's words then tells it
     /// where a booking ends ([`Self::unbooked`]), and a dispatch told
     /// under it states the word of its request's part
-    /// ([`Stated::booked`]).
+    /// ([`Stated::booked`]). A hearer that says so is told beside its own
+    /// engine as the engine in force: the rule ends a pair's booking at
+    /// its prefill's end behind that engine's test of a load limit.
     const BOOKS: bool = false;
 
     /// Ends, on the pools `pools`, the booking an admission's load limits keep
@@ -943,6 +980,12 @@ pub(crate) trait Issuing: Copy {
     /// A lease's end, told to the stages ([`Lifecycle::on_completed`]).
     fn completed(self, lease: &Lease, outcome: &Outcome);
 
+    /// Whether a stage of this hearer takes a lease's end
+    /// ([`Self::completed`]). The rule of a pair's words asks it ahead of
+    /// an end's word: an end that no stage and no count of sends takes is
+    /// told to nobody, and builds nothing for a word.
+    fn takes_completed(self) -> bool;
+
     /// A release whole, as [`Lifecycle::on_released`] tells it: the
     /// session table, then the stages.
     #[inline(always)]
@@ -952,8 +995,29 @@ pub(crate) trait Issuing: Copy {
     }
 }
 
+// The engine in force, as it hears the words of its own leases: what its
+// stages and its table hear, and where the booking a request keeps on an
+// admission's load limits ends. Each end is one test in line, of whether
+// an admission of the engine keeps a booking, and a call out of line
+// behind it: an engine none of whose admissions keeps one calls nothing.
 #[cfg(feature = "in-process")]
 impl Issuing for &Engine {
+    const BOOKS: bool = true;
+
+    #[inline(always)]
+    fn unbooked(self, held: &HeldDecision<'_>, pools: u8) {
+        if let Some(admitted) = self.admitted().filter(|admitted| admitted.holds()) {
+            admitted.ended(held, pools);
+        }
+    }
+
+    #[inline(always)]
+    fn left(self, held: &HeldDecision<'_>) {
+        if let Some(admitted) = self.admitted().filter(|admitted| admitted.holds()) {
+            admitted.left(held);
+        }
+    }
+
     #[inline(always)]
     fn dispatched_table(self, lease: &Lease, target: &Target, side: Side) {
         Engine::dispatched_table(self, lease, target, side);
@@ -983,33 +1047,36 @@ impl Issuing for &Engine {
     fn completed(self, lease: &Lease, outcome: &Outcome) {
         self.on_completed(lease, outcome);
     }
+
+    #[inline(always)]
+    fn takes_completed(self) -> bool {
+        !self.taking(EventKind::Completed).is_empty()
+    }
 }
 
-/// The engine whole of a document one of whose admissions holds requests
-/// (`mode: enforce`), as it hears the words of its own leases: what the
-/// engine itself hears, and where the booking a request keeps on an
-/// admission's load limits ends ([`Issuing::BOOKS`]). The engine over worker
-/// lists names it for every lease of such a document, on a road of its
-/// own. So the rule that a document which holds no request runs is
-/// compiled with no instruction of a booking.
+/// The engine itself, as a road out of line names it for a lease of its
+/// own: a word told there (`InProcess::told_held`), and a side issued by
+/// a decode call behind a held lease. It hears what the engine itself
+/// hears, the ends of a booking too ([`Issuing::BOOKS`]).
+///
+/// A type of that road's own, so that the rule of a lease's words has one
+/// caller in line and stands in it. Named by one type on both roads, the
+/// rule stood in neither caller, and a word told in line paid a call for
+/// it: 31 to 49 instructions a word, counted with Callgrind.
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Holding<'a>(pub(crate) &'a Engine);
+pub(crate) struct Apart<'a>(pub(crate) &'a Engine);
 
 #[cfg(feature = "in-process")]
-impl Issuing for Holding<'_> {
+impl Issuing for Apart<'_> {
     const BOOKS: bool = true;
 
     fn unbooked(self, held: &HeldDecision<'_>, pools: u8) {
-        if let Some(admitted) = self.0.admitted() {
-            admitted.ended(held, pools);
-        }
+        <&Engine as Issuing>::unbooked(self.0, held, pools);
     }
 
     fn left(self, held: &HeldDecision<'_>) {
-        if let Some(admitted) = self.0.admitted() {
-            admitted.left(held);
-        }
+        <&Engine as Issuing>::left(self.0, held);
     }
 
     fn dispatched_table(self, lease: &Lease, target: &Target, side: Side) {
@@ -1034,6 +1101,10 @@ impl Issuing for Holding<'_> {
 
     fn completed(self, lease: &Lease, outcome: &Outcome) {
         self.0.on_completed(lease, outcome);
+    }
+
+    fn takes_completed(self) -> bool {
+        <&Engine as Issuing>::takes_completed(self.0)
     }
 }
 
@@ -1069,6 +1140,14 @@ impl Issuing for Stood<'_> {
     fn completed(self, lease: &Lease, outcome: &Outcome) {
         let stages = self.stages(self.engine.taking(EventKind::Completed));
         tell_completed(stages, lease, outcome);
+    }
+
+    // The engine's list answers: where it names no stage, none that
+    // stood takes an end. A stage of the list whose profile did not
+    // stand is passed over by the word's own walk, as before.
+    #[inline]
+    fn takes_completed(self) -> bool {
+        !self.engine.taking(EventKind::Completed).is_empty()
     }
 }
 

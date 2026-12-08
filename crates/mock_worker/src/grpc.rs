@@ -39,7 +39,7 @@ use crate::{
     admin_ops::{AdminOps, Media, ProfileOptions},
     bootstrap::{accept_and_close, bind, handed, serve_encode_bootstrap, EncodeRooms},
     config::{Config, Role, SchedulerWire},
-    drain::{InFlight, WorkerInFlight},
+    drain::{Counted, InFlight, WorkerInFlight},
     engine::{self, Engine, KvEventStream, LoadsLike, NewRequest},
     kv_zmq,
     overrides::{self, for_port, WorkerOverrides},
@@ -50,6 +50,7 @@ use crate::{
 mod record;
 mod sglang;
 mod tokenspeed;
+mod trtllm;
 mod vllm;
 
 /// What a recorded engine's model info says that shapes the requests a
@@ -360,6 +361,11 @@ async fn serve_on(
                     )
                     .add_optional_service(encoder)
             }
+            SchedulerWire::Trtllm => builder.add_service(
+                trtllm::Server::new(service)
+                    .max_decoding_message_size(max_message_bytes)
+                    .max_encoding_message_size(max_message_bytes),
+            ),
         };
         if let Err(e) = routes
             .add_service(HealthServer::new(health))
@@ -585,6 +591,17 @@ pub(crate) struct GenerateInput {
     /// recorded asked otherwise; read off the request only while such lines
     /// are held.
     pub(crate) asked: Option<serde_json::Value>,
+    /// The W3C `traceparent` of the call's metadata, where the caller sent
+    /// one: what [`script::asked`] reads.
+    pub(crate) traceparent: Option<String>,
+}
+
+/// The W3C `traceparent` a call's metadata carries, where it is text.
+pub(crate) fn trace_context(metadata: &tonic::metadata::MetadataMap) -> Option<String> {
+    metadata
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
 }
 
 /// How many bytes of what a request asked the error log line of a replay
@@ -938,6 +955,7 @@ pub(crate) fn service_name(wire: SchedulerWire) -> &'static str {
         SchedulerWire::TokenSpeed => <tokenspeed::Server as NamedService>::NAME,
         SchedulerWire::Vllm => <vllm::Server as NamedService>::NAME,
         SchedulerWire::Sglang => <sglang::Server as NamedService>::NAME,
+        SchedulerWire::Trtllm => <trtllm::Server as NamedService>::NAME,
     }
 }
 
@@ -1058,7 +1076,7 @@ impl MockScheduler {
         &self,
         mut input: GenerateInput,
         in_flight: InFlight,
-    ) -> Result<FrameStream, Status> {
+    ) -> Result<Counted<Result<Frame, Status>>, Status> {
         let (rank, placed) = self.place_logged(&input.request_id, input.pin)?;
         let rank = &self.ranks[rank];
         let finish_error = rank
@@ -1096,7 +1114,7 @@ impl MockScheduler {
                 chunk @ Frame::Chunk(_) => chunk,
             })
         });
-        Ok(Box::pin(in_flight.until_done(stream)))
+        Ok(in_flight.until_done(stream))
     }
 
     /// A prefill or decode worker refuses a request without its KV rendezvous,
@@ -1162,7 +1180,7 @@ impl MockScheduler {
     pub(crate) async fn generate_frames(
         &self,
         mut input: GenerateInput,
-    ) -> Result<FrameStream, Status> {
+    ) -> Result<Counted<Result<Frame, Status>>, Status> {
         self.ops.record_request();
         self.check_rendezvous(&input.rendezvous)?;
         let in_flight = InFlight::enter_on(&self.in_flight);
@@ -1200,7 +1218,7 @@ impl MockScheduler {
                 matched_stop: None,
                 index: 0,
             });
-            return Ok(Box::pin(in_flight.until_done(stream::iter([Ok(complete)]))));
+            return Ok(in_flight.until_done(stream::iter([Ok(complete)])));
         }
 
         // A scripted answer, ahead of either engine mode: the worker's queue
@@ -1226,6 +1244,7 @@ impl MockScheduler {
                 stream: input.stream,
                 logprobs: input.named_logprobs,
                 score_ids: input.named_score_ids.clone(),
+                traceparent: input.traceparent.clone(),
             }),
         )
         .map_err(Status::failed_precondition)?;
@@ -1269,7 +1288,7 @@ impl MockScheduler {
                 input.logprobs,
                 input.score_ids,
             );
-            return Ok(Box::pin(in_flight.until_done(stream)));
+            return Ok(in_flight.until_done(stream));
         }
         // A recording is replayed whole: a request none of its lines answers
         // fails as a request an engine took and failed on, with the key it
@@ -1430,7 +1449,7 @@ impl MockScheduler {
                 let _placed = &placed;
                 item
             });
-            return Ok(Box::pin(in_flight.until_done(stream)));
+            return Ok(in_flight.until_done(stream));
         }
 
         // Canned mode: a single up-front delay, then synthetic token ids.
@@ -1473,7 +1492,7 @@ impl MockScheduler {
             })
             .chain(std::iter::once(complete))
             .map(Ok);
-        Ok(Box::pin(in_flight.until_done(stream::iter(frames))))
+        Ok(in_flight.until_done(stream::iter(frames)))
     }
 
     /// The admin fan-out's flush: every rank's cache cleared at once, whatever
@@ -1929,7 +1948,7 @@ enum CutEnd {
     EngineError,
 }
 
-/// The generate stream's state between items.
+/// The generate stream of a choice and its state between items.
 struct Generating {
     /// The choice's share of the rank's pending prefill where this stream
     /// reads the engine itself, settled at the first token or the end.
@@ -2027,9 +2046,9 @@ impl ChoiceRelay {
 struct FanOut {
     relays: Vec<ChoiceRelay>,
     /// The frame streams still to be read, in index order.
-    streams: VecDeque<FrameStream>,
+    streams: VecDeque<Generating>,
     /// The frame stream being read.
-    current: Option<FrameStream>,
+    current: Option<Generating>,
 }
 
 impl Stream for FanOut {
@@ -2077,7 +2096,7 @@ fn choice_stream(
     stream_chunks: bool,
     cut: Option<(u32, CutEnd, Arc<AtomicU64>)>,
     index: u32,
-) -> FrameStream {
+) -> Generating {
     if choices == 1 {
         return generate_stream(from_engine, share, stream_chunks, cut, index);
     }
@@ -2093,7 +2112,7 @@ fn choice_stream(
 /// Map the engine's [`engine::GenEvent`] channel to the generate stream's
 /// frames. In streaming mode each token becomes a chunk; otherwise tokens
 /// are accumulated and only the final completion is sent. After the engine's
-/// `Done` it has dropped the sender, so the next `recv()` yields `None` and
+/// `Done` it has dropped the sender, so the next read yields `None` and
 /// the stream ends. With `cut`, the stream ends with the given status or
 /// engine-failure completion instead once the engine has produced more than
 /// the given number of tokens (the fault hook's `after_tokens`); an output no
@@ -2105,8 +2124,8 @@ fn generate_stream(
     stream_chunks: bool,
     cut: Option<(u32, CutEnd, Arc<AtomicU64>)>,
     index: u32,
-) -> FrameStream {
-    let init = Generating {
+) -> Generating {
+    Generating {
         rx,
         share,
         output_ids: Vec::new(),
@@ -2114,13 +2133,19 @@ fn generate_stream(
         cut,
         index,
         ended: false,
-    };
-    Box::pin(stream::unfold(init, |mut st| async move {
+    }
+}
+
+impl Stream for Generating {
+    type Item = Result<Frame, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let st = &mut *self;
         if st.ended {
-            return None;
+            return Poll::Ready(None);
         }
         loop {
-            match st.rx.recv().await {
+            match std::task::ready!(st.rx.poll_recv(cx)) {
                 Some(engine::GenEvent::Token {
                     token_id,
                     prompt_tokens,
@@ -2150,7 +2175,7 @@ fn generate_stream(
                             };
                             cut_total.fetch_add(1, Ordering::Relaxed);
                             st.ended = true;
-                            return Some((item, st));
+                            return Poll::Ready(Some(item));
                         }
                     }
                     if st.stream_chunks {
@@ -2162,7 +2187,7 @@ fn generate_stream(
                             logprobs: None,
                             index: st.index,
                         });
-                        return Some((Ok(chunk), st));
+                        return Poll::Ready(Some(Ok(chunk)));
                     }
                     // Non-streaming: keep accumulating until Done.
                 }
@@ -2183,12 +2208,12 @@ fn generate_stream(
                         matched_stop: None,
                         index: st.index,
                     });
-                    return Some((Ok(complete), st));
+                    return Poll::Ready(Some(Ok(complete)));
                 }
-                None => return None,
+                None => return Poll::Ready(None),
             }
         }
-    }))
+    }
 }
 
 /// The cache keys a media item's tokens by the item: the ids
@@ -5297,6 +5322,7 @@ mod tests {
                         encode_items: 0,
                         media: Box::new(Vec::new),
                         asked: None,
+                        traceparent: None,
                     })
                     .await
                     .expect("accepted");
@@ -5353,6 +5379,7 @@ mod tests {
                     encode_items: 0,
                     media: Box::new(Vec::new),
                     asked: None,
+                    traceparent: None,
                 })
                 .await
                 .expect("accepted");
@@ -5396,6 +5423,7 @@ mod tests {
                     encode_items: 0,
                     media: Box::new(Vec::new),
                     asked: None,
+                    traceparent: None,
                 })
                 .await
                 .expect("accepted");

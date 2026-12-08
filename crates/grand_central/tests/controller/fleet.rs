@@ -109,6 +109,16 @@ mod grpc_plugin;
 mod net;
 #[path = "../common/pair.rs"]
 mod pair;
+#[expect(
+    dead_code,
+    reason = "this binary takes the folder of a case's lease file; the other helpers are the replicas cases'"
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "the replicas cases' helpers run inside a case; a failure there is the case's failure"
+)]
+#[path = "../common/replicas.rs"]
+mod replicas;
 #[cfg(feature = "wasm")]
 #[expect(
     dead_code,

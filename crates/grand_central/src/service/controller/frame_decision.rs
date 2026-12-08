@@ -51,6 +51,8 @@
 //! ([`decide_named`]). A pair's frame may state the number too, one for
 //! its two sides: its decision is held to the places the pair's count
 //! reaches, or counts the decode's number itself ([`decide_named_pair`]).
+//! An encode request's frame states it as its pair's one request, and the
+//! same count holds its pair: no encoder takes a number.
 //! A decode call whose frame states the number is refused where the
 //! decode's side reads it ([`names_decode`]): the decode its request named
 //! stands.
@@ -65,7 +67,10 @@
 //! An encode request is its pair's one request, read at the prefill phase
 //! ([`Checked::carries_items`]): [`decide_encode`] decides it over its
 //! model's three lists, the pair's two and the encoders', by the engine's
-//! entry for the three ([`Loaded::decide_encode_without_lease`]).
+//! entry for the three ([`Loaded::decide_encode_without_lease`]). A frame
+//! that names its worker can leave that entry ([`decide_named_pair`]): it
+//! is shed ahead of the entry, or the pair's entry decides it where the
+//! encode pass is not laid for it.
 //! Its pick is issued as a pair's is ([`issue_pair`]), with no lease for an
 //! encoder, and its answer names each item's encoder
 //! ([`FrameBuffers::answered`]).
@@ -76,6 +81,7 @@
 //! `Busy` and reads no list for them.
 
 use std::{
+    cell::Cell,
     mem,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{atomic::Ordering, Arc},
@@ -87,7 +93,7 @@ use tracing::error;
 
 use super::{
     decision_slots::{DecisionCall, Part},
-    frame_request::FrameRequest,
+    frame_request::{EntryRequest, FrameRequest},
     gateway_places::{Asking, GatewayPlaces, Held, Joins, Listed, Taken},
     lease_words::{issued_later, issuing},
     wire::{spent_keys, Checked, FrameLists, ItemsPlaced, Lists},
@@ -105,7 +111,7 @@ use crate::{
         in_process::{
             self,
             named_worker::{self, Reached, ReachedPair},
-            Asker, Loaded, WorkerLists,
+            Asker, Loaded, PoolMembers, WorkerLists,
         },
         lease_events,
         records::PoolRecords,
@@ -149,8 +155,9 @@ impl FrameBuffers {
     /// encoder as the thread's last encode decision placed it
     /// ([`Checked::into_answer`]). `decision` is that decision, the
     /// thread's one decision of `request`: a pick of an encode request is
-    /// the engine's, which writes where the items go at each decision.
-    /// Asked where the answer leaves.
+    /// the engine's, whose encode entry writes where the items go at each
+    /// decision. A frame decided as its pair empties that room first
+    /// ([`decide_named_pair`]). Asked where the answer leaves.
     pub(crate) fn answered(
         &self,
         request: Box<Checked>,
@@ -481,7 +488,18 @@ fn decide_at(
                         // engine asks where it is lent that tree.
                         None => {
                             let maker = maker.naming_entry(depth, spec.block_size());
-                            front.decide_without_lease_asked(&maker, &asker, now)
+                            // Under a document a binding of which matches
+                            // by the estimate the decider takes it first.
+                            // Under one whose admission may put a placed
+                            // request out it decides in a host's place.
+                            // Both stand out of line, behind one word: any
+                            // other document pays this one test.
+                            if spec.engine().decides_apart() {
+                                let asked = (frame, &read, depth);
+                                decide_apart(front, members, asked, maker, &asker, now)
+                            } else {
+                                front.decide_without_lease_asked(&maker, &asker, now)
+                            }
                         }
                         // A frame that names its worker goes its own way
                         // to its end, out of line, and names no entry.
@@ -495,7 +513,15 @@ fn decide_at(
                                 read: &read,
                                 asker,
                             };
-                            let decided = decide_named(front, spec, frame, maker, named, now);
+                            // Decided in its host's place too, under a
+                            // document whose admission may put a placed
+                            // request out: one test of that word here, and
+                            // the word itself out of line.
+                            let decided = if spec.engine().puts_out() {
+                                decide_named_apart(front, spec, frame, maker, named, now)
+                            } else {
+                                decide_named(front, spec, frame, maker, named, now)
+                            };
                             count_undialed(places, own);
                             return decided;
                         }
@@ -514,6 +540,156 @@ fn decide_at(
         None => front.decide_without_lease(&over_none(), now)?,
     };
     Ok(booked(decision, said, frame, &read, true))
+}
+
+thread_local! {
+    /// What the calling thread's last decision under a document that
+    /// matches by a request's estimated uncached tokens took of its frame
+    /// ([`decide_estimated`]): the leading blocks that a worker holds of
+    /// the prompt, and the size of one block as the request made of the
+    /// frame states it. It waits here for the sample that the thread may
+    /// keep of that decision ([`estimate_taken`]). No block where no such
+    /// decision left one.
+    static ESTIMATED: Cell<(u16, u32)> = const { Cell::new((0, 0)) };
+}
+
+/// The decision of a single request's frame under a document a binding of
+/// which matches by a request's estimated uncached tokens
+/// (`match.uncached_tokens`), behind what [`decide_at`] read for it. No
+/// frame carries an estimate: the decider takes it here, ahead of the
+/// engine's ask. It is the leading blocks of the frame's prompt that a
+/// worker of `members` holds, the list the frame is decided over, by the
+/// replica's own index of cache events
+/// ([`Loaded::held_blocks_of_frame`]). The frame's block hashes are read
+/// as deep as the decision reads them (`depth`), and the lookup is dated
+/// at the decision's instant. The request made of the frame states the
+/// count ([`EntryRequest::estimated`]), so the engine finds the request's
+/// binding by it, and a ticket that the request takes keeps it.
+///
+/// An ask that hands back a ticket states the count its ticket keeps, and
+/// no list is asked: its turn finds the binding whose admission held it,
+/// whatever the index learned while it waited.
+///
+/// A frame over no list takes no estimate, and neither does one that
+/// names its worker: each is matched by its whole prompt. A worker's
+/// number is read off the key of the binding that the request's whole
+/// prompt finds, where the frame is made and here, and the frame is
+/// decided under that binding. The validator refuses a target source that
+/// the estimate could choose where the whole prompt finds another binding.
+///
+/// What was taken waits with the calling thread for the sample of this
+/// decision ([`estimate_taken`]).
+///
+/// Out of line and cold: a frame under any other document holds no part
+/// of it. Such a frame pays one test of its document's word, and its
+/// request one test of the count.
+#[cold]
+#[inline(never)]
+fn decide_estimated(
+    front: Loaded<'_, '_>,
+    members: &PoolMembers,
+    (frame, read, depth): (&Checked, &FrameLists<'_>, usize),
+    maker: EntryRequest<'_>,
+    asker: &Asker,
+    now: Instant,
+) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
+    let mut facts = frame.facts(read, depth, 0);
+    facts.now_micros = front.clock().micros(now);
+    // A frame that states no size of a block reads the document's, as the
+    // wire says of the field. The lookup counts by it what a worker's
+    // other cache groups can serve again, so it is stated first.
+    facts.block_size = facts.block_size_or(front.deciding_spec().block_size());
+    let held = front.held_blocks_of_frame(members, &facts, asker);
+    ESTIMATED.set((held, facts.block_size));
+    front.decide_without_lease_asked(&maker.estimated(held), asker, now)
+}
+
+/// Takes what the calling thread's last decision under a document that
+/// matches by the estimate took of its frame ([`decide_estimated`]), once:
+/// the blocks held, and the size of one. No block waits behind the take.
+///
+/// A deciding thread that keeps a sample takes it twice: ahead of the
+/// decision, so that nothing of an earlier frame waits, and behind it, for
+/// the binding that the sample names. A decision that took no estimate
+/// leaves no block, and its sample names the binding that the frame's
+/// whole prompt finds.
+pub(super) fn estimate_taken() -> (u16, u32) {
+    ESTIMATED.replace((0, 0))
+}
+
+/// The decision of a single request's frame under a document that sets its
+/// decision apart ([`Engine::decides_apart`]), behind what [`decide_at`]
+/// read for it. Under a document a binding of which matches by the estimate
+/// the decider takes the estimate first ([`decide_estimated`]).
+///
+/// Under a document whose admission may put a placed request out
+/// (`can_preempt`), the thread decides in the place of the request's host
+/// ([`in_process::consenting`]). A host's own engine lists a request that
+/// its host took a wait for. A controller hears no word of that wait, so it
+/// lists every request such an admission passes, and the request's host
+/// decides where its controller names the request. The request that the
+/// admission step passed waits with the calling thread for the filing of
+/// its pick ([`rebooked`]).
+///
+/// Out of line and cold: a frame under any other document holds no part of
+/// it, and pays the one test of its document's word.
+#[cold]
+#[inline(never)]
+fn decide_apart(
+    front: Loaded<'_, '_>,
+    members: &PoolMembers,
+    asked: (&Checked, &FrameLists<'_>, usize),
+    maker: EntryRequest<'_>,
+    asker: &Asker,
+    now: Instant,
+) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
+    let engine = front.deciding_spec().engine();
+    let decide = || {
+        if engine.matches_by_estimate() {
+            decide_estimated(front, members, asked, maker, asker, now)
+        } else {
+            front.decide_without_lease_asked(&maker, asker, now)
+        }
+    };
+    if engine.puts_out() {
+        in_process::consenting(decide, files_booked)
+    } else {
+        decide()
+    }
+}
+
+/// [`decide_named`] under a document whose admission may put a placed
+/// request out: the thread decides in the place of the request's host
+/// ([`in_process::consenting`]), as for a frame that names no worker
+/// ([`decide_apart`]).
+///
+/// Out of line and cold: a frame under any other document holds no part of
+/// it, and pays the one test of its document's word.
+#[cold]
+#[inline(never)]
+fn decide_named_apart(
+    front: Loaded<'_, '_>,
+    spec: &AppliedSpec,
+    frame: &Checked,
+    maker: FrameRequest<'_>,
+    named: Named<'_>,
+    now: Instant,
+) -> Result<(Decision, Booked), DecisionRefused> {
+    let decide = || decide_named(front, spec, frame, maker, named, now);
+    in_process::consenting(decide, files_booked)
+}
+
+/// The seed of `decided` where the deciding thread files a lease for it
+/// whose request booked its part: a pick that names a first target, under
+/// that word. The test is the filing's own ([`issue`]). A request that an
+/// admission offers to an arrival stands booked, so the thread keeps one
+/// for no decision whose filing would not take it ([`rebooked`]). The
+/// admission step left that request under the decision's seed.
+fn files_booked<T>(decided: &Result<(Decision, T), DecisionRefused>) -> Option<u64> {
+    let booked = |pick: &Pick| pick.targets.booked() && pick.targets.first().is_some();
+    let (decision, _) = decided.as_ref().ok()?;
+    let files = decision.pick().is_some_and(booked);
+    files.then(|| decision.trace().seed)
 }
 
 /// The hash ring the replica lends a decision of the request of `frame`
@@ -840,7 +1016,10 @@ struct Named<'a> {
 ///
 /// Under a spec whose binding for the frame names no target source the
 /// number is not read, and the frame is decided as one that names no
-/// worker: its host read the number under another document.
+/// worker: its host read the number under another document. The frame's
+/// binding is the one that takes its request ([`taker_sources`]): the one
+/// binding of its model, or, under a spec that matches by a fact of the
+/// request, the binding the frame's own facts find.
 ///
 /// Out of line and cold: a frame that names no worker holds no part of it.
 ///
@@ -866,7 +1045,7 @@ fn decide_named(
         read,
         asker,
     } = named;
-    let sources = spec.key_sources_by_lookup(frame.model(), phase);
+    let (sources, _) = taker_sources(spec, frame, phase, || found_by(spec, frame, read, phase));
     if !sources.is_some_and(KeySources::names_target) {
         let (decision, said) = front.decide_without_lease_asked(&maker, &asker, now)?;
         return Ok(booked(decision, said, frame, read, true));
@@ -987,8 +1166,11 @@ pub(crate) fn decide_pair(
 /// with the pair's classes and the holder's encode columns
 /// ([`Objects::encode_columns`]). The engine's entry for the three lists
 /// decides it ([`Loaded::decide_encode_without_lease`]), the one a
-/// gateway's own engine runs under its leasing entry. Where the decision
-/// puts the items stays in `buffers` for the frame's answer
+/// gateway's own engine runs under its leasing entry. One frame is its
+/// pair's instead: a frame that names its worker, under a binding one of
+/// whose sides reads the number, and that the encode pass is not laid for
+/// is decided by the pair's entry ([`decide_named_pair`]). Where the
+/// decision puts the items stays in `buffers` for the frame's answer
 /// ([`FrameBuffers::answered`]). That entry is lent the booking's room for
 /// what the pair's sides' shadows say, as a pair's decision is, and
 /// [`issue_pair`] counts the two.
@@ -1017,8 +1199,10 @@ pub(crate) fn decide_pair(
 /// A request with no item takes no encoder, and its pair is held as a
 /// pair's own.
 ///
-/// An encode request's frame is read for no number its request names its
-/// worker by: it is placed by the rest of its document.
+/// An encode request's frame whose request names its worker is decided
+/// for the workers its number reaches, as a pair's frame is
+/// ([`decide_named_pair`]). A frame that names none pays one test of the
+/// number for it.
 ///
 /// Out of line: a pair's decision holds no part of it.
 ///
@@ -1159,6 +1343,18 @@ fn decide_sides(
                         held: &[],
                     })
                 };
+                // Under a document whose admission may put a placed request
+                // out, the thread decides in the place of the pair's host,
+                // as for a single request ([`decide_apart`]). The word is
+                // said ahead of the decision and ended behind it, each out
+                // of line and around the whole of it: the decision's own
+                // rows stand as they stood, and under any other document
+                // it pays the two tests of that word. The pair that the
+                // admission step passed waits with the thread for the
+                // pair's filing, which keeps it under the pair's one lease
+                // ([`rebooked`]). A decision that places nothing leaves
+                // none.
+                let consent = spec.engine().puts_out().then(in_process::Consenting::begun);
                 let decided = match (prefills, decodes, encoders) {
                     (Taken::Held(prefills), Taken::Held(decodes), Taken::Held(encoders)) => {
                         let pair = PairLists {
@@ -1173,19 +1369,27 @@ fn decide_sides(
                             decode_stalled: decodes.stalled,
                             decode_held: decodes.held,
                         };
-                        let lists = match items {
-                            Some(_) => {
-                                let columns = objects.encode_columns(generation);
-                                WorkerLists::Encode(EncodeLists {
-                                    pair,
-                                    encoders: objects.lent(generation, Role::Encode),
-                                    encoders_places: encoders.places,
-                                    encoders_stalled: encoders.stalled,
-                                    encoders_held: encoders.held,
-                                    facts: columns.facts(),
-                                    prefill_classes: columns.prefill_classes(),
-                                })
+                        // What an encode request's decision takes beside
+                        // its pair.
+                        let three = items.map(|items| {
+                            let columns = objects.encode_columns(generation);
+                            let lists = EncodeLists {
+                                pair,
+                                encoders: objects.lent(generation, Role::Encode),
+                                encoders_places: encoders.places,
+                                encoders_stalled: encoders.stalled,
+                                encoders_held: encoders.held,
+                                facts: columns.facts(),
+                                prefill_classes: columns.prefill_classes(),
+                            };
+                            Three {
+                                lists,
+                                items,
+                                placed,
                             }
+                        });
+                        let lists = match &three {
+                            Some(three) => WorkerLists::Encode(three.lists),
                             None => WorkerLists::Pair(pair),
                         };
                         let maker = FrameRequest::new(frame, &read, left, lists);
@@ -1205,62 +1409,55 @@ fn decide_sides(
                         } else {
                             maker
                         };
-                        match items {
-                            Some(items) => {
-                                // A key's text is placed on the replica's
-                                // ring where the encode profile's word is a
-                                // value's own place: its frame carries the
-                                // text, and the engine asks the ring for it.
-                                let of = (frame, &read);
-                                let ring = keyed
-                                    .then(|| {
-                                        let at = Phase::Encode;
-                                        ring_under::<false>(objects, generation, spec, of, at)
-                                    })
-                                    .flatten();
-                                let items = EncodeItems { ring, ..items };
+                        // A key's text is placed on the replica's ring
+                        // where the encode profile's word is a value's own
+                        // place: its frame carries the text, and the engine
+                        // asks the ring for it.
+                        let three = three.map(|three| {
+                            let of = (frame, &read);
+                            let ring = keyed
+                                .then(|| {
+                                    let at = Phase::Encode;
+                                    ring_under::<false>(objects, generation, spec, of, at)
+                                })
+                                .flatten();
+                            Three {
+                                items: EncodeItems {
+                                    ring,
+                                    ..three.items
+                                },
+                                ..three
+                            }
+                        });
+                        // What the frame's gateway says of the admission
+                        // step: a pair an admission holds is answered by
+                        // it, and so is an encode request.
+                        let asker = taken.asker();
+                        match (three, frame.named_worker()) {
+                            (None, None) => {
                                 let room = Some(&mut said);
-                                // What the frame's gateway says of the
-                                // admission step, as a pair's frame says
-                                // it: an encode request an admission
-                                // holds is answered by it.
-                                let asker = taken.asker();
-                                let asker = Some(&asker);
+                                front.decide_without_lease_beside(&maker, Some(&asker), now, room)
+                            }
+                            (Some(three), None) => {
+                                let (items, placed) = (three.items, three.placed);
+                                let (asker, room) = (Some(&asker), Some(&mut said));
                                 front
                                     .decide_encode_without_lease(
                                         &maker, items, placed, asker, now, room,
                                     )
                                     .map(|decision| (decision, None))
                             }
-                            None => {
-                                // What the frame's gateway says of the
-                                // admission step: a pair an admission
-                                // holds is answered by it.
-                                let asker = taken.asker();
-                                match frame.named_worker() {
-                                    None => {
-                                        let room = Some(&mut said);
-                                        front.decide_without_lease_beside(
-                                            &maker,
-                                            Some(&asker),
-                                            now,
-                                            room,
-                                        )
-                                    }
-                                    // A pair's frame that names its worker
-                                    // goes its own way to its answer, out
-                                    // of line.
-                                    Some(number) => decide_named_pair(
-                                        front,
-                                        spec,
-                                        maker,
-                                        (pair, [prefill_records, decode_records]),
-                                        (frame, number, asker),
-                                        now,
-                                        &mut said,
-                                    ),
-                                }
-                            }
+                            // A frame that names its worker goes its own
+                            // way to its answer, out of line.
+                            (three, Some(number)) => decide_named_pair(
+                                front,
+                                spec,
+                                maker,
+                                (pair, [prefill_records, decode_records], three),
+                                (frame, &read, number, asker),
+                                now,
+                                &mut said,
+                            ),
                         }
                     }
                     (Taken::Emptied(stage), ..)
@@ -1273,6 +1470,9 @@ fn decide_sides(
                         front.decide_without_lease(&over_none(), now)
                     }
                 };
+                if let Some(consent) = consent {
+                    consent.decided(files_booked(&decided));
+                }
                 // Counted whatever the decision came to.
                 let encoders_undialed = if keyed { encoder_places.undialed() } else { 0 };
                 let undialed = places.undialed() + decode_places.undialed() + encoders_undialed;
@@ -1377,20 +1577,55 @@ fn decide_sides(
 /// single request's frame: under the plain ring a pair's key keeps no
 /// prefill over a veto.
 ///
+/// **An encode request's frame** (`three`) is its pair's one request, and
+/// its number is counted as a pair's, over the pair's two lists: no
+/// encoder takes a number. A frame the encode pass is not laid for
+/// states no item and holds its decode to no images: it is its pair's
+/// alone, and is decided as a pair's frame that names that worker. Its
+/// entry is the pair's: what the entry for three lists alone declines
+/// does not apply to it. Where a side reads its number, a spec that binds
+/// its model no encode plan decides it as that pair. For any other, where
+/// its items carry a key the count holds each side to every part of a
+/// demand but the media's, as that request's decision holds its pair
+/// ([`Demands::beside_encoders`](crate::engine::demands::Demands::beside_encoders)).
+/// Its one decision is the engine's entry for three lists
+/// ([`Loaded::decide_encode_without_lease`]), held to the places the
+/// count reaches. What that decision answers for its encoders, or over
+/// its lists whole, stands as it is: the number names no encoder
+/// ([`named_worker::held_encode_answer`]). Any other shed of it with no
+/// endpoint, or for workers over their thresholds, is the pair's shed
+/// under `target-worker`. Where the decode's side alone reads the number
+/// its one decision is lent the decodes the gateway can be sent to and is
+/// stated the number, as a pair's frame's is. It counts the number among
+/// the lent decodes its encode pass admits, behind the prefill it picks,
+/// and its answer stands as it is, but one: the pass's refusal of the
+/// lent decodes is the pair's shed under `target-worker`, for the
+/// decode's side ([`named_worker::decode_alone_answer`]). A host's own
+/// process that states no rule of its route answers
+/// each the same way for a frame that states no later decode
+/// ([`InProcess::place`](crate::engine::in_process::InProcess::place)).
+///
 /// The frame's word of its later decode stands
 /// (`DecideRequest.decode_later`): [`issue_pair`] then files the decode
-/// side chosen, with the one decode a held decision named.
+/// side chosen, with the one decode a held decision named. A host's own
+/// call states no later decode for a request that names its decode, and
+/// books that decode at once. A frame that states the word and holds its
+/// decode to images, or leaves a part of its demand to its encoders, is
+/// declined under `decode-later` by the engine's entry, as a frame that
+/// names no worker is.
 ///
 /// A decision the engine makes here is lent `room` for what its sides'
 /// shadows say, as the frame that names no worker lends it.
 ///
 /// Each decision the frame is given states `asker`, what its gateway says
-/// of the admission step, as the decision of a pair that names no worker
-/// does. A number that reaches no worker sheds the pair ahead of that
-/// step.
+/// of the admission step, as the decision of a frame that names no worker
+/// does. A frame the encode pass is not laid for is asked of its
+/// admission as a pair, over the pair's two lists, where its number is
+/// left unread too. A number that reaches no worker sheds the pair ahead
+/// of that step.
 ///
-/// Out of line and cold: a pair's frame that names no worker holds no part
-/// of it.
+/// Out of line and cold: a frame that names no worker holds no part of
+/// it.
 ///
 /// # Errors
 ///
@@ -1401,25 +1636,55 @@ fn decide_named_pair(
     front: Loaded<'_, '_>,
     spec: &AppliedSpec,
     maker: FrameRequest<'_>,
-    (pair, records): (PairLists<'_>, [&PoolRecords; 2]),
-    (frame, number, asker): (&Checked, u32, Asker),
+    (pair, records, three): (PairLists<'_>, [&PoolRecords; 2], Option<Three<'_, '_>>),
+    (frame, read, number, asker): (&Checked, &FrameLists<'_>, u32, Asker),
     now: Instant,
     room: &mut [Option<Shadowed>; 2],
 ) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
     let model = frame.model();
-    let unnamed = |room| front.decide_without_lease_beside(&maker, Some(&asker), now, Some(room));
     // The binding first: a pair that reads the number on neither side
     // leaves here, ahead of the count's reads of the records.
-    let sides = sides_named(spec, model);
+    let find = || found_by(spec, frame, read, Phase::Prefill);
+    let (sides, taken) = sides_named(spec, frame, find);
     if sides == [false; 2] {
-        return unnamed(room);
+        return decided(front, &maker, three, &asker, now, room);
     }
+    // An encode request's frame the encode pass is not laid for is its
+    // pair's alone from here on: its request is made over the pair's two
+    // lists, and each decision below is a pair's. The engine's entry asks
+    // a pair of its admission, and a request that hands three lists of
+    // none: the entry for three lists asks that one
+    // ([`Loaded::decide_without_lease_beside`]). So the frame is asked of
+    // its admission on every road below, those that leave its number
+    // unread too. A pair's decision writes nothing where the thread keeps
+    // its last encode decision's items, and the frame's answer reads that
+    // room: it is emptied here, so the answer names no encoder of an
+    // earlier frame.
+    let (three, maker) = match three {
+        Some(three) if three.items.lays_a_pass(frame.media().holds_pixels()) => {
+            (Some(three), maker)
+        }
+        Some(three) => {
+            three.placed.clear();
+            (None, maker.over(WorkerLists::Pair(pair)))
+        }
+        None => (None, maker),
+    };
+    // The shed of a frame whose number reaches no worker on `side`.
+    let missed = |side| {
+        let (seed, generation) = (frame.seed(), spec.generation());
+        shed(ShedReason::NoEndpoints, TARGET_WORKER, seed, generation).of_side(side)
+    };
     // The places of each side the gateway may take whose worker meets the
     // frame's hard demands, where a demand leaves a worker out: the count
-    // reads those.
+    // reads those. Items with a key leave the media's parts to their
+    // encoders.
     let mut meeting = [Vec::new(), Vec::new()];
     let mut stated = [pair.prefill_places, pair.decode_places];
-    let demands = frame.demands();
+    let demands = match &three {
+        Some(three) if !three.items.keys.is_empty() => frame.demands().beside_encoders(),
+        _ => frame.demands(),
+    };
     if !demands.is_none() {
         let [prefills, decodes] = &mut meeting;
         let [prefill_records, decode_records] = records;
@@ -1447,24 +1712,49 @@ fn decide_named_pair(
         (stated[1], pair.decode_stalled),
     ];
     let reached = match sides {
+        // Each word of the binding is asked of the one the number was read
+        // under: the model's one, or the one the frame's own facts found.
         [true, decode_named] => {
-            let steers = || spec.engine().steers_all_vetoed(model);
+            let steers = || match taken {
+                None => spec.engine().steers_all_vetoed(model),
+                Some(at) => spec.engine().steers_all_vetoed_at(at),
+            };
             let named = (Some(number), decode_named);
             named_worker::reached_pair(&pair, counted, named, None, steers)
         }
         // The decode's side alone: a pair that reads the number on neither
-        // side left above.
+        // side left above. The decision is lent the decodes the count
+        // reads and is stated the number, a pair's and an encode
+        // request's alike.
         [false, _] => {
-            let lifts = || spec.engine().lifts_prefills(model);
+            let lifts = || match taken {
+                None => spec.engine().lifts_prefills(model),
+                Some(at) => spec.engine().lifts_prefills_at(at),
+            };
             let Some(decodes) = named_worker::opened(&pair, counted, None, lifts) else {
-                return unnamed(room);
+                return decided(front, &maker, three, &asker, now, room);
             };
             let lent = PairLists {
                 decode_places: Some(&decodes),
                 ..pair
             };
-            let maker = maker.over(WorkerLists::Pair(lent)).naming_decode();
-            return front.decide_without_lease_beside(&maker, Some(&asker), now, Some(room));
+            let lists = match &three {
+                Some(three) => WorkerLists::Encode(EncodeLists {
+                    pair: lent,
+                    ..three.lists
+                }),
+                None => WorkerLists::Pair(lent),
+            };
+            let maker = maker.over(lists).naming_decode();
+            // A pair's answer stands as it is. An encode request's does
+            // too, but its pass's refusal of the lent decodes, which is
+            // the target's miss.
+            let answer: fn(Decision) -> Decision = match three {
+                Some(_) => named_worker::decode_alone_answer,
+                None => |decision| decision,
+            };
+            let (decision, said) = decided(front, &maker, three, &asker, now, room)?;
+            return Ok((answer(decision), said));
         }
     };
     match reached {
@@ -1477,55 +1767,179 @@ fn decide_named_pair(
                     .map_or(pair.decode_places, |decode| Some(decode)),
                 ..pair
             };
-            let maker = maker.over(WorkerLists::Pair(held_to));
-            let (decision, said) =
-                front.decide_without_lease_beside(&maker, Some(&asker), now, Some(room))?;
-            Ok((named_worker::held_answer(decision), said))
+            let lists = match &three {
+                Some(three) => WorkerLists::Encode(EncodeLists {
+                    pair: held_to,
+                    ..three.lists
+                }),
+                None => WorkerLists::Pair(held_to),
+            };
+            // What an encode request's decision answers for its encoders
+            // is no miss of the worker its request names.
+            let held_answer = match three {
+                Some(_) => named_worker::held_encode_answer,
+                None => named_worker::held_answer,
+            };
+            let maker = maker.over(lists);
+            let (decision, said) = decided(front, &maker, three, &asker, now, room)?;
+            Ok((held_answer(decision), said))
         }
-        ReachedPair::NoWorker(side) => {
-            let (seed, generation) = (frame.seed(), spec.generation());
-            let answer = shed(ShedReason::NoEndpoints, TARGET_WORKER, seed, generation);
-            Ok((answer.of_side(side), None))
-        }
-        ReachedPair::NoneToCount => unnamed(room),
+        ReachedPair::NoWorker(side) => Ok((missed(side), None)),
+        ReachedPair::NoneToCount => decided(front, &maker, three, &asker, now, room),
     }
 }
 
-/// Which sides of `model`'s pair read the number a frame names its worker
-/// by under `spec`, the prefill's and then the decode's: those whose
-/// profile is the plain hash ring
+/// What the decision of an encode request's frame takes beside its pair:
+/// its three lists, its items, and where the decision puts them.
+struct Three<'a, 'p> {
+    lists: EncodeLists<'a>,
+    items: EncodeItems<'a>,
+    placed: &'p mut EncodePlaced,
+}
+
+/// The one decision of a frame that names its worker, over the lists
+/// `maker` is made over, with no lease: a pair's, and with `three` an
+/// encode request's, by the engine's entry for its three lists. Each is
+/// stated `asker` and lent `room`, as the decision of a frame that names
+/// no worker is. `NAMES` is the maker's word of the decode's number
+/// ([`FrameRequest::naming_decode`]).
+fn decided<const NAMES: bool>(
+    front: Loaded<'_, '_>,
+    maker: &FrameRequest<'_, false, NAMES>,
+    three: Option<Three<'_, '_>>,
+    asker: &Asker,
+    now: Instant,
+    room: &mut [Option<Shadowed>; 2],
+) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
+    match three {
+        Some(Three { items, placed, .. }) => front
+            .decide_encode_without_lease(maker, items, placed, Some(asker), now, Some(room))
+            .map(|decision| (decision, None)),
+        None => front.decide_without_lease_beside(maker, Some(asker), now, Some(room)),
+    }
+}
+
+/// Which sides of the pair of `frame`'s request read the number the frame
+/// names its worker by under `spec`, the prefill's and then the decode's:
+/// those whose profile is the plain hash ring
 /// ([`Engine::names_worker_on`](crate::engine::framework::Engine::names_worker_on)).
-/// Neither under a spec whose binding for the pair names no target source:
-/// the frame's host read the number under another document.
+/// Neither under a spec whose binding for the frame names no target
+/// source: the frame's host read the number under another document. The
+/// binding is the one that takes the frame's request ([`taker_sources`]):
+/// its place stands beside the sides where the frame's own facts found it,
+/// for what the pair's count asks of that binding later. `find` is that
+/// lookup's.
 #[cold]
-fn sides_named(spec: &AppliedSpec, model: &str) -> [bool; 2] {
-    let sources = spec.key_sources_by_lookup(model, Phase::Prefill);
-    if sources.is_some_and(KeySources::names_target) {
-        spec.engine().names_worker_on(model)
-    } else {
-        [false; 2]
+fn sides_named(
+    spec: &AppliedSpec,
+    frame: &Checked,
+    find: impl FnOnce() -> Option<u32>,
+) -> ([bool; 2], Option<u32>) {
+    let (sources, taken) = taker_sources(spec, frame, Phase::Prefill, find);
+    if !sources.is_some_and(KeySources::names_target) {
+        return ([false; 2], taken);
+    }
+    let sides = match taken {
+        None => spec.engine().names_worker_on(frame.model()),
+        Some(at) => spec.engine().names_worker_at(at),
+    };
+    (sides, taken)
+}
+
+/// The key sources of the binding that takes `frame`'s request at `phase`
+/// under `spec`, which a number the frame states was read off: by the
+/// lookup its asking host read it by
+/// ([`InProcess::place_asked`](crate::engine::in_process::InProcess::place_asked)).
+/// The model's own lookup answers first, and reads no list of the frame.
+/// Where it finds no one binding, under a document a binding of which
+/// matches by a fact of the request, the frame's own facts find the
+/// binding ([`found_by`], which `find` asks), and its place is answered
+/// beside its sources. Under a spec no binding of which names a target
+/// source nothing is found: the frame pays one test there. No estimate is
+/// stated for that find: a worker's number is read off the key of the
+/// binding that the request's whole prompt finds.
+fn taker_sources<'s>(
+    spec: &'s AppliedSpec,
+    frame: &Checked,
+    phase: Phase,
+    find: impl FnOnce() -> Option<u32>,
+) -> (Option<&'s KeySources>, Option<u32>) {
+    let bindings = spec.engine();
+    match bindings.binding_position(frame.model(), phase) {
+        Some(at) => (spec.key_sources_at(at), None),
+        None if bindings.matches_requests() && spec.names_target() => {
+            let at = find();
+            (at.and_then(|at| spec.key_sources_at(at)), at)
+        }
+        None => (None, None),
     }
 }
 
-/// Whether a decode call's `frame` asks again a decode its request names:
-/// the frame names its worker (`DecideRequest.named_worker`), and the
-/// decode side of the pair's binding reads that number under `spec`
-/// ([`sides_named`]). Such a call is refused as one whose decode never
-/// stood chosen, and its gateway sends the decode the pair's first
-/// decision named. A decode decided again is picked by the pair's routing
-/// value, off the worker the request names: a host's own process refuses
-/// the same call
+/// The place of the binding that the facts `frame` states find at `phase`
+/// under `spec`, over the frame's lists `read`: the find of
+/// [`taker_sources`].
+fn found_by(
+    spec: &AppliedSpec,
+    frame: &Checked,
+    read: &FrameLists<'_>,
+    phase: Phase,
+) -> Option<u32> {
+    let facts = frame.facts(read, 0, 0);
+    spec.engine().binding_position_of(&facts, phase)
+}
+
+/// Whether the decode call `taken` asks again a decode its request names:
+/// its frame names its worker (`DecideRequest.named_worker`), and the
+/// decode side of the pair's binding reads that number under the spec the
+/// call is decided under ([`sides_named`]). Such a call is refused as one
+/// whose decode never stood chosen, and its gateway sends the decode the
+/// pair's first decision named. A decode decided again is picked by the
+/// pair's routing value, off the worker the request names: a host's own
+/// process refuses the same call
 /// ([`Placement::decode_again`](crate::tracking::Placement::decode_again)).
 ///
-/// `spec` is the spec in force at the call, and the call is judged by it,
-/// whatever spec decided the pair's first frame and whatever that decision
-/// counted: the lease on file keeps no word of either. A call whose frame
-/// leaves the number out is decided again as any pair's decode.
+/// The call is judged by the spec that decides it at the call
+/// ([`deciding`]), whatever spec decided the pair's first frame and
+/// whatever that decision counted: the lease on file keeps no word of
+/// either. That spec is `world`'s own, and for a frame that names a
+/// profile the one `world`'s engine holds for the name: a pair's first
+/// frame is held to its number by the named profile's sides, and its
+/// decode call is judged by the same sides. A name the frame's binding
+/// cannot take names no decode here: the call is declined where it is
+/// decided. A call whose frame leaves the number out is decided again as
+/// any pair's decode.
+///
+/// The binding is the one that takes the call's own request under that
+/// spec ([`sides_named`]): a decode call is a request of its own, held to
+/// the number only where the binding its own facts find names a target
+/// source. A call whose facts find a binding that names none is decided
+/// again, as a call that leaves the number out is, though its pair's
+/// first frame named its worker. A host's own asking call sends no such
+/// call: under a spec that matches by a fact of the request, its frame of
+/// a pair that names its decode states no later decode
+/// ([`InProcess::place_asked`](crate::engine::in_process::InProcess::place_asked)).
+/// The frame's lists are read onto `buffers` for that find alone: a call
+/// whose model one binding answers for reads none of them here.
 ///
 /// A frame that names no worker pays one test of the number.
 #[inline]
-pub(crate) fn names_decode(spec: &AppliedSpec, frame: &Checked) -> bool {
-    frame.named_worker().is_some() && sides_named(spec, frame.model())[1]
+pub(crate) fn names_decode(
+    world: &StoreSnapshot,
+    objects: &Objects<Members>,
+    taken: &DecisionCall<'_, Checked>,
+    buffers: &mut FrameBuffers,
+) -> bool {
+    let frame = taken.request;
+    if frame.named_worker().is_none() {
+        return false;
+    }
+    let lists = &mut buffers.lists;
+    let under = deciding(world, objects, frame, Phase::Prefill, taken.left, lists);
+    let Some((_, spec)) = under else {
+        return false;
+    };
+    let find = || found_by(spec, frame, &lists.of(frame), Phase::Prefill);
+    sides_named(spec, frame, find).0[1]
 }
 
 /// The record of the lease a pick asks on `side`, as the store takes it: a
@@ -1537,7 +1951,8 @@ pub(crate) fn names_decode(spec: &AppliedSpec, frame: &Checked) -> bool {
 /// The record keeps what the pick states of its first target
 /// ([`Pick::overlap`]) where a count of sends of the decision's document
 /// credits a send's remainder: the dispatch the file tells later is lent
-/// it, and the count takes that send less what the worker holds, as under
+/// it, and a single's end behind that dispatch. The count takes that send
+/// less what the worker holds, and its end gives the same back, as under
 /// a host that holds its decisions. Under any other document it keeps
 /// none, and a dispatch is lent the pick it always was. A lease issued
 /// under a document that credits nothing is told whole, also behind a
@@ -1761,9 +2176,14 @@ fn refiled(stages: &Engine, booked: bool, seed: u64, filed: Option<&Lease>) {
 /// not have run, and no filing of a later frame may find the word. Its
 /// request keeps its charge, as a pick that is filed no lease does
 /// ([`refiled`]).
+///
+/// The request that the frame's decision left with the thread for an
+/// arrival that may put it out ends here too
+/// ([`in_process::take_offered`]): it is listed under no lease.
 #[cold]
 pub(crate) fn faulted() {
     in_process::take_unfiled();
+    drop(in_process::take_offered());
 }
 
 /// At the filing of a pick whose request booked its part on an
@@ -1776,6 +2196,14 @@ pub(crate) fn faulted() {
 /// The file tells the lease here first, ahead of its stages. So a stage's
 /// call that unwinds the filing leaves the booking under a lease on file,
 /// and that lease's release ends it.
+///
+/// Under a document whose admission may put a placed request out, the
+/// request that the admission step passed waited with this thread for the
+/// filing ([`in_process::take_offered`]). It is taken here, once, whether
+/// or not a lease stands, and the engine keeps it under the lease's number
+/// from here: the word of the lease's send lists it ([`lease_words`]). Such
+/// a request stands booked, so its pick comes here. A booked pick under any
+/// other document pays one test of the word.
 ///
 /// Out of line and cold: a pick that booked nothing holds no part of it.
 ///
@@ -1791,6 +2219,12 @@ fn rebooked(stages: &Engine, seed: u64, filed: Option<&Lease>) {
         None => {
             let both = lease_events::FIRST_POOL | lease_events::DECODE_POOL;
             admitted.unbook(Key::Seed(seed), both);
+        }
+    }
+    if stages.puts_out() {
+        let offered = in_process::take_offered();
+        if let Some((lease, offered)) = filed.zip(offered) {
+            admitted.keep_out(lease.id.0, offered);
         }
     }
 }

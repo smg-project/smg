@@ -6,7 +6,8 @@
 //! under a pair's binding is asked ahead of its decline. One with no item
 //! is judged over its pair's two lists, its encoders' list asked its word.
 //! One whose own load limits read no pool of the encoders asks no list of
-//! theirs.
+//! theirs. Under a document that reads no named signal, a request asks no
+//! side for its signal cells.
 
 use serde_json::{json, Value};
 
@@ -37,7 +38,7 @@ fn admitting_at(requests: u32, capacity: u32, share: f64) -> Host {
 /// admission.
 fn admitting_under(document: PolicySpec, requests: u32, capacity: u32, share: f64) -> Host {
     let sends = json!({ "sent.requests": 1 });
-    let prefills = json!({ "pool": "prefill", "used": sends, "capacity": capacity });
+    let prefills = json!({ "pool": "prefill", "used": sends, "capacity_per_worker": capacity });
     admitting_over(document, json!([prefills]), (requests, share), 2)
 }
 
@@ -48,8 +49,8 @@ fn admitting_by_its_encoders(encoders: usize) -> Host {
     let mut document = stock();
     document.view.max_report_age_ms = Some(15_000);
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
     ]);
     admitting_over(document, load_limits, (100, 1.0), encoders)
 }
@@ -72,8 +73,8 @@ fn admitting_another_model_by_its_encoders() -> Host {
     }
     document.bindings.insert(0, other);
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
     ]);
     admitting_over(document, load_limits, (100, 1.0), 2)
 }
@@ -89,30 +90,42 @@ fn encoders_asked(host: &Host) -> bool {
 /// [`admitting_under`] with `load_limits` as the admission's own, over a
 /// host of `encoders` encoders.
 fn admitting_over(
+    document: PolicySpec,
+    load_limits: Value,
+    limit: (u32, f64),
+    encoders: usize,
+) -> Host {
+    Host::under(applied(document, load_limits, limit, 1), 2, 2, encoders)
+}
+
+/// [`admitting_over`]'s document as an engine takes it, under the number
+/// `generation`: its first binding names the admission `batch`, whose load
+/// limits are `load_limits`.
+fn applied(
     mut document: PolicySpec,
     load_limits: Value,
     (requests, share): (u32, f64),
-    encoders: usize,
-) -> Host {
+    generation: u64,
+) -> AppliedSpec {
     let written = json!({
-        "enabled": true,
         "load_limits": load_limits,
         "rate_limits": [{ "by": "admission", "requests_per_minute": requests, "mode": "enforce" }],
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        },
     });
     let mut admission: Admission =
         serde_json::from_value(written).expect("a well-formed admission");
     admission.share = share;
-    document.generation = 1;
+    document.generation = generation;
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
     let catalog = StageRegistry::builtin()
         .stating_tenants()
         .stating_priorities();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
-    Host::under(applied.expect("the document validates"), 2, 2, encoders)
+    applied.expect("the document validates")
 }
 
 /// [`Asks`] in the band -100, which the cases' admission holds.
@@ -150,7 +163,10 @@ fn judged(engine: &InProcess) -> (u64, u64) {
                 AdmissionResult::Passed => counts.0 = row.count,
                 AdmissionResult::WouldHold => counts.1 = row.count,
                 // The answers of an admission that holds requests.
-                AdmissionResult::Held | AdmissionResult::Full | AdmissionResult::Closed => {}
+                AdmissionResult::Held
+                | AdmissionResult::Full
+                | AdmissionResult::Closed
+                | AdmissionResult::BandFull => {}
             }
         }
     });
@@ -279,14 +295,16 @@ fn an_encode_request_handed_made_is_asked_in_its_band_as_cut() {
 /// an entry that issues no lease the request takes the admission's step
 /// and its booking ends at once, as a pair's does there. It is counted
 /// against the room that the kept bookings leave, and no part of it stays
-/// booked: three requests in a row pass at each such entry, in a room of
-/// two. The entry that issues a lease keeps the booking under the pair's
-/// lease, as a pair's is kept. So two requests pass there and book, and
-/// the third counts `would-hold` and is placed at once with no part
+/// booked: four requests in a row pass at each such entry, where kept parts
+/// would leave the fourth no room. The entry that issues a lease keeps the
+/// booking under the pair's lease, as a pair's is kept. So three requests
+/// pass there and book, this host's half of the room and one part more,
+/// and the fourth counts `would-hold` and is placed at once with no part
 /// booked.
 #[test]
 fn an_encode_request_under_a_share_books_under_its_lease_alone() {
-    // Two prefills of two sends each: this host's half of that room is two.
+    // Two prefills of two sends each: this host's half of that room is two,
+    // and it places one part more.
     let host = admitting_at(100, 2, 0.5);
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
     let keys = [Identity::plain("item")];
@@ -317,26 +335,30 @@ fn an_encode_request_under_a_share_books_under_its_lease_alone() {
         used
     };
 
-    for _ in 0..3 {
+    for _ in 0..4 {
         let decided = own(&mut placed);
         assert!(decided.pick().is_some(), "no pick: {decided:?}");
     }
-    assert_eq!(judged(entry), (3, 0), "the lists' own decision");
-    for _ in 0..3 {
+    assert_eq!(judged(entry), (4, 0), "the lists' own decision");
+    for _ in 0..4 {
         let unleased = entry.decide_encode_without_lease(&asks, items, &mut placed, now);
         assert!(unleased.expect("a decision").pick().is_some());
     }
-    assert_eq!(judged(entry), (6, 0), "a deciding thread's entry");
+    assert_eq!(judged(entry), (8, 0), "a deciding thread's entry");
     assert_eq!(booked(), [0.0], "no part stays booked");
     let mut leases = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         let leased = entry.decide_encode_at(&asks, items, &mut placed, || now);
         let (leased, _) = leased.expect("a decision");
         assert!(leased.lease.is_some(), "no lease: {:?}", leased.decision);
         leases.push(leased);
     }
-    assert_eq!(judged(entry), (8, 1), "the entry that issues a lease");
-    assert_eq!(booked(), [2.0], "two parts stay booked under their leases");
+    assert_eq!(judged(entry), (11, 1), "the entry that issues a lease");
+    assert_eq!(
+        booked(),
+        [3.0],
+        "the half and one part more stay booked under their leases"
+    );
 }
 
 /// A request that its decision declines ahead of its pass is asked nothing
@@ -496,7 +518,8 @@ fn an_encode_request_of_a_singles_binding_counts_at_its_whole_prompt() {
         keys: &keys,
         ..EncodeItems::default()
     };
-    let load_limits = json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 6144 }]);
+    let load_limits =
+        json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 6144 }]);
     for share in [1.0, 0.5] {
         let single = PolicySpec::preset("round_robin").expect("a built-in preset");
         let host = admitting_over(single, load_limits.clone(), (100, share), 2);
@@ -654,11 +677,11 @@ fn a_request_with_no_item_has_its_encoders_list_asked() {
 }
 
 /// A request whose own load limits read no pool of the encoders asks no list of
-/// theirs, whatever another admission of its document writes. Its
-/// prefills' list says so from its first request on, which finds the
-/// model's load limits and asks the encoders' list still. Behind it a new list
-/// of the encoders is asked nothing: by a request with an item, by one
-/// with none, and by one that the lists leave to its pair.
+/// theirs, whatever another admission of its document writes. Its model's
+/// bindings name no admission, so its entry asks it nothing, from its
+/// lists' first request on. A new list of the encoders is asked nothing
+/// either: by a request with an item, by one with none, and by one that
+/// the lists leave to its pair.
 #[test]
 fn a_request_that_reads_no_load_limit_of_the_encoders_asks_no_list_of_theirs() {
     let mut host = admitting_another_model_by_its_encoders();
@@ -668,7 +691,7 @@ fn a_request_that_reads_no_load_limit_of_the_encoders_asks_no_list_of_theirs() {
     let mut placed = EncodePlaced::new();
     let (first, _, _) = host.decide(said, &keys, None, &mut placed);
     assert!(first.pick().is_some(), "{first:?}");
-    assert!(encoders_asked(&host), "a list's first request asks");
+    assert!(!encoders_asked(&host), "a list's first request");
 
     host.says(2, |_| FixedFacts::default());
     assert!(!encoders_asked(&host), "a new list of the encoders");
@@ -715,4 +738,128 @@ fn a_request_whose_load_limits_read_the_encoders_has_each_new_list_of_theirs_ask
     let (left, _, _) = host.decide(said, &keys, None, &mut placed);
     assert_eq!(declined_under(&left), Some("places"), "{left:?}");
     assert!(encoders_asked(&host), "a request left to its pair");
+}
+
+/// Whether a list of the prefills of `host`, as it stands now, was asked a
+/// load limit of a model: the judge asks it, of each request it judges.
+fn prefills_asked(host: &Host) -> bool {
+    let own = host.engine.loaded();
+    let prefills = own.members_of(host.lists[0].lent());
+    prefills.load_limits.iter().any(|word| word.get().is_some())
+}
+
+/// The lists' own decision of `host` for one request of `model` in the band
+/// -100, with the item `keys` state, by the reports the host holds.
+fn decided_for(host: &Host, model: &str, keys: &[Identity<'_>]) -> Decision {
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let items = EncodeItems {
+        keys,
+        ..EncodeItems::default()
+    };
+    let mut request = Request {
+        id: b"",
+        facts: RequestFacts {
+            model,
+            phase: Phase::Prefill,
+            priority: -100,
+            ..RequestFacts::default()
+        },
+        constraints: Constraints::default(),
+    };
+    let (lists, mut placed) = (host.lists(said), EncodePlaced::new());
+    let (entry, loads, now) = (&host.engine, host.loads.as_ref(), Instant::now());
+    lists.decide(entry, loads, now, &mut request, items, &mut placed)
+}
+
+/// An encode request of a model whose bindings name no admission is asked
+/// nothing at any entry of its decision, under a document that turns an
+/// admission on for another model. No limit charges it and no load limit
+/// judges it, and its prefills' list is asked no load limit of its model:
+/// each entry reads one word of that list for it. The word is of the
+/// list's first model. A request of the model that names the admission
+/// asks the document over the same lists, and is charged and judged.
+#[test]
+fn an_encode_request_whose_model_names_no_admission_is_asked_at_no_entry() {
+    let mut host = admitting_another_model_by_its_encoders();
+    host.loads = Some(reports(0));
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let mut placed = EncodePlaced::new();
+    let (entry, now) = (&host.engine, Instant::now());
+    let asks = Banded(host.asks(said));
+    let asked = || (judged(entry), charged(entry));
+
+    let decided = decided_for(&host, "model-a", &keys);
+    assert!(decided.pick().is_some(), "no pick: {decided:?}");
+    assert!(!prefills_asked(&host), "the lists' own decision");
+    let unleased = entry.decide_encode_without_lease(&asks, items, &mut placed, now);
+    assert!(unleased.expect("a decision").pick().is_some());
+    assert!(!prefills_asked(&host), "a deciding thread's entry");
+    let leased = entry.decide_encode_at(&asks, items, &mut placed, || now);
+    let (leased, _) = leased.expect("a decision");
+    assert!(leased.lease.is_some(), "no lease: {:?}", leased.decision);
+    assert!(!prefills_asked(&host), "the entry that issues a lease");
+    assert_eq!(asked(), ((0, 0), (0, 0)), "neither judged nor charged");
+
+    let other = decided_for(&host, "model-b", &keys);
+    assert!(other.pick().is_some(), "no pick: {other:?}");
+    assert_eq!(asked(), ((1, 0), (1, 0)), "the model that names it");
+}
+
+/// A pushed document that names an admission for a model asks that model's
+/// next request, over the lists that stood under the document before it. A
+/// list's words are kept under the document they were found under, and a
+/// new document finds its own.
+#[test]
+fn a_pushed_document_that_names_an_admission_asks_the_next_request() {
+    let host = admitting_another_model_by_its_encoders();
+    let keys = [Identity::plain("item")];
+    let asked = || (judged(&host.engine), charged(&host.engine));
+    let first = decided_for(&host, "model-a", &keys);
+    assert!(first.pick().is_some(), "no pick: {first:?}");
+    assert_eq!(asked(), ((0, 0), (0, 0)), "its binding names none");
+
+    // The stock document, whose first binding is the cases' model's own.
+    let sends = json!({ "sent.requests": 1 });
+    let prefills = json!({ "pool": "prefill", "used": sends, "capacity_per_worker": 100 });
+    let next = applied(stock(), json!([prefills]), (100, 1.0), 2);
+    let pushed = host.engine.apply(next);
+    assert!(pushed.is_ok(), "the push is taken: {pushed:?}");
+    let second = decided_for(&host, "model-a", &keys);
+    assert!(second.pick().is_some(), "no pick: {second:?}");
+    assert_eq!(asked(), ((1, 0), (1, 0)), "asked under the pushed document");
+}
+
+/// Whether the list at `side` of `host`, its prefills' at 0, its decodes' at
+/// 1 and its encoders' at 2, has kept its words of a model ahead of a
+/// decision, as it stands now. A side that is asked for its signal cells
+/// keeps them at its first asking, as the prefills' list does at the
+/// admission's.
+fn kept_ahead(host: &Host, side: usize) -> bool {
+    let own = host.engine.loaded();
+    let members = own.members_of(host.lists[side].lent());
+    members.ahead.get().is_some()
+}
+
+/// An encode request under a document that names an admission and reads no
+/// named signal asks no side for its signal cells. Its decodes' list and
+/// its encoders' keep no word ahead, for a request of a model that names no
+/// admission and for one of the model that names it. The admission's ask
+/// reads the prefills' list alone.
+#[test]
+fn an_encode_request_under_a_document_with_no_signal_asks_no_side_for_its_cells() {
+    let mut host = admitting_another_model_by_its_encoders();
+    host.loads = Some(reports(0));
+    let keys = [Identity::plain("item")];
+    for model in ["model-a", "model-b"] {
+        let decided = decided_for(&host, model, &keys);
+        assert!(decided.pick().is_some(), "no pick: {decided:?}");
+        assert!(!kept_ahead(&host, 1), "the decodes' list, for {model}");
+        assert!(!kept_ahead(&host, 2), "the encoders' list, for {model}");
+    }
+    assert!(kept_ahead(&host, 0), "the prefills' list, by the admission");
 }

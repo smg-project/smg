@@ -6,6 +6,10 @@ The controller is the `smg-grand-central` binary.
 It keeps the worker list, the policy spec and one set of request counts for all the gateways.
 For one gateway by itself, run Grand Central in the gateway's own process: see [Run Grand Central inside the gateway](run-in-the-gateway.md).
 
+Remote mode is a preview in this release.
+It works as these pages say, within the limits they list, and its behaviour and its wire may still change in a later release.
+[What remote mode cannot do yet](#what-remote-mode-cannot-do-yet) and [What works where](what-works-where.md) list the limits.
+
 [Run the service](service.md) is the reference behind this page: it lists every flag and every call.
 [The glossary](glossary.md#as-a-service) explains the terms.
 
@@ -85,7 +89,8 @@ A worker that a call registered is gone until a caller registers it again.
 
 A gateway that was connected before the restart keeps the worker list it had.
 It decides its requests by itself until the controller's new list has settled.
-In the first moments after the restart, the controller can refuse a request for which it has no worker yet.
+A request that waits in a hold keeps waiting until then, or until its own wait ends.
+A request for a model that still has no worker once the list has settled is refused then.
 
 The list has settled once workers have registered again, none still waits for its health checks, and nothing has changed for 5 seconds.
 A worker that discovery registered waits for none: it is ready when its registration ends.
@@ -266,23 +271,22 @@ Each of the two keeps decisions only under a spec that sets `explain.sample`: un
 
 ## Rate limits under the controller
 
-A policy spec can set *rate limits*: budgets of requests or tokens a minute, for each caller or for all callers together.
+A policy spec can set *rate limits*: budgets of requests or tokens a minute, for each tenant or for all tenants together.
 They work in remote mode.
 The controller keeps one count for all its gateways together, and charges each request that it decides.
 A gateway's own engine charges the requests that the gateway decides by itself.
+A limit by tenant counts each request under the tenant id that its gateway states, so give every gateway the same API keys, `--trust-tenant-header` and `--tenant-header-name`.
 
-A budget for one kind of token works there too, for single requests and prefill-decode pairs.
-For an encode request it does not work there yet.
-The controller refuses a spec that sets one in an admission that is on and that an `epd` binding names.
+A budget for one kind of token works there too, for each request that the controller decides.
 
 The spec's `share` is the part of each budget that one gateway may hand out by itself.
 The controller ignores `share`: its budget is the limit's full amount.
 So set `share` to one over the number of gateways.
 
-A caller's sustained rate is then at most two budgets a minute: the controller's and the gateways' together.
+A tenant's sustained rate is then at most two budgets a minute: the controller's and the gateways' together.
 That is a rate, not a cap on one minute's spend.
 Each budget is a bucket that starts full and refills over a minute, so a single minute can spend up to twice its amount.
-A change of leader adds one full bucket once: the new leader's counters start full.
+So one minute can take four budgets, and a change of leader a fifth: the new leader's counters start full.
 A request can be charged twice, by the controller and by its gateway's own engine, when the controller's answer comes after the gateway's 5 ms wait.
 
 [Several gateways](rate-limit-tenants.md#several-gateways) has the rules next to a worked spec, and [the rate limit](rate-limit.md) is the design.
@@ -316,9 +320,22 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | What | Today |
 |---|---|
 | Keep a rate limit's counts through a change of leader | A new leader does not have the old leader's counts. |
-| Count an encode request's response in a rate limit | The controller charges it its prompt alone. It counts the answer's tokens of a single request and of a pair, and a gateway those of its own decisions. |
-| Limit one kind of token for an encode request | The controller refuses such a budget in an admission that is on and that an `epd` binding names. A gateway with no controller keeps one. |
+| Keep the record of sent prefixes through a change of leader | A standby that takes the lead starts with an empty record. |
+| Send a prefill-decode pair or an encode request by its uncached tokens | A controller refuses `match.uncached_tokens` on a `pd-pair` or an `epd` binding, and beside `override: allowed`. It takes the field on a `single` binding whose `override` is `locked`. |
 | Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
 | Copy a leader's worker list under TLS | A standby copies it only where the controllers start without `--tls-cert`. |
+| Keep the lease for a named successor past one renew period | Every other standby that read the name waits one renew period for it, and then takes the lease itself. |
+| Size a pair's load limit by uncached tokens | A controller refuses `sent.uncached_tokens` on a load limit of the `prefill` or `decode` side. It takes the name on the `single` side. |
+| Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
+| Have the controller place an encode request with an item that names its worker by a number | The gateway decides that request itself. |
+| Reach a worker over ZMQ | A controller refuses a worker of the ZMQ wire, registered or found by its discovery. That wire is one gateway's, and neither names a gateway yet. |
+| Speak HTTP/2 over clear text to a worker of the controller's list | The gateway dials it over HTTP/1.1, also under `--upstream-http2`, unless discovery found it at an `http://` address. |
+| Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |
+| Send the controller a gateway's liveness veto of a worker | Under a controller the gateway runs no liveness check. It sends its circuit breaker's veto alone. |
+| Read cache events from an engine that asks for an API key | A controller's connection to an engine carries no key, so that engine gives it no stream. A gateway alone sends none either. |
+| Run an audit as a dry run | Not built: a dry run checks a spec as one to put in force. |
+| Ask the controller with a prompt as raw text | The controller answers `Busy`, and an SMG gateway sends hashes of the prompt in its place. |
+
+[The reference](../REFERENCE.md#what-is-not-built-yet) describes the cases that are not built yet or not planned, and what the build does in each.

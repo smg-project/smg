@@ -143,7 +143,6 @@ pub(crate) fn leasing_callers_engine_on(policies: &PolicyRegistry) -> Said {
 
 /// [`callers_engine_on`] over the spec's last binding alone: a spec that
 /// matches by no caller.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn unmatched_engine_on(policies: &PolicyRegistry) -> Said {
     callers_engine(policies, false, false)
 }
@@ -151,7 +150,6 @@ pub(crate) fn unmatched_engine_on(policies: &PolicyRegistry) -> Said {
 /// The whole spec of [`callers_engine_on`] under the next number, with its
 /// document: what a controller pushes behind [`unmatched_engine_on`]'s
 /// spec. Its profiles say into `said`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn callers_spec_behind(said: &Said) -> (PolicySpec, AppliedSpec) {
     numbered(said, false, 2, true)
 }
@@ -316,19 +314,19 @@ fn a_request_states_the_facts_of_its_caller_the_spec_matches_by() {
 /// An admission that is on judges a request by its band, so a request
 /// states its band under such a spec though no binding matches by one:
 /// here a request that asks `bulk`. Under the same spec with the
-/// admission off a request states no caller.
+/// admission off, since no binding names it, a request states no caller.
 #[test]
 fn a_request_states_its_band_to_an_admission_that_is_on() {
-    let reading = |enabled: bool| {
+    let reading = |named: bool| {
+        let admission = if named { r#","admission":"batch""# } else { "" };
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
                 "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
-                "admissions":{{"batch":{{"enabled":{enabled},
-                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity":2}}],
-                    "queue_timeout_ms":1000,"queue_size":8,
-                    "retry_after_s":{{"min":1,"max":2}}}}}},
-                "bindings":[{{"match":{{"model":"*"}},"profile":"p",
-                              "admission":"batch"}}]}}"#
+                "admissions":{{"batch":{{
+                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":2}}],
+                    "scheduler":{{"retry_after_s":{{"min":1,"max":2}},
+                        "queues":[{{"priority":{{"max":-1}},"size":8,"timeout_ms":1000}}]}}}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p"{admission}}}]}}"#
         );
         read_off(&text, Class::System)
     };

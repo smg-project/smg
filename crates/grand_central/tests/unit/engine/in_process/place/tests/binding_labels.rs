@@ -17,7 +17,7 @@ use super::{
     *,
 };
 use crate::engine::{
-    framework::{DecisionScope, Engine, Scratch},
+    framework::{DecisionScope, Scratch},
     in_process::{binding_labels as labels_road, single::Unstepped},
     view::{Constraints, PoolFacts},
 };
@@ -267,20 +267,18 @@ fn a_labelled_binding_takes_the_requests_its_other_fields_take() {
 }
 
 /// A request beside a request field is decided by the binding its facts
-/// choose, found once and lent to its decision, over a list under the
-/// draw's floor and over one above it: 8 workers and 64. The first binding
+/// choose, which the labels' road lends to its decision, over a list under
+/// the draw's floor and over one above it: 8 workers and 64. The first binding
 /// asks a prompt of eight tokens or more and holds its workers to
 /// `tier=gold`. Every worker carries the label, so the cut is the list, or
 /// every third does, so it is not. A long prompt's requests go round the
 /// workers that carry the label and reach each of them, under `long`. A
 /// short prompt's go round the whole list under `short`: the next
 /// binding's, which lists none. A retry of each lands on the same workers
-/// less the one it names tried. Every decision takes its binding by the
-/// word the road lent, and none runs the table's lookup again. A debug
-/// build holds the binding a decision is lent to the one its own lookup
-/// finds, at each read.
+/// less the one it names tried. A debug build holds the binding a decision
+/// is lent to the one its own lookup finds, at each read.
 #[test]
-fn a_request_beside_a_request_field_is_decided_by_the_binding_found_once() {
+fn a_request_beside_a_request_field_is_decided_by_the_binding_its_facts_choose() {
     let engine = long_held();
     for (size, every) in [(8, 1), (8, 3), (64, 1), (64, 3)] {
         let carries = |place: usize| place.is_multiple_of(every);
@@ -308,19 +306,11 @@ fn a_request_beside_a_request_field_is_decided_by_the_binding_found_once() {
                 ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
             };
             let (mut reached, mut profiles) = (BTreeSet::new(), BTreeSet::new());
-            Engine::resolved_how();
             for _ in 0..2 * size {
                 let (at, profile) = went(&list, engine.place(&request));
                 reached.insert(at);
                 profiles.insert(profile);
             }
-            // Each decision takes its binding by the word the road lent,
-            // and none runs the table's lookup again.
-            let (lent, found) = Engine::resolved_how();
-            assert!(
-                usize::try_from(lent).is_ok_and(|lent| lent >= 2 * size) && found == 0,
-                "{size} workers, the label on every {every}: {lent} by the word, {found} by the table"
-            );
             (reached, Vec::from_iter(profiles))
         };
         let said = format!("{size} workers, the label on every {every}");

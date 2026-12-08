@@ -2,18 +2,20 @@
 //!
 //! [`Shared`] stands behind a [`Link`] and its clones: the lock of the
 //! link's state, the turn of a dial, the document its controller pushed
-//! last, and the keys of the workers a page can name. Its calls seat a
-//! session, start it and end it, make its hello, send the host's reports
-//! and vetoes, queue its asks, and read the session's two streams. An
-//! asker holds a record of its ask that is out on a session ([`Pending`]).
+//! last, whether its host says its breaker's vetoes, and the keys of the
+//! workers a page can name. Its calls seat a session, start it and end
+//! it, make its hello, send the host's reports and vetoes, queue its
+//! asks, and read the session's two streams. An asker holds a record of
+//! its ask that is out on a session ([`Pending`]).
 //!
 //! The state behind the lock and its records stay beside the handle, and
-//! these calls read them there.
+//! these calls read them there. The handle reads each of the five through
+//! a call.
 //!
 //! [`Link`]: super::Link
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     mem,
     ops::Deref,
     pin::pin,
@@ -28,9 +30,9 @@ use parking_lot::{Mutex, MutexGuard};
 use prost::{length_delimiter_len, Message as _};
 use rustc_hash::FxHashMap;
 use tokio::{
-    sync::{mpsc, oneshot, watch, Mutex as AsyncMutex},
+    sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard},
     task::JoinHandle,
-    time::{timeout_at, Instant},
+    time::{error::Elapsed, timeout_at, Instant},
 };
 use tokio_stream::{
     iter,
@@ -42,10 +44,10 @@ use tonic::Status;
 use super::{
     records::{ended, Held, Id, Keys, Pins, Unanswered},
     states_demand, DecisionUnavailable, Open, State, Waiting, DECIDE_ENDED, ENTRY_MAX, LINE,
-    PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TURNS, WINDOW_GRAIN,
+    PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
 };
 use crate::{
-    engine::view::WorkerId,
+    engine::{framework::admission::put_out::Mark, view::WorkerId},
     service::{
         client::{
             fit, hello, numbered, reads_demands, reads_names, Answer, Error, Stub, VetoRefused,
@@ -57,18 +59,19 @@ use crate::{
         },
         protocol::frame_ranges::{MAX_FRAME, VETOES_MAX},
     },
+    tracking::lease::LeaseId,
 };
 
 #[derive(Debug)]
 pub(super) struct Shared {
-    pub(super) state: Mutex<State>,
+    state: Mutex<State>,
     // Held over a session's open: one dial at a time.
-    pub(super) dialing: AsyncMutex<()>,
+    dialing: AsyncMutex<()>,
     // The document the controller pushed last, for the link's holder.
-    pub(super) spec: watch::Sender<Option<Arc<SpecPush>>>,
+    spec: watch::Sender<Option<Arc<SpecPush>>>,
     // Whether the host turned the saying of its breaker vetoes on
     // (`Link::say_breaker_vetoes`). It is never turned off.
-    pub(super) says_breaker: AtomicBool,
+    says_breaker: AtomicBool,
     // The key of each worker a page can name, as the link's keeper told it
     // (`Link::key_row`). A lock of its own: a hello reads it and the
     // keeper writes it, and no request's road takes it.
@@ -80,7 +83,14 @@ pub(super) struct Shared {
 #[derive(Debug)]
 pub(super) struct SessionPlace<'a> {
     shared: &'a Shared,
-    pub(super) session: u64,
+    session: u64,
+}
+
+impl SessionPlace<'_> {
+    /// The session the place is of.
+    pub(super) fn session(&self) -> u64 {
+        self.session
+    }
 }
 
 impl Drop for SessionPlace<'_> {
@@ -93,6 +103,21 @@ impl Drop for SessionPlace<'_> {
 /// where it is longer.
 fn micros(length: Duration) -> u32 {
     u32::try_from(length.as_micros()).unwrap_or(u32::MAX)
+}
+
+/// The ticket of `decision` and the longest wait it states, where the
+/// decision is a queue under a number a controller mints: never 0, and
+/// never under the bit of a host's own ids.
+fn queued_under(decision: &Decision) -> Option<(u64, Duration)> {
+    match &decision.outcome {
+        Some(decision::Outcome::Queue(queue))
+            if queue.ticket != 0 && queue.ticket & LeaseId::OWN == 0 =>
+        {
+            let wait = Duration::from_micros(queue.max_wait_micros.into());
+            Some((queue.ticket, wait))
+        }
+        _ => None,
+    }
 }
 
 /// A report as its session says it after a wait in the line. A completion
@@ -138,14 +163,63 @@ impl Shared {
                 paged: false,
                 unpaged: false,
                 tickets: FxHashMap::default(),
+                unfiled: VecDeque::new(),
+                unfiled_until: None,
                 turned: Vec::new(),
                 gone: VecDeque::new(),
+                roomless: BTreeSet::new(),
             }),
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
             says_breaker: AtomicBool::new(false),
             keys: Mutex::default(),
         })
+    }
+
+    /// The link's state, under its lock. The lock is this value's. The
+    /// state and its operations stand beside the handle.
+    #[inline]
+    pub(super) fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock()
+    }
+
+    /// A dial's turn at the link: a session's open holds it, so a second
+    /// dial opens its session behind the first.
+    pub(super) async fn turn(&self) -> AsyncMutexGuard<'_, ()> {
+        self.dialing.lock().await
+    }
+
+    /// A reader of the documents the controller pushes. It holds the last
+    /// one pushed.
+    pub(super) fn spec_pushes(&self) -> watch::Receiver<Option<Arc<SpecPush>>> {
+        self.spec.subscribe()
+    }
+
+    /// Turns the saying of the host's breaker vetoes on
+    /// ([`Link::say_breaker_vetoes`]). It is never turned off.
+    ///
+    /// [`Link::say_breaker_vetoes`]: super::Link::say_breaker_vetoes
+    pub(super) fn say_breaker(&self) {
+        self.says_breaker.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the host turned the saying of its breaker vetoes on.
+    #[inline]
+    #[must_use]
+    pub(super) fn says_breaker(&self) -> bool {
+        self.says_breaker.load(Ordering::Relaxed)
+    }
+
+    /// One event of the keeper's watch, written to the keys of the workers
+    /// a page can name ([`Keys::row`]). One lock of the keys.
+    pub(super) fn key_row(&self, left: Option<u64>, laid: Option<(u64, u64)>) {
+        self.keys.lock().row(left, laid);
+    }
+
+    /// A snapshot of the keeper's watch, written to the keys of the
+    /// workers a page can name ([`Keys::rows`]). One lock of the keys.
+    pub(super) fn key_rows(&self, listed: FxHashMap<u64, u64>) {
+        self.keys.lock().rows(listed);
     }
 
     /// Seats the link's next session and lets go the one before it. Answers
@@ -343,10 +417,13 @@ impl Shared {
     /// last page of all says so.
     ///
     /// The hello says whether it and its pages state all the link holds
-    /// (`Hello.resume`, the last word of [`State::listed`]). Behind one
-    /// that says so and counts nothing, its controller releases each
-    /// dispatched side it still holds of the gateway, those of an earlier
-    /// process under the gateway's name among them.
+    /// (`Hello.resume`, the last word of [`State::listed`]): it says so
+    /// only where no request of the host has a ticket either. None waits
+    /// on one, and none was handed a queue that it has not placed. Behind
+    /// one that says so and counts nothing, its controller releases each
+    /// dispatched side it still holds of the gateway and drops each of
+    /// the gateway's tickets, those of an earlier process under the
+    /// gateway's name among them.
     ///
     /// Each side and each pin states the key of its worker, where the
     /// link's keys hold it ([`Keys`]): read under the keys' own lock,
@@ -552,16 +629,18 @@ impl Shared {
     pub(super) fn report(&self, frame: gateway_frame::Frame) {
         let mut state = self.state.lock();
         if let gateway_frame::Frame::Dispatched(sent) = &frame {
-            let held = match sent.side() {
+            let named = match sent.side() {
                 Side::Decode => {
                     let decode = state.decodes.get_mut(&sent.lease_id);
-                    decode.map(|decode| &mut decode.side)
+                    decode.and_then(|decode| decode.dispatched(sent.target_index))
                 }
                 // An encode's dispatch is of no side the table holds.
                 Side::Encode => None,
-                _ => state.leases.get_mut(&sent.lease_id),
+                _ => {
+                    let held = state.leases.get_mut(&sent.lease_id);
+                    held.and_then(|held| held.dispatched(sent.target_index))
+                }
             };
-            let named = held.and_then(|held| held.dispatched(sent.target_index));
             if let Some((key, target)) = named.filter(|(key, _)| *key != 0) {
                 state.pins.sent(key, target, Instant::now());
             }
@@ -622,6 +701,29 @@ impl Shared {
         })
     }
 
+    /// [`Self::queued`] for an ask that outlives its call: its record
+    /// holds this state by count, so its asker keeps it between two calls
+    /// ([`Kept`]). That hold alone tells it from [`Self::begin`]. In line,
+    /// as that one is.
+    ///
+    /// [`Kept`]: super::Kept
+    #[inline(always)]
+    pub(super) fn begin_kept(
+        self: &Arc<Self>,
+        request: DecideRequest,
+        deadline: Option<Instant>,
+        cut: usize,
+    ) -> Result<Pending<Arc<Self>>, DecisionUnavailable> {
+        let (session, id, answer) = self.queued(request, deadline, cut)?;
+        Ok(Pending {
+            shared: Arc::clone(self),
+            session,
+            id,
+            deadline,
+            answer,
+        })
+    }
+
     /// Registers the ask of `request` under `deadline` and queues its
     /// frame. It answers the session the ask went out on, its id and the
     /// end its answer comes to. An asker's record keeps the three under
@@ -631,7 +733,7 @@ impl Shared {
     /// either hold.
     ///
     /// [`Kept`]: super::Kept
-    pub(super) fn queued(
+    fn queued(
         &self,
         mut request: DecideRequest,
         deadline: Option<Instant>,
@@ -782,8 +884,33 @@ impl Shared {
                     Self::end(state, session, Error::FrameQueueFull);
                 }
             }
+            // The lease of a request that its controller puts out. The
+            // frame goes on a session of any version: a build that reads
+            // none of it drops it with every frame it does not know. The
+            // mark of the wait that its host took is taken outside the
+            // lock: taking it wakes that wait. A lease the link holds no
+            // more is named in vain, and so is one whose host took no
+            // wait: nothing is told, and no frame answers. A pair's lease
+            // is found by whichever of its two sides still stands. The end
+            // of the lease may leave the link between the read of the mark
+            // and the swap: that end ended the mark, and the swap takes
+            // nothing.
+            Some(controller_frame::Frame::Preempt(named)) => {
+                let wait = state.wait_of(named.lease_id);
+                drop(state);
+                if let Some(wait) = wait {
+                    wait.put_out();
+                }
+            }
             _ => {}
         }
+    }
+
+    /// [`Link::waits_put_out`], under the link's lock.
+    ///
+    /// [`Link::waits_put_out`]: super::Link::waits_put_out
+    pub(super) fn waits_put_out(&self, lease: u64) -> Option<Arc<Mark>> {
+        self.state.lock().waits(lease)
     }
 
     pub(super) fn read_decide(&self, session: u64, frame: DecideAnswer) {
@@ -801,6 +928,9 @@ impl Shared {
         let answer = match frame.answer {
             Some(decide_answer::Answer::Credit(credit)) => {
                 open.credit = open.credit.saturating_add(credit.window);
+                // The link has room: a request that waits for it asks
+                // again.
+                state.has_room();
                 return;
             }
             Some(decide_answer::Answer::Decision(decision)) => {
@@ -831,6 +961,14 @@ impl Shared {
             }
             Answer::Busy(_) => None,
         };
+        // A queue bears no lease, and its ticket is its asker's from here
+        // all the same: read ahead of the hand-over, entered behind it. A
+        // hello made ahead of the asker's own word of the ticket counts it
+        // so, and does not say that the link holds nothing.
+        let queued = match &answer {
+            Answer::Decision(decision, _) => queued_under(decision),
+            Answer::Busy(_) => None,
+        };
         let waiting = open.pending.get_mut(id);
         // An asker that left ahead of this answer kept its id for it.
         let left = waiting.as_ref().is_some_and(|waiting| waiting.left());
@@ -843,6 +981,10 @@ impl Shared {
         }
         if let (Some((lease, own, decode)), None) = (held, &undelivered) {
             state.enter(lease, own, decode);
+        }
+        if let (Some((ticket, wait)), None) = (queued, &undelivered) {
+            let now = Instant::now();
+            state.answered(ticket, now + wait + TICKET_KEPT, now);
         }
         drop(state);
         if let Some(Answer::Decision(decision, _)) = undelivered {
@@ -899,6 +1041,7 @@ impl Shared {
     pub(super) fn lets_go(&self, id: u64) {
         let mut state = self.state.lock();
         state.tickets.remove(&id);
+        state.unfiled.retain(|(read, _)| *read != id);
         state.turned.retain(|(told, _)| *told != id);
         state.gone.push_front(id);
         state.gone.truncate(TURNS);
@@ -912,13 +1055,13 @@ impl Shared {
 /// [`Kept`]: super::Kept
 #[derive(Debug)]
 pub(super) struct Pending<S: Deref<Target = Shared>> {
-    pub(super) shared: S,
+    shared: S,
     // The session the ask went out on.
-    pub(super) session: u64,
-    pub(super) id: Id,
+    session: u64,
+    id: Id,
     // The deadline the ask was registered under, or the earlier one the
     // asker of a kept ask held its wait to.
-    pub(super) deadline: Option<Instant>,
+    deadline: Option<Instant>,
     pub(super) answer: oneshot::Receiver<Answer>,
 }
 
@@ -940,6 +1083,47 @@ impl<S: Deref<Target = Shared>> Pending<S> {
             None => (&mut self.answer).await,
         };
         answer.map_err(|_| DecisionUnavailable::Ended)
+    }
+
+    /// Waits for the ask's answer to `at`, by reference: the record stands
+    /// behind the wait, for an asker that keeps it where `at` comes first
+    /// ([`Kept`]). That end is the `Err`. With no `at` the wait has no
+    /// bound.
+    ///
+    /// [`Kept`]: super::Kept
+    #[inline]
+    pub(super) async fn answered_by(
+        &mut self,
+        at: Option<Instant>,
+    ) -> Result<Result<Answer, oneshot::error::RecvError>, Elapsed> {
+        let end = &mut self.answer;
+        match at {
+            Some(at) => timeout_at(at, end).await,
+            None => Ok(end.await),
+        }
+    }
+
+    /// Holds the ask to `left` from this call, where the deadline it was
+    /// registered under comes later ([`Kept::held_to`]): the record takes
+    /// the earlier deadline, and so does its entry in the table of the
+    /// session it went out on.
+    ///
+    /// [`Kept::held_to`]: super::Kept::held_to
+    #[inline]
+    pub(super) fn held_to(&mut self, left: Duration) {
+        let Some(by) = Instant::now().checked_add(left) else {
+            return;
+        };
+        let held = self.deadline.map_or(by, |at| at.min(by));
+        self.deadline = Some(held);
+        let mut state = self.shared.state.lock();
+        // A later session's table holds nothing of this ask.
+        let own = state.session == self.session;
+        let open = state.open.as_mut().filter(|_| own);
+        let waiting = open.and_then(|open| open.pending.get_mut(self.id.as_slice()));
+        if let Some(waiting) = waiting {
+            waiting.deadline = Some(held);
+        }
     }
 }
 

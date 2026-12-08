@@ -53,7 +53,7 @@ fn app_context() -> Arc<AppContext> {
     if ENGINE_ON.get() {
         return engine_on::app_context(config);
     }
-    app_context_for_tests(config, Arc::new(WorkerRegistry::new()), None)
+    app_context_for_tests(config, Arc::new(WorkerRegistry::new()))
 }
 
 fn worker(url: &str, model: &str) -> Arc<dyn Worker> {
@@ -681,7 +681,7 @@ async fn a_mesh_removal_closes_the_pooled_encode_connection(tokenizer_autoload_o
         .round_robin_policy()
         .disable_tokenizer_autoload(tokenizer_autoload_off)
         .build_unchecked();
-    let app_context = app_context_for_tests(config, Arc::new(WorkerRegistry::new()), None);
+    let app_context = app_context_for_tests(config, Arc::new(WorkerRegistry::new()));
     spawn_worker_event_reactions(&app_context);
     app_context
         .worker_registry
@@ -745,7 +745,7 @@ async fn a_worker_imported_again_under_its_url_keeps_its_pooled_encode_connectio
         .round_robin_policy()
         .disable_tokenizer_autoload(true)
         .build_unchecked();
-    let app_context = app_context_for_tests(config, Arc::new(WorkerRegistry::new()), None);
+    let app_context = app_context_for_tests(config, Arc::new(WorkerRegistry::new()));
     spawn_worker_event_reactions(&app_context);
     let import = |worker_id: &str| RemoteWorkerState {
         worker_id: worker_id.to_string(),

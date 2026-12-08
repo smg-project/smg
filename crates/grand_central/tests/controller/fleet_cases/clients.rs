@@ -4,8 +4,9 @@
 use std::{
     collections::HashMap,
     fs::OpenOptions,
+    path::Path,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use smg_grand_central::service::{
@@ -25,7 +26,7 @@ use tonic::{transport::Endpoint, Code};
 use crate::{
     ask,
     fleet::{within, Harness, Replica, ROOM},
-    keyed, linked, linked_fleet, linked_pick, nth, session_of, ASKS, CASE, MODEL,
+    keyed, linked, linked_fleet, linked_pick, nth, replicas, session_of, ASKS, CASE, MODEL,
 };
 
 /// The blocking form of the reference client asks the same started
@@ -528,7 +529,10 @@ async fn a_handle_over_a_link_is_answered_the_worker_its_request_names() {
 /// model's requests alone, so an ask for the fleet's model is declined
 /// under `binding`: a host answers that no retry changes it. A shed under
 /// no name the handle keeps still reads `controller`: here a request for
-/// the model that spec binds, which no worker of the fleet serves.
+/// the model that spec binds, which no worker of the fleet serves. The
+/// controller sheds that request once its list of workers is proven. Until
+/// then it leaves the request to its host, since the worker may still
+/// register, so the case asks until the request is shed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
     use smg_grand_central::{
@@ -548,14 +552,18 @@ async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
       "profiles": { "work": { "filter": ["healthy"], "pick": "round-robin" } },
       "bindings": [{ "match": { "model": "another-model" }, "profile": "work" }]
     }"#;
+    /// How long the case asks for the unserved model's shed: far more than
+    /// the time a list of workers takes to settle.
+    const SETTLES: Duration = Duration::from_secs(30);
     /// The reason and the name of the shed one ask for `model` is answered,
-    /// which names the worker `named` where it names one.
-    async fn shed(
+    /// which names the worker `named` where it names one, or why the
+    /// controller left the ask to its host.
+    async fn asked(
         link: &Link,
         id: &str,
         model: &'static str,
         named: Option<Option<u32>>,
-    ) -> (Why, &'static str) {
+    ) -> Result<(Why, &'static str), DecisionUnavailable> {
         let asked = Request::of(id.as_bytes(), {
             let mut facts = RequestFacts::default();
             facts.model = model;
@@ -566,11 +574,21 @@ async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
         let held = Box::pin(DecisionGuard::<&InProcess>::asked_naming(
             link, &asked, named, started, ROOM,
         ))
-        .await;
-        match held.expect("the controller's decision").decision() {
-            Decided::Shed(shed) => (shed.reason, shed.emptied_by),
+        .await?;
+        match held.decision() {
+            Decided::Shed(shed) => Ok((shed.reason, shed.emptied_by)),
             other => panic!("{id} is answered {other:?}"),
         }
+    }
+    /// [`asked`] for an ask that the controller decides.
+    async fn shed(
+        link: &Link,
+        id: &str,
+        model: &'static str,
+        named: Option<Option<u32>>,
+    ) -> (Why, &'static str) {
+        let decided = asked(link, id, model, named).await;
+        decided.expect("the controller's decision")
     }
 
     let case = async {
@@ -589,7 +607,23 @@ async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
             .expect("the spec that binds another model");
         let unbound = shed(&link, "unbound", MODEL, None).await;
         assert_eq!(unbound, (Why::PolicyDeclined, BINDING));
-        let unserved = shed(&link, "unserved", UNSERVED, None).await;
+        // The fleet's list is unproven until its rows have settled. Until
+        // then an ask for a model that no worker serves is left to its
+        // host, `Busy` with no reason: the case asks until it is shed.
+        let began = Instant::now();
+        let unserved = loop {
+            let id = format!("unserved-{}", began.elapsed().as_millis());
+            match asked(&link, &id, UNSERVED, None).await {
+                Ok(shed) => break shed,
+                Err(DecisionUnavailable::Busy(told))
+                    if told.reason() == busy::Reason::Unspecified =>
+                {
+                    assert!(began.elapsed() < SETTLES, "the list is proven by now");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(other) => panic!("{id} is answered {other:?}"),
+            }
+        };
         assert_eq!(unserved, (Why::NoEndpoints, "controller"));
         assert!(link.stands());
         drop(link);
@@ -606,7 +640,8 @@ async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
 /// Three engines register over the control listener. One states a runtime
 /// and a window, and processes media by reference by its registering
 /// party's pipeline. One states another runtime and a pipeline of its own.
-/// One states none of those, and that it takes images.
+/// One states none of those, and that it takes images. Each of the other
+/// two states that it takes none.
 ///
 /// The link's session is welcomed on protocol 2, so the handle states each
 /// demand on its frame. Every ask of a demand a worker meets is a pick, and
@@ -662,8 +697,9 @@ async fn a_handle_over_a_link_is_held_to_the_workers_that_meet_its_requests_dema
         ];
         for (engine, block) in stated.into_iter().enumerate() {
             harness.states(block);
-            // The last engine's registration says that it takes images.
-            harness.sees((engine == 2).then_some(true));
+            // The last engine's registration says that it takes images, and
+            // each of the others' that it takes none.
+            harness.sees(Some(engine == 2));
             harness
                 .register(&FLEET[engine..=engine])
                 .await
@@ -790,7 +826,7 @@ async fn a_handle_over_a_link_is_held_to_the_workers_that_meet_its_requests_dema
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_client_at_a_replica_that_does_not_lead_is_told_the_leader() {
     let case = async {
-        let dir = tempfile::tempdir().expect("a temp dir");
+        let dir = replicas::lease_dir();
         let lease = dir.path().join("lease");
         let mut leader = Replica::start("replica-a", Some(&lease))
             .await
@@ -823,7 +859,7 @@ async fn the_client_at_a_replica_that_does_not_lead_is_told_the_leader() {
             "the address is the leader's gateway listener"
         );
 
-        let welcomed = welcomed_at(&mut leader, &address)
+        let welcomed = welcomed_at(&mut leader, &address, &lease)
             .await
             .expect("the leader welcomes the gateway its follower sent on");
         assert_eq!(welcomed.welcome().controller_id, "replica-a");
@@ -841,23 +877,36 @@ async fn the_client_at_a_replica_that_does_not_lead_is_told_the_leader() {
 /// gateway, inside one room. A leader whose renewal has not landed inside
 /// its deadline leads no more until one lands, and names nobody meanwhile:
 /// the dial is taken again once `leader` reads as the leader. Any other
-/// answer is the wait's error at once, and so is a room that ends.
-async fn welcomed_at(leader: &mut Replica, address: &str) -> Result<Client, String> {
+/// answer is the wait's error at once, and so is a room that ends. That
+/// error says how many dials named nobody and what the file at `lease`
+/// held at the room's end beside the wall clock: a renewal that landed
+/// in the room moved the record's stamp, and a take moved its holder.
+async fn welcomed_at(leader: &mut Replica, address: &str, lease: &Path) -> Result<Client, String> {
     let at = format!("http://{address}");
+    let mut named_nobody = 0_u32;
     let asked = async {
         loop {
             match Client::connect(&at, "pair-gateway").await {
                 Ok(welcomed) => break Ok(welcomed),
                 Err(client::Error::NotLeader(named)) if named.is_empty() => {
+                    named_nobody += 1;
                     leader.reaches(State::Leader).await?;
                 }
                 Err(other) => break Err(format!("{other:?}")),
             }
         }
     };
-    tokio::time::timeout(ROOM, asked)
-        .await
-        .map_err(|_| format!("the named leader's welcome: not within {ROOM:?}"))?
+    let ended = tokio::time::timeout(ROOM, asked).await;
+    ended.unwrap_or_else(|_| {
+        let record = std::fs::read_to_string(lease).unwrap_or_else(|error| error.to_string());
+        let record = record.trim_end();
+        let clock = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_micros());
+        Err(format!(
+            "the named leader's welcome: not within {ROOM:?}; dials that named nobody: {named_nobody}; at {clock} microseconds of the wall clock the lease reads {record}"
+        ))
+    })
 }
 
 /// A leader whose renewal waits on its lease's store past the renew
@@ -868,7 +917,7 @@ async fn welcomed_at(leader: &mut Replica, address: &str) -> Result<Client, Stri
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leader_whose_renewal_waits_names_nobody_until_one_lands() {
     let case = async {
-        let dir = tempfile::tempdir().expect("a temp dir");
+        let dir = replicas::lease_dir();
         let lease = dir.path().join("lease");
         let mut leader = Replica::start("replica-a", Some(&lease))
             .await
@@ -902,7 +951,7 @@ async fn a_leader_whose_renewal_waits_names_nobody_until_one_lands() {
         }
 
         drop(held);
-        let welcomed = welcomed_at(&mut leader, &address)
+        let welcomed = welcomed_at(&mut leader, &address, &lease)
             .await
             .expect("the leader welcomes the gateway once a renewal has landed");
         assert_eq!(welcomed.welcome().controller_id, "replica-a");

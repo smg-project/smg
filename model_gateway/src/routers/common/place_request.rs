@@ -41,7 +41,7 @@ use smg_grand_central::{
         PromptEntry, TextKey, TokenKey, WorkerId, WorkerLists, WorkerRule,
     },
 };
-use smg_worker::identity::basic::{RuntimeType, Worker, WorkerType};
+use smg_worker::identity::basic::{Worker, WorkerType};
 
 use super::placement::{was_tried, PipelinePin, PlacementInputs, Stated, WireConstraint};
 use crate::{
@@ -362,7 +362,7 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
         let mut facts = FixedFacts::default();
         facts.demands.runtime = wire_number(runtime, *worker.connection_mode());
         let decode = *worker.worker_type() == WorkerType::Decode;
-        let held_to_no_word = decode && runtime != RuntimeType::Vllm;
+        let held_to_no_word = decode && !runtime.decode_held_to_vision();
         // A decode that states no runtime takes no request that carries an
         // item: no images are stated of it.
         let unstated = decode && !runtime.is_specified();
@@ -495,7 +495,7 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue};
     use openai_protocol::common::CachePartition;
     use smg_grand_central::engine::{Demands, LentList, ListCell};
-    use smg_worker::identity::basic::ConnectionMode;
+    use smg_worker::identity::basic::{ConnectionMode, RuntimeType};
 
     use super::*;
     use crate::{

@@ -117,7 +117,7 @@ All but `match.labels` match a request, and a request must meet every one that t
 | `match.model` | An exact id, `prefix*`, `*suffix` or `*`. | `*` |
 | `match.phase` | The kind of worker the decision is for: a list of `single`, `prefill`, `decode` and `encode`. | Every phase |
 | `match.prompt_tokens` | A prompt size from `min` to `max`; write one bound or both. | Every size |
-| `match.uncached_tokens` | An estimate of the request's uncached tokens from `min` to `max`; write one bound or both. A binding of any plan takes it, and no controller does: [its rules](policy-spec.md#the-estimated-uncached-tokens). | Every request |
+| `match.uncached_tokens` | An estimate of the request's uncached tokens from `min` to `max`; write one bound or both. A controller takes it on a `single` binding whose `override` is `locked`: [its rules](policy-spec.md#the-estimated-uncached-tokens). | Every request |
 | `match.header` | A header's `name`, and the `values` that match. | Every request |
 | `match.tenant` | One tenant id: the gateway's name for a caller, as [By tenant and priority](#by-tenant-and-priority) lists. | Every request |
 | `match.priority` | A priority band from `min` to `max`: the request's class as a number, as [By tenant and priority](#by-tenant-and-priority) says. | Every band |
@@ -224,8 +224,9 @@ That flag turns on sticky sessions, which keep the requests that share a routing
 Check a spec in the program that will run it, because each program supports a different set of fields:
 
 - **The gateway.**
-  A gateway that runs Grand Central itself refuses a bad spec at its start, and says where the fault is.
-  [Run Grand Central inside the gateway](run-in-the-gateway.md) lists what it refuses.
+  Add `--check-policy-spec` to the start line of a gateway that runs Grand Central itself: it checks the file as a start would, and starts nothing.
+  A start refuses a bad spec too, and says where the fault is.
+  [Run Grand Central inside the gateway](run-in-the-gateway.md#check-the-file-before-a-start) shows both.
 - **The controller.**
   Its `ApplyPolicySpec` call, in the mode `DRY_RUN`, checks a spec and changes nothing.
 - **A starting point.**

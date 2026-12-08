@@ -61,7 +61,7 @@ Validation then refuses a spec that names that stage.
 | `decode-vision` | `encode-column` | `encode-scope` | `decode-later` |
 | `encode-items` | `admits` | `budget` | `controller` |
 | `profile-override` | `shadow-frames` | `binding-labels` | `admission` |
-| `admission-closed` | `admission-limit` | `realtime` | |
+| `admission-closed` | `admission-limit` | `realtime` | `admission-preempted` |
 
 ### What a host says on its catalog
 
@@ -530,6 +530,20 @@ One more method costs on a served controller alone.
 A stage that only places, or refuses by nothing its gateways report, answers `false`, as the scorer and the picker above do.
 The filter above refuses by a count of requests in flight, so it keeps the default.
 Where one stage keeps the default, the controller applies its gateways' late reports ahead of each decision.
+
+One more method costs a request that states a route's rule, in a host's own process.
+`Scorer::orders_by_its_rows` answers `false` by default.
+A scorer answers `true` where the order it gives two workers can turn on a third.
+Such a scorer sets a worker against a mean, a least or another figure it takes over every row it is handed.
+
+A single request that states a rule is then decided among the workers the rule takes, so the figure counts no worker the request cannot be sent to.
+That costs one call of the rule for each worker of the list, ahead of the first decision, as under a picker that takes turns.
+The stock `prefix-affinity`, `warmup-slice`, `least-load` and `resident-work` answer `true`.
+So does `least-cost` where its `unreported` says `over-least`, or its `margin` is above zero.
+So does `consistent-hash` where it sets `bounded_load`.
+
+A stock picker that draws two workers spares a first attempt with no demand and no budget that cost: the draw asks the rule of the workers it lands on.
+It does so in a spec whose every single place is such a draw, over sixteen workers or more, none of several ranks.
 
 These methods may move behind one `hints()` value before the first release.
 [`best` with a sample](stages.md#best-with-a-sample) lists the stock scorers that work on a draw.

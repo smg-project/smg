@@ -206,3 +206,110 @@ fn durations_follow_gep_2257() {
     let disabled_req = rule("timeouts: {request: 0s, backendRequest: 10s}");
     assert!(compile_timeouts(disabled_req.timeouts.as_ref()).is_ok());
 }
+
+#[test]
+fn mirror_fraction_and_retry_validation() {
+    assert_eq!(
+        compile_mirror_fraction(None, None).unwrap(),
+        MirrorFraction::ALL
+    );
+    assert_eq!(
+        compile_mirror_fraction(Some(25), None).unwrap(),
+        MirrorFraction {
+            numerator: 25,
+            denominator: 100,
+        }
+    );
+    assert_eq!(
+        compile_mirror_fraction(
+            None,
+            Some(Fraction {
+                numerator: 3,
+                denominator: Some(10),
+            })
+        )
+        .unwrap(),
+        MirrorFraction {
+            numerator: 3,
+            denominator: 10,
+        }
+    );
+    assert_eq!(
+        compile_mirror_fraction(
+            None,
+            Some(Fraction {
+                numerator: 5,
+                denominator: None,
+            })
+        )
+        .unwrap(),
+        MirrorFraction {
+            numerator: 5,
+            denominator: 100,
+        }
+    );
+    for (p, f) in [
+        (
+            Some(10),
+            Some(Fraction {
+                numerator: 1,
+                denominator: Some(10),
+            }),
+        ),
+        (Some(-1), None),
+        (Some(101), None),
+        (
+            None,
+            Some(Fraction {
+                numerator: 1,
+                denominator: Some(0),
+            }),
+        ),
+        (
+            None,
+            Some(Fraction {
+                numerator: -1,
+                denominator: Some(10),
+            }),
+        ),
+        (
+            None,
+            Some(Fraction {
+                numerator: 11,
+                denominator: Some(10),
+            }),
+        ),
+    ] {
+        assert!(compile_mirror_fraction(p, f).is_err(), "{p:?} {f:?}");
+    }
+
+    let r = rule("retry: {codes: [502, 503, 504], backoff: 250ms, attempts: 3}");
+    let retry = compile_retry(r.retry.as_ref()).unwrap().unwrap();
+    assert_eq!(retry.codes, vec![502, 503, 504]);
+    assert_eq!(retry.backoff, Some(Duration::from_millis(250)));
+    assert_eq!(retry.attempts, Some(3));
+
+    assert!(compile_retry(rule("retry: {codes: [99]}").retry.as_ref()).is_err());
+    assert!(compile_retry(rule("retry: {codes: [600]}").retry.as_ref()).is_err());
+    // GEP-1731 retries only 4xx/5xx: successes and redirects are refused.
+    assert!(compile_retry(rule("retry: {codes: [200]}").retry.as_ref()).is_err());
+    assert!(compile_retry(rule("retry: {codes: [302]}").retry.as_ref()).is_err());
+    assert!(compile_retry(rule("retry: {codes: [399]}").retry.as_ref()).is_err());
+    assert!(compile_retry(rule("retry: {codes: [70000]}").retry.as_ref()).is_err());
+    // Upstream `attempts` is an unbounded int: decode it, then refuse
+    // values that do not fit.
+    assert!(compile_retry(rule("retry: {attempts: -1}").retry.as_ref()).is_err());
+    assert!(compile_retry(rule("retry: {attempts: 4294967296}").retry.as_ref()).is_err());
+    assert_eq!(
+        compile_retry(
+            rule("retry: {codes: [400, 599], attempts: 0}")
+                .retry
+                .as_ref()
+        )
+        .unwrap()
+        .unwrap()
+        .attempts,
+        Some(0)
+    );
+    assert!(compile_retry(rule("retry: {backoff: bad}").retry.as_ref()).is_err());
+}

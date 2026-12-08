@@ -4,7 +4,8 @@
 //! an image that carries transparency over opaque white (a paste through the
 //! alpha mask); `DropAlpha` keeps every pixel's stored colour
 //! (`convert("RGB")`); `KeepAlpha` decodes the file as it is. The expected
-//! bytes live in `tests/fixtures/golden/decoded_rgb/manifest.json`.
+//! bytes live in `tests/fixtures/golden/decoded_rgb/manifest.json`, but for
+//! the composite of `rgb_trns`, which its case writes from the stored colour.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::path::Path;
@@ -35,6 +36,10 @@ struct Case {
     expected_rgb_base64: String,
     expected_dropped_rgb_base64: String,
 }
+
+/// The colour key `scripts/generate_decoded_rgb_fixtures.py` writes into the
+/// `tRNS` chunk of `rgb_trns`.
+const RGB_TRNS_KEY: [u8; 3] = [85, 170, 0];
 
 /// The gateway's frame for an inline body under `policy`: the header's size,
 /// the lazy decode (orientation applied, no long-side cap).
@@ -73,15 +78,11 @@ fn cases() -> Vec<(Case, Vec<u8>)> {
         .collect()
 }
 
-/// Every case decoded under `policy`, against the expected bytes `expected`
-/// picks; a case named in `skipped` is not compared.
-fn check(policy: TransparencyPolicy, skipped: &[&str], expected: impl Fn(&Case) -> &str) {
+/// Every case decoded under `policy`, against the bytes `expected` gives.
+fn check(policy: TransparencyPolicy, expected: impl Fn(&Case) -> Vec<u8>) {
     let mut failures = Vec::new();
     for (case, bytes) in cases() {
-        if skipped.contains(&case.name.as_str()) {
-            continue;
-        }
-        let want = BASE64_STANDARD.decode(expected(&case)).unwrap();
+        let want = expected(&case);
         let rgb = frame(&bytes, policy).image().unwrap().to_rgb8();
         if (rgb.width(), rgb.height()) != (case.width, case.height) {
             failures.push(format!(
@@ -123,18 +124,30 @@ fn check(policy: TransparencyPolicy, skipped: &[&str], expected: impl Fn(&Case) 
 
 #[test]
 fn composited_over_white_matches_the_reference_loader() {
-    // rgb_trns: its row keeps the key's stored colour; the loader lays an 8-bit key over white.
-    check(
-        TransparencyPolicy::CompositeOverWhite,
-        &["rgb_trns"],
-        |case| &case.expected_rgb_base64,
-    );
+    check(TransparencyPolicy::CompositeOverWhite, |case| {
+        if case.name != "rgb_trns" {
+            return BASE64_STANDARD.decode(&case.expected_rgb_base64).unwrap();
+        }
+        // Its row keeps the key's stored colour; the loader takes an image
+        // with a colour key to RGBA first, so the key's pixels land on white.
+        let mut rgb = BASE64_STANDARD
+            .decode(&case.expected_dropped_rgb_base64)
+            .unwrap();
+        for pixel in rgb.as_chunks_mut::<3>().0 {
+            if *pixel == RGB_TRNS_KEY {
+                *pixel = [255; 3];
+            }
+        }
+        rgb
+    });
 }
 
 #[test]
 fn dropped_alpha_keeps_the_stored_colour() {
-    check(TransparencyPolicy::DropAlpha, &[], |case| {
-        &case.expected_dropped_rgb_base64
+    check(TransparencyPolicy::DropAlpha, |case| {
+        BASE64_STANDARD
+            .decode(&case.expected_dropped_rgb_base64)
+            .unwrap()
     });
 }
 

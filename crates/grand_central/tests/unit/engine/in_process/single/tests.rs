@@ -52,6 +52,7 @@ mod lifecycle;
 mod no_key;
 mod no_key_ruled;
 mod no_ring_key;
+mod refused_holders;
 mod retry;
 mod selection;
 
@@ -813,8 +814,20 @@ pub(crate) fn keyed_under_sessions(kept: RulePlaced) -> AppliedSpec {
 /// shorter copy at another worker reads as none. The read's own answer
 /// picks nobody, so it writes nothing.
 pub(crate) fn recorded(engine: &InProcess, list: &[Arc<dyn Worker>], tokens: &[u32]) -> Vec<u32> {
+    recorded_at(engine, list, tokens, Phase::Single)
+}
+
+/// [`recorded`] of the record that a decision of `phase` reads: a pair's
+/// side keeps its own, at the side's phase.
+pub(crate) fn recorded_at(
+    engine: &InProcess,
+    list: &[Arc<dyn Worker>],
+    tokens: &[u32],
+    phase: Phase,
+) -> Vec<u32> {
     let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
     let mut asked = request();
+    asked.facts.phase = phase;
     asked.facts.now_micros = engine.clock.micros(Instant::now());
     hashes.write_to(&mut asked.facts);
     let nobody = over_none(engine.loaded(), &asked);
@@ -1596,8 +1609,9 @@ fn roomed_document() -> PolicySpec {
     let profile = document.profiles.get_mut("cache_aware");
     let room = HasRoomParams {
         used: BTreeMap::from([("candidate.in_flight".to_owned(), 1.0)]),
-        capacity: Capacity::Fixed(100.0),
+        capacity_per_worker: Some(Capacity::Fixed(100.0)),
         headroom: 0.0,
+        capacity: None,
     };
     let filters = &mut profile.expect("the preset's profile").filter;
     filters.push(FilterStage::HasRoom(room).into());
@@ -2543,7 +2557,11 @@ fn a_conversation_stays_with_its_worker_beside_a_new_one_where_no_cache_event_ca
 }
 
 /// What a stage heard of a lease: the word, the worker the lease told
-/// books (the target's own at a dispatch), and the lease's index.
+/// books (the target's own at a dispatch), and the lease's index. A word
+/// of membership states the worker's id and zero. A leave of models other
+/// than the cases' model alone states which it names, a bit a model: the
+/// first for the cases' model, the next two for `model-b` and `model-c`,
+/// the highest for any other name.
 pub(in crate::engine::in_process) type Heard = Arc<Mutex<Vec<(&'static str, WorkerId, u8)>>>;
 
 /// The `random` picker, keeping what it hears of the words it names
@@ -2587,9 +2605,19 @@ impl Lifecycle for Hears {
         let heard = match *change {
             Membership::Added(id) => ("joined", id, 0),
             Membership::Removed(id) => ("left", id, 0),
-            // A leave of the cases' model, and one of any other.
+            // A leave of the cases' model alone, and any other leave of
+            // models, with a bit a model it names.
             Membership::Left { id, models } if models == [MODEL] => ("left a model", id, 0),
-            Membership::Left { id, .. } => ("left another model", id, 0),
+            Membership::Left { id, models } => {
+                let bit = |model: &String| match model.as_str() {
+                    MODEL => 1,
+                    "model-b" => 2,
+                    "model-c" => 4,
+                    _ => 128,
+                };
+                let named = models.iter().map(bit).fold(0, |named, bit| named | bit);
+                ("left models", id, named)
+            }
             // The ids that stand, one word each.
             Membership::Snapshot(ids) => {
                 let standing = ids.iter().map(|&id| ("standing", id, 0));

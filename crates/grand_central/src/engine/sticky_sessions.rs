@@ -1,4 +1,4 @@
-//! Sticky sessions (design 4.3, 4.4 and 4.6): a binding's `sessions` rule and
+//! Sticky sessions (design 3.1 and 6): a binding's `sessions` rule and
 //! the session table it reads. A keyed request stays on the worker its key
 //! was placed on; the table is plugin state the lifecycle feeds (the pin is
 //! written at the commit, `on_dispatched`), keyed by the session's value

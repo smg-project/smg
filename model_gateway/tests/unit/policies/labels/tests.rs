@@ -449,7 +449,7 @@ async fn a_model_no_worker_serves_is_not_found_before_and_behind_a_labels_spec()
     const UNSERVED: &str = "phi";
     let config = round_robin();
     let (policies, workers) = started_over(&config);
-    let made = app_context_for_tests(config, Arc::clone(&workers), None);
+    let made = app_context_for_tests(config, Arc::clone(&workers));
     let mut context = AppContext::clone(&made);
     context.policy_registry = Arc::clone(&policies);
     let router = Router::new(&Arc::new(context)).await.expect("a router");

@@ -40,7 +40,7 @@ fn the_context_stamps_its_credential_and_the_discovered_budget() {
     let router_config = RouterConfig::builder()
         .api_key("router-key")
         .build_unchecked();
-    let context = app_context_for_tests(router_config, Arc::new(WorkerRegistry::new()), None);
+    let context = app_context_for_tests(router_config, Arc::new(WorkerRegistry::new()));
     let mut spec = WorkerSpec::new("http://10.0.0.1:8080");
     context.stamp(&mut spec);
 

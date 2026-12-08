@@ -4,13 +4,17 @@
 
 use std::{
     collections::BTreeMap,
+    iter,
     pin::pin,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use smg_worker::{
-    health::circuit_breaker::CircuitState, identity::basic::Worker, registry::WorkerRegistry,
+    health::circuit_breaker::CircuitState,
+    identity::basic::Worker,
+    load::inflight::WorkerLoadGuard,
+    registry::{event::WorkerEvent as RegistryEvent, WorkerRegistry},
 };
 use tokio_stream::StreamExt as _;
 
@@ -22,7 +26,7 @@ use crate::{
             tests::{key_of, poll, Peer},
             Link,
         },
-        controller::worker_wire,
+        controller::workers::worker_wire,
         proto::{self, gateway_frame, gateway_veto, worker_event::Event},
         replication::Log,
     },
@@ -239,6 +243,50 @@ fn a_watcher_follows_a_fleet_from_a_snapshot_through_every_kind_of_change() {
     let request = watcher.request();
     assert_eq!((request.resume_seq, request.resume_term), (told.seq, TERM));
     assert!(request.models.is_empty(), "every model");
+}
+
+/// A watcher lays a told next life in the place of the object that stands
+/// at its address. A gateway counts a request on its worker's object, by a
+/// guard, from the request's placing to its end. Its controller tells the
+/// worker's next life while the request runs. The object that stands for
+/// the address behind the event reads that request, under the id the
+/// registry gave the address: the registry replaced one object and removed
+/// none. The guard's drop frees the request there.
+#[test]
+fn a_told_next_life_takes_the_place_of_the_object_a_request_runs_on() {
+    const URL: &str = "grpc://10.0.0.1:8000";
+    let mut told = Told::new();
+    let first = told.store.upsert(facts(URL, 1)).id();
+    let mut watcher = watching(&told, 1);
+    let registry = Arc::clone(watcher.objects().registry());
+    let before = registry.get_by_url(URL).expect("an object");
+    let named = registry.get_id_by_url_or_reservation(URL);
+    let in_flight = WorkerLoadGuard::with_key(Arc::clone(&before), None);
+    assert_eq!(before.load(), 1, "the request the guard counts");
+    let mut events = registry.subscribe_events();
+    let old = told.row(first);
+    let change = told.store.upsert(facts(URL, 2));
+    assert!(matches!(change, MembershipChange::Replaced { .. }));
+    let event = told.event(change, Some(&old));
+    assert_eq!(watcher.take(&event, Instant::now()), Ok(()));
+    assert_eq!(watched(&watcher), held(&told.store));
+    laid(&watcher);
+    let after = registry.get_by_url(URL).expect("an object");
+    assert!(!Arc::ptr_eq(&before, &after), "another object");
+    let renamed = registry.get_id_by_url_or_reservation(URL);
+    assert_eq!(renamed, named, "the registry's id of the address");
+    assert_eq!(after.load(), 1, "the request in flight");
+    let heard: Vec<&str> = iter::from_fn(|| events.try_recv().ok())
+        .map(|event| match event {
+            RegistryEvent::Registered { .. } => "registered",
+            RegistryEvent::Replaced { .. } => "replaced",
+            RegistryEvent::Removed { .. } => "removed",
+            RegistryEvent::StatusChanged { .. } => "status",
+        })
+        .collect();
+    assert_eq!(heard, ["replaced"]);
+    drop(in_flight);
+    assert_eq!((after.load(), before.load()), (0, 0), "its end");
 }
 
 /// An event that does not land where the store stands loses the

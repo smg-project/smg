@@ -2,13 +2,15 @@
 //!
 //! The `warmup-slice` stage of the `cache_aware` policy applies it to a
 //! decision's rows. A host that names a pool's warming rows asks the same
-//! ruling ([`WarmUpRule::list_warming_rows`]), so the two never differ
-//! where the host asks it. The in-process engine does not ask it for a
-//! single request while the model's index of cache events holds no block:
-//! it names no warming row there. Nor does it ask under a tree index for a
-//! profile that is named its rows and reads its holders in a tree alone:
-//! a scorer of it reads sent prefixes, and no stage of it reads a
-//! request's holders from the cache events.
+//! ruling ([`WarmUpRule::list_warming_rows`]). The two differ over one
+//! list alone, a list none of whose workers the index holds a block for:
+//! the stage's pass over a column rules nobody there, and a host that
+//! asks the ruling is named the list's young rows. The in-process engine
+//! does not ask it for a single request while the model's index of cache
+//! events holds no block: it names no warming row there. Nor does it ask
+//! under a tree index for a profile that is named its rows and reads its
+//! holders in a tree alone: a scorer of it reads sent prefixes, and no
+//! stage of it reads a request's holders from the cache events.
 
 /// How a host reads the rows a ruling named ([`WarmUpRule::list_warming_rows`])
 /// at an instant of the ruling's clock.
@@ -27,7 +29,8 @@ pub struct WarmUpState {
 /// stage rules a host's column by, and what a host that names a pool's
 /// warming rows enters ([`WarmUpRule::list_warming_rows`]). The ruling has this
 /// one home: a host hands it the pool's sizes and admissions and never restates
-/// it.
+/// it. The stage's pass over a column has one exit ahead of it: over a
+/// column none of whose workers the index holds a block for, nobody warms.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WarmUpRule {
     /// How long after its admission a worker is young, in microseconds; `0`

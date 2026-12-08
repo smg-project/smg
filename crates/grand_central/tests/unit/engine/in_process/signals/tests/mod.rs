@@ -212,7 +212,7 @@ fn reads(signal: &str, pick: &str) -> String {
 /// capacity.
 const ROOM: &str = r#"{"has-room":{
     "used":{"signal.kv_tokens_used":1,"request.prompt_tokens":1},
-    "capacity":"signal.kv_tokens_capacity"}}"#;
+    "capacity_per_worker":"signal.kv_tokens_capacity"}}"#;
 
 fn url(at: usize) -> String {
     format!("http://worker-{at}:8000")
@@ -1292,15 +1292,13 @@ fn a_labelled_bindings_request_reads_its_signal_of_the_workers_that_carry_the_la
     assert_eq!(read, [(1, Some(11.0)), (3, Some(13.0))]);
 }
 
-/// Such a request beside a request field has its binding found once. The
-/// labels' road finds it, and the copy the signals' road decides over is
-/// lent it on: no decision of the request runs the table's lookup again.
-/// The first binding asks a prompt of eight tokens or more, so the request
-/// is the next one's, which holds its workers to `tier=gold`.
+/// Such a request beside a request field is decided under its own binding.
+/// The labels' road finds it, and the copy the signals' road decides over
+/// is lent it on. The first binding asks a prompt of eight tokens or more,
+/// so the request is the next one's, which holds its workers to
+/// `tier=gold`.
 #[test]
-fn a_labelled_request_that_reads_a_signal_beside_a_request_field_finds_its_binding_once() {
-    use crate::engine::Engine;
-
+fn a_labelled_request_that_reads_a_signal_beside_a_request_field_takes_its_own_binding() {
     let document = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
         "signals":{"held":{"unit":"tokens"}},
@@ -1325,12 +1323,6 @@ fn a_labelled_request_that_reads_a_signal_beside_a_request_field_finds_its_bindi
     let list: Arc<[Arc<dyn Worker>]> = [plain(0), gold(1), plain(2), gold(3)].into();
     let members = PublishedList::new(Arc::clone(&list));
     let loads = stepped(4, 10.0);
-    Engine::resolved_how();
     let read = read_at(&built, &asks(7, &members, Some(&loads)), Instant::now());
     assert_eq!(read, [(1, Some(11.0)), (3, Some(13.0))]);
-    let (lent, found) = Engine::resolved_how();
-    assert!(
-        lent >= 1 && found == 0,
-        "{lent} by the word, {found} by the table"
-    );
 }

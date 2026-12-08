@@ -201,9 +201,14 @@ fn stated_demands(demands: Demands) -> Option<proto::Demands> {
 /// states it. One that is none is stated with no form too: it still says
 /// that the items are taken as one, and its form is only what that one
 /// placement is placed by.
+///
+/// `named` is the number the request names its worker by, as [`request`]
+/// takes it. The frame states the one number for its pair's two sides: no
+/// encoder takes a number.
 pub(crate) fn encode_request(
     request: &Request<'_>,
     items: EncodeItems<'_>,
+    named: Option<Option<u32>>,
 ) -> (proto::DecideRequest, usize) {
     let stated = Request {
         facts: RequestFacts {
@@ -212,7 +217,7 @@ pub(crate) fn encode_request(
         },
         ..*request
     };
-    let (mut asked, left_out) = self::request(&stated, None);
+    let (mut asked, left_out) = self::request(&stated, named);
     asked.encode = Some(proto::EncodeItems {
         keys: items
             .keys
@@ -597,11 +602,13 @@ fn shed_reason(number: i32) -> Result<ShedReason, Unread> {
     }
 }
 
-/// The amount a shed names, where its sender wrote one that this build
-/// knows. A sender older than the field writes none. An amount of a newer
-/// sender reads as none too: the shed stands, and its answer says no word
-/// of an amount.
-fn limit_amount(number: i32) -> Option<LimitAmount> {
+/// The amount a shed names, or the one an answer states beside its
+/// decision (`Decision.would_refuse`: a rate limit under `count-only` had no
+/// room for it at the controller, and the request went on), where its
+/// sender wrote one that this build knows. A sender older than the field
+/// writes none. An amount of a newer sender reads as none too: the shed
+/// stands, and its answer says no word of an amount.
+pub(crate) fn limit_amount(number: i32) -> Option<LimitAmount> {
     match proto::LimitAmount::try_from(number) {
         Ok(proto::LimitAmount::Requests) => Some(LimitAmount::Requests),
         Ok(proto::LimitAmount::Tokens) => Some(LimitAmount::Tokens),

@@ -51,13 +51,14 @@ const DECODE_TOKENS: u32 = 60;
 /// ones a case draws from `REASONS`.
 const GONE: ReleaseReason = ReleaseReason::ClientGone;
 /// Every reason a release states.
-const REASONS: [ReleaseReason; 6] = [
+const REASONS: [ReleaseReason; 7] = [
     ReleaseReason::Abandoned,
     ReleaseReason::LateDecision,
     ReleaseReason::ClientGone,
     ReleaseReason::CommitFailed,
     ReleaseReason::Expired,
     ReleaseReason::WorkerRemoved,
+    ReleaseReason::Preempted,
 ];
 
 /// The pick of every pair here as its decision made it: the prefill with

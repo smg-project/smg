@@ -65,6 +65,7 @@
 //! A request by the one call states the hard demands of its cell's
 //! request. The cell `pair_consistent_hashing_bounded` bounds its
 //! completion ([`bounded`]): a demand a pair's decodes alone are held to.
+//! So does `pair_round_robin_bounded`, under pickers that take turns.
 //!
 //! Every worker has a load report, and a prefill states its rate as its
 //! measured input rate too: the one drain a prefill's record reads. Under
@@ -193,6 +194,16 @@ pub(super) fn bounded(seed: u64) -> Request<'static> {
     request
 }
 
+/// [`request`] held to a runtime, as a request pinned to a wire states
+/// it: of each of a pair's lists, only a worker that states the first
+/// runtime's number takes it. The cell's host states two runtimes, so the
+/// demand leaves half of each list out.
+pub(super) fn on_runtime(seed: u64) -> Request<'static> {
+    let mut request = request(seed);
+    request.constraints.demands.runtime = 1;
+    request
+}
+
 /// The same pair's request, stating that its decode is decided again behind
 /// the prefill's dispatch.
 pub(super) fn later(seed: u64) -> Request<'static> {
@@ -313,7 +324,8 @@ fn over(side: &[Arc<dyn Worker>]) {
 }
 
 /// A pair's host with no limit of its own: every prefill has capacity and
-/// every decode a room.
+/// every decode a room. It says both sides open at once, as a host that
+/// keeps no gate does, so a whole pass asks it of no place.
 #[derive(Debug)]
 pub(super) struct Open;
 
@@ -325,9 +337,14 @@ impl PairAdmission for Open {
     fn has_room(&self, _: usize) -> bool {
         true
     }
+
+    fn open_sides(&self) -> (bool, bool) {
+        (true, true)
+    }
 }
 
 /// A pair's host every prefill of which holds its limit: none has capacity.
+/// It keeps no gate on its decodes, and says that side open.
 #[derive(Debug)]
 struct Full;
 
@@ -339,10 +356,16 @@ impl PairAdmission for Full {
     fn has_room(&self, _: usize) -> bool {
         true
     }
+
+    fn open_sides(&self) -> (bool, bool) {
+        (false, true)
+    }
 }
 
 /// A pair's host whose first decodes alone have a room: every prefill has
-/// capacity, and no decode from the stated place on has a room.
+/// capacity, and no decode from the stated place on has a room. It keeps
+/// no gate on its prefills, and says that side open: a whole pass asks it
+/// of each decode alone.
 #[derive(Debug)]
 struct Rooms(usize);
 
@@ -354,14 +377,19 @@ impl PairAdmission for Rooms {
     fn has_room(&self, decode: usize) -> bool {
         decode < self.0
     }
+
+    fn open_sides(&self) -> (bool, bool) {
+        (true, false)
+    }
 }
 
 /// A pair's host that reads each place's worker at every answer, as a
 /// gateway that keeps its gate on its workers does: a prefill has capacity
 /// by its load, and a decode ahead of the stated place has a room by its
 /// running window, its admitted requests and the rooms waited for at its
-/// gate. No decode from the stated place on has a room. The engine asks
-/// each place of the two lists once a decision, ahead of a pair's draws.
+/// gate. No decode from the stated place on has a room. A pair's draws ask
+/// the engine's host of the places they name alone, and a whole pass asks
+/// each place of the two lists once.
 #[derive(Debug)]
 struct Gates {
     prefills: Arc<[Arc<dyn Worker>]>,

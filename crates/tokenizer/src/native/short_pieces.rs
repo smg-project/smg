@@ -557,7 +557,7 @@ impl ShortPieceTable {
             || vacancy.mask as usize != self.mask
             || self.len >= self.fill_bound()
             || self.tags[slot] != EMPTY_TAG
-            || !run_fits(&self.tags, self.mask, slot)
+            || !run_fits(&self.tags, self.mask, slot, self.len)
         {
             return false;
         }
@@ -599,7 +599,7 @@ impl ShortPieceTable {
             }
             slot = (slot + 1) & self.mask;
         }
-        if !run_fits(&self.tags, self.mask, slot) {
+        if !run_fits(&self.tags, self.mask, slot, self.len) {
             return false;
         }
         self.store(slot, tag, key, ids);
@@ -621,7 +621,7 @@ impl ShortPieceTable {
             && !ids.is_empty()
             && ids.len() <= MAX_IDS
         {
-            if !run_fits(&self.tags, self.mask, slot) {
+            if !run_fits(&self.tags, self.mask, slot, self.len) {
                 return false;
             }
             debug_assert!(
@@ -766,6 +766,51 @@ impl ShortPieceTable {
             probes += (slot.wrapping_sub(first) & self.mask) + 1;
         }
         probes as f64 / self.len.max(1) as f64
+    }
+}
+
+/// The pieces of a vocabulary of 1 to [`SHORT_PIECE_MAX_BYTES`] bytes with
+/// their ids, in a packed table seeded at load: a direct encoder asks it for
+/// a candidate text that short before the model's map. Where the seed took
+/// every such piece, a short text the table lacks is no piece of the
+/// vocabulary and the map is not asked; where the table refused one, the map
+/// answers every short text the table lacks. About 2 MiB for a vocabulary of
+/// 30,000 short pieces.
+pub(crate) struct ShortVocab {
+    table: ShortPieceTable,
+    /// Whether the table took every piece of 1 to
+    /// [`SHORT_PIECE_MAX_BYTES`] bytes the seed read.
+    took_every: bool,
+}
+
+impl ShortVocab {
+    /// The pieces of `vocab` of 1 to [`SHORT_PIECE_MAX_BYTES`] bytes.
+    pub(crate) fn of<'a>(vocab: impl Iterator<Item = (&'a str, u32)>) -> Self {
+        let short: Vec<(ShortPieceKey, u32)> = vocab
+            .filter_map(|(piece, id)| ShortPieceKey::of(piece.as_bytes()).map(|key| (key, id)))
+            .collect();
+        let mut table = ShortPieceTable::for_entries(short.len());
+        let mut took_every = true;
+        for &(key, id) in &short {
+            took_every &= table.insert(key, &[id], short.len());
+        }
+        Self { table, took_every }
+    }
+
+    /// The id of `text`: from the table where it has 1 to
+    /// [`SHORT_PIECE_MAX_BYTES`] bytes and the table holds it; none for such
+    /// a text the table lacks once the seed took every short piece; from
+    /// `map` for every other text.
+    #[inline]
+    pub(crate) fn id(&self, text: &str, map: impl FnOnce(&str) -> Option<u32>) -> Option<u32> {
+        let Some(key) = ShortPieceKey::of(text.as_bytes()) else {
+            return map(text);
+        };
+        match self.table.probe(key) {
+            Ok(entry) => Some(entry.ids[0]),
+            Err(_) if self.took_every => None,
+            Err(_) => map(text),
+        }
     }
 }
 
@@ -1040,6 +1085,74 @@ mod tests {
         let ids = Some(vec![1, 2, 3, 4, 5]);
         let one = (MIN_SLOTS, MIN_SLOTS, MIN_SLOTS, ids.clone());
         assert_eq!(fitted, [one.clone(), one, (128, 128, 128, ids)]);
+    }
+
+    /// A vocabulary's short pieces answer with their ids from the table, a
+    /// short text that is no piece answers none without the map, and a
+    /// longer text is the map's to answer.
+    #[test]
+    fn a_short_vocabulary_answers_its_pieces_and_sends_longer_texts_to_the_map() {
+        let pieces: Vec<String> = (0..20_000)
+            .map(|i| String::from_utf8(word(i)).expect("a word"))
+            .collect();
+        let vocab = ShortVocab::of(pieces.iter().zip(0u32..).map(|(p, id)| (p.as_str(), id)));
+        for (id, piece) in (0u32..).zip(&pieces) {
+            assert_eq!(vocab.id(piece, |_| panic!("the map asked")), Some(id));
+        }
+        assert_eq!(
+            vocab.id("zzzzzzzzzzzzzz", |_| panic!("the map asked")),
+            None
+        );
+        let long = "a piece of 16 bytes";
+        assert_eq!(vocab.id(long, |text| (text == long).then_some(7)), Some(7));
+    }
+
+    /// A vocabulary whose table refused a short piece answers a short text
+    /// the table lacks from the map, not as no piece.
+    #[test]
+    fn a_short_vocabulary_that_refused_a_piece_asks_the_map_for_the_texts_it_lacks() {
+        let mut table = ShortPieceTable::for_entries(1);
+        assert!(table.insert(key(b"held"), &[3], 1));
+        let vocab = ShortVocab {
+            table,
+            took_every: false,
+        };
+        assert_eq!(vocab.id("held", |_| panic!("the map asked")), Some(3));
+        assert_eq!(
+            vocab.id("refused", |text| (text == "refused").then_some(9)),
+            Some(9)
+        );
+        assert_eq!(vocab.id("no piece", |_| None), None);
+    }
+
+    /// A seed whose short pieces share one first slot past the run a probe
+    /// may read takes the pieces up to that run and refuses the rest; the
+    /// vocabulary answers the pieces it took from the table and the ones it
+    /// refused from the map.
+    #[test]
+    fn a_seed_past_the_probe_run_answers_the_pieces_it_refused_from_the_map() {
+        use super::super::PROBE_SLOTS;
+        let n = PROBE_SLOTS + 10;
+        let slots = ShortPieceTable::slots_for(n);
+        let pieces: Vec<String> = (0u64..)
+            .map(|i| format!("p{i}"))
+            .filter(|p| ShortPieceTable::hash_of(key(p.as_bytes())) as usize & (slots - 1) == 0)
+            .take(n)
+            .collect();
+        let vocab = ShortVocab::of(pieces.iter().zip(0u32..).map(|(p, id)| (p.as_str(), id)));
+        assert!(!vocab.took_every);
+        assert_eq!(vocab.table.len(), PROBE_SLOTS - 1);
+        let (taken, refused) = pieces.split_at(PROBE_SLOTS - 1);
+        for (id, piece) in (0u32..).zip(taken) {
+            assert_eq!(vocab.id(piece, |_| panic!("the map asked")), Some(id));
+        }
+        for (id, piece) in (PROBE_SLOTS as u32 - 1..).zip(refused) {
+            assert_eq!(
+                vocab.id(piece, |text| (text == piece.as_str()).then_some(id)),
+                Some(id)
+            );
+        }
+        assert_eq!(vocab.id("no piece", |_| None), None);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! The policy spec's file source end to end (design 4.6): this package's
+//! The policy spec's file source end to end (design 10.1): this package's
 //! binary started on a spec file laid out as a mounted ConfigMap, on
 //! ephemeral ports, asked for its document by the generated client on the
 //! control listener. A start on a valid file answers its bytes under

@@ -1,5 +1,5 @@
 //! The bounded view: the per-decision, handle-free picture of one request and
-//! its candidates (design 4.1). Built once per decision by the host into a
+//! its candidates (design 5.3, 5.4). Built once per decision by the host into a
 //! reused buffer; every row is `Copy`, and nothing here reaches back into the
 //! host. The names are the wire's: a candidate on the wire is this row with
 //! its affinity facts and without its position and sample instant, a request
@@ -600,6 +600,31 @@ pub struct AffinityRows<'a> {
     /// as the classic policy divides a tree's match, and holds every row
     /// named a holder alike.
     pub tree: Option<TreeMatch>,
+    /// What the host says of the cap on the holders it names ([`Cap`]):
+    /// nothing for a naming that stands as made, which every naming of a
+    /// host outside this crate is. The in-process engine alone says more.
+    pub(crate) cap: Cap,
+}
+
+/// What a host says of the cap on the holders it names
+/// ([`AffinityRows::cap`]): the sample it capped them at. Holders that the
+/// pass refuses may hide a holder it would take behind a naming that fills
+/// the cap, so a host that can name past them asks to be asked again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Cap {
+    /// Nothing: the naming stands as made, and its decision is asked once.
+    #[default]
+    Unsaid,
+    /// The naming fills the cap, and the pass's test was asked of none of
+    /// its holders: a decision whose filters keep none of them is not made
+    /// ([`AffinityRows::asks_again`]).
+    Filled,
+    /// The naming follows an answer to ask again: the host read past the
+    /// cap where the pass's test said so. It stands as made, and its
+    /// decision takes up the draw that the answer left
+    /// ([`AffinityRows::asked_again`]).
+    #[cfg(feature = "in-process")]
+    ReadPast,
 }
 
 /// The match of a tree a host lends, where it named a decision's rows
@@ -733,6 +758,46 @@ impl<'a> AffinityRows<'a> {
         self.holders
             .get(at)
             .is_some_and(|holder| holder.row == index)
+    }
+
+    /// Whether the host asks to be asked again: its naming fills the cap
+    /// ([`Cap::Filled`]). A draw that keeps none of the holders named
+    /// then makes no decision. It answers a pick of no target that names
+    /// its profile
+    /// ([`Decision::again_under`](super::Decision::again_under)): the
+    /// profile's filters refused each holder. Every other road answers a
+    /// pick of no target before it reads a row
+    /// ([`Decision::again`](super::Decision::again)). The host names past
+    /// the holders refused and asks once more ([`Self::asked_again`]).
+    ///
+    /// A decision whose host is not ready for that answer is handed no
+    /// word of the cap: the host holds such a naming to the pass's test
+    /// first.
+    #[inline]
+    pub(crate) fn asks_again(&self) -> bool {
+        self.cap == Cap::Filled
+    }
+
+    /// Whether the naming follows an answer to ask again
+    /// ([`Cap::ReadPast`]). It stands as made, as one that says nothing of
+    /// its cap does. Its decision takes up the draw that the answer left
+    /// with the thread's buffers, and no other decision does: the ask
+    /// stands right behind that answer, on the same thread.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn asked_again(&self) -> bool {
+        self.cap == Cap::ReadPast
+    }
+
+    /// Whether the host says a word of the cap, either one. Such a request
+    /// is decided by the records' decision that may answer to ask again
+    /// ([`decide_or_again`](super::records::decide_or_again)), and every
+    /// other by the plain one. The host's lookup knows which naming it
+    /// hands and asks no test of the word: a debug build asserts it here.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn says_cap(&self) -> bool {
+        self.cap != Cap::Unsaid
     }
 
     /// Whether the engine drew the rows a stage is handed: it set their
@@ -1394,12 +1459,13 @@ pub struct RequestFacts<'a> {
     /// of which matches by that estimate (`match.uncached_tokens`). A
     /// pair's list is its prefill list, of its two lists and of an encode
     /// request's three, and a pair's decode decided again states the count
-    /// of the pair's first call. `0` under every other document, for a
-    /// request no call of the engine made, for a request over no list, and
-    /// where the index names no worker of the list for the prompt. A count
-    /// of blocks, since it fills the two bytes the facts had spare: a
-    /// count of tokens would grow them. In-process only: no frame carries
-    /// it.
+    /// of the pair's first call. A controller states it of a single
+    /// request's frame under such a document, by its own index: it takes
+    /// the count where it decides the frame. `0` under every other
+    /// document, for a request that neither made, for a request over no
+    /// list, and where the index names no worker of the list for the
+    /// prompt. A count of blocks, since it fills the two bytes the facts
+    /// had spare: a count of tokens would grow them. No frame carries it.
     pub(crate) held_blocks: u16,
 }
 
@@ -1715,12 +1781,18 @@ pub struct Constraints<'a> {
     /// that reaches a decode the labels leave out is shed under
     /// `target-worker` too.
     ///
+    /// An encode request's decision counts the number so too, among the
+    /// decodes its encode pass admits. Under a binding that lists labels
+    /// its door holds the side to the decodes that carry them as well, and
+    /// the number goes on counting the lent decodes that the pass admits,
+    /// whatever their labels.
+    ///
     /// It is the count the gateway's own pair selection makes only where
     /// the host states, as the decode side's places, the decodes that
     /// selection counts: the ones the request can be sent to. So a number
     /// stands beside places: a pair's decision that states one beside none
-    /// is declined under `target-worker`, and so is an encode request's
-    /// that states one at all. And the host states a number only where a
+    /// is declined under `target-worker`, and so is an encode request's.
+    /// And the host states a number only where a
     /// prefill the request can be sent to pairs with one of those decodes:
     /// where none does, that selection reads no header and answers as for
     /// a pair that names no worker.
@@ -1732,8 +1804,9 @@ pub struct Constraints<'a> {
     /// lent decodes alone: a host that states a number as above meets it
     /// only where the fleet changes between its read and the decision's.
     /// `None`: the request names no decode so. No frame carries the field:
-    /// a controller states it for a pair's frame whose decode side alone
-    /// reads the number the frame names its worker by.
+    /// a controller states it for a pair's frame, and for an encode
+    /// request's, whose decode side alone reads the number the frame names
+    /// its worker by.
     pub target_worker: Option<u32>,
     /// Whether a decode's number counts ([`Self::target_worker`]) more
     /// places than the side may take: the places the decision's scratch
@@ -1748,12 +1821,13 @@ pub struct Constraints<'a> {
     /// vetoes refuse read the side's own places. `false`: the number
     /// counts those.
     ///
-    /// Private to the crate. Its one writer is the door of a pair whose
-    /// binding lists labels: the labels cut the side's places, and the
-    /// number goes on counting the places the pair's host lent that meet
-    /// the request's demand, as it counts them under any binding. The
-    /// door writes the places to the scratch it hands the decision, and
-    /// says so here.
+    /// Private to the crate. Its writers are the doors of a pair and of
+    /// an encode request whose binding lists labels: the labels cut the
+    /// side's places, and the number goes on counting the places the
+    /// pair's host lent that meet the request's demand, as it counts them
+    /// under any binding. The door writes the places to the scratch it
+    /// hands the decision, and says so here. An encode request's pass
+    /// then holds them to the decodes it admits.
     ///
     /// The places stand in the scratch and not here. As a list of this
     /// record they made it two words longer, and every pair's decision

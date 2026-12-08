@@ -766,7 +766,7 @@ async fn the_serve_tells_an_admissions_lines_each_report_of_its_load_monitor() {
     let mut file = tempfile::NamedTempFile::new().expect("a policy file");
     write!(
         file,
-        "apiVersion: {API_VERSION}\nview:\n  max_report_age_ms: 60000\nprofiles:\n  p: {{pick: random}}\nadmissions:\n  batch:\n    enabled: true\n    priority: {{min: 0, max: 0}}\n    load_limits:\n      - used: {{load.running: 1, sent.requests: 1}}\n        capacity: 8\n    queue_timeout_ms: 60000\n    queue_size: 8\n    retry_after_s: {{min: 1, max: 2}}\nbindings:\n  - profile: p\n    admission: batch\n"
+        "apiVersion: {API_VERSION}\nview:\n  max_report_age_ms: 60000\nprofiles:\n  p: {{pick: random}}\nadmissions:\n  batch:\n    load_limits:\n      - used: {{load.running: 1, sent.requests: 1}}\n        capacity_per_worker: 8\n    scheduler:\n      retry_after_s: {{min: 1, max: 2}}\n      queues:\n        - priority: {{min: 0, max: 0}}\n          size: 8\n          timeout_ms: 60000\nbindings:\n  - profile: p\n    admission: batch\n"
     )
     .expect("the document is written");
     controller

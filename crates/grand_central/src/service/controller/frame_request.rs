@@ -25,7 +25,10 @@
 //! number, by the decisions the controller holds on file. A frame that
 //! states its request's places on its gateway's hash ring is lent the
 //! replica's own lay of that ring, under a document that places the
-//! request by them ([`FrameRequest::lending`]).
+//! request by them ([`FrameRequest::lending`]). Under a document a binding
+//! of which matches by a request's estimated uncached tokens, a single
+//! request's frame states the estimate its decider took
+//! ([`EntryRequest::estimated`]): no frame carries one.
 //!
 //! **What the maker does not state.**
 //!
@@ -215,7 +218,9 @@ impl<'a> FrameRequest<'a> {
     /// (`DecideRequest.named_worker`), as a pair's decision counts it
     /// ([`Constraints::target_worker`]): the frame of a pair whose decode
     /// side alone reads the number, behind the prefill that decision
-    /// picks. The number stands beside the decodes it counts, which the
+    /// picks, and an encode request's frame under such a pair, whose
+    /// decision counts it among the decodes its encode pass admits. The
+    /// number stands beside the decodes it counts, which the
     /// maker's caller states as the decode side's places
     /// ([`Self::over`]). What the one call states of its own pair there,
     /// in a host's own process
@@ -244,6 +249,7 @@ impl<'a> FrameRequest<'a> {
             request: self,
             depth,
             block,
+            held_blocks: 0,
         }
     }
 
@@ -390,6 +396,11 @@ pub(crate) struct EntryRequest<'a> {
     /// The deciding document's block size, in tokens: the size of a block
     /// of a frame that states none.
     block: u32,
+    /// The estimate its decider took ([`Self::estimated`]): the leading
+    /// blocks of the frame's prompt that a worker of its list holds by the
+    /// index of cache events. 0 where none was taken, and where no worker
+    /// holds a block.
+    held_blocks: u16,
 }
 
 impl RequestMaker for EntryRequest<'_> {
@@ -398,8 +409,19 @@ impl RequestMaker for EntryRequest<'_> {
     }
 
     // The depth is the deciding document's: the decider read it there.
+    //
+    // An estimate counts blocks of the size the frame states. A frame that
+    // states none reads the document's, as the wire says of the field, and
+    // the request states that size: the estimate's tokens are the blocks by
+    // it. A request with no estimate pays one test of the count here.
     fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
-        self.request.made(self.depth)
+        let mut made = self.request.made(self.depth);
+        if self.held_blocks != 0 {
+            let facts = &mut made.facts;
+            facts.block_size = facts.block_size_or(self.block);
+            facts.held_blocks = self.held_blocks;
+        }
+        made
     }
 
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
@@ -430,6 +452,23 @@ impl RequestMaker for EntryRequest<'_> {
 impl LendsLists for EntryRequest<'_> {
     fn workers(&self) -> WorkerLists<'_> {
         self.request.workers
+    }
+}
+
+impl EntryRequest<'_> {
+    /// The request that states the estimate its decider took, under a
+    /// document a binding of which matches by a request's estimated
+    /// uncached tokens (`match.uncached_tokens`). No frame carries an
+    /// estimate. The decider takes it of the frame's block hashes, over
+    /// its own list and its own index of cache events, and the request
+    /// states it ([`RequestFacts::held_blocks`]): so the engine finds the
+    /// request's binding by it, and a ticket the request takes keeps it.
+    #[must_use]
+    pub(crate) fn estimated(self, held_blocks: u16) -> Self {
+        Self {
+            held_blocks,
+            ..self
+        }
     }
 }
 

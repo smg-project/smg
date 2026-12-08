@@ -277,13 +277,15 @@ async fn sized_on(router: &Router, capacity: u32, holders: bool) {
         (written, "p")
     };
     written["admissions"] = json!({ "batch": {
-        "enabled": true,
-        "mode": "enforce",
-        "priority": { "max": 0 },
-        "load_limits": [{ "used": { "sent.uncached_tokens": 1 }, "capacity": capacity }],
-        "queue_timeout_ms": 60_000,
-        "queue_size": 1,
-        "retry_after_s": { "min": 3, "max": 3 },
+        "load_limits": [{
+            "used": { "sent.uncached_tokens": 1 },
+            "capacity_per_worker": capacity,
+        }],
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 3, "max": 3 },
+            "queues": [{ "priority": { "max": 0 }, "size": 1, "timeout_ms": 60_000 }],
+        },
     } });
     let binding = json!({ "match": { "model": "*" }, "profile": profile, "admission": "batch" });
     written["bindings"] = json!([binding]);
@@ -455,8 +457,7 @@ async fn a_line_of_the_tokens_left_counts_a_streamed_chat_less_its_held_part() {
 
 /// The cases of a chat under a served controller: one that its admission
 /// holds, one beside a shadow of its spec, and one under its canary by
-/// `tenants`. They stand on the two targets that build the controller's
-/// client.
+/// `tenants`. They stand on the two targets that build a controller.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod under_controller {
     use std::net::SocketAddr;
@@ -469,9 +470,14 @@ mod under_controller {
         *,
     };
     use crate::{
-        app_context::worker_follower_tests::MODEL, routers::common::placement::hold::holding_spec,
+        app_context::worker_follower_tests::{shadows_in, MODEL},
+        routers::common::placement::hold::holding_spec,
         server::http_client_builder,
     };
+
+    /// How long a step of another task may take: far more than a busy
+    /// machine needs.
+    const WITHIN: Duration = Duration::from_secs(20);
 
     /// One chat of [`MODEL`] through `router`, which asks for a stream
     /// where `streamed` says so: the route's answer, with its body unread.
@@ -507,13 +513,19 @@ mod under_controller {
             }
         }
 
+        /// One read of the page, as its text. A case that holds two counts
+        /// against each other reads both off one read.
+        async fn read(&self) -> String {
+            let page = self.client.get(&self.url).send().await;
+            let page = page.expect("the admin listener answers").text().await;
+            page.expect("the page's text")
+        }
+
         /// What the controller's engine reads of its admission `batch`: the
         /// use of the spec's one load limit over its ceiling, and the
         /// tickets that wait now.
         async fn line_and_held(&self) -> (Vec<f64>, Vec<f64>) {
-            let page = self.client.get(&self.url).send().await;
-            let page = page.expect("the admin listener answers").text().await;
-            let page = page.expect("the page's text");
+            let page = self.read().await;
             let rows = |family: &str| -> Vec<f64> {
                 let named = format!("{family}{{admission=\"batch\"");
                 let rows = page.lines().filter(|row| row.starts_with(&named));
@@ -529,7 +541,7 @@ mod under_controller {
 
         /// Waits until the page reads one load limit at `line` and `held`
         /// tickets ([`Self::line_and_held`]), or panics with `what` and the
-        /// page's last read once twenty seconds have passed.
+        /// page's last read once [`WITHIN`] has passed.
         async fn until_reads(&self, what: &str, (line, held): (f64, f64)) {
             let wanted = (vec![line], vec![held]);
             let reads = async {
@@ -537,10 +549,7 @@ mod under_controller {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             };
-            if tokio::time::timeout(Duration::from_secs(20), reads)
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout(WITHIN, reads).await.is_err() {
                 let last = self.line_and_held().await;
                 panic!("timed out waiting for {what}: the page reads {last:?}");
             }
@@ -699,33 +708,6 @@ mod under_controller {
         under.expect("the registry's cell is set").link.stands()
     }
 
-    impl Page {
-        /// One read of the page, as its text. A case that holds two counts
-        /// against each other reads both off one read.
-        async fn read(&self) -> String {
-            let page = self.client.get(&self.url).send().await;
-            let page = page.expect("the admin listener answers").text().await;
-            page.expect("the page's text")
-        }
-    }
-
-    /// The shadow decisions `page`, a read of the controller's page, tells
-    /// of the `single` side of the spec's one binding: under `kind` where
-    /// one is named, and else under every kind.
-    fn shadows_in(page: &str, kind: Option<&str>) -> u64 {
-        let kind = kind.map(|kind| format!(r#"kind="{kind}""#));
-        let told = |row: &&str| {
-            row.starts_with("smg_policy_shadow_decisions_total{")
-                && row.contains(r#"side="single""#)
-                && kind.as_ref().is_none_or(|kind| row.contains(kind))
-        };
-        let count = |row: &str| -> u64 {
-            let count = row.rsplit(' ').next().and_then(|count| count.parse().ok());
-            count.expect("a series row ends in its count")
-        };
-        page.lines().filter(told).map(count).sum()
-    }
-
     /// One chat of [`MODEL`] by the caller `tenant` through `router`, its
     /// answer read whole: its status, and whether the controller's own
     /// answer placed it. The selection series says who placed it: a
@@ -794,7 +776,7 @@ mod under_controller {
                 answered += u64::from(chat_once(router, tenant(), &mut asked).await);
             }
         };
-        let all = tokio::time::timeout(Duration::from_secs(20), all).await;
+        let all = tokio::time::timeout(WITHIN, all).await;
         assert!(
             all.is_ok(),
             "its controller answers {wanted} chats: {answered} of {asked} asked"
@@ -829,7 +811,7 @@ mod under_controller {
                     }
                 }
             };
-            let told = tokio::time::timeout(Duration::from_secs(20), told).await;
+            let told = tokio::time::timeout(WITHIN, told).await;
             let all = shadows_in(&read, None);
             assert!(
                 told.is_ok(),

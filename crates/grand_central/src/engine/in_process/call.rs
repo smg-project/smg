@@ -175,7 +175,8 @@ pub(super) struct Call {
     /// request with no rule. For a request that names its worker they are
     /// that worker's one place, from ahead of the call's first ask
     /// ([`target`]), and the rule is not asked of the list again. Under a
-    /// picker that takes turns they stand from ahead of the first ask too,
+    /// picker that takes turns, and under a scorer that orders by its
+    /// rows, they stand from ahead of the first ask too,
     /// where the rule refuses a worker of the list and takes another
     /// (`hold_ahead`). A
     /// single request's alone: the places of a pair's two lists stand
@@ -188,7 +189,8 @@ pub(super) struct Call {
     /// rotation, ahead of the call's first ask (`hold_ahead`). That
     /// ask's request is then picked among those places by the short path,
     /// where it is plain but for them ([`Made::held`]). Under a host's own
-    /// picker that takes turns the places stand the same and this mark
+    /// picker that takes turns, and under a scorer that orders by its
+    /// rows, the places stand the same and this mark
     /// does not: every ask of its call is a whole decision among them.
     ///
     /// [`Made::held`]: super::made::Made::held

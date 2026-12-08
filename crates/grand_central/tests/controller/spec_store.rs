@@ -1,4 +1,4 @@
-//! The policy spec's store source end to end (design 4.6): this package's
+//! The policy spec's store source end to end (design 10.1): this package's
 //! binary started on a spec store, an empty directory, on ephemeral ports,
 //! and handed its document by the generated client on the control listener.
 //! Before any apply the start reads ready and a decision is shed, declined

@@ -97,7 +97,7 @@ fn as_operator<T>(message: T) -> tonic::Request<T> {
 /// is asked what a push is not: the same text as a start's own file is
 /// refused by the profile's name.
 ///
-/// The case stands on the two targets that build the follower.
+/// The case stands on the two targets that build a controller.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn a_gateway_under_a_controller_takes_a_pushed_spec_that_writes_a_profile_under_the_audits_prefix(

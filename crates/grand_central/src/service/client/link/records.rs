@@ -5,7 +5,10 @@
 //! lease a frame ends ([`ended`]), and the ids of the asks a session's end
 //! left unanswered ([`Unanswered`]).
 //!
-//! The state that holds them, and its operations, stand in the parent.
+//! The state that holds them, and its operations, stand in the parent. So
+//! does an asker's record of an ask that outlived its wait ([`Kept`]).
+//!
+//! [`Kept`]: super::Kept
 
 use std::{
     borrow::Borrow,
@@ -21,7 +24,7 @@ use tokio::time::Instant;
 
 use super::{ID_KEPT, KEYS_LEFT, PIN_GENERATION, UNANSWERED};
 use crate::{
-    engine::decision::MAX_TARGETS,
+    engine::{decision::MAX_TARGETS, framework::admission::put_out::Mark},
     service::proto::{
         decision, gateway_frame, released, Decision, Lease, LeaseAssertion, Pin, Released, Side,
     },
@@ -253,6 +256,10 @@ pub(super) struct Held {
     pub(super) made: Instant,
     // A pair's decode that its first decision named and no call issued.
     chosen: bool,
+    // The mark of the wait that its host took for the request being put
+    // out, where it took one ([`Held::waits`]): the frame by which its
+    // controller names the lease takes it.
+    wait: Option<Arc<Mark>>,
 }
 
 /// A pair's decode side the link holds, beside the pair's prefill.
@@ -261,10 +268,66 @@ pub(super) struct Decode {
     pub(super) side: Held,
     // The decodes the first decision named, where it issued none: the side
     // holds them again once an ask takes a call's issue back.
-    pub(super) named: Option<[(u64, u32); MAX_TARGETS]>,
+    named: Option<[(u64, u32); MAX_TARGETS]>,
 }
 
 impl Decode {
+    /// A pair's decode as an answer books it: `side`, beside the decodes
+    /// its first decision named where it issued none ([`Held::named`]).
+    #[inline]
+    pub(super) fn of(side: Held) -> Self {
+        let named = side.named();
+        Self { side, named }
+    }
+
+    /// A decode call's answer takes the side's place, where the side
+    /// stands chosen ([`Held::stands_chosen`]). A side that a call issued
+    /// or a dispatch booked stays, and `called` is let go. The side that
+    /// takes the place keeps the mark of the wait that the pair's host
+    /// took ([`Held::waits_as`]): the pair is one request.
+    #[inline]
+    pub(super) fn called(&mut self, called: Held) {
+        if self.side.stands_chosen() {
+            let wait = self.side.wait.take();
+            self.side = called;
+            self.side.wait = wait;
+        }
+    }
+
+    /// The pair's prefill left: whether the decode stays behind it. A side
+    /// that stands chosen leaves with its prefill. Any other stays, and
+    /// counts its span from here where no dispatch of it was reported
+    /// ([`Held::dated_anew`]).
+    #[inline]
+    #[must_use]
+    pub(super) fn stays_behind_its_prefill(&mut self) -> bool {
+        if self.side.stands_chosen() {
+            return false;
+        }
+        self.side.dated_anew();
+        true
+    }
+
+    /// Whether a controller can file nothing of the side at `now`
+    /// ([`Held::lapsed`]).
+    #[inline]
+    pub(super) fn lapsed(&self, now: Instant) -> bool {
+        self.side.lapsed(now)
+    }
+
+    /// The side as a hello lists it: a copy.
+    #[inline]
+    pub(super) fn listed(&self) -> Held {
+        self.side.clone()
+    }
+
+    /// A `Dispatched` names the target at `index` of the side's pick
+    /// ([`Held::dispatched`]).
+    #[inline]
+    pub(super) fn dispatched(&mut self, index: u32) -> Option<(u64, (u64, u32))> {
+        self.side.dispatched(index)
+    }
+
     /// A decode call asked again takes back the issue of an earlier call
     /// that no dispatch named (`DecideRequest.again`): the side stands
     /// chosen again, on the decodes the first decision named.
@@ -318,6 +381,7 @@ impl Held {
                 sent: None,
                 made,
                 chosen: false,
+                wait: None,
             };
             held.target(0).map(|_| held)
         };
@@ -385,15 +449,38 @@ impl Held {
         }
     }
 
+    /// The side's host takes the wait for its request being put out: the
+    /// mark of that wait, which the side keeps until it leaves the link. A
+    /// host that takes the wait again is handed the same mark.
+    pub(super) fn waits(&mut self) -> Arc<Mark> {
+        Arc::clone(self.wait.get_or_insert_with(|| Arc::new(Mark::new())))
+    }
+
+    /// [`Self::waits`] for a pair's decode side. A pair is one request, and
+    /// its host takes one wait for it: the side bears `prefill`, the mark
+    /// its prefill bears, and a mark of its own where the prefill left the
+    /// link.
+    pub(super) fn waits_as(&mut self, prefill: Option<Arc<Mark>>) -> Arc<Mark> {
+        match prefill {
+            Some(mark) => Arc::clone(self.wait.insert(mark)),
+            None => self.waits(),
+        }
+    }
+
+    /// The mark of the wait that the side's host took, where it took one.
+    pub(super) fn wait(&self) -> Option<Arc<Mark>> {
+        self.wait.clone()
+    }
+
     /// Whether the side still stands chosen: a pair's decode that its
     /// first decision named, that no call issued and no dispatch booked.
-    pub(super) fn stands_chosen(&self) -> bool {
+    fn stands_chosen(&self) -> bool {
         self.chosen && self.sent.is_none()
     }
 
     /// The decodes a chosen side stands on, as its first decision named
     /// them: `None` for a side that decision did not name so.
-    pub(super) fn named(&self) -> Option<[(u64, u32); MAX_TARGETS]> {
+    fn named(&self) -> Option<[(u64, u32); MAX_TARGETS]> {
         self.chosen.then_some(self.targets)
     }
 
@@ -417,7 +504,7 @@ impl Held {
     /// keeps its date.
     ///
     /// [`State::left`]: super::State::left
-    pub(super) fn dated_anew(&mut self) {
+    fn dated_anew(&mut self) {
         if self.sent.is_none() {
             self.made = Instant::now();
         }

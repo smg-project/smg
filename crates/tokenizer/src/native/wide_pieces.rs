@@ -191,7 +191,7 @@ impl WidePieceTable {
             }
             slot = (slot + 1) & self.mask;
         }
-        if !run_fits(&self.tags, self.mask, slot) {
+        if !run_fits(&self.tags, self.mask, slot, self.len) {
             return false;
         }
         let mut entry = Entry {

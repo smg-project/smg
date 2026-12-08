@@ -2,9 +2,10 @@
 //! single's lease from the answer its asker took to the report of its end,
 //! what a page says of it, where no page is sent, the hello behind one
 //! whose pages a controller refused by name, and the lease that leaves the
-//! table with no report of its end. Then the pins the link keeps: where
-//! each keyed single was sent last, the pages that list them, and the keys
-//! the table lets go. A pair's two sides have a module of their own.
+//! table with no report of its end. The wait that a host took for a
+//! request ends with its lease. Then the pins the link keeps: where each
+//! keyed single was sent last, the pages that list them, and the keys the
+//! table lets go. A pair's two sides have a module of their own.
 
 mod pairs;
 
@@ -181,7 +182,7 @@ async fn opened_with(peer: &mut Peer) -> (u32, usize) {
 /// Waits until the link's table holds `count` leases.
 async fn holds(link: &Link, count: usize) {
     within(async {
-        while link.shared.state.lock().leases.len() != count {
+        while link.shared.state().leases.len() != count {
             tokio::task::yield_now().await;
         }
     })
@@ -407,10 +408,44 @@ async fn an_end_lost_with_a_queue_or_dropped_by_the_line_is_listed_no_more() {
     assert!(states_all(&link, PAGED), "the list is whole, and empty");
 }
 
+/// Whether a frame's reader still takes the mark of the wait under `lease`
+/// behind `reports`. It reads the mark ahead of them, as the reader does
+/// under the link's lock, and swaps behind them.
+fn taken_behind(link: &Link, lease: u64, reports: &[gateway_frame::Frame]) -> bool {
+    let mark = link.waits_put_out(lease);
+    let mark = mark.expect("a side of the lease stands");
+    for report in reports {
+        link.queue_frame(report.clone());
+    }
+    mark.put_out()
+}
+
+/// The wait that a host took for a request ends with the report of its
+/// lease's end. A frame's reader that read the mark ahead of that end
+/// swaps behind it in vain, under whichever side the end names. An end
+/// that waits in the line ends the wait all the same, though its lease
+/// stays listed. The mark of a lease that stands is taken.
+#[tokio::test]
+async fn the_end_of_a_lease_ends_the_wait_of_its_request() {
+    let mut peer = Peer::speaking(8, PAGED);
+    let link = peer.link.clone();
+    for (id, lease) in [(1, 7), (2, 8), (3, 9), (4, 10)] {
+        let _ = taken(&mut peer, id, picked(lease, &[70])).await;
+    }
+    assert!(taken_behind(&link, 7, &[sent(7, 0)]), "its lease stands");
+    assert!(!taken_behind(&link, 8, &[completed(8)]));
+    let named = release(9, Side::Decode, released::Reason::ClientGone);
+    assert!(!taken_behind(&link, 9, &[named]), "under any side");
+
+    peer.end_session().await;
+    assert!(!taken_behind(&link, 10, &[completed(10)]));
+    assert_eq!(said(&link, PAGED).0, 2, "the end in the line stays listed");
+}
+
 /// The entries of `count` leases laid in the link's table as their askers'
 /// answers lay them, each of a request whose id is `id_bytes` long.
 fn held(link: &Link, count: u64, id_bytes: usize) {
-    let mut state = link.shared.state.lock();
+    let mut state = link.shared.state();
     for lease in 1..=count {
         let mut id = vec![7; id_bytes];
         id[..8].copy_from_slice(&lease.to_be_bytes());
@@ -529,6 +564,100 @@ fn a_hello_says_that_it_states_all_only_where_its_list_is_whole() {
     assert!(!states_all(&link, PAGED), "its pages were refused by name");
 }
 
+/// A controller's queue under the ticket `ticket`, with `wait` left.
+fn queued(ticket: u64, wait: Duration) -> decide_answer::Answer {
+    let queue = Queue {
+        ticket,
+        max_wait_micros: u32::try_from(wait.as_micros()).expect("a wait in range"),
+    };
+    decide_answer::Answer::Decision(Decision {
+        outcome: Some(decision::Outcome::Queue(queue)),
+        ..Decision::default()
+    })
+}
+
+/// A request has its queue's ticket from the read of the answer. A hello
+/// made behind that read does not say that it states all the link holds,
+/// though no waiter is filed under the ticket yet: said there, the word
+/// would have its controller drop a ticket that the request is about to
+/// wait on. The hello says the word again once the host lets the ticket
+/// go. For an asker that says neither word of the ticket, it says so once
+/// its controller can hold the ticket no more: three dispatch deadlines
+/// behind the longest wait that the answer stated, since a turn told
+/// inside that wait stands behind it. A queue that no asker reads enters
+/// no ticket: the link gives it up by name.
+#[tokio::test(start_paused = true)]
+async fn a_hello_behind_a_queue_that_its_asker_read_does_not_say_that_it_states_all() {
+    let mut peer = Peer::speaking(8, PAGED);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    let (budget, wait) = (Duration::from_secs(1), Duration::from_secs(30));
+    assert!(states_all(&link, PAGED), "a link that holds nothing");
+
+    // Read by its asker, and let go by its host.
+    let mut asked = Box::pin(link.ask(request(1), budget));
+    assert!(poll(asked.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(request(1)));
+    peer.answer(1, 5, queued(9, wait));
+    within(asked).await.expect("the queue is the ask's answer");
+    assert!(!states_all(&link, PAGED), "its asker has the ticket");
+    link.lets_go(9);
+    assert!(states_all(&link, PAGED), "the host let the ticket go");
+
+    // Read by an asker that says no word of it: for as long as its
+    // controller can hold the ticket, three dispatch deadlines behind
+    // its own wait.
+    let mut asked = Box::pin(link.ask(request(2), budget));
+    assert!(poll(asked.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(request(2)));
+    peer.answer(2, 5, queued(10, wait));
+    within(asked).await.expect("the queue is the ask's answer");
+    advance(wait).await;
+    assert!(!states_all(&link, PAGED), "its turn may stand still");
+    advance(3 * DISPATCH_TTL - Duration::from_millis(1)).await;
+    assert!(!states_all(&link, PAGED), "its controller may hold it");
+    advance(Duration::from_millis(1)).await;
+    assert!(states_all(&link, PAGED), "behind it no such ticket stands");
+
+    // Read by no asker: the link gives the ticket up, and counts none.
+    let late = within(link.ask(request(3), budget)).await;
+    assert!(matches!(late, Err(DecisionUnavailable::Late)), "{late:?}");
+    assert_eq!(within(peer.requests.next()).await, Some(request(3)));
+    peer.answer(3, 5, queued(11, wait));
+    let given_up = gateway_frame::Frame::Released(Released {
+        what: Some(released::What::Ticket(11)),
+        reason: released::Reason::LateDecision.into(),
+        side: Side::Unspecified.into(),
+    });
+    let report = within(peer.reports.next()).await.expect("a release");
+    assert_eq!(report.frame, Some(given_up));
+    assert!(states_all(&link, PAGED), "no asker read that queue");
+}
+
+/// The link names [`TURNS`] such tickets at most. One read past that takes
+/// the place of the oldest, whose wait still holds the word. The host lets
+/// go each ticket that the list names, and a hello says the word only
+/// behind the wait of the one that left the list.
+#[tokio::test(start_paused = true)]
+async fn a_ticket_that_left_the_links_list_holds_the_word_to_its_waits_end() {
+    let link = Link::idle();
+    let (wait, now) = (Duration::from_secs(30), Instant::now());
+    let last = u64::try_from(TURNS).expect("the bound fits") + 1;
+    {
+        let mut state = link.shared.state();
+        for ticket in 1..=last {
+            state.answered(ticket, now + wait, now);
+        }
+        assert_eq!(state.unfiled.len(), TURNS, "the list's bound");
+    }
+    for ticket in 2..=last {
+        link.lets_go(ticket);
+    }
+    assert!(!states_all(&link, PAGED), "the first one's wait stands");
+    advance(wait).await;
+    assert!(states_all(&link, PAGED), "behind it no such ticket stands");
+}
+
 /// A session's queue follows its hello's last page: a veto said ahead of
 /// the welcome is numbered behind the pages, so no frame stands between
 /// two of them.
@@ -573,7 +702,7 @@ async fn ended_with(peer: &mut Peer, status: Status) {
 /// hands it to the link's state so.
 fn dial_ended(link: &Link, status: &Status) {
     let why = Error::from(status.clone());
-    link.shared.state.lock().refused(&why);
+    link.shared.state().refused(&why);
 }
 
 /// A controller that refuses a hello's pages names the page: its status is
@@ -705,7 +834,7 @@ fn a_lease_never_dispatched_leaves_the_table_once_no_file_remembers_it() {
         ago(span - Duration::from_secs(60)),
     );
     {
-        let mut state = link.shared.state.lock();
+        let mut state = link.shared.state();
         for (lease, made, sent) in [(1, lapsed, None), (2, lapsed, Some(0)), (3, inside, None)] {
             let held = state.leases.get_mut(&lease).expect("the lease");
             held.lease.dispatch_ttl_ms = 5_000;
@@ -718,7 +847,7 @@ fn a_lease_never_dispatched_leaves_the_table_once_no_file_remembers_it() {
         (count, ids.map(|lease| lease.id).collect()),
         (3, vec![2, 3, 4])
     );
-    assert_eq!(link.shared.state.lock().leases.len(), 3);
+    assert_eq!(link.shared.state().leases.len(), 3);
 }
 
 /// A replica that does not lead ends a session that sent pages behind a
@@ -772,7 +901,7 @@ fn a_welcome_that_comes_late_behind_a_paged_hello_sets_no_word() {
         what: "the session's welcome",
         wait: ANSWER_WAIT,
     };
-    link.shared.state.lock().refused(&why);
+    link.shared.state().refused(&why);
     assert_eq!(said(&link, PAGED), listed);
 }
 
@@ -800,7 +929,7 @@ async fn a_keyed_singles_dispatch_pins_its_key_where_the_request_went() {
 
     // The pin's idle time counts from its dispatch's report.
     {
-        let mut state = link.shared.state.lock();
+        let mut state = link.shared.state();
         let pin = state.pins.young.get_mut(&41).expect("the key's pin");
         pin.at = pin
             .at
@@ -838,7 +967,7 @@ async fn a_keyed_singles_dispatch_pins_its_key_where_the_request_went() {
 /// The link's pins laid as the dispatches of `keys` lay them, each on
 /// worker 70 at rank 1.
 fn pins_of(link: &Link, keys: std::ops::RangeInclusive<u64>) {
-    let mut state = link.shared.state.lock();
+    let mut state = link.shared.state();
     let now = Instant::now();
     for key in keys {
         state.pins.sent(key, (70, 1), now);
@@ -928,8 +1057,7 @@ fn the_link_keeps_the_keys_it_sent_last_in_two_generations() {
     // once, there, and it stays where the generations turn again.
     let again = generation + 1;
     link.shared
-        .state
-        .lock()
+        .state()
         .pins
         .sent(again, (71, 2), Instant::now());
     let (kept, pins) = pinned(&link, PAGED);

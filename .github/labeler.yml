@@ -44,14 +44,6 @@ tokenizer:
   - changed-files:
       - any-glob-to-any-file: 'crates/tokenizer/**/*'
 
-tool-parser:
-  - changed-files:
-      - any-glob-to-any-file: 'crates/tool_parser/**/*'
-
-reasoning-parser:
-  - changed-files:
-      - any-glob-to-any-file: 'crates/reasoning_parser/**/*'
-
 response-template:
   - changed-files:
       - any-glob-to-any-file: 'crates/response_template/**/*'

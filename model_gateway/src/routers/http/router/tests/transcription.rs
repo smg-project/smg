@@ -180,7 +180,7 @@ impl Bed {
         // The router is built as the gateway builds it, by its own
         // constructor over a context: a field the router gains is filled
         // there, and this file names none of them.
-        let context = app_context_for_tests(config, worker_registry, None);
+        let context = app_context_for_tests(config, worker_registry);
         let router = Router::new(&context)
             .await
             .expect("the router builds over a test context");

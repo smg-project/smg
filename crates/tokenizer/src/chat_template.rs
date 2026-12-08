@@ -1280,9 +1280,19 @@ impl JsonSeparators {
             key: Cow::Borrowed(b": "),
         }
     }
+
+    /// The compact pair `(',', ':')`, for a prompt encoder whose reference
+    /// passes it to `json.dumps`.
+    pub(crate) fn compact() -> Self {
+        Self {
+            item: Cow::Borrowed(b","),
+            key: Cow::Borrowed(b":"),
+        }
+    }
 }
 
-/// Formatter matching Python's `json.dumps` separator and ASCII escaping rules.
+/// Formatter matching Python's `json.dumps` separator, ASCII escaping and
+/// float spelling rules.
 #[derive(Debug, Clone)]
 struct PythonJsonFormatter<'a> {
     current_indent: usize,
@@ -1378,6 +1388,19 @@ impl Formatter for PythonJsonFormatter<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A float as `json.dumps` writes it, by Python's `repr`
+    /// (`write_python_float`): `1e-05` and `1e-06` where serde_json writes
+    /// `0.00001` and `1e-6`. serde_json hands a formatter finite floats alone.
+    fn write_f64<W>(&mut self, writer: &mut W, value: f64) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        let mut text = String::new();
+        // Writing into a String cannot fail.
+        let _ = write_python_float(&mut text, value);
+        writer.write_all(text.as_bytes())
     }
 
     fn begin_array<W>(&mut self, writer: &mut W) -> io::Result<()>
@@ -3335,10 +3358,11 @@ fn write_python_repr(out: &mut dyn std::fmt::Write, value: &Value) -> std::fmt::
     }
 }
 
-/// `repr(float)`: the shortest digits that read back to the number, written
-/// positionally when the decimal point falls within 1e-4 .. 1e16 and in
-/// exponent form with a sign and at least two exponent digits beyond
-/// (`1e+16`, `1e-05`), `.0` on a whole number, `nan`, `inf` and `-inf`.
+/// `repr(float)`: the shortest digits that read back to the number, a tie
+/// between two of them rounded to the even digit, written positionally when
+/// the decimal point falls within 1e-4 .. 1e16 and in exponent form with a
+/// sign and at least two exponent digits beyond (`1e+16`, `1e-05`), `.0` on
+/// a whole number, `nan`, `inf` and `-inf`.
 fn write_python_float(out: &mut dyn std::fmt::Write, number: f64) -> std::fmt::Result {
     if number.is_nan() {
         return out.write_str("nan");
@@ -3349,18 +3373,29 @@ fn write_python_float(out: &mut dyn std::fmt::Write, number: f64) -> std::fmt::R
     if number.is_sign_negative() {
         out.write_str("-")?;
     }
-    // Rust's `{:e}` is the shortest round-trip form: `d.ddde[-]x`.
-    let scientific = format!("{:e}", number.abs());
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    if number == 0.0 {
+        return out.write_str("0.0");
+    }
+    // serde_json takes the digits as Python does: the shortest that read
+    // back, a tie rounded to the even digit (1658206780088562.25 is
+    // `1658206780088562.2`, where Rust's `{:e}` rounds it up to `.3`). Its
+    // layout is not Python's (`0.00001`, `1e-6`), so the digits and the
+    // decimal point are read off its text.
+    let text = serde_json::to_string(&number.abs()).unwrap_or_default();
+    let (mantissa, power) = text.split_once('e').unwrap_or((&text, "0"));
+    let power: i32 = power.parse().unwrap_or(0);
+    let (integer, _) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let figures: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let significant = figures.trim_start_matches('0');
+    let digits = significant.trim_end_matches('0');
     // The digits before the decimal point (Python's `decpt`).
-    let point = exponent + 1;
+    let point = power + integer.len() as i32 - (figures.len() - significant.len()) as i32;
     if !(-3..=16).contains(&point) {
         out.write_str(&digits[..1])?;
         if digits.len() > 1 {
             write!(out, ".{}", &digits[1..])?;
         }
+        let exponent = point - 1;
         let sign = if exponent < 0 { '-' } else { '+' };
         return write!(out, "e{sign}{:02}", exponent.abs());
     }
@@ -4314,7 +4349,8 @@ impl RenderedLength {
 }
 
 /// The messages with every string `content` of a non-tool message replaced by
-/// a one-item text part list, or `None` when no message has one.
+/// a one-item text part list and every tool result of text parts alone
+/// joined into one text, or `None` when no message has either.
 pub(crate) fn string_content_as_text_parts(
     messages: &[serde_json::Value],
 ) -> Option<Vec<serde_json::Value>> {
@@ -4326,19 +4362,29 @@ pub(crate) fn string_content_as_text_parts(
     Some(wrapped)
 }
 
-/// Whether the OpenAI-format render wraps `message`'s content: a string, on
-/// any message but a tool result (the engine joins a result's parts back
-/// into one string, so a string it stays).
+/// Whether the OpenAI-format render rewrites `message`'s content: a string on
+/// any message but a tool result, and a tool result of text parts alone (the
+/// engine joins a result's text parts back into one string, so a string it
+/// stays and such a list becomes one).
 fn needs_text_part_wrap(message: &serde_json::Value) -> bool {
-    message
-        .get("content")
-        .is_some_and(serde_json::Value::is_string)
-        && message.get("role").and_then(serde_json::Value::as_str) != Some("tool")
+    let tool = message.get("role").and_then(serde_json::Value::as_str) == Some("tool");
+    match message.get("content") {
+        Some(serde_json::Value::String(_)) => !tool,
+        Some(serde_json::Value::Array(parts)) => tool && parts.iter().all(is_text_part),
+        _ => false,
+    }
+}
+
+/// Whether a content part is a text part with its text.
+fn is_text_part(part: &serde_json::Value) -> bool {
+    part.get("type").and_then(serde_json::Value::as_str) == Some("text")
+        && part.get("text").is_some_and(serde_json::Value::is_string)
 }
 
 /// [`string_content_as_text_parts`] on messages the caller owns: every
 /// string `content` of a non-tool message becomes a one-item text part list
-/// where it stands, and no message is copied.
+/// and every tool result of text parts alone one text, its parts joined by a
+/// newline, where it stands; no message is copied.
 pub(crate) fn wrap_string_content_in_place(messages: &mut [serde_json::Value]) {
     for message in messages.iter_mut() {
         if !needs_text_part_wrap(message) {
@@ -4347,8 +4393,16 @@ pub(crate) fn wrap_string_content_in_place(messages: &mut [serde_json::Value]) {
         let Some(content) = message.get_mut("content") else {
             continue;
         };
-        let text = content.take();
-        *content = serde_json::json!([{ "type": "text", "text": text }]);
+        *content = match content.take() {
+            serde_json::Value::Array(parts) => serde_json::Value::String(
+                parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            text => serde_json::json!([{ "type": "text", "text": text }]),
+        };
     }
 }
 
@@ -4940,9 +4994,10 @@ impl ChatTemplateState {
         // Render the same way, so that a template whose two branches differ (a
         // separator after every part, a truthiness check on the content)
         // produces the engine's prompt for string content too. A tool result
-        // stays a string: the engine joins its text parts back into one.
+        // stays a string, and one of text parts alone becomes one: the engine
+        // joins a result's text parts back into one, a newline between them.
         // Messages the caller handed over are wrapped where they stand;
-        // borrowed ones are copied first, and only when one has a string.
+        // borrowed ones are copied first, and only when one needs the rewrite.
         if self.content_format == ChatTemplateContentFormat::OpenAI
             && messages.iter().any(needs_text_part_wrap)
         {

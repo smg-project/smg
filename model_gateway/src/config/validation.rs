@@ -15,7 +15,10 @@ use smg_worker::{
 use tokio::sync::Semaphore;
 
 use super::*;
-use crate::{middleware::scheduler, policies::cost as selection_cost, tenant::MAX_TENANT_ID_LEN};
+use crate::{
+    middleware::scheduler, policies::cost as selection_cost,
+    routers::grpc::regular::symphony::check_names, tenant::MAX_TENANT_ID_LEN,
+};
 
 /// The credential header names `routing_key_override.headers` may not carry
 /// (see [`ConfigValidator::validate_routing_key_headers`]). The Grand
@@ -519,6 +522,13 @@ impl ConfigValidator {
         Self::validate_tenant_api_keys(config)?;
         Self::validate_memory_history(config)?;
         Self::validate_model_aliases(config)?;
+        check_names(
+            config.tool_call_parser.as_deref(),
+            config.reasoning_parser.as_deref(),
+        )
+        .map_err(|error| ConfigError::ValidationFailed {
+            reason: error.to_string(),
+        })?;
         Self::validate_rl(config)?;
         Self::validate_prefill_admission(config)?;
         Self::validate_priority_scheduler(config)?;
@@ -2037,8 +2047,9 @@ impl ConfigValidator {
     /// the list it follows with its own engine, so the address needs Grand
     /// Central on, in a mode that places by a routing policy. The
     /// controller supplies the workers, so the address stands beside no
-    /// worker URL and no discovery provider. The crate's client builds on
-    /// Linux and macOS, so the address is refused on any other target. The
+    /// worker URL and no discovery provider. The cases of a gateway under a
+    /// controller serve one, and the controller builds on Linux and macOS
+    /// alone, so the address is refused elsewhere. The
     /// root of the dial (`--grand-central-ca-cert-path`) proves that
     /// controller's certificate, so it is refused where no address is
     /// given. The validator holds a configuration to them, and so can a

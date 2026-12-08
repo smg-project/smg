@@ -77,16 +77,16 @@ use tracing::{debug, warn};
 use super::super::{
     spec_store::{SpecStore, StoreRefused},
     wire,
-    worker_wire::{self, Refused as Unfollowed},
+    workers::worker_wire::{self, Refused as Unfollowed},
 };
 pub(crate) use crate::document::operator::{
-    ApplyOutcome, Format, SpecRejected, MAX_DOCUMENT_BYTES,
+    spec_file::Leading, ApplyOutcome, Format, SpecRejected,
 };
 use crate::{
     document::{
         operator::{
-            above, audit, over_bound, Checked, DocumentManager, DryRun, EnforceOutcome,
-            EnforceRefused, Entered, FollowerTurn, Held, Line, SerialTurn,
+            above, audit, over_bound, spec_file::Door, Checked, DocumentManager, DryRun,
+            EnforceOutcome, EnforceRefused, Entered, FollowerTurn, Held, Line, SerialTurn,
         },
         spec::{AppliedSpec, Digest, OverloadSwitch, PolicySpec, SpecError},
     },
@@ -95,16 +95,6 @@ use crate::{
     store::{MemoryStore, Position},
     worker_host::{Members, Objects},
 };
-
-/// The lead a source read its bytes under ([`Generations::lead`]): its
-/// entry is admitted under that lead, and under no other.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Leading {
-    /// A replica alone over its lease: its source writes always.
-    Alone,
-    /// A replica under a shared lease, whose fence showed this term.
-    Term(u64),
-}
 
 /// The lead a replica writes under now, by the fence its door was built
 /// under: alone where it was built under none, else the term the fence
@@ -827,7 +817,7 @@ impl Generations {
     /// The take is counted, and the file's watch reads the file behind it
     /// as a start does, though it never moved, while the file's document
     /// has not stood on this replica since the file took it
-    /// ([`SpecFile`](super::spec_file::SpecFile),
+    /// ([`SpecFile`](crate::document::operator::spec_file::SpecFile),
     /// [`Generations::source_stood`]): a leader runs what its file says,
     /// and a mount that lags brings nothing older back. The standing
     /// document again is no change, another one is the next generation.
@@ -1131,6 +1121,51 @@ impl Generations {
             audit,
         };
         Ok(following(turn, Some((next, kept))))
+    }
+}
+
+/// The door of a controller's spec file: each word of the file's watch is
+/// this door's own, by the same name.
+impl Door for Generations {
+    fn lead(&self) -> Option<Leading> {
+        Self::lead(self)
+    }
+
+    fn deferred_now(&self) {
+        Self::deferred_now(self);
+    }
+
+    fn takes(&self) -> u64 {
+        Self::takes(self)
+    }
+
+    fn source_stood(&self) -> bool {
+        Self::source_stood(self)
+    }
+
+    fn shown(&self, document: Option<&[u8]>, format: Format) {
+        Self::shown(self, document, format);
+    }
+
+    fn start_with(&self, document: Vec<u8>, format: Format) -> Result<(), SpecRejected> {
+        Self::start_with(self, document, format)
+    }
+
+    fn apply_under(
+        &self,
+        lead: Option<Leading>,
+        document: Vec<u8>,
+        format: Format,
+    ) -> Result<ApplyOutcome, SpecRejected> {
+        Self::apply_under(self, lead, document, format)
+    }
+
+    fn reject(&self, rejected: SpecRejected) -> SpecRejected {
+        DocumentManager::reject(self, rejected)
+    }
+
+    fn nap(&self, most: Duration) -> Duration {
+        Self::nap(self, most)
     }
 }
 

@@ -1,4 +1,4 @@
-//! The election wired into the run loop (design 5.3): where the lease lives,
+//! The election wired into the run loop (design 10.1): where the lease lives,
 //! the identity this replica holds it under, the thread that steps the
 //! elector, the standing the `Leader` call answers from on a replica that
 //! does not lead, and the reader of who leads ([`Leadership`]).
@@ -149,7 +149,7 @@ impl fmt::Display for LeasePlace {
     }
 }
 
-/// The election's configuration (design 5.3). The default is one replica
+/// The election's configuration (design 10.1). The default is one replica
 /// that leads itself over a lease in its own process.
 ///
 /// The record gains fields: code outside this crate starts from the default
@@ -172,7 +172,7 @@ pub struct ElectionConfig {
     pub advertise: Option<String>,
 }
 
-/// The holder identity (design 5.3): `controller-id@host:port`, dialable
+/// The holder identity (design 10.1): `controller-id@host:port`, dialable
 /// without a Service and unique per instance; the id alone when no address
 /// is known.
 pub(crate) fn identity(controller_id: &str, address: Option<&str>) -> String {

@@ -4,7 +4,8 @@
 //! listed chosen, and leaves with its prefill while it stands so. A decode
 //! call's answer takes its place, and the call asked again takes that issue
 //! back. A hello counts the sides one by one, and a keyed side's dispatch
-//! pins that side's own key.
+//! pins that side's own key. The wait that a pair's host took ends with
+//! the pair's last side.
 
 use super::*;
 use crate::service::proto::Pair;
@@ -117,7 +118,7 @@ const DECODE: (Side, u64) = (Side::Decode, 10);
 /// The entries of `count` pairs laid in the link's table as their askers'
 /// answers lay them: each a prefill and a decode issued beside it.
 fn held_pairs(link: &Link, count: u64) {
-    let mut state = link.shared.state.lock();
+    let mut state = link.shared.state();
     for lease in 1..=count {
         let request = Id::of(&lease.to_be_bytes());
         let (lease, own, decode) =
@@ -250,6 +251,40 @@ async fn a_sides_end_that_waits_in_the_line_leaves_the_side_listed_for_the_next_
     assert_eq!(said(&link, PAGED), (1, vec![went(7, 1, DECODE, 80)]));
 }
 
+/// A pair's host takes one wait, and its mark stands while either side of
+/// the pair does: behind the end of one side a frame's reader still takes
+/// it. The mark ends with the pair's last side, whichever ends last, with
+/// a release that names no side, and with a prefill whose decode still
+/// stood chosen. The end of one side that waits in the line ends the
+/// pair's wait too.
+#[tokio::test]
+async fn a_pairs_wait_ends_with_its_last_side() {
+    let mut peer = Peer::speaking(8, PAGED);
+    let link = peer.link.clone();
+    for (id, lease) in (1..).zip(7..=12) {
+        took(&mut peer, id, pair(lease, &[70], &[80], true)).await;
+    }
+    let (prefill, decode) = (Side::Prefill, Side::Decode);
+    let one = [ended_of(7, prefill)];
+    assert!(taken_behind(&link, 7, &one), "its decode stands");
+    let one = [ended_of(8, decode)];
+    assert!(taken_behind(&link, 8, &one), "its prefill stands");
+    let both = [ended_of(9, prefill), ended_of(9, decode)];
+    assert!(!taken_behind(&link, 9, &both));
+    let both = [ended_of(10, decode), ended_of(10, prefill)];
+    assert!(!taken_behind(&link, 10, &both));
+    let whole = release(11, Side::Unspecified, released::Reason::ClientGone);
+    assert!(!taken_behind(&link, 11, &[whole]));
+
+    took(&mut peer, 7, pair(13, &[70], &[80], false)).await;
+    let one = [ended_of(13, prefill)];
+    assert!(!taken_behind(&link, 13, &one), "its decode stood chosen");
+
+    peer.end_session().await;
+    let one = [ended_of(12, prefill)];
+    assert!(!taken_behind(&link, 12, &one), "its end waits in the line");
+}
+
 /// A hello counts a pair's lease as its two sides, and the bound of a
 /// hello's leases is tested on that count: at the bound every side is
 /// listed, and one pair past it none.
@@ -287,7 +322,7 @@ fn a_decode_never_dispatched_stays_while_its_prefill_is_listed() {
             .collect::<Vec<_>>()
     };
     {
-        let mut state = link.shared.state.lock();
+        let mut state = link.shared.state();
         for lease in 1..=3 {
             state.decodes.get_mut(&lease).expect("the decode").side.made = lapsed;
         }
@@ -301,7 +336,7 @@ fn a_decode_never_dispatched_stays_while_its_prefill_is_listed() {
     }
     let stays = [(1, Side::Prefill), (1, Side::Decode)];
     assert_eq!(sides(&link), [&stays[..], &[(3, Side::Decode)]].concat());
-    let mut state = link.shared.state.lock();
+    let mut state = link.shared.state();
     state.decodes.get_mut(&3).expect("the decode").side.made = lapsed;
     drop(state);
     assert_eq!(sides(&link), stays);
@@ -321,7 +356,7 @@ async fn a_decode_still_chosen_leaves_the_table_with_its_prefill() {
     let link = peer.link.clone();
     // The sides the table holds. No hello is made here: nothing is pruned.
     let held = |link: &Link| {
-        let state = link.shared.state.lock();
+        let state = link.shared.state();
         (state.leases.len(), state.decodes.len())
     };
     took(&mut peer, 1, pair(7, &[70], &[80], false)).await;
@@ -355,7 +390,7 @@ async fn a_decode_still_chosen_leaves_the_table_with_its_prefill() {
     let old = Instant::now().checked_sub(Duration::from_secs(1));
     let old = old.expect("a clock past a second");
     {
-        let mut state = link.shared.state.lock();
+        let mut state = link.shared.state();
         for lease in [10, 11] {
             state.decodes.get_mut(&lease).expect("the decode").side.made = old;
         }
@@ -365,7 +400,7 @@ async fn a_decode_still_chosen_leaves_the_table_with_its_prefill() {
     }
     assert_eq!(held(&link), (0, 2), "an issued side and a sent one stay");
     // The side that waits counts its span from here: the sent one's date stands.
-    let made = |lease: u64| link.shared.state.lock().decodes[&lease].side.made;
+    let made = |lease: u64| link.shared.state().decodes[&lease].side.made;
     assert_ne!(made(10), old);
     assert_eq!(made(11), old);
     for lease in [10, 11] {

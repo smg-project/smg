@@ -34,10 +34,11 @@ use crate::{
         create_mcp_workflow_data, create_tokenizer_workflow_data,
         create_wasm_registration_workflow_data, create_wasm_removal_workflow_data,
         create_worker_removal_workflow, create_worker_removal_workflow_data,
-        create_worker_update_workflow_data, create_worker_workflow_data,
-        note_tokenizer_load_outcome, note_tokenizer_removed, registered_entries, registered_in,
-        McpServerConfigRequest, TokenizerConfigRequest, TokenizerRemovalRequest,
-        WasmModuleConfigRequest, WasmModuleRemovalRequest, WorkerRegistrationMode, WorkflowEngines,
+        create_worker_update_workflow, create_worker_update_workflow_data,
+        create_worker_workflow_data, note_tokenizer_load_outcome, note_tokenizer_removed,
+        registered_entries, registered_in, McpServerConfigRequest, TokenizerConfigRequest,
+        TokenizerRemovalRequest, WasmModuleConfigRequest, WasmModuleRemovalRequest,
+        WorkerRegistrationMode, WorkflowEngines,
     },
 };
 
@@ -472,6 +473,13 @@ fn removal_wait() -> Duration {
     run_bound(&create_worker_removal_workflow())
 }
 
+/// How long a worker update or label refresh job waits for its run. A job
+/// that gave up earlier would report a failure while its run went on to
+/// update the worker.
+fn update_wait() -> Duration {
+    run_bound(&create_worker_update_workflow())
+}
+
 /// The longest a run of `workflow` spends in its steps: each step's bound
 /// times its attempts, added up. A step counts at least once: the engine
 /// runs it once even under a policy of no attempts. The backoff between
@@ -629,20 +637,35 @@ impl JobHost for AppContext {
                     // its end is read as any other. The job writes the
                     // engine's words for the wait that ended.
                     Err(_) => {
-                        let waited_out = format!(
-                            "Workflow timeout after {}s for {label}",
-                            timeout_duration.as_secs()
-                        );
-                        engine.cancel_workflow(instance_id).await.map_err(|e| {
-                            format!("{waited_out}; its run could not be cancelled: {e:?}")
-                        })?;
-                        let state = engine
-                            .wait_for_terminal_state(instance_id, &label, timeout_duration)
+                        // The wait reads its run up to two seconds apart, and
+                        // a cancel writes over any status: a run that
+                        // completed after the last read keeps its end.
+                        let completed = engine
+                            .get_status(instance_id)
                             .await
-                            .map_err(|e| {
-                                format!("{waited_out}; its cancelled run did not end: {e}")
+                            .is_ok_and(|state| state.status == WorkflowStatus::Completed);
+                        if completed {
+                            let state = engine
+                                .wait_for_terminal_state(instance_id, &label, timeout_duration)
+                                .await?;
+                            let outcome = wfaas::completion_outcome(&state, &label);
+                            (state, outcome)
+                        } else {
+                            let waited_out = format!(
+                                "Workflow timeout after {}s for {label}",
+                                timeout_duration.as_secs()
+                            );
+                            engine.cancel_workflow(instance_id).await.map_err(|e| {
+                                format!("{waited_out}; its run could not be cancelled: {e:?}")
                             })?;
-                        (state, Err(format!("{waited_out}; its run was cancelled")))
+                            let state = engine
+                                .wait_for_terminal_state(instance_id, &label, timeout_duration)
+                                .await
+                                .map_err(|e| {
+                                    format!("{waited_out}; its cancelled run did not end: {e}")
+                                })?;
+                            (state, Err(format!("{waited_out}; its run was cancelled")))
+                        }
                     }
                 };
                 // A POST's registration that put its worker in the registry
@@ -717,7 +740,7 @@ impl JobHost for AppContext {
                     "worker update",
                     &Job::workflow_label(url),
                     workflow_data,
-                    Duration::from_secs(30),
+                    update_wait(),
                 )
                 .await
             }
@@ -744,7 +767,7 @@ impl JobHost for AppContext {
                     "worker label refresh",
                     &Job::workflow_label(url),
                     workflow_data,
-                    Duration::from_secs(30),
+                    update_wait(),
                 )
                 .await
             }

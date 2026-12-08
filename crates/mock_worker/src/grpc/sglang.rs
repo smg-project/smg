@@ -90,7 +90,12 @@ fn batch_identity(batch: &sg::MultimodalInputs) -> u64 {
 /// ([`batch_identity`]), and each
 /// reference in it as the fold of its modality and URL, in the batch's order
 /// ([`media_id`]): a reference can carry a credential, and a record file
-/// keeps what this returns. This wire carries no seed.
+/// keeps what this returns. This wire carries no seed. The reasoning switch
+/// (`require_reasoning`), by which the engine counts reasoning tokens and
+/// holds a grammar back until the reasoning ends, is part of it only where
+/// the request sets it beside a constraint, as the vLLM wire keys a
+/// constraint started at the first token: a replay serves no reasoning
+/// count, so a request with no constraint keeps its key either way.
 pub(super) fn asked(request: &sg::GenerateRequest) -> serde_json::Value {
     use sg::sampling_params::Constraint;
     let media: Vec<String> = request
@@ -143,7 +148,7 @@ pub(super) fn asked(request: &sg::GenerateRequest) -> serde_json::Value {
             .collect(),
         score_ids: &request.token_ids_logprob,
     };
-    shaping.join(serde_json::json!({
+    let mut asked = shaping.join(serde_json::json!({
         "stream": request.stream,
         "max_new_tokens": params.max_new_tokens,
         "n": params.n,
@@ -162,7 +167,13 @@ pub(super) fn asked(request: &sg::GenerateRequest) -> serde_json::Value {
             Constraint::EbnfGrammar(v) => constraint("ebnf_grammar", v.as_str()),
             Constraint::StructuralTag(v) => constraint("structural_tag", v.as_str()),
         }),
-    }))
+    }));
+    if let Some(fields) = asked.as_object_mut() {
+        if request.require_reasoning && params.constraint.is_some() {
+            fields.insert("require_reasoning".to_string(), serde_json::json!(true));
+        }
+    }
+    asked
 }
 
 pub(super) type Server = SglangSchedulerServer<MockScheduler>;
@@ -367,6 +378,7 @@ impl SglangScheduler for MockScheduler {
                 "mock-worker: an encode worker on this wire takes Encode, not Generate",
             ));
         }
+        let traceparent = super::trace_context(request.metadata());
         let req = request.into_inner();
         // The control is read ahead of the media batches, as the engine
         // reads it: a request both refuse draws the refusal of its control.
@@ -440,6 +452,7 @@ impl SglangScheduler for MockScheduler {
                 encode_items,
                 media: Box::new(media),
                 asked,
+                traceparent,
             })
             .await?;
         let request_id = req.request_id;
@@ -1275,6 +1288,28 @@ mod tests {
                 "score_ids": [42, 5],
             })])
         );
+    }
+
+    /// A scripted call keeps the `traceparent` its metadata carries.
+    #[tokio::test]
+    async fn a_scripted_call_keeps_its_trace_context() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_482);
+        script::enqueue(
+            &service.name,
+            vec![Answer::parse(&json!({"output_ids": [11]})).expect("an answer")],
+        )
+        .expect("a registered worker");
+        let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let mut call = Request::new(request("sg-trace", &[7, 8], false));
+        call.metadata_mut()
+            .insert("traceparent", traceparent.parse().expect("an ASCII value"));
+        let mut stream = service.generate(call).await.expect("accepted").into_inner();
+        while let Some(item) = stream.next().await {
+            item.expect("a frame");
+        }
+        let asked = script::asked(&service.name).expect("a registered worker");
+        assert_eq!(asked.len(), 1, "one scripted call");
+        assert_eq!(asked[0]["traceparent"], traceparent, "SGLang");
     }
 
     /// A prefill-only scoring request (no new tokens, `token_ids_logprob` set)
@@ -2272,6 +2307,35 @@ mod tests {
         // answer.
         assert_eq!(float, asked_pixels(&["image"], &[0, 0, 128, 63]));
         assert_ne!(float, asked_pixels(&["video"], &[0, 0, 128, 63]));
+    }
+
+    /// The reasoning switch is part of what a request asks beside a
+    /// constraint: there it keys apart from the request that leaves it off,
+    /// and that request does not state it, as a line recorded before it was
+    /// read does not; with no constraint the switch leaves the key alone.
+    #[test]
+    fn the_reasoning_switch_keys_apart() {
+        let reasoning = |mut req: sg::GenerateRequest| {
+            req.require_reasoning = true;
+            req
+        };
+        let mut plain = request("r", &[1, 2, 3], false);
+        if let Some(params) = plain.sampling_params.as_mut() {
+            params.constraint = Some(sg::sampling_params::Constraint::Regex("a+".into()));
+        }
+        assert_ne!(
+            asked(&reasoning(plain.clone())),
+            asked(&plain),
+            "the reasoning switch keys apart"
+        );
+        let off = asked(&plain);
+        assert!(off.get("require_reasoning").is_none(), "{off}");
+        let free = request("r", &[1, 2, 3], false);
+        assert_eq!(
+            asked(&reasoning(free.clone())),
+            asked(&free),
+            "with no constraint the switch keys as one"
+        );
     }
 
     /// A prepared control as a gateway writes it for the pair of `id`: one

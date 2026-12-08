@@ -58,8 +58,8 @@ use crate::{
             },
             service::{Service, Shared},
             session::GRACE_PERIOD,
-            watch_workers::tests::Woken,
             wire::{Checked, Decided, MAX_FRAME},
+            workers::watch_workers::tests::Woken,
         },
         elector::{Elector, TickOutcome},
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form},
@@ -73,6 +73,7 @@ use crate::{
 mod leases;
 mod tickets;
 mod wakes;
+mod would_refuse;
 
 const ID: &str = "controller-0";
 const ADDRESS: &str = "10.0.0.7:30100";

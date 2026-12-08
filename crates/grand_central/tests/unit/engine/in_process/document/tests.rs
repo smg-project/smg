@@ -4,7 +4,7 @@
 //! the engine's task.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     panic::{catch_unwind, AssertUnwindSafe},
     rc::Rc,
     sync::{
@@ -47,6 +47,8 @@ use crate::{
         DecisionGuard, Lease, Placement, PlacementSide, ReleaseReason, Side,
     },
 };
+
+mod start_warning;
 
 impl InProcess {
     /// The engine with the document in force, for a case that asks a
@@ -1861,4 +1863,30 @@ fn a_public_value_that_holds_a_document_is_send_and_sync() {
     sent::<Placement<'static>>();
     sent::<PlacementSide>();
     sent::<DecisionGuard<&'static InProcess>>();
+}
+
+thread_local! {
+    /// What a case runs behind an apply's store of its document, once. A
+    /// thread that kept no document reads the new one of the engine's
+    /// cell there, while the call that put it in force still runs.
+    static BEHIND_THE_STORE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// Runs the case's step, where one is set, and takes it away.
+///
+/// [`InProcess::apply`] calls it under the test gate, behind the store of
+/// its document. A case reaches that instant by this call alone. A hook
+/// that every build kept would cost each apply a load and a branch.
+pub(super) fn run_behind_the_store() {
+    if let Some(step) = BEHIND_THE_STORE.with(RefCell::take) {
+        step();
+    }
+}
+
+/// Runs `step` behind the store of the next document that this thread
+/// puts in force, once. The cases of the asking call set one, so it stands
+/// under their feature.
+#[cfg(feature = "follower")]
+pub(in crate::engine::in_process) fn behind_the_store(step: impl FnOnce() + 'static) {
+    BEHIND_THE_STORE.with(|behind| *behind.borrow_mut() = Some(Box::new(step)));
 }

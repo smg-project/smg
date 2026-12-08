@@ -417,6 +417,8 @@ fn decision(d: &Decision, l: &Lease, exposure: &Exposure) -> proto::Decision {
         leases: vec![lease(l, exposure)],
         outcome: Some(outcome),
         trace: Some(t.wire()),
+        // A controller's answer states it: the lifecycle shows none.
+        would_refuse: proto::LimitAmount::Unspecified as i32,
     }
 }
 

@@ -1,4 +1,4 @@
-//! `WatchWorkers` end to end (design 5.2): this package's binary as a
+//! `WatchWorkers` end to end (design 10.1): this package's binary as a
 //! process, two replicas over one lease file. A watcher on the leader's
 //! gateway listener learns the fleet an operator registers through the
 //! control listener: a snapshot at one place of the log, then every event

@@ -21,7 +21,7 @@ fn beside(document: PolicySpec, limits: Option<Value>) -> PolicySpec {
     free.matcher.model = "free".into();
     free.admission = None;
     if let Some(limits) = limits {
-        let written = json!({ "enabled": true, "rate_limits": limits });
+        let written = json!({ "rate_limits": limits });
         let counted: Admission = serde_json::from_value(written).expect("a well-formed admission");
         document.admissions.insert("counted".to_owned(), counted);
         free.admission = Some(BindingAdmission::Named("counted".to_owned()));
@@ -72,7 +72,10 @@ fn a_limit_of_requests_keeps_its_pick_and_its_draw_beside_a_limit_of_tokens() {
         assert!(in_force.settles, "{stage}");
         assert_eq!(in_force.single_first, first, "{stage}");
         let picks = first == SingleFirst::Place;
-        let ahead = (in_force.picks_charged, in_force.draws_charged);
+        let ahead = (
+            in_force.first_ask.picks_charged,
+            in_force.first_ask.draws_charged,
+        );
         assert_eq!(ahead, (picks, !picks), "{stage}");
         let list = pool(2);
         let members = PublishedList::new(Arc::clone(&list));
@@ -198,9 +201,9 @@ fn a_labelled_place_keeps_its_charged_pick_beside_a_limit_of_tokens() {
         "profiles":{"gold":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
         "admissions":{
-          "counted":{"enabled":true,
+          "counted":{
             "rate_limits":[{"by":"admission","requests_per_minute":600}]},
-          "batch":{"enabled":true,
+          "batch":{
             "rate_limits":[{"by":"admission","tokens_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"free","labels":["tier=gold"]},"profile":"gold",
@@ -213,7 +216,7 @@ fn a_labelled_place_keeps_its_charged_pick_beside_a_limit_of_tokens() {
     let engine = hosted_as(applied.expect("the document validates"));
     let in_force = engine.in_force();
     assert!(in_force.settles);
-    assert!(in_force.picks_labelled && in_force.charges_labelled);
+    assert!(in_force.picks_labelled && in_force.first_ask.charges_labelled);
     let list: Arc<[Arc<dyn Worker>]> =
         Arc::new([carrying(0, &[]), carrying(1, &[("tier", "gold")])]);
     let members = PublishedList::new(Arc::clone(&list));
@@ -257,7 +260,10 @@ fn a_draw_is_asked_first_where_a_place_of_the_spec_takes_one() {
     let in_force = engine.in_force();
     assert!(in_force.settles && in_force.spec.engine().singles_drawn());
     assert_eq!(in_force.single_first, SingleFirst::Drawn);
-    assert!(!in_force.draws_charged, "no draw of the spec is charged");
+    assert!(
+        !in_force.first_ask.draws_charged,
+        "no draw of the spec is charged"
+    );
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let lists = WorkerLists::Single(members.lent());
@@ -290,7 +296,7 @@ fn a_request_made_under_a_limit_of_tokens_is_asked_no_labelled_pick() {
         "profiles":{"gold":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
         "admissions":{
-          "batch":{"enabled":true,
+          "batch":{
             "rate_limits":[{"by":"admission","tokens_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"free","labels":["tier=gold"]},"profile":"gold"},

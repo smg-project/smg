@@ -584,7 +584,7 @@ fn text_the_scanner_cuts_before_a_marker_keeps_its_borrow_of_the_delta() {
 /// syntax owns as the value grows (the first argument delta takes the room of a usual object, so
 /// the next two do not grow the copy), the close's events; the text cut before the opener and
 /// the source of the call's end are borrowed.
-const PIN_CALL_BOUNDARY_CALLS: [usize; 5] = [3, 5, 5, 0, 2];
+const PIN_CALL_BOUNDARY_CALLS: [usize; 5] = [3, 4, 4, 0, 2];
 
 /// A call opened at the end of a text delta, fed its arguments in three deltas and closed:
 /// what each delta allocates is the call's own (its id, its name, the fragments the syntax

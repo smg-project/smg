@@ -7472,23 +7472,47 @@ pub(crate) mod tests {
     fn kv_transfer_params_json_complete_accessor_filters_empty() {
         use crate::routers::grpc::proto_wrapper::ProtoGenerateComplete;
 
-        let complete = ProtoGenerateComplete::Vllm(Box::new(vllm::GenerateComplete {
+        let mut complete = ProtoGenerateComplete::Vllm(Box::new(vllm::GenerateComplete {
             kv_transfer_params_json: Some(r#"{"do_remote_prefill":true}"#.to_string()),
             ..Default::default()
         }));
         assert_eq!(
-            complete.kv_transfer_params_json(),
+            complete.take_kv_transfer_params_json().as_deref(),
             Some(r#"{"do_remote_prefill":true}"#)
         );
+        assert_eq!(complete.take_kv_transfer_params_json(), None);
 
-        let empty = ProtoGenerateComplete::Vllm(Box::new(vllm::GenerateComplete {
+        let mut empty = ProtoGenerateComplete::Vllm(Box::new(vllm::GenerateComplete {
             kv_transfer_params_json: Some(String::new()),
             ..Default::default()
         }));
-        assert_eq!(empty.kv_transfer_params_json(), None);
+        assert_eq!(empty.take_kv_transfer_params_json(), None);
 
-        let unset = ProtoGenerateComplete::Vllm(Box::default());
-        assert_eq!(unset.kv_transfer_params_json(), None);
+        let mut unset = ProtoGenerateComplete::Vllm(Box::default());
+        assert_eq!(unset.take_kv_transfer_params_json(), None);
+    }
+
+    /// The prefill side's transfer parameters reach the decode side moved,
+    /// not copied: taking them allocates nothing.
+    #[cfg(all(
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
+        not(target_env = "musl")
+    ))]
+    #[test]
+    fn kv_transfer_params_json_is_taken_without_a_copy() {
+        use crate::routers::grpc::{
+            proto_wrapper::ProtoGenerateComplete, testing::bytes_allocated_during,
+        };
+
+        let mut complete = ProtoGenerateComplete::Vllm(Box::new(vllm::GenerateComplete {
+            kv_transfer_params_json: Some("x".repeat(1024)),
+            ..Default::default()
+        }));
+        let mut taken = None;
+        let bytes = bytes_allocated_during(|| taken = complete.take_kv_transfer_params_json());
+        assert_eq!(bytes, 0);
+        assert_eq!(taken.map(|json| json.len()), Some(1024));
     }
 
     /// The regular dispatch books the request on its worker before its call

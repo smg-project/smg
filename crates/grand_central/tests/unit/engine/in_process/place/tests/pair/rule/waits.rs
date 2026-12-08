@@ -63,7 +63,7 @@ enum Stated {
     /// Nothing more.
     Plain,
     /// A hard demand every worker meets: both lists stay whole, and the
-    /// pair's decision is still handed a part.
+    /// pair's decision is handed no part.
     Demand,
     /// An earlier attempt that tried the one prefill.
     Retry,
@@ -217,14 +217,14 @@ fn a_pair_whose_rule_takes_its_full_prefill_and_no_decode_is_shed_under_the_rule
     assert_eq!(answered, (Some(RULED), 2, 2));
 }
 
-/// A hard demand does not keep the wait ahead of the rule. The demand
-/// hands the pair's decision a part of each list, and a shed with no
-/// endpoint of such a request answers its call. The wait is no such shed:
-/// the rule is asked behind it as for any pair, and a rule that refuses
-/// the full prefill sheds the request under its own name. One that takes
-/// both workers leaves the wait, behind a second decision. One that takes
-/// no decode sheds the request with no decision more: a request held to a
-/// part is asked none.
+/// A hard demand does not keep the wait ahead of the rule. A pair's own
+/// request that states a hard demand every worker meets is held to no
+/// part of a list, and waits as a pair that states none. A rule that
+/// refuses the full prefill sheds the request under its own name. One
+/// that takes both workers leaves the wait, behind a second decision. One
+/// that takes no decode sheds the request under its own name behind one
+/// decision more, held to the rule's prefill, as for any pair
+/// ([`a_pair_whose_rule_takes_its_full_prefill_and_no_decode_is_shed_under_the_rule`]).
 ///
 /// The classic router holds a retry's wire and the route's rule in one
 /// filter, asked ahead of the limit (`:3428-3433`, `:3469-3472`).
@@ -234,7 +234,7 @@ fn a_pair_that_states_a_hard_demand_asks_its_rule_ahead_of_the_wait() {
     let demanding = |takes| waiting(takes, Stated::Demand);
     assert_eq!(demanding(Some(Takes::Decode)), (Some(RULED), 1, 1));
     assert_eq!(demanding(Some(Takes::Both)), (waits, 2, 2));
-    assert_eq!(demanding(Some(Takes::Prefill)), (Some(RULED), 1, 2));
+    assert_eq!(demanding(Some(Takes::Prefill)), (Some(RULED), 2, 2));
     assert_eq!(demanding(None), (waits, 1, 0), "no rule");
 }
 

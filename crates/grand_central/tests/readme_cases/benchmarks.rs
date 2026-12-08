@@ -29,7 +29,7 @@ const TARGETS: &str = "| Target | What it times |";
 const GATES: &str = "| Gate | Bench target | Rows it holds | Threshold by row |";
 
 /// The commands the page shows: the case counts them.
-const COMMANDS: usize = 3;
+const COMMANDS: usize = 4;
 
 /// The folder of the repository's gate files, from the crate's folder.
 const GATE_FOLDER: &str = "../../.github/bench-gates";

@@ -76,6 +76,7 @@ macro_rules! over_the_table {
     };
 }
 
+mod encode;
 mod engine_id;
 mod expectations;
 mod lives;
@@ -88,6 +89,7 @@ mod window;
 
 #[cfg(feature = "controller")]
 pub(crate) use self::{
+    encode::check_encode,
     expectations::{check_event_signal, check_expectations},
     ranks::{check_one_row, check_rank_rows},
     references::check_references,

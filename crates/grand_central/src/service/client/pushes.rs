@@ -79,6 +79,12 @@ use crate::{
 /// reads the same pushes and answers each again. A reader that starts
 /// behind a push reads the last one first ([`Link::spec_pushes`]). The
 /// future is `Send` where `put` is.
+///
+/// **The engine's host is under a controller from the first poll.** Such a
+/// host hears no load report: its controller alone hears them. So a load
+/// limit of `engine` that reads a load report counts nothing there. Its
+/// series show no row of it, its log says no turn of it, and it holds no
+/// request that states no ticket.
 pub async fn apply_pushes(
     link: &Link,
     engine: &InProcess,
@@ -86,6 +92,7 @@ pub async fn apply_pushes(
     denied_headers: &[&str],
     mut put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration>,
 ) {
+    engine.asks_a_controller();
     let mut pushes = link.spec_pushes();
     while let Some(push) = pushes.next().await {
         let generation = push.generation;
@@ -180,6 +187,9 @@ impl PushReader {
         denied_headers: Vec<String>,
         put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration> + Send + 'static,
     ) -> Self {
+        // Said here, ahead of the reader's thread: the host's first
+        // request finds the word.
+        engine.asks_a_controller();
         let runtime = Handle::current();
         let (stop, stopped) = oneshot::channel::<()>();
         let (alive, gone) = oneshot::channel::<()>();

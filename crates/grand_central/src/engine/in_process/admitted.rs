@@ -88,9 +88,12 @@
 //! A pair that a controller decides keeps its word the same way: its
 //! entry's judge is the step that keeps it ([`pair_unleased_keeping`]),
 //! behind the byte that says an admission is on, and the good end of the
-//! pair's decode settles the limits. An encode request's ask that a
-//! controller decides takes none of these roads: the limits charge it as
-//! under any other document ([`charge`]), and no end trues it up.
+//! pair's decode settles the limits. An encode request that a controller
+//! decides keeps its word so too. Its entry tests the byte that says a
+//! limit of tokens stands, once, and charges the request by the step that
+//! keeps the word, by its asker's word ([`super::encode`]). The word waits
+//! with the deciding thread, the filing of the pair's lease keeps it, and
+//! the good end of that pair's decode settles the limits.
 //!
 //! **The estimate.** Under a document one of whose limits states the
 //! budget of an input kind, a made single request of a host's own process
@@ -158,11 +161,12 @@ use super::{
     hold,
     made::{first_ask, Made},
     pair::PairLists,
+    request::PlaceRequest,
     tickets::Rooms,
     Asker, InProcess, Loaded, PoolMembers,
 };
 use crate::engine::{
-    decision::{Decision, Shed, ShedReason, Trace, ADMISSION_LIMIT},
+    decision::{Decision, LimitAmount, Shed, ShedReason, Trace, ADMISSION_LIMIT},
     framework::{
         admission::{
             AdmissionCount, AdmissionLoadLimitUse, Admitted, LoadLimits, DECODES, ENCODERS, FIRST,
@@ -223,6 +227,65 @@ pub(super) fn encoders_asked_over(
 }
 
 impl PoolMembers {
+    /// Whether a pool that a load limit counts ever took one of this list's
+    /// workers
+    /// ([`Admitted::lists_one`](crate::engine::framework::admission::Admitted::lists_one)):
+    /// whether a send over the list can move a load limit. Asked under a
+    /// document whose counts of sends serve load limits alone
+    /// ([`FirstAsk::sends_serve_load_limits`](super::first_ask::FirstAsk::sends_serve_load_limits)),
+    /// where a place over a list that answers no owes no send.
+    ///
+    /// The answer is kept on the list. A yes stands for as long as the list
+    /// does, at one load of the list's word: a place that owes its send
+    /// reads no more of the question. A worker that leaves the admissions'
+    /// set leaves its host's next list, and until then the list that names
+    /// it owes a send no load limit reads, as every such place did. A no is
+    /// kept beside the number of the admissions' set it was read under, and
+    /// holds while that number stands ([`Self::listed_since`]).
+    #[inline]
+    pub(super) fn listed(&self, own: Loaded<'_, '_>) -> bool {
+        let word = self.listed.load(Relaxed);
+        word & 1 != 0 || self.listed_since(own, word)
+    }
+
+    /// The word of a list that was never asked ([`Self::listed`]): a no
+    /// under a number that the set of no admission reaches.
+    pub(super) const LISTED_UNASKED: u64 = u64::MAX << 1;
+
+    /// [`Self::listed`] for a list whose kept answer `word` is a no: the
+    /// no stands where the number of the admissions' set is the one it was
+    /// read under, at one load of that number. A list whose number moved,
+    /// and one that was never asked, is read again, out of line
+    /// ([`Self::listed_anew`]). A document with no admission answers yes:
+    /// the place owes its send, as it did.
+    #[inline]
+    fn listed_since(&self, own: Loaded<'_, '_>, word: u64) -> bool {
+        let Some(admitted) = own.document.spec.engine().admitted() else {
+            return true;
+        };
+        let born = admitted.listed_born();
+        word >> 1 != born && self.listed_anew(own, born)
+    }
+
+    /// [`Self::listed`] where the admissions' set moved behind the list's
+    /// kept no, or the list was never asked: the list's ids are asked of
+    /// the set, and the answer is kept, a no under `born`, the number read
+    /// ahead of the set. A set that moves between the two reads is read
+    /// again at the list's next ask: a no never stands under a number later
+    /// than its set's.
+    #[cold]
+    #[inline(never)]
+    fn listed_anew(&self, own: Loaded<'_, '_>, born: u64) -> bool {
+        let spec = &own.document.spec;
+        let Some(admitted) = spec.engine().admitted() else {
+            return true;
+        };
+        let listed = admitted.lists_one(self.records(spec, &own.clock).ids());
+        let word = born << 1 | u64::from(listed);
+        self.listed.store(word, Relaxed);
+        listed
+    }
+
     /// The load limits of the admission that the bindings of `model` at
     /// `phase` name, where it is on, and whether each of those bindings
     /// names it
@@ -298,6 +361,21 @@ impl PoolMembers {
     /// first model's byte.
     pub(super) fn may_gate_encoders(&self) -> bool {
         self.encoders_load_limit.load(Relaxed) != NOT_LOAD_LIMITED
+    }
+
+    /// Whether load limits that read the tokens left to prefill may hold a
+    /// request over this list in the pool `pool`: the list was not asked
+    /// there yet, or the load limits its first ask found read them
+    /// ([`LoadLimits::sized`]). It reads the word that ask kept
+    /// ([`Self::load_limits`]) and asks nothing: no worker is entered. A
+    /// request of another model reads no load limits off the list, so a no
+    /// of the first model's is a no for it too.
+    pub(super) fn may_size(&self, pool: usize) -> bool {
+        let Some((_, word)) = self.load_limits.get(pool).and_then(|kept| kept.get()) else {
+            return true;
+        };
+        word.as_ref()
+            .is_some_and(|(load_limits, _)| load_limits.sized())
     }
 
     /// Keeps, for [`Self::may_gate_encoders`], whether the load limits `found`
@@ -380,10 +458,14 @@ pub(super) fn judge<'m, const N: usize>(
     // Load limits that read the tokens left to prefill size a single
     // request by its estimate, which its decision's naming makes: the
     // hold's road judges it there, under an admission that keeps no booking
-    // too. A request of more lists has no estimate. A binding of the
-    // `single` plan that covers its phase asks it of such load limits all
-    // the same, ahead of its decline, and the step counts it at its whole
-    // prompt.
+    // too. A pair that is sized by its prefills' column is judged there
+    // as well, under either kind of admission: its ask does not come here
+    // ([`pair`], [`pair_keeping`], [`PairLists::decide_over`]). Neither does
+    // that of an encode request that is sized so ([`super::encode`]). Any
+    // other request of more lists has no estimate. A binding of another
+    // plan that covers its phase asks it of such load limits all the same,
+    // ahead of its decline, and the step counts it at its whole prompt. So
+    // does an entry that a deciding thread asks.
     if load_limits.hold().keeps() || (N == 1 && load_limits.sized()) {
         return Some(load_limits);
     }
@@ -473,17 +555,21 @@ pub(super) fn held_by<'m>(
 /// ([`pair_unleased`]).
 ///
 /// Under a document whose admissions state a limit the pair is charged
-/// first ([`charge`]), in the body this call shares with the judge of an
+/// first ([`charge`]) and then judged, as in the body of the judge of an
 /// entry that issues no lease ([`judged`]). Every entry of a pair runs
-/// that body ahead of its decision, and the entry that holds pairs ahead
+/// the two ahead of its decision, and the entry that holds pairs ahead
 /// of its hold too: so a pair is charged once by whichever call decides
 /// it, the lists' own call and the call that takes no lease among them,
 /// whatever band the document holds.
 ///
-/// The answer is the shed of a pair that a limit in `enforce` refuses
-/// ([`charge`]): the pair is not judged, and its entry answers the shed
-/// in the place of its decision. `None` for a pair that goes on, and for
-/// one that is neither charged nor judged here.
+/// The answer of a pair that goes on is the load limits under which it
+/// takes its step inside its decision ([`hold::pair_inside`]), and `None`
+/// for every other pair: its entry sends the first by a road of its own
+/// ([`super::pair::decided`]). Such a pair is charged here and not judged,
+/// under either kind of admission: the step inside its decision judges
+/// and counts it by its estimate. A pair of a document none of whose load
+/// limits reads the tokens left to prefill pays one test of the
+/// document's word for it, in line.
 ///
 /// `wires` are the wires the request states, where the entry's decision
 /// declines a request for them: one whose lists are dialed on a wire it
@@ -501,25 +587,50 @@ pub(super) fn held_by<'m>(
 /// a controller decides is the one such pair that keeps its word
 /// ([`pair_unleased_keeping`]): its host files the lease.
 ///
-/// Out of line and cold: a pair of a document that turns no admission on
-/// runs none of it.
-#[cold]
-#[inline(never)]
-pub(super) fn pair(
+/// In line at its one caller, the step that judges a pair ahead of its
+/// entry's decision ([`super::pair::decided`]). That step stands out of
+/// line and cold: a pair of a document that turns no admission on runs
+/// none of it.
+///
+/// # Errors
+///
+/// The shed of a pair that a limit in `enforce` refuses ([`charge`]): the
+/// pair is not judged, and its entry answers the shed in the place of its
+/// decision.
+#[inline(always)]
+#[expect(
+    clippy::result_large_err,
+    reason = "matched where it is returned: the refusal is the pair's decision, and a boxed one would allocate at each refused pair"
+)]
+pub(super) fn pair<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    lists: &PairLists<'_>,
+    lists: &PairLists<'m>,
     wires: WireModes,
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-) -> Option<Decision> {
+) -> Result<Option<&'m Arc<LoadLimits>>, Decision> {
     if first_ask(late) {
         // The body's load limits are the hold's to ask, behind this call.
-        let sides = pair_sides(own, lists, wires)?;
-        return judged(own, facts, &sides, late, None, loads, now).0;
+        let Some(sides) = pair_sides(own, lists, wires) else {
+            return Ok(None);
+        };
+        // The limits come first, as in the body of an entry that issues no
+        // lease ([`judged`]). The refusal is read behind its own test, so a
+        // pair that goes on copies no decision here.
+        if let Some(refused) = charged_first(own, facts, late, None, now) {
+            return Err(refused);
+        }
+        let Some(sized) = hold::pair_inside(own, facts, sides, late, loads, now) else {
+            let _judged = judge(own, facts, &sides, late, loads, now);
+            return Ok(None);
+        };
+        // The step inside the pair's decision judges it, under either kind
+        // of admission: its judge is not asked here.
+        return Ok(Some(sized));
     }
-    None
+    Ok(None)
 }
 
 /// [`pair`] under a document that states a limit of tokens, for the entry
@@ -531,43 +642,50 @@ pub(super) fn pair(
 /// ([`super::hold::keep_pair_charged`]). A word of none leaves the pair
 /// to the roads of any other document: no limit of tokens charged it. A
 /// pair that the decision declines for its wires is neither charged nor
-/// judged, and its word is none.
+/// judged, and its word is none. The second word of the answer is
+/// [`pair`]'s own: the load limits under which the pair takes its step
+/// inside its decision.
 ///
 /// The limits' step is asked at each ask of the pair, where [`pair`] asks
 /// it at the first alone: a decision that a placing call makes again
 /// takes the word made again. The judge is asked at the first ask alone.
 ///
-/// Out of line: a document that states no limit of tokens calls it
-/// nowhere.
+/// In line at its one caller, as [`pair`] is: a document that states no
+/// limit of tokens calls it nowhere.
 ///
 /// # Errors
 ///
 /// The shed of a pair that a limit in `enforce` refuses: the pair is not
 /// judged, and its road answers the shed in the place of its decision.
-#[inline(never)]
+#[inline(always)]
 #[expect(
     clippy::result_large_err,
     reason = "matched where it is returned: the refusal is the pair's decision, and a boxed one would allocate at each refused pair"
 )]
-pub(super) fn pair_keeping(
+pub(super) fn pair_keeping<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    lists: &PairLists<'_>,
+    lists: &PairLists<'m>,
     wires: WireModes,
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-) -> Result<Charged, Decision> {
+) -> Result<(Charged, Option<&'m Arc<LoadLimits>>), Decision> {
     let Some(sides) = pair_sides(own, lists, wires) else {
-        return Ok(Charged::NONE);
+        return Ok((Charged::NONE, None));
     };
     let (stated, pools) = (super::made::body_tokens(late), FIRST | DECODES);
     // A pair that its entry leases is a host's own: no asker's word.
     let word = charge_keeping(own, facts, stated, pools, late, None, now)?;
-    if first_ask(late) {
-        let _judged = judge(own, facts, &sides, late, loads, now);
-    }
-    Ok(word)
+    let Some(sized) = hold::pair_inside(own, facts, sides, late, loads, now) else {
+        if first_ask(late) {
+            let _judged = judge(own, facts, &sides, late, loads, now);
+        }
+        return Ok((word, None));
+    };
+    // A pair that takes its step inside its decision is judged there, under
+    // either kind of admission ([`pair`]).
+    Ok((word, Some(sized)))
 }
 
 /// The limits' step: charges the request `facts` state once in each limit
@@ -593,9 +711,9 @@ pub(super) fn pair_keeping(
 /// request and no token, whatever its prompt holds.
 ///
 /// It stands ahead of the judge and of the hold, at a request's first
-/// ask: a single request's ([`super::signals::decide`]), a pair's in the
-/// one body every entry of a pair runs ahead of its decision
-/// ([`judged`]), and an encode request's in the ask every entry of its
+/// ask: a single request's ([`super::signals::decide`]), a pair's ahead
+/// of its judge at every entry of a pair ([`pair`], [`judged`]), and an
+/// encode request's in the ask every entry of its
 /// lists makes ([`super::encode`]). `late` is the request as the engine's
 /// own call made it, and `pools` are the pools its plan books, a single
 /// request's one or a pair's two: a ticket bears them. `asker` is what a
@@ -639,7 +757,7 @@ pub(super) fn pair_keeping(
 /// It keeps no word of the charge. Under a document that states a limit
 /// of tokens the step that keeps the word charges a made single request,
 /// a pair that its entry leases, a pair that a controller decides and an
-/// encode request at the entry that leases its pair
+/// encode request at the entry that leases its pair or at a controller's
 /// ([`charge_keeping`]). This step charges every other request there: one
 /// of a place that a pick or a draw decides ahead of a making, whose
 /// admission counts no token, and every other one at an entry that issues
@@ -659,6 +777,97 @@ pub(super) fn charge(
     late: Option<&Made<'_, '_>>,
     asker: Option<&Asker>,
     now: Instant,
+) -> Option<Decision> {
+    let told = |amount| would_refuse(requested(late), asker, amount);
+    charge_telling(own, facts, body_tokens, pools, late, asker, now, told)
+}
+
+/// [`charge`] for a host's own request ahead of a making, at a place that
+/// a pick or a draw decides: no call's request stands for the step to
+/// read, and no asker's word. The request is charged the size it states
+/// of its body, on the pool of its one list. A rate limit under
+/// `count-only` that has no room for it says so in the request's own cell
+/// ([`PlaceRequest::would_refuse_kept`]).
+///
+/// Out of line and cold, as [`charge`] is.
+#[cold]
+#[inline(never)]
+pub(super) fn charge_unmade(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    request: &PlaceRequest<'_>,
+    now: Instant,
+) -> Option<Decision> {
+    let told = |amount| would_refuse(Some(request), None, amount);
+    charge_telling(
+        own,
+        facts,
+        request.body_tokens,
+        FIRST,
+        None,
+        None,
+        now,
+        told,
+    )
+}
+
+/// The request of a host's own placing call, where the step is handed
+/// the request as that call made it (`late`): the one whose cell the
+/// limits' teller writes ([`would_refuse`]).
+#[inline(always)]
+fn requested<'m, 'a>(late: Option<&'m Made<'_, 'a>>) -> Option<&'m PlaceRequest<'a>> {
+    late.map(|made| made.request)
+}
+
+/// The limits' one teller: a rate limit under `count-only` had no room
+/// for `amount`, and the request goes on. The word goes to the one that
+/// reads the request's decision, by one rule
+/// ([`would_refuse_into`](super::request::would_refuse_into)):
+///
+/// - **An ask that a controller decides** (`asker`): the word waits with
+///   the deciding thread ([`hold::would_refuse_unfiled`]), whose answer
+///   states it to the request's gateway.
+/// - **A host's own request** (`request`): the word is written in the
+///   cell that the request lends for it
+///   ([`PlaceRequest::would_refuse_kept`]).
+///
+/// It writes nothing else. A host's own process hands no asker's word, so
+/// it never writes the thread's cell, and a request that neither stands
+/// for tells nobody.
+///
+/// A limit calls it with its lock free again, behind the charge of a
+/// request that it has no room for. It allocates nothing: it reads one
+/// cell and stores one amount at the most.
+///
+/// Out of line: a request that each limit has room for calls it nowhere,
+/// and its step runs as it did before the word.
+#[cold]
+#[inline(never)]
+fn would_refuse(request: Option<&PlaceRequest<'_>>, asker: Option<&Asker>, amount: LimitAmount) {
+    match (asker, request) {
+        (Some(_), _) => hold::would_refuse_unfiled(amount),
+        (None, Some(request)) => request.would_refuse(amount),
+        (None, None) => {}
+    }
+}
+
+/// The body of [`charge`], in line at its two entries. `told` is told the
+/// amount that a rate limit under `count-only` had no room for, where the
+/// request goes on ([`limits::judge`]).
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what the limits' step reads of a request, and who is told of a limit that lacks"
+)]
+fn charge_telling(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    body_tokens: u32,
+    pools: u8,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+    told: impl Fn(LimitAmount),
 ) -> Option<Decision> {
     if facts.attempt != 0 || !first_ask(late) {
         return None;
@@ -687,7 +896,8 @@ pub(super) fn charge(
         return None;
     }
     let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
-    let no_room = limits::judge(list, enforces, tenant, body_tokens, now_micros)?;
+    hold::would_refuse_begins(asker);
+    let no_room = limits::judge(list, enforces, tenant, body_tokens, now_micros, told)?;
     let generation = own.document.spec.generation();
     Some(limited(no_room, late, facts.seed, generation))
 }
@@ -700,8 +910,8 @@ pub(super) fn charge(
 /// word is none where no limit of tokens took the request's part.
 ///
 /// It is asked at each ask of a request, a single's and a pair's first
-/// decision and an encode request's at the entry that leases its pair,
-/// where [`charge`] is asked at the first alone.
+/// decision and an encode request's at the entry that leases its pair or
+/// at a controller's, where [`charge`] is asked at the first alone.
 ///
 /// **The word made again.** A retry, a decision that a placing call makes
 /// again and a ticket's turn charge nothing, as ever. Each was charged at
@@ -867,14 +1077,18 @@ fn charge_at(
         return Ok(again(under == Rooms::number(own.document)));
     }
     let now_micros = own.clock.micros(now);
+    // A limit under `count-only` that lacks says so: to the request's host,
+    // or to the thread that decides the request for a controller.
+    hold::would_refuse_begins(asker);
+    let told = |amount| would_refuse(requested(late), asker, amount);
     let no_room = match place {
-        Some(place) => match limits::judge_marking(list, tenant, body_tokens, now_micros) {
+        Some(place) => match limits::judge_marking(list, tenant, body_tokens, now_micros, told) {
             Ok(charged) => return Ok(Charged::first(list, place, charged, tenant, body_tokens)),
             Err(no_room) => no_room,
         },
         // No limit of the admission counts a token: the judge that keeps
         // no word, handed the list's word of a limit that enforces.
-        None => match limits::judge(list, enforces, tenant, body_tokens, now_micros) {
+        None => match limits::judge(list, enforces, tenant, body_tokens, now_micros, told) {
             None => return Ok(Charged::NONE),
             Some(no_room) => no_room,
         },
@@ -930,7 +1144,8 @@ impl Owed<'_> {
 /// ([`Engine::profile_reads_affinity`]): its decision names them. A
 /// request that was charged before owes nothing and takes the word made
 /// again: a retry, a later ask of its call and a ticket's turn. Those
-/// tests stand first, so a request is charged once whatever its estimate.
+/// tests stand ahead of the look, so a request is charged once whatever
+/// its estimate.
 ///
 /// **The look.** An estimate costs the naming of the prompt. So the
 /// limits that enforce are looked at first ([`limits::lacks_ahead`]).
@@ -993,9 +1208,12 @@ pub(super) fn charge_looking<'d>(
     // A retry and a call's later ask owe no charge: each takes the word
     // that any list makes it, by that list's one rule ([`charge_at`]). An
     // estimate stands in the first word alone: where that word ended
-    // untrued, its part went back to the uncached budget.
-    let first = facts.attempt == 0 && first_ask(late);
-    let Some(place) = estimated.filter(|_| first && body_tokens != 0 && reads()) else {
+    // untrued, its part went back to the uncached budget. The size and the
+    // profile are tested ahead of the first ask: a request that states no
+    // size, or whose profile names no holder, is tested for its first ask
+    // once, by the rule it is handed to.
+    let first = || facts.attempt == 0 && first_ask(late);
+    let Some(place) = estimated.filter(|_| body_tokens != 0 && reads() && first()) else {
         // No estimate is owed or to be had: the request is charged here,
         // as a host's own request is under any document.
         let word = charge_at(own, listed, facts, body_tokens, pools, late, None, now);
@@ -1016,7 +1234,9 @@ pub(super) fn charge_looking<'d>(
     if enforces && limits::lacks_ahead(list, tenant, body_tokens, now_micros) {
         // An amount that needs no estimate keeps the request out: it is
         // judged as with no estimate, and that judge counts it.
-        return match limits::judge_marking(list, tenant, body_tokens, now_micros) {
+        // A host's own request: no asker's word stands for it.
+        let told = |amount| would_refuse(requested(late), None, amount);
+        return match limits::judge_marking(list, tenant, body_tokens, now_micros, told) {
             Ok(charged) => {
                 let word = Charged::first(list, place, charged, tenant, body_tokens);
                 Ok(Looked::Kept(word))
@@ -1067,7 +1287,9 @@ pub(super) fn charge_owed(
     cached: u32,
 ) -> Result<Charged, Decision> {
     let held = Held::of(owed.body_tokens, cached);
-    match limits::judge_estimated(owed.list, owed.tenant, held, owed.now_micros) {
+    // A host's own request: no asker's word stands for it.
+    let told = |amount| would_refuse(requested(late), None, amount);
+    match limits::judge_estimated(owed.list, owed.tenant, held, owed.now_micros, told) {
         Ok(charged) => {
             let (list, tokens) = (owed.list, owed.body_tokens);
             let word = Charged::first(list, owed.place, charged, owed.tenant, tokens);
@@ -1121,7 +1343,10 @@ fn limited(no_room: NoRoom, late: Option<&Made<'_, '_>>, seed: u64, generation: 
 /// ([`hold::step`]) and its booking ends at once: the pair is counted
 /// against the room that the kept bookings leave, and no part of it
 /// stays booked. A pair whose admission holds requests is the hold's, at
-/// the entries that ask it, and is not judged here.
+/// the entries that ask it, and is not judged here. A pair that the
+/// lists' own decision sizes by its prefills' column is not asked here
+/// either: that decision charges it and takes its step inside itself
+/// ([`PairLists::decide_over`]).
 ///
 /// The answer is [`pair`]'s: the shed of a pair that a limit in `enforce`
 /// refuses. Such a pair is not judged, and takes no step here.
@@ -1221,9 +1446,11 @@ fn pair_sides<'m>(
 }
 
 /// The body of the asks that stand ahead of a decision over more lists
-/// than one, in line at each: a pair's two judges ([`pair`],
-/// [`pair_unleased`]), over its two lists, and an encode request's ask,
-/// over its three ([`unleased`]). The request is charged in its
+/// than one, in line at each: a pair's judge at an entry that issues no
+/// lease ([`pair_unleased`]), over its two lists, and an encode request's
+/// ask, over its three ([`unleased`]). The judge of a pair at the entry
+/// that leases it runs the same two steps itself ([`pair`]): it reads a
+/// refusal behind its own test. The request is charged in its
 /// admission's limits ([`charge`]) and then judged over `pools`
 /// ([`judge`]). The limits come first: this body stands ahead of the
 /// request's decision and of its hold, and a request that a limit in
@@ -1244,16 +1471,33 @@ fn judged<'m, const N: usize>(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> (Option<Decision>, Option<&'m Arc<LoadLimits>>) {
-    if own.document.charges {
-        let own_size = || super::made::body_tokens(late);
-        let stated = asker.map_or_else(own_size, |asker| asker.body_tokens);
-        let on = FIRST | DECODES;
-        let refused = charge(own, facts, stated, on, late, asker, now);
-        if refused.is_some() {
-            return (refused, None);
-        }
+    let refused = charged_first(own, facts, late, asker, now);
+    if refused.is_some() {
+        return (refused, None);
     }
     (None, judge(own, facts, pools, late, loads, now))
+}
+
+/// The limits' half of [`judged`]: the shed of a request that a rate limit
+/// in `enforce` refuses, and `None` for one that goes on. A pair's judge at
+/// the entry that leases it asks it by itself ([`pair`]): a pair that is
+/// judged inside its decision is charged there and not judged. So does
+/// the lists' own decision of such a pair ([`PairLists::decide_over`]).
+#[inline(always)]
+pub(super) fn charged_first(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
+    now: Instant,
+) -> Option<Decision> {
+    if !own.document.charges {
+        return None;
+    }
+    let own_size = || super::made::body_tokens(late);
+    let stated = asker.map_or_else(own_size, |asker| asker.body_tokens);
+    let on = FIRST | DECODES;
+    charge(own, facts, stated, on, late, asker, now)
 }
 
 /// The ask of a request at an entry that issues no lease whose word would
@@ -1350,21 +1594,24 @@ pub(super) fn leased<'m, const N: usize>(
 
 /// [`leased`] for a request that the limits charged ahead of this ask, by
 /// the step that keeps the word of a charge ([`charge_keeping`]): an encode
-/// request at the entry that leases its pair, under a document that states
-/// a limit of tokens ([`super::encode`]). The request is judged ([`judge`])
-/// and takes its step as there, and no limit is asked again: it is charged
-/// once. That entry is a host's own, and hands no asker's word.
+/// request under a document that states a limit of tokens
+/// ([`super::encode`]), at the entry that leases its pair and at a
+/// controller's. The request is judged ([`judge`]) and takes its step as
+/// there, and no limit is asked again: it is charged once. The entry that
+/// leases is a host's own, and hands no asker's word. A controller's hands
+/// what it says of the ask (`asker`), and the step reads it as there.
 #[inline(always)]
 pub(super) fn leased_charged<'m, const N: usize>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
     pools: &[&'m PoolMembers; N],
     late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> hold::Step<'m> {
     let load_limits = judge(own, facts, pools, late, loads, now);
-    stepped::<N>(own, facts, load_limits, late, None, now)
+    stepped::<N>(own, facts, load_limits, late, asker, now)
 }
 
 /// The step of a request of `N` lists behind its judge, whose answer is
@@ -1422,6 +1669,11 @@ impl InProcess {
     /// standing document while a later one is applied is counted too: the
     /// two documents' engines count into the same cells.
     ///
+    /// In a host under a controller a request that the engine decides
+    /// under a load limit that reads a load report is counted in no
+    /// answer. That host hears no report, and the request goes on with no
+    /// ticket.
+    ///
     /// The call takes no lock and allocates nothing. Under a document
     /// that turns no admission on it tells nothing.
     pub fn admission_counts(&self, each: impl FnMut(AdmissionCount<'_>)) {
@@ -1434,7 +1686,9 @@ impl InProcess {
     /// it stands, for each model whose requests were asked so far: what
     /// its workers hold, what they can hold and how many of them the load limit
     /// counts. A load limit of a document that is no longer in force is told no
-    /// more.
+    /// more. Neither is one that reads a load report, in a host under a
+    /// controller: that host hears none, so the load limit counts nothing
+    /// there.
     ///
     /// It takes the lock the load limits are restated under, for one read of
     /// each load limit: `each` must not ask the engine a decision.

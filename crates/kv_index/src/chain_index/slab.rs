@@ -256,10 +256,23 @@ fn zeroed_words(len: usize) -> Box<[AtomicU64]> {
     (0..len).map(|_| AtomicU64::new(0)).collect()
 }
 
+/// Chunk slots in a block of the run directory.
+const DIR_BLOCK: usize = 1 << 10;
+const _: () = assert!(RUN_DIR.is_multiple_of(DIR_BLOCK));
+
+/// A block of the run directory: [`DIR_BLOCK`] chunk slots.
+type DirBlock = Box<[OnceLock<RunChunk>]>;
+
 /// Run storage: a directory of fixed-size chunks created on first use, with a free list of dead
 /// ids.
 pub(super) struct RunSlab {
-    pub(super) dir: Box<[OnceLock<RunChunk>]>,
+    /// The first block, made with the index: a run id under `DIR_BLOCK * RUN_CHUNK` reads its
+    /// chunk with one load, as from a flat directory.
+    pub(super) first: DirBlock,
+    /// `RUN_DIR / DIR_BLOCK` blocks of `DIR_BLOCK` chunk slots, a block made when a chunk of it
+    /// is first used, so a new index lays out one block, not a slot for every chunk it may make.
+    /// The entry of the first block stays empty: [`first`](Self::first) holds that block.
+    pub(super) dir: Box<[OnceLock<DirBlock>]>,
     pub(super) next: AtomicU32,
     pub(super) free: SegQueue<u32>,
     pub(super) words: usize,
@@ -273,7 +286,8 @@ pub(super) struct RunSlab {
 impl RunSlab {
     pub(super) fn new(words: usize) -> Self {
         Self {
-            dir: (0..RUN_DIR).map(|_| OnceLock::new()).collect(),
+            first: (0..DIR_BLOCK).map(|_| OnceLock::new()).collect(),
+            dir: (0..RUN_DIR / DIR_BLOCK).map(|_| OnceLock::new()).collect(),
             next: AtomicU32::new(0),
             free: SegQueue::new(),
             words,
@@ -283,7 +297,15 @@ impl RunSlab {
 
     #[inline]
     pub(super) fn chunk(&self, index: usize) -> &RunChunk {
-        self.dir[index].get_or_init(|| {
+        let slot = match self.first.get(index) {
+            Some(slot) => slot,
+            None => {
+                let block = self.dir[index / DIR_BLOCK]
+                    .get_or_init(|| (0..DIR_BLOCK).map(|_| OnceLock::new()).collect());
+                &block[index % DIR_BLOCK]
+            }
+        };
+        slot.get_or_init(|| {
             // One word a run until the index has had more than 64 workers interned at once
             // (`live_words` only rises): a worker of a later word finds its bit in the
             // further block. From then on a chunk lays the whole ceiling, so a lookup reads
@@ -315,6 +337,21 @@ impl RunSlab {
             slot: id & (RUN_CHUNK - 1),
             words: self.words,
         }
+    }
+
+    /// The header and the coverage of run `id` from one walk of the directory, for a caller
+    /// that reads both.
+    #[inline]
+    pub(super) fn run_and_coverage(&self, id: u32) -> (&Run, Coverage<'_>) {
+        let id = id as usize;
+        let chunk = self.chunk(id >> RUN_CHUNK_BITS);
+        let slot = id & (RUN_CHUNK - 1);
+        let coverage = Coverage {
+            chunk,
+            slot,
+            words: self.words,
+        };
+        (&chunk.runs[slot], coverage)
     }
 
     /// A run that is not yet reachable from the tree: a dead header given its next life, or a
@@ -355,8 +392,14 @@ impl RunSlab {
     /// coverage words of every slot, used or not, and the further block of a chunk that made
     /// one.
     pub(super) fn chunk_bytes(&self) -> usize {
-        self.dir
+        self.first
             .iter()
+            .chain(
+                self.dir
+                    .iter()
+                    .filter_map(OnceLock::get)
+                    .flat_map(|block| block.iter()),
+            )
             .filter_map(OnceLock::get)
             .map(|chunk| {
                 let words = chunk.base.len() + chunk.side.get().map_or(0, |words| words.len());

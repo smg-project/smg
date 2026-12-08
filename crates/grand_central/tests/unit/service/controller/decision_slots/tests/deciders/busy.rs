@@ -318,3 +318,101 @@ async fn a_lead_that_ends_under_the_hold_keeps_the_word_across_the_next_take() {
     assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
     assert_eq!(bed.counts.busy[0].load(Ordering::Relaxed), 1);
 }
+
+/// A model no row serves yet, for the cases of an unproven list.
+const UNSERVED: &str = "model-b";
+
+/// A leader whose list is unproven sheds no request for want of a worker:
+/// the worker that the request needs may still register. A single request
+/// and a prefill frame for a model no row serves are answered `Busy` with
+/// no reason, counted where that reason is counted and under no cause, and
+/// no shed is counted for them. No watch is held for it: a request for a
+/// model that a row serves is decided before and after. Once the model's
+/// worker registers, its request is picked.
+#[tokio::test]
+async fn a_leader_with_an_unproven_list_answers_busy_where_a_model_has_no_worker_yet() {
+    let mut bed = unproven([]);
+    let unspecified = |bed: &Bed| bed.counts.busy[0].load(Ordering::Relaxed);
+    let answer = bed.ask(frame(1, 1)).await;
+    assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
+    let asks = [
+        frame_for(UNSERVED, 2, 1),
+        phased(frame_for(UNSERVED, 3, 1), proto::Phase::Prefill),
+    ];
+    for (id, ask) in (2..).zip(asks) {
+        let answer = bed.ask(ask).await;
+        assert_eq!(busy(&answer), Reason::Unspecified, "request {id}");
+        assert_eq!((answer.request_id.as_slice(), answer.term), (&[id][..], 1));
+    }
+    assert_eq!(unspecified(&bed), 2);
+    assert_eq!(bed.counts.awaited.load(Ordering::Relaxed), 0);
+    assert!(sheds(&bed.store).is_empty(), "no shed left");
+    // The word stands as it stood: nothing held a watch for it.
+    assert!(!bed.store.decides_nothing(bed.script.taken));
+    let answer = bed.ask(frame(4, 1)).await;
+    assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
+    // The model's worker registers behind them.
+    let (store, objects) = (&bed.store, &bed.reads.objects);
+    let late = ready(
+        store,
+        objects,
+        "b0",
+        UNSERVED,
+        Role::Single,
+        WireModes::NONE,
+    );
+    let answer = bed.ask(frame_for(UNSERVED, 5, 1)).await;
+    assert_eq!(picked(&answer), late);
+    assert_eq!(unspecified(&bed), 2);
+}
+
+/// A model nobody serves is shed once an unproven list is proven, and at
+/// the list's bound with no proof: no endpoint, under no stage's name.
+/// Each shed is counted on the engine's page.
+#[tokio::test]
+async fn a_model_nobody_serves_is_shed_once_an_unproven_list_is_proven_and_at_its_bound() {
+    let none = declined(proto::ShedReason::NoEndpoints, "none");
+    let mut bed = unproven([]);
+    assert_eq!(
+        busy(&bed.ask(frame_for(UNSERVED, 1, 1)).await),
+        Reason::Unspecified
+    );
+    bed.store.list_proven();
+    let answer = bed.ask(frame_for(UNSERVED, 2, 1)).await;
+    assert_eq!(*outcome(&answer), none);
+    assert_eq!(sheds(&bed.store).len(), 1);
+    // No proof, and the bound: an ask taken a minute in is answered
+    // `Busy`, and one taken at the bound is shed. Each reads the clock
+    // where it is taken and where its answer is handed over.
+    let minute = Duration::from_secs(60);
+    let bound = MemoryStore::UNPROVEN_FOR;
+    let mut bed = unproven([minute, minute, bound, bound].map(Step::At));
+    assert_eq!(
+        bed.submit_at(frame_for(UNSERVED, 3, 1), GATEWAY, minute),
+        None
+    );
+    assert_eq!(busy(&bed.answer().await), Reason::Unspecified);
+    assert_eq!(
+        bed.submit_at(frame_for(UNSERVED, 4, 1), GATEWAY, bound),
+        None
+    );
+    assert_eq!(*outcome(&bed.answer().await), none);
+    assert_eq!(bed.counts.busy[0].load(Ordering::Relaxed), 1);
+}
+
+/// A shed that names a stage stands under an unproven list: a worker
+/// stood in the list for it. A model whose workers are all told not ready
+/// is shed under its profile's filter, as under a proven list, and the
+/// shed is counted.
+#[tokio::test]
+async fn a_shed_that_names_a_stage_stands_under_an_unproven_list() {
+    let mut bed = unproven([]);
+    for worker in bed.workers.clone() {
+        set_status(&bed, worker, WorkerStatus::NotReady);
+    }
+    let answer = bed.ask(frame(1, 1)).await;
+    let unready = declined(proto::ShedReason::NoEndpoints, "healthy");
+    assert_eq!(*outcome(&answer), unready);
+    assert_eq!(bed.counts.busy[0].load(Ordering::Relaxed), 0);
+    assert_eq!(sheds(&bed.store).len(), 1);
+}

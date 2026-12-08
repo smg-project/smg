@@ -26,7 +26,10 @@ fn explain_spec(service: &Service, profile: &str, sample: u32) {
         .expect("a valid document");
 }
 
-async fn decide_for_explain(service: &Service, request: proto::DecideRequest) -> proto::Decision {
+pub(super) async fn decide_for_explain(
+    service: &Service,
+    request: proto::DecideRequest,
+) -> proto::Decision {
     let (answers, mut received) = mpsc::channel(1);
     let job = Job {
         request: Checked::new(request).expect("a frame"),

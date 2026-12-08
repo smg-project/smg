@@ -300,7 +300,11 @@ pub trait RequestMaker {
     /// page of one token. The marker is then the partition's two ids.
     ///
     /// Asked at most once a decision, and only where the host lends the
-    /// request's place such a tree or map. It is never asked by a place one
+    /// request's place such a tree or map. Beside an index of cache events
+    /// that holds a block a request of token ids is asked for none, unless
+    /// its profile reads its holders in a tree alone. A request hashed by
+    /// its text is asked there too, where its host lends the place its
+    /// token tree and no string tree. It is never asked by a place one
     /// pick decides, and never by an engine that reads its own rows. A
     /// pair's decision asks once for its two sides, by the page of the
     /// first side whose list holds a tree, the prefills' ahead of the

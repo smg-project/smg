@@ -465,8 +465,11 @@ fn a_pairs_side_reads_the_ring_beside_a_request_match_where_no_canary_is_named()
 /// A side of an `epd` binding may name that profile beside a match on the
 /// request too: the encode side, the prefill's and the decode's, whichever
 /// way the ring places. Beside a canary the side stands refused by its
-/// own path, in words that name the plan, ahead of the canary's own
-/// refusal.
+/// own path, in words that name the plan: the binding's own side, and its
+/// canary's on each of the three sides. The catalog is one that takes an
+/// `epd` binding's canary beside such a match, so the canary's side is
+/// refused where the canary itself stands. Beside another binding's
+/// canary a binding that names none reads the ring on a side.
 #[test]
 fn an_epd_bindings_sides_read_the_ring_beside_a_request_match() {
     const SIDE: &str = "a side of the epd plan whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request";
@@ -496,6 +499,23 @@ fn an_epd_bindings_sides_read_the_ring_beside_a_request_match() {
         let canary = r#","canary":{"profiles":{"prefill":"second"},"percent":5}"#;
         let refused = Some(("bindings[0].profiles.decode".to_owned(), SIDE));
         assert_eq!(lacks(&sized(own, canary)), refused, "{ring}");
+        // And its canary's side, where the canary itself stands.
+        let plain = r#""encode":"first","prefill":"second","decode":"third""#;
+        assert_eq!(lacks(&sized(plain, canary)), None, "{ring}");
+        for side in ["encode", "prefill", "decode"] {
+            let canary = format!(r#","canary":{{"profiles":{{"{side}":"ring"}},"percent":5}}"#);
+            let path = format!("bindings[0].canary.profiles.{side}");
+            let refused = Some((path, SIDE));
+            assert_eq!(lacks(&sized(plain, &canary)), refused, "{ring}: {side}");
+        }
+        // Beside another binding's canary: a side of a binding that names
+        // none.
+        let apart = format!(
+            r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"epd",
+                "profiles":{{{own}}}}},
+               {{"plan":"epd","profiles":{{{plain}}}{canary}}}"#
+        );
+        assert_eq!(lacks(&apart), None, "{ring}");
     }
 }
 

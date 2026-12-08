@@ -4,6 +4,7 @@
 //! end it holds.
 
 use super::*;
+use crate::document::spec::Bounds;
 
 /// A pair that asks its decode again, under a document that picks the
 /// decode behind the prefill, states the later decode over a session of
@@ -58,6 +59,76 @@ async fn a_pair_states_its_later_decode_and_books_it_at_its_send() {
     let pair = PairHost::of(later(), 2, 0, &old);
     let sent = pair.host.frame(&mut old, &again(&pair));
     assert!(!sent.decode_later, "protocol 1 may predate the word");
+}
+
+/// A host's engine under the stock pair of two hash rings, whose document
+/// picks a pair's decode behind its prefill. Where `by_size`, the document
+/// states the pair by two bindings, in the engine of a host that keys a
+/// request by its own binding: a prompt of eight token ids or more pairs
+/// under the first, which names the ring's target source, and every other
+/// request under the second, whose key names no target source.
+fn rings_later(by_size: bool) -> InProcess {
+    let ring = "consistent_hashing";
+    let mut document = PolicySpec::pair_presets(ring, ring).expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    if !by_size {
+        return engine_of(&document);
+    }
+    let mut rest = document.bindings[0].clone();
+    let key = rest.routing_key.as_mut().expect("the ring's key");
+    key.sources.retain(|source| !source.target);
+    document.bindings[0].matcher.prompt_tokens = Some(Bounds {
+        min: Some(8),
+        max: None,
+    });
+    document.bindings.push(rest);
+    let catalog = StageRegistry::builtin().keying_by_binding();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    InProcess::new(applied.expect("the document validates"))
+}
+
+/// A pair that names its decode by its own binding states no later decode.
+/// Under a document that matches by a fact of the request, a long prompt's
+/// binding names a target source that both sides of its pair read: its
+/// frame states the number and no later decode, so its controller issues
+/// the pair whole, and no decode call leaves for it. A short prompt's
+/// binding names no target source: its frame states no number, and its
+/// later decode as any pair's does. Under a document that matches by the
+/// model alone a frame states the number and the later decode both, as
+/// before.
+#[tokio::test(start_paused = true)]
+async fn a_pair_that_names_its_decode_by_its_own_binding_states_no_later_decode() {
+    let headers = [(target::TARGET, "1")];
+    // A window of two: each of the first host's two asks is given no
+    // answer, and holds its credit while it waits.
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(rings_later(true), 2, 0, &peer).paired_with_all();
+    let asking = |id: &'static str, tokens: &'static [u32]| PlaceRequest {
+        request_id: Some(id),
+        headers: &headers,
+        prompt: Prompt {
+            tokens: Some(tokens),
+            ..Prompt::NONE
+        },
+        ..again(&pair)
+    };
+    let sent = pair.host.frame(&mut peer, &asking(ID, &[7; 8]));
+    assert_eq!((sent.named_worker, sent.decode_later), (Some(1), false));
+    // Under an id of its own: the first ask's stays taken while it waits.
+    let sent = pair.host.frame(&mut peer, &asking("\u{2}", &[7; 7]));
+    assert_eq!((sent.named_worker, sent.decode_later), (None, true));
+
+    let mut alone = Peer::speaking(1, 2);
+    alone.read_hello().await;
+    let pair = PairHost::of(rings_later(false), 2, 0, &alone).paired_with_all();
+    let request = PlaceRequest {
+        headers: &headers,
+        ..again(&pair)
+    };
+    let sent = pair.host.frame(&mut alone, &request);
+    assert_eq!((sent.named_worker, sent.decode_later), (Some(1), true));
 }
 
 /// A host's engine whose document binds an encode request's plan and picks

@@ -9,7 +9,7 @@ use crate::{engine::view::Header, stages::StageRegistry};
 /// A hard filter of a host's own. It refuses the first encoder of a bed,
 /// and it says that it reads the request's text.
 #[derive(Debug)]
-struct RefusesFirst;
+pub(super) struct RefusesFirst;
 
 impl framework::Filter for RefusesFirst {
     fn name(&self) -> &'static str {
@@ -57,7 +57,7 @@ fn built(spec: &PolicySpec) -> Engine {
 }
 
 /// The canary's header, carried.
-const CARRIED: [Header<'static>; 1] = [Header {
+pub(super) const CARRIED: [Header<'static>; 1] = [Header {
     name: 0,
     value: "on",
 }];

@@ -1023,3 +1023,118 @@ fn an_encode_requests_canary_by_tenants_decides_both_calls_of_its_pair_at_a_cont
         assert!(issued.is_some(), "request {n}'s decode side is issued");
     }
 }
+
+/// Two `epd` bindings by a prompt's size at a controller's two calls,
+/// whose canaries name a decode profile each. A prompt of a hundred tokens
+/// or more takes the first binding, and every other request the second.
+/// Each canary takes every request of its binding. The encode request's
+/// first decision asks the canary of the binding its frame's facts find,
+/// and the file of leases keeps the answer. The decode call's decision
+/// follows that word, and runs the canary's decode profile of the binding
+/// its own frame's facts find. A call that states the first frame's size
+/// runs the decode profile of the canary that took the pair, and one that
+/// states the other size the other binding's canary's.
+///
+/// Where the second binding names no canary, a call that finds it runs the
+/// bindings' own decode profile. A request that binding took is no
+/// canary's, and its call runs the bindings' own under either binding.
+#[test]
+fn an_encode_requests_decode_call_runs_the_canary_decode_profile_of_the_binding_its_frame_finds() {
+    // The places of the pair's four profiles among the document's five,
+    // which it orders by name: `encoders` stands second.
+    const DECODES: u16 = 0;
+    const LONG_DECODES: u16 = 2;
+    const PREFILLS: u16 = 3;
+    const SHORT_DECODES: u16 = 4;
+    for both in [true, false] {
+        let canary = r#", "canary": { "percent": 100, "profiles": { "decode": "short-decodes" } }"#;
+        let short = if both { canary } else { "" };
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "profiles": {{
+                "decodes": {{ "filter": ["healthy"], "pick": "random" }},
+                "encoders": {{ "filter": ["healthy"], "pick": "random" }},
+                "long-decodes": {{ "filter": ["healthy"], "pick": "random" }},
+                "prefills": {{ "filter": ["healthy"], "pick": "random" }},
+                "short-decodes": {{ "filter": ["healthy"], "pick": "random" }}
+              }},
+              "bindings": [
+                {{ "match": {{ "prompt_tokens": {{ "min": 100 }} }}, "plan": "epd",
+                  "profiles": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }},
+                  "canary": {{ "percent": 100, "profiles": {{ "decode": "long-decodes" }} }} }},
+                {{ "plan": "epd",
+                  "profiles": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }}{short} }}
+              ]
+            }}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
+        let served = Controller::served_catalog(StageRegistry::builtin());
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store
+            .apply(staged(&document, &served))
+            .expect("above the unbound start");
+        for (name, role) in [
+            ("p0", Role::Prefill),
+            ("d0", Role::Decode),
+            ("e0", Role::Encode),
+        ] {
+            member_of(&store, &objects, ENCODED, name, role, PUSHING);
+        }
+        MemoryStore::set_term(&store, 1);
+        let now = Instant::now();
+        let loads = Arc::new(LoadSnapshot::default());
+        // The decode profile a canary's pair runs under the binding a
+        // frame of `tokens` finds.
+        let short_decodes = if both { SHORT_DECODES } else { DECODES };
+        let canarys = |tokens: u32| {
+            if tokens >= 100 {
+                LONG_DECODES
+            } else {
+                short_decodes
+            }
+        };
+        let sizes = [(100, 100), (100, 99), (99, 99), (99, 100)];
+        for (n, (first, again)) in (1_u8..).zip(sizes) {
+            let stated = (first, again, both);
+            // The request's frame states one item, and its decode for
+            // later: the decode side is filed chosen.
+            let mut frame = sized(frame_of(ENCODED, n, 1, WireModes::NONE, None), first);
+            frame.decode_later = true;
+            let request = Checked::new(frame).expect("a frame the record holds");
+            let (mut frames, own) = (FrameBuffers::default(), Part::default());
+            let asked = taken_at(&request, GATEWAY, (now, now), None);
+            let (decided, prefill) = store.deciding(|world| {
+                let decided =
+                    decide_encode(&store, world, &objects, &asked, &mut frames, &loads, &own);
+                let (decision, booked) = decided.expect("the engine decides");
+                let filed = issue_pair(&store, world, &asked, 1, &decision, booked);
+                let (prefill, _) = filed.expect("the store's own term").expect("a pick");
+                (decision, prefill)
+            });
+            assert_eq!(decided.trace().made_under(), Some(PREFILLS), "{stated:?}");
+            let sent = Dispatch {
+                side: Side::Prefill,
+                target_index: 0,
+                since_decision_micros: 0,
+            };
+            assert!(MemoryStore::dispatched(
+                &store, GATEWAY, prefill.id, sent, now
+            ));
+            // The call's frame is the request's own at its own size, less
+            // its items: a decode call states none.
+            let mut call = sized(frame_of(ENCODED, n, 1, WireModes::NONE, None), again);
+            call.encode = None;
+            call.decode_of = Some(prefill.id.0);
+            let (called, issued) = leased_call(&store, &objects, call, now);
+            // The short prompts' request is no canary's where its binding
+            // names none.
+            let under = first >= 100 || both;
+            let decodes = if under { canarys(again) } else { DECODES };
+            assert_eq!(called.trace().made_under(), Some(decodes), "{stated:?}");
+            assert!(issued.is_some(), "{stated:?}: the decode side is issued");
+        }
+    }
+}

@@ -529,8 +529,9 @@ impl WebRtcBridge {
 impl WebRtcBridge {
     /// Feed a received datagram into the peer's `Rtc`. Returns `true` only when a
     /// valid datagram was accepted by str0m, so the caller counts it as liveness
-    /// activity — a recv error or a rejected/garbage datagram must not refresh
-    /// the idle timeout (otherwise a peer could be kept "alive" by junk traffic).
+    /// activity — a recv error, a datagram `Rtc::accepts` turns down, or a
+    /// rejected/garbage datagram must not refresh the idle timeout (otherwise a
+    /// peer could be kept "alive" by junk traffic).
     fn handle_udp_recv(
         &mut self,
         result: std::io::Result<(usize, SocketAddr)>,
@@ -549,16 +550,20 @@ impl WebRtcBridge {
         trace!(call_id = self.call_id, %source, n, "{label} UDP packet");
         let dest = self.candidate_addr(side);
         match Receive::new(Protocol::Udp, source, dest, &buf[..n]) {
-            Ok(recv) => match self
-                .rtc(side)
-                .handle_input(Input::Receive(Instant::now(), recv))
-            {
-                Ok(()) => true,
-                Err(e) => {
-                    warn!(call_id = self.call_id, error = %e, %source, "{label}_rtc rejected input");
-                    false
+            Ok(recv) => {
+                let input = Input::Receive(Instant::now(), recv);
+                if !self.rtc(side).accepts(&input) {
+                    debug!(call_id = self.call_id, %source, n, "{label}_rtc does not accept the datagram");
+                    return false;
                 }
-            },
+                match self.rtc(side).handle_input(input) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!(call_id = self.call_id, error = %e, %source, "{label}_rtc rejected input");
+                        false
+                    }
+                }
+            }
             Err(e) => {
                 debug!(call_id = self.call_id, error = %e, %source, n, "{label} Receive::new failed");
                 false

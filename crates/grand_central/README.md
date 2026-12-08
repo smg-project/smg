@@ -10,9 +10,13 @@ It runs inside the SMG gateway, in a standalone controller that several gateways
 |---|---|---|---|
 | The gateway's [built-in policies](docs/glossary.md#first-words) | The gateway | The gateway | Nothing: `--grand-central` is `off` by default. |
 | Grand Central in the gateway | Grand Central, inside the gateway | The gateway | `--grand-central on` |
-| Grand Central in a controller | The controller, for every gateway; a gateway decides by itself [when no usable answer comes in time](docs/run-as-a-service.md#4-what-the-gateway-still-decides-by-itself). | The controller | `--grand-central on --grand-central-address HOST:PORT` |
+| Grand Central in a controller: *remote mode*, a preview | The controller, for every gateway; a gateway decides by itself [when no usable answer comes in time](docs/run-as-a-service.md#4-what-the-gateway-still-decides-by-itself). | The controller | `--grand-central on --grand-central-address HOST:PORT` |
 
 The *worker list* is the set of workers to choose from: whoever keeps it registers or discovers the workers, and checks their health.
+
+Remote mode is a preview in this release.
+It works as these pages say, within the limits they list, and its behaviour and its wire may still change in a later release.
+[What remote mode cannot do yet](docs/run-as-a-service.md#what-remote-mode-cannot-do-yet) and [What works where](docs/what-works-where.md) list the limits.
 
 Under `--grand-central on`, your `--policy` flags still work: the gateway builds the spec that they mean.
 `--print-policy-spec` prints that spec, so you can start from it.
@@ -91,5 +95,5 @@ cargo run -p smg-grand-central --features in-process --example in_process
 ## Not built yet
 
 [What works where](docs/what-works-where.md) sets each feature against the four programs that run a spec.
-The reference lists each case that this build refuses: [What is not built yet](REFERENCE.md#what-is-not-built-yet).
+The reference describes cases that are not built yet or not planned, and what the build does in each: [What is not built yet](REFERENCE.md#what-is-not-built-yet).
 The reference calls the policy spec "the policy document".
