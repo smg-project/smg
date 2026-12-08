@@ -2281,7 +2281,8 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
    The gateway's cases hold it under `enforce`: one with no controller, and one under a controller.
 
    Built too: ageing, `starvation_threshold_ms`, in that engine.
-   No case of the gateway reads a threshold yet.
+   The gateway's cases read a threshold for a `single` request: with no controller, and under a controller over gRPC.
+   None reads one for a pair or for an encode request.
    Built too: preemption's rule in that engine, for a host that takes the wait.
    No case of the gateway runs it yet.
    Proposed and not built: the gateway's answer and the controller's frame.
@@ -2290,7 +2291,8 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 
    Built, in the same engine: a queue's word `order`, with `fifo`, `first-fit`, `best-fit` and `tenant-fair`.
    Proposed and not built: `smallest-first`, a piece of its own in that engine.
-   No case of the gateway reads the word yet, and none asks a controller with it.
+   The gateway's cases read the word for a `single` request: `fifo`, `first-fit`, `best-fit` and `tenant-fair` with no controller, and `first-fit` and `tenant-fair` under a controller over gRPC.
+   None reads it for a pair or for an encode request.
 
 10. **The flags' road**, row by row as each is decided.
     A row's first step lands in the gateway with the piece that reads its word.

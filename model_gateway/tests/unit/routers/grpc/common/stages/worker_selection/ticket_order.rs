@@ -4,7 +4,8 @@
 //! spec states each, and the controller turns its tickets by them. A
 //! starved ticket takes the next room ahead of a higher band's ticket.
 //! Under `first-fit` a request that fits is placed while its band's first
-//! one waits.
+//! one waits. Under `tenant-fair` another tenant's request is placed while
+//! a tenant's second one waits.
 
 use futures::FutureExt;
 
@@ -29,17 +30,16 @@ async fn stage_holding(spec: PolicySpec, url: &str) -> (Served, AppContext, Work
     (served, app, stage)
 }
 
-/// One turn of `stage` for a tenant's generate request of [`MODEL`] whose
-/// prompt is `size` token ids, under the priority header `class`: its
-/// context behind the turn, and whether the stage placed it. A context
-/// that is kept keeps its placement's send.
+/// One turn of `stage` for `ctx`, a tenant's generate request of
+/// [`MODEL`], with a prompt of `size` token ids and under the priority
+/// header `class`: its context behind the turn, and whether the stage
+/// placed it. A context that is kept keeps its placement's send.
 async fn kept_turn(
     stage: &WorkerSelectionStage,
-    app: &AppContext,
+    mut ctx: RequestContext,
     class: Option<&'static str>,
     size: usize,
 ) -> (RequestContext, bool) {
-    let mut ctx = accepted_now(app);
     ctx.input.headers = class.map(headers_asking);
     ctx.state.preparation = Some(PreparationOutput::Generate {
         original_text: None,
@@ -126,7 +126,7 @@ async fn a_starved_ticket_of_its_controller_takes_the_room_ahead_of_a_higher_ban
     let words = serde_json::json!({ "starvation_threshold_ms": 2_000 });
     let url = "grpc://127.0.0.1:8447";
     let (served, app, stage) = Box::pin(stage_holding(banded_spec(words), url)).await;
-    let in_class = |class| Box::pin(kept_turn(&stage, &app, class, 3));
+    let in_class = |class| Box::pin(kept_turn(&stage, accepted_now(&app), class, 3));
     let (ahead, placed) = in_class(Some("bulk")).await;
     assert!(placed, "the first request takes the worker's one send");
 
@@ -169,14 +169,14 @@ async fn a_starved_ticket_of_its_controller_takes_the_room_ahead_of_a_higher_ban
 
 /// [`banded_spec`] whose load limit sizes a request by its tokens, ten
 /// tokens a worker in the place of one send, on eight tickets a queue.
-/// Its queue of the band -100 says `first-fit` as its order, under a
+/// Its queue of the band -100 says `order` as its order, under a
 /// threshold of half a minute: no ticket of a case is starved. The
 /// threshold stands under the minute that a ticket waits at the longest,
 /// as the validator asks.
-fn fitting_first() -> PolicySpec {
+fn sized_spec(order: &str) -> PolicySpec {
     let words = serde_json::json!({
         "starvation_threshold_ms": 30_000,
-        "order": "first-fit",
+        "order": order,
     });
     let mut text = serde_json::to_value(banded_spec(words)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
@@ -193,7 +193,7 @@ fn fitting_first() -> PolicySpec {
 /// Under `first-fit` its controller places a small request while a large
 /// one of its band waits. The controller's spec sizes a request by its
 /// tokens on a load limit of ten tokens a worker, and its queue of the band
-/// -100 says `first-fit` ([`fitting_first`]). The gateway takes that spec,
+/// -100 says `first-fit` ([`sized_spec`]). The gateway takes that spec,
 /// and every request is of the class `bulk`. Two requests of five and of
 /// four tokens are placed, so one token stays free. A request of eight
 /// tokens then waits, and one of two tokens waits behind it: the
@@ -206,8 +206,8 @@ fn fitting_first() -> PolicySpec {
 #[tokio::test]
 async fn under_first_fit_its_controller_places_a_small_request_while_a_large_one_waits() {
     let url = "grpc://127.0.0.1:8448";
-    let (served, app, stage) = Box::pin(stage_holding(fitting_first(), url)).await;
-    let sized = |size| Box::pin(kept_turn(&stage, &app, Some("bulk"), size));
+    let (served, app, stage) = Box::pin(stage_holding(sized_spec("first-fit"), url)).await;
+    let sized = |size| Box::pin(kept_turn(&stage, accepted_now(&app), Some("bulk"), size));
     let (stays, placed) = sized(5).await;
     assert!(placed, "the load limit has room for five tokens");
     let (leaves, placed) = sized(4).await;
@@ -236,6 +236,96 @@ async fn under_first_fit_its_controller_places_a_small_request_while_a_large_one
     let turned = tokio::time::timeout(WITHIN, large).await;
     let (_kept, placed) = turned.expect("the large request's turn comes");
     assert!(placed, "the large request is placed behind them");
+    assert!(stands(&app), "the session stood throughout");
+
+    served.stopped().await;
+}
+
+/// The tenant whose two requests come first in the case of `tenant-fair`.
+const ONE: &str = "auth:one";
+
+/// The tenant whose one request comes behind them.
+const OTHER: &str = "auth:other";
+
+/// [`accepted_now`] for a request of the tenant `tenant`, in the place of
+/// the cases' one tenant. The stage reads the tenant from the request, as
+/// it does for a route's request.
+fn accepted_of(app: &AppContext, tenant: &str) -> RequestContext {
+    let mut ctx = accepted_now(app);
+    let caller = TenantRequestMeta::new(TenantKey::new(tenant));
+    ctx.input.tenant_request_meta = Some(caller.with_extension(AcceptedAt::now()));
+    ctx
+}
+
+/// Waits until the controller's page counts `filed` held requests of the
+/// band -100, [`WITHIN`] at the most. Each request of `waiting` is polled
+/// meanwhile, and waits.
+async fn until_held<F: Future + Unpin>(served: &Served, filed: u64, waiting: &mut [F]) {
+    let its_ticket = |page: &str| held_in(page, -100) >= filed;
+    let drive = || assert!(waiting.iter_mut().all(waits), "each request waits");
+    until_its_page(served, "a ticket of the band -100", drive, its_ticket).await;
+}
+
+/// Under `tenant-fair` its controller places another tenant's request
+/// while a tenant's second one waits. The controller's spec sizes a
+/// request by its tokens on a load limit of ten tokens a worker, and its
+/// queue of the band -100 says `tenant-fair` ([`sized_spec`]). The gateway
+/// takes that spec, and every request is of the class `bulk`. Two requests
+/// of five and of four tokens are placed, so one token stays free. Two
+/// requests of one tenant then wait, and one of another tenant behind
+/// them, each of two tokens: the controller's page counts three held
+/// requests.
+///
+/// The request of four tokens is let go. Five tokens are free: room for
+/// two of the three. The controller turns the first tenant's first ticket
+/// and then the other tenant's, past the first tenant's second one. Both
+/// requests are placed while that second one still waits. It is placed
+/// once the others are let go.
+///
+/// The stage reads each request's tenant from the request and tells the
+/// controller, which keeps a line of tickets for each tenant it is told.
+#[tokio::test]
+async fn under_tenant_fair_its_controller_places_another_tenant_past_a_tenants_second_request() {
+    let url = "grpc://127.0.0.1:8449";
+    let (served, app, stage) = Box::pin(stage_holding(sized_spec("tenant-fair"), url)).await;
+    let sized = |size| Box::pin(kept_turn(&stage, accepted_now(&app), Some("bulk"), size));
+    let (stays, placed) = sized(5).await;
+    assert!(placed, "the load limit has room for five tokens");
+    let (leaves, placed) = sized(4).await;
+    assert!(placed, "the load limit has room for four more");
+
+    let of = |tenant| {
+        Box::pin(kept_turn(
+            &stage,
+            accepted_of(&app, tenant),
+            Some("bulk"),
+            2,
+        ))
+    };
+    let mut first = of(ONE);
+    until_held(&served, 1, &mut [&mut first]).await;
+    let mut second = of(ONE);
+    until_held(&served, 2, &mut [&mut first, &mut second]).await;
+    let mut other = of(OTHER);
+    until_held(&served, 3, &mut [&mut first, &mut second, &mut other]).await;
+
+    drop(leaves);
+    let both = Box::pin(async { tokio::join!(&mut first, &mut other) });
+    let turned = tokio::time::timeout(WITHIN, both).await;
+    let ((kept, placed), (kept_other, placed_other)) =
+        turned.expect("the turns of the two tenants' first tickets come");
+    assert!(placed, "the first tenant's request is placed at its turn");
+    assert!(
+        placed_other,
+        "the other tenant's request is placed at its turn"
+    );
+    let waits_on = tokio::time::timeout(HELD, &mut second).await.is_err();
+    assert!(waits_on, "the first tenant's second request still waits");
+
+    drop((stays, kept, kept_other));
+    let turned = tokio::time::timeout(WITHIN, second).await;
+    let (_kept, placed) = turned.expect("the second request's turn comes");
+    assert!(placed, "the second request is placed behind them");
     assert!(stands(&app), "the session stood throughout");
 
     served.stopped().await;
