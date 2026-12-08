@@ -970,9 +970,10 @@ fn with_single_request<const REALTIME: bool, R>(
     // names: the call that places the request reads it off the request.
     let lacking = std::cell::Cell::new(None);
     // The cell it lends for the amount that a limit under `count-only`
-    // lacked: read behind the call, for the request's access-log record
-    // ([`would_refuse_logged`]).
+    // lacked, and its reader: where the maker ends, the amount goes on the
+    // request's access-log record ([`WouldRefuseLogged`]).
     let counted = std::cell::Cell::new(None);
+    let _logged = WouldRefuseLogged(&counted);
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
@@ -996,24 +997,27 @@ fn with_single_request<const REALTIME: bool, R>(
         let issued = IssuedSession::over(request.headers, own_id);
         request.issued_session = Some(&issued);
         let answer = with(&mut request);
-        would_refuse_logged(&counted);
         return says(answer, &issued);
     }
-    let answer = with(&mut request);
-    would_refuse_logged(&counted);
-    answer
+    with(&mut request)
 }
 
 /// Hands the request's access-log record the amount that a rate limit under
 /// `count-only` lacked, where the request's placing call wrote one in the
 /// cell the request lent: the name of the limit's field
 /// ([`LimitAmount::name`]), on the request's span
-/// ([`would_refuse`](crate::middleware::logging::would_refuse)). A request
-/// that each such limit had room for pays the test of the cell.
-#[inline(always)]
-fn would_refuse_logged(counted: &std::cell::Cell<Option<LimitAmount>>) {
-    if let Some(amount) = counted.get() {
-        would_refuse(amount.name());
+/// ([`would_refuse`](crate::middleware::logging::would_refuse)). A maker
+/// holds it beside the cell, and it reads the cell where the maker ends:
+/// the maker's answer is written once, as with no cell. A request that each
+/// such limit had room for pays the test of the cell.
+struct WouldRefuseLogged<'c>(&'c std::cell::Cell<Option<LimitAmount>>);
+
+impl Drop for WouldRefuseLogged<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(amount) = self.0.get() {
+            would_refuse(amount.name());
+        }
     }
 }
 
@@ -3596,6 +3600,7 @@ fn with_pair_request<'e, R>(
     // ([`with_single_request`]).
     let lacking = std::cell::Cell::new(None);
     let counted = std::cell::Cell::new(None);
+    let _logged = WouldRefuseLogged(&counted);
     let mut request = match encode {
         None => {
             // A pair alone is decided in its prefill and decode phases.
@@ -3656,12 +3661,9 @@ fn with_pair_request<'e, R>(
         let issued = IssuedSession::over(request.headers, own);
         request.issued_session = Some(&issued);
         let answer = ask(&mut request);
-        would_refuse_logged(&counted);
         return says(answer, &issued);
     }
-    let answer = ask(&mut request);
-    would_refuse_logged(&counted);
-    answer
+    ask(&mut request)
 }
 
 /// [`select_pair`] where the gateway started Grand Central, out of
