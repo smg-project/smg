@@ -202,10 +202,19 @@ fn the_committed_schema_admits_a_filter_by_its_name_and_by_its_name_with_paramet
         ])
     );
     // The rule of `has-room`: its two required parts, no other key, and
-    // the names it may sum.
+    // the names it may sum. The word that left the rule names no value: its
+    // schema is null alone.
     let rule = &defs["HasRoomParams"];
-    assert_eq!(rule["required"], serde_json::json!(["used", "capacity"]));
+    assert_eq!(
+        rule["required"],
+        serde_json::json!(["used", "capacity_per_worker"])
+    );
     assert_eq!(rule["additionalProperties"], false);
+    assert_eq!(rule["properties"]["capacity"]["type"], "null");
+    assert_eq!(
+        rule["properties"]["capacity_per_worker"]["$ref"],
+        "#/$defs/Capacity"
+    );
     let names = &rule["properties"]["used"]["propertyNames"]["anyOf"];
     let listed = names[0]["enum"]
         .as_array()

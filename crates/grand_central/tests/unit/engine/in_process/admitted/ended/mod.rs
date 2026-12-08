@@ -344,7 +344,7 @@ fn an_end_takes_no_send_that_a_report_states() {
 #[test]
 fn a_profiles_stage_reads_an_ended_send_until_a_report_states_it() {
     let mut document = stock("round_robin");
-    let room = json!({ "has-room": { "used": { "sent.requests": 1 }, "capacity": 1 } });
+    let room = json!({ "has-room": { "used": { "sent.requests": 1 }, "capacity_per_worker": 1 } });
     let room: FilterSpec = serde_json::from_value(room).expect("a rule of `has-room`");
     let profile = document.profiles.get_mut("round_robin");
     profile.expect("the preset's profile").filter.push(room);

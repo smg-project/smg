@@ -1994,6 +1994,7 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
 57. The admission in three blocks: `rate_limits`, `load_limits` and `scheduler` with its `queues`.
     Recommended: yes, as one marked break of the spec's format.
     The cost: a queue has no default range, and four queues are the most.
+    The rule of `has-room` writes `capacity_per_worker` too.
     [A scheduler by band](#a-scheduler-by-band) states the block.
 
 ## Build order
@@ -2119,6 +2120,8 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
     Built: the block `scheduler` with `mode`, `retry_after_s`, the cap `size` and the list `queues`, a load limit's `capacity_per_worker`, and an admission that is on where a binding names it.
     A spec that writes one of the eight old words is refused for one release, in a text that names its new place.
     No series, no label and no name of the engine turned.
+
+    Built behind it, by a piece of its own: the rule of `has-room` writes `capacity_per_worker`, and refuses `capacity` for one release in a text that names the new word.
 
 ## Out of scope
 

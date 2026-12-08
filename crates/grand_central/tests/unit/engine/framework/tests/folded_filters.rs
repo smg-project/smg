@@ -772,7 +772,7 @@ fn has_room_with_a_rule_folds_into_nothing_and_still_draws_first() {
     };
     let bare = engine(r#""has-room""#);
     assert!(bare.row_tests[0].is_some(), "the host's bit folds");
-    let rule = engine(r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity":8}}"#);
+    let rule = engine(r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity_per_worker":8}}"#);
     assert!(rule.row_tests[0].is_none(), "the rule is asked as a stage");
     assert!(draws_first(&bare.profiles[0]) && draws_first(&rule.profiles[0]));
 }

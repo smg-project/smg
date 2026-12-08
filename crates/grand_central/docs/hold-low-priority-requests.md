@@ -123,7 +123,7 @@ profiles:
       - not-overloaded
       - has-room:
           used: { load.queued: 1, sent.requests: 1 }
-          capacity: 3
+          capacity_per_worker: 3
       - not-tried
     score: [least-load]
     pick: best

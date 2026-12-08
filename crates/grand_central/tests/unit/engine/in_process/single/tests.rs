@@ -1609,8 +1609,9 @@ fn roomed_document() -> PolicySpec {
     let profile = document.profiles.get_mut("cache_aware");
     let room = HasRoomParams {
         used: BTreeMap::from([("candidate.in_flight".to_owned(), 1.0)]),
-        capacity: Capacity::Fixed(100.0),
+        capacity_per_worker: Some(Capacity::Fixed(100.0)),
         headroom: 0.0,
+        capacity: None,
     };
     let filters = &mut profile.expect("the preset's profile").filter;
     filters.push(FilterStage::HasRoom(room).into());

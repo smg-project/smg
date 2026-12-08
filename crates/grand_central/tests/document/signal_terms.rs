@@ -211,7 +211,7 @@ fn a_stage_that_names_a_signal_asks_for_each_requests_size_where_it_prices_the_s
     assert!(!priced("sent.requests").needs().prompt_size);
     let bounded = |sent: &str| {
         has_room(&format!(
-            "used: {{{sent}: 1, signal.{PENDING}: 1}}, capacity: 1000"
+            "used: {{{sent}: 1, signal.{PENDING}: 1}}, capacity_per_worker: 1000"
         ))
     };
     assert!(bounded("sent.tokens").needs().prompt_size);
@@ -301,7 +301,7 @@ fn the_least_reported_cost_is_taken_with_the_signal_terms_in_it() {
 fn a_signals_capacity_keeps_the_rows_under_the_bound() {
     let engine = has_room(&format!(
         "used: {{signal.{USED}: 1, request.prompt_tokens: 1}}, \
-         capacity: signal.{CAPACITY}, headroom: 0.25"
+         capacity_per_worker: signal.{CAPACITY}, headroom: 0.25"
     ));
     let rows: Vec<_> = (0..8).map(|position| row(position, 0)).collect();
     let cells = rooms(&[
@@ -328,7 +328,7 @@ fn a_signals_capacity_keeps_the_rows_under_the_bound() {
 #[test]
 fn a_rule_sums_a_signal_under_a_written_capacity() {
     let engine = has_room(&format!(
-        "used: {{candidate.in_flight: 100, signal.{PENDING}: 1}}, capacity: 1000"
+        "used: {{candidate.in_flight: 100, signal.{PENDING}: 1}}, capacity_per_worker: 1000"
     ));
     let rows = [row(0, 2), row(1, 2), row(2, 0), row(3, 0)];
     // 800 pending tokens and two requests in flight are at the bound. A
@@ -345,7 +345,7 @@ fn a_rule_sums_a_signal_under_a_written_capacity() {
 #[test]
 fn a_rule_that_names_a_signal_counts_the_profiles_sends() {
     let engine = has_room(&format!(
-        "used: {{sent.tokens: 1, signal.{PENDING}: 1}}, capacity: 1000"
+        "used: {{sent.tokens: 1, signal.{PENDING}: 1}}, capacity_per_worker: 1000"
     ));
     let rows = [row(0, 0), row(1, 0)];
     let cells = pending(&[fresh(700.0), fresh(700.0)]);
@@ -364,7 +364,7 @@ fn a_rule_that_names_a_signal_counts_the_profiles_sends() {
 #[test]
 fn the_requests_size_alone_under_a_signals_capacity_keeps_the_rows_it_fits() {
     let engine = has_room(&format!(
-        "used: {{request.prompt_tokens: 1}}, capacity: signal.{CAPACITY}"
+        "used: {{request.prompt_tokens: 1}}, capacity_per_worker: signal.{CAPACITY}"
     ));
     let rows = [row(0, 0), row(1, 0), row(2, 0)];
     let holds = |capacity: f64| (fresh(capacity), SignalCell::NONE);
@@ -386,7 +386,7 @@ fn the_requests_size_alone_under_a_signals_capacity_keeps_the_rows_it_fits() {
 fn the_output_limit_reserves_room_in_a_rule_that_names_a_signal() {
     let engine = has_room(&format!(
         "used: {{signal.{USED}: 1, request.max_output_tokens: 0.25, request.prompt_tokens: 1}}, \
-         capacity: signal.{CAPACITY}"
+         capacity_per_worker: signal.{CAPACITY}"
     ));
     let rows = [row(0, 0), row(1, 0)];
     let cells = rooms(&[
@@ -411,7 +411,7 @@ fn the_output_limit_reserves_room_in_a_rule_that_names_a_signal() {
 #[test]
 fn the_output_limit_alone_under_a_signals_capacity_keeps_the_rows_it_fits() {
     let engine = has_room(&format!(
-        "used: {{request.max_output_tokens: 1}}, capacity: signal.{CAPACITY}"
+        "used: {{request.max_output_tokens: 1}}, capacity_per_worker: signal.{CAPACITY}"
     ));
     let rows = [row(0, 0), row(1, 0)];
     let holds = |capacity: f64| (fresh(capacity), SignalCell::NONE);
@@ -429,7 +429,9 @@ fn the_output_limit_alone_under_a_signals_capacity_keeps_the_rows_it_fits() {
 #[test]
 fn a_signal_alone_under_a_number_is_a_rule_and_the_requests_size_alone_is_none() {
     // A signal reads a worker: summed alone under a number it is a rule.
-    let engine = has_room(&format!("used: {{signal.{PENDING}: 1}}, capacity: 1000"));
+    let engine = has_room(&format!(
+        "used: {{signal.{PENDING}: 1}}, capacity_per_worker: 1000"
+    ));
     let rows = [row(0, 0), row(1, 0)];
     let cells = pending(&[fresh(1_000.0), fresh(1_001.0)]);
     assert_eq!(kept(&engine, &facts(Some(&cells), 0), &rows), [0]);
@@ -437,7 +439,7 @@ fn a_signal_alone_under_a_number_is_a_rule_and_the_requests_size_alone_is_none()
     // path refuses it. Under a signal's capacity it is a rule, as the case
     // above holds.
     let error = refused(
-        "healthy, {has-room: {used: {request.prompt_tokens: 1}, capacity: 1000}}",
+        "healthy, {has-room: {used: {request.prompt_tokens: 1}, capacity_per_worker: 1000}}",
         "least-requests",
     );
     assert_eq!(error.field_path(), "profiles.p.filter[1].has-room.used");
@@ -449,9 +451,10 @@ fn a_signal_alone_under_a_number_is_a_rule_and_the_requests_size_alone_is_none()
 
 #[test]
 fn a_rule_that_names_a_signal_and_one_that_names_none_each_keep_what_they_kept_alone() {
-    let by_report = "{has-room: {used: {load.resident_tokens: 1}, capacity: 1000}}";
-    let by_signal =
-        format!("{{has-room: {{used: {{signal.{USED}: 1}}, capacity: signal.{CAPACITY}}}}}");
+    let by_report = "{has-room: {used: {load.resident_tokens: 1}, capacity_per_worker: 1000}}";
+    let by_signal = format!(
+        "{{has-room: {{used: {{signal.{USED}: 1}}, capacity_per_worker: signal.{CAPACITY}}}}}"
+    );
     let engine = |filters: &str| {
         document(filters, "least-requests")
             .validate()
@@ -486,7 +489,7 @@ fn a_rule_that_names_a_signal_and_one_that_names_none_each_keep_what_they_kept_a
 fn a_capacity_past_its_signals_maximum_age_is_no_capacity() {
     // The signal that ends at half a second holds the capacity here.
     let engine = has_room(&format!(
-        "used: {{candidate.in_flight: 1}}, capacity: signal.{PENDING}"
+        "used: {{candidate.in_flight: 1}}, capacity_per_worker: signal.{PENDING}"
     ));
     let rows = [row(0, 1), row(1, 1), row(2, 1)];
     let cells = pending(&[aged(8.0, 500), aged(8.0, 501), fresh(8.0)]);
@@ -496,7 +499,7 @@ fn a_capacity_past_its_signals_maximum_age_is_no_capacity() {
 #[test]
 fn under_a_capacity_of_zero_no_row_fits_and_the_decision_stands() {
     let engine = has_room(&format!(
-        "used: {{candidate.in_flight: 1}}, capacity: signal.{CAPACITY}"
+        "used: {{candidate.in_flight: 1}}, capacity_per_worker: signal.{CAPACITY}"
     ));
     // The second row holds nothing: a plain compare would pass it against
     // a capacity of zero.
@@ -527,7 +530,7 @@ profiles:
   p:
     filter:
       - healthy
-      - has-room: {{used: {{load.queued: 1, signal.{PENDING}: 1}}, capacity: 10}}
+      - has-room: {{used: {{load.queued: 1, signal.{PENDING}: 1}}, capacity_per_worker: 10}}
     score: [least-requests]
     pick: best
 "
@@ -621,7 +624,7 @@ bindings:
 #[test]
 fn where_every_row_lacks_the_value_the_filter_steps_aside() {
     let engine = has_room(&format!(
-        "used: {{signal.{USED}: 1}}, capacity: signal.{CAPACITY}"
+        "used: {{signal.{USED}: 1}}, capacity_per_worker: signal.{CAPACITY}"
     ));
     let rows = [row(0, 3), row(1, 1), row(2, 2)];
     let picks_the_least = |facts: &RequestFacts<'_>| {
@@ -665,7 +668,7 @@ fn an_undeclared_signal_is_refused_by_the_path_of_its_term() {
         ),
         (
             refused(
-                &rule("used: {signal.kv_nothing: 1}, capacity: 10"),
+                &rule("used: {signal.kv_nothing: 1}, capacity_per_worker: 10"),
                 "least-requests",
             ),
             "profiles.p.filter[1].has-room.used",
@@ -674,11 +677,11 @@ fn an_undeclared_signal_is_refused_by_the_path_of_its_term() {
         (
             refused(
                 &rule(&format!(
-                    "used: {{signal.{USED}: 1}}, capacity: signal.kv_nothing"
+                    "used: {{signal.{USED}: 1}}, capacity_per_worker: signal.kv_nothing"
                 )),
                 "least-requests",
             ),
-            "profiles.p.filter[1].has-room.capacity",
+            "profiles.p.filter[1].has-room.capacity_per_worker",
             "signal.kv_nothing",
         ),
     ] {
@@ -720,15 +723,17 @@ fn a_profile_whose_stage_names_a_signal_declares_the_cells_and_no_other_does() {
     assert!(priced.needs_for("m", Phase::Single).signal_cells);
     assert!(!priced.needs().loads, "a signal is no report");
     let bounded = has_room(&format!(
-        "used: {{candidate.in_flight: 1}}, capacity: signal.{CAPACITY}"
+        "used: {{candidate.in_flight: 1}}, capacity_per_worker: signal.{CAPACITY}"
     ));
     assert!(bounded.needs().signal_cells);
-    let summed = has_room(&format!("used: {{signal.{USED}: 1}}, capacity: 10"));
+    let summed = has_room(&format!(
+        "used: {{signal.{USED}: 1}}, capacity_per_worker: 10"
+    ));
     assert!(summed.needs().signal_cells);
     // The signals are declared and no stage names one.
     let unread = least_cost("terms: {candidate.in_flight: 1}");
     assert!(!unread.needs().signal_cells);
-    let plain = has_room("used: {candidate.in_flight: 1}, capacity: 10");
+    let plain = has_room("used: {candidate.in_flight: 1}, capacity_per_worker: 10");
     assert!(!plain.needs().signal_cells);
 }
 
@@ -755,7 +760,7 @@ fn a_document_that_declares_no_signals_reads_no_cell_and_decides_as_it_did() {
         "apiVersion: {API_VERSION}
 profiles:
   p:
-    filter: [healthy, {{has-room: {{used: {{candidate.in_flight: 1}}, capacity: 12}}}}]
+    filter: [healthy, {{has-room: {{used: {{candidate.in_flight: 1}}, capacity_per_worker: 12}}}}]
     score: [{{least-cost: {{terms: {{candidate.in_flight: 100}}}}}}]
     pick: best
 "
@@ -784,7 +789,7 @@ profiles:
 fn the_reports_two_capacity_names_bound_a_row() {
     let engine = has_room(&format!(
         "used: {{signal.{USED}: 1, request.prompt_tokens: 1}}, \
-         capacity: signal.{CAPACITY}, headroom: 0.5"
+         capacity_per_worker: signal.{CAPACITY}, headroom: 0.5"
     ));
     let rows = [row(0, 0), row(1, 0), row(2, 0)];
     let cells = rooms(&[

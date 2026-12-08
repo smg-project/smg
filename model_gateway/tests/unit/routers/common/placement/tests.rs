@@ -4502,7 +4502,7 @@ fn a_stated_output_limit_reserves_room_under_a_rule_that_names_it() {
     // has room up to 150.
     let document: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{
-                "filter":[{"has-room":{"used":{"candidate.in_flight":100,"request.max_output_tokens":1},"capacity":150}}],
+                "filter":[{"has-room":{"used":{"candidate.in_flight":100,"request.max_output_tokens":1},"capacity_per_worker":150}}],
                 "pick":"round-robin"}}}"#,
     )
     .expect("a policy document");
