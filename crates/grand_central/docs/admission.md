@@ -245,8 +245,10 @@ A held request is sized by the rows that its decision is named, on whichever roa
   The estimate reads the column's deepest entry among the prefills that the pair can go to.
 
 - An encode request of a held band is sized as its pair is, with an item or with none.
-  One of a band that its admission does not hold takes no step and states no holding.
-  Its send counts whole, where a pair's send counts what its prefill leaves.
+  One of a band that its admission does not hold takes no step.
+
+- Every encode request states what its prefill holds, where its own profile reads holders at the prefill phase.
+  So its prefill's send counts what that worker leaves, as a pair's send does: in every band, and under no admission too.
 
 - Three roads fill that column: the index's rows, the record's rows, and the match of a tree that the host lends for the prefill phase.
 
@@ -2192,7 +2194,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
     Built so far, in a host's own process: the term on a load limit of the `single` side, and of both sides of a pair or an encode request.
     The WARN of a read depth of 256 hashes or fewer is said for such a load limit too, the decodes' apart: it reads no estimate.
     The two sides' cases are the crate's own: no case of the gateway runs the term there yet.
-    Still to build: the statement for an encode request of a band that its admission does not hold; until then its send counts whole.
+    Built too: an encode request's statement in a band that its admission does not hold, and under no admission: its prefill's send counts what that worker leaves.
 
 13. **Both under a controller**, whose frame already carries the prompt's tokens and its block hashes.
 

@@ -421,16 +421,15 @@ fn a_charged_encode_request_books_its_estimate_and_keeps_its_word() {
 }
 
 /// An encode request of a band that its admission does not hold takes no
-/// step, so nothing sizes it and its pick states no holding: its prefill's
-/// send to the holder of its prompt counts whole. A pair's pick states what
-/// its prefill holds in every band, so such a pair's send counts what its
-/// prefill leaves, the floor.
+/// step, so nothing sizes it. Its pick states what its prefill holds all
+/// the same, as a pair's does in every band: its prefill's send to the
+/// holder of its prompt counts what that worker leaves, the floor.
 #[test]
-fn an_encode_request_of_a_band_that_is_not_held_counts_its_send_whole() {
+fn an_encode_request_of_a_band_that_is_not_held_counts_what_its_prefill_leaves() {
     let whole = f64::from(PROMPT);
     let tokens = prompt(0);
     let entry = Entry(&tokens);
-    for (encodes, second) in [(true, whole), (false, FLOOR)] {
+    for encodes in [true, false] {
         let presets = if encodes {
             encode_presets()
         } else {
@@ -450,8 +449,12 @@ fn an_encode_request_of_a_band_that_is_not_held_counts_its_send_whole() {
             sent.push(request);
         }
         assert!(Arc::ptr_eq(&sent[1].worker, &sent[0].worker), "its holder");
-        assert_eq!(sent[1].overlap.of == 0, encodes, "{:?}", sent[1].overlap);
-        assert_eq!(held(engine).0[0], whole + second, "encodes: {encodes}");
+        let stated = sent[1].overlap;
+        assert!(
+            stated.of != 0 && stated.blocks == stated.of,
+            "encodes: {encodes}: {stated:?}"
+        );
+        assert_eq!(held(engine).0[0], whole + FLOOR, "encodes: {encodes}");
     }
 }
 
@@ -665,11 +668,13 @@ fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
     assert!(engine.in_force().sizes_encode, "an `epd` binding names it");
     let three = Three::new();
     assert_eq!(may(engine, &three), (true, true), "not asked yet");
+    // Its pick states what its prefill holds all the same: a miss of the
+    // prompt's blocks.
     let first = place(engine, &three);
-    assert!(matches!(first, Ok(0)), "no holding is stated: {first:?}");
+    assert!(matches!(first, Ok(1..)), "a miss is stated: {first:?}");
     assert_eq!(may(engine, &three), (false, false), "none holds this model");
     let again = place(engine, &three);
-    assert!(matches!(again, Ok(0)), "asked as ever: {again:?}");
+    assert!(matches!(again, Ok(1..)), "asked as ever: {again:?}");
 
     // The admission is this model's.
     let engine = kept(InProcess::new(pair_sized(keyed_by_block(encode_presets()))));

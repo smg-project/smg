@@ -704,13 +704,11 @@ pub enum OverlapSource {
 /// a caller's column, or the rows a caller named. No stage is asked. A
 /// pair's first decision states the same of its prefill, which is its first
 /// target's worker, from the prefills' column: a pick has room for one
-/// statement, so nothing is stated of the decode. A decision given no rows
-/// states nothing. Neither does a pair's decode decided again, an encode
-/// request's pair, or a pick the binding's sessions rule keeps from the
-/// profile. One encode request's pair states what a pair's does: a request
-/// of a held band whose admission sizes it by its prefills' column, under
-/// a load limit that reads the tokens left to prefill. A single request
-/// decided inside a placement map its host
+/// statement, so nothing is stated of the decode. An encode request's pair
+/// states what a pair's does, of its prefill, with an item as with none. A
+/// decision given no rows states nothing. Neither does a pair's decode
+/// decided again, or a pick the binding's sessions rule keeps from the
+/// profile. A single request decided inside a placement map its host
 /// lends under a hash index states no share, as the classic policy
 /// observes no match ratio under that index. Under a count of sends that
 /// credits a send's remainder its pick of a worker the head names states

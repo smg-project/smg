@@ -11,6 +11,7 @@ mod canary_by_request;
 mod encoders_load_limit;
 #[path = "encode/admission/held.rs"]
 mod held;
+mod holding;
 #[path = "encode/admission/limit.rs"]
 mod limit;
 mod named;

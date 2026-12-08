@@ -717,7 +717,7 @@ impl<'m> Unfiled<'m> {
 /// covers is asked of such load limits ahead of its decline. A single request
 /// of such load limits takes the step with its estimate ([`single_sized`]),
 /// and so does a pair that is sized by its prefills' column
-/// ([`pair_step`]), or an encode request that is ([`encode_step`]). A
+/// ([`pair_step`]), or an encode request that is ([`sized_step`]). A
 /// caller that read the load limits' word ahead of the step reads it once:
 /// the step is in line there.
 ///
@@ -1806,12 +1806,7 @@ pub(super) fn pair_estimate(
 }
 
 /// The admission step of a pair that is sized by its prefills' column
-/// ([`pair_inside`]): [`pair`]'s step with `left`, the pair's estimate of
-/// the tokens it leaves to prefill, or its whole prompt where its decision
-/// was declined ahead of that column. Its part books the estimate on the
-/// prefills and the whole prompt on the decodes: a decode worker prefills
-/// nothing. An admission that keeps no booking judges and counts the same
-/// part.
+/// ([`pair_inside`]): [`sized_step`] over a pair's two pools.
 pub(super) fn pair_step<'m>(
     own: Loaded<'_, '_>,
     load_limits: &'m Arc<LoadLimits>,
@@ -1820,27 +1815,20 @@ pub(super) fn pair_step<'m>(
     now: Instant,
     left: u32,
 ) -> Step<'m> {
-    let keeps = load_limits.hold().keeps();
-    step_as(
-        own,
-        load_limits,
-        facts,
-        FIRST | DECODES,
-        late,
-        None,
-        now,
-        keeps,
-        Some(left),
-    )
+    sized_step(own, load_limits, facts, FIRST | DECODES, late, now, left)
 }
 
-/// [`pair_step`] for an encode request that is sized by its prefills'
-/// column ([`pair_inside`]), over `road`, the pools of its own road: its
+/// The admission step of a request that is sized by its prefills' column
+/// ([`pair_inside`]), over `road`, the pools of its own road: [`pair`]'s
+/// step with `left`, the request's estimate of the tokens it leaves to
+/// prefill, or its whole prompt where its decision was declined ahead of
+/// that column. A pair's road is its two pools. An encode request's is its
 /// pair's two, and the encoders' too where it states an item and its load
-/// limits may read their pool. Its part is its pair's: the estimate on the
-/// prefills and the whole prompt on the decodes. No part books on a load
-/// limit of the encoders, which only gates.
-pub(super) fn encode_step<'m>(
+/// limits may read their pool. The part books the estimate on the prefills
+/// and the whole prompt on the decodes: a decode worker prefills nothing.
+/// No part books on a load limit of the encoders, which only gates. An
+/// admission that keeps no booking judges and counts the same part.
+pub(super) fn sized_step<'m>(
     own: Loaded<'_, '_>,
     load_limits: &'m Arc<LoadLimits>,
     facts: &RequestFacts<'_>,

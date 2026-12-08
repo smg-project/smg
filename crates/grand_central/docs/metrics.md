@@ -293,10 +293,7 @@ Under the engine `smg_cache_aware_match_ratio` is observed from the overlap a pi
 - A pair's pick states what its prefill holds and nothing of its decode.
   So a pair's placement observes once at most, where a classic pair can observe each `cache_aware` side.
 
-- An encode request decided with its items states none yet, so it observes nothing.
-  One that names a worker and is answered as a pair states what a pair does.
-
-- An encode request of a held band states what a pair does too, under a load limit that reads `sent.uncached_tokens`.
+- An encode request's pick states what a pair's does, with an item or with none.
   Its placement observes once at most, as a pair's does.
 
 - Under a hash index a single request decided inside the placement map the gateway lends states no share.

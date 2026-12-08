@@ -91,7 +91,7 @@ fn a_band_reads_its_entrys_longest_wait_and_cap() {
 /// once its mode is `count-only`: it refuses no request at a cap.
 #[test]
 fn the_count_of_an_entrys_own_cap_is_told_where_an_entry_is_listed() {
-    let told = |mode: &str, queues: Option<Value>| {
+    let told = |mode: AdmissionMode, queues: Option<Value>| {
         let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
         let mut document = holding(stock("round_robin"), 1, load_limits, 3);
         if let Some(queues) = queues {
@@ -99,7 +99,7 @@ fn the_count_of_an_entrys_own_cap_is_told_where_an_entry_is_listed() {
         }
         let batch = document.admissions.get_mut("batch").expect("the admission");
         let scheduler = batch.scheduler.as_mut().expect("a scheduler");
-        scheduler.mode = serde_json::from_value(json!(mode)).expect("a mode");
+        scheduler.mode = mode;
         let mut rows = Vec::new();
         hosted(&document).admission_counts(|row| {
             if row.result == AdmissionResult::BandFull {
@@ -108,15 +108,16 @@ fn the_count_of_an_entrys_own_cap_is_told_where_an_entry_is_listed() {
         });
         rows
     };
-    assert!(told("enforce", None).is_empty(), "one queue, no row");
+    let enforce = AdmissionMode::Enforce;
+    assert!(told(enforce, None).is_empty(), "one queue, no row");
     let queues = json!([
         { "priority": { "max": -101 }, "size": 3, "timeout_ms": 1000 },
         { "priority": { "min": -100, "max": -100 }, "size": 1, "timeout_ms": 250 },
         { "priority": { "min": -99, "max": -1 }, "size": 3, "timeout_ms": 1000 },
     ]);
-    let counting = told("count-only", Some(queues.clone()));
+    let counting = told(AdmissionMode::CountOnly, Some(queues.clone()));
     assert!(counting.is_empty(), "no row under count-only: {counting:?}");
-    let listed = told("enforce", Some(queues));
+    let listed = told(enforce, Some(queues));
     assert!(listed.contains(&(Some(-100), 0)), "{listed:?}");
     assert!(listed.iter().all(|(_, count)| *count == 0), "{listed:?}");
 }
