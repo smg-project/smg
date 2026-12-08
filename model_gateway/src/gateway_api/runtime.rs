@@ -247,7 +247,7 @@ impl GatewayApiRuntimeOptions {
                 gateway_addresses: self.gateway_addresses.clone(),
                 require_secret_objects: self.watch_secrets,
                 config_maps_watched: self.watch_backend_tls,
-                ..CompilerConfig::default()
+                backend_tls_policies_watched: self.watch_backend_tls,
             },
             namespace: self.namespace.clone(),
             gateway: self.target_gateway.clone(),

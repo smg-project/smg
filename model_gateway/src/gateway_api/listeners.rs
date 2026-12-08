@@ -18,7 +18,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener},
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, OnceLock,
     },
     task::{Context, Poll},
@@ -37,11 +37,11 @@ use axum_server::{
     tls_rustls::RustlsConfig,
     Handle,
 };
-use futures::future::join_all;
+use futures::{future::join_all, task::AtomicWaker};
 use futures_util::future::{ready, Either, Ready};
 use rustls::{
     crypto::ring,
-    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, UnixTime},
     server::{
         danger::ClientCertVerifier, ClientHello, NoServerSessionStorage, ResolvesServerCert,
         WebPkiClientVerifier,
@@ -53,6 +53,7 @@ use sha2::{Digest, Sha256};
 use smg_gateway_api::compiler::CompiledClientValidation;
 use thiserror::Error;
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{watch, Mutex},
     task::JoinHandle,
 };
@@ -209,23 +210,162 @@ impl ClientCertIdentity {
     }
 }
 
+/// Active frontend client-certificate validation policy shared between
+/// [`ActiveHttpsState`] and every [`ClientCertService`] on that listener.
+#[derive(Clone, Debug)]
+struct ActiveClientValidation {
+    digest: [u8; 32],
+    verifier: Arc<dyn ClientCertVerifier>,
+}
+
+const STREAM_OPEN: u8 = 0;
+const STREAM_CLOSE_ARMED: u8 = 1;
+const STREAM_CLOSE_AFTER_FLUSH: u8 = 2;
+const STREAM_CLOSED: u8 = 3;
+
+/// Per-connection coordination handle allowing [`ClientCertService`] to force
+/// an HTTP/2 connection closed right after its `421 Misdirected Request`
+/// response is written and flushed, so pooled HTTP/2 clients do not remain
+/// stuck receiving `421` indefinitely.
+#[derive(Debug, Default)]
+struct StaleCloseHandle {
+    state: AtomicU8,
+    read_waker: AtomicWaker,
+}
+
+impl StaleCloseHandle {
+    fn request_close_after_flush(&self) {
+        let _ = self.state.compare_exchange(
+            STREAM_OPEN,
+            STREAM_CLOSE_ARMED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn on_written(&self) {
+        let _ = self.state.compare_exchange(
+            STREAM_CLOSE_ARMED,
+            STREAM_CLOSE_AFTER_FLUSH,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn on_flushed(&self) {
+        if self
+            .state
+            .compare_exchange(
+                STREAM_CLOSE_AFTER_FLUSH,
+                STREAM_CLOSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.read_waker.wake();
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == STREAM_CLOSED
+    }
+}
+
+/// Stream wrapper that cleanly reports EOF to the reader once a `421` stale
+/// HTTP/2 response has been written and flushed.
+#[derive(Debug)]
+struct CloseOnStaleStream<S> {
+    inner: S,
+    close: Arc<StaleCloseHandle>,
+}
+
+impl<S> CloseOnStaleStream<S> {
+    fn new(inner: S, close: Arc<StaleCloseHandle>) -> Self {
+        Self { inner, close }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CloseOnStaleStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.close.is_closed() {
+            return Poll::Ready(Ok(()));
+        }
+        self.close.read_waker.register(cx.waker());
+        if self.close.is_closed() {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CloseOnStaleStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &poll {
+            if *n > 0 {
+                self.close.on_written();
+            }
+        }
+        poll
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &poll {
+            if *n > 0 {
+                self.close.on_written();
+            }
+        }
+        poll
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(poll, Poll::Ready(Ok(()))) {
+            self.close.on_flushed();
+        }
+        poll
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// Acceptor wrapper placed beneath `RustlsAcceptor` so every accepted TLS
 /// connection lazily extracts [`ClientCertIdentity`] once from
 /// [`axum_server::tls::TlsInfo::peer_certificates`] and injects it into every
-/// request on that connection, while rejecting stale keep-alive/HTTP2
-/// connections if frontend client-certificate validation is later enabled or
-/// rotated.
+/// request on that connection, while re-verifying peer certificates once per
+/// CA digest change and closing stale keep-alive/HTTP2 connections if
+/// validation fails.
 #[derive(Clone, Debug)]
 struct ClientCertAcceptor<A> {
     inner: A,
-    active_digest: Arc<ArcSwap<Option<[u8; 32]>>>,
+    active_validation: Arc<ArcSwap<Option<ActiveClientValidation>>>,
 }
 
 impl<A> ClientCertAcceptor<A> {
-    fn new(inner: A, active_digest: Arc<ArcSwap<Option<[u8; 32]>>>) -> Self {
+    fn new(inner: A, active_validation: Arc<ArcSwap<Option<ActiveClientValidation>>>) -> Self {
         Self {
             inner,
-            active_digest,
+            active_validation,
         }
     }
 }
@@ -234,53 +374,65 @@ impl<A, I, S> Accept<I, S> for ClientCertAcceptor<A>
 where
     A: Accept<I, S>,
     A::Future: Send + 'static,
-    A::Stream: Send + 'static,
+    A::Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     A::Service: Send + 'static,
 {
-    type Stream = A::Stream;
+    type Stream = CloseOnStaleStream<A::Stream>;
     type Service = ClientCertService<A::Service>;
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
 
     fn accept(&self, stream: I, service: S) -> Self::Future {
-        // Capture the active CA policy digest BEFORE the TLS handshake starts
-        // so a concurrent CA rotation can never stamp a pre-rotation handshake
-        // with the new digest.
-        let established_digest = **self.active_digest.load();
-        let active_digest = Arc::clone(&self.active_digest);
+        let active_validation = Arc::clone(&self.active_validation);
         let inner = self.inner.accept(stream, service);
         Box::pin(async move {
             let (stream, service) = inner.await?;
+            let close_handle = Arc::new(StaleCloseHandle::default());
             Ok((
-                stream,
-                ClientCertService::new(service, established_digest, active_digest),
+                CloseOnStaleStream::new(stream, Arc::clone(&close_handle)),
+                ClientCertService::new(service, active_validation, close_handle),
             ))
         })
     }
 }
 
+/// Cached result of verifying a connection's peer certificate chain against a
+/// specific client-CA trust-store digest.
+#[derive(Clone, Copy, Debug)]
+struct VerificationCacheEntry {
+    digest: [u8; 32],
+    valid: bool,
+}
+
+type VerificationCache = Arc<ArcSwap<Option<VerificationCacheEntry>>>;
+
 /// Per-connection Tower service that parses [`ClientCertIdentity`] at most once
 /// from the connection's `Arc<TlsInfo>` extension, attaches it to every request
-/// served on that connection, and rejects stale connections with
-/// `421 Misdirected Request` once mTLS is enabled or its CA trust store rotates.
+/// served on that connection, and re-verifies the peer certificate chain once
+/// whenever the active client-CA digest changes. Connections whose peer
+/// certificate is missing or no longer trusted are rejected with
+/// `421 Misdirected Request` and closed cleanly (HTTP/1.x `Connection: close`,
+/// HTTP/2 stream close after flush).
 #[derive(Clone, Debug)]
 struct ClientCertService<S> {
     inner: S,
     identity: Arc<OnceLock<Option<ClientCertIdentity>>>,
-    established_digest: Option<[u8; 32]>,
-    active_digest: Arc<ArcSwap<Option<[u8; 32]>>>,
+    verified_for: VerificationCache,
+    active_validation: Arc<ArcSwap<Option<ActiveClientValidation>>>,
+    close_handle: Arc<StaleCloseHandle>,
 }
 
 impl<S> ClientCertService<S> {
     fn new(
         inner: S,
-        established_digest: Option<[u8; 32]>,
-        active_digest: Arc<ArcSwap<Option<[u8; 32]>>>,
+        active_validation: Arc<ArcSwap<Option<ActiveClientValidation>>>,
+        close_handle: Arc<StaleCloseHandle>,
     ) -> Self {
         Self {
             inner,
             identity: Arc::new(OnceLock::new()),
-            established_digest,
-            active_digest,
+            verified_for: Arc::new(ArcSwap::from_pointee(None)),
+            active_validation,
+            close_handle,
         }
     }
 }
@@ -309,8 +461,42 @@ where
                 }
             }
         });
-        if let Some(required) = **self.active_digest.load() {
-            if self.established_digest != Some(required) || identity.is_none() {
+        let active = self.active_validation.load();
+        if let Some(active) = (**active).as_ref() {
+            let is_valid = match **self.verified_for.load() {
+                Some(entry) if entry.digest == active.digest => entry.valid,
+                _ => {
+                    let valid = if identity.is_none() {
+                        false
+                    } else {
+                        req.extensions()
+                            .get::<Arc<TlsInfo>>()
+                            .and_then(|info| info.peer_certificates.split_first())
+                            .is_some_and(|(leaf, intermediates)| {
+                                let leaf_der = CertificateDer::from(leaf.as_ref());
+                                let intermediate_ders: Vec<CertificateDer<'_>> = intermediates
+                                    .iter()
+                                    .map(|cert| CertificateDer::from(cert.as_ref()))
+                                    .collect();
+                                active
+                                    .verifier
+                                    .verify_client_cert(
+                                        &leaf_der,
+                                        &intermediate_ders,
+                                        UnixTime::now(),
+                                    )
+                                    .is_ok()
+                            })
+                    };
+                    self.verified_for
+                        .store(Arc::new(Some(VerificationCacheEntry {
+                            digest: active.digest,
+                            valid,
+                        })));
+                    valid
+                }
+            };
+            if !is_valid {
                 let mut resp = (
                     StatusCode::MISDIRECTED_REQUEST,
                     "client certificate validation policy changed; reconnect required",
@@ -319,6 +505,8 @@ where
                 if req.version() < Version::HTTP_2 {
                     resp.headers_mut()
                         .insert(CONNECTION, HeaderValue::from_static("close"));
+                } else {
+                    self.close_handle.request_close_after_flush();
                 }
                 return Either::Left(ready(Ok(resp)));
             }
@@ -566,11 +754,6 @@ impl Default for ListenerSetConfig {
     }
 }
 
-struct PreparedClientValidation {
-    verifier: Arc<dyn ClientCertVerifier>,
-    digest: [u8; 32],
-}
-
 fn build_client_verifier(
     validation: &CompiledClientValidation,
 ) -> Result<Arc<dyn ClientCertVerifier>, ListenerError> {
@@ -605,18 +788,19 @@ enum PreparedProtocol {
     Http,
     Https {
         table: SniTable,
-        client_validation: Option<PreparedClientValidation>,
+        client_validation: Option<ActiveClientValidation>,
     },
 }
 
 struct ActiveHttpsState {
     resolver: Arc<DynamicSniResolver>,
     rustls_cfg: RustlsConfig,
-    /// Shared BLAKE3 digest of the active client-CA trust store, or `None` when
-    /// client-certificate validation is disabled. Read by [`ClientCertAcceptor`]
-    /// and [`ClientCertService`] to reject stale keep-alive/HTTP2 connections
-    /// after mTLS enablement or CA rotation.
-    active_client_validation_digest: Arc<ArcSwap<Option<[u8; 32]>>>,
+    /// Shared active client-CA verifier and BLAKE3 digest, or `None` when
+    /// client-certificate validation is disabled. Read by [`ClientCertService`]
+    /// to revalidate existing keep-alive/HTTP2 connections once per CA digest
+    /// change and reject/close stale connections whose peer certs are no longer
+    /// trusted.
+    active_client_validation: Arc<ArcSwap<Option<ActiveClientValidation>>>,
 }
 
 impl ActiveHttpsState {
@@ -624,20 +808,20 @@ impl ActiveHttpsState {
         &mut self,
         port: u16,
         table: SniTable,
-        new_digest: Option<[u8; 32]>,
+        new_validation: Option<ActiveClientValidation>,
         reloaded_cfg: Option<Arc<ServerConfig>>,
     ) {
         self.resolver.swap_compiled(table);
         if let Some(new_cfg) = reloaded_cfg {
-            // Reload rustls first so any connection accepted after the digest
-            // store is guaranteed to negotiate under `new_cfg`.
+            // Reload rustls first so any connection accepted after publishing
+            // the new verifier is guaranteed to negotiate under `new_cfg`.
+            let client_auth = new_validation.is_some();
             self.rustls_cfg.reload_from_config(new_cfg);
-            self.active_client_validation_digest
-                .store(Arc::new(new_digest));
+            self.active_client_validation
+                .store(Arc::new(new_validation));
             info!(
                 port,
-                client_auth = new_digest.is_some(),
-                "hot-reloaded HTTPS listener client-certificate validation"
+                client_auth, "hot-reloaded HTTPS listener client-certificate validation"
             );
         }
     }
@@ -708,7 +892,7 @@ fn prepare_desired(desired: Vec<ListenerBinding>) -> Result<ReconcilePlan, Liste
                     .client_validation
                     .as_ref()
                     .map(|cv| {
-                        Ok(PreparedClientValidation {
+                        Ok(ActiveClientValidation {
                             verifier: build_client_verifier(cv)?,
                             digest: cv.digest,
                         })
@@ -826,7 +1010,10 @@ impl ListenerManager {
                     continue;
                 };
                 let new_digest = client_validation.as_ref().map(|cv| cv.digest);
-                if new_digest != **https.active_client_validation_digest.load() {
+                let current_digest = (**https.active_client_validation.load())
+                    .as_ref()
+                    .map(|cv| cv.digest);
+                if new_digest != current_digest {
                     let new_cfg = https.resolver.build_server_config_with_verifier(
                         self.config.alpn_protocols.clone(),
                         client_validation
@@ -849,11 +1036,10 @@ impl ListenerManager {
                             client_validation,
                         },
                     ) => {
-                        let new_digest = client_validation.as_ref().map(|cv| cv.digest);
                         https.update_in_place(
                             port,
                             table,
-                            new_digest,
+                            client_validation,
                             reloaded_configs.remove(&port),
                         );
                     }
@@ -910,11 +1096,10 @@ impl ListenerManager {
                             },
                         ) = (&mut old.https, new_proto)
                         {
-                            let new_digest = client_validation.as_ref().map(|cv| cv.digest);
                             https.update_in_place(
                                 port,
                                 table,
-                                new_digest,
+                                client_validation,
                                 reloaded_configs.remove(&port),
                             );
                         }
@@ -1170,12 +1355,13 @@ impl ListenerManager {
                 client_validation,
             } => {
                 let resolver = Arc::new(DynamicSniResolver::from_compiled(table));
-                let client_validation_digest = client_validation.as_ref().map(|cv| cv.digest);
-                let active_client_validation_digest =
-                    Arc::new(ArcSwap::from_pointee(client_validation_digest));
+                let verifier = client_validation
+                    .as_ref()
+                    .map(|cv| Arc::clone(&cv.verifier));
+                let active_client_validation = Arc::new(ArcSwap::from_pointee(client_validation));
                 let server_cfg = resolver.build_server_config_with_verifier(
                     self.config.alpn_protocols.clone(),
-                    client_validation.map(|cv| cv.verifier),
+                    verifier,
                 )?;
                 let rustls_cfg = RustlsConfig::from_config(server_cfg);
                 let server = axum_server::from_tcp_rustls(std_listener, rustls_cfg.clone())
@@ -1184,7 +1370,7 @@ impl ListenerManager {
                         source,
                     })?;
                 let serve_handle = handle.clone();
-                let acceptor_digest = Arc::clone(&active_client_validation_digest);
+                let acceptor_validation = Arc::clone(&active_client_validation);
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "ListenerManager owns the JoinHandle and drains and awaits every listener on removal or shutdown"
@@ -1197,7 +1383,7 @@ impl ListenerManager {
                                 ConnectionTimeoutAcceptor::new(
                                     acceptor.acceptor(ClientCertAcceptor::new(
                                         NoDelayAcceptor::new(),
-                                        acceptor_digest,
+                                        acceptor_validation,
                                     )),
                                     timeouts,
                                 ),
@@ -1216,7 +1402,7 @@ impl ListenerManager {
                     Some(ActiveHttpsState {
                         resolver,
                         rustls_cfg,
-                        active_client_validation_digest,
+                        active_client_validation,
                     }),
                     task,
                 )
@@ -1229,7 +1415,7 @@ impl ListenerManager {
             tls = https.is_some(),
             client_auth = https
                 .as_ref()
-                .is_some_and(|h| h.active_client_validation_digest.load().is_some()),
+                .is_some_and(|h| h.active_client_validation.load().is_some()),
             "started dynamic Gateway API listener"
         );
         Ok(ActiveListener {

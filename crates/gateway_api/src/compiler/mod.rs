@@ -88,7 +88,7 @@ pub const GATEWAY_CLASS_BASE_SUPPORTED_FEATURES: &[&str] =
 /// Gateway API feature name for `BackendTLSPolicy` (`gateway.networking.k8s.io/v1`).
 ///
 /// Advertised on an accepted `GatewayClass` only when
-/// [`CompilerConfig::config_maps_watched`] is enabled.
+/// [`CompilerConfig::backend_tls_policies_watched`] is enabled.
 pub const BACKEND_TLS_POLICY_FEATURE: &str = "BackendTLSPolicy";
 
 /// Gateway API feature name for `Gateway.spec.tls.frontend` client-certificate
@@ -139,6 +139,10 @@ pub struct CompilerConfig {
     /// Enabled automatically by `GatewayController` when `watch_config_maps`
     /// is enabled.
     pub config_maps_watched: bool,
+    /// Whether `GatewayInputs::backend_tls_policies` reflects the cluster's
+    /// `BackendTLSPolicy` resources. Enabled automatically by
+    /// `GatewayController` when `watch_backend_tls_policies` is enabled.
+    pub backend_tls_policies_watched: bool,
 }
 
 impl Default for CompilerConfig {
@@ -149,6 +153,7 @@ impl Default for CompilerConfig {
             gateway_addresses: Vec::new(),
             require_secret_objects: false,
             config_maps_watched: false,
+            backend_tls_policies_watched: false,
         }
     }
 }
@@ -401,11 +406,13 @@ pub fn compile(
         ];
         let supported_features = if accepted {
             let mut names: Vec<&str> = GATEWAY_CLASS_BASE_SUPPORTED_FEATURES.to_vec();
-            if config.config_maps_watched {
+            if config.backend_tls_policies_watched {
                 names.push(BACKEND_TLS_POLICY_FEATURE);
-                names.push(GATEWAY_FRONTEND_CLIENT_CERT_VALIDATION_FEATURE);
-                names.sort_unstable();
             }
+            if config.config_maps_watched {
+                names.push(GATEWAY_FRONTEND_CLIENT_CERT_VALIDATION_FEATURE);
+            }
+            names.sort_unstable();
             names
                 .into_iter()
                 .map(|name| SupportedFeature {

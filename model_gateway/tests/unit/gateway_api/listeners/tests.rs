@@ -2336,7 +2336,38 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
     assert_eq!(r3.status(), StatusCode::OK);
     assert!(r3.text().await.unwrap().contains("CN=keepalive-v1"));
 
-    // Rotate client CA to ca_v2 in-place (same bind_generation).
+    // Add-only CA rotation ([ca_v1] -> [ca_v1, ca_v2]) keeps the existing
+    // keep-alive connection working without interruption.
+    manager
+        .reconcile(vec![ListenerBinding {
+            port,
+            protocol: ListenerProtocol::Https(SniTableConfig {
+                certificates: BTreeMap::from([("mtls.example.com".to_owned(), server.clone())]),
+                default: None,
+                client_validation: Some(CompiledClientValidation::new(vec![
+                    ca_v1.pem.clone(),
+                    ca_v2.pem.clone(),
+                ])),
+            }),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(manager.bind_generation(port).await, Some(gen0));
+
+    let r3b = v1_keepalive
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r3b.status(),
+        StatusCode::OK,
+        "add-only CA rotation must keep valid existing connections alive"
+    );
+    assert!(r3b.text().await.unwrap().contains("CN=keepalive-v1"));
+
+    // Removing ca_v1 ([ca_v1, ca_v2] -> [ca_v2]) rejects the existing
+    // keep-alive connection with 421 + Connection: close.
     manager
         .reconcile(vec![ListenerBinding {
             port,
@@ -2360,6 +2391,224 @@ async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rota
     assert_eq!(
         r4.headers().get(CONNECTION).and_then(|v| v.to_str().ok()),
         Some("close")
+    );
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn frontend_mtls_h2_add_only_rotation_survives_and_revoked_ca_closes_connection() {
+    let server = generate_self_signed("mtls.example.com", &["mtls.example.com"], 260);
+    let ca_v1 = generate_test_ca("h2-ca-v1", 261);
+    let ca_v2 = generate_test_ca("h2-ca-v2", 262);
+    let client_v1 = sign_client_cert(
+        &ca_v1,
+        "h2-v1",
+        &["h2-v1.local"],
+        &["spiffe://cluster.local/ns/default/sa/h2-v1"],
+        263,
+    );
+
+    let router = Router::new().route(
+        "/whoami",
+        get(|id: Option<Extension<ClientCertIdentity>>| async move {
+            match id {
+                Some(Extension(id)) => id.subject,
+                None => "none".to_owned(),
+            }
+        }),
+    );
+    let cfg = ListenerSetConfig {
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        graceful_shutdown_timeout: Duration::from_secs(2),
+        alpn_protocols: vec![b"h2".to_vec()],
+        ..ListenerSetConfig::default()
+    };
+    let manager = ListenerManager::new(router, cfg);
+    let port = pick_distinct_unused_ports(1)[0];
+
+    let build_h2_client = |client_cert: Option<&PemKeyPair>, addr: SocketAddr| {
+        install_crypto_provider();
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(&server.cert_pem) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let builder = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots);
+        let mut tls_cfg = match client_cert {
+            Some(pair) => {
+                let certs: Vec<CertificateDer<'static>> =
+                    CertificateDer::pem_slice_iter(&pair.cert_pem)
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap();
+                let key = PrivateKeyDer::from_pem_slice(&pair.key_pem).unwrap();
+                builder.with_client_auth_cert(certs, key).unwrap()
+            }
+            None => builder.with_no_client_auth(),
+        };
+        tls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        http_client_builder()
+            .use_preconfigured_tls(tls_cfg)
+            .resolve("mtls.example.com", addr)
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap()
+    };
+
+    // Start without mTLS and warm an unauthenticated HTTP/2 connection.
+    manager
+        .reconcile(vec![ListenerBinding {
+            port,
+            protocol: ListenerProtocol::Https(SniTableConfig {
+                certificates: BTreeMap::from([("mtls.example.com".to_owned(), server.clone())]),
+                default: None,
+                client_validation: None,
+            }),
+        }])
+        .await
+        .unwrap();
+    let addr = manager.active_addr(port).await.unwrap();
+    let gen0 = manager.bind_generation(port).await.unwrap();
+
+    let unauth_h2 = build_h2_client(None, addr);
+    let r0 = unauth_h2
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r0.version(), Version::HTTP_2);
+    assert_eq!(r0.status(), StatusCode::OK);
+    assert_eq!(r0.text().await.unwrap(), "none");
+
+    // Enable mTLS with ca_v1 in-place.
+    manager
+        .reconcile(vec![ListenerBinding {
+            port,
+            protocol: ListenerProtocol::Https(SniTableConfig {
+                certificates: BTreeMap::from([("mtls.example.com".to_owned(), server.clone())]),
+                default: None,
+                client_validation: Some(CompiledClientValidation::new(vec![ca_v1.pem.clone()])),
+            }),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(manager.bind_generation(port).await, Some(gen0));
+
+    // Existing unauthenticated H2 connection receives 421 (no Connection: close
+    // header per RFC 9113) and is closed after flush so the next request redials
+    // and fails TLS client-cert auth instead of looping 421 forever.
+    let r1 = unauth_h2
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.version(), Version::HTTP_2);
+    assert_eq!(r1.status(), StatusCode::MISDIRECTED_REQUEST);
+    assert!(
+        r1.headers().get(CONNECTION).is_none(),
+        "HTTP/2 responses must not emit Connection: close"
+    );
+    let _ = r1.text().await;
+
+    // Poll briefly until hyper/h2 observes EOF and drops the closed H2 pool entry,
+    // confirming the next request fails TLS handshake (not a second 421).
+    let mut redial_failed = false;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if unauth_h2
+            .get(format!("https://mtls.example.com:{port}/whoami"))
+            .send()
+            .await
+            .is_err()
+        {
+            redial_failed = true;
+            break;
+        }
+    }
+    assert!(
+        redial_failed,
+        "stale HTTP/2 connection must close after 421 so pooled client redials"
+    );
+
+    // Warm an authenticated H2 connection under ca_v1.
+    let v1_h2 = build_h2_client(Some(&client_v1), addr);
+    let r2 = v1_h2
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.version(), Version::HTTP_2);
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert!(r2.text().await.unwrap().contains("CN=h2-v1"));
+
+    // Add-only rotation [ca_v1] -> [ca_v1, ca_v2] keeps the H2 connection alive.
+    manager
+        .reconcile(vec![ListenerBinding {
+            port,
+            protocol: ListenerProtocol::Https(SniTableConfig {
+                certificates: BTreeMap::from([("mtls.example.com".to_owned(), server.clone())]),
+                default: None,
+                client_validation: Some(CompiledClientValidation::new(vec![
+                    ca_v1.pem.clone(),
+                    ca_v2.pem.clone(),
+                ])),
+            }),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(manager.bind_generation(port).await, Some(gen0));
+
+    let r3 = v1_h2
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.version(), Version::HTTP_2);
+    assert_eq!(r3.status(), StatusCode::OK);
+    assert!(r3.text().await.unwrap().contains("CN=h2-v1"));
+
+    // Removal rotation [ca_v1, ca_v2] -> [ca_v2] rejects with 421 and closes H2.
+    manager
+        .reconcile(vec![ListenerBinding {
+            port,
+            protocol: ListenerProtocol::Https(SniTableConfig {
+                certificates: BTreeMap::from([("mtls.example.com".to_owned(), server.clone())]),
+                default: None,
+                client_validation: Some(CompiledClientValidation::new(vec![ca_v2.pem.clone()])),
+            }),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(manager.bind_generation(port).await, Some(gen0));
+
+    let r4 = v1_h2
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r4.version(), Version::HTTP_2);
+    assert_eq!(r4.status(), StatusCode::MISDIRECTED_REQUEST);
+    assert!(r4.headers().get(CONNECTION).is_none());
+    let _ = r4.text().await;
+
+    let mut revoked_redial_failed = false;
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if v1_h2
+            .get(format!("https://mtls.example.com:{port}/whoami"))
+            .send()
+            .await
+            .is_err()
+        {
+            revoked_redial_failed = true;
+            break;
+        }
+    }
+    assert!(
+        revoked_redial_failed,
+        "revoked-CA HTTP/2 connection must close after 421 so pooled client redials"
     );
 
     manager.shutdown_all().await;

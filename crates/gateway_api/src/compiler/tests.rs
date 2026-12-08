@@ -124,8 +124,30 @@ fn accepted_chain_routes_to_a_native_pool() {
         .collect();
     assert_eq!(features, vec!["Gateway", "HTTPRoute", "ReferenceGrant"]);
 
+    // Watching only ConfigMaps advertises frontend client-cert validation
+    // without claiming BackendTLSPolicy support.
+    let mut cm_only = Fixture::new();
+    cm_only.config.config_maps_watched = true;
+    cm_only.config.backend_tls_policies_watched = false;
+    let cm_only_features: Vec<String> = cm_only.compile().status.gateway_classes["smg"]
+        .supported_features
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    assert_eq!(
+        cm_only_features,
+        vec![
+            "Gateway",
+            "GatewayFrontendClientCertificateValidation",
+            "HTTPRoute",
+            "ReferenceGrant",
+        ]
+    );
+
+    // Watching both ConfigMaps and BackendTLSPolicies advertises both features.
     let mut watched = Fixture::new();
     watched.config.config_maps_watched = true;
+    watched.config.backend_tls_policies_watched = true;
     let watched_features: Vec<String> = watched.compile().status.gateway_classes["smg"]
         .supported_features
         .iter()
