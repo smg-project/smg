@@ -983,10 +983,12 @@ pub(crate) fn minted(decision: &Decision, stated: Option<u64>) -> Option<u64> {
 /// carries two leases of one id, the prefill side's first, or the prefill
 /// side's alone where its decode side was not issued. An encode request's
 /// pick carries where its items go beside the decision (`encode`), and no
-/// lease for an encoder. Whatever the decision, it states the amount that
-/// a rate limit under `count-only` had no room for at the request's
-/// charge (`would_refuse`, `Decision.would_refuse`), and none where no
-/// such limit lacked.
+/// lease for an encoder. It states the amount that a rate limit under
+/// `count-only` had no room for at the request's charge (`would_refuse`,
+/// `Decision.would_refuse`) beside a pick, a queue and a shed that no rate
+/// limit made, and none where no such limit lacked. A shed that a rate
+/// limit in `enforce` made states none: the engine tells no such amount
+/// there, and the shed names its own.
 pub(crate) fn decided(
     id: Vec<u8>,
     term: u64,
