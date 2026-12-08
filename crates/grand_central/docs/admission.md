@@ -1709,7 +1709,8 @@ Log lines come at an edge, and none at a request:
 
 - **Such a booking tests its request twice**, against its host's part and against the room: about four instructions more a load limit.
   Under `count-only` a single request pays 3.7 to 4.6 more, and a pair, which books twice, 8.5 to 9.9.
-  One pair cell reads 7.4 to 11.2: its runs stand 2.2 apart.
+
+- One pair cell, `pair_bucket` at 64 workers, reads 7.4 to 11.2: its runs stand 2.2 apart.
   At the whole `share` a booking pays none of it.
 
 - **The latch** lives beside the engine's value for the pool's worker lists.
