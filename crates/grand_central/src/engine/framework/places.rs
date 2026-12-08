@@ -82,6 +82,13 @@ pub(super) const fn stated(cx: &Constraints<'_>) -> bool {
     cx.places.is_some()
 }
 
+/// How many places the request's host states: the most rows a pass over
+/// the rows at them ([`held`]) can keep. None where it states no places.
+#[inline]
+pub(super) fn count(cx: &Constraints<'_>) -> usize {
+    cx.places.map_or(0, <[u32]>::len)
+}
+
 /// The rows the request may take, in the pool's order: every row, or the
 /// rows at the places it is held to. The form of a look at a list's rows
 /// that opens no set: a pair's list of open decodes, the decodes whose

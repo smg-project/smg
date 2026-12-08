@@ -4800,6 +4800,13 @@ fn keep_side_unusual(
 /// row at the places that every filter keeps outlives every stage, so no
 /// stage empties the side and no soft filter steps aside. Where it kept
 /// none, `kept` is left empty and its caller asks the stages.
+///
+/// The usual side is the one loop here, as over a whole side
+/// ([`keep_side_folded`]): a list of one class under no standing veto of
+/// its host, each row's class compared with the list's and the mask not
+/// asked. Every other side is passed out of line
+/// ([`keep_side_held_unusual`]).
+#[inline(always)]
 fn keep_side_held(
     tests: RowTests,
     facts: &RequestFacts<'_>,
@@ -4809,16 +4816,40 @@ fn keep_side_held(
     kept: &mut Vec<u32>,
 ) -> bool {
     kept.clear();
+    match only(classes) {
+        Some(one) if !tests.masked(cx) => {
+            let rows = places::held(candidates, cx);
+            side_pass_over::<true>(tests, facts, rows, cx, kept, false, |c| c.pair_class == one)
+        }
+        _ => keep_side_held_unusual(tests, facts, candidates, classes, cx, kept),
+    }
+}
+
+/// [`keep_side_held`] over a side that is not the usual one: under a
+/// standing veto of its host, or narrowed by a list that is not of one
+/// class, as [`keep_side_unusual`] is for a whole side. Its caller
+/// emptied `kept`.
+///
+/// Out of line: the usual side's loop holds nothing of these.
+#[inline(never)]
+fn keep_side_held_unusual(
+    tests: RowTests,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    classes: &[u32],
+    cx: &Constraints<'_>,
+    kept: &mut Vec<u32>,
+) -> bool {
     let masked = tests.masked(cx);
     if masked && cx.stalled.len() >= candidates.len() {
         return false;
     }
     let rows = places::held(candidates, cx);
     match only(classes) {
-        Some(one) => side_pass_over(tests, facts, rows, cx, kept, masked, |c| {
+        Some(one) => side_pass_over::<true>(tests, facts, rows, cx, kept, masked, |c| {
             c.pair_class == one
         }),
-        None => side_pass_over(tests, facts, rows, cx, kept, masked, |c| {
+        None => side_pass_over::<true>(tests, facts, rows, cx, kept, masked, |c| {
             classed(classes, c.pair_class)
         }),
     }
@@ -4840,7 +4871,7 @@ fn side_pass(
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
     let rows = (0u32..).zip(candidates);
-    side_pass_over(tests, facts, rows, cx, kept, masked, of_class)
+    side_pass_over::<false>(tests, facts, rows, cx, kept, masked, of_class)
 }
 
 /// [`side_pass`] over `rows`, each with its place in the side's list:
@@ -4857,8 +4888,16 @@ fn side_pass(
 /// written as one loop that reads the count at each refused row, a pair of
 /// the bench's `pair_round_robin` cell read 138 instructions more over 8
 /// rows a side and 1,260 more over 64.
+///
+/// `HELD` says the rows are those at the places a list is held to
+/// ([`places::held`]), and no other rows come under it. Over more than
+/// [`ROOM_PAYS`] places, the rows behind the first one kept are then
+/// written into room the list is given once, for the places stated less
+/// that one ([`places::count`]). No row asks the list to grow, so the loop
+/// holds no call and keeps its registers. A debug build refuses rows that
+/// could outnumber the room.
 #[inline(always)]
-fn side_pass_over<'r>(
+fn side_pass_over<'r, const HELD: bool>(
     tests: RowTests,
     facts: &RequestFacts<'_>,
     mut rows: impl Iterator<Item = (u32, &'r Candidate)>,
@@ -4885,11 +4924,39 @@ fn side_pass_over<'r>(
             break;
         }
     }
+    // A list held to few places pushes its rows too: the room's one call
+    // would cost them more than it spares ([`ROOM_PAYS`]).
+    if !HELD || places::count(cx) <= ROOM_PAYS {
+        for (i, c) in rows {
+            if of_class(c) && tests.keeps(facts, c, cx) && !(masked && cx.masks(i)) {
+                kept.push(i);
+            }
+        }
+        return true;
+    }
+    // The first row kept is one of the places stated, and the rows behind
+    // it are the rest of them: room for the places less one holds every
+    // row that can come, and a row that found none would end the pass.
+    let first = kept.len();
+    kept.resize(first + places::count(cx).saturating_sub(1), 0);
+    // The room is read once, as a slice: the loop then holds its start
+    // and its length, and reads neither again behind a row it wrote.
+    let room = kept.get_mut(first..).unwrap_or_default();
+    debug_assert!(
+        rows.size_hint().1.is_some_and(|most| most <= room.len()),
+        "the rows behind the first one kept are fewer than the places stated"
+    );
+    let mut len = 0;
     for (i, c) in rows {
         if of_class(c) && tests.keeps(facts, c, cx) && !(masked && cx.masks(i)) {
-            kept.push(i);
+            let Some(slot) = room.get_mut(len) else {
+                break;
+            };
+            *slot = i;
+            len += 1;
         }
     }
+    kept.truncate(first + len);
     true
 }
 
@@ -5199,6 +5266,13 @@ fn whole_pass(
 /// side's classes refused, and none kept ([`side_pass`]).
 const FOLD_LEAD: usize = 4;
 
+/// The most places a list is held to whose fold's pass still pushes each
+/// row it keeps, as over a whole list ([`side_pass_over`]). Over more
+/// places the pass takes its room once. The room is one call, with its
+/// fill, and a row written into it spares a part of a push: the call pays
+/// only where some rows follow it.
+const ROOM_PAYS: usize = 8;
+
 /// The fold's lead: `tests`, a profile's fold, as the decision asks it
 /// ([`RowTests::asked`]) where the fold's pass is asked about the pool
 /// ([`keep_folded`]), and none where the stages are asked at once.
@@ -5326,12 +5400,30 @@ fn keep_held(
     kept: &mut Vec<u32>,
 ) -> bool {
     kept.clear();
-    let masked = tests.masked(cx);
-    if masked && cx.stalled.len() >= candidates.len() {
+    if tests.masked(cx) {
+        return keep_held_masked(tests, facts, candidates, cx, kept);
+    }
+    let rows = places::held(candidates, cx);
+    side_pass_over::<true>(tests, facts, rows, cx, kept, false, |_| true)
+}
+
+/// [`keep_held`] under a standing veto of the request's host: the mask is
+/// asked at each row the tests keep. Its caller emptied `kept`.
+///
+/// Out of line: a request under no veto holds nothing of the mask.
+#[inline(never)]
+fn keep_held_masked(
+    tests: RowTests,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    kept: &mut Vec<u32>,
+) -> bool {
+    if cx.stalled.len() >= candidates.len() {
         return false;
     }
     let rows = places::held(candidates, cx);
-    side_pass_over(tests, facts, rows, cx, kept, masked, |_| true)
+    side_pass_over::<true>(tests, facts, rows, cx, kept, true, |_| true)
 }
 
 /// The opening of a single request's set where its host holds the request
