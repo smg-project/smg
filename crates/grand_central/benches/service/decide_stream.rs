@@ -84,7 +84,18 @@
 //!   `encode-limited` is that cell under the limit: each request states its
 //!   body's 64 tokens, and its lease ends as a charged pair's does, so its
 //!   decode's end trues the request up: the cell reads what a request with
-//!   an item to encode pays where a limit counts it. A run's instructions
+//!   an item to encode pays where a limit counts it. The mode `sent-tokens`
+//!   is the `hashed` cell under a load limit: the document's one admission
+//!   holds the band its requests state, in `enforce`, against a capacity of
+//!   sent tokens a worker that no run reaches (`sent.tokens`). The stream
+//!   tells each pick dispatched at the store's door and then ends its lease
+//!   by a good end, so the load limit counts the send from that dispatch to
+//!   that end. The mode `sent-uncached` is that cell where the load limit
+//!   reads the tokens left to prefill (`sent.uncached_tokens`): a send
+//!   counts at its prompt less what its worker holds, by what the lease's
+//!   record keeps of its pick, and its end gives back what its dispatch
+//!   counted. That cell's count less the `sent-tokens` cell's is what the
+//!   name costs a request, from its filing to its end. A run's instructions
 //!   are read from outside it (`perf stat -e instructions:u`): two runs of
 //!   different length give a decision's by their difference. A counted
 //!   run's window holds whole exchanges: it opens before the first measured
@@ -368,6 +379,15 @@ enum Road {
     /// states the size of its body, and its lease ends as a charged pair's
     /// does, by its two sides' good ends.
     EncodeLimited,
+    /// [`Self::Hashed`] under a load limit: the document's one admission
+    /// holds the band a request of the row states, in `enforce`, against a
+    /// capacity of sent tokens a worker that no run reaches. The stream
+    /// tells each pick dispatched and then ends its lease by a good end.
+    SentTokens,
+    /// [`Self::SentTokens`] where the load limit reads the tokens left to
+    /// prefill: a send counts at its prompt less what its worker holds, and
+    /// its end gives back what its dispatch counted.
+    SentUncached,
 }
 
 impl Road {
@@ -393,7 +413,18 @@ impl Road {
 
     /// Whether a request of the row carries a prompt's hashes.
     fn hashed(self) -> bool {
-        matches!(self, Self::Hashed | Self::HashedText)
+        matches!(self, Self::Hashed | Self::HashedText) || self.sent().is_some()
+    }
+
+    /// The name the row's load limit reads, where its document states one.
+    /// A request of such a row states a band the admission holds, and its
+    /// stream tells its pick dispatched ahead of its good end.
+    fn sent(self) -> Option<&'static str> {
+        match self {
+            Self::SentTokens => Some("sent.tokens"),
+            Self::SentUncached => Some("sent.uncached_tokens"),
+            _ => None,
+        }
     }
 
     /// Whether the row's document states a limit of tokens.
@@ -808,11 +839,13 @@ fn count(cell: &str, out: &mut impl Write) -> io::Result<()> {
         "pair-limited" => Road::PairLimited,
         "encode" => Road::Encode,
         "encode-limited" => Road::EncodeLimited,
+        "sent-tokens" => Road::SentTokens,
+        "sent-uncached" => Road::SentUncached,
         _ => {
             return writeln!(
                 out,
                 "a count row's mode is stream, pair, later, call, hashed, hashed-text, limited, \
-                 pair-limited, encode or encode-limited"
+                 pair-limited, encode, encode-limited, sent-tokens or sent-uncached"
             )
         }
     };
@@ -959,8 +992,8 @@ fn main() -> io::Result<()> {
         // A count cell takes any fleet, and one under three members has
         // no third row to trace. A pair's cell, each of its two roads, the
         // two cells of hashed prompts, the two cells under a limit of
-        // tokens and the two cells of an encode request run once: no other
-        // row of the bench asks them.
+        // tokens, the two cells of an encode request and the two cells
+        // under a load limit run once: no other row of the bench asks them.
         let cells = [
             "stream:1:200",
             "stream:2:200",
@@ -973,6 +1006,8 @@ fn main() -> io::Result<()> {
             "pair-limited:2:200",
             "encode:2:200",
             "encode-limited:2:200",
+            "sent-tokens:2:200",
+            "sent-uncached:2:200",
         ];
         for cell in cells {
             count(cell, &mut out)?;
