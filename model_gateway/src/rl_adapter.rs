@@ -101,7 +101,7 @@ impl RegistryRlView {
             let client = worker
                 .http_client_handle_if_initialized()
                 .unwrap_or_else(|| Arc::new(worker.http_client().clone()));
-            return (Some(worker.base_url().to_string()), Ok(client));
+            return (Some(worker.http_base_url().to_string()), Ok(client));
         }
         let url = spec
             .labels

@@ -387,11 +387,11 @@ impl NativeLoadsPath {
         }
     }
 
-    /// Where to probe this route on `worker`: its engine's address (a
-    /// dp-aware rank worker's URL carries the router's `@rank` suffix, which
-    /// is no part of the host).
+    /// Where to probe this route on `worker`: its HTTP dial base (the SNI
+    /// origin when a pinned TLS client dials an IP-hosted backend, else the
+    /// rank-free base URL without the router's `@rank` suffix).
     fn probe_url(self, worker: &Arc<dyn Worker>) -> String {
-        let base = worker.base_url();
+        let base = worker.http_base_url();
         match self {
             Self::Engine => Self::engine_url(base),
             // A gateway serves a whole fleet, so an unscoped `/loads` blends
@@ -7632,6 +7632,39 @@ mod native_loads_tests {
         monitor.evict_worker_loads(&next);
         monitor.flush_pending_evictions();
         assert_eq!(reads(), (None, None), "a kept report ends with its worker");
+    }
+
+    #[test]
+    fn native_loads_probe_url_uses_http_base_url_when_sni_override_set() {
+        let plain: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("https://10.0.0.5:8443")
+                .model(ModelCard::new("llama"))
+                .build(),
+        );
+        assert_eq!(
+            NativeLoadsPath::Engine.probe_url(&plain),
+            "https://10.0.0.5:8443/v1/loads?include=core,disagg,queues,memory"
+        );
+        assert_eq!(
+            NativeLoadsPath::Gateway.probe_url(&plain),
+            "https://10.0.0.5:8443/loads?model=llama"
+        );
+
+        let sni_pinned: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("https://10.0.0.5:8443")
+                .http_request_base_url("https://vllm.ml.svc:8443")
+                .model(ModelCard::new("llama"))
+                .build(),
+        );
+        assert_eq!(sni_pinned.base_url(), "https://10.0.0.5:8443");
+        assert_eq!(
+            NativeLoadsPath::Engine.probe_url(&sni_pinned),
+            "https://vllm.ml.svc:8443/v1/loads?include=core,disagg,queues,memory"
+        );
+        assert_eq!(
+            NativeLoadsPath::Gateway.probe_url(&sni_pinned),
+            "https://vllm.ml.svc:8443/loads?model=llama"
+        );
     }
 }
 

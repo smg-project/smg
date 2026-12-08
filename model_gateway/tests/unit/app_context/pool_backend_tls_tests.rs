@@ -3,7 +3,10 @@
 
 use std::{collections::HashMap, net::TcpListener as StdTcpListener, sync::Arc, time::Duration};
 
-use axum::{routing::get, Json, Router};
+use axum::{
+    routing::{get, post},
+    Json, Router,
+};
 use axum_server::tls_rustls::RustlsConfig;
 use openssl::{
     asn1::Asn1Time,
@@ -29,7 +32,8 @@ use smg_worker::{
     inference_pool::{InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
     jobs::{WorkerJobAsker, WorkerRegistrationMode},
     labels::DISCOVERY_PROVIDER_LABEL,
-    worker::WorkerSpec,
+    load::monitor::WorkerMonitor,
+    worker::{WorkerSpec, WorkerStatus},
     workflow::{WorkflowHost, DETECT_CONNECTION_MODE_STEP, WORKER_REGISTRATION_WORKFLOW},
 };
 use wfaas::{StepId, WorkflowEngine, WorkflowId, WorkflowStatus};
@@ -201,6 +205,28 @@ fn spawn_mtls_worker_server(
         .route(
             "/v1/models",
             get(|| async { Json(json!({ "data": [{ "id": "mtls-test-model" }] })) }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "id": "chatcmpl-sni-test",
+                    "object": "chat.completion",
+                    "choices": []
+                }))
+            }),
+        )
+        .route(
+            "/v1/loads",
+            get(|| async {
+                Json(json!({
+                    "loads": [{
+                        "dp_rank": 0,
+                        "num_running_reqs": 3,
+                        "num_waiting_reqs": 1
+                    }]
+                }))
+            }),
         );
 
     let std_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
@@ -382,7 +408,7 @@ async fn e2e_app_context_registers_mtls_inference_pool_worker_and_rejects_untrus
                 create_worker_workflow_data(
                     make_spec(),
                     WorkerRegistrationMode::Upsert,
-                    host,
+                    Arc::clone(&host),
                     WorkerJobAsker::Api,
                 ),
             )
@@ -406,10 +432,72 @@ async fn e2e_app_context_registers_mtls_inference_pool_worker_and_rejects_untrus
             worker.http_base_url(),
             format!("https://vllm.ml.svc:{port}")
         );
+        assert_eq!(
+            worker.endpoint_url("/v1/chat/completions"),
+            format!("https://vllm.ml.svc:{port}/v1/chat/completions")
+        );
         assert_eq!(worker.model_id(), "mtls-test-model");
         worker
             .check_health_async()
             .await
             .expect("registered worker health check must reuse mTLS + wire-SNI client");
+
+        // Inference requests sent through `worker.endpoint_url(...)` on `worker.http_client()`
+        // must carry the pinned wire SNI and succeed against the SNI-enforcing server.
+        let chat_resp = worker
+            .http_client()
+            .post(worker.endpoint_url("/v1/chat/completions"))
+            .json(&json!({ "model": "mtls-test-model", "messages": [] }))
+            .send()
+            .await
+            .expect("inference request via endpoint_url must carry wire SNI");
+        assert!(
+            chat_resp.status().is_success(),
+            "unexpected chat completions status: {}",
+            chat_resp.status()
+        );
+        let models_resp = worker
+            .http_client()
+            .get(worker.endpoint_url("/v1/models"))
+            .send()
+            .await
+            .expect("/v1/models via endpoint_url must carry wire SNI");
+        assert!(
+            models_resp.status().is_success(),
+            "unexpected /v1/models status: {}",
+            models_resp.status()
+        );
+
+        // Post-registration native `/v1/loads` polling must also dial via the SNI origin
+        // while indexing the resulting load snapshot under the canonical Pod-IP URL.
+        worker.set_status(WorkerStatus::Ready);
+        let monitor = Arc::new(
+            WorkerMonitor::new(
+                Arc::clone(&registry),
+                Arc::clone(&host.policy_registry),
+                1,
+                false,
+                false,
+            )
+            .with_interval(Duration::from_millis(50)),
+        );
+        let mut rx = monitor.subscribe();
+        monitor.start_event_loop();
+        let polled = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(load) = monitor.load_snapshot().get(&url).cloned() {
+                    if !load.loads.is_empty() {
+                        break load;
+                    }
+                }
+                let _ = rx.changed().await;
+            }
+        })
+        .await
+        .expect("native /v1/loads poll must succeed over SNI-enforcing mTLS backend");
+        monitor.stop().await;
+        assert_eq!(polled.loads.len(), 1);
+        assert_eq!(polled.loads[0].num_running_reqs, 3);
+        assert_eq!(polled.loads[0].num_waiting_reqs, 1);
     }
 }

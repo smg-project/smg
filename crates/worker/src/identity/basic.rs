@@ -766,8 +766,9 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.metadata().base_url()
     }
 
-    /// Base URL used for worker-directed HTTP requests (health probes, admin
-    /// calls, metrics scrapes, and label refresh).
+    /// Base URL used for worker-directed HTTP requests (inference dispatch,
+    /// health probes, admin calls, native load and metrics scrapes, and label
+    /// refresh).
     ///
     /// Defaults to [`Self::base_url`]; overridden when a pinned TLS client
     /// dials an IP-hosted backend using its `BackendTLSPolicy` SNI origin so
@@ -777,9 +778,15 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.base_url()
     }
 
-    /// Compose an endpoint URL for a specific route.
+    /// Compose an endpoint URL for a specific route using [`Self::http_base_url`]:
+    /// one allocation sized to the base and the route, matching
+    /// [`WorkerMetadata::endpoint_url`].
     fn endpoint_url(&self, route: &str) -> String {
-        self.metadata().endpoint_url(route)
+        let base = self.http_base_url();
+        let mut url = String::with_capacity(base.len() + route.len());
+        url.push_str(base);
+        url.push_str(route);
+        url
     }
 
     /// Whether the router speaks HTTP/2 prior knowledge to this worker.
