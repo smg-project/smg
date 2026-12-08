@@ -491,22 +491,41 @@ impl<'a> Beside<'a> {
     /// none does it names the demand that took the last one. `demands` is
     /// the side's own part ([`Demands::held_by`]): where it states nothing
     /// no record is judged, as under a single request's rule. The side
-    /// then stands as it was stated, and `kept` as it was. A side that
-    /// already says what keeps it from its records keeps that word: the
-    /// demand is judged among the workers its binding's labels left it.
+    /// then stands as it was stated, and `kept` as it was. So it does
+    /// where every worker of the list meets the demands, by the list's
+    /// own entry ([`PoolRecords::all_meet`]): the entry is asked ahead of
+    /// the constraints the walk reads, and none are stated for it. A side
+    /// that already says what keeps it from its records keeps that word:
+    /// the demand is judged among the workers its binding's labels left
+    /// it.
+    ///
     /// Out of line: its code stays off the path of a pair that states no
-    /// demand.
+    /// demand. Its two tests laid into the pass made the pass's own loop
+    /// an instruction a worker longer for such a pair, counted with
+    /// Callgrind. The walk stands in a function of its own
+    /// ([`Self::walked`]): a side whose list's entry meets the demands
+    /// runs the two tests and none of it.
     #[inline(never)]
     fn meeting(self, records: &PoolRecords, demands: Demands, kept: &'a mut Vec<u32>) -> Self {
-        if demands.is_none() {
+        if demands.is_none() || records.all_meet(demands) {
             return self;
         }
+        self.walked(records, demands, kept)
+    }
+
+    /// [`Self::meeting`] behind the list's entry, for a side a worker of
+    /// whose list may fail `demands`: the rule's walk
+    /// ([`single::walked_in`]), over the constraints stated here for it.
+    /// Out of line: its code stays off the path of every side that is
+    /// not walked.
+    #[inline(never)]
+    fn walked(self, records: &PoolRecords, demands: Demands, kept: &'a mut Vec<u32>) -> Self {
         let stated = Constraints {
             demands,
             places: self.places,
             ..Constraints::default()
         };
-        match single::held_in(records, stated, kept) {
+        match single::walked_in(records, stated, kept) {
             Ok(held) => Self {
                 places: held.places,
                 ..self
