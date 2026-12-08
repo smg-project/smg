@@ -136,11 +136,13 @@ A supplied spec's record carries none.
 - A pair's first pick states the same of its prefill, which its first target names, from the prefills' column.
   It states nothing of its decode.
 
-- Nothing is stated for a pair's decode decided again, nor for an encode request's pair.
-  An encode request that names a worker and is answered as a pair states what a pair does.
+- An encode request's pick states what a pair's does, of its prefill.
+  It does so with an item or with none, in every band, at a first ask and at a retry.
 
-- An encode request of a held band states what a pair does too, under a load limit that reads `sent.uncached_tokens`.
-  Its admission sizes it by its prefills' column, as it sizes a pair.
+- Nothing is stated for a pair's decode decided again.
+
+- Under a load limit that reads `sent.uncached_tokens`, an admission sizes an encode request of a held band by its prefills' column.
+  It sizes a pair the same way.
 
 - Nothing is stated for a pick the sessions rule keeps from the profile, nor under a profile that reads no affinity.
 

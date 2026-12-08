@@ -417,7 +417,7 @@ impl EncodeLists<'_> {
             |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
                 super::hold::once(&mut taken, || {
                     let left = super::hold::pair_estimate(engine, load_limits, facts, prefills, cx);
-                    super::hold::encode_step(engine, load_limits, facts, road, None, now, left)
+                    super::hold::sized_step(engine, load_limits, facts, road, None, now, left)
                 })
             },
         );
@@ -446,8 +446,7 @@ impl EncodeLists<'_> {
         // takes the step here. What the step booked ends at this drop.
         let facts = &request.facts;
         let whole = load_limits.left(facts.prompt_size(), 0);
-        let behind =
-            || super::hold::encode_step(engine, load_limits, facts, road, None, now, whole);
+        let behind = || super::hold::sized_step(engine, load_limits, facts, road, None, now, whole);
         drop(taken.unwrap_or_else(behind));
         decision
     }
@@ -534,7 +533,9 @@ impl EncodeLists<'_> {
     /// the prefills' first, where one did, and that side. Each side's
     /// constraints are then the request's own less its demand, with no
     /// list's places or mask, as a pair's records are handed them: they
-    /// are read for a list of the pair that holds no worker alone.
+    /// are read for a list of the pair that holds no worker alone. The
+    /// decode's state no number of the request's either: the demand
+    /// answers there, and no number is declined for the places it took.
     /// Out of line: its code stays off the path of a request that states
     /// no demand.
     #[inline(never)]
@@ -569,7 +570,17 @@ impl EncodeLists<'_> {
         let kept = [prefill_kept, decode_kept];
         match self.pair.sides_meeting(&spent, sides, lists, kept) {
             Ok([prefill_cx, decode_cx]) => ([prefill_cx, decode_cx, encode_cx], None),
-            Err(unmet) => ([spent, spent, encode_cx], Some(unmet)),
+            // A side the demand left nobody has no pair's decision to count
+            // a number: the decode's side states none here. Beside the
+            // places the demand took, the pass would decline that number
+            // ahead of the demand's own answer.
+            Err(unmet) => {
+                let unnamed = Constraints {
+                    target_worker: None,
+                    ..spent
+                };
+                ([spent, unnamed, encode_cx], Some(unmet))
+            }
         }
     }
 
@@ -950,7 +961,9 @@ impl EncodeLists<'_> {
                     // a pair's is ([`Constraints::target_worker`]). The
                     // demand's cut states places that the decodes' host
                     // never lent, and the number would count them: the pass
-                    // is handed the decode side as its host stated it.
+                    // is handed the decode side as its host stated it. That
+                    // side keeps its number where a demand left a side
+                    // nobody too, so this number is declined first there.
                     let [prefill_met, decode_met, encode_met] = met.each_ref();
                     if cx.target_worker.is_some() && decode_cx.places.is_none() {
                         ([prefill_met, &decode_cx, encode_met], demanded)
@@ -1024,11 +1037,19 @@ impl EncodeLists<'_> {
                     facts, &pool, pools, encode, items, prefill_cx, decode_cx, encode_cx, unmet,
                     scratch, placed, answer,
                 );
-                // A request that is sized by its prefills' column states
-                // what its prefill holds, as a pair's pick does: its first
-                // target is that prefill, and its send then counts what its
-                // step booked for. No other request states one here.
-                if stepped.sizes() {
+                // An encode request states what its prefill holds of it, as
+                // a pair does: its first target is that prefill, and the
+                // prefills' column is the one this decision was given.
+                // Stated where the request's own profile reads who holds
+                // the prompt at the prefill phase, in every band: a count
+                // that credits a remainder then takes its prefill's send
+                // less what that worker holds. A request that its step
+                // sizes is such a request by its sizing, and pays no test
+                // of the two words.
+                if stepped.sizes()
+                    || (engine.needs_for_phase(Phase::Prefill).affinity
+                        && engine.profile_reads_affinity(facts.model, Phase::Prefill))
+                {
                     let column = Feed::Column(prefill_column);
                     overlap::state(answer, column, facts, spec.block_size());
                 }

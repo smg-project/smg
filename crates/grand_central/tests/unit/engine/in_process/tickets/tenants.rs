@@ -30,6 +30,12 @@ const BAND: i32 = -100;
 /// tokens at the most and holds 64 tickets. It lists one entry for each
 /// range of `entries`, which ages at half a second and states the order.
 fn ordered(entries: &[((i32, i32), QueueOrder)]) -> Spec {
+    putting_out(entries, &[])
+}
+
+/// [`ordered`], where each entry may put a placed request out as `rights`
+/// says of it, in the entries' order.
+fn putting_out(entries: &[((i32, i32), QueueOrder)], rights: &[bool]) -> Spec {
     let listed = entries.iter().map(|&(bands, queue_order)| BandTerms {
         bands,
         queue_timeout_ms: 10_000,
@@ -39,7 +45,7 @@ fn ordered(entries: &[((i32, i32), QueueOrder)]) -> Spec {
         reserved_share: 0.0,
     });
     let pool = Pool {
-        entries: BandEntries::of(listed),
+        entries: BandEntries::of(listed).putting_out(rights.iter().copied()),
         largest: Cell::new(PART.tokens),
         terms: Terms {
             queue_size: 64,
@@ -167,6 +173,29 @@ fn tenants_take_turns_one_ticket_a_turn() {
         turns.push(id);
     }
     assert_eq!(turns, [a1, b1, a2, a3]);
+}
+
+/// Under entries that may put a placed request out, a filing takes its
+/// second road ([`Tickets::sought_behind`]), and a ticket filed there
+/// joins its tenant's line all the same. One tenant's two tickets came
+/// first and another's one behind them: where room opens a place at a
+/// time, the second tenant goes behind the first one's first ticket. In
+/// no line, the three would go by arrival.
+#[test]
+fn a_ticket_filed_under_entries_that_put_out_joins_its_tenants_line() {
+    let spec = putting_out(&[((BAND, BAND), QueueOrder::TenantFair)], &[true]);
+    assert!(spec.pool().entries.puts_out());
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let asked = [of_tenant(1, A), of_tenant(2, A), of_tenant(3, B)];
+    let [a1, a2, b1] = filed(&tickets, &spec, now, asked);
+    assert_eq!(lined(&tickets), Some(3), "each joined its line");
+    let mut waiting = vec![a1, a2, b1];
+    let mut turns = Vec::new();
+    while let Some(id) = next_turn(&tickets, &spec, &waiting, now) {
+        waiting.retain(|waits| *waits != id);
+        turns.push(id);
+    }
+    assert_eq!(turns, [a1, b1, a2]);
 }
 
 /// A tenant whose earliest ticket does not fit keeps its place, and only

@@ -14,7 +14,9 @@
 //! a second ask follows, the first ask's count is taken back.
 //!
 //! A pair that its second ask places under a rate limit is charged once:
-//! that case stands in a file of its own ([`charged_once`]).
+//! that case stands in a file of its own ([`charged_once`]). So does the
+//! case of a gateway under a controller's address, whose controller did not
+//! answer the pair ([`under_controller`]).
 
 use std::{cell::Cell, time::Duration};
 
@@ -27,6 +29,7 @@ use crate::routers::common::{
 };
 
 mod charged_once;
+mod under_controller;
 
 thread_local! {
     /// The calls of [`Keeps`] on this thread since the last read ([`kept`]).

@@ -113,6 +113,12 @@ cargo bench -p smg-grand-central --locked --features in-process --bench in_proce
 - `--admission enforced` holds the requests' band behind a gate that stands open.
   `--admission enforced-mix` has the callers take tickets and turns of one load limit, in one band.
 
+- `--put-out 1` has the queue of the requests' band say `can_preempt`, and each request is placed by the plain call.
+  `--put-out 2` places each request through the call that takes the wait, in the band under that queue: it is listed.
+
+- `--put-out 3` asks the call that takes the wait under a spec without the word.
+  `--put-out 4` puts one request out in each turn of `enforced-turn`.
+
 - `--admission enforced-queue` has every request take a ticket.
   Its load limit holds `--room` requests, one by default and fewer than the callers, or one under a single caller.
 

@@ -30,6 +30,38 @@ pub(super) const REACH: usize = 32;
 /// the age at which a ticket of the band's entry is starved.
 pub(super) type Asks = (i32, Instant, Duration);
 
+/// Which tickets are starved at a pass's instant: those issued at that
+/// instant less their entry's threshold, or earlier. An order that asks
+/// each ticket of its reach its age takes this once a pass, and compares
+/// two times a ticket: the clock's own subtraction is a call a ticket.
+#[derive(Clone, Copy)]
+pub(super) struct Starved {
+    /// Whether the threshold is no time at all: every ticket is starved.
+    all: bool,
+    /// The latest issue time of a starved ticket. `None` where the clock
+    /// holds no time that early: no ticket is starved.
+    by: Option<Instant>,
+}
+
+impl Starved {
+    /// By a pass's asks: its instant less the threshold.
+    #[inline(always)]
+    pub(super) fn of((_, now, threshold): Asks) -> Self {
+        Self {
+            all: threshold.is_zero(),
+            by: now.checked_sub(threshold),
+        }
+    }
+
+    /// Whether a ticket issued at `issued` is starved: whether it waited
+    /// the threshold or longer, as the clock's own subtraction answers
+    /// (`now.saturating_duration_since(issued) >= threshold`).
+    #[inline(always)]
+    pub(super) fn at(self, issued: Instant) -> bool {
+        self.all || self.by.is_some_and(|by| issued <= by)
+    }
+}
+
 /// One model's waiting tickets of one admission: the higher band first,
 /// then the lower number.
 ///

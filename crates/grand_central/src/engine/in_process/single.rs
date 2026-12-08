@@ -1097,10 +1097,7 @@ pub(super) fn decide(
                 narrowed = held;
                 &narrowed
             }
-            Err(unmet) => {
-                MEETING.set(meeting.unwrap_or_default());
-                return shed(own, request, ShedReason::NoEndpoints, unmet.stage());
-            }
+            Err(unmet) => return left_nobody(own, request, meeting, unmet),
         }
     };
     let facts = &mut request.facts;
@@ -1654,8 +1651,9 @@ fn retried(
 
 /// The constraints a request that states a hard demand is decided under
 /// ([`held_in`]). The places stand in `meeting`, the calling thread's own
-/// list, taken here: its caller puts it back ([`MEETING`]). Out of line:
-/// its code stays off the path of a request that states no demand.
+/// list, taken where a row is judged ([`held_taking`]): its caller puts it
+/// back ([`MEETING`]). Out of line: its code stays off the path of a
+/// request that states no demand.
 ///
 /// A request stands alone here, so its list is held to what a worker of
 /// its `phase`'s role holds of the demands ([`Demands::held_by`]). A
@@ -1676,7 +1674,50 @@ fn held<'a>(
     if demands.is_none() {
         return Ok(cx);
     }
-    held_in(records, cx, meeting.insert(MEETING.take()))
+    held_taking(records, cx, meeting)
+}
+
+/// [`held_in`] for a single request, whose list is the calling thread's
+/// own ([`MEETING`]): it is taken into `meeting` behind the test of the
+/// list's entry ([`PoolRecords::all_meet`]). A list whose every worker
+/// meets the demands is not walked, so the thread's list is not taken for
+/// it and [`decide`] has none to put back.
+///
+/// Out of line behind [`held`], as [`held_in`] stood behind it: a request
+/// whose demand a worker fails runs the test and the walk in one function,
+/// as it did.
+#[inline(never)]
+fn held_taking<'a>(
+    records: &PoolRecords,
+    cx: Constraints<'a>,
+    meeting: &'a mut Option<Vec<u32>>,
+) -> Result<Constraints<'a>, UnmetDemand> {
+    if records.all_meet(cx.demands) {
+        return Ok(cx);
+    }
+    walked_in(records, cx, meeting.insert(MEETING.take()))
+}
+
+/// The shed of a request whose demands leave its list nobody ([`held`]):
+/// no endpoint, under the stage of the demand that took its last worker
+/// ([`UnmetDemand::stage`]). The calling thread's list of places is put
+/// back first ([`MEETING`]), as [`decide`] puts it back behind a decision.
+///
+/// Cold and out of line: its code stays off the path of a request whose
+/// demands a worker meets, and out of the pass that holds [`decide`]. The
+/// guarded pass of a host's own entry ([`Loaded::decide_into`]) is built
+/// into its caller only while the compiler counts it small enough, and
+/// this shed, with the list's return, was part of that count.
+#[cold]
+#[inline(never)]
+fn left_nobody(
+    own: Loaded<'_, '_>,
+    request: &Request<'_>,
+    meeting: Option<Vec<u32>>,
+    unmet: UnmetDemand,
+) -> Decision {
+    MEETING.set(meeting.unwrap_or_default());
+    shed(own, request, ShedReason::NoEndpoints, unmet.stage())
 }
 
 /// The constraints a request that states a hard demand is decided under:
@@ -1691,9 +1732,11 @@ fn held<'a>(
 /// it meets them, the demand is judged once for the list
 /// ([`PoolRecords::all_meet`]), and `kept` stands as it was.
 ///
-/// The places are written into `kept`, a list its caller keeps: a single
-/// request's is its thread's ([`held`]), and each side of a pair has its
-/// own, judged by what that side's role is held to ([`super::pair`]).
+/// The places are written into `kept`, a list its caller keeps: the
+/// count of a pair's decode has its own ([`super::pair`]). A door that
+/// asks the entry itself comes to the walk alone ([`walked_in`]): a single
+/// request's, whose list is its thread's ([`held_taking`]), and each side
+/// of a pair, judged by what that side's role is held to.
 pub(super) fn held_in<'a>(
     records: &PoolRecords,
     cx: Constraints<'a>,
@@ -1704,6 +1747,25 @@ pub(super) fn held_in<'a>(
     if records.all_meet(cx.demands) {
         return Ok(cx);
     }
+    walked_in(records, cx, kept)
+}
+
+/// [`held_in`] behind the test of the list's entry: the walk of the
+/// list's rows ([`PoolRecords::meeting`]), and the constraints held to
+/// the places it keeps. A door that asks the entry itself, ahead of what
+/// it sets up for the walk, comes here for the walk alone: a single
+/// request ahead of its thread's list ([`held_taking`]), and each side of
+/// a pair ahead of its constraints ([`super::pair`]). Each door asks the
+/// entry once on its way here.
+///
+/// Laid into its callers: a road that runs the walk enters no function
+/// more for it.
+#[inline(always)]
+pub(super) fn walked_in<'a>(
+    records: &PoolRecords,
+    cx: Constraints<'a>,
+    kept: &'a mut Vec<u32>,
+) -> Result<Constraints<'a>, UnmetDemand> {
     match records.meeting(cx.demands, cx.places, kept) {
         None => Ok(cx),
         Some(unmet) if kept.is_empty() => Err(unmet),

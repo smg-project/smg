@@ -1279,6 +1279,18 @@ impl Placement<'_> {
         self.held.guard().is_some()
     }
 
+    /// The seed of the placement's request and the number of its lease,
+    /// for the engine's call that lists a placed request
+    /// (`InProcess::preemptible`): the admission step left the request
+    /// under that seed, and its listing ends at that lease's last word.
+    /// `None` for a placement that holds no lease.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn seed_and_lease(&self) -> Option<(u64, u64)> {
+        let held = self.held.guard()?;
+        let leased = held.lease()?;
+        Some((held.decision().trace().seed, leased.lease.id.0))
+    }
+
     /// Whether the pair's decode stands chosen, as the lease's guard says
     /// it ([`DecisionGuard::decode_chosen`]): the document picks the decode
     /// after the prefill, the first decision named a decode and booked

@@ -30,6 +30,7 @@ mod host_calls;
 mod leader_terms;
 mod order;
 mod pass;
+mod put_out;
 mod tenants;
 mod ticket_ends;
 mod turned;
@@ -116,11 +117,25 @@ struct Pool {
     entries: BandEntries,
     number: u64,
     ended: RefCell<Vec<(i32, TicketEnd, Duration)>>,
+    /// The arrivals that asked the room to put a request out
+    /// ([`Room::put_out`]), each by its band, in their order. The room
+    /// puts nobody out: it frees no room by it.
+    seekers: RefCell<Vec<i32>>,
+    /// The requests that took a turn up and told the room so
+    /// ([`Room::took_turn`]), each by its band, in their order.
+    turns: RefCell<Vec<i32>>,
+    /// The room's two words to an arrival behind its ticket's filing
+    /// ([`Room::sought`]): its request may be listed, and a request stands
+    /// listed that it may put out. Both yes, but in the cases of one no.
+    sought: Cell<(bool, bool)>,
 }
 
 impl Pool {
     fn with_room(free: u32) -> Self {
         Self {
+            seekers: RefCell::default(),
+            turns: RefCell::default(),
+            sought: Cell::new((true, true)),
             free: Cell::new(free),
             booked: Cell::new(0),
             by_tokens: Cell::new(false),
@@ -236,6 +251,23 @@ impl Room for Pool {
 
     fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
         self.ended.borrow_mut().push((band, end, waited));
+    }
+
+    fn put_out(&self, _: Part, _: u8, band: i32) -> bool {
+        self.seekers.borrow_mut().push(band);
+        false
+    }
+
+    fn sought(&self, _: i32) -> (bool, bool) {
+        self.sought.get()
+    }
+
+    fn took_turn(&self, _: Part, _: u8, band: i32, _: u64) {
+        self.turns.borrow_mut().push(band);
+    }
+
+    fn owing(&self) -> Option<&LoadLimits> {
+        None
     }
 }
 

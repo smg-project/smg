@@ -64,6 +64,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | An admission's hold, `mode: enforce`: queues where requests wait while workers are busy | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
 | More than one queue in an admission's hold, [`queues`](policy-spec.md#admissions) | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
 | A queue's reserve in an admission's hold, [`reserved_share`](policy-spec.md#admissions) | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
+| A queue's request that would wait and puts one placed request of a lower band out before its first byte, [`can_preempt`](policy-spec.md#admissions) | No: the gateway takes the word, and puts no request out | No: the gateway takes the word, and puts no request out | No: the controller takes the word, and puts no request out | `stating_priorities` and `holding_requests`, for each request that the program places through `InProcess::preemptible` |
 | A queue's held request that goes ahead of higher bands once it has waited long enough, [`starvation_threshold_ms`](policy-spec.md#admissions) | Yes on a `single` binding, without `--priority-scheduler-enabled`. On a `pd-pair` or `epd` binding: not yet proved | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
 | A queue's held request that goes ahead of its band's first one, where it fits and the first one does not, [`order: first-fit`](policy-spec.md#admissions) | Not yet proved, without `--priority-scheduler-enabled` | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
 | A queue's held request that goes ahead of its band's earlier ones, where it fills the tightest load limit best, [`order: best-fit`](policy-spec.md#admissions) | Not yet proved, without `--priority-scheduler-enabled` | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
@@ -99,17 +100,35 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 - A band's queue order other than `fifo`, `first-fit`, `best-fit` and `tenant-fair`: the spec lists `smallest-first`, and the validator refuses it by its name.
 - A plugin without code of your own: neither the gateway nor the controller loads one from a list.
 - A prefill-decode gateway with the `manual` policy on one side, where `--routing-key-override` places the other side.
+- Cache events from an engine that asks for an API key, without an engine connection of your own.
+  Neither the gateway nor the controller sends a key on a gRPC channel.
 - An `overload` block chosen by the request.
   This one is not planned.
 
 ## Not built under a controller
 
-- A gateway that presents a certificate of its own to the controller, or a client certificate to a worker.
+The two controller columns of the tables above say where a spec feature or a kind of worker does not run under a controller.
+This list adds the limits that no table row holds.
+
+- A gateway that presents a certificate of its own to the controller, or a client certificate or an API key to a worker.
 - HTTP/2 over clear text to a worker the controller told the gateway about, even under `--upstream-http2`.
   The exception is a worker that the controller's [discovery](service.md#worker-discovery) found at an `http://` address.
 - A worker's count of failed health probes, kept when another controller replica becomes the leader.
+- A rate limit's counts, kept when another controller replica becomes the leader.
+  The new leader does not have the old leader's counts.
+- The record of sent prefixes, kept when another controller replica becomes the leader.
+  A standby that takes the lead starts with an empty record.
+- A spec store with more than one controller.
+  A controller's start refuses `--spec-store` beside `--lease-file` or `--lease-name`: a standby gets its specs from a spec file only.
+- A leader's worker list that a standby copies under TLS.
+  A standby copies it only where the controllers start without `--tls-cert`.
+- A claim on the lease past one renew period, for the standby that a `StepDown` call names as its successor.
+  Every other standby that read the name waits one renew period for it, and then takes the lease itself.
+- A gateway's liveness veto of a worker, sent to the controller.
+  Under a controller the gateway runs no liveness check, and sends its circuit breaker's veto alone.
 - A dry run of an audit.
 - A request to the controller that carries its prompt as raw text.
   The controller answers it `Busy`, and an SMG gateway sends hashes of the prompt in its place.
 
-[The whole list](../REFERENCE.md#what-is-not-built-yet) describes each case in full, with what refuses it and where it runs.
+[The reference](../REFERENCE.md#what-is-not-built-yet) describes the cases that are not built yet or not planned, and what the build does in each.
+Each refusal that says "not in this build" has an item there.

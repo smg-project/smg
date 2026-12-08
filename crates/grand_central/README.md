@@ -96,5 +96,5 @@ cargo run -p smg-grand-central --features in-process --example in_process
 ## Not built yet
 
 [What works where](docs/what-works-where.md) sets each feature against the four programs that run a spec.
-The reference lists each case that this build refuses: [What is not built yet](REFERENCE.md#what-is-not-built-yet).
+The reference describes cases that are not built yet or not planned, and what the build does in each: [What is not built yet](REFERENCE.md#what-is-not-built-yet).
 The reference calls the policy spec "the policy document".

@@ -729,6 +729,10 @@ message Released {
     REASON_EXPIRED = 5;
     // An immediate deregistration released the worker's leases.
     REASON_WORKER_REMOVED = 6;
+    // The placed request was put out: an arrival whose queue may preempt
+    // took its room ahead of the first byte of its answer. Named here ahead
+    // of its use: no release states it yet.
+    REASON_PREEMPTED = 7;
   }
   Reason reason = 3;
   // Unspecified releases every side; a pair's leases share an id, so name it.

@@ -666,3 +666,32 @@ fn a_second_word_left_with_a_thread_that_took_none_faults_its_decision() {
     assert!(take_unfiled().any(), "the first request's word still waits");
     assert!(!take_unfiled().any(), "and no second one stood over it");
 }
+
+/// A document that states a limit of tokens and lets a queue put a placed
+/// request out does both at a lease's end: the limits true the request up,
+/// and its listing ends.
+#[test]
+fn a_lease_of_a_document_that_settles_and_lists_ends_both() {
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let document = sixty(stock("round_robin"), load_limits, 8);
+    let engine = hosted(&super::super::put_out::putting_out(document));
+    let members = PublishedList::new(pool(2));
+    let request = PlaceRequest {
+        body_tokens: 40,
+        ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+    };
+    let (placed, wait) = engine.preemptible(|| engine.place(&request));
+    let (mut placed, wait) = (placed.expect("room"), wait.expect("listed"));
+    assert_eq!(engine.listings.kept(), 1);
+    placed.sent(Side::Single);
+    // A prompt of ten tokens and an answer of five: 25 under the charge.
+    placed.ended(Side::Single, good(10, 5));
+    spent(engine, 15.0);
+    assert_eq!(
+        engine.listings.kept(),
+        0,
+        "the lease's end ended the listing"
+    );
+    assert!(wait.first_byte(), "an ended listing passes the first byte");
+    drop((placed, wait));
+}

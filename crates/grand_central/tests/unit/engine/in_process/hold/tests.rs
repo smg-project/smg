@@ -14,7 +14,8 @@ use smg_worker::{
 
 use crate::{
     document::spec::{
-        Admission, AppliedSpec, BindingAdmission, DecodePick, FilterSpec, Override, PolicySpec,
+        Admission, AdmissionMode, AppliedSpec, BindingAdmission, DecodePick, FilterSpec, Override,
+        PolicySpec,
     },
     engine::{
         decision::{Decision, ShedReason, Targets, ADMISSION, ADMISSION_CLOSED},
@@ -52,6 +53,7 @@ mod bands;
 mod decode_call;
 mod limits;
 mod order;
+mod put_out;
 mod signals;
 mod sized;
 
@@ -1561,6 +1563,27 @@ fn a_document_that_holds_requests_issues_no_decode_side_in_line() {
     assert_eq!(told(&engine), last);
     engine.apply(holds(last)).expect("the last number");
     assert_eq!(told(&engine), last - 2);
+}
+
+/// A document one of whose admissions may put a placed request out tells
+/// no lease's word in line: the number stands above its own, where its
+/// decode calls' stands, and each word takes the door out of line, where a
+/// lease's last word ends its request's listing. A document whose queues
+/// state no such right tells its leases' words by its own number.
+#[test]
+fn a_document_that_may_put_a_request_out_tells_no_lease_in_line() {
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let holds = |number: u64| holding(stock("round_robin"), number, load_limits.clone(), 4);
+    let words = |engine: &InProcess| engine.document.load_full().tells_own();
+    let engine = InProcess::new(validated(&holds(1)));
+    assert_eq!(words(&engine), 1, "no queue states the right");
+    let next = validated(&put_out::putting_out(holds(2)));
+    engine.apply(next).expect("a number above the standing");
+    assert_eq!(words(&engine), 3, "the number above its own");
+    engine
+        .apply(validated(&holds(5)))
+        .expect("a number above the standing");
+    assert_eq!(words(&engine), 5);
 }
 
 /// A thread keeps a document for one entry more behind an apply, and may

@@ -477,6 +477,9 @@ Under `first-fit` the earliest ticket of a band that fits goes where the band's 
 Under `best-fit` the ticket that fills the tightest load limit best goes, at every turn of the band.
 Under `tenant-fair` a band's tenants take turns, each with its earliest ticket.
 
+A queue may say `can_preempt: true`.
+A request of its bands that would wait then puts one placed request of a lower band out, before that request's first byte.
+
 The standalone service takes `enforce` too.
 It holds a request for a gateway that says it holds requests, and sheds any other ask where it would be held.
 Such a gateway asks the controller again at the turn the controller tells, with the ticket.
@@ -534,6 +537,7 @@ admissions:                          # at most 16
           reserved_share: 0          # the share of every ceiling that the bands under the queue leave free
           starvation_threshold_ms:   # unset = no ageing
           order: fifo                # fifo | first-fit | best-fit | tenant-fair; each but fifo needs starvation_threshold_ms
+          can_preempt: false         # true only over another queue's band
 ```
 
 | Field | What it holds | Default |
@@ -585,6 +589,7 @@ A queue states what the scheduler keeps for a range of bands:
 | `reserved_share` | The share of every load limit that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit` or `tenant-fair` in a queue that ages. | `fifo` |
+| `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower band out, before its first byte. `true` only over another queue's band. | `false` |
 
 - `used` names no value of a request or of a candidate.
   No coefficient is zero, and none is under zero on a `sent.` term.
@@ -702,6 +707,36 @@ A queue states what the scheduler keeps for a range of bands:
 
 - `order` lists `smallest-first` too.
   The validator refuses it by its name until a build has it.
+
+- `can_preempt` acts under `enforce` alone, and only on a request whose host waits for that word.
+  A request that was put out is refused with a retry hint of one second.
+
+- An arrival puts one request out, and only where its ticket stands first in its order.
+  The room is not kept for it: the end of the request put out hands the room to the first waiting ticket.
+
+- Under a load limit that reads a `load.` term that room can come late: the worker's last report can still state the request put out.
+  The room then goes on behind that worker's next report.
+
+- So a queue that says `can_preempt` beside such a load limit states a `timeout_ms` over its host's report interval and a second.
+
+- A report sampled ahead of that request's send and told behind its end holds the room too, under any load limit.
+  A worker that reports no more holds it until its report grows stale.
+
+- A ticket looks once, at its filing.
+  A request that gives up and asks again before the room went on can put a second request out.
+
+- An arrival that lacks room on a load limit whose sends count under a profile's `sent_ttl_ms` puts nobody out.
+  No end frees room there.
+
+- Under load limits of `sent.` terms alone, a request put out whose send a report already let go frees no room at its end.
+  It was put out for nothing, and the arrival waits on.
+
+- Under a load limit with no `sent.` term a request put out frees nothing at once: room comes at its worker's next report at the earliest.
+  A `sent.` term beside the `load.` term lets the room of a request sent behind the last report come at once.
+
+- A request put out whose worker the load limit counts no more frees no room.
+
+- Under `sent.uncached_tokens` an end frees the request's real remainder, which can be less than its booked estimate: the room is then owed.
 
 - A limit states one amount at least, of the five.
   A request that states no tenant passes a limit by tenant uncounted, and so does a new tenant past 65,536 of one limit.
@@ -831,7 +866,7 @@ admissions.batch: an admission that a binding names, under a host that states no
 ```
 
 An SMG gateway states each request's band, so it runs such a spec.
-Its metrics endpoint shows what each admission counts: [Admissions](metrics.md#admissions) lists the nine families.
+Its metrics endpoint shows what each admission counts: [Admissions](metrics.md#admissions) lists the ten families.
 
 The standalone service states bands too.
 Its engine's load limits read each publication of its own load monitor, and its metrics page shows the same families.

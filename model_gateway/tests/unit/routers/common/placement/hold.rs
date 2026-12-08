@@ -36,7 +36,8 @@
 //! a request by its tokens. Room opens for a small request alone, behind a
 //! large one of its band. Under `fifo` it waits, and under `first-fit` it
 //! is placed while the large one waits. Past the queue's threshold no
-//! request passes the large one.
+//! request passes the large one. The orders that choose among the tickets
+//! that fit have their cases in a file of their own ([`queue_orders`]).
 //!
 //! Twelve helpers serve the cases of other modules too. [`holding_spec`]
 //! and [`holding_spec_by`] write a spec that holds, [`banded_spec`] gives
@@ -66,6 +67,8 @@ use crate::{
     policies::EngineCaches,
     routers::common::retry::is_retryable_response,
 };
+
+mod queue_orders;
 
 /// The pool of the single cases' one worker.
 const POOL: RoutingPool = RoutingPool::GrpcPipelineRegular;
