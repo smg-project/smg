@@ -22,7 +22,7 @@ The plugin contract said a band is 0 without the gateway's priority scheduler: a
 
 **Six parts of this page are proposed, and one is a note.**
 [A scheduler by band](#a-scheduler-by-band) gives an admission the words of the gateway's own priority scheduler: that it gets them is settled, and each word has its decision.
-[The order inside a band](#the-order-inside-a-band) proposes one word more, and one criterion of fit for every order.
+[The order inside a band](#the-order-inside-a-band) adds one word more, a queue's `order`, and one criterion of fit for every order.
 [The road for the gateway's flags](#the-road-for-the-gateways-flags) proposes how a spec takes over the gateway's own admission.
 
 [A request's size](#a-requests-size) proposes a term by which a load limit sizes a request at the tokens its worker must compute.
@@ -792,7 +792,7 @@ Decision 57 gave the block these three parts.
   The scheduler's cap still bounds the tickets of all its queues together.
 
 - **What the engine keeps of a queue.**
-  A queue is the hold itself where it reserves nothing, states no threshold, is `fifo`, has the cap as its `size` and waits the longest among such queues.
+  One queue is the hold itself: the one that reserves nothing, states no threshold, is `fifo` and has the cap as its `size`, with the longest wait among such queues.
   Every other queue is an entry of the hold, with its own words.
 
 - **A scheduler of one queue** with its range, its `size` and its `timeout_ms` alone, under no larger cap, keeps no entry.

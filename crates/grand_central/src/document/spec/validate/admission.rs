@@ -130,6 +130,12 @@ const OLD_WORDS: [(&str, &str); 7] = [
     ),
 ];
 
+/// What an admission that wrote `enabled: false` is told where a binding
+/// names it. The old layout held such an admission off. A binding's name
+/// now turns an admission on, so the sentence says what keeps it off.
+const OFF_UNDER_A_NAME: &str =
+    "left out: an admission is on where a binding names it, and off where none does; this one was off, and a binding names it: it turns on when the word goes, so take its name out of each binding to keep it off";
+
 /// What a load limit that still writes the old word of its capacity is
 /// told, and a rule of `has-room` that does.
 pub(super) const CAPACITY_LEFT: &str = "left out: the word is written `capacity_per_worker`";
@@ -329,7 +335,7 @@ fn check_admission(
     sizing: Sizing,
     named: bool,
 ) -> Result<(), SpecError> {
-    check_old_words(admission, at)?;
+    check_old_words(admission, at, named)?;
     let load_limits = admission.load_limits.len();
     if load_limits > MAX_ADMISSION_LOAD_LIMITS {
         let written = format!("{load_limits} load limits");
@@ -361,8 +367,11 @@ fn check_admission(
 /// that names the word's new place. It is refused wherever it is written,
 /// at its old default too. The check stands ahead of every check of the
 /// new layout: a document in the old layout is told where its word went,
-/// never that a word of the new layout is unset.
-fn check_old_words(admission: &Admission, at: &At) -> Result<(), SpecError> {
+/// never that a word of the new layout is unset. An admission that wrote
+/// `enabled: false` and that a binding names (`named`) was off, and is on
+/// once the word is out: it is told what keeps it off
+/// ([`OFF_UNDER_A_NAME`]).
+fn check_old_words(admission: &Admission, at: &At, named: bool) -> Result<(), SpecError> {
     let written = [
         &admission.enabled,
         &admission.mode,
@@ -374,6 +383,8 @@ fn check_old_words(admission: &Admission, at: &At) -> Result<(), SpecError> {
     ];
     for ((word, reason), written) in OLD_WORDS.into_iter().zip(written) {
         if let Some(Written(written)) = written {
+            let off = named && word == "enabled" && written == "false";
+            let reason = if off { OFF_UNDER_A_NAME } else { reason };
             return Err(at.bad(word, written, reason));
         }
     }

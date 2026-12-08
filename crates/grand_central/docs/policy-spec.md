@@ -611,7 +611,7 @@ A queue states what the scheduler keeps for a range of bands:
   A spec that writes one without the other is refused.
 
 - A spec that writes a word of the old layout is refused at that word, in a text that names its new place.
-  [The field reference](spec-field-reference.md#the-eight-words-of-the-old-layout) lists the eight.
+  [The field reference](spec-field-reference.md#the-eight-words-of-the-old-layout) lists the eight, and a ninth outside an admission: the `capacity` of a `has-room` rule.
 
 - A bound that a queue's `priority` leaves out is open, and a queue that states no `priority` takes every band.
   A request whose band no queue takes is never held.
