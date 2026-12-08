@@ -12,10 +12,10 @@ use super::*;
 /// far longer than a case here takes.
 const HOLDS_LONG: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
-    "admissions":{"batch":{"enabled":true,"mode":"enforce","priority":{"max":0},
-        "load_limits":[{"used":{"sent.requests":1},"capacity":4}],
-        "queue_timeout_ms":30000,"queue_size":4,
-        "retry_after_s":{"min":3,"max":3}}},
+    "admissions":{"batch":{
+        "load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":4}],
+        "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+            "queues":[{"priority":{"max":0},"size":4,"timeout_ms":30000}]}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
 
 /// Runs `step` to its end while the held request `held` is polled beside

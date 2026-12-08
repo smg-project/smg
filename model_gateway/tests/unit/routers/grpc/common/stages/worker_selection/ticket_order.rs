@@ -1,6 +1,6 @@
 //! The order of the tickets that a controller holds, over the gRPC stage.
-//! An entry of an admission's `bands` states the age past which its band's
-//! first ticket is starved, and its band's queue order. The controller's
+//! A queue of an admission's scheduler states the age past which a band's
+//! first ticket is starved, and the queue's order. The controller's
 //! spec states each, and the controller turns its tickets by them. A
 //! starved ticket takes the next room ahead of a higher band's ticket.
 //! Under `first-fit` a request that fits is placed while its band's first
@@ -109,8 +109,8 @@ where
 
 /// A starved ticket of its controller takes the next room ahead of a
 /// higher band's ticket. The controller's spec holds every band up to zero
-/// behind the worker's one send, and its one entry of `bands` gives the
-/// band -100 a threshold of two seconds ([`banded_spec`]). The gateway
+/// behind the worker's one send, and its queue of the band -100 gives
+/// that band a threshold of two seconds ([`banded_spec`]). The gateway
 /// takes that spec. A request of the class `bulk`, the band -100, is placed
 /// and keeps the send. The next request of that class waits, and so does a
 /// request of the band zero behind it: the controller's page counts a held
@@ -168,26 +168,31 @@ async fn a_starved_ticket_of_its_controller_takes_the_room_ahead_of_a_higher_ban
 }
 
 /// [`banded_spec`] whose load limit sizes a request by its tokens, ten
-/// tokens a worker in the place of one send, on a queue of eight tickets.
-/// Its entry of the band -100 says `first-fit` as its queue order, under a
+/// tokens a worker in the place of one send, on eight tickets a queue.
+/// Its queue of the band -100 says `first-fit` as its order, under a
 /// threshold of half a minute: no ticket of a case is starved. The
 /// threshold stands under the minute that a ticket waits at the longest,
 /// as the validator asks.
 fn fitting_first() -> PolicySpec {
     let words = serde_json::json!({
         "starvation_threshold_ms": 30_000,
-        "queue_order": "first-fit",
+        "order": "first-fit",
     });
     let mut text = serde_json::to_value(banded_spec(words)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
-    batch["load_limits"] = serde_json::json!([{ "used": { "sent.tokens": 1 }, "capacity": 10 }]);
-    batch["queue_size"] = 8.into();
+    let sized = serde_json::json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 10 }]);
+    batch["load_limits"] = sized;
+    batch["scheduler"]["size"] = 8.into();
+    let queues = batch["scheduler"]["queues"].as_array_mut();
+    for queue in queues.expect("the scheduler's queues") {
+        queue["size"] = 8.into();
+    }
     serde_json::from_value(text).expect("a spec whose load limit reads tokens")
 }
 
 /// Under `first-fit` its controller places a small request while a large
 /// one of its band waits. The controller's spec sizes a request by its
-/// tokens on a load limit of ten tokens a worker, and its entry of the band
+/// tokens on a load limit of ten tokens a worker, and its queue of the band
 /// -100 says `first-fit` ([`fitting_first`]). The gateway takes that spec,
 /// and every request is of the class `bulk`. Two requests of five and of
 /// four tokens are placed, so one token stays free. A request of eight

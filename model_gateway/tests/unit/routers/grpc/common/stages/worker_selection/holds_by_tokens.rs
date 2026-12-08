@@ -52,11 +52,12 @@ fn token_stage(wait_ms: u32, tickets: u32) -> (WorkerSelectionStage, Arc<WorkerR
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
-            "admissions":{{"batch":{{"enabled":true,"mode":"enforce","priority":{{"max":0}},
+            "admissions":{{"batch":{{
                 "load_limits":[{{"pool":"prefill","used":{{"sent.uncached_tokens":1}},
-                    "capacity":{ROOM}}}],
-                "queue_timeout_ms":{wait_ms},"queue_size":{tickets},
-                "retry_after_s":{{"min":3,"max":3}}}}}},
+                    "capacity_per_worker":{ROOM}}}],
+                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
+                    "queues":[{{"priority":{{"max":0}},"size":{tickets},
+                        "timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
                 "profiles":{{"prefill":"p","decode":"p"}},"admission":"batch"}}]}}"#
     );

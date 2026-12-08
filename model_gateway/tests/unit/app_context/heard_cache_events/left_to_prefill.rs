@@ -54,10 +54,10 @@ fn sizing_by_the_tokens_left() -> PolicySpec {
                 {{"least-load":{{"mean_prefill_tokens":{BLOCK}}}}},
                 {{"prefix-affinity":{{"spill":{{"uncached_credit":false}}}}}}],
                 "pick":"best","sent_report_delay_ms":60000}}}},
-            "admissions":{{"batch":{{"enabled":true,"mode":"count-only","priority":{{"max":0}},
-                "load_limits":[{{"used":{{"sent.uncached_tokens":1}},"capacity":{ROOM}}}],
-                "queue_timeout_ms":60000,"queue_size":8,
-                "retry_after_s":{{"min":3,"max":3}}}}}},
+            "admissions":{{"batch":{{
+                "load_limits":[{{"used":{{"sent.uncached_tokens":1}},"capacity_per_worker":{ROOM}}}],
+                "scheduler":{{"mode":"count-only","retry_after_s":{{"min":3,"max":3}},
+                    "queues":[{{"priority":{{"max":0}},"size":8,"timeout_ms":60000}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
