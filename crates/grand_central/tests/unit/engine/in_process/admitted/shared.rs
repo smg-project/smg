@@ -353,3 +353,64 @@ fn the_tokens_left_to_prefill_stay_on_the_hosts_side_across_the_upkeeps_pass() {
     );
     drop(flying);
 }
+
+/// A request larger than this host's share of a load limit's room is
+/// placed on an idle pool. Two workers hold 500 tokens each here, and a
+/// host at a quarter keeps 250 of the 1,000. A request at the share
+/// passes, and so does one over the whole ceiling, by the rule of a part
+/// that no room takes. A request between the two passes as well: nothing
+/// is out, so no end and no report can bring it more room, and a ticket
+/// would wait out its queue's timeout and be refused.
+#[tokio::test]
+async fn a_request_over_a_hosts_share_is_placed_on_an_idle_pool() {
+    let load_limits = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 500 }]);
+    let engine = sharing(stock("round_robin"), 0.25, load_limits);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    asked(engine, &members);
+    reported(engine, &list, 0);
+    assert_eq!(load_limits_of(engine), [(0.0, 1000.0, 2)]);
+    let ids = [7_u32; 1001];
+    // A request is made for each call, between two awaits. Its placement
+    // is given up at once: the pool is idle again for the next.
+    let place = |tokens: usize, ticket: Option<Ticket>| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let request = PlaceRequest {
+            prompt,
+            priority: -100,
+            ticket,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&request).map(|_| ())
+    };
+    // Each request's tokens with how its ticket's wait ended, and `None`
+    // for a request that took no ticket.
+    let mut told = Vec::new();
+    for tokens in [250, 251, 1000, 1001] {
+        let waited = match place(tokens, None) {
+            Ok(()) => None,
+            Err(Unplaced::Held(ticket)) => {
+                let turn = engine.turn(ticket).await;
+                if turn == Turn::Now {
+                    place(tokens, Some(ticket)).expect("its turn came");
+                }
+                Some(turn)
+            }
+            Err(other) => panic!("{tokens} tokens: neither placed nor held: {other:?}"),
+        };
+        told.push((tokens, waited));
+        assert_eq!(
+            load_limits_of(engine),
+            [(0.0, 1000.0, 2)],
+            "idle again behind {tokens} tokens"
+        );
+    }
+    assert_eq!(
+        told,
+        [(250, None), (251, None), (1000, None), (1001, None)],
+        "an idle pool takes each request with no wait"
+    );
+}

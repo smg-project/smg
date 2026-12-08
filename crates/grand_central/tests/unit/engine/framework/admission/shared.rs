@@ -251,3 +251,55 @@ fn a_worker_that_leaves_the_sums_takes_its_own_sends_with_it() {
     room.admitted.swept(&room.clock, sent);
     assert_eq!(sums.whole_and_sent(), (0.0, 0.0, 0.0));
 }
+
+/// A part's answer on an idle pool, by its size beside the host's share
+/// of a load limit's ceiling. One worker holds 1,000 tokens here, and a
+/// host at a quarter keeps 250 of them. A part at or under the share
+/// holds. A part over the whole ceiling holds too, by the rule of a part
+/// that no room takes: what the others use stands at or under the reopen
+/// mark. So a part between the two holds as well: nothing else is out,
+/// and it would wait for room that no end can bring. The three ways
+/// answer alike: the booking, which reads the part among the tried ones,
+/// the look, which reads it beside them, and the judgment that keeps no
+/// booking, by the rule's arm that reads no send of the host's.
+#[test]
+fn a_part_over_a_hosts_share_holds_on_an_idle_pool() {
+    // Each part's tokens: under the share of 250, at it, over it, at the
+    // ceiling of 1,000 and over that.
+    let sizes = [249, 250, 251, 1000, 1001];
+    let answer = |way: &str, tokens: u32| {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let hold = Hold {
+            enforce: true,
+            share: 0.25,
+            ..COUNT_ONLY
+        };
+        let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
+        let room = room_holding(hold, |_| vec![rule], 1);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, 0)], start), start);
+        assert_eq!(room.first(), (0.0, 1000.0, 1), "an idle pool");
+        let part = Part {
+            tokens,
+            uncached: 0,
+        };
+        match way {
+            "booked" => room.load_limits.book(part, FIRST),
+            "looked" => room.load_limits.candidate(part, FIRST),
+            _ => room.load_limits.fits(part, FIRST),
+        }
+    };
+    let ways = ["booked", "looked", "judged"];
+    let table = |holds: &dyn Fn(&str, u32) -> bool| -> Vec<(&str, u32, bool)> {
+        let rows = ways
+            .iter()
+            .flat_map(|way| sizes.map(|tokens| (*way, tokens)));
+        rows.map(|(way, tokens)| (way, tokens, holds(way, tokens)))
+            .collect()
+    };
+    assert_eq!(
+        table(&answer),
+        table(&|_, _| true),
+        "an idle pool takes each part"
+    );
+}
