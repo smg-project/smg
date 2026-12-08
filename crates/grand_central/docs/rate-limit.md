@@ -673,15 +673,15 @@ The table stays for the decisions that cite it, and the rows under it are the de
   One WARN comes for each of the two causes, where a limit first passes a request uncounted by it, and `would-refuse` shows what `enforce` would do.
 
 - **A host reads the amount that a count-only limit lacked**, where it lends a cell on its request: `PlaceRequest::would_refuse_kept`.
-  A placing call writes the amount there for a request that goes on, and clears no cell.
+  A placing call writes the amount there where no rate limit refuses the request, and clears no cell.
   Several such limits leave the first amount in the refusal's order.
 
-- **Under a controller the answer states the amount**, as `Decision.would_refuse`, on a pick, a shed and a queue.
+- **Under a controller the answer states the amount**, as `Decision.would_refuse`, on a pick, a queue and a shed that no rate limit made.
   The gateway's asking call writes it in the same cell.
   A controller or a gateway older than the field states none and reads none.
 
 - **Nothing else carries the word.**
-  A request that a limit refuses writes no such cell: its refusal names its amount.
+  A request that a rate limit refuses writes no such cell: its refusal names its amount.
   A load limit under `count-only` writes none, and neither a decision record nor a plugin's lifecycle decision states the amount.
 
 - **An SMG gateway lends no such cell yet.**
