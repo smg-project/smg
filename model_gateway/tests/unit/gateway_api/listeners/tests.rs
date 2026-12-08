@@ -121,6 +121,7 @@ fn sni_precedence_exact_beats_longest_wildcard_beats_default() {
             ("*.example.com".to_owned(), root_wild.clone()),
         ]),
         default: Some(default_cert.clone()),
+        client_validation: None,
     };
     let resolver = DynamicSniResolver::from_config(&cfg).unwrap();
 
@@ -176,6 +177,7 @@ fn sni_precedence_exact_beats_longest_wildcard_beats_default() {
     let no_default = DynamicSniResolver::from_config(&SniTableConfig {
         certificates: BTreeMap::from([("*.example.com".to_owned(), root_wild)]),
         default: None,
+        client_validation: None,
     })
     .unwrap();
     assert!(no_default.resolve_hostname(Some("example.com")).is_none());
@@ -196,6 +198,7 @@ fn invalid_pem_or_mismatched_key_fails_closed_without_corrupting_active_certs() 
     let resolver = DynamicSniResolver::from_config(&SniTableConfig {
         certificates: BTreeMap::from([("api.example.com".to_owned(), good.clone())]),
         default: None,
+        client_validation: None,
     })
     .unwrap();
 
@@ -209,6 +212,7 @@ fn invalid_pem_or_mismatched_key_fails_closed_without_corrupting_active_certs() 
             },
         )]),
         default: None,
+        client_validation: None,
     };
     assert!(matches!(
         resolver.update(&bad_cert),
@@ -225,6 +229,7 @@ fn invalid_pem_or_mismatched_key_fails_closed_without_corrupting_active_certs() 
             },
         )]),
         default: None,
+        client_validation: None,
     };
     assert!(matches!(
         resolver.update(&bad_key),
@@ -241,6 +246,7 @@ fn invalid_pem_or_mismatched_key_fails_closed_without_corrupting_active_certs() 
             },
         )]),
         default: None,
+        client_validation: None,
     };
     assert!(matches!(
         resolver.update(&mismatched),
@@ -251,6 +257,7 @@ fn invalid_pem_or_mismatched_key_fails_closed_without_corrupting_active_certs() 
     let bad_host = SniTableConfig {
         certificates: BTreeMap::from([("foo.*.example.com".to_owned(), good.clone())]),
         default: None,
+        client_validation: None,
     };
     assert!(matches!(
         resolver.update(&bad_host),
@@ -278,6 +285,7 @@ fn cert_san_hostname_coverage_validation_and_fail_closed_rotation() {
     let resolver = DynamicSniResolver::from_config(&SniTableConfig {
         certificates: BTreeMap::from([("api.example.com".to_owned(), api_cert.clone())]),
         default: None,
+        client_validation: None,
     })
     .unwrap();
 
@@ -287,6 +295,7 @@ fn cert_san_hostname_coverage_validation_and_fail_closed_rotation() {
         .update(&SniTableConfig {
             certificates: BTreeMap::from([("api.example.com".to_owned(), other_cert)]),
             default: None,
+            client_validation: None,
         })
         .unwrap_err();
     assert!(matches!(
@@ -307,6 +316,7 @@ fn cert_san_hostname_coverage_validation_and_fail_closed_rotation() {
         .update(&SniTableConfig {
             certificates: BTreeMap::from([("api.example.com".to_owned(), no_san_cert)]),
             default: None,
+            client_validation: None,
         })
         .unwrap_err();
     assert!(matches!(err, ListenerError::CertificateHostnameMismatch(_)));
@@ -319,6 +329,7 @@ fn cert_san_hostname_coverage_validation_and_fail_closed_rotation() {
                 ("*.example.com".to_owned(), wild_cert.clone()),
             ]),
             default: None,
+            client_validation: None,
         })
         .unwrap();
     assert_eq!(
@@ -335,6 +346,7 @@ fn cert_san_hostname_coverage_validation_and_fail_closed_rotation() {
         let err = DynamicSniResolver::from_config(&SniTableConfig {
             certificates: BTreeMap::from([(uncovered.to_owned(), wild_cert.clone())]),
             default: None,
+            client_validation: None,
         })
         .unwrap_err();
         assert!(
@@ -347,6 +359,7 @@ fn cert_san_hostname_coverage_validation_and_fail_closed_rotation() {
     let err = DynamicSniResolver::from_config(&SniTableConfig {
         certificates: BTreeMap::from([("*.example.com".to_owned(), api_cert)]),
         default: None,
+        client_validation: None,
     })
     .unwrap_err();
     assert!(matches!(
@@ -424,6 +437,7 @@ fn strict_rfc1123_hostname_validation_and_normalized_duplicates() {
             ("api.example.com.".to_owned(), api_cert),
         ]),
         default: None,
+        client_validation: None,
     })
     .unwrap_err();
     assert!(matches!(
@@ -438,6 +452,7 @@ fn strict_rfc1123_hostname_validation_and_normalized_duplicates() {
             ("*.example.com.".to_owned(), wild_cert),
         ]),
         default: None,
+        client_validation: None,
     })
     .unwrap_err();
     assert!(matches!(
@@ -483,6 +498,7 @@ async fn live_tls_cert_rotation_and_dynamic_listener_bind_and_drain() {
                     ("*.wild.example".to_owned(), wild_cert.clone()),
                 ]),
                 default: None,
+                client_validation: None,
             }),
         }])
         .await
@@ -520,6 +536,7 @@ async fn live_tls_cert_rotation_and_dynamic_listener_bind_and_drain() {
             protocol: ListenerProtocol::Https(SniTableConfig {
                 certificates: BTreeMap::from([("api.example.com".to_owned(), cert_v2.clone())]),
                 default: None,
+                client_validation: None,
             }),
         }])
         .await
@@ -554,6 +571,7 @@ async fn live_tls_cert_rotation_and_dynamic_listener_bind_and_drain() {
                     },
                 )]),
                 default: None,
+                client_validation: None,
             }),
         }])
         .await;
@@ -628,6 +646,7 @@ async fn reconcile_applies_sni_swap_and_healthy_binds_despite_occupied_port() {
             protocol: ListenerProtocol::Https(SniTableConfig {
                 certificates: BTreeMap::from([("api.example.com".to_owned(), cert_v1.clone())]),
                 default: None,
+                client_validation: None,
             }),
         }])
         .await
@@ -647,6 +666,7 @@ async fn reconcile_applies_sni_swap_and_healthy_binds_despite_occupied_port() {
                 protocol: ListenerProtocol::Https(SniTableConfig {
                     certificates: BTreeMap::from([("api.example.com".to_owned(), cert_v2.clone())]),
                     default: None,
+                    client_validation: None,
                 }),
             },
             ListenerBinding {
@@ -955,6 +975,7 @@ async fn reconcile_live_protocol_change_https_to_http_on_same_port() {
             protocol: ListenerProtocol::Https(SniTableConfig {
                 certificates: BTreeMap::from([("api.example.com".to_owned(), cert.clone())]),
                 default: None,
+                client_validation: None,
             }),
         }])
         .await
@@ -1099,6 +1120,7 @@ async fn shutdown_during_protocol_change_drain_leaves_port_closed() {
                     protocol: ListenerProtocol::Https(SniTableConfig {
                         certificates: BTreeMap::from([("api.example.com".to_owned(), cert)]),
                         default: None,
+                        client_validation: None,
                     }),
                 }]),
                 async {
@@ -1197,6 +1219,7 @@ async fn shutdown_signals_untouched_ports_immediately_during_reconcile_drain() {
                                 cert.clone(),
                             )]),
                             default: None,
+                            client_validation: None,
                         }),
                     },
                 ]),
@@ -1316,6 +1339,7 @@ async fn cancelled_shutdown_during_reconcile_drain_allows_rebind() {
                                 cert.clone(),
                             )]),
                             default: None,
+                            client_validation: None,
                         }),
                     },
                 ]),
@@ -1383,6 +1407,7 @@ fn wildcard_entry_does_not_shadow_default_for_multi_label_subdomain() {
     let resolver = DynamicSniResolver::from_config(&SniTableConfig {
         certificates: BTreeMap::from([("*.example.com".to_owned(), wildcard.clone())]),
         default: Some(default_cert.clone()),
+        client_validation: None,
     })
     .unwrap();
 
@@ -1414,6 +1439,7 @@ fn trailing_dot_dns_san_and_malformed_intermediate_der_are_rejected() {
     let resolver = DynamicSniResolver::from_config(&SniTableConfig {
         certificates: BTreeMap::from([("*.example.com".to_owned(), valid.clone())]),
         default: None,
+        client_validation: None,
     })
     .unwrap();
 
@@ -1424,6 +1450,7 @@ fn trailing_dot_dns_san_and_malformed_intermediate_der_are_rejected() {
         .update(&SniTableConfig {
             certificates: BTreeMap::from([("*.example.com".to_owned(), dotted)]),
             default: None,
+            client_validation: None,
         })
         .unwrap_err();
     assert!(
@@ -1446,6 +1473,7 @@ fn trailing_dot_dns_san_and_malformed_intermediate_der_are_rejected() {
         .update(&SniTableConfig {
             certificates: BTreeMap::from([("*.example.com".to_owned(), valid_chain)]),
             default: None,
+            client_validation: None,
         })
         .unwrap();
     let expected_chain: Vec<Vec<u8>> = resolver
@@ -1467,6 +1495,7 @@ fn trailing_dot_dns_san_and_malformed_intermediate_der_are_rejected() {
         .update(&SniTableConfig {
             certificates: BTreeMap::from([("*.example.com".to_owned(), bad_chain)]),
             default: None,
+            client_validation: None,
         })
         .unwrap_err();
     assert!(
@@ -1560,6 +1589,7 @@ fn leading_dot_sni_and_single_label_wildcard_san_are_excluded() {
     let resolver = DynamicSniResolver::from_config(&SniTableConfig {
         certificates: BTreeMap::from([("*.example.com".to_owned(), wildcard_cert)]),
         default: Some(default_cert),
+        client_validation: None,
     })
     .unwrap();
 
@@ -1580,6 +1610,7 @@ fn leading_dot_sni_and_single_label_wildcard_san_are_excluded() {
         let err = DynamicSniResolver::from_config(&SniTableConfig {
             certificates: BTreeMap::from([(pattern.to_owned(), single_label_wildcard.clone())]),
             default: None,
+            client_validation: None,
         })
         .unwrap_err();
         assert!(
@@ -1709,5 +1740,463 @@ async fn reconcile_waits_for_pending_drain_before_rebinding_same_port() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text().await.unwrap(), "pong");
+    manager.shutdown_all().await;
+}
+
+struct TestCa {
+    cert: openssl::x509::X509,
+    key: PKey<openssl::pkey::Private>,
+    pem: Vec<u8>,
+}
+
+fn generate_test_ca(cn: &str, serial: u32) -> TestCa {
+    use openssl::x509::extension::{BasicConstraints, KeyUsage, SubjectKeyIdentifier};
+
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+    let ec_key = EcKey::generate(&group).unwrap();
+    let key = PKey::from_ec_key(ec_key).unwrap();
+
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", cn).unwrap();
+    let name = name.build();
+
+    let mut builder = X509Builder::new().unwrap();
+    builder.set_version(2).unwrap();
+    let serial_bn = BigNum::from_u32(serial).unwrap().to_asn1_integer().unwrap();
+    builder.set_serial_number(&serial_bn).unwrap();
+    builder.set_subject_name(&name).unwrap();
+    builder.set_issuer_name(&name).unwrap();
+    builder.set_pubkey(&key).unwrap();
+    let not_before = Asn1Time::days_from_now(0).unwrap();
+    let not_after = Asn1Time::days_from_now(7).unwrap();
+    builder.set_not_before(&not_before).unwrap();
+    builder.set_not_after(&not_after).unwrap();
+
+    let bc = BasicConstraints::new().critical().ca().build().unwrap();
+    builder.append_extension(bc).unwrap();
+    let ku = KeyUsage::new()
+        .critical()
+        .key_cert_sign()
+        .crl_sign()
+        .build()
+        .unwrap();
+    builder.append_extension(ku).unwrap();
+    let ski = SubjectKeyIdentifier::new()
+        .build(&builder.x509v3_context(None, None))
+        .unwrap();
+    builder.append_extension(ski).unwrap();
+
+    builder.sign(&key, MessageDigest::sha256()).unwrap();
+    let cert = builder.build();
+    let pem = cert.to_pem().unwrap();
+    TestCa { cert, key, pem }
+}
+
+fn sign_client_cert(
+    ca: &TestCa,
+    cn: &str,
+    dns_sans: &[&str],
+    uri_sans: &[&str],
+    serial: u32,
+) -> PemKeyPair {
+    use openssl::x509::extension::{
+        AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage,
+    };
+
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+    let ec_key = EcKey::generate(&group).unwrap();
+    let key = PKey::from_ec_key(ec_key).unwrap();
+
+    let mut name = X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", cn).unwrap();
+    let name = name.build();
+
+    let mut builder = X509Builder::new().unwrap();
+    builder.set_version(2).unwrap();
+    let serial_bn = BigNum::from_u32(serial).unwrap().to_asn1_integer().unwrap();
+    builder.set_serial_number(&serial_bn).unwrap();
+    builder.set_subject_name(&name).unwrap();
+    builder.set_issuer_name(ca.cert.subject_name()).unwrap();
+    builder.set_pubkey(&key).unwrap();
+    let not_before = Asn1Time::days_from_now(0).unwrap();
+    let not_after = Asn1Time::days_from_now(7).unwrap();
+    builder.set_not_before(&not_before).unwrap();
+    builder.set_not_after(&not_after).unwrap();
+
+    let bc = BasicConstraints::new().build().unwrap();
+    builder.append_extension(bc).unwrap();
+    let ku = KeyUsage::new()
+        .critical()
+        .digital_signature()
+        .build()
+        .unwrap();
+    builder.append_extension(ku).unwrap();
+    let eku = ExtendedKeyUsage::new().client_auth().build().unwrap();
+    builder.append_extension(eku).unwrap();
+    let aki = AuthorityKeyIdentifier::new()
+        .keyid(false)
+        .issuer(false)
+        .build(&builder.x509v3_context(Some(&ca.cert), None))
+        .unwrap();
+    builder.append_extension(aki).unwrap();
+
+    if !dns_sans.is_empty() || !uri_sans.is_empty() {
+        let mut san = SubjectAlternativeName::new();
+        for dns in dns_sans {
+            san.dns(dns);
+        }
+        for uri in uri_sans {
+            san.uri(uri);
+        }
+        let ext = san
+            .build(&builder.x509v3_context(Some(&ca.cert), None))
+            .unwrap();
+        builder.append_extension(ext).unwrap();
+    }
+
+    builder.sign(&ca.key, MessageDigest::sha256()).unwrap();
+    let cert = builder.build();
+
+    PemKeyPair {
+        cert_pem: cert.to_pem().unwrap(),
+        key_pem: key.private_key_to_pem_pkcs8().unwrap(),
+    }
+}
+
+fn mtls_client(
+    server_cert: &PemKeyPair,
+    client_cert: Option<&PemKeyPair>,
+    hostname: &str,
+    addr: SocketAddr,
+) -> reqwest::Client {
+    install_crypto_provider();
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(&server_cert.cert_pem) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let builder = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots);
+    let tls_cfg = match client_cert {
+        Some(pair) => {
+            let certs: Vec<CertificateDer<'static>> =
+                CertificateDer::pem_slice_iter(&pair.cert_pem)
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+            let key = PrivateKeyDer::from_pem_slice(&pair.key_pem).unwrap();
+            builder.with_client_auth_cert(certs, key).unwrap()
+        }
+        None => builder.with_no_client_auth(),
+    };
+    http_client_builder()
+        .use_preconfigured_tls(tls_cfg)
+        .resolve(hostname, addr)
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn client_cert_identity_extracts_subject_sans_and_sha256() {
+    let ca = generate_test_ca("unit-ca", 100);
+    let client = sign_client_cert(
+        &ca,
+        "alice.example.com",
+        &["Alice.Example.COM"],
+        &[
+            "https://example.com/non-spiffe",
+            "spiffe://cluster.local/ns/ml/sa/caller",
+        ],
+        101,
+    );
+    let der = leaf_der(&client);
+    let identity = ClientCertIdentity::from_der(&der).unwrap();
+    assert!(
+        identity.subject.contains("CN=alice.example.com"),
+        "unexpected subject: {}",
+        identity.subject
+    );
+    assert_eq!(identity.dns_sans, vec!["alice.example.com"]);
+    assert_eq!(
+        identity.uri_sans,
+        vec![
+            "https://example.com/non-spiffe",
+            "spiffe://cluster.local/ns/ml/sa/caller",
+        ]
+    );
+    assert_eq!(
+        identity.spiffe_uri(),
+        Some("spiffe://cluster.local/ns/ml/sa/caller")
+    );
+    assert_eq!(identity.sha256_hex().len(), 64);
+
+    // Trailing bytes after DER fail closed.
+    let mut trailing = der;
+    trailing.push(0x00);
+    assert!(ClientCertIdentity::from_der(&trailing).is_err());
+}
+
+#[tokio::test]
+async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_rotation() {
+    let server_v1 = generate_self_signed("mtls.example.com", &["mtls.example.com"], 201);
+    let server_v2 = generate_self_signed("mtls.example.com", &["mtls.example.com"], 202);
+    let ca_v1 = generate_test_ca("client-ca-v1", 210);
+    let ca_v2 = generate_test_ca("client-ca-v2", 211);
+
+    let client_v1 = sign_client_cert(
+        &ca_v1,
+        "client-v1",
+        &["client-v1.local"],
+        &["spiffe://cluster.local/ns/default/sa/v1"],
+        220,
+    );
+    let client_v2 = sign_client_cert(
+        &ca_v2,
+        "client-v2",
+        &["client-v2.local"],
+        &["spiffe://cluster.local/ns/default/sa/v2"],
+        221,
+    );
+    let expected_v1_sha = ClientCertIdentity::from_der(&leaf_der(&client_v1))
+        .unwrap()
+        .sha256_hex();
+    let expected_v2_sha = ClientCertIdentity::from_der(&leaf_der(&client_v2))
+        .unwrap()
+        .sha256_hex();
+
+    let router = Router::new().route(
+        "/whoami",
+        get(|id: Option<Extension<ClientCertIdentity>>| async move {
+            match id {
+                Some(Extension(id)) => format!(
+                    "{}|{}|{}|{}",
+                    id.subject,
+                    id.spiffe_uri().unwrap_or(""),
+                    id.dns_sans.join(","),
+                    id.sha256_hex()
+                ),
+                None => "none".to_owned(),
+            }
+        }),
+    );
+
+    let cfg = ListenerSetConfig {
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        graceful_shutdown_timeout: Duration::from_secs(2),
+        ..ListenerSetConfig::default()
+    };
+    let manager = ListenerManager::new(router, cfg);
+    let port = pick_distinct_unused_ports(1)[0];
+
+    // 1. Bind HTTPS listener requiring client certs signed by ca_v1.
+    manager
+        .reconcile(vec![ListenerBinding {
+            port,
+            protocol: ListenerProtocol::Https(SniTableConfig {
+                certificates: BTreeMap::from([("mtls.example.com".to_owned(), server_v1.clone())]),
+                default: None,
+                client_validation: Some(CompiledClientValidation::new(vec![ca_v1.pem.clone()])),
+            }),
+        }])
+        .await
+        .unwrap();
+    let initial_addr = manager.active_addr(port).await.unwrap();
+
+    // 2. Client with NO certificate -> TLS handshake fails.
+    let no_cert_client = mtls_client(&server_v1, None, "mtls.example.com", initial_addr);
+    assert!(
+        no_cert_client
+            .get(format!("https://mtls.example.com:{port}/whoami"))
+            .send()
+            .await
+            .is_err(),
+        "unauthenticated client must fail handshake under AllowValidOnly"
+    );
+
+    // 3. Client with certificate from untrusted CA (ca_v2) -> TLS handshake fails.
+    let untrusted_client = mtls_client(
+        &server_v1,
+        Some(&client_v2),
+        "mtls.example.com",
+        initial_addr,
+    );
+    assert!(
+        untrusted_client
+            .get(format!("https://mtls.example.com:{port}/whoami"))
+            .send()
+            .await
+            .is_err(),
+        "client signed by untrusted CA must fail handshake"
+    );
+
+    // 4. Client with valid certificate signed by ca_v1 -> 200 and ClientCertIdentity visible.
+    let ok_v1 = mtls_client(
+        &server_v1,
+        Some(&client_v1),
+        "mtls.example.com",
+        initial_addr,
+    );
+    let resp = ok_v1
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("CN=client-v1"), "body={body}");
+    assert!(
+        body.contains("|spiffe://cluster.local/ns/default/sa/v1|client-v1.local|"),
+        "body={body}"
+    );
+    assert!(body.ends_with(&expected_v1_sha), "body={body}");
+
+    // 5. Hot CA rotation: switch client CA to ca_v2 without rebinding.
+    manager
+        .reconcile(vec![ListenerBinding {
+            port,
+            protocol: ListenerProtocol::Https(SniTableConfig {
+                certificates: BTreeMap::from([("mtls.example.com".to_owned(), server_v1.clone())]),
+                default: None,
+                client_validation: Some(CompiledClientValidation::new(vec![ca_v2.pem.clone()])),
+            }),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.active_addr(port).await,
+        Some(initial_addr),
+        "CA rotation must hot-reload without rebinding"
+    );
+
+    // Old client cert (ca_v1) is now rejected on a fresh connection.
+    let stale_v1 = mtls_client(
+        &server_v1,
+        Some(&client_v1),
+        "mtls.example.com",
+        initial_addr,
+    );
+    assert!(
+        stale_v1
+            .get(format!("https://mtls.example.com:{port}/whoami"))
+            .send()
+            .await
+            .is_err(),
+        "old CA client cert must be rejected after hot CA rotation"
+    );
+
+    // New client cert (ca_v2) is now accepted.
+    let ok_v2 = mtls_client(
+        &server_v1,
+        Some(&client_v2),
+        "mtls.example.com",
+        initial_addr,
+    );
+    let resp = ok_v2
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("CN=client-v2"), "body={body}");
+    assert!(
+        body.contains("|spiffe://cluster.local/ns/default/sa/v2|client-v2.local|"),
+        "body={body}"
+    );
+    assert!(body.ends_with(&expected_v2_sha), "body={body}");
+
+    // 6. SNI server-cert rotation STILL works with client validation active
+    //    (DynamicSniResolver Arc was preserved across reload_from_config).
+    manager
+        .reconcile(vec![ListenerBinding {
+            port,
+            protocol: ListenerProtocol::Https(SniTableConfig {
+                certificates: BTreeMap::from([("mtls.example.com".to_owned(), server_v2.clone())]),
+                default: None,
+                client_validation: Some(CompiledClientValidation::new(vec![ca_v2.pem.clone()])),
+            }),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(manager.active_addr(port).await, Some(initial_addr));
+
+    // Client trusting only server_v1 now fails server verification, while
+    // client trusting server_v2 with client_v2 succeeds.
+    let old_server_client = mtls_client(
+        &server_v1,
+        Some(&client_v2),
+        "mtls.example.com",
+        initial_addr,
+    );
+    assert!(old_server_client
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .is_err());
+    let new_server_client = mtls_client(
+        &server_v2,
+        Some(&client_v2),
+        "mtls.example.com",
+        initial_addr,
+    );
+    let resp = new_server_client
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // 7. Invalid client CA PEM fails closed without disrupting the active listener.
+    let bad_err = manager
+        .reconcile(vec![ListenerBinding {
+            port,
+            protocol: ListenerProtocol::Https(SniTableConfig {
+                certificates: BTreeMap::from([("mtls.example.com".to_owned(), server_v2.clone())]),
+                default: None,
+                client_validation: Some(CompiledClientValidation::new(vec![b"not a pem".to_vec()])),
+            }),
+        }])
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_err, ListenerError::InvalidClientCaPem(_)));
+    let still_ok = mtls_client(
+        &server_v2,
+        Some(&client_v2),
+        "mtls.example.com",
+        initial_addr,
+    );
+    assert_eq!(
+        still_ok
+            .get(format!("https://mtls.example.com:{port}/whoami"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 8. Disabling client validation hot-reloads without rebinding and clears ClientCertIdentity.
+    manager
+        .reconcile(vec![ListenerBinding {
+            port,
+            protocol: ListenerProtocol::Https(SniTableConfig {
+                certificates: BTreeMap::from([("mtls.example.com".to_owned(), server_v2.clone())]),
+                default: None,
+                client_validation: None,
+            }),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(manager.active_addr(port).await, Some(initial_addr));
+    let open_client = mtls_client(&server_v2, None, "mtls.example.com", initial_addr);
+    let resp = open_client
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "none");
+
     manager.shutdown_all().await;
 }

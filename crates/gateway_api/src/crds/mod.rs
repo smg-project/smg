@@ -22,13 +22,13 @@ pub use backend_tls_policy::{
     SubjectAltNameType, WellKnownCACertificatesType,
 };
 pub use common::{
-    ParentReference, RouteGroupKind, RouteParentStatus, SecretObjectReference, CORE_GROUP,
-    GATEWAY_API_GROUP, INFERENCE_API_GROUP,
+    ObjectReference, ParentReference, RouteGroupKind, RouteParentStatus, SecretObjectReference,
+    CORE_GROUP, GATEWAY_API_GROUP, INFERENCE_API_GROUP,
 };
 pub use gateway::{
-    AllowedRoutes, Gateway, GatewayBackendTls, GatewaySpec, GatewaySpecAddress, GatewayStatus,
-    GatewayStatusAddress, GatewayTlsConfig, Listener, ListenerStatus, ListenerTlsConfig,
-    RouteNamespaces,
+    AllowedRoutes, FrontendTLSConfig, FrontendTLSValidation, Gateway, GatewayBackendTls,
+    GatewaySpec, GatewaySpecAddress, GatewayStatus, GatewayStatusAddress, GatewayTlsConfig,
+    Listener, ListenerStatus, ListenerTlsConfig, RouteNamespaces, TLSConfig, TLSPortConfig,
 };
 pub use gateway_class::{
     GatewayClass, GatewayClassSpec, GatewayClassStatus, ParametersReference, SupportedFeature,

@@ -24,8 +24,12 @@
 //!   exactly makes its whole route `Accepted: False`; so does a `CORS` or
 //!   `ExternalAuth` filter, which would otherwise be served without its
 //!   policy;
-//! - an HTTPS listener of a Gateway that asks for client certificate
-//!   validation (`spec.tls.frontend`) is refused with `UnsupportedValue`;
+//! - an HTTPS listener with frontend client-certificate validation
+//!   (`spec.tls.frontend`, GEP-91) supports `mode: AllowValidOnly` with core
+//!   `ConfigMap` CA refs (same namespace or permitted by a `ReferenceGrant`),
+//!   failing closed on missing/unwatched/invalid ConfigMaps (`ResolvedRefs:
+//!   False / InvalidCACertificateRef`) or unsupported modes such as
+//!   `AllowInsecureFallback` (`Accepted: False / UnsupportedValue`);
 //! - a GatewayClass with `parametersRef` is refused with
 //!   `InvalidParameters`, since the gateway takes no class parameters;
 //! - listeners of different Gateways share the data plane, so a listener
@@ -56,15 +60,15 @@ pub use pools::CompiledInferencePool;
 pub(crate) use routes::gateway_parent_key;
 pub(crate) use tls::MAX_POLICY_STATUS_ANCESTORS;
 pub use tls::{
-    BackendTlsResolution, BackendTlsTargetKey, CompiledBackendTls, CompiledSubjectAltName,
-    CompiledTlsCertificate,
+    BackendTlsResolution, BackendTlsTargetKey, CompiledBackendTls, CompiledClientValidation,
+    CompiledSubjectAltName, CompiledTlsCertificate,
 };
 
 use crate::{
     crds::{
         BackendTLSPolicy, Gateway, GatewayClass, GatewayClassStatus, GatewayStatus,
         GatewayStatusAddress, HTTPRoute, InferencePool, InferencePoolParentStatus,
-        PolicyAncestorStatus, ReferenceGrant, RouteParentStatus,
+        PolicyAncestorStatus, ReferenceGrant, RouteParentStatus, SupportedFeature,
     },
     matcher::{CompiledListener, RouteMatch, RouteTable},
     ObjectKey,
@@ -72,6 +76,23 @@ use crate::{
 
 /// The controller name SMG answers to in `GatewayClass.spec.controllerName`.
 pub const SMG_CONTROLLER_NAME: &str = "smg.ai/gateway-controller";
+
+/// Base Gateway API features advertised on an accepted `GatewayClass`
+/// (`status.supportedFeatures`, GEP-2162).
+pub const GATEWAY_CLASS_BASE_SUPPORTED_FEATURES: &[&str] =
+    &["Gateway", "HTTPRoute", "ReferenceGrant"];
+
+/// Gateway API feature name for `Gateway.spec.tls.frontend` client-certificate
+/// validation (`mode: AllowValidOnly`, GEP-91).
+///
+/// Advertised on an accepted `GatewayClass` only when
+/// [`CompilerConfig::config_maps_watched`] is enabled (otherwise frontend CA
+/// `ConfigMap` references fail closed).
+/// `GatewayFrontendClientCertificateValidationInsecureFallback` is
+/// intentionally omitted because `AllowInsecureFallback` fails closed with
+/// `UnsupportedValue`.
+pub const GATEWAY_FRONTEND_CLIENT_CERT_VALIDATION_FEATURE: &str =
+    "GatewayFrontendClientCertificateValidation";
 
 /// The gateway's own Service, which a pool's `endpointPickerRef` may name to
 /// mean "the gateway picks the endpoint itself".
@@ -103,11 +124,11 @@ pub struct CompilerConfig {
     /// `GatewayController` when `watch_tls_secrets` is enabled.
     pub require_secret_objects: bool,
     /// Whether `GatewayInputs::config_maps` reflects the cluster's
-    /// ConfigMaps. When false, a `BackendTLSPolicy` CA ref to a ConfigMap
-    /// that is not in the inputs reports the disabled watch rather than a
-    /// missing object (traffic fails closed either way). Enabled
-    /// automatically by `GatewayController` when `watch_config_maps` is
-    /// enabled.
+    /// ConfigMaps. When false, a `BackendTLSPolicy` or `Gateway.spec.tls.frontend`
+    /// CA ref to a ConfigMap that is not in the inputs reports the disabled
+    /// watch rather than a missing object (traffic fails closed either way).
+    /// Enabled automatically by `GatewayController` when `watch_config_maps`
+    /// is enabled.
     pub config_maps_watched: bool,
 }
 
@@ -369,11 +390,26 @@ pub fn compile(
                 now,
             ),
         ];
+        let supported_features = if accepted {
+            let mut names: Vec<&str> = GATEWAY_CLASS_BASE_SUPPORTED_FEATURES.to_vec();
+            if config.config_maps_watched {
+                names.push(GATEWAY_FRONTEND_CLIENT_CERT_VALIDATION_FEATURE);
+                names.sort_unstable();
+            }
+            names
+                .into_iter()
+                .map(|name| SupportedFeature {
+                    name: name.to_owned(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         status.gateway_classes.insert(
             name.clone(),
             GatewayClassStatus {
                 conditions: Some(conditions),
-                supported_features: Vec::new(),
+                supported_features,
             },
         );
         if accepted {
@@ -422,6 +458,8 @@ pub fn compile(
         grants: &grants,
         secrets: &secrets,
         require_secret_objects: config.require_secret_objects,
+        config_maps: &config_maps,
+        config_maps_watched: config.config_maps_watched,
         resolved_certs: &mut tls_certificates,
     };
     let alone: Vec<listeners::GatewayPlan> = owned

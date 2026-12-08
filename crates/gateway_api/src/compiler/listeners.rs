@@ -9,7 +9,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use k8s_openapi::{
-    api::core::v1::Secret,
+    api::core::v1::{ConfigMap, Secret},
     apimachinery::pkg::apis::meta::v1::{Condition, LabelSelector, Time},
 };
 use kube::ResourceExt;
@@ -17,12 +17,16 @@ use kube::ResourceExt;
 use super::{
     conditions::{condition, reasons, types},
     reference_grants::ReferenceGrantIndex,
-    tls::{extract_tls_certificate, CompiledTlsCertificate},
+    tls::{
+        config_map_ca_bytes, extract_tls_certificate, parse_and_validate_certs,
+        CompiledClientValidation, CompiledTlsCertificate,
+    },
 };
 use crate::{
     crds::{
-        Gateway, GatewayStatus, GatewayStatusAddress, Listener, ListenerStatus, RouteGroupKind,
-        SecretObjectReference, CORE_GROUP, GATEWAY_API_GROUP,
+        FrontendTLSConfig, FrontendTLSValidation, Gateway, GatewayStatus, GatewayStatusAddress,
+        Listener, ListenerStatus, ObjectReference, RouteGroupKind, SecretObjectReference,
+        CORE_GROUP, GATEWAY_API_GROUP,
     },
     matcher::{hostname, ListenerProtocol, ListenerTls, RouteEntry},
     ObjectKey,
@@ -260,11 +264,13 @@ fn http_route_kind() -> RouteGroupKind {
     }
 }
 
-/// Context for validating and resolving Secret references on a Gateway.
+/// Context for validating and resolving Secret and CA ConfigMap references on a Gateway.
 pub(crate) struct SecretContext<'a> {
     pub grants: &'a ReferenceGrantIndex,
     pub secrets: &'a BTreeMap<ObjectKey, Arc<Secret>>,
     pub require_secret_objects: bool,
+    pub config_maps: &'a BTreeMap<ObjectKey, Arc<ConfigMap>>,
+    pub config_maps_watched: bool,
     pub resolved_certs: &'a mut BTreeMap<ObjectKey, CompiledTlsCertificate>,
 }
 
@@ -317,21 +323,98 @@ struct ListenerCheck {
     resolved: Result<(), (&'static str, String)>,
 }
 
-/// Whether a Gateway asks for client certificate validation
-/// (`spec.tls.frontend`, GEP-91).
-fn requests_frontend_validation(gateway: &Gateway) -> bool {
-    gateway
-        .spec
-        .tls
-        .as_ref()
-        .and_then(|t| t.frontend.as_ref())
-        .is_some_and(|f| !f.is_null() && f.as_object().is_none_or(|o| !o.is_empty()))
+/// Resolve a frontend client-CA `ObjectReference` (`Gateway.spec.tls.frontend`,
+/// GEP-91) to its validated PEM bytes.
+fn resolve_frontend_ca_ref(
+    reference: &ObjectReference,
+    namespace: &str,
+    ctx: &SecretContext<'_>,
+) -> Result<Vec<u8>, (&'static str, String)> {
+    if reference.group != CORE_GROUP || reference.kind != "ConfigMap" {
+        return Err((
+            reasons::INVALID_CA_CERTIFICATE_KIND,
+            format!(
+                "frontend CA certificate ref {}/{} {} must be a core ConfigMap",
+                reference.group, reference.kind, reference.name
+            ),
+        ));
+    }
+    if reference.name.is_empty() {
+        return Err((
+            reasons::INVALID_CA_CERTIFICATE_REF,
+            "frontend CA certificate ref name must not be empty".to_owned(),
+        ));
+    }
+    let target_ns = reference.namespace.as_deref().unwrap_or(namespace);
+    if !ctx.grants.is_allowed(
+        (GATEWAY_API_GROUP, "Gateway", namespace),
+        (CORE_GROUP, "ConfigMap", target_ns, &reference.name),
+    ) {
+        return Err((
+            reasons::REF_NOT_PERMITTED,
+            format!(
+                "ConfigMap {target_ns}/{} is in another namespace without a matching ReferenceGrant",
+                reference.name
+            ),
+        ));
+    }
+    let key = ObjectKey::new(target_ns, &reference.name);
+    match ctx.config_maps.get(&key) {
+        Some(cm) => {
+            let Some(pem) = config_map_ca_bytes(cm) else {
+                return Err((
+                    reasons::INVALID_CA_CERTIFICATE_REF,
+                    format!("ConfigMap {key} is missing non-empty ca.crt"),
+                ));
+            };
+            parse_and_validate_certs(&pem).map_err(|e| {
+                (
+                    reasons::INVALID_CA_CERTIFICATE_REF,
+                    format!("ConfigMap {key} ca.crt is malformed: {e}"),
+                )
+            })?;
+            Ok(pem)
+        }
+        None if !ctx.config_maps_watched => Err((
+            reasons::INVALID_CA_CERTIFICATE_REF,
+            format!("ConfigMap {key} cannot be resolved: the gateway does not watch ConfigMaps"),
+        )),
+        None => Err((
+            reasons::INVALID_CA_CERTIFICATE_REF,
+            format!("ConfigMap {key} does not exist"),
+        )),
+    }
+}
+
+/// Select the effective `FrontendTLSValidation` for an HTTPS listener on
+/// `port`: `perPort[port]` overrides `default`.
+fn effective_frontend_validation(
+    frontend: Option<&FrontendTLSConfig>,
+    port: u16,
+) -> Result<Option<&FrontendTLSValidation>, (&'static str, String)> {
+    let Some(frontend) = frontend else {
+        return Ok(None);
+    };
+    let mut matched = frontend
+        .per_port
+        .iter()
+        .filter(|entry| u16::try_from(entry.port) == Ok(port));
+    if let Some(first) = matched.next() {
+        if matched.next().is_some() {
+            return Err((
+                reasons::INVALID,
+                format!("duplicate spec.tls.frontend.perPort entries for port {port}"),
+            ));
+        }
+        return Ok(first.tls.validation.as_ref());
+    }
+    Ok(frontend.default.validation.as_ref())
 }
 
 fn plan_listener(
     listener: &Listener,
     namespace: &str,
-    frontend_validation: bool,
+    frontend: Option<&FrontendTLSConfig>,
     secrets: &mut SecretContext<'_>,
 ) -> (ListenerPlan, ListenerCheck) {
     let port = u16::try_from(listener.port).ok().filter(|p| *p != 0);
@@ -413,15 +496,27 @@ fn plan_listener(
         },
     };
 
-    // Serving an HTTPS listener without the client certificate validation
-    // its Gateway asks for would let in clients the operator meant to keep
-    // out, so the listener is refused instead.
-    if protocol == Some(ListenerProtocol::Https) && frontend_validation && accepted.is_ok() {
-        accepted = Err((
-            reasons::UNSUPPORTED_VALUE,
-            "client certificate validation (spec.tls.frontend) is not supported".to_owned(),
-        ));
-    }
+    let frontend_validation = if protocol == Some(ListenerProtocol::Https) && accepted.is_ok() {
+        match port.map(|p| effective_frontend_validation(frontend, p)) {
+            Some(Ok(Some(validation))) => match validation.mode.as_deref() {
+                None | Some("AllowValidOnly") => Some(validation),
+                Some(mode) => {
+                    accepted = Err((
+                        reasons::UNSUPPORTED_VALUE,
+                        format!("frontend TLS validation mode {mode} is not supported"),
+                    ));
+                    None
+                }
+            },
+            Some(Ok(None)) | None => None,
+            Some(Err(err)) => {
+                accepted = Err(err);
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let mut tls = None;
     if protocol == Some(ListenerProtocol::Https) && accepted.is_ok() {
@@ -455,7 +550,40 @@ fn plan_listener(
                         }
                     }
                 }
-                tls = Some(ListenerTls { certificate_refs });
+                let mut client_validation = None;
+                if let Some(validation) = frontend_validation {
+                    if validation.ca_certificate_refs.is_empty() {
+                        if cert_resolved.is_ok() {
+                            cert_resolved = Err((
+                                reasons::INVALID_CA_CERTIFICATE_REF,
+                                "frontend TLS validation requires at least one caCertificateRef"
+                                    .to_owned(),
+                            ));
+                        }
+                    } else {
+                        let mut ca_pems = Vec::with_capacity(validation.ca_certificate_refs.len());
+                        let mut ca_ok = true;
+                        for reference in &validation.ca_certificate_refs {
+                            match resolve_frontend_ca_ref(reference, namespace, secrets) {
+                                Ok(pem) => ca_pems.push(pem),
+                                Err(e) => {
+                                    ca_ok = false;
+                                    if cert_resolved.is_ok() {
+                                        cert_resolved = Err(e);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if ca_ok {
+                            client_validation = Some(CompiledClientValidation::new(ca_pems));
+                        }
+                    }
+                }
+                tls = Some(ListenerTls {
+                    certificate_refs,
+                    client_validation,
+                });
             }
             mode => {
                 accepted = Err((
@@ -501,12 +629,12 @@ pub(crate) fn plan_gateway(
     let namespace = gateway.namespace().unwrap_or_default();
     let key = ObjectKey::new(&namespace, gateway.name_any());
     let generation = gateway.metadata.generation;
-    let frontend_validation = requests_frontend_validation(gateway);
+    let frontend = gateway.spec.tls.as_ref().and_then(|t| t.frontend.as_ref());
 
     let mut checks = Vec::new();
     let mut listeners = Vec::new();
     for listener in &gateway.spec.listeners {
-        let (plan, check) = plan_listener(listener, &namespace, frontend_validation, secrets);
+        let (plan, check) = plan_listener(listener, &namespace, frontend, secrets);
         listeners.push(plan);
         checks.push(check);
     }
@@ -780,7 +908,16 @@ pub(crate) fn cross_gateway_conflicts(
                 .iter()
                 .filter(|c| c.gateway != &plan.key)
                 .find_map(|c| {
-                    let reason = if c.listener.protocol != listener.protocol {
+                    let reason = if c.listener.protocol != listener.protocol
+                        || c.listener
+                            .tls
+                            .as_ref()
+                            .and_then(|t| t.client_validation.as_ref())
+                            != listener
+                                .tls
+                                .as_ref()
+                                .and_then(|t| t.client_validation.as_ref())
+                    {
                         reasons::PROTOCOL_CONFLICT
                     } else if overlap(c.listener.hostname.as_deref(), listener.hostname.as_deref())
                     {

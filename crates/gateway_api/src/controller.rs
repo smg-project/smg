@@ -96,10 +96,11 @@ pub struct GatewayControllerConfig {
     /// Note this reflects every Secret in scope into memory, so prefer a
     /// namespace-scoped controller in clusters with many unrelated Secrets.
     pub watch_tls_secrets: bool,
-    /// Whether to watch `ConfigMap` resources for `BackendTLSPolicy` CA refs
-    /// (opt-in for RBAC safety). Automatically enables
-    /// `compiler.config_maps_watched`; without it a policy's ConfigMap CA ref
-    /// reports that ConfigMaps are not watched (and its targets fail closed).
+    /// Whether to watch `ConfigMap` resources for `BackendTLSPolicy` and
+    /// `Gateway.spec.tls.frontend` CA refs (opt-in for RBAC safety).
+    /// Automatically enables `compiler.config_maps_watched`; without it a
+    /// ConfigMap CA ref reports that ConfigMaps are not watched (and its
+    /// listener/targets fail closed).
     pub watch_config_maps: bool,
     /// How long to wait after a change for more before recompiling.
     pub debounce: Duration,

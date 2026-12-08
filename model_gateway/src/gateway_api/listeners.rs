@@ -12,28 +12,43 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
-    fmt, io,
+    fmt,
+    future::Future,
+    io,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener},
-    sync::Arc,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    task::{Context, Poll},
     time::Duration,
 };
 
 use arc_swap::ArcSwap;
 use axum::{Extension, Router};
-use axum_server::{accept::NoDelayAcceptor, tls_rustls::RustlsConfig, Handle};
+use axum_server::{
+    accept::{Accept, NoDelayAcceptor},
+    tls::TlsInfo,
+    tls_rustls::RustlsConfig,
+    Handle,
+};
 use futures::future::join_all;
 use rustls::{
     crypto::ring,
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
-    server::{ClientHello, NoServerSessionStorage, ResolvesServerCert},
+    server::{
+        danger::ClientCertVerifier, ClientHello, NoServerSessionStorage, ResolvesServerCert,
+        WebPkiClientVerifier,
+    },
     sign::CertifiedKey,
-    ServerConfig,
+    RootCertStore, ServerConfig,
 };
+use sha2::{Digest, Sha256};
+use smg_gateway_api::compiler::CompiledClientValidation;
 use thiserror::Error;
 use tokio::{
     sync::{watch, Mutex},
     task::JoinHandle,
 };
+use tower::Service;
 use tracing::{info, warn};
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
@@ -50,6 +65,8 @@ pub enum ListenerError {
     EmptyCertificateChain,
     #[error("invalid certificate PEM: {0}")]
     InvalidCertificatePem(String),
+    #[error("invalid client CA certificate PEM: {0}")]
+    InvalidClientCaPem(String),
     #[error("invalid private key PEM: {0}")]
     InvalidPrivateKey(String),
     #[error("certificate public key does not match private key: {0}")]
@@ -98,13 +115,174 @@ impl fmt::Debug for PemKeyPair {
     }
 }
 
-/// Desired SNI certificate table for an HTTPS listener.
+/// Desired SNI certificate table (and optional frontend client-certificate
+/// validation) for an HTTPS listener.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SniTableConfig {
     /// Hostname (`api.example.com`) or wildcard (`*.example.com`) entries.
     pub certificates: BTreeMap<String, PemKeyPair>,
     /// Optional fallback certificate used when SNI matches no entry.
     pub default: Option<PemKeyPair>,
+    /// Optional frontend client-certificate validation CA bundle (GEP-91).
+    pub client_validation: Option<CompiledClientValidation>,
+}
+
+/// Verified peer client-certificate identity extracted once per mTLS
+/// connection and injected into request extensions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientCertIdentity {
+    /// RFC 4514 string representation of the leaf certificate Subject DN.
+    pub subject: String,
+    /// URI Subject Alternative Names (including any SPIFFE ID).
+    pub uri_sans: Vec<String>,
+    /// Lowercased DNS Subject Alternative Names.
+    pub dns_sans: Vec<String>,
+    /// SHA-256 fingerprint of the leaf certificate DER bytes.
+    pub sha256: [u8; 32],
+}
+
+impl ClientCertIdentity {
+    /// Parses a verified leaf certificate's DER bytes into a
+    /// [`ClientCertIdentity`].
+    pub fn from_der(der: &[u8]) -> Result<Self, ListenerError> {
+        let (rem, cert) = X509Certificate::from_der(der)
+            .map_err(|err| ListenerError::InvalidCertificatePem(err.to_string()))?;
+        if !rem.is_empty() {
+            return Err(ListenerError::InvalidCertificatePem(format!(
+                "trailing {} bytes after client DER certificate",
+                rem.len()
+            )));
+        }
+        let subject = cert.subject().to_string();
+        let san_ext = cert
+            .subject_alternative_name()
+            .map_err(|err| ListenerError::InvalidCertificatePem(err.to_string()))?;
+        let mut uri_sans = Vec::new();
+        let mut dns_sans = Vec::new();
+        if let Some(ext) = san_ext {
+            for name in &ext.value.general_names {
+                match name {
+                    GeneralName::URI(uri) if !uri.is_empty() => {
+                        uri_sans.push((*uri).to_owned());
+                    }
+                    GeneralName::DNSName(dns) if dns.is_ascii() && !dns.is_empty() => {
+                        dns_sans.push(dns.to_ascii_lowercase());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let sha256: [u8; 32] = Sha256::digest(der).into();
+        Ok(Self {
+            subject,
+            uri_sans,
+            dns_sans,
+            sha256,
+        })
+    }
+
+    /// Returns the first SPIFFE URI SAN (`spiffe://...`), if present.
+    pub fn spiffe_uri(&self) -> Option<&str> {
+        self.uri_sans
+            .iter()
+            .map(String::as_str)
+            .find(|uri| uri.starts_with("spiffe://"))
+    }
+
+    /// Returns the lowercase hexadecimal SHA-256 fingerprint of the leaf
+    /// certificate DER.
+    pub fn sha256_hex(&self) -> String {
+        let mut out = String::with_capacity(64);
+        for byte in self.sha256 {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+}
+
+/// Acceptor wrapper placed beneath `RustlsAcceptor` so every accepted TLS
+/// connection lazily extracts [`ClientCertIdentity`] once from
+/// [`axum_server::tls::TlsInfo::peer_certificates`] and injects it into every
+/// request on that connection.
+#[derive(Clone, Debug)]
+struct ClientCertAcceptor<A> {
+    inner: A,
+}
+
+impl<A> ClientCertAcceptor<A> {
+    fn new(inner: A) -> Self {
+        Self { inner }
+    }
+}
+
+impl<A, I, S> Accept<I, S> for ClientCertAcceptor<A>
+where
+    A: Accept<I, S>,
+    A::Future: Send + 'static,
+    A::Stream: Send + 'static,
+    A::Service: Send + 'static,
+{
+    type Stream = A::Stream;
+    type Service = ClientCertService<A::Service>;
+    type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
+
+    fn accept(&self, stream: I, service: S) -> Self::Future {
+        let inner = self.inner.accept(stream, service);
+        Box::pin(async move {
+            let (stream, service) = inner.await?;
+            Ok((stream, ClientCertService::new(service)))
+        })
+    }
+}
+
+/// Per-connection Tower service that parses [`ClientCertIdentity`] at most once
+/// from the connection's `Arc<TlsInfo>` extension and attaches it to every
+/// request served on that connection.
+#[derive(Clone, Debug)]
+struct ClientCertService<S> {
+    inner: S,
+    identity: Arc<OnceLock<Option<ClientCertIdentity>>>,
+}
+
+impl<S> ClientCertService<S> {
+    fn new(inner: S) -> Self {
+        Self {
+            inner,
+            identity: Arc::new(OnceLock::new()),
+        }
+    }
+}
+
+impl<S, B> Service<http::Request<B>> for ClientCertService<S>
+where
+    S: Service<http::Request<B>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut req: http::Request<B>) -> Self::Future {
+        let identity = self.identity.get_or_init(|| {
+            let info = req.extensions().get::<Arc<TlsInfo>>()?;
+            let leaf_der = info.peer_certificates.first()?;
+            match ClientCertIdentity::from_der(leaf_der) {
+                Ok(identity) => Some(identity),
+                Err(err) => {
+                    warn!(error = %err, "failed to parse verified client certificate DER");
+                    None
+                }
+            }
+        });
+        if let Some(identity) = identity {
+            req.extensions_mut().insert(identity.clone());
+        }
+        self.inner.call(req)
+    }
 }
 
 #[derive(Debug)]
@@ -245,22 +423,39 @@ impl DynamicSniResolver {
         self.table.load().resolve(sni)
     }
 
-    /// Builds a rustls [`ServerConfig`] backed by this dynamic SNI resolver.
+    /// Builds a rustls [`ServerConfig`] backed by this dynamic SNI resolver and
+    /// optional frontend client-certificate validation (`AllowValidOnly`).
     pub fn build_server_config(
         self: &Arc<Self>,
         alpn_protocols: Vec<Vec<u8>>,
+        client_validation: Option<&CompiledClientValidation>,
+    ) -> Result<Arc<ServerConfig>, ListenerError> {
+        let verifier = client_validation.map(build_client_verifier).transpose()?;
+        self.build_server_config_with_verifier(alpn_protocols, verifier)
+    }
+
+    fn build_server_config_with_verifier(
+        self: &Arc<Self>,
+        alpn_protocols: Vec<Vec<u8>>,
+        verifier: Option<Arc<dyn ClientCertVerifier>>,
     ) -> Result<Arc<ServerConfig>, ListenerError> {
         install_crypto_provider();
-        let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        let builder = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
             .with_safe_default_protocol_versions()
-            .map_err(|err| ListenerError::TlsConfig(err.to_string()))?
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::clone(self) as Arc<dyn ResolvesServerCert>);
+            .map_err(|err| ListenerError::TlsConfig(err.to_string()))?;
+        let mut config = match verifier {
+            Some(verifier) => builder
+                .with_client_cert_verifier(verifier)
+                .with_cert_resolver(Arc::clone(self) as Arc<dyn ResolvesServerCert>),
+            None => builder
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::clone(self) as Arc<dyn ResolvesServerCert>),
+        };
         config.alpn_protocols = alpn_protocols;
         // Disable TLS 1.2 session-ID and TLS 1.3 ticket resumption so live
-        // certificate rotations via `DynamicSniResolver::update` take effect
-        // immediately on every new connection rather than reusing cached
-        // sessions issued under a revoked or replaced certificate.
+        // certificate and client-CA rotations take effect immediately on every
+        // new connection rather than reusing cached sessions issued under a
+        // revoked or replaced certificate or CA.
         config.session_storage = Arc::new(NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
         Ok(Arc::new(config))
@@ -326,9 +521,84 @@ impl Default for ListenerSetConfig {
     }
 }
 
+struct PreparedClientValidation {
+    verifier: Arc<dyn ClientCertVerifier>,
+    digest: [u8; 32],
+}
+
+fn build_client_verifier(
+    validation: &CompiledClientValidation,
+) -> Result<Arc<dyn ClientCertVerifier>, ListenerError> {
+    install_crypto_provider();
+    let mut roots = RootCertStore::empty();
+    for pem in &validation.ca_pems {
+        let mut count = 0usize;
+        for item in CertificateDer::pem_slice_iter(pem) {
+            let cert = item.map_err(|err| ListenerError::InvalidClientCaPem(err.to_string()))?;
+            roots
+                .add(cert)
+                .map_err(|err| ListenerError::InvalidClientCaPem(err.to_string()))?;
+            count += 1;
+        }
+        if count == 0 {
+            return Err(ListenerError::InvalidClientCaPem(
+                "client CA PEM contains no certificates".to_owned(),
+            ));
+        }
+    }
+    if roots.is_empty() {
+        return Err(ListenerError::InvalidClientCaPem(
+            "client CA trust store is empty".to_owned(),
+        ));
+    }
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::new(ring::default_provider()))
+        .build()
+        .map_err(|err| ListenerError::TlsConfig(err.to_string()))
+}
+
 enum PreparedProtocol {
     Http,
-    Https(SniTable),
+    Https {
+        table: SniTable,
+        client_validation: Option<PreparedClientValidation>,
+    },
+}
+
+struct ActiveHttpsState {
+    resolver: Arc<DynamicSniResolver>,
+    rustls_cfg: RustlsConfig,
+    /// BLAKE3 digest of the active client-CA trust store, or `None` when
+    /// client-certificate validation is disabled.
+    client_validation_digest: Option<[u8; 32]>,
+}
+
+impl ActiveHttpsState {
+    fn update_in_place(
+        &mut self,
+        alpn_protocols: &[Vec<u8>],
+        port: u16,
+        table: SniTable,
+        client_validation: Option<PreparedClientValidation>,
+    ) -> Result<(), ListenerError> {
+        let new_digest = client_validation.as_ref().map(|cv| cv.digest);
+        if new_digest == self.client_validation_digest {
+            self.resolver.swap_compiled(table);
+        } else {
+            let new_cfg = self.resolver.build_server_config_with_verifier(
+                alpn_protocols.to_vec(),
+                client_validation.map(|cv| cv.verifier),
+            )?;
+            self.resolver.swap_compiled(table);
+            self.rustls_cfg.reload_from_config(new_cfg);
+            self.client_validation_digest = new_digest;
+            info!(
+                port,
+                client_auth = new_digest.is_some(),
+                "hot-reloaded HTTPS listener client-certificate validation"
+            );
+        }
+        Ok(())
+    }
 }
 
 struct SignalOnDrop(watch::Sender<bool>);
@@ -344,7 +614,7 @@ struct ActiveListener {
     handle: Handle<SocketAddr>,
     join_handle: Option<JoinHandle<()>>,
     done_rx: watch::Receiver<bool>,
-    resolver: Option<Arc<DynamicSniResolver>>,
+    https: Option<ActiveHttpsState>,
     /// Once `graceful_shutdown` has been signaled, dropping the handle wrapper
     /// (for example because a caller cancelled `reconcile` or `shutdown_all`)
     /// must NOT call immediate `Handle::shutdown()` and abort in-flight work.
@@ -380,7 +650,23 @@ fn prepare_desired(desired: Vec<ListenerBinding>) -> Result<ReconcilePlan, Liste
         }
         let proto = match binding.protocol {
             ListenerProtocol::Http => PreparedProtocol::Http,
-            ListenerProtocol::Https(sni) => PreparedProtocol::Https(SniTable::compile(&sni)?),
+            ListenerProtocol::Https(sni) => {
+                let table = SniTable::compile(&sni)?;
+                let client_validation = sni
+                    .client_validation
+                    .as_ref()
+                    .map(|cv| {
+                        Ok(PreparedClientValidation {
+                            verifier: build_client_verifier(cv)?,
+                            digest: cv.digest,
+                        })
+                    })
+                    .transpose()?;
+                PreparedProtocol::Https {
+                    table,
+                    client_validation,
+                }
+            }
         };
         prepared.push((binding.port, proto));
     }
@@ -463,10 +749,21 @@ impl ListenerManager {
             let mut unmatched = Vec::new();
 
             for (port, proto) in prepared {
-                match (active.get(&port).map(|l| l.resolver.as_ref()), proto) {
+                match (active.get_mut(&port).map(|l| &mut l.https), proto) {
                     (Some(None), PreparedProtocol::Http) => {}
-                    (Some(Some(resolver)), PreparedProtocol::Https(table)) => {
-                        resolver.swap_compiled(table);
+                    (
+                        Some(Some(https)),
+                        PreparedProtocol::Https {
+                            table,
+                            client_validation,
+                        },
+                    ) => {
+                        https.update_in_place(
+                            &self.config.alpn_protocols,
+                            port,
+                            table,
+                            client_validation,
+                        )?;
                     }
                     (Some(_), new_proto) => {
                         if let Some(old) = active.remove(&port) {
@@ -507,16 +804,26 @@ impl ListenerManager {
                     .iter()
                     .position(|(old_port, old)| *old_port == 0 && old.local_addr.port() == port)
                 {
-                    let (_, old) = removed.swap_remove(pos);
+                    let (_, mut old) = removed.swap_remove(pos);
                     let same_protocol = matches!(
-                        (old.resolver.is_some(), &new_proto),
-                        (false, PreparedProtocol::Http) | (true, PreparedProtocol::Https(_))
+                        (old.https.is_some(), &new_proto),
+                        (false, PreparedProtocol::Http) | (true, PreparedProtocol::Https { .. })
                     );
                     if same_protocol {
-                        if let (Some(resolver), PreparedProtocol::Https(table)) =
-                            (&old.resolver, new_proto)
+                        if let (
+                            Some(https),
+                            PreparedProtocol::Https {
+                                table,
+                                client_validation,
+                            },
+                        ) = (&mut old.https, new_proto)
                         {
-                            resolver.swap_compiled(table);
+                            https.update_in_place(
+                                &self.config.alpn_protocols,
+                                port,
+                                table,
+                                client_validation,
+                            )?;
                         }
                         active.insert(port, old);
                     } else {
@@ -713,7 +1020,7 @@ impl ListenerManager {
 
         let handle = Handle::new();
         let (done_tx, done_rx) = watch::channel(false);
-        let is_tls = matches!(proto, PreparedProtocol::Https(_));
+        let is_tls = matches!(proto, PreparedProtocol::Https { .. });
         let make_service = self
             .router
             .clone()
@@ -723,7 +1030,7 @@ impl ListenerManager {
         let timeouts = self.config.connection_timeouts;
         let max_connections = self.config.max_connections;
 
-        let (resolver, join_handle) = match proto {
+        let (https, join_handle) = match proto {
             PreparedProtocol::Http => {
                 let server = axum_server::from_tcp(std_listener).map_err(|source| {
                     ListenerError::ServerSetup {
@@ -754,17 +1061,21 @@ impl ListenerManager {
                 });
                 (None, task)
             }
-            PreparedProtocol::Https(table) => {
+            PreparedProtocol::Https {
+                table,
+                client_validation,
+            } => {
                 let resolver = Arc::new(DynamicSniResolver::from_compiled(table));
-                let server_cfg =
-                    resolver.build_server_config(self.config.alpn_protocols.clone())?;
+                let client_validation_digest = client_validation.as_ref().map(|cv| cv.digest);
+                let server_cfg = resolver.build_server_config_with_verifier(
+                    self.config.alpn_protocols.clone(),
+                    client_validation.map(|cv| cv.verifier),
+                )?;
                 let rustls_cfg = RustlsConfig::from_config(server_cfg);
-                let server =
-                    axum_server::from_tcp_rustls(std_listener, rustls_cfg).map_err(|source| {
-                        ListenerError::ServerSetup {
-                            addr: local_addr,
-                            source,
-                        }
+                let server = axum_server::from_tcp_rustls(std_listener, rustls_cfg.clone())
+                    .map_err(|source| ListenerError::ServerSetup {
+                        addr: local_addr,
+                        source,
                     })?;
                 let serve_handle = handle.clone();
                 #[expect(
@@ -777,7 +1088,8 @@ impl ListenerManager {
                         .map(|acceptor| {
                             ConnectionLimitAcceptor::new(
                                 ConnectionTimeoutAcceptor::new(
-                                    acceptor.acceptor(NoDelayAcceptor::new()),
+                                    acceptor
+                                        .acceptor(ClientCertAcceptor::new(NoDelayAcceptor::new())),
                                     timeouts,
                                 ),
                                 BoundedListener::GatewayApi,
@@ -791,17 +1103,31 @@ impl ListenerManager {
                         warn!(%local_addr, error = %err, "dynamic HTTPS listener exited with error");
                     }
                 });
-                (Some(resolver), task)
+                (
+                    Some(ActiveHttpsState {
+                        resolver,
+                        rustls_cfg,
+                        client_validation_digest,
+                    }),
+                    task,
+                )
             }
         };
 
-        info!(%local_addr, tls = resolver.is_some(), "started dynamic Gateway API listener");
+        info!(
+            %local_addr,
+            tls = https.is_some(),
+            client_auth = https
+                .as_ref()
+                .is_some_and(|h| h.client_validation_digest.is_some()),
+            "started dynamic Gateway API listener"
+        );
         Ok(ActiveListener {
             local_addr,
             handle,
             join_handle: Some(join_handle),
             done_rx,
-            resolver,
+            https,
             draining: false,
         })
     }

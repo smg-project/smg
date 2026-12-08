@@ -34,7 +34,7 @@ use http::{header::HeaderName, HeaderMap, Method};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use regex::Regex;
 
-use crate::ObjectKey;
+use crate::{compiler::CompiledClientValidation, ObjectKey};
 
 /// The protocol of a listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -422,6 +422,9 @@ pub struct ListenerTls {
     /// The certificate Secrets, in the Gateway's namespace or permitted by a
     /// `ReferenceGrant`.
     pub certificate_refs: Vec<ObjectKey>,
+    /// Optional frontend client-certificate validation configuration
+    /// (`Gateway.spec.tls.frontend`, GEP-91).
+    pub client_validation: Option<CompiledClientValidation>,
 }
 
 /// A programmed listener of a Gateway with the route entries attached to

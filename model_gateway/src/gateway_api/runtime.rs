@@ -119,7 +119,9 @@ pub struct GatewayApiRuntimeOptions {
     pub lease_namespace: Option<String>,
     /// Opt-in watch for TLS `Secret` resources (listener certs and backend client certs).
     pub watch_secrets: bool,
-    /// Opt-in watch for `BackendTLSPolicy` and CA `ConfigMap` resources.
+    /// Opt-in watch for `BackendTLSPolicy` and CA `ConfigMap` resources (used
+    /// by both `BackendTLSPolicy` and `Gateway.spec.tls.frontend` client-cert
+    /// validation).
     pub watch_backend_tls: bool,
     /// Opt-in watch for cluster `Namespace` labels (`allowedRoutes.namespaces.from: Selector`).
     pub watch_namespace_labels: bool,
@@ -244,6 +246,7 @@ impl GatewayApiRuntimeOptions {
                 self_endpoint_picker: self.self_endpoint_picker.clone(),
                 gateway_addresses: self.gateway_addresses.clone(),
                 require_secret_objects: self.watch_secrets,
+                config_maps_watched: self.watch_backend_tls,
                 ..CompilerConfig::default()
             },
             namespace: self.namespace.clone(),
@@ -1051,8 +1054,30 @@ fn compile_port_sni_table(
 ) -> Option<(SniTableConfig, Vec<CompiledListener>)> {
     let mut table = SniTableConfig::default();
     let mut accepted = Vec::new();
+    let mut expected_client_validation = None;
+    let mut client_validation_set = false;
 
     for listener in listeners {
+        // Check frontend client-certificate validation agreement across EVERY
+        // listener on the port before any duplicate-hostname/default `continue`
+        // so a second listener asking for stricter mTLS is never silently skipped.
+        let listener_client_validation = listener
+            .tls
+            .as_ref()
+            .and_then(|tls| tls.client_validation.as_ref());
+        if client_validation_set {
+            if expected_client_validation != listener_client_validation {
+                warn!(
+                    port,
+                    listener = %listener.name,
+                    "omitting HTTPS port with conflicting frontend client-certificate validation configs (fail-closed)"
+                );
+                return None;
+            }
+        } else {
+            expected_client_validation = listener_client_validation;
+            client_validation_set = true;
+        }
         let normalized = match listener
             .hostname
             .as_deref()
@@ -1096,11 +1121,23 @@ fn compile_port_sni_table(
         );
         return None;
     }
-    if let Err(err) = DynamicSniResolver::from_config(&table) {
+    table.client_validation = expected_client_validation.cloned();
+    let resolver = match DynamicSniResolver::from_config(&table) {
+        Ok(resolver) => Arc::new(resolver),
+        Err(err) => {
+            warn!(
+                port,
+                error = %err,
+                "omitting HTTPS port whose merged SNI table failed validation (fail-closed)"
+            );
+            return None;
+        }
+    };
+    if let Err(err) = resolver.build_server_config(Vec::new(), table.client_validation.as_ref()) {
         warn!(
             port,
             error = %err,
-            "omitting HTTPS port whose merged SNI table failed validation (fail-closed)"
+            "omitting HTTPS port whose frontend client-certificate validation failed (fail-closed)"
         );
         return None;
     }
