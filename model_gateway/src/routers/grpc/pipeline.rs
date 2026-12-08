@@ -88,6 +88,7 @@ use crate::{
             snapshot::{RoutingPool, WorkerRegistry},
         },
         error,
+        inference_pool::scope_of_meta,
     },
 };
 
@@ -742,6 +743,7 @@ impl RequestPipeline {
                     // among the workers that decide the constraint alike too.
                     let pools = self.retry_pools(&dctx.model_id, dctx.wire);
                     let decided_on = dctx.constraint_decided_on;
+                    let scope = scope_of_meta(dctx.caller.as_ref());
                     dctx.ledger.settle(
                         &mut failure,
                         workers.workers(),
@@ -749,8 +751,10 @@ impl RequestPipeline {
                             .iter()
                             .flat_map(|pool| pool.as_slice().iter())
                             .filter(|worker| {
-                                decided_on
-                                    .is_none_or(|decoding| decoding.decides_alike(worker.as_ref()))
+                                scope.is_none_or(|pool| pool.accepts(worker.as_ref()))
+                                    && decided_on.is_none_or(|decoding| {
+                                        decoding.decides_alike(worker.as_ref())
+                                    })
                                     && dctx
                                         .routing
                                         .context_requirements

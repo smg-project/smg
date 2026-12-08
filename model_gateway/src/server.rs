@@ -64,6 +64,8 @@ pub mod posture;
 mod rate_limit_document;
 pub(crate) mod tls;
 
+#[cfg(feature = "gateway-api")]
+use smg_service_discovery::DiscoveryHost;
 use smg_service_discovery::{export_manifest, start_service_discovery, RuntimeDiscoveryConfig};
 // The HTTP client constructors and the process crypto provider they install
 // first live in the worker tree, which builds the worker-directed clients
@@ -81,7 +83,7 @@ use smg_worker::{
 };
 
 #[cfg(feature = "gateway-api")]
-use crate::gateway_api::runtime::GatewayApiRuntime;
+use crate::gateway_api::runtime::{GatewayApiRuntime, InferencePoolIntegration};
 use crate::{
     admin::{
         json::AdminJson,
@@ -3239,7 +3241,8 @@ pub async fn startup_with(
     // The Gateway API runtime starts before the mesh server prepares so a
     // failed start (no Kubernetes client, bad Lease config) never leaves a
     // member that joined the mesh. Its listeners bind asynchronously, and
-    // `InferencePool` backends fail closed until pool-scoped routing lands.
+    // `InferencePool` backends route through the allow-listed data-plane view
+    // while `InferencePool` Pod discovery reconciles pool-scoped workers.
     #[cfg(feature = "gateway-api")]
     let (gateway_api_shutdown, gateway_api_runtime) = GatewayApiRuntime::start_if_enabled(
         &config.router_config,
@@ -3254,6 +3257,10 @@ pub async fn startup_with(
         ]
         .into_iter()
         .flatten(),
+        Some(InferencePoolIntegration {
+            data: apps.data.clone(),
+            host: Arc::clone(&app_context) as Arc<dyn DiscoveryHost>,
+        }),
     )
     .await?;
     // The mesh listener binds and the mesh server prepares now, eagerly,

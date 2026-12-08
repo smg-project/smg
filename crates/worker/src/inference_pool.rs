@@ -39,6 +39,14 @@ use crate::{
 /// [`crate::labels`] re-exports this constant beside the other label names.
 pub const INFERENCE_POOL_LABEL: &str = "smg.ai/inference-pool";
 
+/// Value of [`crate::labels::DISCOVERY_PROVIDER_LABEL`] stamped on workers
+/// registered by `InferencePool` discovery.
+///
+/// Checking this alongside [`INFERENCE_POOL_LABEL`] ensures hand-labelled
+/// admin, classic Kubernetes, or mesh-imported workers cannot join an
+/// `InferencePool` selection scope.
+pub const INFERENCE_POOL_DISCOVERY_PROVIDER: &str = "inference-pool";
+
 /// The longest namespace Kubernetes admits (an RFC 1123 label).
 const MAX_NAMESPACE_LEN: usize = 63;
 /// The longest object name Kubernetes admits (an RFC 1123 subdomain).

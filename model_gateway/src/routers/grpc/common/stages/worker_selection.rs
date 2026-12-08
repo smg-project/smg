@@ -72,6 +72,10 @@ use crate::{
             },
             multimodal::{self, pipeline_admits},
         },
+        inference_pool::{
+            backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
+            InferencePoolScope,
+        },
         prefill_queue_full, prefill_queue_timeout,
     },
 };
@@ -691,6 +695,18 @@ impl WorkerSelectionStage {
     /// is checked against the request's modalities and media references before
     /// it is stored.
     async fn select(&self, ctx: &mut RequestContext) -> Result<(), Response> {
+        if let Some(scope) = scope_of_meta(ctx.input.tenant_request_meta.as_ref()) {
+            if self.mode != WorkerSelectionMode::Regular {
+                return Err(pool_unsupported_mode(format!(
+                    "Disaggregated gRPC routing is not supported for InferencePool {scope}"
+                )));
+            }
+            if scope.has_tls() {
+                return Err(backend_tls_unsupported(format!(
+                    "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
+                )));
+            }
+        }
         let mut accepted = self.acceptance_for_selection(ctx);
         if let Some(refused) = accepted.and_then(|accepted| self.refuse_if_expired(ctx, accepted)) {
             return Err(refused);
@@ -756,6 +772,7 @@ impl WorkerSelectionStage {
         };
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
+                let scope = scope_of_meta(ctx.input.tenant_request_meta.as_ref());
                 let meets_partition = |worker: &dyn Worker| inputs.partition.met_by(worker);
                 let admits = inputs
                     .partition
@@ -771,6 +788,7 @@ impl WorkerSelectionStage {
                         inputs.context_requirements,
                         inputs.media,
                         admits,
+                        scope,
                         inputs.text,
                         inputs.tokens(),
                         inputs.headers,
@@ -832,6 +850,7 @@ impl WorkerSelectionStage {
                             inputs.context_requirements,
                             inputs.media,
                             admits,
+                            scope,
                             inputs.text,
                             inputs.tokens(),
                             inputs.headers,
@@ -889,8 +908,29 @@ impl WorkerSelectionStage {
                     }
                 };
                 match selected {
-                    Ok(w) => (WorkerSelection::Single { worker: w }, None),
+                    Ok(w) => {
+                        if let Some(pool) = scope {
+                            if !pool.accepts(w.worker().as_ref()) {
+                                return Err(pool_unavailable(format!(
+                                    "Selected worker is outside InferencePool {pool}"
+                                )));
+                            }
+                        }
+                        (WorkerSelection::Single { worker: w }, None)
+                    }
                     Err(miss) => {
+                        if let Some(pool) = scope {
+                            let drawn = self.worker_registry.get_routing_pool(
+                                inputs.model_id,
+                                RoutingPool::GrpcPipelineRegular,
+                            );
+                            if !drawn.iter().any(|w| pool.accepts(w.as_ref())) {
+                                return Err(pool_unavailable(format!(
+                                    "No eligible workers in InferencePool {pool} for model '{}'",
+                                    inputs.model_id
+                                )));
+                            }
+                        }
                         return Err(self.context_selection_failure(
                             inputs.model_id,
                             inputs.wire,
@@ -1145,6 +1185,18 @@ impl WorkerSelectionStage {
         ctx: &mut DispatchContext,
         plan: &ExecutionPlan,
     ) -> Result<(), Response> {
+        if let Some(scope) = scope_of_meta(ctx.caller.as_ref()) {
+            if self.mode != WorkerSelectionMode::Regular {
+                return Err(pool_unsupported_mode(format!(
+                    "Disaggregated gRPC routing is not supported for InferencePool {scope}"
+                )));
+            }
+            if scope.has_tls() {
+                return Err(backend_tls_unsupported(format!(
+                    "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
+                )));
+            }
+        }
         if plan.replays_replica_bound_handoff(PdProtocol::encode_handoff(ctx.wire.runtime)) {
             let mut response = error::bad_gateway(
                 "ec_retry_unsupported",
@@ -1237,6 +1289,7 @@ impl WorkerSelectionStage {
                     // Under no controller nobody is asked.
                     Some(placement::Decider::Here(_)) | None => None,
                 };
+                let scope = scope_of_meta(ctx.caller.as_ref());
                 // The one selection, handed the answer where one
                 // stands: it holds the answer to the retry's own rules
                 // over the pool as it stands behind the wait.
@@ -1245,6 +1298,7 @@ impl WorkerSelectionStage {
                     context_requirements,
                     media,
                     Some(&admits),
+                    scope,
                     text,
                     tokens,
                     headers,
@@ -1258,8 +1312,27 @@ impl WorkerSelectionStage {
                     answer,
                     None,
                 ) {
-                    Ok(w) => WorkerSelection::Single { worker: w },
+                    Ok(w) => {
+                        if let Some(pool) = scope {
+                            if !pool.accepts(w.worker().as_ref()) {
+                                return Err(pool_unavailable(format!(
+                                    "Selected worker is outside InferencePool {pool}"
+                                )));
+                            }
+                        }
+                        WorkerSelection::Single { worker: w }
+                    }
                     Err(miss) => {
+                        if let Some(pool) = scope {
+                            let drawn = self
+                                .worker_registry
+                                .get_routing_pool(model_id, RoutingPool::GrpcPipelineRegular);
+                            if !drawn.iter().any(|w| pool.accepts(w.as_ref())) {
+                                return Err(pool_unavailable(format!(
+                                    "No eligible workers in InferencePool {pool} for model '{model_id}'"
+                                )));
+                            }
+                        }
                         return Err(self.context_selection_failure(
                             model_id,
                             wire,
@@ -1267,7 +1340,7 @@ impl WorkerSelectionStage {
                             partition,
                             context_requirements,
                             miss,
-                        ))
+                        ));
                     }
                 }
             }
@@ -3168,6 +3241,7 @@ impl WorkerSelectionStage {
         context: ContextRequirements,
         media: MediaDemands,
         admits: Option<CandidateFilter<'_>>,
+        scope: Option<&InferencePoolScope>,
         text: Option<&str>,
         tokens: Option<&[u32]>,
         headers: Option<&HeaderMap>,
@@ -3187,16 +3261,20 @@ impl WorkerSelectionStage {
         // Central is told.
         let left = context.left_by(&snapshot, &[RoutingPool::GrpcPipelineRegular], model_id);
         let accepts = |worker: &dyn Worker| {
-            admits.is_none_or(|admits| admits(worker))
+            scope.is_none_or(|pool| pool.accepts(worker))
+                && admits.is_none_or(|admits| admits(worker))
                 && media.accepts(worker)
                 && left.admits(worker, model_id)
         };
-        let candidate_filter: Option<CandidateFilter<'_>> =
-            if admits.is_none() && media == MediaDemands::NONE && left.binds_nobody() {
-                None
-            } else {
-                Some(&accepts)
-            };
+        let candidate_filter: Option<CandidateFilter<'_>> = if scope.is_none()
+            && admits.is_none()
+            && media == MediaDemands::NONE
+            && left.binds_nobody()
+        {
+            None
+        } else {
+            Some(&accepts)
+        };
         self.select_single_worker_for_attempt(
             &snapshot,
             model_id,
@@ -5016,6 +5094,7 @@ impl SelectionBench {
                 media,
                 admits,
                 None,
+                None,
                 tokens,
                 None,
                 None,
@@ -5120,6 +5199,10 @@ impl SelectionBench {
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/callers.rs"]
 mod callers;
+
+#[cfg(all(test, feature = "gateway-api"))]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/inference_pool.rs"]
+mod inference_pool;
 
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/holds.rs"]
@@ -6197,6 +6280,7 @@ mod tests {
                 model_id,
                 ContextRequirements::default(),
                 MediaDemands::NONE,
+                None,
                 None,
                 None,
                 None,
@@ -8925,6 +9009,7 @@ mod tests {
                     model_id,
                     context,
                     MediaDemands::NONE,
+                    None,
                     None,
                     None,
                     None,
@@ -16029,6 +16114,7 @@ mod tests {
                         model_id,
                         ContextRequirements::default(),
                         media,
+                        None,
                         None,
                         None,
                         None,

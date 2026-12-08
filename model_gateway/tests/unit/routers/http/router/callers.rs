@@ -145,7 +145,7 @@ async fn a_transcription_is_decided_by_the_binding_its_caller_names() {
     for (meta, profile) in [(Some(&own), "own"), (None, "rest")] {
         let placer = placement::OwnPlacer(router.policy_registry.engine());
         let inputs = PlacementInputs::default();
-        let placed = router.select_transcription_worker(placer, meta, MODEL, inputs);
+        let placed = router.select_transcription_worker(placer, meta, MODEL, inputs, None);
         drop(placed.expect("a worker"));
         assert_eq!(said_since(&said), [profile]);
     }

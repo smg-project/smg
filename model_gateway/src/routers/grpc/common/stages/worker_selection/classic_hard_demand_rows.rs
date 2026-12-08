@@ -645,6 +645,7 @@ impl Bed {
                 None,
                 None,
                 None,
+                None,
                 wire,
                 &[],
                 placement::Stated::nothing,

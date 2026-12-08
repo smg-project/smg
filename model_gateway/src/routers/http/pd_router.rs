@@ -109,6 +109,7 @@ use crate::{
             worker_answered, worker_body_too_large, BodyReadError, BodyTokens, RerankResponseSpec,
             Router,
         },
+        inference_pool::{pool_unsupported_mode, scope_of_extensions, scope_of_meta},
         prefill_queue_full, prefill_queue_timeout, RouterTrait, PD_PREFILL_QUEUE_FULL,
         PD_PREFILL_QUEUE_TIMEOUT,
     },
@@ -866,6 +867,12 @@ impl PDRouter {
         body: R,
         model_id: &str,
     ) -> Response {
+        // InferencePool discovery yields Regular workers only, so PD cannot form a pool-scoped pair (TLS is moot).
+        if let Some(scope) = scope_of_meta(Some(caller)) {
+            return pool_unsupported_mode(format!(
+                "Prefill/decode routing is not supported for InferencePool {scope}"
+            ));
+        }
         let (text, tokens) = if self.policies_need_request_text() {
             body.routing_inputs()
         } else {
@@ -3984,7 +3991,12 @@ impl RouterTrait for PDRouter {
         self
     }
 
-    async fn health_generate(&self, _req: Request<Body>) -> Response {
+    async fn health_generate(&self, req: Request<Body>) -> Response {
+        if let Some(scope) = scope_of_extensions(req.extensions()) {
+            return pool_unsupported_mode(format!(
+                "Prefill/decode routing is not supported for InferencePool {scope}"
+            ));
+        }
         // Note: This endpoint actually causes the model to generate tokens, so we only test one pair
 
         // Select a random worker pair using the policy
@@ -4101,12 +4113,22 @@ impl RouterTrait for PDRouter {
         }
     }
 
-    async fn get_server_info(&self, _req: Request<Body>) -> Response {
+    async fn get_server_info(&self, req: Request<Body>) -> Response {
+        if let Some(scope) = scope_of_extensions(req.extensions()) {
+            return pool_unsupported_mode(format!(
+                "Prefill/decode routing is not supported for InferencePool {scope}"
+            ));
+        }
         self.proxy_to_first_prefill_worker("get_server_info", None)
             .await
     }
 
     async fn get_model_info(&self, req: Request<Body>) -> Response {
+        if let Some(scope) = scope_of_extensions(req.extensions()) {
+            return pool_unsupported_mode(format!(
+                "Prefill/decode routing is not supported for InferencePool {scope}"
+            ));
+        }
         // Extract headers first to avoid Send issues
         let headers = header_utils::copy_request_headers(&req);
 
@@ -4150,6 +4172,11 @@ impl RouterTrait for PDRouter {
         body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return pool_unsupported_mode(format!(
+                "Prefill/decode routing is not supported for InferencePool {scope}"
+            ));
+        }
         if let Some(refused) = super::refuse_max_tokens_zero(body.max_tokens) {
             return refused;
         }
@@ -4170,6 +4197,11 @@ impl RouterTrait for PDRouter {
         mut body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return pool_unsupported_mode(format!(
+                "Prefill/decode routing is not supported for InferencePool {scope}"
+            ));
+        }
         // Counting generates nothing, so it takes one prefill worker (which
         // holds the tokenizer and prompt template) and no KV handoff. It
         // charges no tenant, and states its caller to Grand Central all the
@@ -4438,6 +4470,10 @@ fn upstream_error_message(body: &[u8]) -> String {
     }
     String::from_utf8_lossy(body).into_owned()
 }
+
+#[cfg(all(test, feature = "gateway-api"))]
+#[path = "../../../tests/unit/routers/http/pd_router/inference_pool.rs"]
+mod inference_pool;
 
 #[cfg(test)]
 mod tests {

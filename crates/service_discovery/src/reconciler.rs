@@ -381,6 +381,61 @@ fn build_worker_spec(
     spec
 }
 
+/// Drops desired entries whose canonical endpoint is already held by a worker
+/// that this provider does not own (manual, static, another discovery provider,
+/// or mesh-imported), recording a conflict skip for each.
+///
+/// Called by `InferencePool` discovery before [`reconcile`] so an `Upsert`
+/// never overwrites a foreign worker at the same Pod address and two providers
+/// never flap on one address.
+#[cfg(any(test, feature = "kubernetes"))]
+pub(super) fn drop_foreign_addresses(
+    desired: &mut DesiredState,
+    host: &dyn DiscoveryHost,
+    kind: DiscoveryKind,
+) {
+    if desired.workers.is_empty() {
+        return;
+    }
+    let foreign_keys: HashSet<EndpointKey> = host
+        .workers()
+        .into_iter()
+        .filter_map(|(worker_id, worker)| {
+            let is_owned = host.origin_of(&worker_id) == Some(WorkerOrigin::Local)
+                && worker
+                    .metadata()
+                    .spec
+                    .labels
+                    .get(DISCOVERY_PROVIDER_LABEL)
+                    .map(String::as_str)
+                    == Some(kind.as_label());
+            if is_owned {
+                return None;
+            }
+            Endpoint::parse_with_rank(worker.url())
+                .ok()
+                .map(|(endpoint, _)| endpoint.key())
+        })
+        .collect();
+    if foreign_keys.is_empty() {
+        return;
+    }
+    desired.workers.retain(|key, worker| {
+        if foreign_keys.contains(key) {
+            warn!(
+                provider = kind.as_label(),
+                discovery_id = %worker.discovery_id,
+                endpoint = %worker.endpoint.redacted(),
+                "Skipping discovered worker because address is already owned by another source"
+            );
+            series::record_skip(kind.metric_label(), series::DISCOVERY_SKIP_CONFLICT);
+            false
+        } else {
+            true
+        }
+    });
+}
+
 /// One reconcile pass: diff the workers a provider published against the
 /// registry entries it owns and submit Add/Remove jobs for the gap. Failed or
 /// missed work is retried on the next pass by construction.

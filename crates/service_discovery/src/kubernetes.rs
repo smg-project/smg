@@ -648,7 +648,7 @@ pub fn start_service_discovery_on(
 /// Wake the reconcile loop when the store changes. The initial list wakes the
 /// store's readiness waiter; later complete re-lists wake this loop too. A
 /// watcher error is logged, and the stream retries with its own backoff.
-async fn drive_watch(
+pub(super) async fn drive_watch(
     mut stream: impl Stream<Item = watcher::Result<watcher::Event<Pod>>> + Unpin,
     notify: &Notify,
 ) {

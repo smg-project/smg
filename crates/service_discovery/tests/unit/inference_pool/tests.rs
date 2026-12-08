@@ -436,3 +436,144 @@ fn a_target_can_be_built_from_a_compiled_matcher() {
         Err(InferencePoolTargetError::EmptySelector)
     );
 }
+
+#[test]
+fn desired_inference_pool_state_stamps_pool_label_and_discovery_id() {
+    let pools = [target("ml/llama-a", &[("app", "llama")], &[8000], None)];
+    let pods = [pod("p1", "ml", "10.0.0.1", &[("app", "llama")])];
+
+    let state = desired_inference_pool_state(&pools, &pods);
+    assert_eq!(state.workers.len(), 1);
+    let worker = &state.workers[&Endpoint::parse("http://10.0.0.1:8000").unwrap().key()];
+    assert_eq!(worker.discovery_id, "ml/llama-a:uid-p1:8000");
+    assert_eq!(worker.compat_labels[INFERENCE_POOL_LABEL], "ml/llama-a");
+    assert_eq!(worker.compat_labels[POD_NAME_LABEL], "p1");
+    assert_eq!(worker.compat_labels[POD_UID_LABEL], "uid-p1");
+}
+
+#[test]
+fn reconcile_inference_pools_adds_updates_removes_and_isolates_foreign_workers() {
+    use smg_worker::{
+        inference_pool::INFERENCE_POOL_DISCOVERY_PROVIDER,
+        labels::DISCOVERY_PROVIDER_LABEL,
+        test_support::{assert_metric, render_with_recorder, BasicWorkerBuilder},
+    };
+
+    use crate::{reconciler::DISCOVERY_ID_LABEL, testing::TestHost};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (host, _jobs) = TestHost::applying();
+
+    // 1. Pre-register a classic Kubernetes worker at another address and a manual
+    //    worker colliding with one pool Pod's address.
+    host.registry.register_or_replace(Arc::new(
+        BasicWorkerBuilder::new("http://10.0.0.99:8000")
+            .label(DISCOVERY_PROVIDER_LABEL, "kubernetes")
+            .label(DISCOVERY_ID_LABEL, "k8s-uid:8000")
+            .build(),
+    ));
+    host.registry.register_or_replace(Arc::new(
+        BasicWorkerBuilder::new("http://10.0.0.2:8000")
+            .label("custom", "manual")
+            .build(),
+    ));
+
+    let pools = [target("ml/llama-a", &[("app", "llama")], &[8000], None)];
+    let pod_a = pod("p1", "ml", "10.0.0.1", &[("app", "llama")]);
+    let pod_conflict = pod("p2", "ml", "10.0.0.2", &[("app", "llama")]);
+
+    let rendered = render_with_recorder(|| {
+        rt.block_on(reconcile_inference_pools(
+            &pools,
+            &[Arc::clone(&pod_a), Arc::clone(&pod_conflict)],
+            host.as_ref(),
+        ));
+    });
+
+    // Owned pool worker registered with pool label + provider="inference-pool".
+    let w1 = host
+        .registry
+        .get_by_url("http://10.0.0.1:8000")
+        .expect("pool worker registered");
+    assert_eq!(
+        w1.metadata()
+            .spec
+            .labels
+            .get(INFERENCE_POOL_LABEL)
+            .map(String::as_str),
+        Some("ml/llama-a")
+    );
+    assert_eq!(
+        w1.metadata()
+            .spec
+            .labels
+            .get(DISCOVERY_PROVIDER_LABEL)
+            .map(String::as_str),
+        Some(INFERENCE_POOL_DISCOVERY_PROVIDER)
+    );
+    assert_eq!(
+        w1.metadata()
+            .spec
+            .labels
+            .get(DISCOVERY_ID_LABEL)
+            .map(String::as_str),
+        Some("ml/llama-a:uid-p1:8000")
+    );
+
+    // Foreign manual worker at 10.0.0.2 was NOT overwritten, and conflict skip recorded.
+    let w2 = host
+        .registry
+        .get_by_url("http://10.0.0.2:8000")
+        .expect("manual worker preserved");
+    assert_eq!(
+        w2.metadata().spec.labels.get("custom").map(String::as_str),
+        Some("manual")
+    );
+    assert!(!w2
+        .metadata()
+        .spec
+        .labels
+        .contains_key(DISCOVERY_PROVIDER_LABEL));
+    assert_metric(
+        &rendered,
+        "smg_discovery_skipped_total",
+        &[r#"source="inference_pool""#, r#"reason="conflict""#],
+        "1",
+    );
+
+    // Classic Kubernetes worker at 10.0.0.99 untouched.
+    assert!(host.registry.get_by_url("http://10.0.0.99:8000").is_some());
+
+    // 2. Pod becomes unready -> pool worker removed; classic K8s + manual stay.
+    let mut unready = (*pod_a).clone();
+    if let Some(status) = unready.status.as_mut() {
+        status.conditions = None;
+    }
+    rt.block_on(reconcile_inference_pools(
+        &pools,
+        &[Arc::new(unready)],
+        host.as_ref(),
+    ));
+    assert!(host.registry.get_by_url("http://10.0.0.1:8000").is_none());
+    assert!(host.registry.get_by_url("http://10.0.0.99:8000").is_some());
+    assert!(host.registry.get_by_url("http://10.0.0.2:8000").is_some());
+
+    // 3. Re-add ready pod, then clear targets -> owned worker removed, foreign untouched.
+    rt.block_on(reconcile_inference_pools(
+        &pools,
+        &[Arc::clone(&pod_a)],
+        host.as_ref(),
+    ));
+    assert!(host.registry.get_by_url("http://10.0.0.1:8000").is_some());
+    rt.block_on(reconcile_inference_pools(
+        &[],
+        &[Arc::clone(&pod_a)],
+        host.as_ref(),
+    ));
+    assert!(host.registry.get_by_url("http://10.0.0.1:8000").is_none());
+    assert!(host.registry.get_by_url("http://10.0.0.99:8000").is_some());
+    assert!(host.registry.get_by_url("http://10.0.0.2:8000").is_some());
+}
