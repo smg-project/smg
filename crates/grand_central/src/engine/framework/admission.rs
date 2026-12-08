@@ -2832,8 +2832,8 @@ pub enum AdmissionResult {
     /// Under `enforce`: the queue of the request's band held
     /// its own `size` of tickets while the admission's hold had room,
     /// and the request was shed under `admission`. A request that finds
-    /// both at their caps is counted as [`Self::Full`]. An admission that
-    /// lists no entry tells no count of it.
+    /// both at their caps is counted as [`Self::Full`]. An admission whose
+    /// queues give no entry tells no count of it.
     BandFull,
 }
 

@@ -83,7 +83,7 @@
 //! through its first ticket's band. `--order W` names the order by its
 //! `order` word, in an entry that ages: for one caller's ticket,
 //! and for the callers of `enforced-queue`, which take no `--bands` and
-//! keep the admission's cap and wait. `--reserve 1` has an admission that
+//! keep the other bands' cap and wait. `--reserve 1` has an admission that
 //! holds the requests' band list a queue of its own over that band, which
 //! reserves a quarter of every load limit: each request is then judged
 //! under its band's own ceiling. `--reserve 2` has that entry list the

@@ -112,7 +112,7 @@ impl BandTerms {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BandEntries {
     entries: [BandTerms; Self::MOST],
-    /// How many of them the document lists.
+    /// How many of them the document's queues give.
     listed: u8,
     /// Whether one of them states the age at which its first ticket is
     /// starved ([`Self::ages`]).
@@ -144,8 +144,8 @@ impl Default for BandEntries {
 }
 
 impl BandEntries {
-    /// The most entries an admission lists: the shape's check holds a
-    /// document to it.
+    /// The most entries an admission's queues give: the shape's check holds
+    /// a document to as many queues.
     pub(crate) const MOST: usize = 4;
 
     /// The levels a band may stand at: one for each count of entries that
@@ -283,21 +283,21 @@ impl BandEntries {
         (2 << self.reserving) - 1
     }
 
-    /// Whether the document lists no entry.
+    /// Whether the document's queues give no entry.
     pub(crate) const fn is_empty(&self) -> bool {
         self.listed == 0
     }
 
     /// Whether an entry ages: the one word of the entries that a turn's
     /// choice reads. Where none does, an order's turns are chosen as
-    /// under a document that lists no entry.
+    /// under a document whose queues give none.
     pub(crate) const fn ages(&self) -> bool {
         self.ages
     }
 
     /// Whether an entry says an order other than `fifo`: the word of the
     /// entries that the filing of a ticket reads. Where none does, no
-    /// ticket passes another, as under a document that lists no entry. A
+    /// ticket passes another, as under a document whose queues give none. A
     /// band reads its own entry's order ([`Self::order_of`]). Such an
     /// entry ages: the validator refuses one that states no threshold.
     pub(crate) const fn chooses(&self) -> bool {

@@ -118,12 +118,12 @@
 //! `--bands 2` is what the word costs: a look a filing, and under
 //! `enforced-stopped` a pass over the one ticket that waits.
 //!
-//! `--order W`: the admission lists one entry for band 0 that says the
+//! `--order W`: the admission lists one queue for band 0 that says the
 //! order `W` by its word (`order`) and ages at 400 milliseconds, as
 //! every order but `fifo` asks. Under a run that times one caller's ticket
 //! the entry keeps the cap and the wait of `--bands`, so `--order
 //! first-fit` is the document of `--bands 3`. Under `enforced-queue` it
-//! takes the admission's own cap and wait, which hold a ticket of every
+//! takes the other bands' cap and wait, which hold a ticket of every
 //! caller: the turns a second beside the same run under another order are
 //! what an order costs a queue with every caller in it. An order that the
 //! validator refuses stops the run in the validator's words.
@@ -149,7 +149,7 @@
 //! of a band under it. An admission that holds the requests' band takes
 //! the switch.
 //!
-//! `--reserve 2`: the admission lists that entry for band -1, under the
+//! `--reserve 2`: the admission lists that queue for band -1, under the
 //! requests' own. Each request of the run reads its band's level, with no
 //! reserve over it, and is judged under each load limit's whole ceiling.
 //! The count beside the same run without the switch is what the entry

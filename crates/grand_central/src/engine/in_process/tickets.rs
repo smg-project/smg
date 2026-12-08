@@ -136,8 +136,8 @@ pub(crate) trait Room {
     fn terms(&self) -> Terms;
     /// What the entries of the admission's hold say of their bands'
     /// tickets: a band's own longest wait, its own cap, and the age at
-    /// which its first ticket is starved. None where the document lists
-    /// no entry.
+    /// which its first ticket is starved. None where the document's queues
+    /// give no entry.
     fn entries(&self) -> &BandEntries {
         &BandEntries::NONE
     }
@@ -827,10 +827,10 @@ impl Held {
     ///
     /// So the entries of the document that decides count every ticket on
     /// file by its band, whichever document filed it. A later document
-    /// that lists other entries, or moves a band to another one, puts no
-    /// ticket out.
+    /// whose queues give other entries, or move a band to another one, puts
+    /// no ticket out.
     ///
-    /// Out of line: a document that lists no entry runs none of it.
+    /// Out of line: a document whose queues give no entry runs none of it.
     #[cold]
     #[inline(never)]
     fn of_entry(held: Option<&Self>, band: i32, entries: &BandEntries) -> OfEntry {
