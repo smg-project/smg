@@ -51,7 +51,7 @@ use crate::{
     names::numbered,
     stages::Lifecycle,
     store::{GatewayId, StaleGeneration},
-    tracking::lease::{EventKind, EventSet, Membership},
+    tracking::lease::{EventKind, EventSet, Membership, Side},
 };
 
 /// What a pair's entry does beside its decision
@@ -1040,6 +1040,33 @@ impl InForce {
     #[inline]
     pub(super) fn hears_leases(&self) -> bool {
         self.hears.intersects(EventSet::LEASE)
+    }
+
+    /// Whether the document takes the word of the kind `kind` on a lease
+    /// of the side `side`: what the engine asks of a word that a guard
+    /// says, ahead of the rule of a lease's words. A single's word is
+    /// taken by its kind ([`Self::takes`]). So is the completion of a
+    /// pair's side: those who hear it are a completion's own, the counts
+    /// of sends under an admission's load limit and the stages that take
+    /// one. A pair's dispatch and its release are taken wherever the
+    /// document hears any word of a lease ([`Self::hears_leases`]). A
+    /// decode that stood chosen is issued by its dispatch, so a stage
+    /// that takes the issue alone hears at that word. A release ends the
+    /// send of a decode that was counted at its issue, under a load limit
+    /// whose document takes no release.
+    #[inline]
+    pub(super) fn takes_word(&self, side: Side, kind: EventKind) -> bool {
+        match side {
+            Side::Single => self.takes(kind),
+            // A pair's arm stands apart, behind the test of any word: one
+            // arm for a single's word and a pair's completion lays the two
+            // roads of the engine's door as one, and a single's told word
+            // then pays for a pair's.
+            _ => {
+                self.hears_leases()
+                    && (kind != EventKind::Completed || self.takes(EventKind::Completed))
+            }
+        }
     }
 
     /// Whether the document takes a word on the lease of a pick its session

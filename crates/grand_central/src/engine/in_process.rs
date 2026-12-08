@@ -1246,11 +1246,7 @@ impl InProcess {
             Said::Completed(_) => EventKind::Completed,
             Said::Released(..) => EventKind::Released,
         };
-        let taken = match held.lease.side {
-            Side::Single => document.takes(kind),
-            _ => document.hears_leases(),
-        };
-        if taken {
+        if document.takes_word(held.lease.side, kind) {
             self.told_held(document, held, said);
         }
     }
@@ -3623,13 +3619,16 @@ impl InProcess {
 /// document in force.
 impl DecisionEngine for InProcess {
     fn say(&self, _: GatewayId, held: &HeldDecision<'_>, said: Said, _: Instant) {
-        // A single's word no stage takes is told to nobody. A pair's
-        // dispatch may carry its decode's issue: where the document hears
-        // any word of a lease, every word of a pair goes to the rule of a
-        // lease's words, which says what its stages hear. Where it hears
-        // none of them, a pair's word is told to nobody either: such a pair
-        // holds its lease for a decode decided later, or is an encode
-        // request's. Both rules are of a lease the document in force issued.
+        // A single's word no stage takes is told to nobody, and neither
+        // is the completion of a pair's side under a document that takes
+        // no completion. A pair's dispatch may carry its decode's issue,
+        // and its release may end a decode's send: where the document
+        // hears any word of a lease, those two go to the rule of a lease's
+        // words, which says what its stages hear. Where it hears none of
+        // them, a pair's word is told to nobody either: such a pair holds
+        // its lease for a decode decided later, or is an encode request's.
+        // Each rule is of a lease the document in force issued
+        // ([`InForce::takes_word`]).
         let kind = match said {
             Said::Dispatched(..) => EventKind::Dispatched,
             Said::Completed(_) => EventKind::Completed,
@@ -3650,10 +3649,7 @@ impl DecisionEngine for InProcess {
         let document = self.in_force();
         if held.lease.generation != document.tells_own() {
             self.told_older(&document, held, said);
-        } else if match held.lease.side {
-            Side::Single => document.takes(kind),
-            _ => document.hears_leases(),
-        } {
+        } else if document.takes_word(held.lease.side, kind) {
             let sends = document.spec.engine();
             self.told_of(sends, sends, held, said);
         }

@@ -444,7 +444,8 @@ pub(crate) fn decode_as_issued(prefill: &Lease, first: &Target, session: Session
 ///
 /// Inlined at each place that reads it: a pair's word builds this lease
 /// where it reads it, and pays no call for it. A prefill's dispatch reads
-/// none, and neither does its end where no count of sends hears one.
+/// none, and neither does its end. A decode's end builds it once, for the
+/// count's call and for the engine's word.
 #[inline(always)]
 fn decode_lent(held: &HeldDecision<'_>) -> Option<Lease> {
     let first = held.decision.pick()?.targets.first()?;
@@ -666,9 +667,18 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
             // are told first. An engine that states no load limit pays this
             // test of its byte and nothing else, and no dispatch pays it.
             // A side that no count took ends none (`ends_a_send`).
-            if hearers.sends.ends_sends() {
+            let counts = hearers.sends.ends_sends();
+            // The decode's lent lease is read at a decode's end alone, by
+            // the count's call and by the engine's word: one build serves
+            // both, ahead of the call. A prefill's end builds none.
+            let decode = if outcome.side == Side::Decode && (counts || hearers.issuing.is_some()) {
+                decode_lent(held)
+            } else {
+                None
+            };
+            if counts {
                 if ends_a_send(&hearers.dispatched, held.decision, outcome.side) {
-                    pair_send_ended(hearers.sends, held, said, decode_lent(held));
+                    pair_send_ended(hearers.sends, held, said, decode);
                 }
                 // A decode that never went leaves with its prefill: its
                 // part leaves the decodes' load limits. That is one that
@@ -692,7 +702,7 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
             match (hearers.issuing, outcome.side) {
                 (Some(engine), Side::Prefill) => engine.completed(prefill, &outcome),
                 (Some(engine), Side::Decode) => {
-                    let (Some(decode), Some(pair)) = (decode_lent(held), held.target.pair) else {
+                    let (Some(decode), Some(pair)) = (decode, held.target.pair) else {
                         return;
                     };
                     if chosen {

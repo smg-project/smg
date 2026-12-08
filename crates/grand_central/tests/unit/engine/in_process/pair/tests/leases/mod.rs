@@ -532,13 +532,14 @@ fn hearing_only(kind: EventKind) -> (AppliedSpec, Arc<Mutex<Vec<Word>>>) {
     (spec.expect("a valid document"), heard)
 }
 
-/// A pair's word reaches the stages wherever the document hears any
-/// word of a lease, whatever the kind of the word its guard says. A decode that
-/// stood chosen is issued by its dispatch, so a stage that takes the
-/// issue alone hears it at a word of another kind. One pair is sent and
-/// ended side by side, its decode with no call, and one is given up
-/// unsent: a document whose one stage takes one kind of word hears that
-/// kind of each side that says it and no other.
+/// A pair's dispatch and its release reach the stages wherever the
+/// document hears any word of a lease, whatever the kind of the word its
+/// guard says, and a side's completion where the document takes one. A
+/// decode that stood chosen is issued by its dispatch, so a stage that
+/// takes the issue alone hears it at a word of another kind. One pair is
+/// sent and ended side by side, its decode with no call, and one is given
+/// up unsent: a document whose one stage takes one kind of word hears
+/// that kind of each side that says it and no other.
 #[test]
 fn a_pairs_word_is_told_wherever_the_document_hears_a_word_of_a_lease() {
     let told_of = |kind: EventKind| {
@@ -591,6 +592,45 @@ fn a_pairs_word_is_told_wherever_the_document_hears_a_word_of_a_lease() {
         [("completed", Side::Prefill), ("completed", Side::Decode)]
     );
     assert_eq!(told_of(EventKind::Released), [("released", Side::Prefill)]);
+}
+
+/// The document's word for a word on a lease ([`InForce::takes_word`]),
+/// under a document whose one stage takes one kind of word. A single's
+/// word is taken where it is of that kind, and so is the completion of a
+/// pair's side. A pair's dispatch and its release are taken under every
+/// such document: the dispatch may be a chosen decode's issue, and the
+/// release may end a decode's send that a count took at its issue.
+#[test]
+fn a_pairs_completion_is_taken_by_its_kind_and_its_dispatch_and_release_by_any() {
+    let kinds = [
+        EventKind::Issued,
+        EventKind::Dispatched,
+        EventKind::Completed,
+        EventKind::Released,
+    ];
+    for kind in kinds {
+        let host = Host::under(hearing_only(kind), 1, 1);
+        let document = host.engine.in_force();
+        for word in &kinds[1..] {
+            let single = document.takes_word(Side::Single, *word);
+            assert_eq!(single, *word == kind, "{kind:?}: a single's {word:?}");
+            let pair = document.takes_word(Side::Prefill, *word);
+            let taken = *word != EventKind::Completed || kind == EventKind::Completed;
+            assert_eq!(pair, taken, "{kind:?}: a pair's {word:?}");
+        }
+    }
+    // Under a document that hears no word of a lease none is taken.
+    let mut plain =
+        PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets");
+    plain.generation = 3;
+    let digest = plain.digest().expect("a digest");
+    let plain = AppliedSpec::validate_digested(&plain, digest, &StageRegistry::builtin(), &[]);
+    let host = Host::under((plain.expect("a valid document"), Arc::default()), 1, 1);
+    let document = host.engine.in_force();
+    for word in &kinds[1..] {
+        assert!(!document.takes_word(Side::Single, *word), "{word:?}");
+        assert!(!document.takes_word(Side::Prefill, *word), "{word:?}");
+    }
 }
 
 /// A pair's decision alone ([`decide`]) is the decision its leasing form
