@@ -31,7 +31,7 @@ The plugin contract said a band is 0 without the gateway's priority scheduler: a
 
 Built: both words, the fact, its match, a `single` load limit's term, a band's own queue, reserve and ageing, and a tenant's highest band, as far as [Build order](#build-order) says.
 Built too: that term on a `pd-pair` binding's two load limits, in a host's own process.
-Built too: a queue's word `order`, with its orders `fifo`, `first-fit`, `best-fit` and `tenant-fair`.
+Built too: a queue's word `order`, with its orders `fifo`, `first-fit`, `best-fit`, `smallest-first` and `tenant-fair`.
 Built too: the block `scheduler`, which states the hold's words beside `rate_limits` and `load_limits`.
 No build has the rest, and this page removes, renames and changes no flag.
 
@@ -987,28 +987,27 @@ The fragment leaves out the scheduler's `mode`, `retry_after_s` and `size`, and 
 ## The order inside a band
 
 **One word, a queue's `order`, says which ticket of a band goes next.**
-Built: the word in a queue of `scheduler.queues`, with `fifo`, `first-fit`, `best-fit` and `tenant-fair`, as far as [Build order](#build-order) says.
-Proposed and not built: `smallest-first`, which the validator refuses by name.
+Built: the word in a queue of `scheduler.queues`, with `fifo`, `first-fit`, `best-fit`, `smallest-first` and `tenant-fair`, as far as [Build order](#build-order) says.
 
 Bands stay strict among themselves, but for a starved ticket.
 The word stands in a queue of `scheduler.queues`, beside the threshold that it needs, and its default is `fifo`.
-Decisions 35, 36, 52, 53 and 58 are this section's.
+Decisions 35, 36, 52, 53, 58 and 59 are this section's.
 
 | `order` | The ticket that goes next | What it reads | Its bound and its cost | Its risk | Recommended |
 |---|---|---|---|---|---|
 | `fifo` | The earliest. No ticket passes it. | The order of arrival. | One look a turn. | A large first ticket holds back small ones that would fit. | Built: it is the hold's order, and the default. |
 | `first-fit` | The earliest candidate. | Each ticket's part, which a ticket keeps. | The band's first 32 tickets: a look at the first, then at each part that can fit on the measure. The measure is read anew behind each ticket that goes. | Small tickets pass a large one until it has waited its entry's threshold. | Built. |
 | `best-fit` | The candidate that leaves the least room on the measure load limit. Behind its pass, the band's earliest ticket where it fits. | The same parts, and each load limit's room. | The same 32 tickets: one read of the measure a turn, then 32 looks at the most. | Large tickets go first: the wait at the head that `first-fit` ends. | Built. |
-| `smallest-first` | The one with the fewest prompt tokens. | A ticket's tokens. | An ordered queue: one insert a ticket. | Large prompts starve. A prompt's size is not its work: nobody knows the output's. | List alone. |
+| `smallest-first` | The smallest candidate. Behind its pass, the band's earliest ticket where it fits. | Each ticket's part: its tokens left to prefill where a load limit reads them, and else its prompt's tokens. | The band's 32 smallest tickets, one look each, from a second order by size: at a filing two searches, one insert and one lookup more. | Large prompts wait until they have waited their entry's threshold. A prompt's size is not its work: nobody knows the output's. | Built. |
 | `tenant-fair` | Tenants by turns: the next tenant whose earliest ticket is a candidate. Behind the pass, the band's earliest ticket where it fits. | Each ticket's tenant, which its host must state, and that ticket's part. | A ring of the tenants that wait: one look at a tenant's earliest ticket, a pass's turns and 32 more at the most. | One tenant can still fill the queue, so it needs a size by tenant too. | Built. |
 
 **One criterion of fit serves every order.**
 A ticket is a *candidate* where its part fits every load limit of its admission now, each load limit by its own size, under its band's ceiling.
 An order's reach is 32 tickets of one band, and no ticket passes a starved one.
 `fifo` asks it of the first ticket alone, and `first-fit` takes the earliest candidate.
-`first-fit` and `best-fit` reach the band's first 32 tickets, and `tenant-fair` the earliest ticket of each of 32 tenants.
+`first-fit` and `best-fit` reach the band's first 32 tickets, `smallest-first` its 32 smallest, and `tenant-fair` the earliest ticket of each of 32 tenants.
 
-Under `best-fit` and `tenant-fair` the order's pass goes first at every turn.
+Under `best-fit`, `smallest-first` and `tenant-fair` the order's pass goes first at every turn.
 Behind it the band's earliest tickets take their turns by arrival, each while it fits: behind the order's reach the band goes by arrival.
 The first one that does not fit ends the turn: no lower band goes, and the ticket is tried again at the next turn.
 
@@ -1068,6 +1067,56 @@ The first one that does not fit ends the turn: no lower band goes, and the ticke
 
 - On a prefill pool it sends the largest work first, which is the wait at the head that `first-fit` ends.
   It is `first-fit`'s walk with another choice, at every turn of its band: the first ticket is one candidate among the reach's.
+
+**`smallest-first`, as built.**
+
+- It takes the smallest candidate of its band, at every turn.
+  A tie goes to the earliest.
+  Behind a pass the band's earliest ticket is tried, as a band's first ticket is under every order: it takes its turn if it fits.
+
+- A ticket's size is its part on the admission's load limits: the tokens left to prefill where a load limit reads them, and else the prompt's tokens.
+  The ticket keeps that part from its filing, so the order reads no new fact of a request.
+
+- The band keeps a second order, by size and then by arrival, beside its order of arrival.
+  A ticket that leaves is taken out of both.
+
+- A ticket is filed by size where no ticket behind it in its band has waited longer.
+  An arrival is filed by size where no ticket of its band stands behind it.
+  A later spec that turns the word on files the band's waiting tickets by that rule.
+
+- Under the word a new arrival's age counts from no earlier than the issue of the ticket just ahead of it in its band.
+  So at its filing no arrival has waited longer than the ticket ahead of it.
+  A ticket's longest wait still counts from its own filing.
+
+- The wait that a ticket's end reports counts from that issue too.
+  Where the issue was raised, the wait's series reads shorter by the raise: the gap between two arrivals' clock reads.
+
+- Two arrivals can join ahead of a waiting ticket of their band, and are then not filed by size: an older leader's ticket, and one whose number wrapped.
+  Each takes its turn by arrival, as under `fifo`.
+
+- A number wraps only under a controller, behind a file's first 2^31 tickets at the soonest.
+
+- A pass reads the band's tickets from the smallest up, 32 at the most, and gives each one that fits its turn.
+  Where a ticket took its turn the pass runs again, over the 32 smallest that then wait.
+
+- A starved ticket is found in the order of arrival, as under every order.
+  While the band's earliest ticket is starved, or is not filed by size, no pass by size runs, and the band is `fifo`.
+  Behind a first ticket filed by size, no ticket has waited longer.
+
+- Behind the turn by arrival of a ticket not filed by size, the band's next tickets go by arrival too, each while it fits.
+  No pass by size follows those turns: the next one goes at the band's next turn.
+
+- At a filing the order of arrival is searched twice: for a ticket behind the new one, and for the one just ahead, whose record is looked up.
+  One insert into the second order follows where none stands behind.
+  A raised issue costs one lookup and one write more.
+
+- A leave is one removal from the second order, and a pass takes 32 looks at the most.
+
+- A pass takes no look at a ticket that states the part of the one it last found too large, on the same pools.
+  The same part gets the same answer, since a pass's turns only take room.
+
+- Large prompts wait: one goes once it has waited its entry's threshold, or once nothing smaller waits.
+  A prompt's size is not its work: nobody knows the output's.
 
 **`tenant-fair`, as built.**
 
@@ -2186,7 +2235,7 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
 
 36. The orders that are built.
     Recommended: all five, `fifo` and `first-fit` first, and every order but `fifo` with a reach of 32: tickets, or under `tenant-fair` tenants.
-    The word refuses `smallest-first` until its build lands.
+    Each of the five orders is built.
     Every order but `fifo` requires a threshold.
 
 Decisions 37 to 45 are the rows of [The road for the gateway's flags](#the-road-for-the-gateways-flags).
@@ -2254,6 +2303,10 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
 58. The meaning of `tenant-fair`: tenants by turns in a ring, each by its earliest ticket, and requests of no tenant as one tenant.
     Recommended: define it so, with a reach of 32 tenants.
     One tenant can still fill its queue, so it needs a size by tenant too.
+
+59. The meaning of `smallest-first`: the smallest candidate of its band, by the size that its admission's load limits read.
+    Recommended: define it so, with a second order by size and a reach of 32 tickets.
+    It reads no new fact of a request.
 
 ## Build order
 
@@ -2323,8 +2376,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 
 9. **`first-fit`**, behind the ageing of piece 8.
 
-   Built, in the same engine: a queue's word `order`, with `fifo`, `first-fit`, `best-fit` and `tenant-fair`.
-   Proposed and not built: `smallest-first`, a piece of its own in that engine.
+   Built, in the same engine: a queue's word `order`, with `fifo`, `first-fit`, `best-fit`, `smallest-first` and `tenant-fair`.
    The gateway's cases read the word for a `single` request: `fifo`, `first-fit`, `best-fit` and `tenant-fair` with no controller, and `first-fit`, `best-fit` and `tenant-fair` under a controller over gRPC.
    None reads it for a pair or for an encode request.
 

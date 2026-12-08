@@ -275,9 +275,10 @@ fn a_queues_threshold_stands_under_its_longest_wait() {
 
 /// A queue states the order of its bands' waiting tickets. `fifo` is the
 /// default, and a queue may write it with no other word. `first-fit`,
-/// `best-fit` and `tenant-fair` let a ticket pass an earlier one, so each
-/// is taken only beside the queue's threshold. The document writes the
-/// word back as it was written, and a queue that states none writes none.
+/// `best-fit`, `smallest-first` and `tenant-fair` let a ticket pass an
+/// earlier one, so each is taken only beside the queue's threshold. The
+/// document writes the word back as it was written, and a queue that
+/// states none writes none.
 #[test]
 fn a_queues_order_but_fifo_needs_its_threshold() {
     let ordered = |order: &str, starves: Option<u32>| {
@@ -296,6 +297,7 @@ fn a_queues_order_but_fifo_needs_its_threshold() {
     let passing = [
         ("first-fit", QueueOrder::FirstFit),
         ("best-fit", QueueOrder::BestFit),
+        ("smallest-first", QueueOrder::SmallestFirst),
         ("tenant-fair", QueueOrder::TenantFair),
     ];
     for (word, order) in passing {
@@ -338,24 +340,10 @@ fn a_host_that_states_no_tenant_refuses_the_tenant_fair_order() {
     assert!(queues(listed).validate_in(&banded_host(), &[]).is_ok());
 }
 
-/// One order is listed and not built. The reader takes the word, and the
-/// validator refuses it in words that name it, beside a threshold or with
-/// none. A word that is no order at all is the reader's refusal.
+/// Every order that the word lists is built. A word that is no order at
+/// all is the reader's refusal.
 #[test]
-fn an_order_that_no_build_has_is_refused_by_its_name() {
-    let path = "admissions.held.scheduler.queues[0].order";
-    let order = "smallest-first";
-    for starves in [None, Some(500)] {
-        let mut words = json!({ "order": order });
-        if let Some(starves) = starves {
-            words["starvation_threshold_ms"] = json!(starves);
-        }
-        let listed = queues(json!([queue_with(json!({ "min": 0, "max": 0 }), words)]));
-        assert_eq!(refused_field(&listed), bad(path, order), "{order}");
-        let words = refusal(&listed).to_string();
-        let own = format!("no build has `{order}` yet");
-        assert!(words.contains(&own), "{words}");
-    }
+fn a_word_that_is_no_order_is_the_readers_refusal() {
     let unknown = queue_with(json!({ "max": -1 }), json!({ "order": "lifo" }));
     let written = json!({
         "apiVersion": "smg.policy/v1",
