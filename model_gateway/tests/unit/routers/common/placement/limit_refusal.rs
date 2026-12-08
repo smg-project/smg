@@ -858,10 +858,10 @@ fn names_the_budget(issues: bool, pair: bool) {
         .filter(|field| *field != AccessLogField::WouldRefuse)
         .collect();
     let others = AccessLogFields::from_fields(&others);
-    assert_eq!(would_refuse_of(every, &placed), None, "room for one");
-    let named = would_refuse_of(every, &placed);
+    assert_eq!(would_refuse_of(every, placed), None, "room for one");
+    let named = would_refuse_of(every, placed);
     assert_eq!(named.as_deref(), Some("requests_per_minute"));
-    assert_eq!(would_refuse_of(others, &placed), None, "not selected");
+    assert_eq!(would_refuse_of(others, placed), None, "not selected");
     assert_eq!(counted(&policies), [1, 2]);
 }
 

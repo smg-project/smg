@@ -50,8 +50,8 @@ use tracing::{debug, warn};
 pub(crate) use super::place_request::stating;
 use crate::{
     middleware::{
-        edge_body::BodyDuties, scheduler::HEADER_X_SMG_PREEMPTED, shutdown_notice::shutting_down,
-        ReportedRefusal,
+        edge_body::BodyDuties, logging::would_refuse, scheduler::HEADER_X_SMG_PREEMPTED,
+        shutdown_notice::shutting_down, ReportedRefusal,
     },
     observability::{
         cache_trace,
@@ -1013,7 +1013,7 @@ fn with_single_request<const REALTIME: bool, R>(
 #[inline(always)]
 fn would_refuse_logged(counted: &std::cell::Cell<Option<LimitAmount>>) {
     if let Some(amount) = counted.get() {
-        crate::middleware::logging::would_refuse(amount.name());
+        would_refuse(amount.name());
     }
 }
 
