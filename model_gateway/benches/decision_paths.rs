@@ -136,6 +136,12 @@
 //! header `x-smg-routing-key`: a policy that places by a key places by it.
 //! `0`, the default, sends no key.
 //!
+//! `--would-refuse true` has the cell's access log select `would_refuse`:
+//! one request span of that selection is made ahead of the decisions, as a
+//! gateway's first request makes it, so each request that Grand Central
+//! places lends the field's cell. `false`, the default, makes no span, and
+//! such a request pays one test.
+//!
 //! `--override true` turns the sticky routing-key override on, so a request
 //! with a key is placed by the override's rule under every policy that does
 //! not read the key itself. `false`, the default, builds each path as
@@ -284,6 +290,7 @@ use smg::{
         types::{CacheIndexKind, PolicyConfig, RoutingMode},
         RouterConfig,
     },
+    middleware::{AccessLogFields, RequestSpan},
     observability::metrics::{start_prometheus, PrometheusConfig},
     policies::{PolicyRegistry, Side},
     routers::{
@@ -303,6 +310,7 @@ use smg_worker::{
     load::state::{one_rank_load, TestFeed},
     runtime::StallReason,
 };
+use tower_http::trace::MakeSpan;
 
 // The gateway's binary runs on its stock allocator under its own run-time
 // options (`src/main.rs`). The bench declares the same one, so a path that
@@ -364,6 +372,9 @@ struct Cell {
     ruled: bool,
     /// The routing keys the requests carry in turn; `0` for none.
     keys: usize,
+    /// The access log selects `would_refuse`: a span of that selection is
+    /// made ahead of the decisions.
+    would_refuse: bool,
     /// The sticky routing-key override is on.
     sticky: bool,
     /// The prompts the requests carry in turn.
@@ -416,6 +427,7 @@ fn cell() -> Cell {
         admitted: false,
         ruled: false,
         keys: 0,
+        would_refuse: false,
         sticky: false,
         prompts: 1,
         text: false,
@@ -463,6 +475,7 @@ fn cell() -> Cell {
             "--admitted" => cell.admitted = value.parse().unwrap(),
             "--ruled" => cell.ruled = value.parse().unwrap(),
             "--keys" => cell.keys = value.parse().unwrap(),
+            "--would-refuse" => cell.would_refuse = value.parse().unwrap(),
             "--override" => cell.sticky = value.parse().unwrap(),
             "--prompts" => cell.prompts = value.parse().unwrap(),
             "--text" => cell.text = value.parse().unwrap(),
@@ -1440,6 +1453,12 @@ fn build(cell: &Cell) -> Built {
 
 fn main() {
     let cell = cell();
+    // A cell whose access log selects `would_refuse`: the span that says so
+    // to every placement, made once as a gateway's first request makes it.
+    if cell.would_refuse {
+        let request = http::Request::new(());
+        drop(RequestSpan(AccessLogFields::all()).make_span(&request));
+    }
     let recorder = start_prometheus(PrometheusConfig::default());
     let prompts = prompts(cell.prompts);
     let tokens_at = |turn: u64| &prompts[(turn % prompts.len() as u64) as usize][..];
