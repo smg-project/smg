@@ -803,6 +803,15 @@ impl<G: Generation> Objects<G> {
         self.found_clients.as_ref()
     }
 
+    /// The connector the host handed for its objects' engine connections
+    /// ([`Self::with_connector`]), where it handed one. A controller's
+    /// registrations ask it too, so a registration's reads of a worker and
+    /// that worker's object dial through one connector.
+    #[cfg(feature = "discovery")]
+    pub(crate) fn connector(&self) -> Option<&Arc<dyn EngineConnector>> {
+        self.connector.as_ref()
+    }
+
     /// Build each object with `settings`, the host's own breaker settings:
     /// so a worker of another's list is held back, and tried again, where
     /// a worker the host registers is. A row states no breaker settings of

@@ -542,9 +542,17 @@ impl WorkflowHost for Jobs {
         &self.settings
     }
 
-    // The connector each of the replica's worker objects dials through.
+    // The connector each of the replica's worker objects dials through,
+    // which its holder was handed: the engine clients' own under a stock
+    // bind, and a host's where the bind stated one
+    // (`Controller::bind_dialing`). So a registration's reads of a worker
+    // and that worker's object dial through one connector. A holder that
+    // was handed none leaves the jobs the engine clients' own.
     fn engine_connector(&self) -> Arc<dyn EngineConnector> {
-        Arc::new(GrpcConnector)
+        match self.objects.connector() {
+            Some(handed) => Arc::clone(handed),
+            None => Arc::new(GrpcConnector),
+        }
     }
 }
 

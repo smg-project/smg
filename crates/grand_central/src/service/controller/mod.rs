@@ -70,7 +70,7 @@ use std::{
 };
 
 use axum::serve::{ListenerExt as _, TapIo};
-use smg_worker::load::state::LoadReceiver;
+use smg_worker::{connection::engine::EngineConnector, load::state::LoadReceiver};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
@@ -89,7 +89,7 @@ pub use self::{
     config::{Config, ConfigError, DiscoverySettings, Listener, Scope, Tls},
     readiness::{Readiness, State},
     replication::election::{ElectionConfig, LeaseError, LeasePlace},
-    run::run,
+    run::{run, run_dialing},
     spec_store::StoreRefused,
     tls::TlsError,
 };
@@ -555,6 +555,58 @@ impl Controller {
     /// pair's decode call asks the decode side's shadow beside the decode
     /// decided again, and its word is counted once that side is issued.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
+        Self::bound(config, catalog, None).await
+    }
+
+    /// [`Controller::bind_with`] for a host that dials its workers with a
+    /// client of its own: `connector` makes every engine connection of the
+    /// replica, in the place of the engine clients' gRPC connector.
+    ///
+    /// Four reads go through it. A probe asks a worker's health. The load
+    /// monitor reads a worker's load report at each poll, and takes the
+    /// stream of its load records where the connection serves one. The
+    /// cache feed takes the stream of a worker's KV cache events, for a
+    /// worker whose events a cache index reads. A registration of the
+    /// replica's discovery dials an address, asks which runtime speaks
+    /// there and reads the worker's labels. The connector answers each in
+    /// the worker crate's own types ([`EngineConnector`]).
+    ///
+    /// A connection must answer its health call: one that fails is a
+    /// failed probe, and a registration reaches a worker and tells its
+    /// runtime by that answer. A connection whose protocol has no server
+    /// labels, no load report or no stream answers that call as
+    /// unimplemented, and the replica goes without it.
+    ///
+    /// The stock command line alone selects a discovery
+    /// ([`Config::discovery`]). A program that takes one calls
+    /// [`run_dialing`]: this bind behind that command line.
+    ///
+    /// The replica keeps everything else: its discovery's passes, a
+    /// registration's steps and bounds, the probes' schedule, the load
+    /// monitor's interval and deadline, its rows and its leases. A worker
+    /// that speaks HTTP is dialed with the replica's own HTTP clients. The
+    /// connector is asked for such a worker's load source alone
+    /// ([`EngineConnector::http_load_source`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Controller::bind_with`].
+    pub async fn bind_dialing(
+        config: Config,
+        catalog: StageRegistry,
+        connector: Arc<dyn EngineConnector>,
+    ) -> Result<Self, Error> {
+        Self::bound(config, catalog, Some(connector)).await
+    }
+
+    /// The bind behind [`Controller::bind_with`]. `connector` is a host's
+    /// own ([`Controller::bind_dialing`]): with none the worker objects
+    /// dial through the engine clients' gRPC connector.
+    async fn bound(
+        config: Config,
+        catalog: StageRegistry,
+        connector: Option<Arc<dyn EngineConnector>>,
+    ) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();
         // The stages a policy document may name in this build, the host's
@@ -666,11 +718,16 @@ impl Controller {
             .unwrap_or_default();
         #[cfg(not(feature = "discovery"))]
         let found = worker_objects::FoundDial::default();
-        let workers = Arc::new(worker_objects::WorkerObjects::stating(
-            Arc::clone(&journal.0),
-            config.worker_overload,
-            found,
-        ));
+        // The worker objects dial through the host's connector where its
+        // bind stated one, and through the engine clients' own else: the
+        // stock controller's call, as it was.
+        let (rows, overload) = (Arc::clone(&journal.0), config.worker_overload);
+        let workers = Arc::new(match connector {
+            Some(dials) => {
+                worker_objects::WorkerObjects::with_connector(rows, dials, overload, found)
+            }
+            None => worker_objects::WorkerObjects::stating(rows, overload, found),
+        });
         let kv_feed = KvFeed::new(workers.holder());
         // The engine reads the index the feed's streams write: the store is
         // lent it once, ahead of the first decision, and its one engine
