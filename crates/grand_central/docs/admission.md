@@ -927,6 +927,9 @@ Behind it the band's earliest tickets take their turns by arrival, each while it
   A ticket whose booking lost its room is passed for the rest of the pass.
   The pass ends at the first choice with no candidate, or once 32 bookings were lost.
 
+- The reach ends at the first ticket that waited its entry's threshold, as the walk of `first-fit` does.
+  So no ticket passes a starved one, behind a leader change too.
+
 - Its cost, where room opens: one read of the measure, then each of the 32 tickets' parts set against it.
   Only a ticket that can fit on the measure and would leave less than the choice so far gets a look: 32 looks a turn at the most.
 
@@ -1620,14 +1623,14 @@ Log lines come at an edge, and none at a request:
 
 - **`best-fit`, as built.**
   A turn reads the measure once, 135 instructions, and a look reads 124.
-  Under the word a ticket's issue reads level with first-fit's, and its turn pays 944 instructions more than first-fit's.
+  Under the word a ticket's issue reads level with first-fit's, and its turn pays 898 instructions more than first-fit's.
 
-- **Under `best-fit` an order that stops at a full load limit pays 283 fewer than first-fit's**: the measure says that the ticket cannot fit, and no look is taken.
+- **Under `best-fit` an order that stops at a full load limit pays 347 fewer than first-fit's**: the measure says that the ticket cannot fit, and no look is taken.
 
 - **The worst pass under `best-fit` loses 32 bookings**: 32 reads of the measure and 528 looks, about 70,000 instructions by those figures.
   No cell counts it.
 
-- **A spec without `best-fit` reads level**: main's six cells, and the cells of `fifo` and of `first-fit`, move by 38 instructions at the most.
+- **A spec without `best-fit` reads level**: main's six cells move by 4 instructions at the most, and the cells of `fifo` and of `first-fit` read 5 to 32 fewer.
 
 - **A request that takes no ticket pays nothing for the entries**: an open gate reads fewer by both readings, and main's six cells read level.
 
