@@ -11,9 +11,14 @@ A *controller* is Grand Central's standalone service: the `smg-grand-central` pr
 | Program | What it is |
 |---|---|
 | Gateway alone | An SMG gateway with `--grand-central on` and no controller. |
-| Gateway under a controller | An SMG gateway that asks a controller, with `--grand-central-address`. |
-| Controller | The standalone `smg-grand-central` program. |
+| Gateway under a controller | An SMG gateway that asks a controller, with `--grand-central-address`. A preview in this release. |
+| Controller | The standalone `smg-grand-central` program. A preview in this release. |
 | Library | A Rust program that links the crate, built with its `in-process` Cargo feature. |
+
+A gateway under a controller runs in *remote mode*, and the controller is the program that it asks.
+Remote mode is a preview in this release.
+It works as these pages say, within the limits they list, and its behaviour and its wire may still change in a later release.
+This page's two controller columns and [What remote mode cannot do yet](run-as-a-service.md#what-remote-mode-cannot-do-yet) list the limits.
 
 The *validator* checks a spec before a program runs it.
 A library program gives the validator a *stage catalog*: the list of stages the program offers.
