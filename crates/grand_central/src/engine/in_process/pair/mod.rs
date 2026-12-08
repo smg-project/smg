@@ -1709,10 +1709,11 @@ impl<'a> PairLists<'a> {
                 // decision alone, where the request's own profile reads who
                 // holds the prompt at the prefill phase: the decode asked
                 // again has no prefill to state of, and a shadow's rows say
-                // nothing of the live pick.
+                // nothing of the live pick. The document's own word of
+                // that profile stands ahead of the model's lookup.
                 if held.is_none()
                     && engine.needs_for_phase(Phase::Prefill).affinity
-                    && engine.profile_reads_affinity(facts.model, Phase::Prefill)
+                    && engine.states_prefill(facts.model)
                 {
                     let column = Feed::Column(prefill_column);
                     overlap::state(decision, column, facts, spec.block_size());
