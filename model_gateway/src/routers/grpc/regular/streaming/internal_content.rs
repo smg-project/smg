@@ -27,6 +27,7 @@ struct Sample {
     id: u32,
     score: f32,
     remaining: usize,
+    published: bool,
 }
 
 pub(super) struct Provenance {
@@ -79,6 +80,7 @@ impl Provenance {
                 id,
                 score,
                 remaining: bytes.len(),
+                published: false,
             });
             self.raw.extend(bytes);
         }
@@ -171,7 +173,9 @@ impl Provenance {
             let used = remaining.min(sample.remaining);
             remaining -= used;
             sample.remaining -= used;
-            if publish {
+            // Stop lookahead can release one sample in more than one event.
+            if publish && !sample.published {
+                sample.published = true;
                 content.token_ids.push(sample.id);
                 content.logprobs.push(sample.score);
             }

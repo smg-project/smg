@@ -3118,3 +3118,66 @@ async fn kimi_internal_content_uses_xtml_and_keeps_the_sse_tail() {
         }
     }
 }
+
+#[test]
+fn kimi_internal_content_publishes_each_split_token_once() {
+    use llm_tokenizer::{
+        stop::{SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder},
+        tiktoken::TiktokenTokenizer,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let vocabulary = directory.path().join("tokens.tiktoken");
+    // The only pieces this sequence decodes are Paris (0) and ! (1).
+    std::fs::write(&vocabulary, "UGFyaXM= 0\nIQ== 1\n").unwrap();
+    let tokenizer: Arc<dyn Tokenizer> =
+        Arc::new(TiktokenTokenizer::from_file(&vocabulary).unwrap());
+    let mut decoder = StopSequenceDecoder::new(
+        Arc::clone(&tokenizer),
+        StopSequenceConfig::default().with_stop_sequence("isX"),
+        false,
+    );
+    let mut provenance = Provenance::new(false);
+    let mut pending = Vec::new();
+    let mut metadata = Vec::new();
+    for (id, score, expected_text) in [
+        (0, -0.25, "Par"),
+        (1, -0.5, "is!"),
+        (0, -0.75, "Par"),
+        (1, -1.0, "is!"),
+    ] {
+        provenance.record(
+            tokenizer.as_ref(),
+            false,
+            &ProtoGenerateStreamChunk::Sglang(scheduler::GenerateStreamChunk {
+                token_ids: vec![id],
+                output_logprobs: Some(scheduler::OutputLogProbs {
+                    token_ids: vec![id],
+                    token_logprobs: vec![score],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        );
+        let SequenceDecoderOutput::Text(text) = decoder.process_token(id).unwrap() else {
+            panic!("expected a released fragment");
+        };
+        assert_eq!(text, expected_text);
+        let event = Event::ToolCallArguments {
+            index: 0,
+            json: text.as_str().into(),
+            source: symphony::Text::uncounted(text.as_str()),
+        };
+        let content = provenance.observe(&event, &mut pending.drain(..)).unwrap();
+        metadata.push(serde_json::to_value(content).unwrap());
+    }
+    assert_eq!(
+        metadata,
+        [
+            json!({"token_ids": [163587, 12092, 163589, 0], "logprobs": [-9999.0, -9999.0, -9999.0, -0.25]}),
+            json!({"token_ids": [1], "logprobs": [-0.5]}),
+            json!({"token_ids": [0], "logprobs": [-0.75]}),
+            json!({"token_ids": [1], "logprobs": [-1.0]}),
+        ],
+    );
+}
