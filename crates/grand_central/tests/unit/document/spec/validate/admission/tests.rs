@@ -1549,14 +1549,15 @@ fn the_bindings_of_one_admission_state_the_same_labels() {
 /// request by its estimate, the engine over worker lists: on a load limit
 /// of the `single` side, in a host's own process and in a host that reads
 /// no `share`, as the standalone service is, and on one of either side of
-/// a pair where bindings of the plan `pd-pair` alone name its admission
-/// and the host's requests are not made of frames. Everywhere else it is
+/// a pair where bindings of the plans `pd-pair` and `epd` alone name its
+/// admission and the host's requests are not made of frames: a request
+/// with an item to encode is sized as its pair is. Everywhere else it is
 /// refused as any name that a load limit does not know, at the same path
 /// and in the same kind: on a load limit of the encoders, on one of a
-/// pair's side in an admission that a binding of the plan `single` or
-/// `epd` names or in a host whose requests are made of frames, as the
-/// standalone service's are, and in a build without that engine. The
-/// reason says which load limit takes the name.
+/// pair's side in an admission that a binding of the plan `single` names
+/// or in a host whose requests are made of frames, as the standalone
+/// service's are, and in a build without that engine. The reason says
+/// which load limit takes the name.
 #[test]
 fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefill() {
     let named = |pool: Option<&str>, coefficient: f64| {
@@ -1567,8 +1568,8 @@ fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefil
         load_limit(changed)
     };
     let single = |pool: Option<&str>, coefficient: f64| holding(named(pool, coefficient));
-    // One binding of `plan`, whose admission's one load limit reads `pool`.
-    let paired = |plan: &str, pool: &str| {
+    // One binding of `plan` that names the admission `held`.
+    let binding = |plan: &str| {
         let mut binding = json!({
             "plan": plan,
             "profiles": { "prefill": "p", "decode": "d" },
@@ -1577,21 +1578,17 @@ fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefil
         if plan == "epd" {
             binding["profiles"]["encode"] = json!("p");
         }
-        document(json!({ "held": named(Some(pool), 1.0) }), json!([binding]))
+        binding
     };
-    // The admission of a `pd-pair` binding that a binding of the plan
+    // The bindings `bindings`, whose admission's one load limit reads `pool`.
+    let bound =
+        |pool: &str, bindings: Value| document(json!({ "held": named(Some(pool), 1.0) }), bindings);
+    let paired = |plan: &str, pool: &str| bound(pool, json!([binding(plan)]));
+    // The admission of a binding of `plan` that a binding of the plan
     // `single` names too, for another model.
-    let mixed = |pool: &str| {
-        let pair = json!({
-            "plan": "pd-pair",
-            "profiles": { "prefill": "p", "decode": "d" },
-            "admission": "held"
-        });
+    let mixed = |plan: &str, pool: &str| {
         let alone = json!({ "match": { "model": "solo" }, "profile": "p", "admission": "held" });
-        document(
-            json!({ "held": named(Some(pool), 1.0) }),
-            json!([alone, pair]),
-        )
+        bound(pool, json!([alone, binding(plan)]))
     };
     let unknown = bad(
         "admissions.held.load_limits[0].used",
@@ -1600,29 +1597,29 @@ fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefil
     for side in ["prefill", "decode", "encode"] {
         assert_eq!(refused_field(&single(Some(side), 1.0)), unknown, "{side}");
     }
-    for side in ["prefill", "decode"] {
-        assert_eq!(refused_field(&mixed(side)), unknown, "{side}, mixed");
+    for plan in ["pd-pair", "epd"] {
+        for side in ["prefill", "decode"] {
+            let refused = refused_field(&mixed(plan, side));
+            assert_eq!(refused, unknown, "{plan}, {side}, mixed");
+        }
+        // No count takes an encoder's send.
+        let refused = refused_field(&paired(plan, "encode"));
+        assert_eq!(refused, unknown, "{plan}, encode");
     }
-    for (plan, side) in [
-        ("pd-pair", "encode"),
-        ("epd", "prefill"),
-        ("epd", "decode"),
-        ("epd", "encode"),
-    ] {
-        assert_eq!(
-            refused_field(&paired(plan, side)),
-            unknown,
-            "{plan}, {side}"
-        );
-    }
-    let said = paired("epd", "prefill").validate().expect_err("refused");
+    let said = paired("epd", "encode").validate().expect_err("refused");
     let said = said.to_string();
     assert!(said.contains("a load limit of the `single` side"), "{said}");
     #[cfg(not(feature = "in-process"))]
     {
         assert_eq!(refused_field(&single(None, 1.0)), unknown);
-        for side in ["prefill", "decode"] {
-            assert_eq!(refused_field(&paired("pd-pair", side)), unknown, "{side}");
+        for (plan, side) in [
+            ("pd-pair", "prefill"),
+            ("pd-pair", "decode"),
+            ("epd", "prefill"),
+            ("epd", "decode"),
+        ] {
+            let refused = refused_field(&paired(plan, side));
+            assert_eq!(refused, unknown, "{plan}, {side}");
         }
     }
     #[cfg(feature = "in-process")]
@@ -1635,8 +1632,26 @@ fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefil
             assert!(taken.is_ok(), "{side:?}: {:?}", taken.err());
         }
         for side in ["prefill", "decode"] {
-            let taken = paired("pd-pair", side).validate_in(&host, &[]);
-            assert!(taken.is_ok(), "{side}: {:?}", taken.err());
+            for plan in ["pd-pair", "epd"] {
+                let taken = paired(plan, side).validate_in(&host, &[]);
+                assert!(taken.is_ok(), "{plan}, {side}: {:?}", taken.err());
+            }
+            // The admission of a `pd-pair` binding that an `epd` binding
+            // names too, for another model.
+            let mut encode = binding("epd");
+            encode["match"] = json!({ "model": "seen" });
+            let both = bound(side, json!([encode, binding("pd-pair")]));
+            let taken = both.validate_in(&host, &[]);
+            assert!(taken.is_ok(), "{side}, both plans: {:?}", taken.err());
+        }
+        // A load limit of the `single` side reads no side of a pair's plan
+        // or of an encode request's, and such a binding refuses its
+        // admission: the name reaches their requests by their own sides
+        // alone.
+        for plan in ["pd-pair", "epd"] {
+            let written = json!({ "held": named(None, 1.0) });
+            let (path, _) = refused_field(&document(written, json!([binding(plan)])));
+            assert_eq!(path, "bindings[0].admission", "{plan}");
         }
         let path = "admissions.held.load_limits[0].used.sent.uncached_tokens";
         for (coefficient, written) in [(0.0, "0"), (-1.0, "-1")] {
@@ -1662,15 +1677,21 @@ fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefil
             assert_eq!(refused, unknown, "{side} under a host that reads no share");
         }
         // A host whose requests are made of frames, as the standalone
-        // service's are, sizes no pair: it refuses the name on a pair's
-        // sides too, where `pd-pair` bindings alone name the admission.
+        // service's are, sizes no pair and no request with an item to
+        // encode: it refuses the name on a pair's sides too, where bindings
+        // of the plans `pd-pair` and `epd` alone name the admission.
         #[cfg(feature = "controller")]
-        for side in ["prefill", "decode"] {
+        for (plan, side) in [
+            ("pd-pair", "prefill"),
+            ("pd-pair", "decode"),
+            ("epd", "prefill"),
+            ("epd", "decode"),
+        ] {
             let frames = StageRegistry::builtin()
                 .reading_no_share()
                 .stating_places_by_frames();
-            let refused = refused_in(paired("pd-pair", side), &frames);
-            assert_eq!(refused, unknown, "{side} of a pair under a host of frames");
+            let refused = refused_in(paired(plan, side), &frames);
+            assert_eq!(refused, unknown, "{plan}, {side} under a host of frames");
         }
     }
 }

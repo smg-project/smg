@@ -168,17 +168,19 @@ const OTHER_TALLY: &str =
 enum Sizing {
     /// None: the host's engine sizes no request by its estimate.
     Nowhere,
-    /// A load limit of the `single` side alone: a binding of another plan
-    /// than `pd-pair` names the admission, or none names it, or the host's
-    /// requests are made of frames. No build sizes a request with an item
-    /// to encode by its estimate, a load limit of a pair's side is no side
-    /// of the plan `single`, and a host of frames sizes no pair: it judges
-    /// a pair ahead of its decision, at its whole prompt.
+    /// A load limit of the `single` side alone: a binding of the plan
+    /// `single` names the admission, or none names it, or the host's
+    /// requests are made of frames. A load limit of a pair's side is no
+    /// side of the plan `single`, and a host of frames sizes no pair and no
+    /// request with an item to encode: it judges each ahead of its
+    /// decision, at its whole prompt.
     Single,
     /// A load limit of the `single` side, and of a pair's two sides: the
     /// prefills by the estimate, the decodes at the whole prompt. Bindings
-    /// of the plan `pd-pair` alone name the admission, and the host's
-    /// requests are not made of frames.
+    /// of the plans `pd-pair` and `epd` alone name the admission, and the
+    /// host's requests are not made of frames. A request with an item to
+    /// encode is sized as its pair is, and no count takes an encoder's
+    /// send: a load limit of the encoders' pool takes no such name.
     Sides,
 }
 
@@ -247,10 +249,10 @@ pub(super) fn check_admissions(
             });
         }
         let at = At::new(format!("admissions.{name}"));
-        // A host of frames sizes no pair: it judges a pair ahead of its
-        // decision, at its whole prompt.
-        let pairs = !host.asks_by_frames && named_by_pairs_alone(spec, name);
-        let sizing = match (host.sizes_by_estimate, pairs) {
+        // A host of frames sizes no pair and no request with an item to
+        // encode: it judges each ahead of its decision, at its whole prompt.
+        let sides = !host.asks_by_frames && named_by_sided_plans_alone(spec, name);
+        let sizing = match (host.sizes_by_estimate, sides) {
             (false, _) => Sizing::Nowhere,
             (true, false) => Sizing::Single,
             (true, true) => Sizing::Sides,
@@ -301,10 +303,11 @@ pub(super) fn check_admissions(
     Ok(())
 }
 
-/// Whether bindings of the plan `pd-pair` alone name the admission `name`,
-/// and one does: its load limits then read a pair's two sides, and no
-/// side of another plan.
-fn named_by_pairs_alone(spec: &PolicySpec, name: &str) -> bool {
+/// Whether bindings of the plans `pd-pair` and `epd` alone name the
+/// admission `name`, and one does: its load limits then read a pair's two
+/// sides, an encode request's pair among them, and no side of the plan
+/// `single`.
+fn named_by_sided_plans_alone(spec: &PolicySpec, name: &str) -> bool {
     let mut plans = spec.bindings.iter().filter_map(|binding| {
         let names = matches!(
             &binding.admission,
@@ -312,7 +315,8 @@ fn named_by_pairs_alone(spec: &PolicySpec, name: &str) -> bool {
         );
         names.then(|| binding.plan.unwrap_or_default())
     });
-    plans.next() == Some(PlanName::PdPair) && plans.all(|plan| plan == PlanName::PdPair)
+    let sided = |plan| matches!(plan, PlanName::PdPair | PlanName::Epd);
+    plans.next().is_some_and(sided) && plans.all(sided)
 }
 
 /// One admission's fields. A word that left the layout is refused first
@@ -675,10 +679,11 @@ fn check_load_limit(
         // takes, so the names' one resolver does not know it. A load limit of
         // the `single` side takes it where the host's engine sizes a request
         // by its estimate, and so does one of a pair's side where bindings of
-        // the plan `pd-pair` alone name its admission and the host's requests
-        // are not made of frames ([`Sizing`]). Any other load limit is refused
-        // the name at the path and by the fault of a name the resolver does
-        // not know, with a reason that says which load limit takes it.
+        // the plans `pd-pair` and `epd` alone name its admission and the
+        // host's requests are not made of frames ([`Sizing`]). Any other load
+        // limit is refused the name at the path and by the fault of a name
+        // the resolver does not know, with a reason that says which load
+        // limit takes it.
         let term = if name != AdmissionLoadLimit::UNCACHED_TOKENS {
             Some(named_term(signals, at, "used", name)?)
         } else if own {

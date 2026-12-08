@@ -173,7 +173,7 @@ A load limit and a scheduler come together: a spec that writes one without the o
 | `reopen` | number | Above 0, at most 1 | `0.9` | The share of the ceiling at which a crossed load limit clears. |
 
 One value name of `used` is a load limit's own: `sent.uncached_tokens`, on the `single` side, in a host's own process and in the standalone service.
-A load limit of the `prefill` or `decode` side takes it too in a host's own process, where `pd-pair` bindings alone name its admission.
+A load limit of the `prefill` or `decode` side takes it too in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
 Every other load limit refuses it.
 
 ### `admissions.<name>.scheduler`

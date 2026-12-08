@@ -139,6 +139,9 @@ A supplied spec's record carries none.
 - Nothing is stated for a pair's decode decided again, nor for an encode request's pair.
   An encode request that names a worker and is answered as a pair states what a pair does.
 
+- An encode request of a held band states what a pair does too, under a load limit that reads `sent.uncached_tokens`.
+  Its admission sizes it by its prefills' column, as it sizes a pair.
+
 - Nothing is stated for a pick the sessions rule keeps from the profile, nor under a profile that reads no affinity.
 
 - Under a hash index a single request decided inside a placement map its host lends states nothing.

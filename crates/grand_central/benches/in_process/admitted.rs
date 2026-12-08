@@ -44,6 +44,24 @@
 //! A single request's cell has no encoders: under this word its run is
 //! `elsewhere`'s own.
 //!
+//! `--admission elsewhere-pair`: `elsewhere`'s run in an encode request's
+//! cell, where the other model's binding is a pair's: the copy states the
+//! plan `pd-pair`, and no encode profile. No binding of the plan `epd` then
+//! names the admission. Beside `--line uncached` the cell counts an encode
+//! request of a document that sizes its pairs alone: it pays one test for
+//! the term.
+//!
+//! `--admission beside`: `elsewhere`'s run in an encode request's cell,
+//! where the copy keeps the cell's own model and matches a tenant that no
+//! request of the run states. The model then has two bindings, and the
+//! admission holds the requests of one alone: the run's requests take the
+//! other. Beside `--line uncached` the cell counts an encode request whose
+//! own binding names no admission, beside a binding of its own model whose
+//! admission reads the term. A cell whose sides read who holds a prompt
+//! takes no such word: a document that tells two bindings of a model apart
+//! by a fact of the request takes no such side, so none of its requests
+//! has an estimate, and each pays one test for the term.
+//!
 //! `--admission elsewhere-asked`: `elsewhere`'s document, with the other
 //! model's own list of the run's workers asked once ahead of the run, by
 //! one request of that model ([`pooled`]). The workers then stand in the
@@ -162,10 +180,11 @@
 //! at its prompt less what its worker holds, and a held request is sized by
 //! its estimate of that, where its decision is handed its named rows. The
 //! count beside the same run under `tokens` is what that term costs a
-//! request of its load limits. A single request's cell and a pair's take
-//! `uncached`: a pair is sized by its prefills' column, and its decodes read
-//! whole tokens. An encode request's cell has no such term. A run that times
-//! a ticket keeps its load limit of requests.
+//! request of its load limits. Every cell takes `uncached`: a pair is sized
+//! by its prefills' column, and so is an encode request, and their decodes
+//! read whole tokens. A pair or an encode request whose prefill profile
+//! reads no holder is sized whole, ahead of its decision. A run that times a
+//! ticket keeps its load limit of requests.
 //!
 //! `--limit admission|tenant|no-tenant`: the cell's admission states one
 //! limit, of requests and of tokens. Each request takes its whole decision
@@ -233,7 +252,7 @@
 use std::borrow::Cow;
 
 use smg_grand_central::{
-    document::{AppliedSpec, BindingAdmission, PolicySpec},
+    document::{AppliedSpec, BindingAdmission, PlanName, PolicySpec},
     engine::{
         InProcess, PlaceRequest, PromptEntry, PublishedList, Ticket, TokenKey, Unplaced,
         WorkerLists,
@@ -338,6 +357,14 @@ pub(super) fn fits(run: &Run) {
         "--admission elsewhere: a single request's cell or an encode request's"
     );
     assert!(
+        !run.elsewhere_pair || run.cell.name.starts_with("encode_"),
+        "--admission elsewhere-pair: an encode request's cell"
+    );
+    assert!(
+        !run.beside || run.cell.name.starts_with("encode_"),
+        "--admission beside: an encode request's cell"
+    );
+    assert!(
         run.line == Term::Requests || run.ticketed == Ticketed::No,
         "--line: a run that times a ticket names no term: its load limit counts requests, or tokens under --sizes"
     );
@@ -375,10 +402,6 @@ pub(super) fn fits(run: &Run) {
     assert!(
         run.reserve == 0 || run.admission == Some(true),
         "--reserve: an admission that holds the requests' band"
-    );
-    assert!(
-        run.line != Term::Uncached || !run.cell.name.starts_with("encode_"),
-        "--line uncached: a single request's cell or a pair's"
     );
 }
 
@@ -720,7 +743,19 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // A copy of the cell's binding and of each profile it names, under
         // another model's name and ahead of the cell's own.
         let mut other = document.bindings[own].clone();
-        "another-model".clone_into(&mut other.matcher.model);
+        if run.beside {
+            // The cell's own model, behind a tenant that no request of the
+            // run states: the model's second binding, which none takes.
+            other.matcher.tenant = Some("nobody".to_owned());
+        } else {
+            "another-model".clone_into(&mut other.matcher.model);
+        }
+        if run.elsewhere_pair {
+            // The other model's binding is a pair's: its two sides, and no
+            // encoders.
+            other.plan = Some(PlanName::PdPair);
+            other.profiles.remove("encode");
+        }
         for (side, live) in &mut other.profiles {
             let copy = format!("{side}-elsewhere");
             let profile = document.profiles[&*live].clone();
@@ -945,6 +980,8 @@ pub(super) fn word(run: &Run) -> String {
         Some(true) if run.shared => " admission=shared",
         Some(true) => " admission=held",
         Some(false) if run.elsewhere_encoders => " admission=elsewhere-encoders",
+        Some(false) if run.elsewhere_pair => " admission=elsewhere-pair",
+        Some(false) if run.beside => " admission=beside",
         Some(false) if run.pooled => " admission=elsewhere-asked",
         Some(false) if run.elsewhere => " admission=elsewhere",
         Some(false) if run.enforced => " admission=enforced-unheld",

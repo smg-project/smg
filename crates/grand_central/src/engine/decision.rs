@@ -707,7 +707,10 @@ pub enum OverlapSource {
 /// statement, so nothing is stated of the decode. A decision given no rows
 /// states nothing. Neither does a pair's decode decided again, an encode
 /// request's pair, or a pick the binding's sessions rule keeps from the
-/// profile. A single request decided inside a placement map its host
+/// profile. One encode request's pair states what a pair's does: a request
+/// of a held band whose admission sizes it by its prefills' column, under
+/// a load limit that reads the tokens left to prefill. A single request
+/// decided inside a placement map its host
 /// lends under a hash index states no share, as the classic policy
 /// observes no match ratio under that index. Under a count of sends that
 /// credits a send's remainder its pick of a worker the head names states

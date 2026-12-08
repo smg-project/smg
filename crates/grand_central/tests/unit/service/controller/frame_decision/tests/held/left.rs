@@ -289,8 +289,8 @@ fn the_end_of_a_send_to_a_holder_gives_back_the_tokens_left() {
     assert_eq!(booked_on(store), unmoved, "an end restates nothing");
     assert_eq!(swept(store), (vec![LEFT], 0), "the second's half stands");
 
-    // An end that no dispatch came ahead of ends no send: it is lent no
-    // statement, and takes nothing of the request in flight.
+    // An end that no dispatch came ahead of ends no send: no count took it,
+    // and it takes nothing of the request in flight.
     let unsent = leased(&bed, prompt_of(3, true, None));
     assert_eq!(booked_on(store), (vec![2.0 * LEFT], 1), "a send and a part");
     completed(store, &hand, &a_completed(unsent.id.0, unsent.booked)).expect("the frame reads");

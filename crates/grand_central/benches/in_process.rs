@@ -98,14 +98,20 @@
 //! encoders. `--admission elsewhere-asked` is that document with the other
 //! model's own list of the run's workers asked once ahead of the run: the
 //! workers stand in the admission's pool, as where two models share them.
+//! `--admission elsewhere-pair` is `elsewhere`'s run in an encode request's
+//! cell where the other model's binding is a pair's: no binding of the plan
+//! `epd` names the admission. `--admission beside` is `elsewhere`'s run in
+//! an encode request's cell where the binding that names the admission is a
+//! second one of the cell's own model, which no request of the run takes.
 //! `--line tokens` has each load limit of that admission read the tokens of
 //! its side's sends in the place of their number, and `--line uncached` the
 //! tokens left to prefill: a held request is then sized by its estimate,
-//! inside its decision's naming (a single request's cell). `--limit
-//! admission` has the cell's binding name an admission that is on and
-//! states one limit by admission, of amounts no counted run reaches: each
-//! request is charged in its one counter and placed, and trued up at its
-//! end by the tokens that end states. `--limit-tokens 0` has each limit
+//! inside its decision (a single request's cell, a pair's or an encode
+//! request's).
+//! `--limit admission` has the cell's binding name an admission that is on
+//! and states one limit by admission, of amounts no counted run reaches:
+//! each request is charged in its one counter and placed, and trued up at
+//! its end by the tokens that end states. `--limit-tokens 0` has each limit
 //! state its requests alone: no request is trued up. `--limit-kinds 1` has
 //! each limit state a budget for each kind of token too, of an amount no
 //! counted run reaches: a request is charged in a counter of five numbers,
@@ -660,6 +666,16 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "consistent_hashing_no_key",
         document: || preset("consistent_hashing"),
+        ..Cell::PLAIN
+    },
+    // The cache-aware preset on both sides of an encode request's pair,
+    // with its encoders taken in turn: each side of the pair is handed its
+    // own list's column, as a pair's is (`pair_cache_aware`).
+    Cell {
+        name: "encode_cache_aware",
+        document: encode::holding,
+        request: encode::request,
+        words: encode::words,
         ..Cell::PLAIN
     },
     // An encode request held to places of each of its three lists: every
@@ -2091,6 +2107,14 @@ struct Run {
     elsewhere: bool,
     /// Whether that other model's admission keeps a load limit of its encoders.
     elsewhere_encoders: bool,
+    /// Whether that other model's binding is a pair's, in an encode
+    /// request's cell (`--admission elsewhere-pair`): no binding of the
+    /// plan `epd` then names the admission.
+    elsewhere_pair: bool,
+    /// Whether the binding that names the admission is a second one of the
+    /// cell's own model, behind a tenant that no request of the run states
+    /// (`--admission beside`): the cell's own binding names none.
+    beside: bool,
     /// Whether the admission of a run that times a ticket lists a queue
     /// of its own for the band of the cell's requests: the bench's
     /// `admitted` file reads it.
@@ -2224,6 +2248,8 @@ fn run() -> Run {
         shared: false,
         elsewhere: false,
         elsewhere_encoders: false,
+        elsewhere_pair: false,
+        beside: false,
         bands: false,
         ages: false,
         first_fit: false,
@@ -2279,14 +2305,17 @@ fn run() -> Run {
                 run.enforced = value.starts_with("enforced");
                 run.ticketed = admitted::ticketed(&value);
                 run.shared = value.starts_with("shared");
-                run.elsewhere = value.starts_with("elsewhere");
+                run.beside = value == "beside";
+                run.elsewhere = value.starts_with("elsewhere") || run.beside;
                 run.elsewhere_encoders = value == "elsewhere-encoders";
+                run.elsewhere_pair = value == "elsewhere-pair";
                 run.pooled = value == "elsewhere-asked";
                 run.admission = match value.as_str() {
                     "held" | "enforced" | "shared" => Some(true),
                     _ if run.ticketed != admitted::Ticketed::No => Some(true),
                     "unheld" | "enforced-unheld" | "shared-unheld" => Some(false),
                     "elsewhere" | "elsewhere-encoders" | "elsewhere-asked" => Some(false),
+                    "elsewhere-pair" | "beside" => Some(false),
                     other => panic!("no admission {other}"),
                 };
             }

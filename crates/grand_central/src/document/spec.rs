@@ -1705,9 +1705,9 @@ pub struct AdmissionLoadLimit {
     /// `sent.uncached_tokens`: a send counts there at the prompt left to
     /// prefill, and a request at its estimate of that. A load limit of the
     /// `prefill` or `decode` side takes it too in a host's own process,
-    /// where `pd-pair` bindings alone name its admission: the standalone
-    /// service refuses it there. A decode worker prefills nothing, so the
-    /// name reads whole tokens on that side.
+    /// where `pd-pair` and `epd` bindings alone name its admission: the
+    /// standalone service refuses it there. A decode worker prefills
+    /// nothing, so the name reads whole tokens on that side.
     #[serde(deserialize_with = "keyed_once")]
     #[schemars(extend(
         "minProperties" = 1,

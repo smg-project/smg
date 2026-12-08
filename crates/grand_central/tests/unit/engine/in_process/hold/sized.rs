@@ -45,6 +45,9 @@ use crate::{
     tracking::{DecisionGuard, Placement},
 };
 
+mod encode;
+mod order;
+
 /// A prompt's tokens in these cases: 256 blocks, as many as a request
 /// carries hashes for.
 const PROMPT: u32 = 4_096;
