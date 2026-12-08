@@ -258,6 +258,9 @@ The middle queue holds band 0, so an unmarked request waits in it too.
 A request is of band 100 only where its tenant may state `interactive`.
 A `system` request, band 200, falls in no queue: where its tenant may state it, this admission never holds it.
 
+The example leaves out the scheduler's `size`, a load limit's `pool`, `headroom` and `reopen` and each queue's `order` and `can_preempt`: they keep their defaults.
+It leaves out each queue's `starvation_threshold_ms` and `reserved_share` too, so no queue ages or reserves.
+
 The scheduler's own `size` bounds every queue together.
 Left out, that cap is the sum of the queues' sizes.
 
@@ -313,6 +316,9 @@ A request of a band below 0, such as `bulk`, waits ten minutes at most there, an
 An unmarked request is of band 0, the first queue's: it waits that queue's `timeout_ms` at most, a minute.
 With `--priority-scheduler-default-max-class` at its default, a request marked `interactive` or `system` is of band 0 too, so this admission holds it as well.
 The scheduler's `size`, 500, bounds both queues together.
+
+This example leaves out a load limit's `pool`, `headroom` and `reopen` and each queue's `order` and `can_preempt`: they keep their defaults.
+It leaves out each queue's `starvation_threshold_ms` and `reserved_share` too, so neither queue ages or reserves.
 
 A queue may also state `reserved_share`, a share of every load limit that the queues under it leave free.
 A request of such a lower queue waits at its own part of a load limit, while the queue's bands and those above them are still placed.
