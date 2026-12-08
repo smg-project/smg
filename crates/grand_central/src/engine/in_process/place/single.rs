@@ -467,11 +467,12 @@ fn picked_by_request<'a>(
     let found = engine.caught(|| {
         let members = engine.members_of(list);
         let spec = &engine.document.spec;
-        if members.alone(spec, request.model).is_some() {
+        let (word, kept) = members.alone_and_kept(spec, request.model);
+        if word.is_some() {
             return Ok(ByRequest::Fell(None));
         }
         let facts = matched_of(request);
-        let (profile, lent) = spec.engine().drawn_profile_of(&facts);
+        let (profile, lent) = found_by_request(spec.engine(), kept, &facts);
         let Some(profile) = profile else {
             return Ok(ByRequest::Fell(lent));
         };
@@ -494,6 +495,84 @@ fn picked_by_request<'a>(
         }
         ByRequest::Fell(lent) => behind_pick(engine, request, list, began, lent),
     }
+}
+
+/// The profile of the binding that the facts of a call's plain request
+/// find, and the place to lend the decision behind the ask: what the pick
+/// under a request's own binding is asked by ([`picked_by_request`]).
+/// `facts` are what a match reads of the request ([`matched_of`]). `kept`
+/// is what the request's list keeps of its first model, where the request
+/// is of that model
+/// ([`PoolMembers::alone_and_kept`](super::super::PoolMembers::alone_and_kept)).
+///
+/// A request of its list's model is found its profile among the bindings
+/// its model's single requests can take, which the list keeps: one test
+/// of each one's sizes and bands, up to the one that takes it, in this
+/// frame ([`ModelTakers::found`](crate::engine::framework::ModelTakers::found)).
+/// It reads no binding of the document, compares no name and calls
+/// nothing. Every other request is found its binding by the engine's
+/// lookup, out of line, as each was
+/// ([`Engine::drawn_profile_of`](crate::engine::framework::Engine::drawn_profile_of)):
+/// a request of another model, and one of a model a binding of which
+/// asks more than a size and a band. The two answer alike, and a debug
+/// build holds them to it.
+#[inline(always)]
+fn found_by_request(
+    framework: &super::super::Engine,
+    kept: Option<&super::super::AloneKept>,
+    facts: &RequestFacts<'_>,
+) -> (Option<super::super::AloneProfile>, Option<usize>) {
+    debug_assert_eq!(facts.phase, Phase::Single, "a list keeps its singles' own");
+    let Some(takers) = kept.and_then(|kept| kept.4.as_ref()) else {
+        return framework.drawn_profile_of(facts);
+    };
+    let found = takers.found(facts);
+    debug_assert_eq!(
+        found,
+        framework.drawn_profile_of(facts),
+        "a list's bindings answer as the lookup of every binding does"
+    );
+    found
+}
+
+/// The profile [`found_by_request`] names, for the draw ahead of a making
+/// ([`drawn_ahead`]), by the same two roads, each one call. A request of
+/// its list's model is found its profile among the bindings the list
+/// keeps ([`profile_among`]). Every other request is found its binding by
+/// the engine's lookup, called from here as it was. A debug build holds
+/// the first road to the second's answer.
+#[inline(always)]
+fn profile_ahead_of_draw(
+    framework: &super::super::Engine,
+    kept: Option<&super::super::AloneKept>,
+    facts: &RequestFacts<'_>,
+) -> Option<super::super::AloneProfile> {
+    let Some(takers) = kept.and_then(|kept| kept.4.as_ref()) else {
+        return framework.drawn_profile_of(facts).0;
+    };
+    let profile = profile_among(takers, facts);
+    debug_assert_eq!(
+        profile,
+        framework.drawn_profile_of(facts).0,
+        "a list's bindings answer as the lookup of every binding does"
+    );
+    profile
+}
+
+/// The profile that the bindings a list keeps of its model find for
+/// `facts` ([`ModelTakers::found`](crate::engine::framework::ModelTakers::found)),
+/// out of line: a leaf that calls nothing and saves no register. The
+/// draw's function serves the model whose list's word names its profile
+/// too, which asks nothing here: with a lookup in its frame such a
+/// request paid 5 to 10 instructions for registers it never used,
+/// counted with Callgrind.
+#[inline(never)]
+fn profile_among(
+    takers: &super::super::ModelTakers,
+    facts: &RequestFacts<'_>,
+) -> Option<super::super::AloneProfile> {
+    debug_assert_eq!(facts.phase, Phase::Single, "a list keeps its singles' own");
+    takers.found(facts).0
 }
 
 /// What the lookup and the pick of [`picked_by_request`] answer of a
@@ -817,7 +896,8 @@ fn drawn_unruled<'a>(
         // names has none, and neither has a model whose requests find
         // their bindings by their own facts, nor one whose place is
         // charged ahead of its draw.
-        let word = members.alone(&engine.document.spec, request.model);
+        let spec = &engine.document.spec;
+        let (word, kept) = members.alone_and_kept(spec, request.model);
         let now;
         let mut facts;
         let profile = if let Some((profile, _)) = word {
@@ -836,8 +916,7 @@ fn drawn_unruled<'a>(
             // the request's own facts find names the profile. A request
             // no binding takes draws no seed and reads no clock here.
             facts = matched_of(request);
-            let (found, _) = engine.document.spec.engine().drawn_profile_of(&facts);
-            let Some(profile) = found else {
+            let Some(profile) = profile_ahead_of_draw(spec.engine(), kept, &facts) else {
                 return Ok(None);
             };
             facts.budget_micros = super::super::budget::shown(request.budget_micros);

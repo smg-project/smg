@@ -963,6 +963,88 @@ fn a_profile_found_ahead_is_the_one_a_decisions_lookup_finds() {
     assert_eq!(found(&engine, "model-z", 8), (None, None), "nobody's");
 }
 
+/// A model's own bindings find a request what the lookup of every binding
+/// finds it: its profile and the place to lend its decision. A list of one
+/// model's workers keeps those bindings, each with its place, the sizes it
+/// takes and the profile it names, so the two are held alike here for a
+/// request of each binding and for one that none takes, with the bindings
+/// of two other models ahead of them and behind. They are the bindings
+/// whose pattern takes the model at the phase, in the document's order.
+/// A document that states no request field has none, under a table that
+/// holds its bindings and under one the engine walks.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_models_own_bindings_find_what_the_lookup_of_every_binding_finds() {
+    type Found = (Option<AloneProfile>, Option<usize>);
+    fn found(engine: &Engine, model: &str, takers: &ModelTakers, prompt_tokens: u32) -> Found {
+        let facts = RequestFacts {
+            model,
+            phase: Phase::Single,
+            prompt_tokens,
+            ..RequestFacts::default()
+        };
+        let among = takers.found(&facts);
+        let looked = engine.drawn_profile_of(&facts);
+        assert_eq!(among, looked, "{model} of {prompt_tokens} tokens");
+        among
+    }
+    // Five bindings: model-b's, then the model's three, then model-c's.
+    // The model's first asks a prompt of sixteen tokens or more, its
+    // second one of eight or more, and its third asks nothing.
+    let mut asking = sized(preset("power_of_two"));
+    for binding in &mut asking.bindings {
+        MODEL.clone_into(&mut binding.matcher.model);
+    }
+    let plain = asking.bindings[1].clone();
+    let of = |id: &str| {
+        let mut other = plain.clone();
+        id.clone_into(&mut other.matcher.model);
+        other
+    };
+    let mut longest = plain.clone();
+    longest.matcher.prompt_tokens = serde_json::from_str(r#"{"min":16}"#).ok();
+    assert!(longest.matcher.prompt_tokens.is_some(), "the size parses");
+    asking.bindings.insert(0, longest);
+    asking.bindings.insert(0, of("model-b"));
+    asking.bindings.push(of("model-c"));
+    let engine = engine_of(&asking);
+    assert!(engine.matches_requests(), "two bindings ask a request");
+
+    let (long, stock) = (Some(AloneProfile(0)), Some(AloneProfile(1)));
+    let takers = |model: &str| engine.takers_of(model, Phase::Single);
+    let own = takers(MODEL).expect("a table that asks");
+    assert_eq!(own.places(), [1, 2, 3], "the model's three, in order");
+    let other = takers("model-b").expect("a table that asks");
+    assert_eq!(other.places(), [0], "model-b's one");
+    let nobodys = takers("model-z").expect("a table that asks");
+    assert!(nobodys.places().is_empty(), "no binding takes the model");
+
+    let model = |size| found(&engine, MODEL, &own, size);
+    assert_eq!(model(16), (stock, Some(1)), "the longest, ahead of long");
+    assert_eq!(model(15), (long, Some(2)), "long");
+    assert_eq!(model(8), (long, Some(2)), "long, at its bound");
+    assert_eq!(model(7), (stock, Some(3)), "the one that asks nothing");
+    let another = found(&engine, "model-b", &other, 16);
+    assert_eq!(another, (stock, Some(0)), "model-b's own");
+    let nobody = found(&engine, "model-z", &nobodys, 16);
+    assert_eq!(nobody, (None, Some(5)), "the place past the last binding");
+
+    // No request field: no bindings are kept, and the lookup alone answers.
+    let mut walked = preset("power_of_two");
+    MODEL.clone_into(&mut walked.bindings[0].matcher.model);
+    let mut held = walked.clone();
+    for id in ["model-b", "model-c", "model-d", "model-e"] {
+        let mut other = held.bindings[0].clone();
+        id.clone_into(&mut other.matcher.model);
+        held.bindings.push(other);
+    }
+    for (what, document) in [("walked", walked), ("held in a table", held)] {
+        let engine = engine_of(&document);
+        assert!(!engine.matches_requests(), "{what}");
+        assert_eq!(engine.takers_of(MODEL, Phase::Single), None, "{what}");
+    }
+}
+
 /// `document`, of two bindings, with each thing a binding asks of a
 /// request beside its match, on either binding: a shadow, a canary, a
 /// label, and an admission that is on, of a load limit and of a rate limit.

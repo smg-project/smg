@@ -33,6 +33,73 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AloneProfile(pub(crate) u16);
 
+/// The bindings that a model's single requests can take under a document
+/// that states a request field, as a host's list of that model's workers
+/// keeps them ([`Engine::takers_of`]), in the document's order. A plain
+/// request of that model is found its profile among them by its prompt's
+/// size and its priority band ([`Self::found`]): no binding of another
+/// model is read, no name is compared, and the engine is asked nothing.
+#[cfg(feature = "in-process")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ModelTakers {
+    /// The bindings, in the document's order.
+    takers: Box<[ModelTaker]>,
+    /// The place a lent word states where none of them takes a request:
+    /// the one past the document's last binding.
+    past: usize,
+}
+
+/// One binding of [`ModelTakers`].
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModelTaker {
+    /// The closed range of the prompt sizes the binding takes: every size
+    /// where it asks none.
+    sizes: (u32, u32),
+    /// The closed range of the priority bands the binding takes: every
+    /// band where it asks none.
+    bands: (i32, i32),
+    /// The binding's place in the document's order.
+    at: u32,
+    /// The profile an ask ahead of a making runs under the binding, where
+    /// it names one for the phase.
+    profile: Option<AloneProfile>,
+}
+
+#[cfg(feature = "in-process")]
+impl ModelTakers {
+    /// What [`Engine::drawn_profile_of`] answers for `facts`, a request of
+    /// the model these bindings were found for: the profile of the first
+    /// of them that takes the request's size and band, and the place to
+    /// lend the decision behind the ask. No binding of another model
+    /// takes the request, so the first of these that holds is the first
+    /// of the document's that does: the lookup's own answer. Where none
+    /// holds, the place past the last binding is lent, as the lookup's
+    /// miss lends it.
+    ///
+    /// Read inside its caller: a walk of a few ranges that calls nothing.
+    #[inline(always)]
+    pub(crate) fn found(
+        &self,
+        facts: &super::super::view::RequestFacts<'_>,
+    ) -> (Option<AloneProfile>, Option<usize>) {
+        let (size, band) = (facts.prompt_size(), facts.priority);
+        for taker in &*self.takers {
+            let ((least, most), (lowest, highest)) = (taker.sizes, taker.bands);
+            if least <= size && size <= most && lowest <= band && band <= highest {
+                return (taker.profile, Some(taker.at as usize));
+            }
+        }
+        (None, Some(self.past))
+    }
+
+    /// The places of the bindings, in the document's order.
+    #[cfg(test)]
+    pub(crate) fn places(&self) -> Vec<u32> {
+        self.takers.iter().map(|taker| taker.at).collect()
+    }
+}
+
 /// What a document holds for one place a caller builds a policy for: a
 /// model and a phase ([`Engine::place_for`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -914,11 +981,48 @@ impl Engine {
         facts: &super::super::view::RequestFacts<'_>,
     ) -> (Option<AloneProfile>, Option<usize>) {
         let (entry, lent) = self.lend_of(facts, facts.phase);
-        let index = entry.and_then(|entry| profile_index(&entry.binding, facts.phase));
+        (self.drawn_under(entry, facts.phase), lent)
+    }
+
+    /// The profile an ask ahead of a making runs under `entry`, the
+    /// binding its request's facts found, at `phase`: the one statement of
+    /// it, for the lookup of every binding ([`Self::drawn_profile_of`])
+    /// and for the bindings a list keeps ([`Self::takers_of`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn drawn_under(&self, entry: Option<&super::Entry>, phase: Phase) -> Option<AloneProfile> {
+        let index = entry.and_then(|entry| profile_index(&entry.binding, phase));
         // The handle names a profile of this document, as a decision's
         // lookup answers one.
         let held = |index: &u16| self.profiles.get(usize::from(*index)).is_some();
-        (index.filter(held).map(AloneProfile), lent)
+        index.filter(held).map(AloneProfile)
+    }
+
+    /// The bindings a request of `model` can take at `phase` under a
+    /// document that states a request field, as a host's list of that
+    /// model's workers keeps them ([`ModelTakers`]): each with its place, the
+    /// sizes and the bands it takes, and the profile an ask ahead of a
+    /// making runs under it ([`Self::drawn_under`]). `None` under every
+    /// other document, and where one of those bindings asks more of a
+    /// request than its size and its band (`Engine::takers_at`): the
+    /// lookup of every binding then answers each request
+    /// ([`Self::drawn_profile_of`]).
+    ///
+    /// A list asks it once, at its first single request, and keeps the
+    /// answer beside its word of that model.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn takers_of(&self, model: &str, phase: Phase) -> Option<ModelTakers> {
+        let kept = |at, entry: &super::Entry, sizes, bands| ModelTaker {
+            sizes,
+            bands,
+            at,
+            profile: self.drawn_under(Some(entry), phase),
+        };
+        let (takers, past) = self.takers_at(model, phase, kept)?;
+        Some(ModelTakers {
+            takers: takers.into(),
+            past,
+        })
     }
 
     /// Whether one pick decides every single place a binding of the
