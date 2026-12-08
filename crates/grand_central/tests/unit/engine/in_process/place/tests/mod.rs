@@ -12,6 +12,7 @@ mod followed_pin;
 mod issued;
 mod kept_names;
 mod key_first;
+mod key_read;
 mod lent_ring;
 mod lent_ring_canary;
 mod lent_ring_shadows;

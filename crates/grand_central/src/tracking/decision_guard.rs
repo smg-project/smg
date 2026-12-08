@@ -85,7 +85,7 @@ use std::{
 #[cfg(feature = "follower")]
 use crate::engine::decision::LimitAmount;
 #[cfg(feature = "in-process")]
-use crate::engine::view::Session;
+use crate::{engine::view::Session, tracking::placement::KeyReads};
 use crate::{
     engine::{
         decision::{Decision, Target},
@@ -257,6 +257,12 @@ pub struct DecisionGuard<D: Deref<Target: DecisionEngine>> {
     /// ([`Self::set_takes_end`]). `false` where no call stated it.
     #[cfg(feature = "in-process")]
     takes_end: bool,
+    /// What the decision's placement states of its request's routing key,
+    /// both sides in one byte, as the call that placed the request
+    /// stated it ([`Self::set_key_read`]). Nothing where no call stated
+    /// it.
+    #[cfg(feature = "in-process")]
+    key_read: KeyReads,
     /// The three sizes the decode side's words state: the lease's own, and
     /// a decode call's from the call that picks the side. Nothing reads a
     /// single's.
@@ -381,6 +387,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             later,
             #[cfg(feature = "in-process")]
             takes_end: false,
+            #[cfg(feature = "in-process")]
+            key_read: KeyReads::NONE,
             stated,
             target,
             owed,
@@ -747,6 +755,25 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             Owed::Later { held_blocks, .. } => held_blocks,
             _ => 0,
         }
+    }
+
+    /// States what the decision's placement states of its request's
+    /// routing key, a side. The call that places a request states it
+    /// where its walk makes the placement, and the placement reads it
+    /// ([`Self::key_read`]).
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn set_key_read(&mut self, read: KeyReads) {
+        self.key_read = read;
+    }
+
+    /// What the decision's placement states of its request's routing key,
+    /// a side ([`Self::set_key_read`]): nothing where no call stated it.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn key_read(&self) -> KeyReads {
+        self.key_read
     }
 
     /// The engine of this process the handle decides by. `None` for a

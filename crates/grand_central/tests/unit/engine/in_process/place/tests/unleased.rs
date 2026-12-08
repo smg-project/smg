@@ -572,6 +572,65 @@ fn a_placement_answers_its_host_alike_under_a_lease_and_under_none() {
     );
 }
 
+/// What a placement that owes its send under no lease states of its
+/// request's routing key ([`Placement::key_read`]): none. The word stands
+/// with a placement's lease, and no lease stands here. None was read
+/// either: a document that states a sessions rule takes a dispatch and a
+/// release of its own, so a count of sends is not all that takes a word
+/// of a lease there. The same picker under the sticky override leases the
+/// same request, and its placement states its key's source.
+#[test]
+fn a_placement_that_owes_its_send_under_no_lease_states_no_key() {
+    use crate::{
+        document::{PolicySettings, RoutingSettings},
+        tracking::KeyRead,
+    };
+    let engine = stock();
+    assert!(engine.standing_spec().engine().owes_sends_alone());
+    assert!(
+        bare_lease(engine).is_none(),
+        "the bare decision is issued no lease"
+    );
+    let members = PublishedList::new(pool(4));
+    let headers = [(MANUAL_SESSION_HEADER, "talk-1")];
+    let request = PlaceRequest {
+        headers: &headers,
+        request_id: Some("request-1"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let placement = engine.place(&request).expect("a placement");
+    assert!(placement.owes_events(), "it owes its send");
+    assert_eq!(placement.key_read(), key_read::NO_KEY, "no lease, no word");
+    assert_eq!(placement.kept().key_read(), key_read::NO_KEY, "nor kept");
+
+    // The same picker under the sticky override: its rule takes a dispatch
+    // and a release, so the document owes no send alone and the bare
+    // decision is leased.
+    let mut settings = RoutingSettings {
+        policy: PolicySettings::of_label("power_of_two").expect("a policy"),
+        ..RoutingSettings::default()
+    };
+    settings.routing_key_override.enabled = true;
+    let document = settings.policy_document();
+    let mut document = document.expect("the settings' document under the override");
+    document.generation = 1;
+    let ruled = hosted(engine_of(&document));
+    assert!(!ruled.standing_spec().engine().owes_sends_alone());
+    assert!(
+        bare_lease(ruled).is_some(),
+        "a sessions rule takes a word of the lease"
+    );
+    let placement = ruled.place(&request).expect("a placement");
+    assert_eq!(placement.key_read(), [KeyRead::HEADER, KeyRead::NONE]);
+    let plain = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let placement = ruled.place(&plain).expect("a placement");
+    assert_eq!(
+        placement.key_read(),
+        key_read::NO_KEY,
+        "no key, under the rule"
+    );
+}
+
 /// A single request the placing call makes is issued as its bare decision
 /// is. Under a document where a count of sends is all that takes a word of
 /// a lease, it holds no lease and takes no id of the engine's counter. The
@@ -761,7 +820,16 @@ fn a_send_said_past_a_leases_deadline_is_counted_under_a_lease_and_under_none() 
         };
         let sides = |target: &Target| Ok((Arc::clone(&list[target.position as usize]), None));
         let mut missed = Vec::new();
-        let walked = walk(loaded, &decided, later, ago, &mut missed, owes, sides);
+        let walked = walk(
+            loaded,
+            &decided,
+            later,
+            ago,
+            &mut missed,
+            owes,
+            |_| (),
+            sides,
+        );
         let mut placement = walked.expect("a pick").expect("a target");
         let now = || engine.clock.micros(Instant::now());
         let before = now();

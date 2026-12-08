@@ -22,7 +22,7 @@ use smg_worker::{identity::basic::Worker, runtime::RoutingState};
 
 use super::{
     admitted, asked_on, asks_on, decide, hold_ahead, hold_to_rule, named, picked, raise, sendable,
-    walk, worker_picked,
+    states_key_read, walk, worker_picked,
 };
 use crate::{
     document::{spec::AppliedSpec, DerivedKey},
@@ -1373,6 +1373,12 @@ where
             Ok(placement)
         }
         None => {
+            // The word on the request's key is stated where the walk makes
+            // the placement's guard, off the maker's own cell
+            // ([`states_key_read`]). The cell is borrowed here, ahead of
+            // the call's list of misses: the maker borrows that list.
+            let from = &made.key_from;
+            let states = |held: &mut _| states_key_read(engine, request, held, from);
             // The pass writes its decision ahead of every answer but a
             // place. The walk reads it in this room: taken out of it, the
             // decision was copied once more on every road. The walk makes
@@ -1401,26 +1407,35 @@ where
                 }
             };
             let missed = &mut call.missed;
-            let taken = walk(engine, decided, *later, now, missed, owes, |target| {
-                let worker = at(target.position);
-                // The lookup's answer stands for a target it asked, and a
-                // noted pick's own read for its worker.
-                let sendable = sent.answer(target.position).unwrap_or_else(|| {
-                    worker.is_some_and(|worker| {
-                        // A request with no rule is sent to a worker that
-                        // is ready.
-                        if RULE {
-                            sendable(request, worker.as_ref())
-                        } else {
-                            ready(worker.as_ref())
-                        }
-                    })
-                });
-                match worker {
-                    Some(worker) if sendable => Ok((Arc::clone(worker), None)),
-                    _ => Err([Some(target.id), None]),
-                }
-            });
+            let taken = walk(
+                engine,
+                decided,
+                *later,
+                now,
+                missed,
+                owes,
+                states,
+                |target| {
+                    let worker = at(target.position);
+                    // The lookup's answer stands for a target it asked, and
+                    // a noted pick's own read for its worker.
+                    let sendable = sent.answer(target.position).unwrap_or_else(|| {
+                        worker.is_some_and(|worker| {
+                            // A request with no rule is sent to a worker that
+                            // is ready.
+                            if RULE {
+                                sendable(request, worker.as_ref())
+                            } else {
+                                ready(worker.as_ref())
+                            }
+                        })
+                    });
+                    match worker {
+                        Some(worker) if sendable => Ok((Arc::clone(worker), None)),
+                        _ => Err([Some(target.id), None]),
+                    }
+                },
+            );
             // One match takes the placement out of the walk's answer. A
             // `?` ahead of a `let else` takes it out in two steps, and a
             // build copies it at each.
