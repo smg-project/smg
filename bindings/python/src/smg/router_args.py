@@ -316,6 +316,7 @@ _ACCESS_LOG_FIELD_NAMES = (
     "request_bytes",
     "response_bytes",
     "worker",
+    "would_refuse",
 )
 
 

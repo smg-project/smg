@@ -837,11 +837,18 @@ pub enum AccessLogField {
     ResponseBytes,
     /// The worker the request was routed to.
     Worker,
+    /// The budget that a rate limit of the policy spec under `count-only`
+    /// had no room for, by the name of the limit's field
+    /// (`requests_per_minute`, `tokens_per_minute` and the three of one
+    /// kind of tokens). Such a limit refuses nothing: the request goes on,
+    /// and its record names the first such budget. Written for no other
+    /// request, and for none that Grand Central does not place.
+    WouldRefuse,
 }
 
 impl AccessLogField {
     /// Every field, in the order the configuration documents them.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ClientAddr,
         Self::ForwardedFor,
         Self::UserAgent,
@@ -850,6 +857,7 @@ impl AccessLogField {
         Self::RequestBytes,
         Self::ResponseBytes,
         Self::Worker,
+        Self::WouldRefuse,
     ];
 
     /// The field's name: its key in the record and its spelling in the
@@ -865,6 +873,7 @@ impl AccessLogField {
             Self::RequestBytes => "request_bytes",
             Self::ResponseBytes => "response_bytes",
             Self::Worker => "worker",
+            Self::WouldRefuse => "would_refuse",
         }
     }
 

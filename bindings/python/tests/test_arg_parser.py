@@ -1748,6 +1748,8 @@ class TestParseRouterArgs:
             "client_addr",
             "worker",
         ]
+        args = ["--access-log-fields", "would_refuse"]
+        assert parse_router_args(args).access_log_fields == ["would_refuse"]
         assert parse_router_args([]).access_log_fields == []
         for unknown in (["peer"], ["client_addr,peer"]):
             with pytest.raises(SystemExit):

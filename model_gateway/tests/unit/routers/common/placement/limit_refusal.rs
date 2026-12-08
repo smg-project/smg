@@ -5,8 +5,9 @@
 //! it. The cases behind them run an engine under a limit of a spec. They
 //! read what a pair that waits for a prefill's slot is charged, what a
 //! request over a limit in `enforce` is answered (the limit's 429, whose
-//! message says the amount that had no room), and where a limit leaves a
-//! plain request to one pick.
+//! message says the amount that had no room), where a limit leaves a
+//! plain request to one pick, and what the access-log record says of a
+//! request that a limit under `count-only` had no room for.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -18,12 +19,19 @@ use smg_grand_central::{
 
 use super::{
     hold::limited_spec,
-    tests::{engine_on, one_pair, pairs_of, pd_registry, MODEL},
+    tests::{engine_on, one_pair, pairs_of, pd_registry, supplied_with, MODEL},
     *,
 };
 use crate::{
-    config::types::PolicyConfig,
-    middleware::test_support::json_of,
+    config::{
+        types::{AccessLogField, PolicyConfig},
+        RouterConfig,
+    },
+    middleware::{logging::RequestSpan, test_support::json_of, AccessLogFields},
+    observability::{
+        log_format::{JsonLine, SpanFields},
+        logging::test_support::{test_subscriber, Capture},
+    },
     routers::common::{
         prefill_admission::{acquire_prefill, PrefillAdmission},
         retry::is_retryable_response,
@@ -757,4 +765,130 @@ async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
         "the seconds until the limit has room"
     );
     assert_eq!(counted_as(&policies, "refused"), [2, 1]);
+}
+
+/// What the access-log record of one request says of `would_refuse`, under
+/// a gateway whose access log selects `fields`. The request's span is made
+/// as that gateway's access-log layer makes it ([`RequestSpan`]), `placed`
+/// places the request under it, and the record is a line written under the
+/// span behind the placement, in the gateway's JSON format.
+fn would_refuse_of(fields: AccessLogFields, placed: impl FnOnce()) -> Option<String> {
+    use tower_http::trace::MakeSpan as _;
+
+    let capture = Capture::default();
+    let lines = tracing_subscriber::fmt::layer()
+        .with_writer(capture.clone())
+        .fmt_fields(SpanFields)
+        .event_format(JsonLine::new());
+    let subscriber = test_subscriber(lines);
+    let span = RequestSpan(fields).make_span(&http::Request::new(()));
+    span.in_scope(placed);
+    span.in_scope(|| tracing::info!("the request's record"));
+    drop(subscriber);
+    let text = capture.text();
+    let record = text.lines().last().expect("the request's record");
+    let record: serde_json::Value = serde_json::from_str(record).expect("a JSON line");
+    record["span"]["would_refuse"].as_str().map(str::to_owned)
+}
+
+/// A gateway as [`single_under`] makes one, or as [`pair_under`] where
+/// `pair`, whose engine runs the stock document under `limits` and under a
+/// sessions rule that issues session ids, as the gateway's own check takes
+/// the spec. A request's maker then places each request in its arm that
+/// lends the value of an issued id.
+fn issuing_under(limits: serde_json::Value, pair: bool) -> (WorkerRegistry, PolicyRegistry) {
+    let (registry, document) = if pair {
+        let document = PolicySpec::pair_presets("round_robin", "round_robin");
+        (one_pair(), document)
+    } else {
+        let registry = pd_registry(&[("http://w:1", WorkerType::Regular, None)]);
+        (registry, PolicySpec::preset("round_robin"))
+    };
+    let mut document = limited_spec(document.expect("a stock document"), limits);
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::json!({ "sticky_header": "x-talk", "issue_session_id": true });
+    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let policies = supplied_with(&document, pair);
+    let settings = RouterConfig::default();
+    let spec = settings.hosted_policy(&document, &settings.stage_table(None));
+    engine_on(&policies, spec.expect("the gateway's check takes the word"));
+    (registry, policies)
+}
+
+/// A request that a rate limit under `count-only` had no room for is
+/// placed, and its access-log record names the budget where the gateway's
+/// access log selects `would_refuse`: `requests_per_minute`, the name of
+/// the limit's field. The engine writes the amount in the cell the
+/// request's maker lends, and the maker hands its name to the span that is
+/// current, the request's own. One request a minute passes. So the first
+/// request's record says nothing and the second one's names the budget.
+/// Under a gateway that selects every other field the record of a third
+/// says nothing: its span declares no such field.
+///
+/// The request is a pair where `pair`, and a single request otherwise. Its
+/// maker places it in one of two arms: the one that lends the value of an
+/// issued session id where `issues` ([`issuing_under`]), and the plain one
+/// otherwise. A span opened around a placement fails each case: the maker
+/// would write on that span, and the request's record would say nothing.
+fn names_the_budget(issues: bool, pair: bool) {
+    let limits = serde_json::json!([{ "by": "admission", "requests_per_minute": 1 }]);
+    let (registry, policies) = match (issues, pair) {
+        (true, _) => issuing_under(limits, pair),
+        (false, true) => pair_under(limits),
+        (false, false) => single_under(limits),
+    };
+    let pairs = pair.then(|| pairs_of(&registry, &policies));
+    let placed = || {
+        let (inputs, stated) = (PlacementInputs::default(), Stated::nothing);
+        let placed = match &pairs {
+            Some(pairs) => select_pair(
+                &registry, &policies, MODEL, pairs, None, None, inputs, stated, None,
+            )
+            .is_ok(),
+            None => {
+                let pool = RoutingPool::GrpcPipelineRegular;
+                select_single(&registry, &policies, MODEL, pool, None, inputs, stated).is_ok()
+            }
+        };
+        assert!(placed, "a limit that counts refuses nothing");
+    };
+    let every = AccessLogFields::all();
+    let others: Vec<AccessLogField> = AccessLogField::ALL
+        .into_iter()
+        .filter(|field| *field != AccessLogField::WouldRefuse)
+        .collect();
+    let others = AccessLogFields::from_fields(&others);
+    assert_eq!(would_refuse_of(every, &placed), None, "room for one");
+    let named = would_refuse_of(every, &placed);
+    assert_eq!(named.as_deref(), Some("requests_per_minute"));
+    assert_eq!(would_refuse_of(others, &placed), None, "not selected");
+    assert_eq!(counted(&policies), [1, 2]);
+}
+
+/// A single request names the budget in its record, placed in its maker's
+/// plain arm ([`names_the_budget`]).
+#[test]
+fn a_single_request_a_count_only_limit_had_no_room_for_names_the_budget() {
+    names_the_budget(false, false);
+}
+
+/// A single request names it where its maker lends the value of an issued
+/// session id ([`names_the_budget`]).
+#[test]
+fn a_single_request_lent_an_issued_id_names_the_budget() {
+    names_the_budget(true, false);
+}
+
+/// A pair names the budget in its record, placed in its maker's plain arm
+/// ([`names_the_budget`]).
+#[test]
+fn a_pair_a_count_only_limit_had_no_room_for_names_the_budget() {
+    names_the_budget(false, true);
+}
+
+/// A pair names it where its maker lends the value of an issued session id
+/// ([`names_the_budget`]).
+#[test]
+fn a_pair_lent_an_issued_id_names_the_budget() {
+    names_the_budget(true, true);
 }

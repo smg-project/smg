@@ -45,6 +45,9 @@ const PEER: &str = "198.51.100.7:51514";
 const FORWARDED: &str = "203.0.113.9, 198.51.100.2";
 const AGENT: &str = "test-client/1.0";
 const FRAME: &[u8] = b"data: x\n\n";
+/// The budget that the unary route's placement says a limit under
+/// `count-only` had no room for: the name of the limit's field.
+const BUDGET: &str = "requests_per_minute";
 
 /// The lines a subscriber wrote.
 #[derive(Clone, Default)]
@@ -103,7 +106,9 @@ fn routed(mut response: Response) -> Response {
 /// `/v1/chat/completions` answers [`REPLY`]; `/v1/stream` answers
 /// `stream` as an SSE body; both read the request body and name the
 /// worker. The serving path's auth and tenant layers sit inside the
-/// access log, as they do in the gateway.
+/// access log, as they do in the gateway. The unary route says what a
+/// placement says of a request that a limit under `count-only` had no room
+/// for ([`would_refuse`]): [`BUDGET`], in every app.
 fn app(fields: AccessLogFields, stream: Option<Body>) -> Router {
     let config = RouterConfig::new(
         RoutingMode::Regular {
@@ -119,6 +124,7 @@ fn app(fields: AccessLogFields, stream: Option<Body>) -> Router {
             "/v1/chat/completions",
             post(|body: Bytes| async move {
                 assert_eq!(body.len(), PAYLOAD.len());
+                would_refuse(BUDGET);
                 routed((StatusCode::OK, REPLY).into_response())
             }),
         )
@@ -306,6 +312,7 @@ async fn every_selected_field_is_on_the_finish_line_under_the_json_format() {
     assert_eq!(span["request_bytes"], PAYLOAD.len());
     assert_eq!(span["response_bytes"], REPLY.len());
     assert_eq!(span["worker"], WORKER);
+    assert_eq!(span["would_refuse"], BUDGET);
     let mut expected: Vec<&str> = DEFAULT_FINISH_KEYS.to_vec();
     expected.extend(AccessLogField::ALL.iter().map(|field| field.as_str()));
     expected.sort_unstable();
@@ -567,6 +574,7 @@ async fn the_text_format_carries_the_selected_fields_only() {
             format!("request_bytes={}", PAYLOAD.len()),
             format!("response_bytes={}", REPLY.len()),
             format!("worker=\"{WORKER}\""),
+            format!("would_refuse=\"{BUDGET}\""),
         ] {
             assert_eq!(
                 finish.contains(&needle),
@@ -574,6 +582,43 @@ async fn the_text_format_carries_the_selected_fields_only() {
                 "{needle} selected={selected}: {finish}"
             );
         }
+    }
+}
+
+/// The budget that a limit under `count-only` lacked is written where the
+/// record selects `would_refuse`, and nowhere else. The unary route says
+/// one for every request ([`app`]). A gateway that selects every other
+/// field writes none of it, and its finish line keeps the keys of those
+/// fields. One that selects the field alone writes it beside the keys the
+/// line has always had.
+#[tokio::test]
+async fn the_budget_a_count_only_limit_lacked_is_written_where_it_is_selected_alone() {
+    let others: Vec<AccessLogField> = AccessLogField::ALL
+        .into_iter()
+        .filter(|field| *field != AccessLogField::WouldRefuse)
+        .collect();
+    let alone = [AccessLogField::WouldRefuse];
+    for (selected, written) in [(&others[..], false), (&alone[..], true)] {
+        let capture = Capture::default();
+        let _subscriber = test_subscriber(json_subscriber(&capture));
+        let response = app(AccessLogFields::from_fields(selected), None)
+            .oneshot(request("/v1/chat/completions"))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.into_body().collect().await.expect("body");
+
+        let lines = access_lines(&capture);
+        let (message, span) = lines.last().expect("the finish line");
+        assert_eq!(message, "finished processing request");
+        let mut expected: Vec<&str> = DEFAULT_FINISH_KEYS.to_vec();
+        expected.extend(selected.iter().map(|field| field.as_str()));
+        expected.sort_unstable();
+        assert_eq!(keys(span), expected, "written = {written}");
+        assert_eq!(
+            span.get("would_refuse").and_then(Value::as_str),
+            written.then_some(BUDGET)
+        );
     }
 }
 

@@ -1320,8 +1320,8 @@ struct ServingArgs {
 
     /// Optional fields of the access-log record, comma-separated:
     /// client_addr, forwarded_for, user_agent, tenant, key_id,
-    /// request_bytes, response_bytes, worker (default: none, the record
-    /// keeps the fields it has always had)
+    /// request_bytes, response_bytes, worker, would_refuse (default: none,
+    /// the record keeps the fields it has always had)
     #[arg(long, value_delimiter = ',', value_parser = parse_access_log_field, help_heading = "Logging")]
     access_log_fields: Vec<AccessLogField>,
 

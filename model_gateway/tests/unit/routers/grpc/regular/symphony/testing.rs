@@ -456,7 +456,7 @@ pub(super) fn request_span() -> tracing::Span {
     use tower_http::trace::MakeSpan as _;
 
     use crate::middleware::logging::RequestSpan;
-    let mut make = RequestSpan;
+    let mut make = RequestSpan(Default::default());
     make.make_span(&http::Request::new(()))
 }
 

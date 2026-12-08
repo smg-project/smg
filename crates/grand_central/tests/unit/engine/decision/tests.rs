@@ -214,6 +214,32 @@ fn the_amount_of_a_limits_refusal_costs_the_refusal_no_byte() {
     }
 }
 
+/// An amount's name is the field a document spells its budget by: the word
+/// a series labels it by and `_per_minute`. A limit that states that field
+/// alone states the amount alone, at the amount's place in the limit's own
+/// list, under that name.
+#[test]
+fn an_amounts_name_is_the_field_a_document_spells_its_budget_by() {
+    let order = [
+        LimitAmount::Requests,
+        LimitAmount::Tokens,
+        LimitAmount::OutputTokens,
+        LimitAmount::UncachedTokens,
+        LimitAmount::CachedTokens,
+    ];
+    for (place, amount) in order.into_iter().enumerate() {
+        let name = amount.name();
+        assert_eq!(name, format!("{}_per_minute", amount.as_str()));
+        let text = serde_json::json!({ name: 7 });
+        let limit: crate::document::AdmissionRateLimit =
+            serde_json::from_value(text).expect("a limit of one amount");
+        let mut stated = [None; 5];
+        stated[place] = Some(7);
+        assert_eq!(limit.amounts().map(|(_, amount)| amount), stated);
+        assert_eq!(limit.amounts()[place].0, name);
+    }
+}
+
 /// The overlap costs the pick no byte: it shares the eight bytes the
 /// targets' count stood alone in, a pick nothing is stated of reads
 /// none, and a list led anew or cleared says nothing of a first target.

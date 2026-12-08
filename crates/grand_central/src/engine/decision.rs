@@ -457,6 +457,19 @@ impl LimitAmount {
             Self::CachedTokens => "cached_tokens",
         }
     }
+
+    /// The amount's name, as a document spells the limit's field: the word
+    /// of [`Self::as_str`] and `_per_minute`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Requests => "requests_per_minute",
+            Self::Tokens => "tokens_per_minute",
+            Self::OutputTokens => "output_tokens_per_minute",
+            Self::UncachedTokens => "uncached_tokens_per_minute",
+            Self::CachedTokens => "cached_tokens_per_minute",
+        }
+    }
 }
 
 /// How many candidates the filters left, where the decision counted them. A

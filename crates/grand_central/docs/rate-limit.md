@@ -65,7 +65,7 @@ No flag is new.
 | 27 | A changed request to a worker: where an admission that a binding names limits tokens, the gateway asks every chat or completions stream over HTTP for its usage frame. | Yes. The gateway keeps the frame from a client that did not ask for it: decision 35. |
 | 28 | The refusal names the amount with no room: a read of the crate beside its typed refusal, a field of the wire's shed, and a word of the gateway's message. | Yes. |
 | 29 | One series of tokens by kind, and one label on the first series: the amount that refused. | As [listed](#count-only-and-what-an-operator-sees). |
-| 38 | A count-only limit that had no room names its amount to the request's host: a cell lent on the request, and a field of the wire's decision. | Yes. |
+| 38 | A count-only limit that had no room names its amount to the request's host: a cell lent on the request, and a field of the wire's decision. An SMG gateway writes it in its access log, as the field `would_refuse`. | Yes. |
 | 39 | One word in a limit: `burst_s`, the seconds of each amount that its counter holds. | Yes: 1 to 60, and 60 where left out. Seconds serve every amount and follow `share`; a burst stated as a count would suit one amount alone. |
 | 40 | A request that asks more than its counter's bucket and no more than the amount that the limit states: room on a full counter, and a debt for the rest. | Yes. One that asks more than the stated amount is still refused, with the hint zero. |
 
@@ -737,8 +737,14 @@ The table stays for the decisions that cite it, and the rows under it are the de
   A request that a rate limit refuses writes no such cell: its refusal names its amount.
   A load limit under `count-only` writes none, and neither a decision record nor a plugin's lifecycle decision states the amount.
 
-- **An SMG gateway lends no such cell yet.**
-  Its own logs still name no request that a count-only limit had no room for.
+- **An SMG gateway writes the amount in its access log**, where `--access-log-fields` lists `would_refuse`.
+  The record of such a request carries `would_refuse` with the name of the limit's field, as `requests_per_minute`.
+  `LimitAmount::name` says that name.
+  A record that does not select the field carries none, and no other log line names the request.
+
+- **The gateway lends the cell on each request that Grand Central places**, in its own process and under a controller.
+  A request that it places in a task of its own writes nothing, as no request's record is current there.
+  Such are a streamed Responses request that calls tools, and a background response.
 
 ## What can go wrong
 

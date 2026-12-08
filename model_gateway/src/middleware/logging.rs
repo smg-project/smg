@@ -82,7 +82,9 @@ pub struct ReportedRefusal;
 /// selected them: none by default. Every request span declares the fields
 /// (a field never recorded is never written, so a line keeps the fields it
 /// has always had) and the layer records a field only when it is selected,
-/// so an unselected field costs a request nothing.
+/// so an unselected field costs a request nothing. One field no layer
+/// records, `would_refuse`: its span declares it where it is selected alone
+/// ([`RequestSpan`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AccessLogFields(u16);
 
@@ -300,8 +302,28 @@ fn is_probe_path(path: &str) -> bool {
 /// routes page on it the same way), so the access log gives it up: a
 /// trade-off, not permission to route on query parameters, and not a
 /// field to widen back to the URI.
+///
+/// The maker holds the fields its gateway's access log selects. One field
+/// is declared where it is selected alone, `would_refuse`: a placement
+/// records it on the span that is current, with no selection at hand
+/// ([`would_refuse`]), and a span that does not declare a field takes no
+/// record of it.
 #[derive(Clone, Debug)]
-pub struct RequestSpan;
+pub struct RequestSpan(pub AccessLogFields);
+
+/// The span of the site `$site`, which is one of two: where `$selected`
+/// holds, the site that declares `$field` behind the fields of `$site`. A
+/// span's fields are those of its macro site, so each set of fields has a
+/// site of its own.
+macro_rules! declaring {
+    ($selected:expr, $field:ident, $($site:tt)*) => {
+        if $selected {
+            info_span!($($site)* $field = Empty)
+        } else {
+            info_span!($($site)*)
+        }
+    };
+}
 
 impl<B> MakeSpan<B> for RequestSpan {
     fn make_span(&mut self, request: &Request<B>) -> Span {
@@ -311,7 +333,8 @@ impl<B> MakeSpan<B> for RequestSpan {
 
         // Don't try to extract request ID here - it won't be available yet
         // The RequestIdLayer runs after TraceLayer creates the span
-        let span = info_span!(
+        let span = declaring!(
+            self.0.contains(AccessLogField::WouldRefuse), would_refuse,
             target: "smg::otel-trace",
             "http_request",
             method = %request.method(),
@@ -344,7 +367,7 @@ impl<B> MakeSpan<B> for RequestSpan {
             symphony.bytes = Empty,
             symphony.malformed_bytes = Empty,
             symphony.finish = Empty,
-            module = "smg"
+            module = "smg",
         );
 
         // 0.33 returns a Result; a missing/empty parent context is not actionable here.
@@ -352,6 +375,18 @@ impl<B> MakeSpan<B> for RequestSpan {
         record_trace_id(&span);
         span
     }
+}
+
+/// Writes `amount` on the request's span as its `would_refuse`: the budget
+/// that a rate limit under `count-only` had no room for, by the name of
+/// the limit's field. The span is the one that is current where the
+/// request's placement ran. A span that does not declare the field takes
+/// nothing, so the word is written where the field is selected alone
+/// ([`RequestSpan`]). A placement that runs under another span, or in a
+/// task of its own with no span of a request, writes none.
+#[cold]
+pub(crate) fn would_refuse(amount: &str) {
+    Span::current().record("would_refuse", amount);
 }
 
 /// Record the span's W3C trace id as a span field, so every log line written
@@ -575,7 +610,7 @@ where
     }
 
     fn call(&mut self, mut request: Request) -> Self::Future {
-        let span = RequestSpan.make_span(&request);
+        let span = RequestSpan(self.fields).make_span(&request);
         // The latency's origin: the edge's entry stamp when the metrics layer
         // runs this request inside its scope (see `request_start`), a read
         // of this layer's own otherwise.

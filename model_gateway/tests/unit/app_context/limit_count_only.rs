@@ -1,12 +1,29 @@
 //! A rate limit that a controller counts under `count-only` refuses no
 //! request of the regular HTTP router: a limit by admission, and one by
 //! tenant. The controller counts what the limit would refuse, and each
-//! request is answered.
+//! request is answered. The access-log record of a request behind the
+//! budget names that budget, where the gateway's access log selects
+//! `would_refuse`.
+
+use tower_http::trace::MakeSpan as _;
+use tracing::Instrument as _;
+use tracing_subscriber::{filter::filter_fn, Layer as _};
 
 use super::*;
+use crate::{
+    middleware::{logging::RequestSpan, AccessLogFields},
+    observability::{
+        log_format::{JsonLine, SpanFields},
+        logging::test_support::{test_subscriber, Capture},
+    },
+};
 
 /// The requests a minute that the cases' limit takes.
 const BUDGET: u32 = 3;
+/// The line a case writes under a request's span behind its answer: the
+/// request's access-log record, as these cases read it
+/// ([`would_refuse_of_each`]).
+const RECORD: &str = "the request's record";
 /// The requests its controller's own answers place in a case: two more
 /// than [`BUDGET`] holds.
 const ANSWERED: u64 = 5;
@@ -32,6 +49,10 @@ fn counting_by(by: &str) -> PolicySpec {
 /// own engine, which runs the same spec. The controller counts each ask
 /// that it decides, in time or late. So its count of the requests it
 /// decided stands between `wanted` and the requests sent.
+///
+/// Each request runs under a span of its own, made as the access-log layer
+/// of a gateway that selects every field makes it ([`RequestSpan`]), and
+/// its record is written under that span behind its answer ([`RECORD`]).
 async fn generated_until_answered(
     router: &Router,
     series: &metrics_exporter_prometheus::PrometheusHandle,
@@ -43,7 +64,10 @@ async fn generated_until_answered(
     let all = async {
         while counted_for_the_controller(series) < goal {
             sent += 1;
-            let status = generate_as(router, caller).await;
+            let request = Request::new(());
+            let span = RequestSpan(AccessLogFields::all()).make_span(&request);
+            let status = generate_as(router, caller).instrument(span.clone()).await;
+            span.in_scope(|| tracing::info!("{RECORD}"));
             assert_eq!(status, StatusCode::OK, "request {sent} is refused");
         }
     };
@@ -53,6 +77,21 @@ async fn generated_until_answered(
         "its controller answers {wanted} requests: {sent} sent"
     );
     sent
+}
+
+/// What the access-log record of each request sent so far says of
+/// `would_refuse`, in the order sent: the lines of `capture` that are a
+/// request's record ([`RECORD`]), each read in the gateway's JSON format
+/// for that field of its span.
+fn would_refuse_of_each(capture: &Capture) -> Vec<Option<String>> {
+    let text = capture.text();
+    let lines = text
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a JSON line"));
+    lines
+        .filter(|line| line["message"] == RECORD)
+        .map(|line| line["span"]["would_refuse"].as_str().map(str::to_owned))
+        .collect()
 }
 
 /// A limit by `by` its controller counts under `count-only` refuses no
@@ -74,7 +113,27 @@ async fn generated_until_answered(
 /// budget is its own. That tenant's requests follow, until the controller's
 /// own answer has placed one: the page tells more under `passed` than
 /// before, and none under `no-tenant`, since each ask stated its tenant.
+///
+/// The access-log record of a request behind the budget names the budget:
+/// `requests_per_minute`, the name of the limit's field
+/// ([`would_refuse_of_each`]). The controller's answer states the amount,
+/// the gateway's placing call writes it in the cell the request lends, and
+/// the request's maker hands its name to the request's span. The first
+/// request found room, at its controller or at the gateway's own engine,
+/// and its record says nothing. One at least of the requests that the
+/// controller's answers placed found none, and its record names the budget.
+/// A span opened around the placement of the regular HTTP router fails the
+/// case: no record would name it.
 async fn counted_and_refused_no_request(by: &str) {
+    let capture = Capture::default();
+    let records = tracing_subscriber::fmt::layer()
+        .with_writer(capture.clone())
+        .fmt_fields(SpanFields)
+        .event_format(JsonLine::new())
+        .with_filter(filter_fn(|read| {
+            read.name() == "http_request" || read.target() == module_path!()
+        }));
+    let _subscriber = test_subscriber(records);
     let spec = counting_by(by);
     let (controller, [address, admin], _file) = controller_limiting(&spec).await;
     let mut readiness = controller.readiness();
@@ -108,6 +167,15 @@ async fn counted_and_refused_no_request(by: &str) {
         assert!(
             (ANSWERED..=sent).contains(&(passed + would)),
             "each request is counted once: {passed} and {would} of {sent} sent"
+        );
+        let named = would_refuse_of_each(&capture);
+        assert_eq!(u64::try_from(named.len()).ok(), Some(sent), "{named:?}");
+        assert_eq!(named[0], None, "the first request found room");
+        let named: Vec<&str> = named.iter().flatten().map(String::as_str).collect();
+        assert!(!named.is_empty(), "a request behind the budget names it");
+        assert!(
+            named.iter().all(|budget| *budget == "requests_per_minute"),
+            "{named:?}"
         );
 
         if by_tenant {

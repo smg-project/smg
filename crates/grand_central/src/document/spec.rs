@@ -34,7 +34,10 @@ use serde::{
 pub(crate) use crate::document::applied::AppliedSpec;
 use crate::{
     document::spec::routing_key::KeySources,
-    engine::view::{Phase, MAX_LOAD_REPORT_AGE_MS},
+    engine::{
+        view::{Phase, MAX_LOAD_REPORT_AGE_MS},
+        LimitAmount,
+    },
     stages::{registry::StageRegistry, scorers::LeastCost},
 };
 
@@ -1871,14 +1874,20 @@ impl AdmissionRateLimit {
     /// the output's, the uncached input's and the cached input's.
     pub(crate) const fn amounts(&self) -> [(&'static str, Option<u32>); 5] {
         [
-            ("requests_per_minute", self.requests_per_minute),
-            ("tokens_per_minute", self.tokens_per_minute),
-            ("output_tokens_per_minute", self.output_tokens_per_minute),
+            (LimitAmount::Requests.name(), self.requests_per_minute),
+            (LimitAmount::Tokens.name(), self.tokens_per_minute),
             (
-                "uncached_tokens_per_minute",
+                LimitAmount::OutputTokens.name(),
+                self.output_tokens_per_minute,
+            ),
+            (
+                LimitAmount::UncachedTokens.name(),
                 self.uncached_tokens_per_minute,
             ),
-            ("cached_tokens_per_minute", self.cached_tokens_per_minute),
+            (
+                LimitAmount::CachedTokens.name(),
+                self.cached_tokens_per_minute,
+            ),
         ]
     }
 

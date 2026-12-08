@@ -969,6 +969,10 @@ fn with_single_request<const REALTIME: bool, R>(
     // The cell the request lends for the amount that a limit's refusal
     // names: the call that places the request reads it off the request.
     let lacking = std::cell::Cell::new(None);
+    // The cell it lends for the amount that a limit under `count-only`
+    // lacked: read behind the call, for the request's access-log record
+    // ([`would_refuse_logged`]).
+    let counted = std::cell::Cell::new(None);
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
@@ -982,6 +986,7 @@ fn with_single_request<const REALTIME: bool, R>(
     }
     request.ring = ring;
     request.refusal_amount_kept = Some(&lacking);
+    request.would_refuse_kept = Some(&counted);
     // The turn the request holds, where its route waited for one.
     request.ticket = inputs.hold.and_then(RequestHold::stated);
     // The value lives in the arm that lends it, and that arm hands it on
@@ -991,9 +996,25 @@ fn with_single_request<const REALTIME: bool, R>(
         let issued = IssuedSession::over(request.headers, own_id);
         request.issued_session = Some(&issued);
         let answer = with(&mut request);
+        would_refuse_logged(&counted);
         return says(answer, &issued);
     }
-    with(&mut request)
+    let answer = with(&mut request);
+    would_refuse_logged(&counted);
+    answer
+}
+
+/// Hands the request's access-log record the amount that a rate limit under
+/// `count-only` lacked, where the request's placing call wrote one in the
+/// cell the request lent: the name of the limit's field
+/// ([`LimitAmount::name`]), on the request's span
+/// ([`would_refuse`](crate::middleware::logging::would_refuse)). A request
+/// that each such limit had room for pays the test of the cell.
+#[inline(always)]
+fn would_refuse_logged(counted: &std::cell::Cell<Option<LimitAmount>>) {
+    if let Some(amount) = counted.get() {
+        crate::middleware::logging::would_refuse(amount.name());
+    }
 }
 
 /// What a call hands its request's maker for `says` where its answer bears
@@ -3570,9 +3591,11 @@ fn with_pair_request<'e, R>(
     tried_ids(decode.workers, inputs.tried, &mut decodes_tried);
     tried.append(&mut decodes_tried);
     let ring;
-    // The cell of a limit's refusal, as a single request lends one
+    // The cell of a limit's refusal, and the one of a limit under
+    // `count-only`, as a single request lends them
     // ([`with_single_request`]).
     let lacking = std::cell::Cell::new(None);
+    let counted = std::cell::Cell::new(None);
     let mut request = match encode {
         None => {
             // A pair alone is decided in its prefill and decode phases.
@@ -3613,6 +3636,7 @@ fn with_pair_request<'e, R>(
     };
     request.ring = ring.lent();
     request.refusal_amount_kept = Some(&lacking);
+    request.would_refuse_kept = Some(&counted);
     request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
@@ -3632,9 +3656,12 @@ fn with_pair_request<'e, R>(
         let issued = IssuedSession::over(request.headers, own);
         request.issued_session = Some(&issued);
         let answer = ask(&mut request);
+        would_refuse_logged(&counted);
         return says(answer, &issued);
     }
-    ask(&mut request)
+    let answer = ask(&mut request);
+    would_refuse_logged(&counted);
+    answer
 }
 
 /// [`select_pair`] where the gateway started Grand Central, out of
