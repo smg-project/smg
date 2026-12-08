@@ -194,6 +194,16 @@ pub(super) fn bounded(seed: u64) -> Request<'static> {
     request
 }
 
+/// [`request`] held to a runtime, as a request pinned to a wire states
+/// it: of each of a pair's lists, only a worker that states the first
+/// runtime's number takes it. The cell's host states two runtimes, so the
+/// demand leaves half of each list out.
+pub(super) fn on_runtime(seed: u64) -> Request<'static> {
+    let mut request = request(seed);
+    request.constraints.demands.runtime = 1;
+    request
+}
+
 /// The same pair's request, stating that its decode is decided again behind
 /// the prefill's dispatch.
 pub(super) fn later(seed: u64) -> Request<'static> {

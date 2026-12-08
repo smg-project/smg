@@ -1136,6 +1136,20 @@ const CELLS: &[Cell] = &[
         request: pair::later,
         ..Cell::PLAIN
     },
+    // The round-robin pair with a request held to a runtime that half the
+    // workers of each list state: the demand narrows both lists. Under
+    // `--entry place_ruled` its rule is asked ahead of the first decision
+    // among the workers that meet the demand, and under
+    // `--entry place_ruled_kept` its cell's word is cut by them. Its
+    // count is what a pair pays where a hard demand leaves a worker out,
+    // and `pair_round_robin_bounded` is the pair no demand of which does.
+    Cell {
+        name: "pair_round_robin_on_runtime",
+        document: || pair::of("round_robin"),
+        behind: states_runtimes,
+        request: pair::on_runtime,
+        ..Cell::PLAIN
+    },
     // The round-robin pair behind a binding that asks a prompt's size for a
     // prefill profile that reads each worker's load. The two bindings
     // differ in whether their pair's rows stand with no read of a worker
