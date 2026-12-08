@@ -1834,6 +1834,8 @@ impl TokenTree {
         self.tenant_token_count.clear();
         self.total_token_count.store(0, Ordering::Relaxed);
         self.hashed.clear();
+        // The cleared map owes nothing.
+        self.sweep_owed.store(false, Ordering::Relaxed);
     }
 
     /// Remove a tenant from every node (including the root), detach nodes
@@ -1987,6 +1989,7 @@ impl TokenTree {
     ) -> bool {
         let initial_total = self.total_token_size();
         if initial_total <= max_size {
+            super::common::pay_owed_sweep(&self.hashed, &self.sweep_owed);
             return false;
         }
         if !keep_going() {

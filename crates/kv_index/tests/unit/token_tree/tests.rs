@@ -3230,6 +3230,56 @@ fn test_eviction_stops_while_it_evicts() {
     );
 }
 
+/// A debt an earlier stop left is paid by the next eviction call even when
+/// that call finds the tree under budget, and a cleared tree owes nothing.
+#[test]
+fn an_under_budget_eviction_pays_only_a_debt() {
+    let tree = TokenTree::new();
+    for t in 0..(3 * CANCEL_CHECK_EVERY) as u32 {
+        tree.insert_tokens(&make_tokens(t * 100_000 + 1, 1), "tenant");
+    }
+    tree.hashed.insert(u64::MAX, Weak::new());
+    let asked = std::cell::Cell::new(0usize);
+    let stop_at_once = || {
+        asked.set(asked.get() + 1);
+        asked.get() < 2
+    };
+    assert!(tree.evict_tenant_by_size_until(0, &stop_at_once));
+    assert!(
+        tree.hashed.contains_key(&u64::MAX),
+        "the stop puts the sweep off"
+    );
+
+    // Under budget: nothing to evict, and the debt is paid all the same.
+    assert!(!tree.evict_tenant_by_size_until(usize::MAX, &|| true));
+    assert!(
+        !tree.hashed.contains_key(&u64::MAX),
+        "the call paid the debt"
+    );
+
+    // No debt: an under-budget call leaves the map alone.
+    tree.hashed.insert(u64::MAX, Weak::new());
+    assert!(!tree.evict_tenant_by_size_until(usize::MAX, &|| true));
+    assert!(tree.hashed.contains_key(&u64::MAX), "no debt, no sweep");
+
+    // A cleared tree owes nothing, whatever it owed before.
+    tree.hashed.insert(u64::MAX, Weak::new());
+    let stop_again = std::cell::Cell::new(0usize);
+    let stop = || {
+        stop_again.set(stop_again.get() + 1);
+        stop_again.get() < 2
+    };
+    tree.insert_tokens(&make_tokens(1, 1), "tenant");
+    assert!(tree.evict_tenant_by_size_until(0, &stop));
+    tree.clear();
+    tree.hashed.insert(u64::MAX, Weak::new());
+    assert!(!tree.evict_tenant_by_size_until(usize::MAX, &|| true));
+    assert!(
+        tree.hashed.contains_key(&u64::MAX),
+        "clear() forgot the debt, so this call pays none"
+    );
+}
+
 /// A stop is asked for before the eviction starts, so a tree smaller than
 /// one check's worth of nodes stops too, untouched.
 #[test]

@@ -1475,6 +1475,7 @@ impl Tree {
         keep_going: &dyn Fn() -> bool,
     ) -> bool {
         if self.total_char_size() <= max_size {
+            super::common::pay_owed_sweep(&self.hashed, &self.sweep_owed);
             return false;
         }
         if !keep_going() {
@@ -1491,43 +1492,14 @@ impl Tree {
         // An entry whose node left without passing `forget_hash` (a record
         // that crossed the node's detach) leaves here. A stopped eviction
         // puts the sweep (a pass over the whole map) off so the stop lands at
-        // once, but one in a row at most: the next eviction sweeps whether it
-        // finishes or stops too, so the map outgrows the tree's hashed nodes
-        // by two evictions at most.
-        //
-        // A completed eviction always sweeps. A stopped one defers when no
-        // debt is owed and pays it when one is, and one compare-exchange
-        // claims the debt: two stopped evictions running at once cannot both
-        // read the same debt as owed and sweep beside each other, and the
-        // loser of the exchange decides again from the value it found.
-        if !cancelled {
-            self.sweep_hashed();
-            return;
+        // once, but one in a row at most, and an eviction call that finds the
+        // tree under budget pays a debt left standing. `common` holds the
+        // claim and says what it guarantees.
+        if cancelled {
+            super::common::defer_or_pay_sweep(&self.hashed, &self.sweep_owed);
+        } else {
+            super::common::sweep_after_eviction(&self.hashed, &self.sweep_owed);
         }
-        loop {
-            if self
-                .sweep_owed
-                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-            {
-                return;
-            }
-            if self
-                .sweep_owed
-                .compare_exchange(true, false, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-            {
-                self.sweep_hashed();
-                return;
-            }
-        }
-    }
-
-    /// Drop the hashed records of nodes that are gone, and clear the debt a
-    /// stopped eviction left.
-    fn sweep_hashed(&self) {
-        self.sweep_owed.store(false, Ordering::Relaxed);
-        self.hashed.retain(|_, node| node.strong_count() > 0);
     }
 
     /// One eviction pass; whether `keep_going` stopped it (asked every
@@ -2000,6 +1972,8 @@ impl Tree {
         self.tenant_char_count.clear();
         self.total_char_count.store(0, Ordering::Relaxed);
         self.hashed.clear();
+        // The cleared map owes nothing.
+        self.sweep_owed.store(false, Ordering::Relaxed);
         // Reset root text
         *self.root.text.write() = NodeText::new(String::new());
     }
