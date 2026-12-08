@@ -41,6 +41,11 @@ SCHEMA = CHART / "values.schema.json"
 ROUTER_TEMPLATE = CHART / "templates" / "deployment-router.yaml"
 # The discovery crate's Consul provider, which reads Consul's own variables.
 CONSUL_PROVIDER = REPO / "crates" / "service_discovery" / "src" / "consul.rs"
+# The opt-in Rust-only Gateway API CLI arguments.
+GATEWAY_API_CONFIG = REPO / "model_gateway" / "src" / "gateway_api" / "config.rs"
+# Chart examples that target the Rust binary entrypoint directly with opt-in
+# `--features gateway-api` flags not exposed by the Python launcher.
+RUST_GATEWAY_API_EXAMPLES = {"with-gateway-api.yaml"}
 # The chart needs Kubernetes >= 1.26 and `helm template` checks it against
 # its default version, which older helm releases put below that.
 KUBE_VERSION = "1.30.0"
@@ -859,11 +864,75 @@ def test_chart_workers_without_discovery_are_passed_as_worker_urls():
     )
 
 
+def gateway_api_rust_flags() -> dict[str, bool]:
+    """Map each ``--gateway-*`` flag in ``GatewayApiArgs`` to whether it takes a value."""
+    text = GATEWAY_API_CONFIG.read_text()
+    match = re.search(r"pub struct GatewayApiArgs \{(.*?)\n\}", text, re.DOTALL)
+    assert match is not None, f"GatewayApiArgs struct not found in {GATEWAY_API_CONFIG}"
+    flags: dict[str, bool] = {}
+    pattern = re.compile(
+        r'#\[arg\([^)]*long\s*=\s*"([^"]+)"[^)]*\)\]\s*pub\s+\w+\s*:\s*([^,\n]+)',
+        re.DOTALL,
+    )
+    for flag_name, field_type in pattern.findall(match.group(1)):
+        flags[f"--{flag_name}"] = field_type.strip() != "bool"
+    assert flags, f"no #[arg(long = ...)] flags found in {GATEWAY_API_CONFIG}"
+    return flags
+
+
+def strip_rust_gateway_api_args(args: list[str]) -> tuple[list[str], list[str]]:
+    """Strip and validate Rust-only ``--gateway-*`` flags against ``GatewayApiArgs``."""
+    known = gateway_api_rust_flags()
+    remaining: list[str] = []
+    matched: list[str] = []
+    idx = 0
+    while idx < len(args):
+        token = args[idx]
+        flag, has_eq, value = token.partition("=")
+        if flag.startswith("--gateway-"):
+            assert flag in known, f"unknown Gateway API flag: {flag}"
+            takes_value = known[flag]
+            if takes_value:
+                if has_eq:
+                    assert value, f"{flag} requires a non-empty value"
+                else:
+                    has_next = idx + 1 < len(args) and not args[idx + 1].startswith("-")
+                    assert has_next, f"{flag} requires a value"
+                    idx += 1
+            else:
+                assert not has_eq, f"boolean flag {flag} does not accept '='"
+            matched.append(flag)
+        else:
+            remaining.append(token)
+        idx += 1
+    return remaining, matched
+
+
 @needs_helm
 @pytest.mark.parametrize("example", EXAMPLES, ids=[example.name for example in EXAMPLES])
 def test_every_example_renders_arguments_the_launcher_parses(example, tmp_path):
     _, documents = render(files=(example,))
-    launcher_args(with_readable_files(router_container(documents)["args"], tmp_path))
+    args = with_readable_files(router_container(documents)["args"], tmp_path)
+    if example.name in RUST_GATEWAY_API_EXAMPLES:
+        if not (REPO / "Cargo.toml").exists():
+            pytest.skip("Rust sources are not in this checkout")
+        args, gw_flags = strip_rust_gateway_api_args(args)
+        assert "--gateway-api" in gw_flags
+    launcher_args(args)
+
+
+@needs_chart
+@needs_rust_sources
+def test_gateway_api_example_flags_match_rust_cli():
+    """Gateway API example extraArgs match the Rust ``GatewayApiArgs`` CLI."""
+    for name in sorted(RUST_GATEWAY_API_EXAMPLES):
+        values = yaml.safe_load((CHART / "examples" / name).read_text())
+        extra_args = values["router"]["extraArgs"]
+        remaining, gw_flags = strip_rust_gateway_api_args(extra_args)
+        assert not remaining, f"unexpected non-Gateway-API extraArgs in {name}: {remaining}"
+        assert "--gateway-api" in gw_flags
+        assert "--gateway-name" in gw_flags
+        assert "--gateway-lease-name" in gw_flags
 
 
 def launcher_policies() -> list[str]:
