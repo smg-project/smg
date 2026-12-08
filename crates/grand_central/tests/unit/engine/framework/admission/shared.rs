@@ -11,10 +11,11 @@ use std::{
 use smg_worker::worker::WorkerStatus;
 
 use super::{
-    between, load_limit, request, room_holding, Admitted, Hold, LoadLimitRule, Part, Room, BETWEEN,
-    COUNT_ONLY, FIRST, QUEUED,
+    between, load_limit, request, room_holding, Admitted, BandEntries, Hold, LoadLimitRule,
+    LoadLimits, Part, Room, BETWEEN, COUNT_ONLY, FIRST, QUEUED,
 };
 use crate::{
+    engine::framework::admission::{booked::Under, BandTerms},
     stages::cost_terms::CostTerm,
     tracking::{
         dispatch_credit::{DispatchCredit, SentSettings},
@@ -252,54 +253,289 @@ fn a_worker_that_leaves_the_sums_takes_its_own_sends_with_it() {
     assert_eq!(sums.whole_and_sent(), (0.0, 0.0, 0.0));
 }
 
-/// A part's answer on an idle pool, by its size beside the host's share
-/// of a load limit's ceiling. One worker holds 1,000 tokens here, and a
-/// host at a quarter keeps 250 of them. A part at or under the share
-/// holds. A part over the whole ceiling holds too, by the rule of a part
-/// that no room takes: what the others use stands at or under the reopen
-/// mark. So a part between the two holds as well: nothing else is out,
-/// and it would wait for room that no end can bring. The three ways
-/// answer alike: the booking, which reads the part among the tried ones,
-/// the look, which reads it beside them, and the judgment that keeps no
-/// booking, by the rule's arm that reads no send of the host's.
+/// A room of one worker whose load limit holds 1,000 and reopens at 900,
+/// under a host that keeps `share` of its room. The load limit reads the
+/// worker's queue and the tokens of this host's sends, so a part asks its
+/// tokens. The worker's report states `reports` at `start`.
+fn of_a_thousand(share: f64, reports: i32, start: Instant) -> (Room, Arc<DispatchCredit>) {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(QUEUED, 1.0), (CostTerm::SentTokens, 1.0)];
+    let hold = Hold {
+        enforce: true,
+        share,
+        ..COUNT_ONLY
+    };
+    let rule = LoadLimitRule {
+        reopen: 0.9,
+        ..load_limit(&terms, 1000.0, Some(&tally))
+    };
+    let room = room_holding(hold, |_| vec![rule], 1);
+    room.staffed(&room.loads(&[(0, reports)], start), start);
+    (room, tally)
+}
+
+/// A part of `tokens` tokens.
+const fn sized(tokens: u32) -> Part {
+    Part {
+        tokens,
+        uncached: 0,
+    }
+}
+
+/// What the two roads of a share below 1 say of `part`: the booking,
+/// which reads the part among the tried ones, and the look, which reads
+/// it beside them. A part that books is given back. No third road judges
+/// under such a share: its hold keeps a booking ([`Hold::keeps`]).
+fn both(load_limits: &LoadLimits, part: Part) -> [bool; 2] {
+    let looked = load_limits.candidate(part, FIRST);
+    let booked = load_limits.book(part, FIRST);
+    if booked {
+        load_limits.unbook(part, FIRST);
+    }
+    [booked, looked]
+}
+
+/// The share's rule, row by row. A part that asks no more than the load
+/// limit's whole ceiling holds by two tests. Its host's parts beside it
+/// stand inside the host's share of the room that the reports leave, and
+/// that room holds the part beside them. So a part larger than the share
+/// holds where the room takes it, a host stands above its share by one
+/// part at the most, and the use stays at or under the ceiling. A part
+/// over the whole ceiling holds by its own rule, which reads no share.
+/// The booking and the look answer alike.
 #[test]
-fn a_part_over_a_hosts_share_holds_on_an_idle_pool() {
-    // Each part's tokens: under the share of 250, at it, over it, at the
-    // ceiling of 1,000 and over that.
-    let sizes = [249, 250, 251, 1000, 1001];
-    let answer = |way: &str, tokens: u32| {
+fn a_part_holds_where_its_hosts_other_parts_keep_the_share_and_the_room_takes_it() {
+    // The host's share, what the report states, the tokens of the host's
+    // sends since, the part's tokens, and whether the part holds.
+    let rows = [
+        // Under the share, and the share exactly.
+        (0.25, 0, 0, 249, true),
+        (0.25, 0, 0, 250, true),
+        // Larger than the share, with nothing else in the pool: up to the
+        // whole ceiling, and over it by the rule of such a part.
+        (0.25, 0, 0, 251, true),
+        (0.25, 0, 0, 1000, true),
+        (0.25, 0, 0, 1001, true),
+        // The host's other parts at the share exactly, and one above it.
+        (0.25, 0, 250, 251, true),
+        (0.25, 0, 251, 251, false),
+        // A small part lifts its host one part above its share.
+        (0.25, 0, 250, 100, true),
+        (0.25, 0, 251, 100, false),
+        // The room that the reports leave holds the part exactly, and
+        // not one token more: the ceiling is never passed.
+        (0.25, 800, 0, 200, true),
+        (0.25, 800, 0, 201, false),
+        // The others at a quarter of that room, and above it.
+        (0.25, 800, 50, 150, true),
+        (0.25, 800, 51, 149, false),
+        // Half the room: one above the share.
+        (0.5, 0, 0, 501, true),
+    ];
+    let start = Instant::now();
+    let told = rows.map(|(share, reports, others, tokens, _)| {
+        let (room, tally) = of_a_thousand(share, reports, start);
+        if others != 0 {
+            room.send(&tally, 0, others, start);
+        }
+        let used = f64::from(reports) + f64::from(others);
+        assert_eq!(room.first(), (used, 1000.0, 1));
+        let holds = both(&room.load_limits, sized(tokens));
+        (share, reports, others, tokens, holds)
+    });
+    let owed = rows.map(|(share, reports, others, tokens, holds)| {
+        (share, reports, others, tokens, [holds; 2])
+    });
+    assert_eq!(told, owed, "the booking's answer, then the look's");
+}
+
+/// The host's own sends in what the workers hold stand on its side of
+/// the first test. The workers hold 400 here. Where 100 of them are the
+/// host's, a quarter of the room of 600 less three quarters of those 100
+/// leaves its other parts 75: beside 75 a part of 400 holds, and beside
+/// 76 it waits. Where 300 of them are the host's, nothing is left: the
+/// host stands above its share by its own sends, and every part waits.
+#[test]
+fn a_hosts_own_sends_in_what_the_workers_hold_stand_beside_its_other_parts() {
+    let start = Instant::now();
+    let later = start + Duration::from_secs(1);
+    // What the report states, the host's send that a restate moved into
+    // its worker's part, its sends since, the part, and whether it holds.
+    let rows = [
+        (300, 100, 75, 400, true),
+        (300, 100, 76, 400, false),
+        (100, 300, 0, 1, false),
+        (100, 300, 0, 600, false),
+    ];
+    for (reports, own, others, tokens, holds) in rows {
+        let (room, tally) = of_a_thousand(0.25, reports, start);
+        room.send(&tally, 0, own, later);
+        room.admitted.swept(&room.clock, later);
+        let sums = &room.load_limits.sums[0];
+        assert_eq!(sums.whole_and_sent(), (400.0, 1000.0, f64::from(own)));
+        if others != 0 {
+            room.send(&tally, 0, others, later);
+        }
+        assert_eq!(
+            both(&room.load_limits, sized(tokens)),
+            [holds; 2],
+            "{own} of the 400 its own, {others} beside a part of {tokens}"
+        );
+    }
+}
+
+/// Under an entry's reserve both tests read the band's own ceiling. A
+/// reserve of a fifth lies over the part's band here, so the band reads
+/// 800 of the 1,000, and a quarter of that is 200. A part of 201 holds,
+/// and so does one of 800. A part of 801 holds nowhere: the room of its
+/// band does not take it, and the reserve over the band stays free. A
+/// starved ticket states no band: it reads the load limit's own ceiling,
+/// and its part of 801 holds.
+#[test]
+fn a_part_larger_than_the_share_holds_under_its_bands_own_ceiling() {
+    let start = Instant::now();
+    // The part's tokens, whether a starved ticket states it, and whether
+    // it holds.
+    let rows = [
+        (201, false, true),
+        (800, false, true),
+        (801, false, false),
+        (801, true, true),
+    ];
+    for (tokens, starved, holds) in rows {
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let entry = BandTerms {
+            bands: (-10, -1),
+            reserved_share: 0.2,
+            ..BandTerms::default()
+        };
         let hold = Hold {
             enforce: true,
             share: 0.25,
+            entries: BandEntries::of([entry]),
             ..COUNT_ONLY
         };
-        let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
-        let room = room_holding(hold, |_| vec![rule], 1);
-        let start = Instant::now();
-        room.staffed(&room.loads(&[(0, 0)], start), start);
-        assert_eq!(room.first(), (0.0, 1000.0, 1), "an idle pool");
-        let part = Part {
-            tokens,
-            uncached: 0,
+        let rule = LoadLimitRule {
+            reopen: 0.9,
+            ..load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally))
         };
-        match way {
-            "booked" => room.load_limits.book(part, FIRST),
-            "looked" => room.load_limits.candidate(part, FIRST),
-            _ => room.load_limits.fits(part, FIRST),
+        let room = room_holding(hold, |_| vec![rule], 1);
+        room.staffed(&room.loads(&[(0, 0)], start), start);
+        let whole = sized(tokens);
+        let answers = if starved {
+            both(&room.load_limits, whole)
+        } else {
+            let level = room.load_limits.hold().entries.level_of(-100);
+            let part = Under { part: whole, level };
+            let looked = room.load_limits.candidate(part, FIRST);
+            let booked = room.load_limits.book(part, FIRST);
+            if booked {
+                room.load_limits.unbook(whole, FIRST);
+            }
+            [booked, looked]
+        };
+        assert_eq!(answers, [holds; 2], "{tokens} tokens, starved {starved}");
+    }
+}
+
+/// No part holds where a smaller one waits, up to the whole ceiling. The
+/// first test reads no size of the part, and the second grows with it.
+/// At each of four states of the pool the sizes from 1 to 1,000 hold up
+/// to one size, and none holds above it.
+#[test]
+fn no_part_holds_where_a_smaller_one_waits_up_to_the_whole_ceiling() {
+    let start = Instant::now();
+    // What the report states, the tokens of the host's sends since, and
+    // the largest part that holds: nothing in the pool, the others at
+    // half the share, and the reports at half the ceiling and at its
+    // reopen mark.
+    let states = [(0, 0, 1000), (0, 125, 875), (500, 0, 500), (900, 0, 100)];
+    for (reports, others, largest) in states {
+        let (room, tally) = of_a_thousand(0.25, reports, start);
+        if others != 0 {
+            room.send(&tally, 0, others, start);
         }
-    };
-    let ways = ["booked", "looked", "judged"];
-    let table = |holds: &dyn Fn(&str, u32) -> bool| -> Vec<(&str, u32, bool)> {
-        let rows = ways
-            .iter()
-            .flat_map(|way| sizes.map(|tokens| (*way, tokens)));
-        rows.map(|(way, tokens)| (way, tokens, holds(way, tokens)))
-            .collect()
-    };
+        let holds: Vec<_> = (1..=1000)
+            .map(|tokens| both(&room.load_limits, sized(tokens)))
+            .collect();
+        let held = holds.iter().take_while(|told| **told == [true; 2]).count();
+        assert_eq!(held, largest, "{reports} reported, {others} beside");
+        let above = &holds[held..];
+        assert!(
+            above.iter().all(|told| *told == [false; 2]),
+            "{reports} reported, {others} beside: a part holds over one that waits"
+        );
+    }
+}
+
+/// Hosts that read one report each place their share and one part more.
+/// Each host has load limits of its own here, and nothing else is in the
+/// pool. Equal parts are offered to a host until one waits. Four hosts at
+/// a quarter place three parts of 100 each, and two hosts at a half place
+/// six: 1,200 together, where the room holds 1,000. A part as large as
+/// the room is placed once by each host. That is the bound between two
+/// reports: the room, and one part for each host.
+#[test]
+fn hosts_on_one_report_each_place_their_share_and_one_part_more() {
+    let start = Instant::now();
+    // The hosts, the share of each, a part's tokens, how many parts each
+    // host places, and the tokens they place together.
+    let rows = [
+        (4, 0.25, 100, 3, 1200),
+        (2, 0.5, 100, 6, 1200),
+        (4, 0.25, 300, 1, 1200),
+        (2, 0.5, 300, 2, 1200),
+        (4, 0.25, 1000, 1, 4000),
+        (2, 0.5, 1000, 1, 2000),
+    ];
+    for (hosts, share, tokens, each, together) in rows {
+        let placed: Vec<u32> = (0..hosts)
+            .map(|_| {
+                let (room, _tally) = of_a_thousand(share, 0, start);
+                let mut placed = 0;
+                while room.load_limits.book(sized(tokens), FIRST) {
+                    placed += 1;
+                }
+                placed
+            })
+            .collect();
+        assert_eq!(placed, vec![each; hosts], "parts of {tokens} at {share}");
+        assert_eq!(placed.iter().sum::<u32>() * tokens, together);
+    }
+}
+
+/// Behind the upkeep's restate a host above its share places nothing
+/// until its own side stands inside the share again. A host at a quarter
+/// places 250 and then a part of 300, and sends both. The restate moves
+/// the 550 into what its worker holds, each token the host's own: a
+/// quarter of the room of 450 less three quarters of the 550 is below
+/// zero, and every part waits. The send of 300 ends. Behind the next
+/// restate the worker holds the 250, a quarter of 750 less three quarters
+/// of 250 is zero, and one part passes again.
+#[test]
+fn a_host_above_its_share_places_nothing_until_its_own_side_is_inside_it() {
+    let start = Instant::now();
+    let sent = start + Duration::from_secs(1);
+    let (room, tally) = of_a_thousand(0.25, 0, start);
+    for tokens in [250, 300] {
+        let part = sized(tokens);
+        assert!(room.load_limits.book(part, FIRST), "{tokens} tokens");
+        room.send(&tally, 0, tokens, sent);
+        room.load_limits.unbook(part, FIRST);
+    }
+    room.admitted.swept(&room.clock, sent);
+    let sums = &room.load_limits.sums[0];
+    assert_eq!(sums.whole_and_sent(), (550.0, 1000.0, 550.0));
+    assert_eq!(both(&room.load_limits, sized(1)), [false; 2]);
+    assert_eq!(both(&room.load_limits, sized(450)), [false; 2]);
+    room.end(&tally, 0, 300, sent);
+    room.admitted.swept(&room.clock, sent);
+    assert_eq!(sums.whole_and_sent(), (250.0, 1000.0, 250.0));
+    assert_eq!(both(&room.load_limits, sized(100)), [true; 2]);
+    assert!(room.load_limits.book(sized(100), FIRST), "one part passes");
     assert_eq!(
-        table(&answer),
-        table(&|_, _| true),
-        "an idle pool takes each part"
+        both(&room.load_limits, sized(1)),
+        [false; 2],
+        "and no second beside it"
     );
 }

@@ -611,11 +611,15 @@ impl LoadLimits {
     /// holds is booked ahead of the end of its try, so a read finds it
     /// tried or booked, and never in neither.
     ///
-    /// This host uses its share of a load limit's room at the most
-    /// (`share`): what it added since the workers' reports, sent, booked or
-    /// tried, stays under that share of the ceiling less what the reports
-    /// hold. A part over a load limit's whole ceiling fits where the load
-    /// limit stands at or under its reopen mark, and under its ceiling. A
+    /// This host keeps to its share of a load limit's room (`share`), but
+    /// for one part. What it added since the workers' reports beside the
+    /// part judged, sent, booked or tried, stays inside that share of the
+    /// ceiling less what the reports hold. The part then holds where that
+    /// room takes it beside them. So a part larger than the share holds
+    /// too, and the host stands above its share by one part at the most.
+    /// At the whole share the second test is the rule. A part over a load
+    /// limit's whole ceiling fits where the load limit stands at or under
+    /// its reopen mark, and under its ceiling: no share is read there. A
     /// load limit found at its ceiling is marked crossed here, where it
     /// counts a worker: the next request then reads the latch alone. A pool
     /// that a restate left with nobody has no room either, and no request
@@ -928,22 +932,38 @@ impl LoadLimits {
                 };
                 others <= rule.reopen * ceiling
             } else {
-                let with = if among {
-                    added + tried
-                } else {
-                    added + tried + asked
-                };
+                // What the host added since the reports, tried, booked
+                // or sent, with the part judged.
+                let others = added + tried;
+                let with = if among { others } else { others + asked };
                 if shared {
+                    // Two tests. The host's parts beside the one judged
+                    // stand inside its share, and the room holds the
+                    // part beside them. So a part larger than the share
+                    // holds where the room takes it, and the host stands
+                    // above its share by one part at the most.
+                    let mine = if among { others - asked } else { others };
                     // The room is the ceiling less what the reports hold,
                     // and the workers' parts hold this host's own sends
                     // beside the reports' values. Those sends are the
-                    // host's, as what it added since: its whole side
-                    // stays under its share of the ceiling less the
-                    // reports' side. Here the host's terms stand on the
-                    // left, so the whole share's rule is the arm below.
+                    // host's, as what it added since: its side beside
+                    // the part stays under its share of the ceiling less
+                    // the reports' side. Here the host's terms stand on
+                    // the left, so the whole share's rule is the arm
+                    // below.
                     let share = self.hold.share;
-                    with <= share * (ceiling - held) - (1.0 - share) * sent
+                    let room = ceiling - held;
+                    mine <= share * room - (1.0 - share) * sent && with <= room
                 } else {
+                    // The whole share: the first test follows from the
+                    // second, which stands here as it stood. No part is
+                    // judged here under a share below 1: such a hold
+                    // keeps a booking ([`Hold::keeps`]), and its parts
+                    // take the arm above.
+                    debug_assert!(
+                        self.hold.share >= 1.0,
+                        "a hold with a share under 1 keeps a booking"
+                    );
                     with <= self.hold.share * (ceiling - held)
                 }
             };
