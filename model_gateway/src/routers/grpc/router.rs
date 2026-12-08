@@ -60,6 +60,9 @@ use crate::{
         },
         error,
         grpc::regular::symphony::template::Templates,
+        inference_pool::{
+            backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
+        },
         RouterTrait,
     },
     tenant::storage_tenant,
@@ -644,6 +647,39 @@ impl GrpcRouter {
         (body, model_id_cloned, tools)
     }
 
+    /// Fail closed for Gateway API `InferencePool`-scoped requests on local
+    /// tokenizer-only gRPC paths (`max_tokens == 0` and
+    /// `/v1/messages/count_tokens`) that do not enter `WorkerSelectionStage`.
+    fn check_inference_pool_scope(
+        &self,
+        tenant_meta: &TenantRequestMeta,
+        canonical_model_id: &str,
+    ) -> Result<(), Response> {
+        let Some(scope) = scope_of_meta(Some(tenant_meta)) else {
+            return Ok(());
+        };
+        if self.mode != Mode::Regular {
+            return Err(pool_unsupported_mode(format!(
+                "InferencePool {scope} is not supported in disaggregated gRPC mode ({})",
+                self.mode.router_type()
+            )));
+        }
+        if scope.has_tls() {
+            return Err(backend_tls_unsupported(format!(
+                "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
+            )));
+        }
+        let drawn = self
+            .worker_registry
+            .get_routing_pool(canonical_model_id, RoutingPool::GrpcPipelineRegular);
+        if !drawn.iter().any(|w| scope.accepts(w.as_ref())) {
+            return Err(pool_unavailable(format!(
+                "No eligible workers in InferencePool {scope} for model '{canonical_model_id}'"
+            )));
+        }
+        Ok(())
+    }
+
     /// Main route_messages implementation, over the request
     /// [`Self::messages_request_for_pipeline`] prepared.
     async fn route_messages_impl(
@@ -667,9 +703,18 @@ impl GrpcRouter {
                 &model_id_cloned,
                 canonical_body.stream.unwrap_or(false),
             );
-            let response = self
-                .empty_message_response(tenant_meta, canonical_body, &model_id_cloned, &tools)
-                .await;
+            let response = match self.check_inference_pool_scope(tenant_meta, &model_id_cloned) {
+                Ok(()) => {
+                    self.empty_message_response(
+                        tenant_meta,
+                        canonical_body,
+                        &model_id_cloned,
+                        &tools,
+                    )
+                    .await
+                }
+                Err(refusal) => refusal,
+            };
             if !response.status().is_success() {
                 self.messages_pipeline
                     .record_error(Some(ENDPOINT), &model_id_cloned, &response);
@@ -1232,11 +1277,16 @@ impl RouterTrait for GrpcRouter {
     async fn route_messages_count_tokens(
         &self,
         _headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
-        self.route_messages_count_tokens_impl(&body, model_id).await
+        let canonical_model_id = self.resolve_canonical_model_id(model_id);
+        if let Err(refusal) = self.check_inference_pool_scope(tenant_meta, &canonical_model_id) {
+            return refusal;
+        }
+        self.route_messages_count_tokens_impl(&body, &canonical_model_id)
+            .await
     }
 
     fn router_type(&self) -> &'static str {

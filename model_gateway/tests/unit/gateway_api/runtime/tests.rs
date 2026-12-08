@@ -41,7 +41,6 @@ use smg_gateway_api::{
     snapshot_channel, ObjectKey,
 };
 use smg_service_discovery::{EndpointSliceStore, SERVICE_NAME_LABEL};
-use smg_worker::inference_pool::InferencePoolKey;
 use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
@@ -50,7 +49,10 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 use super::*;
-use crate::{config::RouterConfig, gateway_api::GatewayApiConfig, server::http_client_builder};
+use crate::{
+    config::RouterConfig, gateway_api::GatewayApiConfig,
+    routers::inference_pool::InferencePoolScope, server::http_client_builder,
+};
 
 fn generate_cert(cn: &str, serial: u32) -> CompiledTlsCertificate {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
@@ -324,7 +326,11 @@ async fn in_process_runtime_binds_ephemeral_listener_serves_service_and_pool_and
 
     let inference_router = Router::new().route(
         "/v1/completions",
-        get(|Extension(pool): Extension<InferencePoolKey>| async move { format!("pool:{pool}") }),
+        get(
+            |Extension(scope): Extension<Arc<InferencePoolScope>>| async move {
+                format!("pool:{}", scope.key())
+            },
+        ),
     );
 
     let store = Arc::new(EndpointSliceStore::new());
@@ -1317,4 +1323,91 @@ async fn dynamic_dispatch_router_enforces_socket_tls_against_listener_protocol()
     // Matching socket transports succeed.
     assert_eq!(send(8443, true).await, StatusCode::OK);
     assert_eq!(send(8080, false).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn inference_pool_router_enforces_post_only_exact_allow_list() {
+    use axum::http::Method;
+
+    use crate::routers::error::extract_error_code_from_response;
+
+    let inner = Router::new()
+        .route("/v1/chat/completions", post(|| async { StatusCode::OK }))
+        .route("/v1/chat/completions", get(|| async { StatusCode::OK }))
+        .route("/v1/models", get(|| async { StatusCode::OK }))
+        .route("/v1/models", post(|| async { StatusCode::OK }))
+        .route("/workers", post(|| async { StatusCode::OK }))
+        .route("/generate", post(|| async { StatusCode::OK }));
+    let guarded = inference_pool_router(inner);
+
+    // Allowed POST exact paths reach inner router.
+    for path in ["/v1/chat/completions", "/generate"] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        let resp = guarded.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "POST {path} should pass");
+    }
+
+    // Disallowed methods/paths fail closed with 404 route_not_available_for_inference_pool.
+    for (method, path) in [
+        (Method::GET, "/v1/chat/completions"),
+        (Method::GET, "/v1/models"),
+        (Method::POST, "/v1/models"),
+        (Method::POST, "/workers"),
+        (Method::GET, "/v1/responses/resp-1"),
+        (Method::DELETE, "/v1/responses/resp-1"),
+    ] {
+        let req = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        let resp = guarded.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "{method} {path} must fail closed"
+        );
+        assert_eq!(
+            extract_error_code_from_response(&resp),
+            "route_not_available_for_inference_pool"
+        );
+    }
+}
+
+#[tokio::test]
+async fn inference_pool_integration_with_host_none_keeps_router_and_withholds_local_discovery() {
+    let inner = Router::new().route("/v1/chat/completions", post(|| async { StatusCode::OK }));
+    let (router, host) = unpack_inference_integration(Some(InferencePoolIntegration {
+        data: inner,
+        host: None,
+    }));
+    assert!(
+        host.is_none(),
+        "controller follower must withhold local InferencePool discovery host"
+    );
+    let router = router.expect("inference data-plane router stays wired when host is None");
+
+    let allowed = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(allowed).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let blocked = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/models")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.oneshot(blocked).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
 }

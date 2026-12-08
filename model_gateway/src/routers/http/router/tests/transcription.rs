@@ -201,7 +201,7 @@ impl Bed {
             ..Default::default()
         };
         self.router
-            .select_transcription_worker(own, None, MODEL, inputs)
+            .select_transcription_worker(own, None, MODEL, inputs, None)
     }
 
     /// The route's answer to a transcription of the pool's model: the

@@ -105,7 +105,8 @@ pub use file::{export_manifest, FileProviderConfig, Manifest};
 pub use host::DiscoveryHost;
 #[cfg(feature = "kubernetes")]
 pub use inference_pool::{
-    project_inference_pool_endpoints, shadowed_inference_pool_endpoints, InferencePoolEndpoint,
+    project_inference_pool_endpoints, run_inference_pool_discovery,
+    shadowed_inference_pool_endpoints, InferencePoolDiscoveryConfig, InferencePoolEndpoint,
     InferencePoolTarget, InferencePoolTargetError, ShadowedInferencePoolEndpoint, H2C_APP_PROTOCOL,
     HTTP_APP_PROTOCOL,
 };

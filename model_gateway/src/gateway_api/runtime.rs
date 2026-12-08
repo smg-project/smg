@@ -9,8 +9,9 @@
 //! - Every watch is restricted to the target Gateway's namespace, so HTTPRoutes,
 //!   Services, and EndpointSlices in other namespaces are ignored.
 //! - Requests are matched only against the target Gateway's listeners.
-//! - `InferencePool` backends fail closed (`503`) until pool-scoped worker
-//!   selection is wired into the inference router.
+//! - `InferencePool` backends route through an allow-listed view of the
+//!   gateway's data-plane router when [`InferencePoolIntegration`] is supplied,
+//!   and fail closed (`503`) otherwise.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,7 +20,15 @@ use std::{
     time::Duration,
 };
 
-use axum::{body::Body, extract::Extension, http::Request, routing::any, Router};
+use axum::{
+    body::Body,
+    extract::Extension,
+    http::{Method, Request},
+    middleware::{from_fn, Next},
+    response::Response,
+    routing::any,
+    Router,
+};
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::Service;
 use kube::{
@@ -36,8 +45,8 @@ use smg_gateway_api::{
     GatewaySnapshotPublisher, LeaseConfigError, LeaseElector, LeaseElectorConfig, ObjectKey,
 };
 use smg_service_discovery::{
-    watch_endpoint_slices, EndpointSliceStore, InferencePoolTarget, H2C_APP_PROTOCOL,
-    HTTP_APP_PROTOCOL,
+    run_inference_pool_discovery, watch_endpoint_slices, DiscoveryHost, EndpointSliceStore,
+    InferencePoolDiscoveryConfig, InferencePoolTarget, H2C_APP_PROTOCOL, HTTP_APP_PROTOCOL,
 };
 use smg_worker::inference_pool::InferencePoolKey;
 use thiserror::Error;
@@ -64,6 +73,7 @@ use crate::{
         },
         service_proxy::{ListenerScheme, ServiceProxy, ServiceProxyConfig},
     },
+    routers::inference_pool::pool_route_not_available,
     server::{connection_timeouts::ConnectionTimeouts, install_crypto_provider},
 };
 
@@ -422,6 +432,75 @@ pub fn service_ports_of(service: &Service) -> Option<(String, String, Vec<Servic
     Some((namespace, name, ports))
 }
 
+/// Data-plane router and worker-discovery host wiring `InferencePool` backends
+/// into [`GatewayApiRuntime`].
+pub struct InferencePoolIntegration {
+    /// The gateway's data-plane Axum [`Router`] (`apps.data`), wrapped in
+    /// [`inference_pool_router`] before passing to [`GatewayApiDispatcher`].
+    pub data: Router,
+    /// The discovery host whose worker registry and job queue receive
+    /// `InferencePool`-projected workers, or `None` when local Pod discovery is
+    /// withheld (for example on a controller follower).
+    pub host: Option<Arc<dyn DiscoveryHost>>,
+}
+
+fn unpack_inference_integration(
+    inference: Option<InferencePoolIntegration>,
+) -> (Option<Router>, Option<Arc<dyn DiscoveryHost>>) {
+    match inference {
+        Some(integration) => {
+            if integration.host.is_none() {
+                info!(
+                    "Gateway API InferencePool local Pod discovery is disabled (no local \
+                     discovery host provided, e.g. controller follower mode)"
+                );
+            }
+            (
+                Some(inference_pool_router(integration.data)),
+                integration.host,
+            )
+        }
+        None => (None, None),
+    }
+}
+
+/// Exact paths reachable through Gateway API `InferencePool` backends (POST only).
+const INFERENCE_POOL_ALLOWED_PATHS: &[&str] = &[
+    "/generate",
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/embeddings",
+    "/v1/rerank",
+    "/rerank",
+    "/v1/classify",
+    "/v1/messages",
+    "/v1/messages/count_tokens",
+    "/v1/responses",
+    "/v1/audio/transcriptions",
+];
+
+/// Wraps `data` in a strict allow-list admitting only POST requests to exact
+/// inference routes for `InferencePool` backends.
+///
+/// Any other method or path (including stored-response GET/DELETE,
+/// conversations, `/v1/models`, realtime, health/info, tokenize, parse, wasm,
+/// and admin routes) fails closed with `404 route_not_available_for_inference_pool`.
+pub fn inference_pool_router(data: Router) -> Router {
+    data.layer(from_fn(allow_inference_pool_route))
+}
+
+async fn allow_inference_pool_route(req: Request<Body>, next: Next) -> Response {
+    if *req.method() == Method::POST && INFERENCE_POOL_ALLOWED_PATHS.contains(&req.uri().path()) {
+        next.run(req).await
+    } else {
+        pool_route_not_available(format!(
+            "Route {} {} is not available for InferencePool backends",
+            req.method(),
+            req.uri().path()
+        ))
+    }
+}
+
 /// Running Gateway API runtime holding owned background tasks, dynamic
 /// listeners, dispatcher, and live `InferencePoolTarget` watch output.
 pub struct GatewayApiRuntime {
@@ -440,8 +519,8 @@ impl GatewayApiRuntime {
     /// [`ServicePortStore`] (no live Kubernetes cluster required).
     ///
     /// `inference_router` serves `InferencePool` backends and must enforce the
-    /// request's `InferencePoolKey` and backend TLS policy extensions; `None`
-    /// makes those backends fail closed (see [`GatewayApiDispatcher::new`]).
+    /// request's `Arc<InferencePoolScope>` extension; `None` makes those
+    /// backends fail closed (see [`GatewayApiDispatcher::new`]).
     pub fn start_with_snapshot(
         snapshot: GatewaySnapshotHandle,
         endpoint_slices: Arc<EndpointSliceStore>,
@@ -508,13 +587,16 @@ impl GatewayApiRuntime {
     /// is set, returning `(Some(shutdown_token), Some(runtime))`, or `(None, None)`
     /// immediately when disabled.
     ///
-    /// `InferencePool` backends fail closed: no inference router is attached
-    /// until worker selection honors the selected pool.
+    /// When `inference` is `Some`, `InferencePool` backends route through
+    /// [`inference_pool_router`] and `InferencePool` Pod discovery reconciles
+    /// workers into `inference.host`; when `None`, `InferencePool` backends
+    /// fail closed with `503`.
     pub async fn start_if_enabled(
         router_config: &RouterConfig,
         bind_ip: IpAddr,
         drain_timeout: Duration,
         extra_reserved_ports: impl IntoIterator<Item = u16>,
+        inference: Option<InferencePoolIntegration>,
     ) -> Result<(Option<CancellationToken>, Option<Self>), GatewayApiRuntimeError> {
         if !router_config.gateway_api.enabled {
             return Ok((None, None));
@@ -525,16 +607,20 @@ impl GatewayApiRuntime {
             drain_timeout,
             extra_reserved_ports,
         )?;
+        let (inference_router, discovery_host) = unpack_inference_integration(inference);
         let shutdown = CancellationToken::new();
-        let runtime = Self::start_kubernetes(None, options, shutdown.clone()).await?;
+        let runtime =
+            Self::start_kubernetes(inference_router, discovery_host, options, shutdown.clone())
+                .await?;
         Ok((Some(shutdown), Some(runtime)))
     }
 
     /// Starts the full Kubernetes-backed Gateway API runtime: `LeaseElector`,
-    /// `GatewayController`, `EndpointSlice` and `Service` watchers, and the
-    /// dynamic listener reconciler.
+    /// `GatewayController`, `EndpointSlice` and `Service` watchers, optional
+    /// `InferencePool` Pod discovery, and the dynamic listener reconciler.
     pub async fn start_kubernetes(
         inference_router: Option<Router>,
+        discovery_host: Option<Arc<dyn DiscoveryHost>>,
         options: GatewayApiRuntimeOptions,
         shutdown: CancellationToken,
     ) -> Result<Self, GatewayApiRuntimeError> {
@@ -628,7 +714,9 @@ impl GatewayApiRuntime {
             }
         });
 
-        let service_shutdown = shutdown;
+        let service_shutdown = shutdown.clone();
+        let service_client = client.clone();
+        let service_namespace = watch_namespace.clone();
         #[expect(
             clippy::disallowed_methods,
             reason = "GatewayApiRuntime owns the Service watcher JoinHandle and cancels it on shutdown"
@@ -636,13 +724,33 @@ impl GatewayApiRuntime {
         let service_task = tokio::spawn(async move {
             tokio::select! {
                 () = service_shutdown.cancelled() => {}
-                () = watch_service_ports(client, watch_namespace, service_ports) => {}
+                () = watch_service_ports(service_client, service_namespace, service_ports) => {}
             }
         });
 
         runtime
             .tasks
             .extend([elector_task, controller_task, slice_task, service_task]);
+
+        if let Some(host) = discovery_host {
+            let pool_targets = runtime.pool_targets();
+            let discovery_cfg = InferencePoolDiscoveryConfig {
+                namespace: watch_namespace,
+                ..InferencePoolDiscoveryConfig::default()
+            };
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "GatewayApiRuntime owns the InferencePool discovery JoinHandle and cancels it on shutdown"
+            )]
+            let pool_discovery_task = tokio::spawn(async move {
+                tokio::select! {
+                    () = shutdown.cancelled() => {}
+                    () = run_inference_pool_discovery(client, discovery_cfg, pool_targets, host) => {}
+                }
+            });
+            runtime.tasks.push(pool_discovery_task);
+        }
+
         info!("started native Kubernetes Gateway API runtime");
         Ok(runtime)
     }
@@ -707,11 +815,17 @@ impl Drop for GatewayApiRuntime {
 /// drains all listeners and releases the leader-election Lease cleanly.
 pub async fn run_gateway_api_runtime(
     inference_router: Option<Router>,
+    discovery_host: Option<Arc<dyn DiscoveryHost>>,
     options: GatewayApiRuntimeOptions,
     shutdown: CancellationToken,
 ) -> Result<(), GatewayApiRuntimeError> {
-    let runtime =
-        GatewayApiRuntime::start_kubernetes(inference_router, options, shutdown.clone()).await?;
+    let runtime = GatewayApiRuntime::start_kubernetes(
+        inference_router,
+        discovery_host,
+        options,
+        shutdown.clone(),
+    )
+    .await?;
     shutdown.cancelled().await;
     runtime.shutdown().await;
     Ok(())

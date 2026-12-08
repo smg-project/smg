@@ -52,7 +52,6 @@ use smg_gateway_api::{
     snapshot_channel, ObjectKey,
 };
 use smg_service_discovery::{EndpointSliceStore, SERVICE_NAME_LABEL};
-use smg_worker::inference_pool::InferencePoolKey;
 use tokio::{net::TcpListener, sync::mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -281,13 +280,13 @@ async fn dispatches_inference_pool_with_pool_key_extension_and_response_filters(
     let inference_router = Router::new().route(
         "/v1/chat/completions",
         post(
-            |Extension(pool): Extension<InferencePoolKey>, headers: HeaderMap| async move {
+            |Extension(scope): Extension<Arc<InferencePoolScope>>, headers: HeaderMap| async move {
                 let tag = headers
                     .get("x-backend-tag")
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_owned();
-                format!("{pool}|{tag}")
+                format!("{}|{tag}|tls={}", scope.key(), scope.tls().is_some())
             },
         ),
     );
@@ -333,7 +332,7 @@ async fn dispatches_inference_pool_with_pool_key_extension_and_response_filters(
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get("x-gw-resp").unwrap(), "applied");
     let body = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(body.as_ref(), b"ml/llama-pool|canary");
+    assert_eq!(body.as_ref(), b"ml/llama-pool|canary|tls=false");
 }
 
 #[tokio::test]
@@ -1523,17 +1522,17 @@ fn tls_client_cache_promotes_unchanged_policies_across_snapshot_bumps() {
     {
         let guard = dispatcher.tls_clients.read();
         assert_eq!(guard.version, 1);
-        assert_eq!(guard.clients.len(), 2);
+        assert_eq!(guard.entries.len(), 2);
         assert!(guard.previous.is_empty());
     }
 
-    // Snapshot bumps to v2: policy_a is promoted from `previous` into `clients`
+    // Snapshot bumps to v2: policy_a is promoted from `previous` into `entries`
     // while policy_b stays in `previous`.
     dispatcher.tls_client_for(2, &policy_a).unwrap();
     {
         let guard = dispatcher.tls_clients.read();
         assert_eq!(guard.version, 2);
-        assert!(guard.clients.contains_key(&policy_a.digest));
+        assert!(guard.entries.contains_key(&policy_a.digest));
         assert!(!guard.previous.contains_key(&policy_a.digest));
         assert!(guard.previous.contains_key(&policy_b.digest));
     }
@@ -1543,9 +1542,109 @@ fn tls_client_cache_promotes_unchanged_policies_across_snapshot_bumps() {
     {
         let guard = dispatcher.tls_clients.read();
         assert_eq!(guard.version, 3);
-        assert!(guard.clients.contains_key(&policy_a.digest));
+        assert!(guard.entries.contains_key(&policy_a.digest));
         assert!(guard.previous.is_empty());
     }
+}
+
+#[tokio::test]
+async fn inference_pool_dispatcher_reuses_pool_tls_context_across_requests_and_snapshot_bumps() {
+    install_crypto_provider();
+    let (ca_pem, _, _) = generate_self_signed_backend_cert("pool.internal");
+
+    let seen_ctx: Arc<Mutex<Vec<Arc<PoolTlsContext>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_ref = Arc::clone(&seen_ctx);
+    let inference_router = Router::new().route(
+        "/v1/chat/completions",
+        post(
+            move |Extension(scope): Extension<Arc<InferencePoolScope>>| {
+                let seen = Arc::clone(&seen_ref);
+                async move {
+                    if let Some(tls) = scope.tls() {
+                        seen.lock().push(Arc::clone(tls));
+                    }
+                    format!("{}", scope.key())
+                }
+            },
+        ),
+    );
+
+    let entry = make_rule(
+        "/v1/chat",
+        vec![],
+        vec![WeightedBackend {
+            weight: 1,
+            target: Some(BackendTarget::InferencePool {
+                namespace: "ml".to_owned(),
+                name: "tls-pool".to_owned(),
+                app_protocol: AppProtocol::Http,
+                filters: Arc::from([]),
+            }),
+        }],
+        RouteTimeouts::default(),
+        None,
+    );
+    let make_state = || {
+        let mut state = state_with_entries(vec![entry.clone()]);
+        state.backend_tls.insert(
+            BackendTlsTargetKey::inference_pool("ml", "tls-pool", None),
+            Ok(Arc::new(CompiledBackendTls::new(
+                vec![ca_pem.clone()],
+                false,
+                "pool.internal".to_owned(),
+                vec![],
+                None,
+            ))),
+        );
+        state
+    };
+
+    let (publisher, handle) = snapshot_channel();
+    publisher.publish(make_state());
+    let store = Arc::new(EndpointSliceStore::new());
+    store.replace_all(&[]);
+    let dispatcher = Arc::new(GatewayApiDispatcher::new(
+        handle,
+        store,
+        ServiceProxy::new(ServiceProxyConfig::default()).unwrap(),
+        Some(inference_router),
+        GatewayApiDispatcherConfig::default(),
+    ));
+
+    for _ in 0..2 {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(HOST, "llm.example.com")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            dispatcher.dispatch(8080, req).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    // Bump snapshot version with unchanged TLS digest -> same Arc<PoolTlsContext> promoted.
+    publisher.publish(make_state());
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header(HOST, "llm.example.com")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        dispatcher.dispatch(8080, req).await.status(),
+        StatusCode::OK
+    );
+
+    let contexts = seen_ctx.lock();
+    assert_eq!(contexts.len(), 3);
+    assert!(Arc::ptr_eq(&contexts[0], &contexts[1]));
+    assert!(Arc::ptr_eq(&contexts[1], &contexts[2]));
+    assert_eq!(
+        contexts[0].policy().sni_hostname.as_deref(),
+        Some("pool.internal")
+    );
 }
 
 #[tokio::test]

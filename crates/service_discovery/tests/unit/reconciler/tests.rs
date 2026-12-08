@@ -800,3 +800,132 @@ fn a_pass_counts_what_the_queue_took() {
         "1",
     );
 }
+
+#[test]
+fn drop_foreign_addresses_skips_non_owned_workers_and_keeps_owned_ones() {
+    use smg_worker::{registry::RemoteWorkerState, test_support::BasicWorkerBuilder};
+
+    let (host, _jobs) = TestHost::applying();
+    // Owned by InferencePool -> kept in desired.
+    host.registry.register_or_replace(Arc::new(
+        BasicWorkerBuilder::new("http://10.0.0.1:8000")
+            .label(
+                DISCOVERY_PROVIDER_LABEL,
+                DiscoveryKind::InferencePool.as_label(),
+            )
+            .build(),
+    ));
+    // Manual worker (no provider label) -> foreign, dropped from desired.
+    host.registry.register_or_replace(Arc::new(
+        BasicWorkerBuilder::new("http://10.0.0.2:8000").build(),
+    ));
+    // Classic Kubernetes worker -> foreign, dropped from desired.
+    host.registry.register_or_replace(Arc::new(
+        BasicWorkerBuilder::new("http://10.0.0.3:8000")
+            .label(
+                DISCOVERY_PROVIDER_LABEL,
+                DiscoveryKind::Kubernetes.as_label(),
+            )
+            .build(),
+    ));
+    // Mesh-imported worker even if carrying inference-pool label -> foreign, dropped.
+    let mesh_worker = BasicWorkerBuilder::new("http://10.0.0.4:8000")
+        .label(
+            DISCOVERY_PROVIDER_LABEL,
+            DiscoveryKind::InferencePool.as_label(),
+        )
+        .build();
+    host.registry.on_remote_worker_state(&RemoteWorkerState {
+        worker_id: "peer-w4".to_owned(),
+        model_id: "llama-3".to_owned(),
+        url: "http://10.0.0.4:8000".to_owned(),
+        health: true,
+        version: 1,
+        spec: serde_json::to_vec(&mesh_worker.metadata.spec).unwrap(),
+    });
+    let mesh_id = host
+        .registry
+        .get_id_by_url("http://10.0.0.4:8000")
+        .expect("mesh worker registered");
+    assert_eq!(host.registry.origin_of(&mesh_id), Some(WorkerOrigin::Mesh));
+
+    let mut desired = desired_state_of(&[
+        published("http://10.0.0.1:8000", "owned"),
+        published("http://10.0.0.2:8000", "manual"),
+        published("http://10.0.0.3:8000", "k8s"),
+        published("http://10.0.0.4:8000", "mesh"),
+        published("http://10.0.0.5:8000", "fresh"),
+    ]);
+
+    let rendered = render_with_recorder(|| {
+        drop_foreign_addresses(&mut desired, host.as_ref(), DiscoveryKind::InferencePool);
+    });
+
+    let remaining: Vec<&str> = desired
+        .workers
+        .values()
+        .map(|w| w.discovery_id.as_str())
+        .collect();
+    assert_eq!(remaining, ["owned", "fresh"]);
+    assert_metric(
+        &rendered,
+        "smg_discovery_skipped_total",
+        &[r#"source="inference_pool""#, r#"reason="conflict""#],
+        "3",
+    );
+}
+
+#[tokio::test]
+async fn inference_pool_uses_create_only_for_new_endpoint_and_upsert_for_owned_update() {
+    let (host, jobs) = TestHost::recording();
+
+    // 1. Brand-new InferencePool endpoint registers with CreateOnly so a racing
+    //    manual/foreign POST /workers cannot be overwritten at commit time.
+    let initial = published("http://10.0.0.10:8000", "ml/pool-a:uid-1:8000");
+    reconcile(
+        &desired_state_of(slice::from_ref(&initial)),
+        DiscoveryKind::InferencePool,
+        host.as_ref(),
+        time::Instant::now(),
+    )
+    .await;
+    {
+        let queued = jobs.queued();
+        let [Queued::Add { spec, mode, .. }] = queued.as_slice() else {
+            panic!("expected single CreateOnly add: {queued:?}");
+        };
+        assert_eq!(spec.url, "http://10.0.0.10:8000");
+        assert_eq!(*mode, WorkerRegistrationMode::CreateOnly);
+    }
+
+    // Simulate the worker now being owned by InferencePool discovery in the registry.
+    register_with_labels(
+        &host,
+        "http://10.0.0.10:8000",
+        &[
+            (DISCOVERY_PROVIDER_LABEL, "inference-pool"),
+            (DISCOVERY_ID_LABEL, "ml/pool-a:uid-1:8000"),
+            (DISCOVERY_SPEC_HASH_LABEL, &initial.fingerprint()),
+        ],
+    );
+
+    // 2. Updating an already-owned InferencePool endpoint (fingerprint changed)
+    //    uses Upsert so the reconciler updates it in place.
+    let updated = DiscoveredWorker {
+        model_id_override: Some("llama-v2".to_string()),
+        ..initial
+    };
+    reconcile(
+        &desired_state_of(slice::from_ref(&updated)),
+        DiscoveryKind::InferencePool,
+        host.as_ref(),
+        time::Instant::now(),
+    )
+    .await;
+    let queued = jobs.queued();
+    let [_, Queued::Add { spec, mode, .. }] = queued.as_slice() else {
+        panic!("expected second Upsert add for owned update: {queued:?}");
+    };
+    assert_eq!(spec.url, "http://10.0.0.10:8000");
+    assert_eq!(*mode, WorkerRegistrationMode::Upsert);
+}

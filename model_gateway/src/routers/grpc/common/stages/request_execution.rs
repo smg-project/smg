@@ -72,6 +72,7 @@ use crate::{
             },
             zmq_client::CacheSessionHeaders,
         },
+        inference_pool::{backend_tls_unsupported, pool_unavailable, scope_of_meta},
     },
 };
 
@@ -282,6 +283,27 @@ pub(crate) fn execute_plan<'a>(
     // exit.
     #[inline(always)]
     async move {
+        // Post-selection backstop for Gateway API InferencePool scopes:
+        // gRPC execution never runs under a BackendTLSPolicy and never dispatches
+        // to a worker outside the scoped pool.
+        if let Some(scope) = scope_of_meta(ctx.caller.as_ref()) {
+            if scope.has_tls() {
+                return Err(backend_tls_unsupported(format!(
+                    "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
+                )));
+            }
+            if let Some(workers) = ctx.workers.as_ref() {
+                if !workers
+                    .workers()
+                    .into_iter()
+                    .all(|w| scope.accepts(w.as_ref()))
+                {
+                    return Err(pool_unavailable(format!(
+                        "Selected worker is outside InferencePool {scope}"
+                    )));
+                }
+            }
+        }
         // One bootstrap room per backend request the plan will post: a batched
         // completion fans out one PD dispatch per sub-request, so admission has
         // to claim for all of them or the siblings walk past a gate that only

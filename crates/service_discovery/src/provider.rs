@@ -29,6 +29,8 @@ use super::series;
 pub(super) enum DiscoveryKind {
     #[cfg(any(test, feature = "kubernetes"))]
     Kubernetes,
+    #[cfg(any(test, feature = "kubernetes"))]
+    InferencePool,
     #[cfg(any(test, feature = "file"))]
     File,
     #[cfg(any(test, feature = "slurm"))]
@@ -48,6 +50,10 @@ impl DiscoveryKind {
         match self {
             #[cfg(any(test, feature = "kubernetes"))]
             DiscoveryKind::Kubernetes => "kubernetes",
+            #[cfg(any(test, feature = "kubernetes"))]
+            DiscoveryKind::InferencePool => {
+                smg_worker::inference_pool::INFERENCE_POOL_DISCOVERY_PROVIDER
+            }
             #[cfg(any(test, feature = "file"))]
             DiscoveryKind::File => "file",
             #[cfg(any(test, feature = "slurm"))]
@@ -62,6 +68,8 @@ impl DiscoveryKind {
         match self {
             #[cfg(any(test, feature = "kubernetes"))]
             DiscoveryKind::Kubernetes => series::DISCOVERY_KUBERNETES,
+            #[cfg(any(test, feature = "kubernetes"))]
+            DiscoveryKind::InferencePool => series::DISCOVERY_INFERENCE_POOL,
             #[cfg(any(test, feature = "file"))]
             DiscoveryKind::File => series::DISCOVERY_FILE,
             #[cfg(any(test, feature = "slurm"))]
