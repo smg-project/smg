@@ -1147,10 +1147,13 @@ pub(super) fn kept_held<'w>(
 /// entry does not meet it, and where a list's records do not stand yet:
 /// the hold then walks the lists and cuts the cell's word.
 ///
-/// The count of the budget starts where that hold starts it for such a
-/// request ([`Ahead::among`]): where the rule may be asked here and the
-/// cell does not hold its word of each list yet. Out of line: a request
-/// that states no demand runs none of it.
+/// Out of line: a request that states no demand runs none of it. The
+/// entries are asked in this function's own lines ([`both_meet_here`]),
+/// and what follows a yes is one function, called last ([`begun_kept`]).
+/// With the test behind a call of its own and the cell's reader in this
+/// function, a request whose demand a worker fails paid 24 instructions
+/// more here, and one whose demand both lists meet 21, counted with
+/// Callgrind.
 #[inline(never)]
 fn kept_met<'w>(
     engine: Loaded<'_, '_>,
@@ -1159,16 +1162,34 @@ fn kept_met<'w>(
     cell: &'w RuleCell,
     call: &mut Call,
 ) -> Option<Kept<'w>> {
-    if !both_meet(engine, request, lists) {
+    if !both_meet_here(engine, request, lists) {
         return None;
     }
+    Some(begun_kept(engine, request, lists, cell, call))
+}
+
+/// [`kept_met`] behind its test: the cell's reader ([`read_kept`]), for a
+/// request whose hard demand every worker of both lists meets.
+///
+/// The count of the budget starts where that hold starts it for such a
+/// request ([`Ahead::among`]): where the rule may be asked here and the
+/// cell does not hold its word of each list yet. Out of line: a request
+/// whose demand a worker fails runs none of it.
+#[inline(never)]
+fn begun_kept<'w>(
+    engine: Loaded<'_, '_>,
+    request: &PlaceRequest<'_>,
+    lists: &PairLists<'w>,
+    cell: &'w RuleCell,
+    call: &mut Call,
+) -> Kept<'w> {
     // The two tests ahead of the rule, as the reader makes them: where one
     // of them answers the hold, nothing is asked and no clock is read.
     let spec = engine.document.spec.engine();
     if !holds_both(cell) && spec.pair_turns_for(request.model) && !nothing_pairs(lists) {
         call.begin(request);
     }
-    Some(read_kept(engine, request, lists, cell, call))
+    read_kept(engine, request, lists, cell, call)
 }
 
 /// [`Ahead::of`]'s tests, in its order, over the places `cell` keeps of
@@ -1551,6 +1572,19 @@ fn demanding_alone(request: &PlaceRequest<'_>) -> bool {
 /// it, and keeps the lines it had.
 #[inline(never)]
 fn both_meet(engine: Loaded<'_, '_>, request: &PlaceRequest<'_>, lists: &PairLists<'_>) -> bool {
+    both_meet_here(engine, request, lists)
+}
+
+/// [`both_meet`] in its caller's own lines: one read of each list's cell
+/// and one judgement of its entry. A caller that stands out of line
+/// itself takes it so ([`kept_met`]), and asks the two lists behind no
+/// call.
+#[inline(always)]
+fn both_meet_here(
+    engine: Loaded<'_, '_>,
+    request: &PlaceRequest<'_>,
+    lists: &PairLists<'_>,
+) -> bool {
     let demands = request.demands;
     let meets = |list: LentList<'_>, role: Role| {
         let members = engine.members_kept(list);
