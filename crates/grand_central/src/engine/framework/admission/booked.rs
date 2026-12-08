@@ -492,6 +492,25 @@ impl Hold {
     pub(crate) fn keeps(&self) -> bool {
         self.enforce || self.share < 1.0
     }
+
+    /// What this host's own parts may add to a load limit under a `share`
+    /// below 1, beside what its workers hold: the one statement of the
+    /// share's bound. `room` is the ceiling less what the workers hold,
+    /// and `sent` is this host's own sends in what they hold
+    /// ([`super::LoadLimitSums::whole_and_sent`]). Those sends are the
+    /// host's, as what it added since: its whole side stays under its
+    /// share of the ceiling less the reports' side. Here the host's sends
+    /// stand on the right, so with none of them the bound is the share of
+    /// the room.
+    ///
+    /// A booking holds the host's parts beside the one judged to it
+    /// ([`LoadLimits::book`]). The look for a request to put out lacks by
+    /// it too.
+    #[inline(always)]
+    pub(super) fn own_bound(&self, room: f64, sent: f64) -> f64 {
+        let share = self.share;
+        share * room - (1.0 - share) * sent
+    }
 }
 
 impl LoadLimits {
@@ -938,22 +957,15 @@ impl LoadLimits {
                 let with = if among { others } else { others + asked };
                 if shared {
                     // Two tests. The host's parts beside the one judged
-                    // stand inside its share, and the room holds the
-                    // part beside them. So a part larger than the share
-                    // holds where the room takes it, and the host stands
-                    // above its share by one part at the most.
+                    // stand inside its share ([`Hold::own_bound`]), and
+                    // the room holds the part beside them. So a part
+                    // larger than the share holds where the room takes
+                    // it, and the host stands above its share by one
+                    // part at the most. The room is the ceiling less
+                    // what the workers hold.
                     let mine = if among { others - asked } else { others };
-                    // The room is the ceiling less what the reports hold,
-                    // and the workers' parts hold this host's own sends
-                    // beside the reports' values. Those sends are the
-                    // host's, as what it added since: its side beside
-                    // the part stays under its share of the ceiling less
-                    // the reports' side. Here the host's terms stand on
-                    // the left, so the whole share's rule is the arm
-                    // below.
-                    let share = self.hold.share;
                     let room = ceiling - held;
-                    mine <= share * room - (1.0 - share) * sent && with <= room
+                    mine <= self.hold.own_bound(room, sent) && with <= room
                 } else {
                     // The whole share: the first test follows from the
                     // second, which stands here as it stood. No part is

@@ -468,8 +468,12 @@ impl LoadLimits {
     /// limit, under the ceiling of a band of `level`: the load limit's use
     /// and the part, less that ceiling, read as the booking's own rule
     /// reads them ([`Self::book`]). A host that keeps to a share lacks by
-    /// its share's room. A part over a load limit's whole ceiling lacks
-    /// what stands over the reopen mark. A load limit that sizes no request
+    /// the booking's two tests, and by the larger: what its other parts
+    /// stand over the share's bound ([`super::Hold::own_bound`]), and what
+    /// the room lacks for the part beside them. A request that large lets
+    /// both tests pass behind its end. At the whole share the second is
+    /// the larger. A part over a load limit's whole ceiling lacks what
+    /// stands over the reopen mark. A load limit that sizes no request
     /// lacks nothing, whatever its use: it only gates.
     fn lacks(&self, part: impl Booked, pools: u8) -> [f64; RULES] {
         let mut lacks = [f64::NEG_INFINITY; RULES];
@@ -491,8 +495,9 @@ impl LoadLimits {
             *lack = if asked > whole {
                 held + added - rule.reopen * ceiling
             } else {
-                let share = self.hold.share;
-                added + asked - (share * (ceiling - held) - (1.0 - share) * sent)
+                let room = ceiling - held;
+                let over_share = added - self.hold.own_bound(room, sent);
+                over_share.max(added + asked - room)
             };
         }
         lacks

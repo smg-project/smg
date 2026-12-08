@@ -128,31 +128,35 @@ fn the_third_word_holds_each_sent_term_and_the_admissions_own_count() {
 }
 
 /// The share's rule across a restate. A quarter of a room of 24 is six
-/// requests, and six sends use it up. A restate moves them from what the
-/// host added since into its workers' parts, where they are the host's
-/// own still: no part books behind it. A send that ends gives its share
-/// back at its worker's next restate, and a report that states the sends
-/// leaves the host its share of the room that is left.
+/// requests, and the host places those six and one part more: seven
+/// sends. A restate moves them from what the host added since into its
+/// workers' parts, where they are the host's own still: no part books
+/// behind it. A send that ends gives its share back at its worker's next
+/// restate, and a report that states the sends leaves the host its share
+/// of the room that is left, and one part more.
 #[test]
 fn a_hosts_sends_stay_on_its_side_of_the_share_across_a_restate() {
     let start = Instant::now();
     let (room, tally) = sharing(0.25, start);
     let part = Part::of(&request(-100));
     let sent = start + Duration::from_secs(1);
-    for at in 0..6 {
+    for at in 0..7 {
         assert!(
             room.load_limits.book(part, FIRST),
-            "{at} of the share's six"
+            "{at} of the share's six and one more"
         );
         room.send(&tally, at % 2, 0, sent);
         room.load_limits.unbook(part, FIRST);
     }
-    assert!(!room.load_limits.book(part, FIRST), "six are out, of six");
-    room.admitted.swept(&room.clock, sent);
-    assert_eq!(room.first(), (6.0, 24.0, 2));
     assert!(
         !room.load_limits.book(part, FIRST),
-        "the six are the host's own behind the restate"
+        "seven are out, over the share's six"
+    );
+    room.admitted.swept(&room.clock, sent);
+    assert_eq!(room.first(), (7.0, 24.0, 2));
+    assert!(
+        !room.load_limits.book(part, FIRST),
+        "the seven are the host's own behind the restate"
     );
     assert!(
         !room.load_limits.candidate(part, FIRST),
@@ -166,8 +170,9 @@ fn a_hosts_sends_stay_on_its_side_of_the_share_across_a_restate() {
         "an end moves no load limit"
     );
     room.admitted.swept(&room.clock, sent);
-    assert_eq!(room.first(), (4.0, 24.0, 2));
-    // A quarter of 20, less three quarters of the four that are out.
+    assert_eq!(room.first(), (5.0, 24.0, 2));
+    // A quarter of 19, less three quarters of the five that are out, is
+    // one: one part stands inside it, and one more books beside it.
     for at in 0..2 {
         assert!(
             room.load_limits.book(part, FIRST),
@@ -177,15 +182,17 @@ fn a_hosts_sends_stay_on_its_side_of_the_share_across_a_restate() {
     assert!(!room.load_limits.book(part, FIRST), "and no third");
     room.load_limits.unbook(part, FIRST);
     room.load_limits.unbook(part, FIRST);
-    // Each worker's report states its sends: four requests wait in all.
+    // Each worker's report states its sends: five requests wait in all.
     let later = sent + Duration::from_secs(1);
-    let loads = room.loads(&[(0, 1), (1, 3)], later);
+    let loads = room.loads(&[(0, 2), (1, 3)], later);
     room.admitted.reported(&loads, &room.clock, later);
-    assert_eq!(room.load_limits.sums[0].whole_and_sent(), (4.0, 24.0, 0.0));
+    assert_eq!(room.load_limits.sums[0].whole_and_sent(), (5.0, 24.0, 0.0));
+    // A quarter of 19 is 4.75: four parts stand inside it, and one more
+    // books beside them.
     for at in 0..5 {
         assert!(
             room.load_limits.book(part, FIRST),
-            "{at} of a quarter of 20"
+            "{at} of a quarter of 19 and one more"
         );
     }
     assert!(!room.load_limits.book(part, FIRST), "and no sixth");
@@ -284,8 +291,10 @@ const fn sized(tokens: u32) -> Part {
 
 /// What the two roads of a share below 1 say of `part`: the booking,
 /// which reads the part among the tried ones, and the look, which reads
-/// it beside them. A part that books is given back. No third road judges
-/// under such a share: its hold keeps a booking ([`Hold::keeps`]).
+/// it beside them. A part that books is given back. The pair that hands
+/// on the room of a request put out runs the same body. No judgment
+/// with nothing booked runs under such a share: its hold keeps a
+/// booking ([`Hold::keeps`]).
 fn both(load_limits: &LoadLimits, part: Part) -> [bool; 2] {
     let looked = load_limits.candidate(part, FIRST);
     let booked = load_limits.book(part, FIRST);
@@ -538,4 +547,49 @@ fn a_host_above_its_share_places_nothing_until_its_own_side_is_inside_it() {
         [false; 2],
         "and no second beside it"
     );
+}
+
+/// The look for a request to put out lacks by the booking's two tests, and
+/// asks a victim by the larger lack ([`LoadLimits::put_out`]). The report
+/// states 800 of the 1,000 here, two listed requests of 100 among them,
+/// and the host keeps a quarter. An arrival of 301 lacks 101 of the room:
+/// no request of 100 serves, and both stay. An arrival of 201 lacks one
+/// token of the room, and nothing of its share: one request goes. The host
+/// then sends 60, ten over its quarter of the room. An arrival of 100
+/// lacks those ten, though the room takes it: the other request goes.
+#[test]
+fn an_arrival_asks_a_victim_by_the_larger_of_the_bookings_two_lacks() {
+    let start = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    // Two entries, the higher first: its bands may put a request out.
+    let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
+        bands,
+        ..BandTerms::default()
+    });
+    let hold = Hold {
+        enforce: true,
+        share: 0.25,
+        entries: BandEntries::of(entries).putting_out([true, false]),
+        ..COUNT_ONLY
+    };
+    let terms = [(QUEUED, 1.0), (CostTerm::SentTokens, 1.0)];
+    let rule = LoadLimitRule {
+        reopen: 0.9,
+        ..load_limit(&terms, 1000.0, Some(&tally))
+    };
+    let room = room_holding(hold, |_| vec![rule], 1);
+    room.staffed(&room.loads(&[(0, 800)], start), start);
+    let list = room.load_limits.put_out_list().expect("a right is stated");
+    for _ in 0..2 {
+        assert!(list.list(sized(100), FIRST, -50).is_some(), "listed");
+    }
+    let out = |tokens| room.load_limits.put_out(sized(tokens), FIRST, 0);
+    assert_eq!(out(301), None, "101 of the room, and a request frees 100");
+    assert_eq!(list.held(), (2, 2));
+    assert_eq!(out(201), Some(-50), "one token of the room");
+    assert_eq!(list.held(), (2, 1));
+    room.send(&tally, 0, 60, start);
+    assert_eq!(out(100), Some(-50), "ten over the share's fifty");
+    assert_eq!(list.held(), (2, 0));
+    assert_eq!(out(100), None, "nobody is listed more");
 }
