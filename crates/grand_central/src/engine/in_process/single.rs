@@ -1097,10 +1097,7 @@ pub(super) fn decide(
                 narrowed = held;
                 &narrowed
             }
-            Err(unmet) => {
-                MEETING.set(meeting.unwrap_or_default());
-                return shed(own, request, ShedReason::NoEndpoints, unmet.stage());
-            }
+            Err(unmet) => return left_nobody(own, request, meeting, unmet),
         }
     };
     let facts = &mut request.facts;
@@ -1699,6 +1696,28 @@ fn held_taking<'a>(
         return Ok(cx);
     }
     walked_in(records, cx, meeting.insert(MEETING.take()))
+}
+
+/// The shed of a request whose demands leave its list nobody ([`held`]):
+/// no endpoint, under the stage of the demand that took its last worker
+/// ([`UnmetDemand::stage`]). The calling thread's list of places is put
+/// back first ([`MEETING`]), as [`decide`] puts it back behind a decision.
+///
+/// Cold and out of line: its code stays off the path of a request whose
+/// demands a worker meets, and out of the pass that holds [`decide`]. The
+/// guarded pass of a host's own entry ([`Loaded::decide_into`]) is built
+/// into its caller only while the compiler counts it small enough, and
+/// this shed, with the list's return, was part of that count.
+#[cold]
+#[inline(never)]
+fn left_nobody(
+    own: Loaded<'_, '_>,
+    request: &Request<'_>,
+    meeting: Option<Vec<u32>>,
+    unmet: UnmetDemand,
+) -> Decision {
+    MEETING.set(meeting.unwrap_or_default());
+    shed(own, request, ShedReason::NoEndpoints, unmet.stage())
 }
 
 /// The constraints a request that states a hard demand is decided under:
