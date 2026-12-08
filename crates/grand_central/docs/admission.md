@@ -21,7 +21,7 @@ The plugin contract said a band is 0 without the gateway's priority scheduler: a
 [Decision 6](design-decisions.md#decision-6-a-gateway-under-a-controller-that-gets-no-answer-in-time) of that design lets a gateway decide by itself when its controller is late: here that gateway places no request of a held band.
 
 **Six parts of this page are proposed, and one is a note.**
-[A scheduler by band](#a-scheduler-by-band) gives an admission the words of the gateway's own priority scheduler: that it gets them is settled, and each word is a decision.
+[A scheduler by band](#a-scheduler-by-band) gives an admission the words of the gateway's own priority scheduler: that it gets them is settled, and each word has its decision.
 [The order inside a band](#the-order-inside-a-band) proposes one word more, and one criterion of fit for every order.
 [The road for the gateway's flags](#the-road-for-the-gateways-flags) proposes how a spec takes over the gateway's own admission.
 
@@ -757,7 +757,7 @@ A shed reason of the hold's own would need no kept name, but `ShedReason` is clo
 Built: the block `scheduler` and its list `queues`, a queue's `priority`, `size`, `timeout_ms`, `reserved_share` and `starvation_threshold_ms`, and the section `tenants`, as far as [Build order](#build-order) says.
 Not built: preemption, which decision 34 recommends later.
 
-That scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
+The priority scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
 An admission states the same in the list `scheduler.queues`, of one to four queues.
 A queue's words are a hold's words, so a scheduler and a load limit come together.
 A tenant is the caller that a request belongs to, under the gateway's own key for it: [the spec's page](policy-spec.md#the-tenant-and-the-priority-band) lists that key's four forms.
@@ -769,7 +769,7 @@ Left out, the cap is the sum of the queues' sizes.
 An admission is on where a binding names it: no word of the block switches it.
 Decision 57 gave the block these three parts.
 
-| The gateway's scheduler | The word, in a queue of `scheduler.queues` | Bounds | Default |
+| In the gateway's priority scheduler | The word, in a queue of `scheduler.queues` | Bounds | Default |
 |---|---|---|---|
 | A class, by `X-SMG-Priority`. | `priority`: the queue's bands, `min` and `max`, as `match.priority` reads them. The header stays the host's. | No band stands in two queues, and none is left out between two. | Every band |
 | `queue_size` | `size`: the most tickets of the queue's bands in one host. | 1 to 65535, and at most the scheduler's `size` where one is written. | Required |
@@ -814,7 +814,7 @@ Decision 57 gave the block these three parts.
   A part over the whole ceiling still fits a quiet load limit, at or under its band's `reopen` mark.
 
 - **A reserve is kept whole.**
-  The scheduler holds back only a reserve's unused part: it counts each class's slots, and it can preempt.
+  The priority scheduler holds back only a reserve's unused part: it counts each class's slots and can preempt.
   A pool's reports state no band, and the engine puts no request out.
   So a share stays free whoever fills the rest, but for a starved ticket.
 
@@ -847,11 +847,11 @@ Decision 57 gave the block these three parts.
   An ask states the band as its host stated it, and the controller cuts it by its own spec.
 
 - **Preemption.**
-  The scheduler cancels a lower class's request that has sent no byte.
+  The priority scheduler cancels a lower class's request that has sent no byte.
   Here that needs the wire's reserved `Preempt`, a host's word that no byte was sent, a worker's cancel and a refusal of its own.
   Decision 34 recommends later.
 
-The queues below give three bands numbers of the scheduler's defaults, in a scheduler that holds every band up to 100.
+The queues below give three bands numbers of the priority scheduler's defaults, in a scheduler that holds every band up to 100.
 A queue for the bands 1 to 99 stands between them, since the ranges leave no band out.
 The fragment leaves out the scheduler's `mode`, `retry_after_s` and `size`, and each queue the words whose default it takes.
 
@@ -1220,8 +1220,8 @@ Under `--grand-central on`, a spec that holds meets them so:
 - On main the gateway states a band with its priority scheduler on or off.
   This design refuses a holding spec beside that scheduler, so it reads the band with the scheduler off.
 
-- The band is the class the `X-SMG-Priority` header names, by the scheduler's own classes and its bound for a tenant.
-  Each is read with the scheduler off too, and the contract now says 0 where the host states none.
+- The band is the class the `X-SMG-Priority` header names, by the priority scheduler's own classes and its bound for a tenant.
+  Each is read with that scheduler off too, and the contract now says 0 where the host states none.
 
 - An encode request states its caller as every request does.
   So an `epd` binding's admission judges it by its band, and a limit charges its tenant.
@@ -1285,7 +1285,7 @@ A flag passes three steps, each in a release of its own:
   Each carries `Retry-After`.
 
 - **A take-over changes answers.**
-  A scheduler's wait that ran out answers 503, and the hold's answers 429, by decision 14.
+  The priority scheduler's wait that ran out answers 503, and the hold's answers 429, by decision 14.
   The release that takes a row's first step says so.
 
 ## Count-only
@@ -1816,7 +1816,7 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
    Without it a controller hands tickets to gateways that refuse them.
 
 8. Which header states the band in an SMG gateway.
-   Recommended: `X-SMG-Priority`, with the scheduler's own classes and tenant bound, each read with the scheduler off.
+   Recommended: `X-SMG-Priority`, with the priority scheduler's own classes and tenant bound, each read with that scheduler off.
    The contract's sentence "0 without a scheduler" then changes: it now says 0 where the host states none.
 
 9. How a load limit avoids flapping.
@@ -1903,7 +1903,7 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
 
 29. A scheduler's list `queues`: at most four queues, each for a range of bands.
     Recommended: yes.
-    It is where an admission keeps the scheduler's words by class, and a plan's bindings still name one admission.
+    It is where an admission keeps the priority scheduler's words by class, and a plan's bindings still name one admission.
 
 30. A queue's own `size` and `timeout_ms`.
     Recommended: yes.
@@ -1911,10 +1911,10 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
 
 31. A band's reserve, `reserved_share`.
     Recommended: a share of every load limit's ceiling, kept free but for a starved ticket, and no floor: a load limit's ceiling is no count of slots.
-    The scheduler's road holds back only a reserve's unused part: it needs requests in flight counted by band, and preemption.
+    The priority scheduler holds back only a reserve's unused part: it needs requests in flight counted by band, and preemption.
 
 32. Ageing, `starvation_threshold_ms`.
-    Recommended: yes, as the scheduler's threshold does it, with a ticket's end `aged` on the tickets' counter.
+    Recommended: yes, as the priority scheduler's threshold does it, with a ticket's end `aged` on the tickets' counter.
     A band that states none does not age.
 
 33. A tenant's highest band.

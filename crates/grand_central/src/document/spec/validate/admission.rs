@@ -114,7 +114,7 @@ const OLD_WORDS: [(&str, &str); 7] = [
     ),
     (
         "queue_size",
-        "left out: a queue under `scheduler.queues` states its `size` and holds the bands of its `priority`, every band where it states none; the cap over all queues is `scheduler.size`",
+        "left out: a queue under `scheduler.queues` states its `size` and holds the bands of its `priority`, every band where it states none; an admission of the old layout that wrote no `priority` held the bands under 0, and its queue writes `priority: { max: -1 }`; the cap over all queues is `scheduler.size`",
     ),
     (
         "queue_timeout_ms",

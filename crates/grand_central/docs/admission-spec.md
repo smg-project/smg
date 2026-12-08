@@ -33,7 +33,7 @@ A limit of an admission that is on counts under `count-only` and refuses under `
 **A binding's `admission` takes a name of that section, and an admission that a binding names is on.**
 One that no binding names is checked for its shape and does nothing: no series, no judging and no cost.
 
-The form main reserves is still read.
+The form v1 reserved is still read.
 `admission: { enabled: false }` names no admission, and so does the key with nothing under it.
 `admission: { enabled: true }` stays refused, and the refusal names the new form.
 So a spec that wrote the reserved form still validates.
@@ -69,11 +69,9 @@ An admission adds three words of that kind, over the bindings that can take one 
 
 - Those of one plan name one admission among them: each names it, or names none.
   Two names would keep two orders over one pool.
+  The rule stands beside labels: two label sets of one model may share a worker, and the engine keeps one admission for a model's list.
 
 - The bindings of one admission that take one model's requests state the same `match.labels`: they read the same workers.
-
-- The rule of one admission stands beside labels.
-  Two label sets of one model may share a worker, and the engine keeps one admission for a model's list.
 
 - Their profiles of one side keep one tally of sends: the same `sent_ttl_ms` and `sent_report_delay_ms`.
 
@@ -315,7 +313,7 @@ No release held either old word, and the wire carries neither.
 - **The entry's own number.**
   A line had a limit: its capacity less its headroom, summed over its pool.
   A load limit's number is its *ceiling*, so no sentence reads "a load limit's limit".
-  The entry's five fields kept their names in that piece.
+  The entry's five fields kept their names in that piece, and `capacity` has since become `capacity_per_worker`.
 
 - **`limits` beside it.**
   A bare `limits` beside `load_limits` reads as the general word.
