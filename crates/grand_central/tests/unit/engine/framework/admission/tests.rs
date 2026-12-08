@@ -511,17 +511,35 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
         assert_eq!(booked, looked, "{sent} sent, {tokens} asked: the look");
         assert_eq!(free.0, holds, "{sent} sent, {tokens} asked");
     }
-    // One body: no copy of the rule stands beside it.
+    // One body: no copy of the rule stands beside it. The share's bound
+    // is stated once, and the look for a request to put out reads it
+    // where the booking does.
     let booking = include_str!("../../../../../src/engine/framework/admission/booked.rs");
     let load_limits = include_str!("../../../../../src/engine/framework/admission.rs");
-    let stands = |text: &str| booking.matches(text).count() + load_limits.matches(text).count();
+    let look = include_str!("../../../../../src/engine/framework/admission/put_out.rs");
+    let sources = [booking, load_limits, look];
+    let stands = |text: &str| {
+        sources
+            .iter()
+            .map(|source| source.matches(text).count())
+            .sum::<usize>()
+    };
     assert_eq!(stands("fn holds_booked("), 1, "one body");
     assert_eq!(stands("self.holds_booked(part, pools, true, true)"), 1);
     assert_eq!(stands("self.holds_booked(part, pools, false, false)"), 1);
     assert_eq!(stands("self.holds_booked(part, pools, true, false)"), 1);
     assert_eq!(stands("<= rule.reopen * ceiling"), 1, "one reopen compare");
     assert_eq!(stands("<= self.hold.share * (ceiling - held)"), 1);
-    assert_eq!(stands("- (1.0 - share) * sent"), 1, "one arm under a share");
+    assert_eq!(
+        stands("- (1.0 - share) * sent"),
+        1,
+        "one bound under a share"
+    );
+    assert_eq!(
+        stands("self.hold.own_bound(room, sent)"),
+        2,
+        "the booking and the look"
+    );
 }
 
 /// A look judges a part beside every part that stands booked, and writes

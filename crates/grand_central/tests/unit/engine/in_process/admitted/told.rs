@@ -134,8 +134,9 @@ fn a_held_requests_end_beside_a_booking_takes_its_send_alone() {
 /// A word of a pick that bears a booked part ends that part. A held request
 /// given up unsent leaves the load limit at its release. And each dispatch
 /// ends its request's part: half of a room of sixteen is eight requests, and
-/// eight held requests pass one behind the other, each sent. A part that
-/// stood on behind its dispatch would fill that half at the fourth.
+/// the host places that half and one part more. So nine held requests pass
+/// one behind the other, each sent, and the tenth is held. A part that
+/// stood on behind its dispatch would hold the sixth.
 #[test]
 fn a_dispatch_and_a_release_of_a_booked_request_end_its_part() {
     let (engine, list, members) = keeping(0.5, AdmissionMode::Enforce);
@@ -146,7 +147,7 @@ fn a_dispatch_and_a_release_of_a_booked_request_end_its_part() {
 
     let asks = request(-100, 0, WorkerLists::Single(members.lent()));
     let mut flying = Vec::new();
-    let ninth = loop {
+    let tenth = loop {
         match engine.place(&asks) {
             Ok(mut placement) => {
                 placement.sent(Side::Single);
@@ -155,10 +156,10 @@ fn a_dispatch_and_a_release_of_a_booked_request_end_its_part() {
             Err(unplaced) => break unplaced,
         }
     };
-    assert_eq!(flying.len(), 8, "half of sixteen");
-    assert_eq!(told(engine, &list), (8.0, 8), "eight sends and no part");
-    let Unplaced::Held(ticket) = ninth else {
-        panic!("the ninth is held: {ninth:?}");
+    assert_eq!(flying.len(), 9, "half of sixteen and one part more");
+    assert_eq!(told(engine, &list), (9.0, 9), "nine sends and no part");
+    let Unplaced::Held(ticket) = tenth else {
+        panic!("the tenth is held: {tenth:?}");
     };
     engine.give_up(ticket, ReleaseReason::ClientGone);
     drop(flying);

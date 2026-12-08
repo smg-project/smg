@@ -458,6 +458,13 @@ Requests that arrive together are then judged with each other's parts.
 Such a spec pays what one that holds requests pays for each word of a lease and for a pair: [Cost](admission.md#cost) has the counts.
 The standalone service judges at the whole `share`, whatever the spec states: a controller keeps one room for every gateway.
 
+A gateway's part is `share` of what the workers' reports leave of the ceiling, and its requests that no report states yet count against it.
+A gateway keeps its other requests inside that part, and one request more may pass it where the room holds that request.
+So a request that asks more than one gateway's part still gets its turn.
+
+Gateways whose shares sum to 1 can still exceed the room, by one request each.
+A request can be as large as the room, so at the worst that is as many rooms as there are gateways.
+
 Under `enforce` the engine holds a request of a held band that finds no room.
 A load limit is crossed, its part does not fit, or a ticket of its model waits ahead.
 The engine does so in a host that says it holds requests, as an SMG gateway whose priority scheduler is off does, and any other host refuses `enforce`.

@@ -521,6 +521,13 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   A request *fits* a load limit that stands under its ceiling and stays at or under it with that part.
   A part over the whole ceiling fits a load limit at or under its `reopen` mark, and under its ceiling.
 
+- **Fitting under a `share`.**
+  With `share` under 1 a gateway's part is `share` of what the workers' reports leave of the ceiling.
+  A request fits where its gateway's other requests that no report states yet stand inside that part, and the room holds the request beside them.
+
+- So a request that asks more than that part still fits where the pool is quiet, and a gateway can stand over its part by one request.
+  A part that the whole ceiling cannot hold fits as before, by the `reopen` mark alone.
+
 - **Several load limits.**
   A request fits where it fits every load limit of its admission, each by its own size.
   No load limit's room pays for another's: a request that one load limit cannot take waits.
@@ -860,6 +867,9 @@ Decision 57 gave the block these three parts.
 
 - **A victim** is a placed request of the arrival's admission and model, of a band under the arrival's queue, that has sent no byte of its answer.
   Its part is at least what the arrival lacks on each load limit: the use and the arrival's part, less its band's ceiling.
+
+- **With `share` under 1** the arrival can also lack room in its gateway's part: its gateway's other requests, less that part.
+  A victim's part is then at least the larger of the two lacks.
 
 - A request whose ticket took its turn starved is never put out.
   It has waited its queue's threshold, and ageing gave it that turn.
@@ -1343,13 +1353,16 @@ For those bands that changes the design's decision 6, which lets a gateway decid
   An encode request's frame takes a ticket there as a pair's does, with an item or with none, and no encoder until its turn.
 
 **With no controller, each gateway holds alone.**
-A fleet of several gateways that each run the spec pays three things:
+A fleet of several gateways that each run the spec pays four things:
 
 - The order holds inside one gateway.
   A low band can take its turn at one gateway while a higher band waits at another.
 
 - No gateway sees another's sends before the workers' next reports.
   Set `share` to one over the number of gateways, or together they can pass that many times the room.
+
+- Gateways whose shares sum to 1 can still exceed the room, by one request each.
+  A request can be as large as the room, so at the worst that is as many rooms as there are gateways.
 
 - Under `share`, a gateway with nothing held leaves its part unused.
   And the scheduler's cap bounds each gateway, not the fleet.
@@ -1586,7 +1599,7 @@ Log lines come at an edge, and none at a request:
 | What | How this design answers it |
 |---|---|
 | A burst meets an open gate. | Arrivals and turns take from one room, and the tally counts each send at once. A burst passes only as far as it fits. |
-| Several gateways release at once. | Under a controller there is one room. Without one, `share` bounds each gateway. A skew of one round of reports remains. |
+| Several gateways release at once. | Under a controller there is one room. Without one, `share` bounds each gateway, to its part and one request more. A skew of one round of reports remains. |
 | A gateway shuts down while it holds requests. | It closes the step first and refuses each request at once. The client retries elsewhere. |
 | The load feed stops. | No fresh report closes the gate, for the held bands alone. The step adds no feed of its own. `load_limit_workers` at zero is the alarm. |
 | Requests end sooner than reports come. | A load limit lets a send go at its request's end, and hands the room out between two reports. With no end told, it holds until the next report. |
@@ -1695,6 +1708,12 @@ Log lines come at an edge, and none at a request:
 - **At a `share` under 1 a booking reads the host's own sends in what the workers hold**: about seven instructions a booking.
   Under `count-only` a single request pays 6.2 to 7.2 more, and a pair, which books twice, 8.4 to 15.1.
   At the whole `share` it reads none.
+
+- **Such a booking tests its request twice**, against its host's part and against the room: about four instructions more a load limit.
+  Under `count-only` a single request pays 3.7 to 4.6 more, and a pair, which books twice, 8.5 to 9.9.
+
+- One pair cell, `pair_bucket` at 64 workers, reads 7.4 to 11.2: its runs stand 2.2 apart.
+  At the whole `share` a booking pays none of it.
 
 - **The latch** lives beside the engine's value for the pool's worker lists.
   A load report restates one worker's part, on the task that follows the load channel.
@@ -1976,7 +1995,8 @@ The six single cells read level, and so do `pair_round_robin`, `pair_random`, `p
 The piece that ends a pair's completion where no count and no stage takes one moved four pair cells with no admission on, by `decide_at`.
 `pair_power_of_two`, `pair_least_load`, `pair_bucket` and `pair_sessions_later` read 45.0 to 48.4 fewer, 0.69 percent at most: each side's completion built a word that nobody took, and the decode's built its lent lease first.
 `power_of_two` and `least_load` read 1.0 to 1.2 fewer.
-The other single cells read level by both entries, and so do `pair_round_robin`, `pair_random`, `pair_passthrough` and `pair_round_robin_later`.
+The other single cells read level by both entries.
+`pair_round_robin`, `pair_random`, `pair_passthrough` and `pair_round_robin_later` read level by `decide_at`, the one entry that counted them.
 
 The cells to count, head against parent:
 

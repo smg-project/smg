@@ -282,14 +282,16 @@ fn an_encode_request_handed_made_is_asked_in_its_band_as_cut() {
 /// an entry that issues no lease the request takes the admission's step
 /// and its booking ends at once, as a pair's does there. It is counted
 /// against the room that the kept bookings leave, and no part of it stays
-/// booked: three requests in a row pass at each such entry, in a room of
-/// two. The entry that issues a lease keeps the booking under the pair's
-/// lease, as a pair's is kept. So two requests pass there and book, and
-/// the third counts `would-hold` and is placed at once with no part
+/// booked: four requests in a row pass at each such entry, where kept parts
+/// would leave the fourth no room. The entry that issues a lease keeps the
+/// booking under the pair's lease, as a pair's is kept. So three requests
+/// pass there and book, this host's half of the room and one part more,
+/// and the fourth counts `would-hold` and is placed at once with no part
 /// booked.
 #[test]
 fn an_encode_request_under_a_share_books_under_its_lease_alone() {
-    // Two prefills of two sends each: this host's half of that room is two.
+    // Two prefills of two sends each: this host's half of that room is two,
+    // and it places one part more.
     let host = admitting_at(100, 2, 0.5);
     let said = (&[of(1), of(1)][..], &[1, 1][..]);
     let keys = [Identity::plain("item")];
@@ -320,26 +322,30 @@ fn an_encode_request_under_a_share_books_under_its_lease_alone() {
         used
     };
 
-    for _ in 0..3 {
+    for _ in 0..4 {
         let decided = own(&mut placed);
         assert!(decided.pick().is_some(), "no pick: {decided:?}");
     }
-    assert_eq!(judged(entry), (3, 0), "the lists' own decision");
-    for _ in 0..3 {
+    assert_eq!(judged(entry), (4, 0), "the lists' own decision");
+    for _ in 0..4 {
         let unleased = entry.decide_encode_without_lease(&asks, items, &mut placed, now);
         assert!(unleased.expect("a decision").pick().is_some());
     }
-    assert_eq!(judged(entry), (6, 0), "a deciding thread's entry");
+    assert_eq!(judged(entry), (8, 0), "a deciding thread's entry");
     assert_eq!(booked(), [0.0], "no part stays booked");
     let mut leases = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         let leased = entry.decide_encode_at(&asks, items, &mut placed, || now);
         let (leased, _) = leased.expect("a decision");
         assert!(leased.lease.is_some(), "no lease: {:?}", leased.decision);
         leases.push(leased);
     }
-    assert_eq!(judged(entry), (8, 1), "the entry that issues a lease");
-    assert_eq!(booked(), [2.0], "two parts stay booked under their leases");
+    assert_eq!(judged(entry), (11, 1), "the entry that issues a lease");
+    assert_eq!(
+        booked(),
+        [3.0],
+        "the half and one part more stay booked under their leases"
+    );
 }
 
 /// A request that its decision declines ahead of its pass is asked nothing

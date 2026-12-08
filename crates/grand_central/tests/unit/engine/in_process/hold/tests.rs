@@ -260,15 +260,16 @@ fn an_unbooked_requests_words_count_its_send_and_end_no_booking() {
 /// Under `count-only` at a `share` under 1 a request of a held band that
 /// passes books its part as under `enforce`, in a host that does not say
 /// it holds requests. Requests that arrive together are judged against
-/// the room the others left, and this host uses its share of that room:
-/// the count says what `enforce` would hold. No request waits: one that
-/// does not pass is counted `would-hold` and placed at once with no part
-/// booked, and its send reaches the load limit as ever. A send and a release
-/// end a booking.
+/// the room the others left, and this host uses its share of that room
+/// and one part more: the count says what `enforce` would hold. No
+/// request waits: one that does not pass is counted `would-hold` and
+/// placed at once with no part booked, and its send reaches the load limit
+/// as ever. A send and a release end a booking.
 #[test]
 fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
     // Four workers of two sends each: the load limit's ceiling is eight,
-    // and this host's half of its room is four.
+    // and this host's half of its room is four. A request passes where
+    // the host's other parts stand inside that half: four, and one more.
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let engine = log_hosted(&logging(stock("round_robin"), 1, load_limits, 0.5));
     let list = pool(4);
@@ -279,29 +280,33 @@ fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
     };
     let mut first = place();
     let second = place();
-    let passed = [place(), place()];
+    let passed = [place(), place(), place()];
     let mut over = place();
     let also_over = place();
-    assert_eq!(counted(engine, AdmissionResult::Passed), 4, "its half");
+    assert_eq!(
+        counted(engine, AdmissionResult::Passed),
+        5,
+        "its half and one part more"
+    );
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 2);
     assert_eq!(
         held(engine),
-        (vec![4.0], 4),
+        (vec![5.0], 5),
         "each pass is in the load limit ahead of its send, and no other request"
     );
     first.sent(Side::Single);
-    assert_eq!(held(engine), (vec![4.0], 3), "a send is read once");
+    assert_eq!(held(engine), (vec![5.0], 4), "a send is read once");
     over.sent(Side::Single);
-    assert_eq!(held(engine), (vec![5.0], 3), "read at its send alone");
+    assert_eq!(held(engine), (vec![6.0], 4), "read at its send alone");
     drop(second);
-    assert_eq!(held(engine), (vec![4.0], 2), "given up ahead of its send");
-    // Two sends and two bookings fill this host's half: the next request
-    // does not pass until a booking ends.
+    assert_eq!(held(engine), (vec![5.0], 3), "given up ahead of its send");
+    // Two sends and three bookings stand one part over this host's half:
+    // the next request does not pass until a booking ends.
     let third_over = place();
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 3);
     drop(passed);
     let fits = place();
-    assert_eq!(counted(engine, AdmissionResult::Passed), 5);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 6);
     assert_eq!(held(engine), (vec![3.0], 1));
     drop((first, over, also_over, third_over, fits));
     assert_eq!(held(engine), (vec![2.0], 0), "the two sends");
@@ -954,8 +959,9 @@ fn a_pair_books_its_prefill_to_its_send_and_its_decode_to_its_issue() {
 /// A pair of a held band under `count-only` at a `share` under 1 takes the
 /// road of a pair whose admission holds requests. It is judged once, and
 /// a pass books its part on both pools under its lease, as under
-/// `enforce`. A pair with no room in this host's share of a pool is
-/// counted `would-hold` and placed at once, with no part booked.
+/// `enforce`. This host places its share of a pool's room and one pair
+/// more: the pair behind that one is counted `would-hold` and placed at
+/// once, with no part booked.
 #[test]
 fn a_pair_under_count_only_at_a_share_under_one_books_as_under_enforce() {
     // Two prefills of four sends each, and two decodes of eight: this
@@ -979,14 +985,15 @@ fn a_pair_under_count_only_at_a_share_under_one_books_as_under_enforce() {
     assert_eq!(held(engine), (vec![1.0, 1.0], 0), "the prefill is a send");
 
     // Three more pairs fill this host's half of the prefills' room, and
-    // the next does not pass: its decode is a send at its issue, and its
-    // prefill is in no load limit ahead of its send.
-    let fitted: Vec<_> = (0..3).map(|_| place()).collect();
-    assert_eq!(held(engine), (vec![4.0, 4.0], 3));
+    // one pair more passes beside them: the host's other parts stand
+    // inside the half. The next does not pass: its decode is a send at its
+    // issue, and its prefill is in no load limit ahead of its send.
+    let fitted: Vec<_> = (0..4).map(|_| place()).collect();
+    assert_eq!(held(engine), (vec![5.0, 5.0], 4));
     let over = place();
-    assert_eq!(counted(engine, AdmissionResult::Passed), 4);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 5);
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 1);
-    assert_eq!(held(engine), (vec![4.0, 5.0], 3), "it books none");
+    assert_eq!(held(engine), (vec![5.0, 6.0], 4), "it books none");
     drop((first, fitted, over));
 }
 
