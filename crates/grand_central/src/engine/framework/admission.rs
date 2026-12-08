@@ -2287,15 +2287,16 @@ impl Admitted {
     }
 
     /// States the amounts of the admissions that follow the count of
-    /// hosts anew, for `hosts` hosts that decide alone, this one among
-    /// them: each such admission's part is 1 over that count. A count the
-    /// amounts stand at already changes nothing, and neither does a
-    /// document none of whose admissions follows. Zero says that no count
-    /// is stated, and changes nothing either: until a first count the
-    /// part is zero, as the admission was built. A rate limit then keeps
-    /// each request out for one second ([`Limit::following`]), and a
-    /// load limit passes one request where its room holds it and the
-    /// host's own side is empty, as at any part.
+    /// hosts anew, for the hosts that decide alone as `stated` reads
+    /// them, this one among them: each such admission's part is 1 over
+    /// that count. A count the amounts stand at already changes nothing,
+    /// and neither does a document none of whose admissions follows.
+    /// Zero says that no count is stated, and changes nothing either:
+    /// until a first count the part is zero, as the admission was built.
+    /// A rate limit then keeps each request out for one second
+    /// ([`Limit::following`]), and a load limit passes one request where
+    /// its room holds it and the host's own side is empty, as at any
+    /// part.
     ///
     /// A rate limit's budget turns as a pushed document's does: its
     /// counters are settled at `now` by the amounts that stood, and keep
@@ -2312,12 +2313,17 @@ impl Admitted {
     /// upkeep's pass walks them ([`Self::swept`]): a settle walks a table
     /// by tenant, and no report and no model's first request waits on it.
     /// That lock is held for the holds' parts alone.
-    pub(crate) fn turn(&self, hosts: u32, clock: &DecisionClock, now: Instant) {
+    ///
+    /// The count is read again under the turns' lock: of two turns that
+    /// meet, the upkeep's and a new document's, the later one reads the
+    /// count stated last, so no earlier count is put in force behind it.
+    pub(crate) fn turn(&self, stated: impl Fn() -> u32, clock: &DecisionClock, now: Instant) {
         let stands = |hosts: u32| hosts == 0 || self.hosts.load(Relaxed) == hosts;
-        if !self.follows || stands(hosts) {
+        if !self.follows || stands(stated()) {
             return;
         }
         let _turning = self.turning.lock();
+        let hosts = stated();
         if stands(hosts) {
             return;
         }

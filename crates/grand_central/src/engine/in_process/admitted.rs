@@ -1805,7 +1805,7 @@ impl InProcess {
     /// admissions follows it pays one test.
     pub(super) fn follow_hosts(&self, document: &InForce, now: Instant) {
         if let Some(admitted) = document.spec.engine().admitted() {
-            admitted.turn(self.hosts.load(Acquire), &self.clock, now);
+            admitted.turn(|| self.hosts.load(Acquire), &self.clock, now);
         }
     }
 

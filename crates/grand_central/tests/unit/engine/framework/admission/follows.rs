@@ -109,13 +109,13 @@ fn until_a_count_is_stated_the_part_is_zero() {
     let part = Part::of(&request(-100));
     assert_eq!(part_of(&room.load_limits), 0.0);
     assert_eq!(room.admitted.hosts(), 0);
-    room.admitted.turn(0, &room.clock, start);
+    room.admitted.turn(|| 0, &room.clock, start);
     assert_eq!(room.admitted.hosts(), 0, "no count is stated");
     assert!(room.admitted.awaits_hosts());
     assert_eq!(part_of(&room.load_limits), 0.0);
     assert_eq!(booking(&room, part), 1, "one part, and no second");
     assert!(!room.load_limits.candidate(part, FIRST));
-    room.admitted.turn(1, &room.clock, start);
+    room.admitted.turn(|| 1, &room.clock, start);
     assert!(!room.admitted.awaits_hosts(), "from the first turn on");
     assert_eq!(part_of(&room.load_limits), 1.0);
     assert_eq!(booking(&room, part), 23);
@@ -132,13 +132,13 @@ fn a_turn_moves_the_part_and_takes_nothing_back() {
     let start = Instant::now();
     let room = following(start);
     let part = Part::of(&request(-100));
-    room.admitted.turn(4, &room.clock, start);
+    room.admitted.turn(|| 4, &room.clock, start);
     assert_eq!(room.admitted.hosts(), 4);
     assert_eq!(part_of(&room.load_limits), 0.25);
     assert_eq!(booking(&room, part), 7, "a quarter of 24, and one more");
-    room.admitted.turn(2, &room.clock, start);
+    room.admitted.turn(|| 2, &room.clock, start);
     assert_eq!(booking(&room, part), 6, "a half of 24 and one more: 13");
-    room.admitted.turn(8, &room.clock, start);
+    room.admitted.turn(|| 8, &room.clock, start);
     assert_eq!(booking(&room, part), 0, "over an eighth of 24");
     assert!(
         !room.load_limits.candidate(part, FIRST),
@@ -155,7 +155,7 @@ fn a_turn_moves_the_part_and_takes_nothing_back() {
     assert_eq!(part_of(&later), 0.125);
     assert_eq!(part_of(&room.load_limits), 0.125, "{MODEL}");
     // Back at one host the whole room books: twenty more beside the four.
-    room.admitted.turn(1, &room.clock, start);
+    room.admitted.turn(|| 1, &room.clock, start);
     assert_eq!(booking(&room, part), 20);
 }
 
@@ -173,7 +173,7 @@ fn the_shares_rule_holds_under_a_count_that_moves() {
     let room = of_a_thousand(start);
     let (clock, load_limits) = (&room.clock, &room.load_limits);
     let part = sized(400);
-    room.admitted.turn(4, clock, start);
+    room.admitted.turn(|| 4, clock, start);
     assert!(
         load_limits.book(part, FIRST),
         "over its part, in an empty room"
@@ -182,10 +182,11 @@ fn the_shares_rule_holds_under_a_count_that_moves() {
         !load_limits.book(part, FIRST),
         "400 stand over a part of 250"
     );
-    room.admitted.turn(1, clock, start);
+    room.admitted.turn(|| 1, clock, start);
     assert!(load_limits.book(part, FIRST), "the whole room takes 800");
     assert!(!load_limits.book(part, FIRST), "and no 1,200");
-    room.admitted.turn(8, clock, start + Duration::from_secs(1));
+    room.admitted
+        .turn(|| 8, clock, start + Duration::from_secs(1));
     assert!(
         !load_limits.book(part, FIRST),
         "800 stand over a part of 125"
@@ -213,7 +214,7 @@ fn a_hold_under_a_number_is_never_turned() {
     let room = room_holding(hold, |_| vec![rule], 2);
     room.staffed(&room.loads(&[(0, 0), (1, 0)], start), start);
     assert!(!room.admitted.awaits_hosts());
-    room.admitted.turn(2, &room.clock, start);
+    room.admitted.turn(|| 2, &room.clock, start);
     assert_eq!(room.admitted.hosts(), 0, "no turn");
     assert_eq!(part_of(&room.load_limits), 0.25);
     assert_eq!(booking(&room, Part::of(&request(-100))), 7);
