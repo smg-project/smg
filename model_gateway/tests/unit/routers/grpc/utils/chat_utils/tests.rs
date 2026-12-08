@@ -7,7 +7,8 @@ use llm_tokenizer::{
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent},
     common::{
-        AudioUrl, ContentPart, ImageUrl, InputAudio, JsonSchemaFormat, ResponseFormat, VideoUrl,
+        AudioUrl, ContentPart, ImageUrl, InputAudio, JsonSchemaFormat, ResponseFormat,
+        ToolChoiceValue, VideoUrl,
     },
     profile::ProviderProfile,
 };
@@ -1979,11 +1980,13 @@ fn test_generate_tool_call_id_kimi_k3_opaque_format() {
     // `:`) as the separator, and a history offset that keeps ids unique
     // across turns.
     assert_eq!(
-        generate_tool_call_id("moonshotai/Kimi-K3", "get_weather", 0, 0),
+        CallIdFamily::of("moonshotai/Kimi-K3")
+            .unwrap()
+            .id("get_weather", 0, 0),
         "get_weather_0"
     );
     assert_eq!(
-        generate_tool_call_id("kimi_k3", "get_weather", 1, 5),
+        CallIdFamily::of("kimi_k3").unwrap().id("get_weather", 1, 5),
         "get_weather_6"
     );
 }
@@ -1995,10 +1998,10 @@ fn test_generate_tool_call_id_kimi_k3_continues_across_turns() {
     // K3 matches tool results back to calls by opaque id equality, so a
     // repeated id would be ambiguous to any caller correlating by id.
     let first: Vec<String> = (0..3)
-        .map(|i| generate_tool_call_id("Kimi-K3", "get_weather", i, 0))
+        .map(|i| CallIdFamily::of("Kimi-K3").unwrap().id("get_weather", i, 0))
         .collect();
     let second: Vec<String> = (0..3)
-        .map(|i| generate_tool_call_id("Kimi-K3", "get_weather", i, 3))
+        .map(|i| CallIdFamily::of("Kimi-K3").unwrap().id("get_weather", i, 3))
         .collect();
 
     assert_eq!(first, ["get_weather_0", "get_weather_1", "get_weather_2"]);
@@ -2013,20 +2016,20 @@ fn test_generate_tool_call_id_kimi_k3_continues_across_turns() {
 fn test_generate_tool_call_id_kimi_k2_unchanged() {
     // K2 keeps the globally unique `functions.{name}:{history + index}` form.
     assert_eq!(
-        generate_tool_call_id("moonshotai/Kimi-K2-Instruct", "get_weather", 0, 0),
+        CallIdFamily::of("moonshotai/Kimi-K2-Instruct")
+            .unwrap()
+            .id("get_weather", 0, 0),
         "functions.get_weather:0"
     );
     assert_eq!(
-        generate_tool_call_id("Kimi-K2", "get_weather", 1, 2),
+        CallIdFamily::of("Kimi-K2").unwrap().id("get_weather", 1, 2),
         "functions.get_weather:3"
     );
 }
 
 #[test]
-fn test_generate_tool_call_id_non_kimi_uses_uuid() {
-    let id = generate_tool_call_id("gpt-4o", "get_weather", 0, 0);
-    assert!(id.starts_with("call_"), "got: {id}");
-    assert!(!id.contains("get_weather"), "got: {id}");
+fn non_kimi_models_do_not_use_numbered_call_ids() {
+    assert!(CallIdFamily::of("gpt-4o").is_none());
 }
 
 // --- render -> encode contract -------------------------------------------

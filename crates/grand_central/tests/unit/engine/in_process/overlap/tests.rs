@@ -27,7 +27,10 @@ use crate::{
     },
 };
 
+mod asked_again;
 mod column;
+#[path = "lent/column_tree.rs"]
+mod column_tree;
 mod hash_index;
 mod index;
 mod kept_writes;
@@ -556,6 +559,19 @@ fn holds(blocks: u16, of: u16, source: OverlapSource) -> Overlap {
     }
 }
 
+/// Gives `profile` a second warm-up stage that rules by another window
+/// than the preset's, so the profile is named no row ([`handed_whole`]).
+fn ruled_twice(profile: &mut ProfileSpec) {
+    profile.score.push(
+        ScoreStage::WarmupSlice(WarmupSliceParams {
+            weight: 1.0,
+            secs: Some(7),
+            ..WarmupSliceParams::default()
+        })
+        .into(),
+    );
+}
+
 /// The cache-aware preset with a second warm-up stage that rules by another
 /// window: no one ruling names its warming rows, so the profile is named no
 /// row and its decision is handed the column whole.
@@ -571,14 +587,7 @@ fn named_no_row(change: impl FnOnce(PolicySpec) -> PolicySpec) -> AppliedSpec {
         .profiles
         .get_mut("cache_aware")
         .expect("the preset's profile");
-    profile.score.push(
-        ScoreStage::WarmupSlice(WarmupSliceParams {
-            weight: 1.0,
-            secs: Some(7),
-            ..WarmupSliceParams::default()
-        })
-        .into(),
-    );
+    ruled_twice(profile);
     let spec = AppliedSpec::validate(&change(document)).expect("the document validates");
     assert_eq!(spec.engine().affinity_rows_cap(MODEL, Phase::Single), 0);
     spec
@@ -794,7 +803,7 @@ impl Bed {
         let hashes = hashed(&key[marker..]);
         let entry = TokenKey::of(Cow::Borrowed(key), marker);
         let mut named = None;
-        let decision = decide_hashed(
+        let decision = decide_hashed::<Never>(
             &self.affinity,
             &self.pool,
             &self.spec,
@@ -818,7 +827,7 @@ impl Bed {
                 kept(holders).map(|stands| stands.then_some(0))
             },
             || now,
-            |facts| {
+            |facts, _| {
                 named = facts.named.map(Named::of);
                 match target {
                     Some(position) => picked(position, self.ids[position as usize]),
@@ -1303,7 +1312,7 @@ fn a_string_tree_names_the_worker_a_text_was_sent_to() {
 /// tree, and a request of text is decided inside it. A tokenized request
 /// under the same host is never asked for a text entry, and neither is a
 /// request of text whose host lends no string tree: that one is named no
-/// holder.
+/// holder where its host names it no entry in its token tree either.
 ///
 /// A host that keeps no index and lends both trees has each request
 /// decided in the tree of its kind. A request of text is asked for its
@@ -1345,7 +1354,8 @@ fn a_request_of_text_is_decided_in_the_string_tree_beside_an_index() {
     let (tokenized, of_text) = (prompt(1_000, 4), worded(&text(2_000, 4)));
     assert_eq!(asks(&bed, &request(&of_text, 7, NOW)), 1);
     assert_eq!(asks(&bed, &request(&tokenized, 7, NOW)), 0);
-    // A host that lends its token tree alone: a text is named nobody.
+    // A host that lends its token tree alone, and names a text no entry
+    // in it: the text is named nobody.
     let (affinity, _tree) = lending(false);
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
     assert_eq!(asks(&bed, &request(&of_text, 7, NOW)), 0);

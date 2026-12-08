@@ -48,6 +48,7 @@ mod enforced;
 mod kinds;
 mod narrowed;
 mod trued;
+mod would_refuse;
 
 /// The prompt of each request of these cases: four token ids.
 const PROMPT: [u32; 4] = [7; 4];
@@ -55,7 +56,7 @@ const PROMPT: [u32; 4] = [7; 4];
 /// `document` under the generation `number`, whose first binding names
 /// the admission `batch`: on, with no load limit, under `limits`.
 fn limiting(mut document: PolicySpec, number: u64, limits: Value) -> PolicySpec {
-    let written = json!({ "enabled": true, "rate_limits": limits });
+    let written = json!({ "rate_limits": limits });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
@@ -479,7 +480,7 @@ fn a_pair_that_waits_for_a_prefills_room_is_charged_once() {
 /// of a held band reads one charge and one judgement behind its two asks.
 #[test]
 fn a_single_request_asked_again_is_neither_charged_nor_judged_again() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
     for admission in document.admissions.values_mut() {
@@ -508,7 +509,7 @@ fn a_single_request_asked_again_is_neither_charged_nor_judged_again() {
 /// and one of a held band is charged first and judged then.
 #[test]
 fn a_rate_limit_counts_a_request_of_every_band_and_the_load_limits_judge_their_own() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     let limits = json!([{ "by": "admission", "requests_per_minute": 2 }]);
     for admission in document.admissions.values_mut() {
@@ -655,7 +656,7 @@ fn a_pushed_amount_pays_no_time_its_counter_idled_ahead_of_the_push() {
 fn a_document_says_whether_an_admission_that_is_on_states_a_limit() {
     let charges = |document: &PolicySpec| hosted(document).in_force().charges;
     let limits = json!([{ "by": "admission", "requests_per_minute": 3 }]);
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let limited = limiting(stock("round_robin"), 1, limits.clone());
     assert!(charges(&limited), "limits alone");
     let load_limited = admitting(stock("round_robin"), 1, load_limits);
@@ -666,10 +667,10 @@ fn a_document_says_whether_an_admission_that_is_on_states_a_limit() {
     }
     assert!(charges(&both), "load limits and rate limits");
     let mut off = limited;
-    for admission in off.admissions.values_mut() {
-        admission.enabled = false;
+    for binding in &mut off.bindings {
+        binding.admission = None;
     }
-    assert!(!charges(&off), "an admission that is off");
+    assert!(!charges(&off), "an admission that no binding names");
     assert!(!hosted(&off).in_force().admits, "nothing is on");
 }
 
@@ -704,7 +705,7 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     assert_eq!(document.spec.engine().asks_of_callers(), (true, false));
     // A load limit beside the rate limit: the admission judges, and no pick
     // decides.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let mut both = admitting(stock("round_robin"), 1, load_limits);
     for admission in both.admissions.values_mut() {
         admission.rate_limits =
@@ -869,15 +870,20 @@ fn a_charged_pick_is_noted_where_its_own_stage_takes_a_lease() {
 /// lease: another binding's admission states a load limit over sends, and the
 /// model `plain` is bound under an admission of rate limits alone. A plain
 /// request of that place is charged once and picked, and it holds no
-/// lease: it takes no id of the engine's counter, and its placement owes
-/// its send. That send is counted to the other binding's load limit by its
-/// worker, as a dispatch is.
+/// lease: it takes no id of the engine's counter. No stage reads the
+/// count, so its placement owes its send where a pool of that load limit ever
+/// named a worker of its list, and none ahead of that. That send is
+/// counted to the other binding's load limit by its worker, as a dispatch is.
 #[test]
 fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_in_the_load_limit()
 {
     let engine = hosted(&capped_beside_a_load_limit());
     let in_force = engine.loaded().document;
     assert!(in_force.first_ask.owes_sends_unadmitted && !in_force.owes_sends_alone);
+    assert!(
+        in_force.first_ask.sends_serve_load_limits,
+        "no stage reads the count"
+    );
     assert_eq!(
         (
             in_force.first_ask.picks_charged,
@@ -891,13 +897,17 @@ fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_
     let lists = || WorkerLists::Single(members.lent());
     let ids = || engine.leases.0.load(Ordering::Relaxed);
     let before = ids();
-    let plain = || {
+    let plain = |owes: bool| {
         let request = PlaceRequest::of("plain", lists());
         let placement = engine.place(&request).expect("a placement");
-        assert!(placement.owes_events(), "a send is owed");
+        assert_eq!(placement.owes_events(), owes, "whether a send is owed");
         placement
     };
-    let mut early = [plain(), plain()];
+    // No pool of the load limit named a worker of the list: no load limit
+    // reads a send over it, and neither pick owes one.
+    for _ in 0..2 {
+        drop(plain(false));
+    }
     assert_eq!(ids(), before, "neither takes an id");
     let own = engine.loaded().members_of(members.lent());
     assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
@@ -907,10 +917,16 @@ fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_
     // limits.
     let judged = engine.place(&super::request(-100, 0, lists()));
     let mut judged = judged.expect("a placement");
-    assert!(ids() > before, "the load limit's own binding is leased");
+    let leased = ids();
+    assert!(leased > before, "the load limit's own binding is leased");
     assert_eq!(super::load_limits_of(engine), [(0.0, 200.0, 2)]);
+    // From there a pick over the list owes its send, and holds no lease.
+    let mut later = [plain(true), plain(true)];
+    assert_eq!(ids(), leased, "neither takes an id");
+    let four = [("capped".to_owned(), 0, [4, 0, 0, 0, 0], 1)];
+    assert_eq!(capped_of(engine), four, "one charge a pick");
     let mut sent = 0.0;
-    for placement in &mut early {
+    for placement in &mut later {
         placement.sent(Side::Single);
         sent += 1.0;
         let load_limit = [(sent, 200.0, 2)];
@@ -933,11 +949,10 @@ fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_
 /// states a load limit over sends, with a binding of the model `plain` ahead of
 /// it under the admission `capped`, of rate limits alone.
 fn capped_beside_a_load_limit() -> PolicySpec {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
     let load_limited = admitting(stock("round_robin"), 1, load_limits);
     let mut document = super::beside_a_plain_model(load_limited);
     let capped = json!({
-        "enabled": true,
         "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }],
     });
     let capped: Admission = serde_json::from_value(capped).expect("a well-formed admission");
@@ -964,7 +979,8 @@ fn capped_of(engine: &InProcess) -> Vec<(String, usize, [u64; 5], usize)> {
 /// That spec with a third binding, of the model `free`, which names no
 /// admission: one pick decides its place for every request, so the placing
 /// call asks first for a place that owes its send. A request of `free` is
-/// picked there, ahead of its maker, and charged nothing. The list of the
+/// picked there, ahead of its maker, and charged nothing. No pool of the
+/// load limit named a worker of its list, so it owes no send. The list of the
 /// charged place keeps a word that names no pick by itself, so its request
 /// is asked its decision behind that word, and the decision's pass is
 /// asked no pick: the request is made, charged once and leased, as before.
@@ -989,7 +1005,7 @@ fn a_charged_request_is_made_where_the_call_asks_first_for_a_place_that_owes_its
     let free = PublishedList::new(Arc::clone(&list));
     let request = PlaceRequest::of("free", WorkerLists::Single(free.lent()));
     let picked = engine.place(&request).expect("a placement");
-    assert!(picked.owes_events(), "a send is owed");
+    assert!(!picked.owes_events(), "no pool names a worker of its list");
     assert_eq!(ids(), before, "the pick takes no id");
     let none = [("capped".to_owned(), 0, [0; 5], 1)];
     assert_eq!(capped_of(engine), none, "no charge");
@@ -1034,7 +1050,7 @@ fn a_pick_charges_the_binding_that_names_the_limit_alone() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
-        "admissions":{"batch":{"enabled":true,
+        "admissions":{"batch":{
           "rate_limits":[{"by":"admission","requests_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"free"},"profile":"turns"},
@@ -1065,7 +1081,7 @@ fn a_limit_beside_a_matched_place_is_charged_by_its_decision() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
-        "admissions":{"batch":{"enabled":true,
+        "admissions":{"batch":{
           "rate_limits":[{"by":"admission","requests_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"*"},"profile":"turns"},
@@ -1201,7 +1217,7 @@ fn labelled_picked(pick: &str, limits: &str) -> (&'static InProcess, Arc<[Arc<dy
         "view":{"labels":["tier=gold"]},
         "profiles":{"gold":{"filter":["healthy","not-overloaded","not-tried"],
           PICK}},
-        "admissions":{"batch":{"enabled":true,"rate_limits":[LIMITS]}},
+        "admissions":{"batch":{"rate_limits":[LIMITS]}},
         "bindings":[
           {"match":{"model":"*","labels":["tier=gold"]},"profile":"gold",
            "admission":"batch"}]}"#;

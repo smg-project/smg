@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use smg_grpc_client::engine_port::GrpcConnector;
 use smg_worker::{
-    connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
+    connection::{
+        engine::EngineConnector,
+        http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
+    },
     health::overload::OverloadThresholds,
     registry::WorkerRegistry,
 };
@@ -14,6 +17,36 @@ use crate::{
     store::MemoryStore,
     worker_host::{EventIndexes, KvTables, Members, Objects, SentTrees},
 };
+
+/// The timeout of a request the replica sends a worker, in seconds: the
+/// total of each client its caches build ([`http_clients`]), and what a
+/// registration states for a request of its own.
+pub(crate) const REQUEST_TIMEOUT_SECS: u64 = 30;
+
+/// How long a pooled connection of the replica's clients may idle, in
+/// seconds: what the worker crate's own client gives one. The replica's
+/// HTTP rows share a client, so with no bound a connection to a worker
+/// that left would stay in the pool while any other row held the client.
+const POOL_IDLE_TIMEOUT_SECS: u64 = 90;
+
+/// A cache of the HTTP clients the replica dials workers with, under the
+/// replica's settings, which stand here once. `client_identity` and
+/// `ca_certificates` are its TLS settings. A client's total timeout is
+/// [`REQUEST_TIMEOUT_SECS`], and a pooled connection idles for
+/// [`POOL_IDLE_TIMEOUT_SECS`] at most. The clients are not built for
+/// HTTP/2 upstreams.
+pub(crate) fn http_clients(
+    client_identity: Option<Vec<u8>>,
+    ca_certificates: Vec<Vec<u8>>,
+) -> WorkerHttpClientCache {
+    WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity,
+        ca_certificates,
+        upstream_http2: false,
+        request_timeout_secs: REQUEST_TIMEOUT_SECS,
+        pool_idle_timeout_secs: POOL_IDLE_TIMEOUT_SECS,
+    })
+}
 
 /// What the replica's start gives the object of each row its discovery
 /// made, and of no other row. It has no debug text: it holds the key.
@@ -28,10 +61,12 @@ pub(crate) struct FoundDial {
 
 /// The replica's worker objects: their holder and the store their rows
 /// stand in. The registry is built here, and the holder alone
-/// writes it. Each object connects to its engine through the engine clients'
-/// gRPC connector, so a worker of the host-local wire has no connection
-/// here. The replica cannot dial a row that one gateway alone reaches: such
-/// a row's object is built with its checks off, and no probe is sent to it.
+/// writes it. Each object connects to its engine through the holder's
+/// connector: the engine clients' gRPC connector, or the one a controller's
+/// bind states in its place ([`Self::with_connector`]). A worker of the
+/// host-local wire has no connection here. The replica cannot dial a row
+/// that one gateway alone reaches: such a row's object is built with its
+/// checks off, and no probe is sent to it.
 ///
 /// The object of an engine's row states its row's overload thresholds over
 /// the program's default, which the controller's start states
@@ -60,6 +95,16 @@ pub(crate) struct FoundDial {
 /// started without it builds those objects with none. The same holds for
 /// the client identity and the private CAs such an object dials with.
 ///
+/// The object of every other row that dials over HTTP is built with the
+/// client of the replica's own cache, which holds no client identity and
+/// no private CA ([`http_clients`]). So is the object of a row the
+/// discovery made, where the start gave neither. The replica's HTTP rows
+/// then hold one client and one pool, which the first such row's lay
+/// builds inside its write. Where the start gave an identity or a CA they
+/// hold two: the found one and the replica's own. An object builds a
+/// client of its own, at its first poll, only where the clients it is
+/// handed build none.
+///
 /// A lease on file counts on its worker's object. The store keeps no count
 /// of its own: it is given the holder here, once, as the reader of its
 /// workers' counts ([`MemoryStore::counted_by`], [`Objects::count_of`]).
@@ -80,7 +125,8 @@ impl WorkerObjects {
     /// a row lays its object. `overload` is the thresholds the object of an
     /// engine's row states for each signal its row names none for: the
     /// start's. `found` is what the replica's start gives for the workers
-    /// its discovery finds.
+    /// its discovery finds. Each object connects through the engine
+    /// clients' gRPC connector: the stock controller's.
     pub(crate) fn stating(
         store: Arc<MemoryStore>,
         overload: OverloadThresholds,
@@ -90,8 +136,11 @@ impl WorkerObjects {
     }
 
     /// [`Self::stating`] with `connector` making each object's engine
-    /// connection.
-    pub(super) fn with_connector(
+    /// connection: the one a host's bind states
+    /// ([`Controller::bind_dialing`](crate::service::controller::Controller::bind_dialing)).
+    /// The discovery's registrations ask the holder for it, so they dial
+    /// through it too.
+    pub(crate) fn with_connector(
         store: Arc<MemoryStore>,
         connector: Arc<dyn EngineConnector>,
         overload: OverloadThresholds,
@@ -114,10 +163,15 @@ impl WorkerObjects {
             Some(key) => objects.with_found_credential(key),
             None => objects,
         };
-        let objects = Arc::new(match found.clients {
+        let objects = match found.clients {
             Some(clients) => objects.with_found_http_clients(clients),
             None => objects,
-        });
+        };
+        // The replica's own clients, with no client identity and no private
+        // CA: the object of every other row that dials over HTTP takes its
+        // client there, so those rows hold one client and one pool.
+        let own = Arc::new(http_clients(None, Vec::new()));
+        let objects = Arc::new(objects.with_http_clients(own));
         // The first reader a store is given stays: a store has one holder.
         // A second holder built over the store keeps objects that no lease
         // of the store counts on.

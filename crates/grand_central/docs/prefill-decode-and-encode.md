@@ -163,9 +163,31 @@ A request with no media items needs no encoder, and is placed as its pair alone.
 - The gateway states each item's content hash as its key, so an encode profile with `consistent-hash` can place each item by that hash.
   Where the encoders push their encoded output to the prefill, it can also state one key over all the hashes, which places the items together.
 - Images and videos need an encoder that accepts images, and a request can also need a decode worker that accepts them.
+- A decode worker is held to that on one runtime alone, the one whose encoders push their output: a decode of any other named runtime takes the request.
 - Every choice is made before anything is sent.
 - An [admission](admission.md) holds an encode request as it holds a pair's, with an item or with none: a held request takes no encoder until its turn.
   [What works where](what-works-where.md) lists the programs.
+
+### What the controller reads from a registration
+
+The controller decides an encode request by what each worker's registration states.
+The gateway's built-in policies read a worker's labels and its runtime, and the two part in three cases.
+
+- **An encoder's form of handoff.**
+  The controller takes the form that the registration states in `spec.encode.handoff`, whatever the encoder's runtime.
+  The built-in policies take the form from the runtime.
+
+- **A label that takes an encoder's transfer back.**
+  A registration with no `spec.encode` block keeps the worker's earlier block, so the controller still hands that encoder items.
+  The built-in policies read the label as it stands.
+  To take the transfer back at the controller, register an empty `spec.encode` block.
+
+- **An encoder that says it processes references.**
+  The controller hands such an encoder references under any form of handoff.
+  The built-in policies hand an encoder that meets its prefill at a rendezvous processed items alone.
+
+In each case the gateway holds each encoder that the controller names to its own reading.
+Where the two part, it drops the controller's answer and decides by itself, so the request is served or refused as the built-in policies would.
 
 ## What the gateway's spec binds
 
@@ -184,4 +206,6 @@ To see the spec your own flags build, run the gateway with `--print-policy-spec`
 
 ## Limits
 
+- Under a controller, a second pick asked right behind the prefill's send can be answered `Busy` under `decode_prefill_not_held`: the controller has not yet recorded that send.
+  The gateway asks once, so the route then uses the decode from the first answer.
 - A sessions rule places no encode item.

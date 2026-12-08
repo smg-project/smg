@@ -356,6 +356,12 @@ required-features = ["controller"]
 name = "in_process"
 required-features = ["in-process"]
 
+# A controller that dials its workers with a client of the program's own:
+# a client of a made-up protocol, handed to the controller's bind.
+[[example]]
+name = "own_client"
+required-features = ["controller"]
+
 # With no block here, Cargo finds a test program only at `tests/*.rs` and at
 # `tests/*/main.rs`. A program's root anywhere else under `tests/` takes a
 # block with a `path`: with none it is not built, and nothing says so.

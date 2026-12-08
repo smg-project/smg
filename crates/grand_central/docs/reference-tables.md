@@ -92,7 +92,8 @@ The leader holds the election's *lease* and renews it.
 | `--lease-duration-ms` | 3000 | The milliseconds a lease may stay unrenewed before a standby takes it. |
 | `--lease-renew-deadline-ms` | 2000 | The milliseconds a leader keeps leading after the start of its last renewal. |
 | `--lease-renew-period-ms` | 1000 | The milliseconds between two renewals by the leader, and between two checks by a standby. |
-| `--load-monitor-interval` | 10 | The seconds between two polls of a worker's load. |
+| `--load-monitor-interval` | 10 | The whole seconds between two polls of a worker's load, 1 at the least. |
+| `--load-monitor-interval-ms` | None | The milliseconds between two polls of a worker's load, 100 at the least. Where set, it is the interval and the seconds are not read. |
 | `--worker-overload-waiting-requests` | None | An optional overload threshold for a worker's queued requests. |
 | `--worker-overload-token-usage` | 0.8 | The default overload threshold for the share of a worker's KV cache in use. |
 | `--shutdown-settle-secs` | 5 | The seconds the listeners keep accepting calls after readiness fails, so that probes see the change first. |
@@ -115,11 +116,12 @@ With a policy spec or a controller, an SMG gateway can also answer a request in 
 | 400 | `unknown_policy_profile` | The request's `x-smg-policy-profile` header names a profile that its binding cannot use. |
 | 409 | `WORKER_CONTROLLER_OWNED` | A caller adds, changes or removes a worker on a gateway under a controller, which owns the worker list. |
 | 409 | `LOADS_CONTROLLER_OWNED` | A caller reads `/loads` or `/get_loads` on a gateway under a controller, which polls no worker's load. |
-| 429 | `policy_hold_full` | The hold that the request would wait in is full, or holds as many requests of its band as that band's entry of `bands` allows. |
-| 429 | `policy_hold_timeout` | A held request waited longer than `queue_timeout_ms`: its band's own, where an entry of `bands` states one. |
+| 429 | `policy_hold_full` | The hold that the request would wait in is full, or the request's queue holds as many requests as its `size` allows. |
+| 429 | `policy_hold_timeout` | A held request waited longer than its queue's `timeout_ms`. |
 | 429 | `policy_rate_limit_exceeded` | The request is over a rate limit of the spec. |
 | 500 | `grand_central_decision_failed` | Grand Central could not decide the request: a fault of the gateway, not a state of its workers. |
 | 501 | `no_policy_plan_for_model` | No binding matches the request, or the first that matches has a plan that does not cover it. |
+| 503 | `policy_preempted` | A request of a queue with `can_preempt` put this placed request out before its answer's head. The answer bears `X-SMG-Preempted: true` and `Retry-After: 1`. Behind the head it ends instead. |
 | 503 | `server_shutting_down` | At shutdown, a request that waits in a hold or would have waited in one gets the gateway's usual shutdown answer. |
 
 The gateway's own tenant rate limiter answers 429 under `tenant_rate_limit_exceeded`, so a client can tell it from a spec's limit.
@@ -142,9 +144,10 @@ Grand Central refuses under these names of its own, which no built-in stage has:
 | `profile-override` | The request names a profile that its binding cannot use. |
 | `binding-labels` | The binding asks for labels in `match.labels`, and no worker that could serve the request has them. |
 | `target-worker` | The request names a worker by number, and that worker cannot serve it. |
-| `admission` | The hold that the request would wait in is full, or holds as many requests of its band as that band's entry of `bands` allows. |
+| `admission` | The hold that the request would wait in is full, or the request's queue holds as many requests as its `size` allows. |
 | `admission-limit` | The request is over a rate limit of its admission. |
 | `admission-closed` | The request would wait in a hold, but its host is shutting down. |
+| `admission-preempted` | A request of a queue that says `can_preempt` put the placed request out before its first data frame. `smg_policy_admission_preempted_total` counts it, and `smg_policy_sheds_total` does not. |
 | `partners` | A prefill worker was picked, and no decode worker can [pair with it](prefill-decode-and-encode.md#how-a-pair-is-picked). |
 | `partnered` | In a pair, the workers that passed one side's filters have no partner left on the other side: no worker they can pair with. |
 | `prefill-gone` | The decode is [picked again after the prefill](prefill-decode-and-encode.md#pick-the-decode-after-the-prefill), and since the first pick its prefill worker left the worker list, its registration changed, or a new leader took over. |

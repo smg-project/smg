@@ -80,7 +80,7 @@ These are new with Grand Central:
 |---|---|
 | `smg_policy_faults_total{kind}` | Panics Grand Central caught and counted: `decision`, `event` or `upkeep`. |
 | `smg_policy_shadow_decisions_total{binding,side,kind}` | [Shadow](policy-spec.md#a-shadow-profile) decisions, by the binding's position in the spec, the side of its plan, and the result: `agreed`, `other-target`, `other-outcome` or `skipped`. |
-| `smg_policy_admission_*` | What a spec's admissions count: [the metrics page](metrics.md#admissions) has the nine families. |
+| `smg_policy_admission_*` | What a spec's admissions count: [the metrics page](metrics.md#admissions) has the ten families. |
 | `smg_policy_sheds_total{reason,name}` | Requests that Grand Central refused, by the reason and by the stage or check that stopped the decision: [the metrics page](metrics.md#refusals-by-reason-and-name) has the five reasons. |
 | `smg_policy_spec_generation` | The number this gateway's own engine runs its spec under: 0 for a spec that states none. Under a controller it is not the controller's number: they are not compared. |
 | `smg_policy_spec_apply_total{result}` | The specs this gateway's engine was handed: `applied` where it took one, its start's spec among them, and `rejected` where it refused one and kept the spec it ran. |
@@ -142,7 +142,8 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 
 - With no `view.max_report_age_ms` in the spec, a report counts at any age: scorers keep reading each worker's last report.
 - With it, an older report no longer counts: `least-load`, for one, then scores by counts of requests in flight.
-- A load limit counts only the workers with a fresh report, so with none left it reads as over its ceiling.
+- A load limit that reads a `load.` name counts only the workers with a fresh report, so with none left it reads as over its ceiling.
+- A load limit that reads `sent.` terms alone counts every worker, with or without a report.
 - [The age of a load report](policy-spec.md#the-age-of-a-load-report) lists the stages that follow the limit.
 
 ## Log entries

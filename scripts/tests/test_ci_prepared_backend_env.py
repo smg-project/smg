@@ -313,7 +313,7 @@ os.execv({sys.executable!r}, [{sys.executable!r}] + sys.argv[1:])
         self.assertIn("sglang[all]==0.5.21", self.commands())
         self.assertNotIn("--torch-backend", self.commands())
         self.assertIn("nixl==1.3.0 nixl-cu13==1.3.0", self.commands())
-        self.assertIn("mooncake-transfer-engine-cuda13==0.3.12.post1", self.commands())
+        self.assertIn("mooncake-transfer-engine-cuda13==0.3.14", self.commands())
         self.assertNotIn("pip install -e ", self.commands())
 
     def test_cpu_torch_cannot_be_marked_as_prepared(self):

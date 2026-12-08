@@ -84,6 +84,7 @@ impl DecisionSlots {
 pub(crate) mod admitted;
 #[path = "deciders/busy.rs"]
 mod busy;
+mod canary_holders;
 pub(crate) mod encode;
 #[path = "deciders/faults.rs"]
 mod faults;
@@ -101,6 +102,7 @@ mod sessions;
 mod trees;
 #[path = "deciders/watches.rs"]
 mod watches;
+pub(crate) mod would_refuse;
 
 /// How long a case waits for a decider before it fails.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
@@ -277,7 +279,8 @@ pub(crate) fn holding_requests(generation: u64) -> AppliedSpec {
 pub(crate) fn holding_under(name: &str, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a preset of this build");
     document.generation = generation;
-    let load_limits = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limits =
+        serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     holding_with(document, load_limits, StageRegistry::builtin())
 }
 
@@ -302,13 +305,13 @@ pub(crate) fn holding_at(
     catalog: StageRegistry,
 ) -> AppliedSpec {
     let written = serde_json::json!({
-        "enabled": true,
-        "mode": "enforce",
         "share": share,
         "load_limits": load_limits,
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        },
     });
     let admission = serde_json::from_value(written).expect("a well-formed admission");
     document.admissions.insert("batch".to_owned(), admission);
@@ -750,7 +753,7 @@ impl Bed {
             let decided = front.decide_without_lease(&maker, self.script.taken);
             decided.expect("the engine decides").0
         });
-        wire::decided(frame.request_id.clone(), term, &decision, None, None)
+        wire::decided(frame.request_id.clone(), term, &decision, None, None, None)
     }
 }
 
@@ -1002,7 +1005,7 @@ async fn the_in_process_front_and_the_served_path_decide_alike() {
                 }
                 decision
             });
-            let made = wire::decided(vec![id], 1, &made, None, None);
+            let made = wire::decided(vec![id], 1, &made, None, None, None);
             assert_eq!(said(&served), said(&made), "{name}, request {id}");
         }
     }

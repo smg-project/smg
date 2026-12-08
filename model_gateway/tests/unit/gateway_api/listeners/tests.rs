@@ -723,7 +723,7 @@ async fn concurrent_drain_signals_all_ports_simultaneously_and_avoids_serial_wai
         }),
     );
 
-    let grace = Duration::from_millis(500);
+    let grace = Duration::from_secs(2);
     let cfg = ListenerSetConfig {
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         graceful_shutdown_timeout: grace,
@@ -779,7 +779,7 @@ async fn concurrent_drain_signals_all_ports_simultaneously_and_avoids_serial_wai
                     started.elapsed()
                 },
                 async {
-                    let deadline = Instant::now() + Duration::from_millis(400);
+                    let deadline = Instant::now() + grace * 3 / 4;
                     while Instant::now() < deadline {
                         if manager.active_addr(p1).await.is_none()
                             && TcpStream::connect(addr2).await.is_err()
@@ -798,14 +798,15 @@ async fn concurrent_drain_signals_all_ports_simultaneously_and_avoids_serial_wai
     );
     let _ = (r1, r2, r3);
 
-    // All listeners must have dropped their sockets upfront while port 1 was still draining.
+    // All listeners must have dropped their sockets upfront while port 1 was still draining:
+    // inside one grace, so a port that refuses only once port 1 drained still fails.
     assert!(
-        probe_elapsed < Duration::from_millis(400),
+        probe_elapsed < grace * 3 / 4,
         "expected immediate refusal on ports 2 & 3, took {probe_elapsed:?}"
     );
-    // Total drain across 3 ports must be ~1x grace (500ms), far below sequential 3x (1500ms).
+    // Total drain across 3 ports must be ~1x grace (2s), far below sequential 3x (6s).
     assert!(
-        drain_elapsed < Duration::from_millis(1100),
+        drain_elapsed < grace * 2,
         "expected concurrent ~1x grace drain across 3 ports, took {drain_elapsed:?}"
     );
 }
@@ -833,7 +834,7 @@ async fn reconcile_concurrently_drains_removed_ports_without_holding_lock() {
             }),
         );
 
-    let grace = Duration::from_millis(500);
+    let grace = Duration::from_secs(2);
     let cfg = ListenerSetConfig {
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         graceful_shutdown_timeout: grace,
@@ -894,7 +895,7 @@ async fn reconcile_concurrently_drains_removed_ports_without_holding_lock() {
                     started.elapsed()
                 },
                 async {
-                    let deadline = Instant::now() + Duration::from_millis(400);
+                    let deadline = Instant::now() + grace * 3 / 4;
                     while Instant::now() < deadline {
                         if manager.active_addr(p1).await.is_none()
                             && manager.active_addr(p2).await.is_none()
@@ -913,12 +914,13 @@ async fn reconcile_concurrently_drains_removed_ports_without_holding_lock() {
     );
     let _ = (r1, r2);
 
+    // Inside one grace; the drain sits between one grace and the sequential 2x (4s).
     assert!(
-        probe_elapsed < Duration::from_millis(400),
+        probe_elapsed < grace * 3 / 4,
         "expected immediate refusal and unlocked map during reconcile drain, took {probe_elapsed:?}"
     );
     assert!(
-        drain_elapsed < Duration::from_millis(950),
+        drain_elapsed < grace * 3 / 2,
         "expected concurrent ~1x grace drain across 2 removed ports, took {drain_elapsed:?}"
     );
 
@@ -1139,7 +1141,7 @@ async fn shutdown_signals_untouched_ports_immediately_during_reconcile_drain() {
             }
         }),
     );
-    let grace = Duration::from_millis(500);
+    let grace = Duration::from_secs(2);
     let cfg = ListenerSetConfig {
         bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
         graceful_shutdown_timeout: grace,
@@ -1199,7 +1201,7 @@ async fn shutdown_signals_untouched_ports_immediately_during_reconcile_drain() {
                     },
                 ]),
                 async {
-                    let deadline = Instant::now() + Duration::from_millis(400);
+                    let deadline = Instant::now() + grace * 3 / 4;
                     while manager.active_addr(change_port).await.is_some() {
                         assert!(
                             Instant::now() < deadline,
@@ -1209,7 +1211,7 @@ async fn shutdown_signals_untouched_ports_immediately_during_reconcile_drain() {
                     }
                     let started = Instant::now();
                     let ((), probe_elapsed) = tokio::join!(manager.shutdown_all(), async {
-                        let probe_deadline = Instant::now() + Duration::from_millis(300);
+                        let probe_deadline = Instant::now() + grace * 3 / 4;
                         while Instant::now() < probe_deadline {
                             if TcpStream::connect(keep_addr).await.is_err() {
                                 return started.elapsed();
@@ -1225,12 +1227,14 @@ async fn shutdown_signals_untouched_ports_immediately_during_reconcile_drain() {
     );
     reconcile_res.unwrap();
 
+    // Inside one grace; the shutdown sits between one grace and the 2x a drain
+    // awaited behind the reconcile drain would take.
     assert!(
-        probe_elapsed < Duration::from_millis(300),
+        probe_elapsed < grace * 3 / 4,
         "expected immediate refusal on untouched port, took {probe_elapsed:?}"
     );
     assert!(
-        shutdown_elapsed < Duration::from_millis(850),
+        shutdown_elapsed < grace * 3 / 2,
         "expected ~1x grace drain overlap, took {shutdown_elapsed:?}"
     );
     assert_eq!(manager.active_addr(keep_port).await, None);

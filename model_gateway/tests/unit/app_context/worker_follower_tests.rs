@@ -2980,18 +2980,18 @@ async fn a_request_no_controller_answers_waits_though_its_line_has_room() {
     assert_eq!(reached, 0, "a held request is sent nowhere");
 }
 
-/// An entry of an admission's `bands` gives its band its own longest wait
+/// A queue of an admission's scheduler gives its band its own longest wait
 /// under a controller's address too. The spec holds every band up to zero
-/// for a minute, and its entry gives the band -100 three tenths of a
+/// for a minute, and its queue gives the band -100 three tenths of a
 /// second ([`banded_spec`]). No controller answers, so a request of the
 /// class `bulk`, that band, takes a ticket of the gateway's own. It waits
-/// the entry's time in its route and is answered 429 under the wait's own
+/// the queue's time in its route and is answered 429 under the wait's own
 /// code, with the admission's hint. A request of no class, the band zero,
-/// still waits a second later: no entry names its band. No byte of either
+/// still waits a second later: its queue waits a minute. No byte of either
 /// reaches the worker.
 #[tokio::test]
 async fn a_request_no_controller_answers_waits_its_bands_own_wait() {
-    let spec = banded_spec(serde_json::json!({ "queue_timeout_ms": 300 }));
+    let spec = banded_spec(serde_json::json!({ "timeout_ms": 300 }));
     let app = gateway_no_controller_answers(RouterConfig::default(), spec).await;
     let (url, sent) = counting_worker().await;
     hold_here(&app, &url);
@@ -3010,9 +3010,9 @@ async fn a_request_no_controller_answers_waits_its_bands_own_wait() {
     assert_eq!(reached, 0, "a held request is sent nowhere");
 }
 
-/// An entry of an admission's `bands` gives its band its own cap under a
+/// A queue of an admission's scheduler gives its band its own cap under a
 /// controller's address too. The spec keeps two tickets for a minute, and
-/// its entry gives the band -100 one ([`banded_spec`]). No controller
+/// its queue gives the band -100 one ([`banded_spec`]). No controller
 /// answers, so each request takes a ticket of the gateway's own. The first
 /// request of the class `bulk` waits. The next one of that class is
 /// refused: its route answers 429 under the full hold's own code, with the
@@ -3020,7 +3020,7 @@ async fn a_request_no_controller_answers_waits_its_bands_own_wait() {
 /// ticket and waits. No byte of the three reaches the worker.
 #[tokio::test]
 async fn a_request_no_controller_answers_is_refused_at_its_bands_own_cap() {
-    let spec = banded_spec(serde_json::json!({ "queue_size": 1 }));
+    let spec = banded_spec(serde_json::json!({ "size": 1 }));
     let app = gateway_no_controller_answers(RouterConfig::default(), spec).await;
     let (url, sent) = counting_worker().await;
     hold_here(&app, &url);
@@ -3034,7 +3034,7 @@ async fn a_request_no_controller_answers_is_refused_at_its_bands_own_cap() {
     let full = (limit, placement::HOLD_FULL_CODE, Some("3"));
     assert_eq!(placement::hold::read(&refusal), full);
     let other = tokio::time::timeout(HELD, generate(&router)).await;
-    assert!(other.is_err(), "a band that no entry names takes a ticket");
+    assert!(other.is_err(), "a band of another queue takes a ticket");
     let reached = sent.load(Ordering::SeqCst);
     assert_eq!(reached, 0, "a held request is sent nowhere");
 }
@@ -3076,16 +3076,16 @@ async fn a_request_no_controller_answers_is_cut_to_its_tenants_highest_band() {
 
 /// A request its controller holds waits its band's own longest wait. The
 /// controller's spec holds every band up to zero for a minute, and its
-/// entry of `bands` gives the band -100 one second ([`banded_spec`]). The
+/// queue of the band -100 gives it one second ([`banded_spec`]). The
 /// gateway takes that spec. A placement ahead keeps the worker's one send,
 /// so a request of the class `bulk` takes a ticket and waits on it: the
 /// controller's, or one of the gateway's own where the controller's
-/// answer came late. Either states the entry's time. At that time the
+/// answer came late. Either states the queue's time. At that time the
 /// request's route answers 429 under the wait's own code, with the
 /// admission's hint, and no byte of it reaches the worker.
 #[tokio::test]
 async fn a_request_its_controller_holds_waits_its_bands_own_wait() {
-    let spec = banded_spec(serde_json::json!({ "queue_timeout_ms": 1_000 }));
+    let spec = banded_spec(serde_json::json!({ "timeout_ms": 1_000 }));
     let pushed = spec.digest().expect("the spec's digest");
     // The file's reader takes JSON as it takes YAML.
     let written = serde_json::to_vec(&spec).expect("the spec's text");
@@ -3384,20 +3384,21 @@ async fn a_request_its_controller_holds_waits_where_this_gateways_spec_holds_not
 }
 
 /// [`holding_spec`] behind a load limit of two sends a worker, at a `share` of
-/// one half: a host that reads the share may use half of that room, one
-/// send.
-fn holding_spec_at_half_a_share() -> PolicySpec {
+/// one quarter: a host that reads the share places one request there, and
+/// holds the second, since one request beside it is over a quarter of that
+/// room. At a half it would place both, its half and one request more.
+fn holding_spec_at_a_quarter_share() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
-    batch["load_limits"][0]["capacity"] = 2.into();
-    batch["share"] = 0.5.into();
+    batch["load_limits"][0]["capacity_per_worker"] = 2.into();
+    batch["share"] = 0.25.into();
     serde_json::from_value(text).expect("a policy spec")
 }
 
 /// A controller judges an admission's load limit at the whole `share`, whatever
 /// its spec states: it keeps one room for every gateway. Its spec holds a
-/// request behind two sends on a worker at a `share` of one half
-/// ([`holding_spec_at_half_a_share`]), and the gateway takes that spec. A
+/// request behind two sends on a worker at a `share` of one quarter
+/// ([`holding_spec_at_a_quarter_share`]), and the gateway takes that spec. A
 /// host that reads the share holds a request behind one send there. The
 /// controller places two requests and holds both leases at once: each
 /// placement keeps its send. The next request is answered the
@@ -3411,7 +3412,7 @@ fn holding_spec_at_half_a_share() -> PolicySpec {
 /// on the controller's file together.
 #[tokio::test]
 async fn a_controller_fills_a_lines_whole_room_at_a_share_under_one() {
-    let spec = holding_spec_at_half_a_share();
+    let spec = holding_spec_at_a_quarter_share();
     let pushed = spec.digest().expect("the spec's digest");
     let file = tempfile::NamedTempFile::new().expect("a spec file");
     let written = serde_json::to_vec(&spec).expect("the spec's text");
@@ -3475,23 +3476,31 @@ async fn a_controller_fills_a_lines_whole_room_at_a_share_under_one() {
     served.expect("the controller stops clean");
 }
 
-/// [`holding_spec`] behind a load limit of two sends a worker, whose entry
-/// of `bands` for the band zero reserves half of it: the band -100 reads
-/// one of the two sends. The entry is laid into the spec's text and the
-/// text is read back, so a build that does not know the word refuses the
-/// spec here.
+/// [`holding_spec`] behind a load limit of two sends a worker, whose queue
+/// of the band zero alone reserves half of it: the band -100 reads one of
+/// the two sends. The bands under zero wait in a queue of their own, on
+/// the same ticket and for the same minute. The queues are laid into the
+/// spec's text and the text is read back, so a build that does not know
+/// the word refuses the spec here.
 fn reserving_spec() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
-    batch["load_limits"][0]["capacity"] = 2.into();
-    let entry = serde_json::json!({ "priority": { "min": 0, "max": 0 }, "reserved_share": 0.5 });
-    batch["bands"] = serde_json::json!([entry]);
+    batch["load_limits"][0]["capacity_per_worker"] = 2.into();
+    let under = serde_json::json!({ "priority": { "max": -1 }, "size": 1, "timeout_ms": 60_000 });
+    let own = serde_json::json!({
+        "priority": { "min": 0, "max": 0 },
+        "size": 1,
+        "timeout_ms": 60_000,
+        "reserved_share": 0.5,
+    });
+    batch["scheduler"]["size"] = 1.into();
+    batch["scheduler"]["queues"] = serde_json::json!([under, own]);
     serde_json::from_value(text).expect("a spec with a reserve")
 }
 
-/// A controller keeps an entry's reserve from the bands under the entry.
-/// Its spec holds a request behind two sends on a worker, and its entry of
-/// `bands` for the band zero reserves half of that load limit
+/// A controller keeps a queue's reserve from the bands under the queue.
+/// Its spec holds a request behind two sends on a worker, and its queue of
+/// the band zero alone reserves half of that load limit
 /// ([`reserving_spec`]). The gateway takes that spec. A placement of the
 /// band -100 keeps one send, so a request of the class `bulk` takes a
 /// ticket and waits on it, with one of the worker's two sends free. A
@@ -3533,7 +3542,7 @@ async fn a_controller_keeps_a_bands_reserve_from_the_bands_under_it() {
 /// whole fleet's held requests.
 fn fleet_spec() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(2_000, false)).expect("the spec's text");
-    let size = &mut text["admissions"]["batch"]["queue_size"];
+    let size = &mut text["admissions"]["batch"]["scheduler"]["queues"][0]["size"];
     assert_eq!(*size, 1, "the queue the helper writes");
     *size = 512.into();
     serde_json::from_value(text).expect("a policy spec")
@@ -4083,9 +4092,9 @@ impl Apart {
 /// gateway's own engine places, is answered by its worker.
 #[tokio::test]
 async fn a_controller_that_answers_nothing_holds_no_request_past_the_gateways_room() {
-    let mut spec = holding_spec(60_000, false);
-    let batch = spec.admissions.get_mut("batch");
-    batch.expect("the spec's admission").queue_size = Some(8);
+    let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
+    text["admissions"]["batch"]["scheduler"]["queues"][0]["size"] = 8.into();
+    let spec: PolicySpec = serde_json::from_value(text).expect("a spec of eight tickets");
     let pushed = spec.digest().expect("the spec's digest");
     let written = serde_json::to_vec(&spec).expect("the spec's text");
     let apart = Apart::serving(written).await;
@@ -4192,10 +4201,10 @@ async fn a_streamed_request_that_waited_is_answered_where_it_misses() {
 const HOLDS_BY_A_REPORT: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
     "view":{"max_report_age_ms":15000},
     "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
-    "admissions":{"batch":{"enabled":true,"mode":"enforce","priority":{"max":0},
-        "load_limits":[{"used":{"load.queued":1,"sent.requests":1},"capacity":4}],
-        "queue_timeout_ms":300,"queue_size":1,
-        "retry_after_s":{"min":3,"max":3}}},
+    "admissions":{"batch":{
+        "load_limits":[{"used":{"load.queued":1,"sent.requests":1},"capacity_per_worker":4}],
+        "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+            "queues":[{"priority":{"max":0},"size":1,"timeout_ms":300}]}}},
     "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
 
 /// With no answer of its controller, a gateway places no request of a

@@ -15,12 +15,14 @@
 //! this replica's discovery made ([`Owed`]), and the source's next pass
 //! registers the worker again.
 //!
-//! A step of this host confirms the read of such a registration
-//! ([`ConfirmEngineRead`]). The line's own read is lenient, so that a
-//! starting engine registers. Over a row in service a gap of that read
-//! would be written as facts the engine dropped. The step reads the engine
-//! again in the strict form, and a run whose reads do not agree ends with
-//! the row as it stood.
+//! A step of this host confirms the read of such a registration, and of
+//! any other whose read came back with nothing ([`ConfirmEngineRead`]).
+//! The line's own read is lenient: a call of it that fails leaves a gap.
+//! Over a row in service the gap would be written as facts the engine
+//! dropped, and a read that came back with nothing would write the worker
+//! under no model of its own. The step reads the engine again in the
+//! strict form, and a run whose reads do not agree ends with nothing
+//! written.
 //!
 //! The door reads the term this replica leads under at each write, so a job
 //! that ends behind a lost lead writes nothing.
@@ -43,12 +45,12 @@ use std::{
 use async_trait::async_trait;
 use smg_grpc_client::engine_port::GrpcConnector;
 use smg_worker::{
-    connection::{
-        engine::EngineConnector,
-        http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
-    },
+    connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::overload::OverloadThresholds,
-    identity::endpoint::Endpoint,
+    identity::{
+        basic::RuntimeType,
+        endpoint::{grpc_base_url, Endpoint},
+    },
     jobs::{
         queue::{JobHost, JobQueue, JobQueueConfig, JobRun, QueueJob},
         WorkerJob, WorkerJobAsker, WorkerJobs,
@@ -71,6 +73,7 @@ use wfaas::{
 };
 
 use super::{
+    super::worker_objects::{http_clients, REQUEST_TIMEOUT_SECS},
     flags::{ClientTls, StartTiming},
     host::Owed,
 };
@@ -82,8 +85,6 @@ use crate::{
     },
 };
 
-/// The timeout of a request a registration sends its worker, in seconds.
-const REQUEST_TIMEOUT_SECS: u64 = 30;
 /// What a job's wait adds to its run's own bound.
 const MARGIN: Duration = Duration::from_secs(30);
 /// How long the state of an ended run is kept where its job's wait ended
@@ -95,8 +96,18 @@ const ENDED_RUN_SWEEP: Duration = Duration::from_secs(60);
 /// The step of a controller's registration that confirms what the line
 /// read of its engine ([`ConfirmEngineRead`]).
 const CONFIRM_ENGINE_READ_STEP: &str = "confirm_engine_read";
-/// How the sentence of a run begins that the step ends.
+/// How the sentence of a run begins that the step ends over a standing
+/// row.
 const ROW_KEPT: &str = "the standing row is kept";
+/// How it begins where no row stands at the address: a worker's first
+/// registration.
+const NO_ROW: &str = "no row is written";
+/// One attempt's timeout of the step.
+const CONFIRM_ENGINE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the step's read of an engine may take: a second under the
+/// step's timeout. A call that hangs so ends the run in the step's own
+/// sentence, not in the line's word of a step that timed out.
+const CONFIRM_ENGINE_READ_BOUND: Duration = Duration::from_secs(9);
 /// What that sentence says where the strict read itself failed: the step
 /// is tried again there.
 const UNREAD: &str = "the engine's cards were not read";
@@ -112,24 +123,35 @@ pub(crate) struct Notes {
     behind_a_return: bool,
 }
 
-/// Confirms what a registration read of its engine, where a pass asked it
-/// for an owed address and a row this replica's discovery made stands
-/// there. Such a registration is the read behind the worker's return into
-/// service ([`Owed::answer`]).
+/// Confirms what a registration read of its engine. The read behind a
+/// worker's return into service is confirmed whole: a pass asked it for
+/// an owed address, and a row this replica's discovery made stands there
+/// ([`Owed::answer`]). Any other registration is confirmed where the
+/// line's read came back with nothing: a worker's first one, and the one
+/// a source's changed spec asks over a standing row.
 ///
-/// The line's own read is lenient: a call of it that fails leaves a gap,
-/// and a first registration takes a starting engine so. Over a standing
-/// row the gap would be written as facts the engine dropped: its model's
-/// name, its context window, its labels. So the step reads the engine
-/// again by the worker crate's one reader in its strict form, as a
+/// The line's own read is lenient: a call of it that fails leaves a gap.
+/// Behind a return the gap would be written as facts the engine dropped:
+/// its model's name, its context window, its labels. A read that came
+/// back with nothing would write a worker under no model of its own,
+/// which no request that names a model reaches. So the step reads the
+/// engine again by the worker crate's one reader in its strict form, as a
 /// gateway's label refresh reads it. Where that read fails or differs
-/// from the line's, the run ends here: no row is written, and the worker's
-/// next return into service asks again.
+/// from the line's, the run ends here and nothing is written: no row for
+/// a new worker, and a standing row stays as it was. The source's next
+/// pass asks a first registration and a changed spec again, and a
+/// worker's next return into service asks the read behind a return.
 ///
-/// Every other registration is read once, as before: a worker's first
-/// one, and the one a source's changed spec asks over a standing row. An
-/// engine on the ZMQ wire reports at its handshake, and no step reads it
-/// here.
+/// The read is bounded ([`CONFIRM_ENGINE_READ_BOUND`]): one whose call
+/// hangs fails as one whose call fails, in the same sentence.
+///
+/// An engine that implements no model info has nothing to confirm
+/// ([`implements_no_model_info`]): outside a return its registration
+/// stands as it was read, as before.
+///
+/// A read that got some of the engine's facts is not confirmed outside a
+/// return: a call of it that failed leaves a gap, as before. An engine on
+/// the ZMQ wire reports at its handshake, and no step reads it here.
 struct ConfirmEngineRead;
 
 #[async_trait]
@@ -145,12 +167,21 @@ impl StepExecutor<Registration> for ConfirmEngineRead {
             Some(mode @ (ConnectionMode::Http | ConnectionMode::Grpc)) => mode,
             Some(ConnectionMode::Zmq) | None => return Ok(StepResult::Skip),
         };
-        if !(data.host_notes.behind_a_return && host.found_here(url)) {
+        // The read behind a return is confirmed whole. Any other one is
+        // confirmed where it came back with nothing: a call of it failed,
+        // or the engine offers none.
+        let behind = data.host_notes.behind_a_return && host.found_here(url);
+        if !(behind || data.discovered_labels.is_empty()) {
             return Ok(StepResult::Skip);
         }
+        let begins = if host.stands_at(url) {
+            ROW_KEPT
+        } else {
+            NO_ROW
+        };
         let kept = |why: String| WorkflowError::StepFailed {
             step_id: StepId::new(CONFIRM_ENGINE_READ_STEP),
-            message: format!("{ROW_KEPT}: {why}"),
+            message: format!("{begins}: {why}"),
         };
         let detected = data.detected_runtime_type.clone();
         let runtime = detected.unwrap_or_else(|| data.config.runtime_type.to_string());
@@ -159,9 +190,35 @@ impl StepExecutor<Registration> for ConfirmEngineRead {
         let key = data.config.api_key.as_deref();
         let read =
             discover_engine_labels(&client, connector.as_ref(), url, mode, &runtime, key, true);
-        let (strict, _) = read
-            .await
-            .map_err(|error| kept(format!("{UNREAD}: {error}")))?;
+        let confirmed = async {
+            match read.await {
+                Ok((strict, _)) => Ok(Some(strict)),
+                Err(error) => {
+                    // An engine that implements no model info has nothing
+                    // to confirm: outside a return its registration stands
+                    // as it was read, as before.
+                    let absent = !behind
+                        && mode == ConnectionMode::Grpc
+                        && implements_no_model_info(connector.as_ref(), url, &runtime).await;
+                    if absent {
+                        Ok(None)
+                    } else {
+                        Err(error)
+                    }
+                }
+            }
+        };
+        // The read ends under the step's own timeout, so a call that hangs
+        // ends the run in the step's sentence too.
+        let strict = match tokio::time::timeout(CONFIRM_ENGINE_READ_BOUND, confirmed).await {
+            Ok(Ok(Some(strict))) => strict,
+            Ok(Ok(None)) => return Ok(StepResult::Success),
+            Ok(Err(error)) => return Err(kept(format!("{UNREAD}: {error}"))),
+            Err(_) => {
+                let bound = CONFIRM_ENGINE_READ_BOUND.as_secs();
+                return Err(kept(format!("{UNREAD}: the read did not end in {bound} s")));
+            }
+        };
         if strict != data.discovered_labels {
             return Err(kept(
                 "the registration's read of the engine differs from the strict read".to_owned(),
@@ -178,6 +235,27 @@ impl StepExecutor<Registration> for ConfirmEngineRead {
             WorkflowError::StepFailed { message, .. } if message.contains(UNREAD)
         )
     }
+}
+
+/// Whether the engine at `url` implements no model info: it answers that
+/// call with the gRPC status `Unimplemented`. The worker crate's reader
+/// fails on that status for model info, where its own page calls the
+/// status tolerated, so the step asks the engine's connection itself.
+/// Any other answer reads as an engine that has the call, and so does an
+/// engine that is not reached.
+async fn implements_no_model_info(
+    connector: &dyn EngineConnector,
+    url: &str,
+    runtime: &str,
+) -> bool {
+    let Ok(runtime) = runtime.parse::<RuntimeType>() else {
+        return false;
+    };
+    let Ok(engine) = connector.connect_grpc(&grpc_base_url(url), runtime).await else {
+        return false;
+    };
+    let answer = engine.model_labels().await;
+    matches!(answer, Err(status) if status.code() == tonic::Code::Unimplemented)
 }
 
 /// What a controller states for every registration it runs. Two things
@@ -242,21 +320,21 @@ fn probed(mut spec: WorkerSpec) -> WorkerSpec {
 /// upstreams. A registration whose probe was answered over HTTP/2 keeps
 /// the prior-knowledge client, and its own reads of that worker go over
 /// it. The object that stands for the worker's row is dialed over
-/// HTTP/1.1.
+/// HTTP/1.1. Their settings are the replica's ([`http_clients`]).
 pub(super) fn clients(dial: &ClientTls) -> WorkerHttpClientCache {
-    WorkerHttpClientCache::new(WorkerHttpClientSettings {
-        client_identity: dial.identity().map(<[u8]>::to_vec),
-        ca_certificates: dial.ca_certificates().to_vec(),
-        upstream_http2: false,
-        request_timeout_secs: REQUEST_TIMEOUT_SECS,
-        pool_idle_timeout_secs: 0,
-    })
+    http_clients(
+        dial.identity().map(<[u8]>::to_vec),
+        dial.ca_certificates().to_vec(),
+    )
 }
 
 /// The host of a controller's job queue: what runs a discovery pass's jobs.
 pub(crate) struct Jobs {
     registry: Arc<WorkerRegistry<Members>>,
-    clients: WorkerHttpClientCache,
+    /// The clients the holder builds a found row's object with, where it
+    /// was handed them: a registration's probe and the row's standing
+    /// object then hold one client.
+    clients: Arc<WorkerHttpClientCache>,
     settings: RegistrationSettings,
     registration: WorkflowEngine<Registration>,
     removal: WorkflowEngine<Removal>,
@@ -326,9 +404,18 @@ impl Jobs {
         let removal = WorkflowEngine::new();
         removal.register_workflow(leave)?;
         removal.start_cleanup_task(Some(kept), Some(ENDED_RUN_SWEEP));
+        // The clients the holder builds a found row's object with: its
+        // found ones where the start gave an identity or a CA, else its
+        // own. A holder that was handed none leaves the jobs a cache of
+        // `dial`'s.
+        let held = if dial.is_empty() {
+            objects.http_clients()
+        } else {
+            objects.found_http_clients()
+        };
         Ok(Arc::new(Self {
             registry: Arc::clone(objects.registry()),
-            clients: clients(dial),
+            clients: held.map_or_else(|| Arc::new(clients(dial)), Arc::clone),
             settings,
             registration,
             removal,
@@ -363,7 +450,7 @@ impl Jobs {
             max_attempts: 3,
             backoff: BackoffStrategy::Fixed(Duration::from_secs(1)),
         })
-        .with_timeout(Duration::from_secs(10))
+        .with_timeout(CONFIRM_ENGINE_READ_TIMEOUT)
         .with_failure_action(FailureAction::FailWorkflow)
         .depends_on(&[DISCOVER_DP_STEP]);
         registration_into_store::<Self>(settings, gates, door, Arc::clone(objects), &[])
@@ -403,6 +490,12 @@ impl Jobs {
                 let refusal = row.made_by(&maker).err()?.to_string();
                 Some(refusal)
             })
+    }
+
+    /// Whether a worker stands at `url`, its own row or a rank's
+    /// ([`find_workers_by_url`]), whoever made it.
+    fn stands_at(&self, url: &str) -> bool {
+        !find_workers_by_url(&self.registry, url).is_empty()
     }
 
     /// Whether a row this replica's discovery made stands at `url`, the
@@ -449,9 +542,17 @@ impl WorkflowHost for Jobs {
         &self.settings
     }
 
-    // The connector each of the replica's worker objects dials through.
+    // The connector each of the replica's worker objects dials through,
+    // which its holder was handed: the engine clients' own under a stock
+    // bind, and a host's where the bind stated one
+    // (`Controller::bind_dialing`). So a registration's reads of a worker
+    // and that worker's object dial through one connector. A holder that
+    // was handed none leaves the jobs the engine clients' own.
     fn engine_connector(&self) -> Arc<dyn EngineConnector> {
-        Arc::new(GrpcConnector)
+        match self.objects.connector() {
+            Some(handed) => Arc::clone(handed),
+            None => Arc::new(GrpcConnector),
+        }
     }
 }
 

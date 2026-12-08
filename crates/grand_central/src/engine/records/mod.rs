@@ -62,6 +62,7 @@
 //! stage's credit of dispatches is released by a report sampled after them
 //! and by no other.
 
+mod kinds;
 mod pair_drawn;
 mod single;
 pub(crate) mod vetoes;
@@ -92,10 +93,14 @@ use smg_worker::{
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
 
+use self::kinds::Kinds;
 pub use self::single::decide;
-pub(crate) use self::single::{decide_by_canary, decide_by_request, decide_retried, pick_drawn};
+pub(crate) use self::single::{
+    decide_by_canary, decide_by_request, decide_or_again, decide_retried, pick_drawn,
+    pick_drawn_ruled,
+};
 use super::{
-    demands::{DemandFacts, Demands, UnmetDemand},
+    demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
         Candidate, Engines, FixedFacts, Health, LoadRow, OverloadRegime, PoolFacts, Role,
@@ -980,6 +985,20 @@ pub struct PoolRecords {
     /// ([`FixedFacts::demands`]), and none where no worker of the list
     /// states one: such a list allocates no column.
     demand_facts: Option<Box<[DemandFacts]>>,
+    /// What every worker of the list states at the least for a request's
+    /// hard demands ([`LeastStated`]): one entry a list, folded here from
+    /// the rows and the column above. A demand it meets is met by every
+    /// worker of the list, and no row is judged for it
+    /// ([`Self::all_meet`]).
+    least: LeastStated,
+    /// The kinds of worker the list holds, by what each states for a
+    /// request's hard demands ([`Kinds`]): made here, from the rows and the
+    /// column above. A demand that a worker of the list fails is judged
+    /// once a kind, and the places of the kinds that meet it are kept with
+    /// no row judged ([`Self::meeting`]). None for a list of one kind,
+    /// whose every worker the entry above judges, and for a list of more
+    /// kinds than a judgement's word holds.
+    kinds: Option<Kinds>,
     /// The ids in their own order, each with its worker's position
     /// ([`Self::place_of`]). Empty where two rows of the list carry one
     /// id.
@@ -1203,6 +1222,20 @@ impl PoolRecords {
                 object.downcast_ref::<BasicWorker>()?.runtime_state()
             })
             .collect();
+        // What every worker states at the least: a demand it meets is
+        // judged once for the list.
+        let column = demand_facts.as_deref().unwrap_or_default();
+        let stated = |(place, row): (usize, &Candidate)| {
+            let facts = column.get(place).copied().unwrap_or_default();
+            (row.vision, facts)
+        };
+        let least = LeastStated::of(fixed.iter().enumerate().map(stated));
+        // The kinds of worker the list holds: a demand one of them fails
+        // is judged once a kind.
+        let kinds = Kinds::of(fixed.len(), |place| {
+            let vision = fixed.get(place).is_some_and(|row| row.vision);
+            (vision, column.get(place).copied().unwrap_or_default())
+        });
         Self {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::whole_key(&fixed),
@@ -1210,6 +1243,8 @@ impl PoolRecords {
             fixed,
             ids,
             demand_facts,
+            least,
+            kinds,
             places: places.into(),
             carrying,
             engine_rows,
@@ -1522,9 +1557,21 @@ impl PoolRecords {
     /// stage a list the demands leave nobody is shed under. `None` where
     /// every worker judged meets them.
     ///
-    /// One pass over the half of the records no request changes: no worker
+    /// The half of the records no request changes is read alone: no worker
     /// object is read, and nothing is allocated once `kept` has grown to
     /// the list.
+    ///
+    /// A list whose workers state different things keeps its kinds of
+    /// worker, made once with the records: the workers that state one
+    /// thing are one kind. The demands are judged once a kind there, and
+    /// no row is judged. Of every place, where one kind meets the demands
+    /// its places are copied as the list keeps them, and where several do
+    /// each row's kind is read. Of `among`, a kind is judged at the first
+    /// of those places that is of it, and each place is kept by its row's
+    /// kind: no more judgements than places. A list of one kind keeps
+    /// none, and neither does a list of more than 64 kinds: its rows are
+    /// judged one by one. A build with debug assertions holds the kinds'
+    /// answer to that walk.
     pub fn meeting(
         &self,
         demands: Demands,
@@ -1532,6 +1579,41 @@ impl PoolRecords {
         kept: &mut Vec<u32>,
     ) -> Option<UnmetDemand> {
         kept.clear();
+        let Some(kinds) = &self.kinds else {
+            return self.judged_by_row(demands, among, kept);
+        };
+        let unmet = kinds.meeting(demands, among, kept);
+        debug_assert!(
+            self.rows_keep(demands, among, kept, unmet),
+            "a list's kinds keep the places its rows keep, and answer as they do"
+        );
+        unmet
+    }
+
+    /// Whether a walk of the list's rows keeps the places `kept` under
+    /// `demands` and answers `unmet` ([`Self::judged_by_row`]): what a
+    /// build with debug assertions holds the list's kinds to.
+    fn rows_keep(
+        &self,
+        demands: Demands,
+        among: Option<&[u32]>,
+        kept: &[u32],
+        unmet: Option<UnmetDemand>,
+    ) -> bool {
+        let mut rows = Vec::new();
+        self.judged_by_row(demands, among, &mut rows) == unmet && rows == kept
+    }
+
+    /// [`Self::meeting`] by a walk of the list's rows, each judged by its
+    /// own vision bit and by what the program said it states: the road of
+    /// a list that keeps no kinds of worker. The places are pushed onto
+    /// `kept` as it stands.
+    fn judged_by_row(
+        &self,
+        demands: Demands,
+        among: Option<&[u32]>,
+        kept: &mut Vec<u32>,
+    ) -> Option<UnmetDemand> {
         let column = self.demand_facts.as_deref().unwrap_or_default();
         let mut unmet = None;
         let mut judge = |place: u32| {
@@ -1549,6 +1631,24 @@ impl PoolRecords {
             Some(places) => places.iter().copied().for_each(&mut judge),
         }
         unmet
+    }
+
+    /// Whether every worker of the list meets `demands`, by the list's own
+    /// entry ([`LeastStated`]): one judgement for the list, and no row
+    /// read. It is what [`Self::meeting`] answers `None` for over every
+    /// place, and so over any places among them. `false` says nothing:
+    /// workers that state different things may each meet the demands, and
+    /// that walk then judges them. The demands are judged as they are
+    /// handed, as the walk judges them. A build with debug assertions
+    /// holds the entry's word to the walk.
+    #[must_use]
+    pub(crate) fn all_meet(&self, demands: Demands) -> bool {
+        let met = demands.met_by(self.least.vision, self.least.facts);
+        debug_assert!(
+            !met || self.meeting(demands, None, &mut Vec::new()).is_none(),
+            "a demand the list's entry meets is met by every worker of the list"
+        );
+        met
     }
 
     /// The places of the list whose worker carries every label selector of
@@ -1964,13 +2064,14 @@ impl PoolRecords {
     /// every row. A row at no place keeps what the write before left on
     /// it: its copied half is this decision's own, and what a worker
     /// object said and the report's age are an earlier decision's. The
-    /// pass that decides a request held to places opens its set with
-    /// them, and its two looks at the list read the rows at the places
-    /// alone: whether a row is over its thresholds or doubted, where a
-    /// hard filter refuses every place, and whether every report is
-    /// current, where the decision would be taken by rank. So under the
-    /// profiles this write is asked for, no stage and neither look reads
-    /// an older row ([`Engine::folds`]). The next write that reads such a
+    /// pass that decides a request held to places asks its one test of
+    /// the rows at them, or opens its stages' set with them, and its two
+    /// looks at the list read the rows at the places alone: whether a row
+    /// is over its thresholds or doubted, where a hard filter refuses
+    /// every place, and whether every report is current, where the
+    /// decision would be taken by rank. So under the profiles this write
+    /// is asked for, no test, no stage and neither look reads an older
+    /// row ([`Engine::folds`]). The next write that reads such a
     /// row writes those values over it first, as every write over rows
     /// that stand does.
     ///
@@ -2701,6 +2802,24 @@ fn with_buffers<T>(decide: impl FnOnce(&mut Buffers) -> T) -> T {
     buffers.scratch.first_alone(false);
     buffers.scratch.no_whole();
     decide(&mut buffers)
+}
+
+/// Keeps the draw that the thread's last borrow left with its scratch for
+/// the ask that follows, and drops one that any other borrow came behind
+/// ([`Scratch::keep_left`]): the decision made on that borrow wrote the
+/// rows and the scratch the draw stood in. An ask behind an answer states
+/// it ahead of its own borrow ([`single::decide_or_again`]), which takes
+/// the scratch's word back as every borrow does. Buffers that a decision
+/// holds are left as they are: an ask made from inside that decision takes
+/// buffers of its own, which hold no draw.
+#[cold]
+#[inline(never)]
+fn keep_left() {
+    BUFFERS.with(|buffers| {
+        if let Ok(mut buffers) = buffers.try_borrow_mut() {
+            buffers.scratch.keep_left();
+        }
+    });
 }
 
 #[cfg(test)]

@@ -61,7 +61,7 @@ Validation then refuses a spec that names that stage.
 | `decode-vision` | `encode-column` | `encode-scope` | `decode-later` |
 | `encode-items` | `admits` | `budget` | `controller` |
 | `profile-override` | `shadow-frames` | `binding-labels` | `admission` |
-| `admission-closed` | `admission-limit` | `realtime` | |
+| `admission-closed` | `admission-limit` | `realtime` | `admission-preempted` |
 
 ### What a host says on its catalog
 
@@ -540,6 +540,10 @@ A single request that states a rule is then decided among the workers the rule t
 That costs one call of the rule for each worker of the list, ahead of the first decision, as under a picker that takes turns.
 The stock `prefix-affinity`, `warmup-slice`, `least-load` and `resident-work` answer `true`.
 So does `least-cost` where its `unreported` says `over-least`, or its `margin` is above zero.
+So does `consistent-hash` where it sets `bounded_load`.
+
+A stock picker that draws two workers spares a first attempt with no demand and no budget that cost: the draw asks the rule of the workers it lands on.
+It does so in a spec whose every single place is such a draw, over sixteen workers or more, none of several ranks.
 
 These methods may move behind one `hints()` value before the first release.
 [`best` with a sample](stages.md#best-with-a-sample) lists the stock scorers that work on a draw.

@@ -404,7 +404,7 @@ fn by_signals_alone() -> Arc<InProcess> {
                        "kv_tokens_used":{"unit":"tokens"}},
             "profiles":{"p":{"filter":["healthy",{"has-room":{
                 "used":{"signal.kv_tokens_used":1},
-                "capacity":"signal.kv_tokens_capacity"}}],"pick":"random"}}}"#,
+                "capacity_per_worker":"signal.kv_tokens_capacity"}}],"pick":"random"}}}"#,
     )
     .expect("a well-formed document");
     let spec = AppliedSpec::validate(&document).expect("the document validates");

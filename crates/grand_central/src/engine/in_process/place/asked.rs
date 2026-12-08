@@ -42,7 +42,7 @@
 //! and a first ask of a band the host's own document holds. That ticket
 //! of the host's own keeps the first ask while it is out. Its frame states
 //! the longest wait of the request's band, which is the admission's but
-//! for a band that an entry of its `bands` names, and the request's next
+//! for a band that an entry names, and the request's next
 //! ask sends no frame:
 //! it waits for the first frame's answer. Where no ask is out, the next
 //! ask sends a new frame. A
@@ -1414,6 +1414,13 @@ fn open_window_left(worker: &dyn Worker) -> Option<Duration> {
 /// id the entry names: a list lent in the instant of a lay still holds the
 /// object the lay replaces, and the registry names that one until the
 /// lay's write of it.
+///
+/// The registry is asked nothing while a write of the holder takes a row
+/// out ([`Objects::leaving`]). A key's next life is such a write: its lay
+/// writes the next life's entry ahead of the registry's write, and between
+/// the two the registry lists the old life's object under that entry's
+/// id. That object is another record's, so a target of the next life is
+/// passed over there.
 fn object_in<G: Generation>(
     objects: &Objects<G>,
     list: LentList<'_>,
@@ -1423,6 +1430,9 @@ fn object_in<G: Generation>(
     let own = objects.object_of(row)?;
     if let Some(at) = place(&own) {
         return Some((own, at));
+    }
+    if objects.leaving() {
+        return None;
     }
     let listed = objects.registry().get(&objects.object(row)?)?;
     let at = place(&listed)?;
@@ -1855,7 +1865,7 @@ impl<G: Generation> Asked<'_, G> {
     /// ask that states it waits for the first frame's answer, with no
     /// second frame ([`InProcess::place_asked`]). The admission's cap
     /// bounds those tickets in
-    /// one host, and the cap of an entry of its `bands` those of the
+    /// one host, and the cap of an entry those of the
     /// entry's bands: a request over either is shed under the admission's
     /// name. The host's engine counts such a request and its ticket in
     /// the admission's series ([`InProcess::render_series`]), and its
@@ -1990,6 +2000,10 @@ impl<G: Generation> Asked<'_, G> {
                 // takes it at that ticket's turn, with the turn's booking
                 // ([`tickets::engines`]).
                 let engines = |stated: Ticket| tickets::engines(stated.id);
+                // A host whose ask has no answer asks a controller, and
+                // says so to its engine where no reader of its controller's
+                // specs said it first ([`InProcess::asks_a_controller`]).
+                engine.asks_a_controller();
                 let request = &PlaceRequest {
                     unjudged: !request.ticket.is_some_and(engines),
                     ..*request
@@ -2035,6 +2049,16 @@ impl<G: Generation> Asked<'_, G> {
                 };
             }
         };
+        // A rate limit under `count-only` that had no room for the request
+        // at its controller: the answer states the amount beside its
+        // decision, a pick, a queue or a shed, and the request's host reads
+        // it in the cell the request lends, as of a request its own engine
+        // charges. It is written whatever becomes of the answer here, and
+        // never cleared: a later ask of a ticket's request is charged no
+        // more, and its answer states none.
+        if let Some(amount) = held.would_refuse() {
+            request.would_refuse(amount);
+        }
         // An answer that is no queue ended the ticket the request states,
         // and the host gives it up by name. Its controller reads a stated
         // ticket at its hold alone. An answer made ahead of that step, or

@@ -25,7 +25,10 @@ use crate::{
     },
     service::{
         controller::{
-            decision_slots::tests::encode::{frame_of, member_stating, Stated, ENCODED, PUSHING},
+            decision_slots::tests::{
+                encode::{frame_of, member_facts, member_stating, Stated, ENCODED, PUSHING},
+                written_ready,
+            },
             frame_decision::FrameBuffers,
         },
         proto,
@@ -313,65 +316,234 @@ fn an_encode_requests_number_that_reaches_no_worker_sheds_it_under_target_worker
     }
 }
 
+/// The decodes an answer names, a target each, with its items' encoders.
+fn decodes_of(named: Result<Named, Shed>) -> Result<(Vec<WorkerId>, Vec<WorkerId>), Shed> {
+    named.map(|(pairs, encoders)| (pairs.iter().map(|pair| pair.1).collect(), encoders))
+}
+
 /// Where the decode's side alone is the plain hash ring, an encode
-/// request's frame that carries a key and names its worker is shed under
-/// `target-worker`, for the decode's side, whatever its number: an encode
-/// request's decision counts no number, and the engine is asked nothing.
-/// The same frame with no number is picked. A frame with no key is one
-/// the encode pass is not laid for: it is its pair's alone, and is
-/// decided as a pair's frame that names that worker, on the decode at
-/// its number behind the prefill its decision picks. A frame with no key
-/// that holds its decode to images, or whose references stand beside an
-/// image or a video, is one the pass is laid for: it is shed as a frame
-/// with a key. References beside an audio alone lay no pass: that frame is
-/// its pair's.
+/// request's frame that carries a key and names its worker is answered
+/// the decode at its number, behind the prefill its decision picks, with
+/// its item's encoder: the decision is lent the decodes its gateway can
+/// be sent to and counts the number itself. A number past the decodes is
+/// shed under `target-worker`, for the decode's side. The same frame with
+/// no number is picked. A frame with no key is one the encode pass is not
+/// laid for: it is its pair's alone, and is decided as a pair's frame
+/// that names that worker. A frame with no key that holds its decode to
+/// images is one the pass is laid for: no decode of this fleet takes
+/// images, and it is shed under `decode-vision`, on no side, whatever its
+/// number. One whose references stand beside an image or a video holds
+/// its decode to nobody here, and is answered the decode at its number.
+/// References beside an audio alone lay no pass: that frame is its
+/// pair's.
 ///
 /// The one call:
-/// `an_encode_request_named_on_its_decode_side_alone_is_refused_by_name`.
+/// `an_encode_request_named_on_its_decode_side_alone_goes_to_the_decode_it_names`.
 #[test]
-fn an_encode_requests_frame_named_on_its_decode_side_alone_is_shed_for_that_side() {
+fn an_encode_requests_frame_named_on_its_decode_side_alone_goes_to_the_decode_it_names() {
     let store = store_under("round_robin", RING);
     let objects = holder(&store);
-    side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
+    let (_, ahead) = side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
     let (_, behind) = side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
-    side(&store, &objects, Role::Encode, [plain("e0")]);
+    let ([e], _) = side(&store, &objects, Role::Encode, [plain("e0")]);
     let now = Instant::now();
     for keys in [1, 0] {
         let unnamed = answered(&store, &objects, encode_frame(5, keys), now);
         assert!(unnamed.is_ok(), "{keys} keys: a frame that names none");
     }
-    let refused = (MISSED, Some(PairSide::Decode), false);
-    for number in [0, 1, 7, u32::MAX] {
-        let frame = naming(encode_frame(5, 1), number);
-        let shed = shed_at(&store, &objects, frame, now);
-        assert_eq!(shed, refused, "a key, {number}");
-    }
-    for (number, decode) in (0..).zip(behind.iter().copied()) {
-        let frame = naming(encode_frame(5, 0), number);
-        let answer = answered(&store, &objects, frame, now);
-        let (pairs, encoders) = answer.expect("a pair's frame is picked");
-        let decodes: Vec<WorkerId> = pairs.iter().map(|pair| pair.1).collect();
-        assert_eq!((decodes, encoders), (vec![decode], Vec::new()), "{number}");
-    }
-    let past = shed_at(&store, &objects, naming(encode_frame(5, 0), 7), now);
     let missed = (MISSED, Some(PairSide::Decode));
-    assert_eq!((past.0, past.1), missed, "no key: past the decodes");
+    for (keys, encoders) in [(1, vec![e]), (0, Vec::new())] {
+        let mut turns = BTreeSet::new();
+        for (number, decode) in (0..).zip(behind.iter().copied()) {
+            for _ in 0..4 {
+                let frame = naming(encode_frame(5, keys), number);
+                let answer = answered(&store, &objects, frame, now);
+                let (pairs, placed) = answer.expect("the decode at the number");
+                let decodes: Vec<WorkerId> = pairs.iter().map(|pair| pair.1).collect();
+                let held = (vec![decode], encoders.clone());
+                assert_eq!((decodes, placed), held, "{keys} keys, {number}");
+                turns.extend(pairs.iter().map(|pair| pair.0));
+            }
+        }
+        let both: BTreeSet<WorkerId> = ahead.iter().copied().collect();
+        assert_eq!(turns, both, "{keys} keys: the prefill takes its turns");
+        for number in [2, 7, u32::MAX] {
+            let past = shed_at(&store, &objects, naming(encode_frame(5, keys), number), now);
+            assert_eq!((past.0, past.1), missed, "{keys} keys, {number}: past");
+        }
+    }
     // No key, and the pass laid all the same.
     let laid = to_images(naming(encode_frame(5, 0), 0));
     let shed = shed_at(&store, &objects, laid, now);
-    assert_eq!(shed, refused, "no key, a decode held to images");
+    let unseen = Some((ShedReason::NoEndpoints, "decode-vision"));
+    assert_eq!((shed.0, shed.1), (unseen, None), "no decode takes images");
     for video in [false, true] {
-        let laid = beside_pixels(naming(encode_frame(5, 0), 0), video);
-        let shed = shed_at(&store, &objects, laid, now);
-        assert_eq!(shed, refused, "no key, references, a video: {video}");
+        let laid = beside_pixels(naming(encode_frame(5, 0), 1), video);
+        let answer = decodes_of(answered(&store, &objects, laid, now));
+        let held = Ok((vec![behind[1]], Vec::new()));
+        assert_eq!(answer, held, "no key, references, a video: {video}");
     }
     // References beside no pixel lay no pass.
     let heard = beside_audio(naming(encode_frame(5, 0), 1));
-    let answer = answered(&store, &objects, heard, now);
-    let (pairs, encoders) = answer.expect("references beside an audio alone: a pair's frame");
-    let decodes: Vec<WorkerId> = pairs.iter().map(|pair| pair.1).collect();
-    let held = (vec![behind[1]], Vec::new());
-    assert_eq!((decodes, encoders), held, "an audio");
+    let answer = decodes_of(answered(&store, &objects, heard, now));
+    let held = Ok((vec![behind[1]], Vec::new()));
+    assert_eq!(answer, held, "an audio: a pair's frame");
+}
+
+/// The number of a frame named on its decode side alone counts the
+/// decodes its encode pass admits, as in a host's own process: a frame
+/// that holds its decode to the workers that take images passes over a
+/// decode that takes none, by its own word and by the preference of
+/// references beside an image, and one that holds its decode to nothing
+/// counts every decode. The first of three decodes takes no images. Each
+/// row reads what the one call answers for it:
+/// `a_named_decode_is_counted_among_the_decodes_the_encode_pass_admits`.
+///
+/// Where the pass admits none of the lent decodes the frame is shed under
+/// `target-worker`, for the decode's side, whatever its number. The two
+/// decodes that take images are over their thresholds there, so the
+/// decision is lent the first alone. The one call:
+/// `a_named_decode_no_admitted_decode_stands_for_is_missed_on_its_side`.
+#[test]
+fn a_frames_named_decode_is_counted_among_the_decodes_its_encode_pass_admits() {
+    let store = store_under("round_robin", RING);
+    let objects = holder(&store);
+    side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
+    let decodes = [
+        ("d0", 0, false, true),
+        ("d1", 0, true, true),
+        ("d2", 0, true, true),
+    ];
+    let ([blind, _, _], order) = side(&store, &objects, Role::Decode, decodes);
+    // The decodes that take images, in the order a number counts in.
+    let seen = but(&order, blind);
+    // The one encoder takes images and processes references.
+    let sees = Stated {
+        vision: true,
+        ..PUSHING
+    };
+    let mut facts = member_facts(ENCODED, ("e0", Role::Encode), sees, DemandFacts::default());
+    facts.encode.references = true;
+    let e = written_ready(&store, &objects, facts);
+    let now = Instant::now();
+    type Ask = fn(proto::DecideRequest) -> proto::DecideRequest;
+    let asks: [(&str, Ask, bool); 3] = [
+        ("an item", |frame| frame, false),
+        ("its decode held to images", to_images, true),
+        (
+            "references beside an image",
+            |frame| beside_pixels(frame, false),
+            true,
+        ),
+    ];
+    let missed = (MISSED, Some(PairSide::Decode));
+    for (what, ask, images) in asks {
+        let counted = if images { &seen } else { &order };
+        for (number, decode) in (0..).zip(counted.iter().copied()) {
+            let frame = ask(naming(encode_frame(6, 1), number));
+            let answer = decodes_of(answered(&store, &objects, frame, now));
+            assert_eq!(answer, Ok((vec![decode], vec![e])), "{what}: {number}");
+        }
+        let past = u32::try_from(counted.len()).expect("three decodes");
+        let shed = shed_at(&store, &objects, ask(naming(encode_frame(6, 1), past)), now);
+        assert_eq!((shed.0, shed.1), missed, "{what}: {past} is past them");
+    }
+    for name in ["d1", "d2"] {
+        overload(&objects, name);
+    }
+    for (what, ask, images) in asks {
+        for number in [0, 1, 2] {
+            let frame = ask(naming(encode_frame(6, 1), number));
+            if images || number > 0 {
+                let shed = shed_at(&store, &objects, frame, now);
+                assert_eq!((shed.0, shed.1), missed, "{what}: {number}, one lent");
+            } else {
+                let answer = decodes_of(answered(&store, &objects, frame, now));
+                assert_eq!(answer, Ok((vec![blind], vec![e])), "{what}: the one lent");
+            }
+        }
+    }
+}
+
+/// The encode pass's refusal of the prefills' places is no miss of the
+/// decode a frame names: it stands as it is, under the places' name and
+/// on no side, as for a frame that names no worker. The asking gateway
+/// may take the second of two prefills alone, which states no end of the
+/// push, so no encoder serves it: that prefill opens the pair, and the
+/// pass admits no prefill among the gateway's places.
+///
+/// The one call:
+/// `a_refusal_of_the_prefills_places_stands_for_a_request_named_on_its_decode_alone`.
+#[test]
+fn a_refusal_of_the_prefills_places_stands_for_a_frame_named_on_its_decode_alone() {
+    let store = store_under("round_robin", RING);
+    let objects = holder(&store);
+    let theirs = Stated {
+        only: Some(OTHER),
+        ..PUSHING
+    };
+    let none = DemandFacts::default;
+    member_stating(
+        &store,
+        &objects,
+        ENCODED,
+        ("p0", Role::Prefill),
+        theirs,
+        none(),
+    );
+    let unserved = Stated {
+        pushes: false,
+        ..PUSHING
+    };
+    member_stating(
+        &store,
+        &objects,
+        ENCODED,
+        ("p1", Role::Prefill),
+        unserved,
+        none(),
+    );
+    side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    side(&store, &objects, Role::Encode, [plain("e0")]);
+    let now = Instant::now();
+    let held_off = (Some((ShedReason::NoEndpoints, "places")), None);
+    let unnamed = shed_at(&store, &objects, encode_frame(7, 1), now);
+    assert_eq!((unnamed.0, unnamed.1), held_off, "names no worker");
+    for number in [0, 1, 7] {
+        let frame = naming(encode_frame(7, 1), number);
+        let shed = shed_at(&store, &objects, frame, now);
+        assert_eq!(shed, unnamed, "{number}: as with no worker named");
+    }
+}
+
+/// Where no prefill opens the pair the number of a frame named on its
+/// decode side alone is not read: the frame is decided as one that names
+/// no worker, with its item's encoder, by the entry for three lists. Both
+/// prefills are over their thresholds under a profile that weighs no
+/// load, and a number past the decodes is answered a pair all the same.
+///
+/// The one call:
+/// `where_no_prefill_opens_the_pair_an_encode_requests_decode_number_is_not_read`.
+#[test]
+fn where_no_prefill_opens_the_pair_a_frames_decode_number_is_not_read() {
+    let store = store_under("round_robin", RING);
+    let objects = holder(&store);
+    side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
+    side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    let ([e], _) = side(&store, &objects, Role::Encode, [plain("e0")]);
+    let now = Instant::now();
+    let past = shed_at(&store, &objects, naming(encode_frame(8, 1), 7), now);
+    let missed = (MISSED, Some(PairSide::Decode));
+    assert_eq!((past.0, past.1), missed, "while a prefill opens the pair");
+    for name in ["p0", "p1"] {
+        overload(&objects, name);
+    }
+    for number in [0, 1, 7, u32::MAX] {
+        let frame = naming(encode_frame(8, 1), number);
+        let answer = answered(&store, &objects, frame, now);
+        let (pairs, encoders) = answer.expect("decided as a frame that names none");
+        assert_eq!((pairs.is_empty(), encoders), (false, vec![e]), "{number}");
+    }
 }
 
 /// Where the prefill's side alone is the plain hash ring, an encode

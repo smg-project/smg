@@ -5,6 +5,7 @@ use super::*;
 fn each_kind_has_its_own_labels() {
     let kinds = [
         DiscoveryKind::Kubernetes,
+        DiscoveryKind::InferencePool,
         DiscoveryKind::File,
         DiscoveryKind::Slurm,
         DiscoveryKind::Consul,
@@ -14,6 +15,7 @@ fn each_kind_has_its_own_labels() {
         labels,
         [
             ("kubernetes", "kubernetes"),
+            ("inference-pool", "inference_pool"),
             ("file", "file"),
             ("slurm", "slurm"),
             ("consul", "consul"),

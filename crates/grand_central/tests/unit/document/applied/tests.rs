@@ -1464,28 +1464,39 @@ fn the_applied_document_says_whether_a_binding_names_a_target() {
 
 /// A generation limits tokens where an admission that is on writes a limit
 /// of `tokens_per_minute`, or of one kind of token. A limit of requests
-/// alone is none, and neither is a limit of an admission that is off. A
-/// preset's generation says no, as the generation no document was applied
-/// to does.
+/// alone is none, and neither is a limit of an admission that no binding
+/// names: it is off. A preset's generation says no, as the generation no
+/// document was applied to does.
 #[test]
 fn a_generation_limits_tokens_where_an_admission_that_is_on_writes_such_a_limit() {
-    let limits = |admissions: &[&str]| {
-        let read = |text: &&str| serde_json::from_str::<Admission>(text).expect("an admission");
-        let admissions: Vec<Admission> = admissions.iter().map(read).collect();
-        limits_tokens(admissions.iter())
+    // Each admission beside whether a binding names it: one that a binding
+    // names is on.
+    let limits = |admissions: &[(&str, bool)]| {
+        let (mut listed, mut bindings) = (Vec::new(), Vec::new());
+        for (at, (text, named)) in admissions.iter().enumerate() {
+            listed.push(format!(r#""a{at}":{text}"#));
+            if *named {
+                bindings.push(format!(
+                    r#"{{"match":{{"model":"m{at}/*"}},"profile":"p","admission":"a{at}"}}"#
+                ));
+            }
+        }
+        let (listed, bindings) = (listed.join(","), bindings.join(","));
+        limits_tokens(&doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},
+                "admissions":{{{listed}}},"bindings":[{bindings}]}}"#
+        )))
     };
-    let of_tokens =
-        r#"{"enabled":true,"rate_limits":[{"requests_per_minute":5},{"tokens_per_minute":9000}]}"#;
-    let of_requests = r#"{"enabled":true,"rate_limits":[{"requests_per_minute":5}]}"#;
-    let off = r#"{"rate_limits":[{"tokens_per_minute":9000}]}"#;
-    assert!(limits(&[of_tokens]));
-    assert!(limits(&[of_requests, off, of_tokens]));
+    let of_tokens = r#"{"rate_limits":[{"requests_per_minute":5},{"tokens_per_minute":9000}]}"#;
+    let of_requests = r#"{"rate_limits":[{"requests_per_minute":5}]}"#;
+    let off = (r#"{"rate_limits":[{"tokens_per_minute":9000}]}"#, false);
+    assert!(limits(&[(of_tokens, true)]));
+    assert!(limits(&[(of_requests, true), off, (of_tokens, true)]));
     for kind in ["uncached", "cached", "output"] {
-        let of_a_kind =
-            format!(r#"{{"enabled":true,"rate_limits":[{{"{kind}_tokens_per_minute":9000}}]}}"#);
-        assert!(limits(&[of_requests, &of_a_kind]), "{kind}");
+        let of_a_kind = format!(r#"{{"rate_limits":[{{"{kind}_tokens_per_minute":9000}}]}}"#);
+        assert!(limits(&[(of_requests, true), (&of_a_kind, true)]), "{kind}");
     }
-    assert!(!limits(&[of_requests, off, r#"{"enabled":true}"#]));
+    assert!(!limits(&[(of_requests, true), off, ("{}", true)]));
     assert!(!limits(&[]));
 
     let mut preset = PolicySpec::preset("random").expect("a preset of this build");
@@ -1503,9 +1514,12 @@ fn a_generation_stores_its_limits_word_where_it_is_made() {
     limited.generation = 1;
     let built = limited.built(&STOCK, &[]).expect("the document validates");
     let digest = limited.digest().expect("the document has a digest");
-    let of_tokens = r#"{"enabled":true,"rate_limits":[{"tokens_per_minute":9000}]}"#;
+    let of_tokens = r#"{"rate_limits":[{"tokens_per_minute":9000}]}"#;
     let budget = serde_json::from_str(of_tokens).expect("an admission");
     limited.admissions.insert("budget".to_owned(), budget);
+    // A binding names the admission, so it is on.
+    let named = serde_json::from_str(r#""budget""#).expect("a binding's word");
+    limited.bindings[0].admission = named;
     assert!(AppliedSpec::of(&limited, digest, built).limits_tokens());
 }
 

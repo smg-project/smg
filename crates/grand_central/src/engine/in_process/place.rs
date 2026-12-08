@@ -149,16 +149,19 @@ use crate::{
             AlonePick, DecideOutcome, DecisionRefused, Plain, Request, RequestMaker, TextKey,
             TokenKey,
         },
-        framework::{admission::FIRST, AloneAsks},
+        framework::{admission::FIRST, AloneAsks, PAIR_CANARIES},
         in_process::lists::LentList,
         prompt_hashes::{prompt_bytes_of, prompt_chars_of, PromptHashes},
         records::worker_id,
+        sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{Constraints, Header, Identity, Phase, RequestFacts, WorkerId},
     },
     fresh_seed,
     policies::consistent_hashing::LentRing,
     store::GatewayId,
-    tracking::{lease::ReleaseReason, DecisionGuard, Encoders, Placement},
+    tracking::{
+        lease::ReleaseReason, placement::KeyReads, DecisionGuard, Encoders, KeyRead, Placement,
+    },
 };
 
 impl<'a> Made<'_, 'a> {
@@ -172,6 +175,12 @@ impl<'a> Made<'_, 'a> {
         let (keys, ring, places, decode_places) = stated;
         let session_key = keys.session.map_or(Identity::NONE, |derived| derived.key);
         self.key.set(session_key.plain);
+        // The kind of the key's source is kept where a sessions rule of the
+        // document can override a picker. Under any other document no side
+        // states a word, and the walk asks nothing for a key.
+        let overridden = keys.session.filter(|_| spec.engine().a_rule_overrides());
+        let from = overridden.map(|derived| KeyRead::of(derived.source));
+        self.key_from.set(from.unwrap_or(KeyRead::NONE));
         // The headers the document's view shows a stage, each named by its
         // place in that list. A value that is not text is passed over. A
         // view that lists no header states none: no list is made for it,
@@ -493,7 +502,9 @@ impl RequestMaker for Made<'_, '_> {
     // that read for the write of where the prompt went: ready, on one read
     // of its state. The route's rule is asked of no encoder. The answer is
     // kept ([`Answered`]) and the call takes it, so an encoder is read once
-    // a decision, however many the request's items are placed on.
+    // a decision, however many the request's items are placed on. The
+    // first answer of a decision takes the room its thread keeps for them
+    // ([`encode::room`]), and the ask of an encode request puts it back.
     fn sends_to_encoder(&self, position: u32) -> bool {
         let WorkerLists::Encode(lists) = &self.request.lists else {
             return true;
@@ -502,7 +513,11 @@ impl RequestMaker for Made<'_, '_> {
         kept.unwrap_or_else(|| {
             let worker = lists.encoders.workers.get(position as usize);
             let sendable = worker.is_some_and(|worker| ready(worker.as_ref()));
-            self.encoders.borrow_mut().0.push((position, sendable));
+            let mut answered = self.encoders.borrow_mut();
+            if answered.0.capacity() == 0 {
+                answered.0 = encode::room();
+            }
+            answered.0.push((position, sendable));
             sendable
         })
     }
@@ -660,6 +675,119 @@ fn picked_own(decision: &Decision) -> Result<&Pick, Unplaced> {
     }
 }
 
+/// The two verdicts of a routing key that `decision` carries, and `None`
+/// where it placed nobody. The first is the profile of the pick where the
+/// pick's own verdict, its first side's, is one of the key. The second
+/// says whether the pair of the pick's first target carries one for the
+/// decode side.
+#[inline(always)]
+fn key_verdicts(decision: &Decision) -> Option<(Option<u16>, bool)> {
+    let pick = decision.pick()?;
+    let first = (pick.session_verdict != SessionVerdict::None).then_some(pick.trace.profile);
+    let decode = pick.targets.first().and_then(|target| target.pair);
+    let decode = decode.is_some_and(|pair| pair.decode_verdict != DecodeVerdict::NONE);
+    Some((first, decode))
+}
+
+/// States what the placement of a pair or of an encode request states of
+/// its request's routing key ([`Placement::key_read`]) into the guard its
+/// walk made for it ([`Placement::taken`]): where the last making derived
+/// the key from a source, the kind of that source for each side whose
+/// decision carries a verdict of the key under a picker of the profile's
+/// own ([`key_read_into`]).
+///
+/// `from` is the maker's own cell, read here and not ahead of the walk: a
+/// request with no key pays one test of it, and its ask carries nothing
+/// across the walk for the word. A keyed request pays that one test too
+/// under a document no sessions rule of which can override a picker: its
+/// making kept no source.
+///
+/// A single request's walk states nothing here: its guard is told the
+/// cell's kind beside its profile's word
+/// ([`DecisionGuard::tell_key_from`]), and its placement reads the
+/// decision's verdict where it is asked.
+#[inline(always)]
+fn states_key_read(
+    engine: Loaded<'_, '_>,
+    request: &PlaceRequest<'_>,
+    held: &mut DecisionGuard<&'static InProcess>,
+    from: &Cell<KeyRead>,
+) {
+    let from = from.get();
+    if from != KeyRead::NONE {
+        key_read_into(engine, request.model, held, from);
+    }
+}
+
+/// [`states_key_read`] of a request whose key came `from` a source: the
+/// word of the decision `held` holds, written into it. A side states
+/// `from` where its decision carries a verdict of the key
+/// ([`key_verdicts`]), so its sessions rule read it, and the side's picker
+/// picks by itself, so the rule stands over it as an override
+/// ([`Engine::placed_by_rule`](crate::engine::Engine::placed_by_rule) says
+/// which pickers leave the placement to the rule). A decision that placed
+/// nobody is stated nothing: its guard was made with no word.
+///
+/// Out of line: a request with no key holds nothing of it. A pair's
+/// decode side is judged one call further out
+/// ([`decode_key_read_into`]), so a request whose decode side carries no
+/// verdict saves no register for that side's lookup.
+#[inline(never)]
+fn key_read_into(
+    engine: Loaded<'_, '_>,
+    model: &str,
+    held: &mut DecisionGuard<&'static InProcess>,
+    from: KeyRead,
+) {
+    let Some((first, decode)) = key_verdicts(held.decision()) else {
+        return;
+    };
+    let framework = engine.document.spec.engine();
+    let first = first.is_some_and(|position| !framework.placed_by_rule(position));
+    let first = if first { from } else { KeyRead::NONE };
+    if decode {
+        return decode_key_read_into(engine, model, held, from, first);
+    }
+    held.set_key_read(KeyReads::of([first, KeyRead::NONE]));
+}
+
+/// [`key_read_into`] of a pair whose decode side carries a verdict of the
+/// key: that side is judged under the profile that ran it, and both
+/// sides' words are written, `first` as its caller judged it. The profile
+/// is the one the model's lookup answers, the lookup that labels the side
+/// first ([`pair::decode_label_under`]): the one the binding of `model`
+/// names for the side
+/// ([`Engine::decode_profile_of`](crate::engine::Engine::decode_profile_of)),
+/// and the canary's for a pair the binding's canary decided
+/// ([`Engine::canary_decode`](crate::engine::Engine::canary_decode)): one
+/// test under a spec no pair binding of which names a canary.
+///
+/// Where that lookup answers none, a request's facts choose among the
+/// model's pair bindings, and the walk borrows what a lookup by the
+/// request reads. The side states nothing here then: the call states its
+/// word behind the walk, where it labels the side by the request.
+#[inline(never)]
+fn decode_key_read_into(
+    engine: Loaded<'_, '_>,
+    model: &str,
+    held: &mut DecisionGuard<&'static InProcess>,
+    from: KeyRead,
+    first: KeyRead,
+) {
+    let framework = engine.document.spec.engine();
+    let named = framework.seat_flags() & PAIR_CANARIES != 0;
+    let pair = || held.decision().pick()?.targets.first()?.pair;
+    let canary = named && pair().is_some_and(|pair| pair.decode_placing.under_canary());
+    let position = if canary {
+        framework.canary_decode(model)
+    } else {
+        framework.decode_profile_of(model)
+    };
+    let overrides = position.is_some_and(|position| !framework.placed_by_rule(position));
+    let decode = if overrides { from } else { KeyRead::NONE };
+    held.set_key_read(KeyReads::of([first, decode]));
+}
+
 /// The workers of one target, as its caller's lists hold them: the worker
 /// the request goes to, and a pair's decode.
 pub(super) type Sides = (Arc<dyn Worker>, Option<Arc<dyn Worker>>);
@@ -667,7 +795,13 @@ pub(super) type Sides = (Arc<dyn Worker>, Option<Arc<dyn Worker>>);
 /// One walk of a whole decision's targets, best first: the first target
 /// that holds is taken. `sides` answers a target's workers where each can
 /// be sent to, or the ids of those that cannot: a single request's worker,
-/// or each side of a pair by its own id.
+/// or each side of a pair by its own id. `states` is handed the guard of
+/// the placement a leased walk makes, where it is made
+/// ([`Placement::taken`]): the call's word on the request's routing key.
+/// A pair's and an encode request's judge their sides there
+/// ([`states_key_read`]), and a single request's joins the kind of its
+/// key's source to what the guard was told
+/// ([`DecisionGuard::tell_key_from`]).
 ///
 /// `None` where no target holds. The decision is then given up by name
 /// ([`give_up`]), and the ids `sides` named join `missed`, each once: the
@@ -697,6 +831,10 @@ pub(super) type Sides = (Arc<dyn Worker>, Option<Arc<dyn Worker>>);
 ///
 /// [`owing`]: single::owing
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a decision as its call holds it, what the placement owes under no lease and what states its word under one"
+)]
 pub(super) fn walk<'a>(
     engine: Loaded<'static, '_>,
     decided: &DecideOutcome,
@@ -704,9 +842,12 @@ pub(super) fn walk<'a>(
     now: Instant,
     missed: &mut Vec<WorkerId>,
     owes: impl FnOnce((WorkerId, u16)) -> Encoders,
+    states: impl FnOnce(&mut DecisionGuard<&'static InProcess>),
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
-    walk_naming_side(engine, decided, later, now, missed, None, owes, sides)
+    walk_naming_side(
+        engine, decided, later, now, missed, None, owes, states, sides,
+    )
 }
 
 /// [`walk`], which names a side too. Where no target holds, `unsent` is
@@ -732,6 +873,7 @@ pub(super) fn walk_naming_side<'a>(
     missed: &mut Vec<WorkerId>,
     unsent: Option<&mut Option<PairSide>>,
     owes: impl FnOnce((WorkerId, u16)) -> Encoders,
+    states: impl FnOnce(&mut DecisionGuard<&'static InProcess>),
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
     // The decision is the engine's own: the asked road places a
@@ -782,7 +924,7 @@ pub(super) fn walk_naming_side<'a>(
         return Ok(None);
     };
     Ok(Placement::taken(
-        engine, decided, later, now, index, worker, decode, owes,
+        engine, decided, later, now, index, worker, decode, owes, states,
     ))
 }
 
@@ -1400,8 +1542,9 @@ impl InProcess {
     /// orders by its rows
     /// ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows)),
     /// a single request's
-    /// rule is asked of its whole list first, but for the one exception
-    /// the rule's own doc names ([`PlaceRequest::admits`]). Behind the
+    /// rule is asked of its whole list first, but for the exceptions
+    /// the rule's own doc names ([`PlaceRequest::admits`]): a draw of two
+    /// workers asks it of the workers drawn. Behind the
     /// first decision
     /// none of whose picks can be sent to, whether the rule refused them
     /// or they were not ready, it is given up and the rule is asked of
@@ -1430,13 +1573,16 @@ impl InProcess {
     /// decision named and with no side. A pair held to its named prefill
     /// alone is shed under `target-worker` in both, on that list's side
     /// ([`Unplaced::Shed::side`]). Where no prefill of its lists
-    /// pairs with a decode, or the pair states a hard demand, that shed
-    /// answers with its side and the rule is not asked behind it. Behind
-    /// a hard demand a pair's decision is handed the workers that meet
-    /// it, a part of each list, and its shed is not judged by the count
-    /// of a list: it is saturated where the overload veto left a pass
-    /// nobody, and else has no endpoint. A pair that states no hard demand,
-    /// and whose host states no places of the prefills or the decodes
+    /// pairs with a decode, or the request hands three lists and states a
+    /// hard demand, that shed answers with its side and the rule is not
+    /// asked behind it. Behind a hard demand such a request's decision is
+    /// handed the workers that meet it, a part of each list, and its shed
+    /// is not judged by the count of a list: it is saturated where the
+    /// overload veto left a pass nobody, and else has no endpoint. A
+    /// pair's own request that states a hard demand is decided, and its
+    /// rule asked, among the workers that meet the demand: it is held to
+    /// no part. A pair held to no part, whose host states no places of
+    /// the prefills or the decodes
     /// ([`PairLists::prefill_places`](crate::engine::PairLists::prefill_places),
     /// [`PairLists::decode_places`](crate::engine::PairLists::decode_places)),
     /// is answered otherwise in three cases, under a document that sheds
@@ -1644,8 +1790,13 @@ impl InProcess {
     /// rule is asked of no list there. It books its decode with
     /// its prefill, as a pair's own does. Under a binding whose decode
     /// side alone is such a ring, a request the pass is laid for that
-    /// names a worker is shed under `target-worker` for the decode's
-    /// side: an encode request's decision counts no number.
+    /// names a worker goes to the decode at its number, behind the
+    /// prefill its profile picks: its decision counts the number among
+    /// the decodes its encode pass admits. A number that reaches none of
+    /// them sheds the request under `target-worker` for the decode's
+    /// side. Under a binding that lists labels it goes on counting those
+    /// decodes, whatever their labels, and takes the one it reaches only
+    /// where that decode carries them.
     ///
     /// Declined by name ([`ShedReason::PolicyDeclined`]): a request that
     /// carries encode items over other lists than an encode request's
@@ -1761,7 +1912,7 @@ impl InProcess {
     /// this call: one dropped before its first poll gives the ticket up
     /// too. A ticket whose turn is never asked ends five seconds behind
     /// its turn or, with no turn, behind its longest wait. Until then a
-    /// waiting ticket counts toward `queue_size`, and a turned one keeps
+    /// waiting ticket counts toward the hold's cap, and a turned one keeps
     /// the part its turn booked: [`Self::give_up`] is the host's word for
     /// it.
     ///

@@ -1280,6 +1280,15 @@ impl JsonSeparators {
             key: Cow::Borrowed(b": "),
         }
     }
+
+    /// The compact pair `(',', ':')`, for a prompt encoder whose reference
+    /// passes it to `json.dumps`.
+    pub(crate) fn compact() -> Self {
+        Self {
+            item: Cow::Borrowed(b","),
+            key: Cow::Borrowed(b":"),
+        }
+    }
 }
 
 /// Formatter matching Python's `json.dumps` separator, ASCII escaping and

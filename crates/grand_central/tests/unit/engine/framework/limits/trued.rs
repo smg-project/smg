@@ -112,7 +112,7 @@ const fn out_of_tokens(secs: u16) -> NoRoom {
 /// The word of the request of `tenant` with `tokens` tokens that `limits`
 /// pass at `now`, its first decision: the request is charged there.
 fn charged(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Charged {
-    let passed = judge_marking(limits, tenant, tokens, now).expect("the limits have room");
+    let passed = judge_marking(limits, tenant, tokens, now, |_| ()).expect("the limits have room");
     Charged::first(limits, 0, passed, tenant, tokens)
 }
 
@@ -155,12 +155,12 @@ fn a_give_back_stops_at_a_full_budget() {
     true_up(&limits, word, 40, 10, || 13 * MINUTE);
     assert_eq!(limits[0].spent(NOBODY), Some(0.0));
     assert_eq!(
-        judge_marking(&limits, NOBODY, 1_000, 13 * MINUTE),
+        judge_marking(&limits, NOBODY, 1_000, 13 * MINUTE, |_| ()),
         Ok(1),
         "the whole budget"
     );
     assert_eq!(
-        judge_marking(&limits, NOBODY, 1, 13 * MINUTE),
+        judge_marking(&limits, NOBODY, 1, 13 * MINUTE, |_| ()),
         Err(out_of_tokens(1)),
         "and not a token more"
     );
@@ -179,18 +179,44 @@ fn a_long_answer_leaves_a_debt_that_the_refill_pays() {
     assert_eq!(limits[0].spent(NOBODY), Some(200.0));
     // One token lacks a hundred and one: 60.6 seconds of refill.
     assert_eq!(
-        judge_marking(&limits, NOBODY, 1, MINUTE),
+        judge_marking(&limits, NOBODY, 1, MINUTE, |_| ()),
         Err(out_of_tokens(61))
     );
     // A minute pays the debt and gives nothing back beyond it.
     assert_eq!(
-        judge_marking(&limits, NOBODY, 1, 2 * MINUTE),
+        judge_marking(&limits, NOBODY, 1, 2 * MINUTE, |_| ()),
         Err(out_of_tokens(1))
     );
     assert_eq!(
-        judge_marking(&limits, NOBODY, 100, 12 * MINUTE),
+        judge_marking(&limits, NOBODY, 100, 12 * MINUTE, |_| ()),
         Ok(1),
         "the budget is whole again"
+    );
+}
+
+/// A request over its host's share is charged whole from a full counter,
+/// and the counter owes what crosses the bucket. A good end that states
+/// less than the charge gives the rest back, so the request behind the
+/// debt waits the shorter time.
+#[test]
+fn a_good_end_under_the_charge_shortens_the_wait_behind_a_shares_debt() {
+    // An eighth of sixty thousand tokens a minute: 7,500 for this host.
+    let limit = Limit::new(RateLimitBy::Admission, None, Some(60_000), 0.125);
+    let limits = [limit.enforcing(true)];
+    let word = charged(&limits, NOBODY, 8_000, MINUTE);
+    assert_eq!(limits[0].spent(NOBODY), Some(8_000.0), "charged whole");
+    // Five hundred behind it lack a thousand: eight seconds of refill.
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 500, MINUTE, |_| ()),
+        Err(out_of_tokens(8))
+    );
+    // The prompt held 7,000 tokens and the answer 400: 600 under the charge.
+    true_up(&limits, word, 7_000, 400, || MINUTE);
+    assert_eq!(limits[0].spent(NOBODY), Some(7_400.0));
+    // The same request lacks four hundred now: 3.2 seconds of refill.
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 500, MINUTE, |_| ()),
+        Err(out_of_tokens(4))
     );
 }
 
@@ -306,7 +332,8 @@ fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
         Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0),
     ];
     let a = tenant(1);
-    let passed = judge_marking(&limits, a, 100, MINUTE).expect("no limit that enforces refuses");
+    let passed =
+        judge_marking(&limits, a, 100, MINUTE, |_| ()).expect("no limit that enforces refuses");
     assert_eq!(passed, 0b1101, "the second had no room and took nothing");
     let word = Charged::first(&limits, 0, passed, a, 100);
     assert_eq!(
@@ -326,8 +353,8 @@ fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
     assert_eq!(again.limits(), 0b1110, "every limit of tokens");
 
     // A request that states no tenant passes a limit by tenant uncounted.
-    let passed =
-        judge_marking(&limits, NOBODY, 100, MINUTE).expect("no limit that enforces refuses");
+    let passed = judge_marking(&limits, NOBODY, 100, MINUTE, |_| ())
+        .expect("no limit that enforces refuses");
     assert_eq!(passed, 0b0101);
     let word = Charged::first(&limits, 0, passed, NOBODY, 100);
     assert_eq!(word.limits(), 0b0100);
@@ -336,7 +363,7 @@ fn a_word_names_the_limits_of_tokens_that_charged_its_request() {
 
     // A request that no limit of tokens charged takes the word of none.
     let counted = [Limit::new(RateLimitBy::Admission, Some(10), None, 1.0)];
-    let passed = judge_marking(&counted, a, 100, MINUTE).expect("counted alone");
+    let passed = judge_marking(&counted, a, 100, MINUTE, |_| ()).expect("counted alone");
     assert_eq!(passed, 0b1);
     assert_eq!(Charged::first(&counted, 0, passed, a, 100), Charged::NONE);
     assert_eq!(Charged::again(&counted, 0, a, 100, true), Charged::NONE);
@@ -350,10 +377,13 @@ fn a_tenant_that_passed_uncounted_past_the_bound_takes_the_word_of_no_limit() {
     let limits = [Limit::new(RateLimitBy::Tenant, None, Some(1_000), 1.0).enforcing(true)];
     let tenants = u64::try_from(TENANTS).expect("a count that fits");
     for number in 0..tenants {
-        assert_eq!(judge_marking(&limits, tenant(number), 1, MINUTE), Ok(1));
+        assert_eq!(
+            judge_marking(&limits, tenant(number), 1, MINUTE, |_| ()),
+            Ok(1)
+        );
     }
     let new = tenant(tenants);
-    let passed = judge_marking(&limits, new, 100, MINUTE).expect("it passes uncounted");
+    let passed = judge_marking(&limits, new, 100, MINUTE, |_| ()).expect("it passes uncounted");
     assert_eq!(passed, 0, "the limit took nothing of it");
     assert!(!Charged::first(&limits, 0, passed, new, 100).any());
 }
@@ -366,10 +396,13 @@ fn overflowed() -> ([Limit; 1], u64) {
     let limits = [Limit::new(RateLimitBy::Tenant, None, Some(60), 1.0).enforcing(true)];
     let tenants = u64::try_from(TENANTS).expect("a count that fits");
     for number in 0..tenants {
-        assert_eq!(judge_marking(&limits, tenant(number), 1, MINUTE), Ok(1));
+        assert_eq!(
+            judge_marking(&limits, tenant(number), 1, MINUTE, |_| ()),
+            Ok(1)
+        );
     }
     let late = tenant(tenants);
-    let passed = judge_marking(&limits, late, 40, MINUTE).expect("it passes uncounted");
+    let passed = judge_marking(&limits, late, 40, MINUTE, |_| ()).expect("it passes uncounted");
     assert!(!Charged::first(&limits, 0, passed, late, 40).any());
     limits[0].sweep(3 * MINUTE);
     assert_eq!(limits[0].held(), 0, "every counter has filled again");

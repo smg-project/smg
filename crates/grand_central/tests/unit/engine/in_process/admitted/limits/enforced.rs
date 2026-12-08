@@ -141,6 +141,42 @@ fn a_request_over_a_whole_budget_is_shed_with_no_retry_under_each_stock_profile(
     }
 }
 
+/// A limit's seconds of burst hold at the engine over worker lists: each
+/// bucket is that part of its budget. A wave of requests passes what the
+/// bucket holds, and the next is shed with the seconds until the bucket has
+/// room. A request larger than the bucket is placed from a full bucket,
+/// and the one behind it waits its debt out. One over a minute's amount is
+/// shed with no retry, whatever the bucket holds.
+#[test]
+fn a_request_is_judged_by_the_bucket_of_its_limits_seconds_of_burst() {
+    let placing = |limit: Value| {
+        let engine = hosted(&limiting(stock("round_robin"), 1, json!([limit])));
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        move || {
+            let request = asked(Some("a"), 0, WorkerLists::Single(members.lent()));
+            let placed = engine.place(&request).map(drop);
+            (placed, limits_of(engine))
+        }
+    };
+    let enforced = |amount: &str, a_minute: u32, seconds: u32| json!({ "by": "admission", amount: a_minute, "burst_s": seconds, "mode": "enforce" });
+    // Sixty requests a minute under two seconds of burst: a bucket of two,
+    // which fills one a second.
+    let place = placing(enforced("requests_per_minute", 60, 2));
+    assert_eq!(place().0, Ok(()));
+    assert_eq!(place().0, Ok(()));
+    assert_eq!(place(), (Err(shed(1)), vec![([2, 1, 0, 0, 0], 1)]));
+    // Sixty tokens a minute under two seconds of burst: a bucket of two,
+    // and the cases' body is four. It is placed from the full bucket, and
+    // the next waits until the four are paid and the bucket is full again.
+    let place = placing(enforced("tokens_per_minute", 60, 2));
+    assert_eq!(place().0, Ok(()));
+    assert_eq!(place(), (Err(shed(4)), vec![([1, 1, 0, 0, 0], 1)]));
+    // Three tokens a minute are fewer than the body's four.
+    let place = placing(enforced("tokens_per_minute", 3, 30));
+    assert_eq!(place(), (Err(shed(0)), vec![([0, 1, 0, 0, 0], 1)]));
+}
+
 /// A plain request that a limit in `enforce` refuses at a place one pick
 /// decides but for the charge is shed with no request made, and takes no
 /// turn of its list: the pick behind it is the rotation's next. A request
@@ -271,7 +307,7 @@ fn a_pair_over_a_budget_in_enforce_is_shed_ahead_of_its_two_sides() {
 /// against its admission's load limits, whatever its band.
 #[test]
 fn a_request_that_a_rate_limit_refuses_is_not_judged_against_the_load_limits() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
     for admission in document.admissions.values_mut() {

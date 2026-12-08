@@ -6939,6 +6939,7 @@ mod tests {
         drain(&mut rx).await;
         // A longer prompt: the hold, with the engine silent on it meanwhile.
         engine.fault_cold_shape_ms(400);
+        let submitted = Instant::now();
         let mut rx = submit(&engine, "long", vec![3; 64]);
         tokio::time::sleep(Duration::from_millis(200)).await;
         let silence = engine.output_silence().expect("a request is in flight");
@@ -6946,10 +6947,13 @@ mod tests {
             silence >= Duration::from_millis(150),
             "silent while it builds: {silence:?}"
         );
-        let waited = first_token_after(&mut rx).await;
+        first_token_after(&mut rx).await;
+        // Timed from ahead of the submit: the 400 ms hold lies inside however
+        // late the test thread reads, and a hold at the 4 s set before does not.
+        let waited = submitted.elapsed();
         assert!(
-            (Duration::from_millis(150)..Duration::from_secs(2)).contains(&waited),
-            "the first token came {waited:?} after 200 ms of the hold"
+            (Duration::from_millis(400)..Duration::from_secs(4)).contains(&waited),
+            "the first token came {waited:?} after the submit"
         );
         drain(&mut rx).await;
         // Once: another 64-token prompt runs at once; a longer one holds again.

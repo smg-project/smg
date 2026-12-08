@@ -11,9 +11,12 @@
 //!
 //! A worker's facts are stated by its registration. Whether it takes images
 //! is the bit its row carries
-//! ([`WorkerFacts::vision`](crate::store::WorkerFacts::vision)). The rest
+//! ([`WorkerFacts::vision`](crate::store::WorkerFacts::vision)), as the
+//! host that lends the worker says it: a host that holds a decode of some
+//! runtime to no such bit says of that decode that it takes images. The
+//! rest
 //! ([`WorkerFacts::demand_facts`](crate::store::WorkerFacts::demand_facts))
-//! stand in a column beside its pool's rows. The crate compares what the
+//! stand in a column beside its pool's rows. The engine compares what the
 //! two sides state and derives nothing: it names no label and no runtime.
 //!
 //! A request that demands nothing reads no column and pays one test.
@@ -261,6 +264,77 @@ pub struct DemandFacts {
     /// where it states a row's fixed facts. `false` meets no demand for
     /// one ([`Demands::realtime`]).
     pub realtime: bool,
+}
+
+/// What every worker of a list states at the least for a request's hard
+/// demands: whether each of them takes images, and the facts each of them
+/// states beside its row. A demand this entry meets is met by every worker
+/// of the list ([`Demands::met_by`]), so the list is judged once by it,
+/// with no walk of its rows. The reverse does not hold: where two workers
+/// state different things the entry keeps the lesser, and a demand it
+/// fails may still be met by each of them. A list's records keep it, so
+/// it stands where the engine over worker lists is built.
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LeastStated {
+    /// Whether every worker of the list takes images.
+    pub(crate) vision: bool,
+    /// What every worker of the list states, at the least.
+    pub(crate) facts: DemandFacts,
+}
+
+#[cfg(feature = "in-process")]
+impl LeastStated {
+    /// The entry of a list whose workers state `stated`, each its vision
+    /// bit and its facts. A list of no worker states nothing.
+    pub(crate) fn of(stated: impl IntoIterator<Item = (bool, DemandFacts)>) -> Self {
+        let mut stated = stated.into_iter();
+        let Some((vision, facts)) = stated.next() else {
+            return Self::default();
+        };
+        stated.fold(Self { vision, facts }, Self::with)
+    }
+
+    /// The entry of a list that holds this entry's workers and one more,
+    /// which takes images where `vision` says so and states `facts`.
+    ///
+    /// A number that two workers state differently, a runtime's or a
+    /// decoding's, is kept as none stated, which meets no demand for one.
+    /// Media by reference is kept where both process it by one pipeline:
+    /// a demand names a pipeline or takes either, and one entry states
+    /// one. A window is the narrower of two stated: a worker that states
+    /// none takes a request of any size, and leaves the other's.
+    fn with(self, (vision, facts): (bool, DemandFacts)) -> Self {
+        // Every field by its name and no rest: a fact added later does not
+        // build until this entry keeps it.
+        let DemandFacts {
+            runtime,
+            references,
+            host_pipeline,
+            window,
+            decoding,
+            realtime,
+        } = self.facts;
+        let one_pipeline = host_pipeline == facts.host_pipeline;
+        Self {
+            vision: self.vision && vision,
+            facts: DemandFacts {
+                runtime: if runtime == facts.runtime { runtime } else { 0 },
+                references: references && facts.references && one_pipeline,
+                host_pipeline,
+                window: match (window, facts.window) {
+                    (0, stated) | (stated, 0) => stated,
+                    (one, other) => one.min(other),
+                },
+                decoding: if decoding == facts.decoding {
+                    decoding
+                } else {
+                    0
+                },
+                realtime: realtime && facts.realtime,
+            },
+        }
+    }
 }
 
 /// The demand a worker fails first. The order of the cases is the order a

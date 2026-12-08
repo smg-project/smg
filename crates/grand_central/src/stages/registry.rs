@@ -611,6 +611,9 @@ impl StageRegistry {
     /// no tenant such a binding, or such a canary, would take no request.
     /// Over any other it also refuses a limit by tenant of an admission
     /// that is on, at the limit's `by`: such a limit would count nobody.
+    /// So it refuses a queue's order by tenant of such an admission
+    /// (`order: tenant-fair`), at the queue's `order`: every ticket would
+    /// stand in one line.
     /// A document's `tenants`, which states a tenant's highest priority
     /// band, is taken over a catalog that says this word and the band's
     /// ([`Self::stating_priorities`]). Over any other the section is
@@ -986,7 +989,7 @@ impl StageRegistry {
     /// An admission in `enforce` is for such a host: under one that cannot
     /// hold, a held request would be refused where the document says that
     /// it waits. So the validator refuses an admission that is on in
-    /// `enforce` by its `mode` under a catalog that does not say this.
+    /// `enforce` by its scheduler's `mode` under a catalog that does not say this.
     /// Under this catalog the engine over worker lists holds such an
     /// admission's requests: it answers a held request a ticket
     /// (`Unplaced::Held`).

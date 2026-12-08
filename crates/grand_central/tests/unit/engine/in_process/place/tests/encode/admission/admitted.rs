@@ -43,11 +43,11 @@ pub(super) fn admitting(mut document: PolicySpec, written: Value) -> &'static In
 /// band under zero.
 pub(super) fn load_limited(load_limits: Value) -> Value {
     json!({
-        "enabled": true,
         "load_limits": load_limits,
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        },
     })
 }
 
@@ -94,8 +94,8 @@ fn load_limits_of(engine: &InProcess) -> Vec<(f64, f64)> {
 fn an_encode_request_is_judged_once_over_the_pools_of_its_pair() {
     // Two prefills of one send each, and two decodes of two.
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 2 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 },
     ]);
     let engine = admitting(by_turns(), load_limited(load_limits));
     let three = Three::of([2, 2, 1], |_, _| false);
@@ -165,8 +165,8 @@ fn an_encode_request_is_judged_once_over_the_pools_of_its_pair() {
 fn a_labelled_epd_bindings_load_limits_count_the_workers_that_carry_its_labels() {
     // Each prefill takes one send, and each decode two.
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 2 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 },
     ]);
     let mut document = by_turns();
     document.view.labels = vec!["tier=gold".to_owned()];
@@ -218,7 +218,8 @@ fn a_labelled_epd_bindings_load_limits_count_the_workers_that_carry_its_labels()
 /// whose breaker is open, so the call gives it up and decides again.
 #[test]
 fn an_encode_requests_call_that_decides_again_judges_it_once() {
-    let load_limits = json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 }]);
+    let load_limits =
+        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }]);
     let engine = admitting(keeping(), load_limited(load_limits));
     let three = Three::of([1, 1, 2], |_, _| false);
     // The first encoder holds fewer requests, and its breaker is open.
@@ -245,10 +246,7 @@ fn an_encode_requests_call_that_decides_again_judges_it_once() {
 #[test]
 fn an_encode_request_is_charged_at_its_first_decision() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
-    let engine = admitting(
-        by_turns(),
-        json!({ "enabled": true, "rate_limits": limits }),
-    );
+    let engine = admitting(by_turns(), json!({ "rate_limits": limits }));
     let three = Three::of([2, 2, 1], |_, _| false);
     let item = EncodeItems {
         keys: &KEYS,
@@ -279,10 +277,7 @@ fn an_encode_request_is_charged_at_its_first_decision() {
 #[test]
 fn a_limit_under_count_only_counts_an_encode_request_and_places_it() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 2 }]);
-    let engine = admitting(
-        by_turns(),
-        json!({ "enabled": true, "rate_limits": limits }),
-    );
+    let engine = admitting(by_turns(), json!({ "rate_limits": limits }));
     let three = Three::of([2, 2, 1], |_, _| false);
     let item = EncodeItems {
         keys: &KEYS,
@@ -328,11 +323,14 @@ fn a_limit_under_count_only_counts_an_encode_request_and_places_it() {
 /// none: the part is kept under its pair's lease, and that lease's word
 /// ends the booking. A request that finds no room behind the kept bookings
 /// is counted as one the admission would hold, and is placed all the same
-/// with nothing booked.
+/// with nothing booked. The host's half of the room and one part more
+/// book: the request behind them is the one that finds no room.
 #[test]
 fn at_a_share_under_one_an_encode_request_books_as_its_pair_does() {
-    // Two prefills of two sends each: this host's half of that room is two.
-    let load_limits = json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    // Two prefills of two sends each: this host's half of that room is two,
+    // and it places one part more.
+    let load_limits =
+        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let mut written = load_limited(load_limits);
     written["share"] = json!(0.5);
     let engine = admitting(by_turns(), written);
@@ -351,38 +349,40 @@ fn at_a_share_under_one_an_encode_request_books_as_its_pair_does() {
         engine.place(&request).expect("a placement")
     };
 
-    // With an item, two requests book their parts: this host's half is full.
-    let mut with_item: Vec<_> = (0..2).map(|_| place(Some(item))).collect();
-    assert_eq!(counted(engine), (2, 0));
+    // With an item, three requests book their parts: this host's half and
+    // one part more.
+    let mut with_item: Vec<_> = (0..3).map(|_| place(Some(item))).collect();
+    assert_eq!(counted(engine), (3, 0));
     assert_eq!(
         load_limits_of(engine),
-        [(2.0, 4.0)],
-        "two parts stand booked"
+        [(3.0, 4.0)],
+        "three parts stand booked"
     );
-    let third = place(Some(item));
-    assert_eq!(counted(engine), (2, 1), "no room behind the kept bookings");
+    let fourth = place(Some(item));
+    assert_eq!(counted(engine), (3, 1), "no room behind the kept bookings");
     let late = place(None);
     assert_eq!(
         counted(engine),
-        (2, 2),
+        (3, 2),
         "three lists with no item are judged against that room too"
     );
-    assert_eq!(load_limits_of(engine), [(2.0, 4.0)], "neither books a part");
+    assert_eq!(load_limits_of(engine), [(3.0, 4.0)], "neither books a part");
 
     // A lease's word ends its booking: the host gives one placement up.
     drop(with_item.pop());
     assert_eq!(
         load_limits_of(engine),
-        [(1.0, 4.0)],
+        [(2.0, 4.0)],
         "the given-up part ended"
     );
-    // Three lists with no item book in the room that opened.
+    // Three lists with no item book in the room that opened: the one part
+    // past the half.
     let bare = place(None);
-    assert_eq!(counted(engine), (3, 2));
+    assert_eq!(counted(engine), (4, 2));
     assert_eq!(
         load_limits_of(engine),
-        [(2.0, 4.0)],
+        [(3.0, 4.0)],
         "its part stands booked"
     );
-    drop((with_item, bare, third, late));
+    drop((with_item, bare, fourth, late));
 }

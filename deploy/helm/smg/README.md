@@ -65,7 +65,7 @@ See [`values.yaml`](values.yaml) for the full list of configurable parameters.
 |---------|-------------|
 | `global` | Image registry, pull secrets |
 | `router` | Router deployment, routing policy, networking, observability |
-| `router.gatewayApi` | Opt-in Gateway API `GatewayClass` and least-privilege RBAC resources (off by default; controller/runtime flags land in follow-up changes) |
+| `router.gatewayApi` | Opt-in Gateway API `GatewayClass` and least-privilege RBAC resources (off by default; pair with a `--features gateway-api` image and `router.extraArgs`) |
 | `workers` | Worker (inference engine) deployments |
 | `grandCentral` | The standalone Grand Central: its Deployment and Service, off by default |
 | `huggingface` | HuggingFace token for gated model downloads |
@@ -178,27 +178,11 @@ setting is ignored there.
 
 #### Parser
 
-`router.parser` picks the parser that reads a chat completion's reasoning and
-tool calls: `symphony` (one table per model family, the gateway's default from
-the release after 1.13.0 on) or `legacy` (the older per-model parsers; a model
-whose cards mark a table is read by that table under either choice). Empty,
-the default, renders no `--parser`, so the image's own default applies and the
-value is safe on every image. A set value needs a gateway image of 1.13.0 or
-later: the flag arrived in 1.13.0 (with `legacy` as its default there), and an
-earlier image rejects it and exits at startup. The choice applies to gRPC and
-ZMQ workers; an HTTP worker's engine parses its own output, so the value changes
-nothing there. A deployment that set `--parser` through `router.extraArgs` removes
-it there when it sets this value: the gateway refuses the flag twice and exits at
-startup. A request's `X-SMG-Parser` header overrides the flag for that
-request. `router.toolCallParser` and `router.reasoningParser` are read
-differently by each parser: under Symphony, the flags read every model ahead of
-the registry's table, a worker's own labels still deciding first, except a
-`reasoningParser` set alone that names a table, which leaves a model the
-registry knows to its own table; under
-`legacy`, each flag takes only a legacy parser's name of its own kind: `hf`
-and a Symphony-only name (`muse`, for one) are refused at startup, while a
-name a legacy parser of that kind also has (`qwen` as `toolCallParser`, for
-one) keeps that parser.
+Symphony reads reasoning and tool calls with one table for gRPC and ZMQ workers. Set
+`router.toolCallParser` to a registered Symphony table such as `qwen3_tagged` to
+select it explicitly. A fleet-wide `router.reasoningParser` supplies a default for
+unregistered checkpoints. Worker parser labels take precedence over these settings.
+Use `hf` alone or on both settings for a tokenizer that provides a `response_template`. HTTP workers parse their output in the engine. When upgrading a deployment that explicitly selected a parser engine, remove `router.parser` and any `--parser` entry in `router.extraArgs`.
 
 #### Worker Discovery
 
@@ -254,7 +238,7 @@ An older gateway image does not know `--api-key-file`; a chart of this version w
 
 #### Control Plane
 
-`router.adminPort` starts the admin listener (`--admin-port`): the control-plane routes (the admin routes, `/workers` and `/v1/rl`) are served on that container port, with the probes, and the data port answers 404 for them. The chart renders a second Service, `<fullname>-router-admin` (`router.adminService`, ClusterIP by default), so the control plane has a name of its own inside the cluster; the ingress never names it. `router.adminHost` binds the listener on another address. A loopback `router.adminHost` (`127.0.0.1`, `::1`) leaves the admin Service with nowhere to send traffic: Service traffic reaches the pod IP. A host without `router.adminPort`, or an admin port equal to another listener's, is refused at render.
+`router.adminPort` starts the admin listener (`--admin-port`): the control-plane routes (the admin routes, `/workers` and `/v1/rl`) are served on that container port, with the probes, and the data port answers 404 for them. The chart renders a second Service, `<fullname>-router-admin` (`router.adminService`, ClusterIP by default), so the control plane has a name of its own inside the cluster; the ingress never names it. `router.adminHost` binds the listener on another address. A loopback `router.adminHost` (`127.0.0.1`, `::1`) leaves the admin Service with nowhere to send traffic: Service traffic reaches the pod IP. An admin port equal to another listener's is refused at render; a host without `router.adminPort` is dropped.
 
 The control-plane API keys (`auth.controlPlane`) reach the gateway as a file, like the shared key: `auth.controlPlane.apiKeys` (one `id:name:role:key` entry per line, role `admin` or `user`) is written into a chart-managed Secret, or `auth.controlPlane.existingSecret` names one, mounted at `/etc/smg/control-plane` and read with `--control-plane-api-keys-file`. A rotated `auth.controlPlane.apiKeys` rolls the router pods (`checksum/control-plane`); a rotated existing Secret needs the rollout restart described above. [`examples/with-admin-plane.yaml`](examples/with-admin-plane.yaml) sets both.
 
@@ -268,7 +252,7 @@ helm install smg deploy/helm/smg \
 
 #### Admission Config
 
-`router.tenantRateLimit` and `router.priorityScheduler` carry the admission configuration the gateway reads from files: `enabled` renders the feature's flag (`--tenant-rate-limit-enabled`, `--priority-scheduler-enabled`), and `configMap.name` names a ConfigMap of yours, mounted whole at `/etc/smg/rate-limit` or `/etc/smg/scheduler` and read through `--tenant-rate-limit-config` or `--priority-scheduler-config` (`configMap.key` names the file: `rate-limit.yaml` and `scheduler.yaml` by default). The chart refuses what the gateway would refuse or ignore: the rate limit enabled without its ConfigMap, and a rate-limit or scheduler ConfigMap without its feature enabled.
+`router.tenantRateLimit` and `router.priorityScheduler` carry the admission configuration the gateway reads from files: `enabled` renders the feature's flag (`--tenant-rate-limit-enabled`, `--priority-scheduler-enabled`), and `configMap.name` names a ConfigMap of yours, mounted whole at `/etc/smg/rate-limit` or `/etc/smg/scheduler` and read through `--tenant-rate-limit-config` or `--priority-scheduler-config` (`configMap.key` names the file: `rate-limit.yaml` and `scheduler.yaml` by default). The chart refuses what the gateway would refuse or ignore: the rate limit enabled without its ConfigMap, and a scheduler ConfigMap without the scheduler enabled. A rate-limit ConfigMap without the rate limit enabled renders its file flag alone, and the gateway leaves the file unread.
 
 ```bash
 kubectl create configmap smg-rate-limit --from-file=rate-limit.yaml=./rate-limit.yaml
@@ -470,15 +454,42 @@ Naming `replication` on a running elected release whose listeners serve no TLS d
 
 #### Gateway API
 
-`router.gatewayApi.enabled` (off by default) provisions the opt-in Kubernetes Gateway API `GatewayClass` and least-privilege RBAC resources for SMG. This currently renders only the `GatewayClass` and RBAC manifests; the controller implementation and router runtime flags land in follow-up changes under #8616.
+`router.gatewayApi.enabled` (off by default) provisions the opt-in Kubernetes Gateway API `GatewayClass` and least-privilege RBAC resources for SMG.
 
-**Prerequisite:** The chart does not ship or install the Gateway API CRDs. Before enabling `router.gatewayApi.enabled` with the default `createGatewayClass: true`, install the Gateway API standard CRDs on the cluster, for example:
+**Prerequisites:**
+
+1. **Gateway API and Inference Extension CRDs.** The chart does not ship or install the CRDs. The controller always watches `InferencePool` (`inference.networking.k8s.io/v1`) and publishes no routing state until every watch completes its initial list, so **both** the Gateway API standard CRDs and the Gateway API Inference Extension (GAIE) CRDs must be installed and Established even when serving only `Service` backends:
 
 ```bash
 kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.5.0/standard-install.yaml
+kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api-inference-extension/releases/download/v1.5.0/manifests.yaml
+kubectl wait --for=condition=Established --timeout=120s \
+  crd/gatewayclasses.gateway.networking.k8s.io \
+  crd/gateways.gateway.networking.k8s.io \
+  crd/httproutes.gateway.networking.k8s.io \
+  crd/referencegrants.gateway.networking.k8s.io \
+  crd/backendtlspolicies.gateway.networking.k8s.io \
+  crd/inferencepools.inference.networking.k8s.io
 ```
 
 On clusters where the CRDs are managed separately or not yet installed, set `router.gatewayApi.createGatewayClass: false` until the CRDs are present.
+
+2. **Rust-binary image with the `gateway-api` Cargo feature.** Gateway API support is opt-in at compile time (`cargo build --release -p smg --bin smg --features gateway-api`) and requires a container image whose entrypoint is `/usr/local/bin/smg` directly (such as `e2e_test/discovery/kind/Dockerfile.smg`; the default Python launcher image `python3 -m smg.launch_router` does not parse `--gateway-*` flags). If the minimal image omits `libturbojpeg`, also set `router.mmTurbojpeg: prefer`.
+3. **Runtime CLI flags and admin port.** The chart renders the `GatewayClass` and RBAC manifests; pass the router's Gateway API flags via `router.extraArgs` and set `router.adminPort` so admin/control-plane routes and probes stay isolated from the data listeners (required by `--gateway-api`):
+   - `--gateway-api` — enable Gateway API mode
+   - `--gateway-name <namespace>/<name>` — target `Gateway` resource (required; must equal `router.gatewayApi.gatewayNamespace`/`router.gatewayApi.gatewayName`, which scope the `Role` and its `gateways/status` grant)
+   - `--gateway-class-name <name>` — `GatewayClass` name (default `smg`; must equal `router.gatewayApi.gatewayClassName`, the only class granted `gatewayclasses/status`)
+   - `--gateway-controller-name <name>` — `spec.controllerName` (default `smg.ai/gateway-controller`; keep the default with `createGatewayClass: true`, since the chart's `GatewayClass` hardcodes it)
+   - `--gateway-lease-name <name>` — status-writer election `Lease` name (required with this chart: the `Role` grants only `router.gatewayApi.leaseName`, or `<release-namespace>.<fullname>-gateway-api` when that is empty; the binary's own default `smg-gateway-<namespace>.<name>` is not granted)
+   - `--gateway-watch-secrets` — opt in to watching `Secret`s for HTTPS listener certs / Gateway mTLS client identities (requires `router.gatewayApi.allowAllSecrets: true`, since the controller runs a namespace-wide `Secret` watch in `gatewayNamespace`)
+   - `--gateway-watch-backend-tls` — opt in to watching `BackendTLSPolicy` and `ConfigMap` CA bundles
+   - `--gateway-endpoint-picker <[namespace/]service[:port]>` — SMG's own router `Service` (e.g. `<fullname>-router:<router.service.port>`, default port `80`) accepted as `InferencePool.spec.endpointPickerRef` (GAIE <=v1.5 pools must set `endpointPickerRef: {name: <smg-router-svc>, port: {number: <port>}}` matching this flag; `namespace` restricts acceptance to pools in that namespace, while omitting it accepts the Service name from pools in any namespace since `endpointPickerRef` always resolves in the pool's own namespace; GAIE >=v1.6 pools can omit `endpointPickerRef`; external EPPs remain rejected fail-closed)
+   - `--gateway-address <address>` — external IP or lowercase RFC 1123 DNS hostname to publish in `Gateway.status.addresses` (repeatable; optional `IPAddress:` or `Hostname:` prefix; wildcard `*.` hostnames are not accepted; when omitted, existing status addresses are left untouched, including ones this controller published previously — wait until all replicas using the old flag have stopped, inspect `status.addresses` with `kubectl get gateway <name> -n <ns> -o jsonpath='{.status.addresses}'`, and remove only the obsolete SMG entries with a conditional JSON patch so addresses published by other controllers are preserved, e.g. `kubectl patch gateway <name> -n <ns> --subresource=status --type=json -p '[{"op":"test","path":"/status/addresses/<idx>/value","value":"<old-addr>"},{"op":"remove","path":"/status/addresses/<idx>"}]'`)
+4. **Expose Gateway listener ports.** The runtime binds each `Gateway.spec.listeners[].port` inside the router pod, while the chart's router `Service` (`templates/service-router.yaml`) exposes only `http` (`router.port`) and `metrics`. Create a `Service` (for example `LoadBalancer` or `ClusterIP`) targeting each listener port and selecting the router pods (`app.kubernetes.io/name: smg`, `app.kubernetes.io/instance: <release>`, `app.kubernetes.io/component: router`).
+
+See [`with-gateway-api.yaml`](examples/with-gateway-api.yaml) for a values example (including a sample listener `Service` manifest). If deploying without LLM workers (e.g. pure `Service` backend proxying), set `router.readinessProbe.path: /liveness` so readiness does not wait for healthy inference workers.
+
+> **Current scope:** `Service` backends (dynamic HTTP/HTTPS SNI listeners, `HTTPRoute` matching, filters, redirects, rewrites, mirrors, retries, and `BackendTLSPolicy`) work end-to-end. `InferencePool` backends currently fail closed with `503` until production worker-placement integration lands (the GAIE `InferencePool` CRD is still required at startup so the controller's watch can complete its initial list), `Gateway.status.addresses` is published from explicit `--gateway-address` flags (not yet synced automatically from a LoadBalancer `Service`), and watches are scoped to the target Gateway's namespace.
 
 | Value | Default | What it sets |
 |-------|---------|--------------|
@@ -517,6 +528,7 @@ The render and schema tests live under `tests/gateway-api/run.sh` and run in `.g
 | [`with-consul-discovery.yaml`](examples/with-consul-discovery.yaml) | Workers from Consul, token and CA from Secrets |
 | [`with-slurm-discovery.yaml`](examples/with-slurm-discovery.yaml) | Workers on Slurm job nodes (custom image) |
 | [`with-ingress.yaml`](examples/with-ingress.yaml) | Ingress with TLS |
+| [`with-gateway-api.yaml`](examples/with-gateway-api.yaml) | Native Kubernetes Gateway API controller with RBAC and runtime flags |
 | [`with-admin-plane.yaml`](examples/with-admin-plane.yaml) | Admin listener on its own port and Service, control-plane API keys |
 | [`with-admission-config.yaml`](examples/with-admission-config.yaml) | Per-tenant rate limits and the priority scheduler from ConfigMaps |
 | [`with-monitoring.yaml`](examples/with-monitoring.yaml) | ServiceMonitor + Grafana dashboard + PrometheusRule |

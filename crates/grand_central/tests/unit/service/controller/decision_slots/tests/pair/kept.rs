@@ -47,8 +47,8 @@ async fn a_kept_decodes_issue_its_decider_takes_back_ends_its_part() {
     let rule = rule.expect("the pair's rule");
     (rule.assignment, rule.rule_placed) = (Assignment::Delegate, RulePlaced::Untold);
     let load_limits = serde_json::json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
     ]);
     let spec = holding_with(document, load_limits, StageRegistry::builtin());
     let mut bed = bed(Some(spec), true, (1, 8), []);

@@ -18,10 +18,10 @@
 //! kept. In the second that send leaves the load limit at its request's end,
 //! with no report of a worker.
 //!
-//! Four cases are of a band's own words, an entry of the admission's
-//! `bands`. The band's longest wait refuses its ticket while another
+//! Four cases are of a band's own words, a queue of the scheduler's
+//! `queues`. The band's longest wait refuses its ticket while another
 //! band's ticket waits on. The band's cap refuses its next request while
-//! another band still takes a ticket. The entry's reserve holds the bands
+//! another band still takes a ticket. The queue's reserve holds the bands
 //! under it at their part of the load limit, while its own band is placed
 //! into the reserve. Past the band's threshold its starved ticket takes
 //! the next room ahead of a higher band's ticket.
@@ -35,8 +35,9 @@
 //! Three cases are of a band's queue order, under a load limit that sizes
 //! a request by its tokens. Room opens for a small request alone, behind a
 //! large one of its band. Under `fifo` it waits, and under `first-fit` it
-//! is placed while the large one waits. Past the entry's threshold no
-//! request passes the large one.
+//! is placed while the large one waits. Past the queue's threshold no
+//! request passes the large one. The orders that choose among the tickets
+//! that fit have their cases in a file of their own ([`queue_orders`]).
 //!
 //! Twelve helpers serve the cases of other modules too. [`holding_spec`]
 //! and [`holding_spec_by`] write a spec that holds, [`banded_spec`] gives
@@ -66,6 +67,8 @@ use crate::{
     policies::EngineCaches,
     routers::common::retry::is_retryable_response,
 };
+
+mod queue_orders;
 
 /// The pool of the single cases' one worker.
 const POOL: RoutingPool = RoutingPool::GrpcPipelineRegular;
@@ -104,10 +107,10 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,{view}
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
-            "admissions":{{"batch":{{"enabled":true,"mode":"enforce","priority":{{"max":0}},
-                "load_limits":[{{{pool}"used":{{{used}}},"capacity":1}}],
-                "queue_timeout_ms":{wait_ms},"queue_size":1,
-                "retry_after_s":{{"min":3,"max":3}}}}}},
+            "admissions":{{"batch":{{
+                "load_limits":[{{{pool}"used":{{{used}}},"capacity_per_worker":1}}],
+                "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
+                    "queues":[{{"priority":{{"max":0}},"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},{plan},"admission":"batch"}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
@@ -116,7 +119,7 @@ pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> Poli
 /// `document` with its first binding under the admission `batch`, whose
 /// limits are `limits` as a spec writes them.
 pub(crate) fn limited_spec(mut document: PolicySpec, limits: serde_json::Value) -> PolicySpec {
-    let limits = serde_json::json!({ "enabled": true, "rate_limits": limits });
+    let limits = serde_json::json!({ "rate_limits": limits });
     let limits = serde_json::from_value(limits).expect("an admission");
     document.admissions.insert("batch".to_owned(), limits);
     document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
@@ -426,24 +429,34 @@ async fn a_ticket_no_hold_takes_is_given_up_at_once() {
     assert!(hold.waits(), "no ticket stood on file ahead of this one");
 }
 
-/// The longest wait that the cases' entry of `bands` states for its band,
+/// The longest wait that the cases' queue of one band states for its band,
 /// in milliseconds.
 const BAND_WAIT_MS: u32 = 50;
 
 /// [`holding_spec`] for a single request, for a minute and on two tickets,
-/// with one entry of the admission's `bands`. The entry names the band
-/// -100 and states `words`, the entry's own words as a spec writes them.
-/// The band zero, which the entry does not name, reads the admission's
-/// own. The entry is laid into the spec's text and the text is read back,
-/// so a build that does not know a word refuses the spec here.
+/// with a queue of its own for one band. That queue names the band -100
+/// and states `words`, a queue's words as a spec writes them, over two
+/// tickets and a minute. The bands under it and the bands over it up to
+/// zero wait in a queue each, on two tickets and for a minute. The queues
+/// are laid into the spec's text and the text is read back, so a build
+/// that does not know a word refuses the spec here.
 pub(crate) fn banded_spec(words: serde_json::Value) -> PolicySpec {
-    let mut entry = words;
-    entry["priority"] = serde_json::json!({ "min": -100, "max": -100 });
+    let mut own = serde_json::json!({ "size": 2, "timeout_ms": 60_000 });
+    for (word, value) in words.as_object().expect("a queue's words") {
+        own[word.as_str()] = value.clone();
+    }
+    own["priority"] = serde_json::json!({ "min": -100, "max": -100 });
+    let under = serde_json::json!({ "priority": { "max": -101 }, "size": 2, "timeout_ms": 60_000 });
+    let over = serde_json::json!({
+        "priority": { "min": -99, "max": 0 },
+        "size": 2,
+        "timeout_ms": 60_000,
+    });
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
-    let batch = &mut text["admissions"]["batch"];
-    batch["queue_size"] = 2.into();
-    batch["bands"] = serde_json::json!([entry]);
-    serde_json::from_value(text).expect("a spec with an entry of bands")
+    let scheduler = &mut text["admissions"]["batch"]["scheduler"];
+    scheduler["size"] = 2.into();
+    scheduler["queues"] = serde_json::json!([under, own, over]);
+    serde_json::from_value(text).expect("a spec with a queue of its own for one band")
 }
 
 /// A gateway's one regular worker, and its policies under `document`.
@@ -497,14 +510,14 @@ fn ask_in_band_zero(
 
 /// A band's own longest wait refuses its ticket while another band's
 /// ticket waits on. The admission holds every band up to zero for a
-/// minute, and its one entry of `bands` gives the band -100 a twentieth of
+/// minute, and its queue of the band -100 alone gives it a twentieth of
 /// a second. A request of that band and one of the band zero each take a
 /// ticket. The first one's route answers 429 under the wait's own code,
-/// with the admission's hint, at the entry's time. The other still waits,
+/// with the admission's hint, at that queue's time. The other still waits,
 /// and it is placed once room opens.
 #[tokio::test(start_paused = true)]
 async fn a_bands_own_wait_refuses_its_ticket_while_another_bands_waits_on() {
-    let words = serde_json::json!({ "queue_timeout_ms": BAND_WAIT_MS });
+    let words = serde_json::json!({ "timeout_ms": BAND_WAIT_MS });
     let (registry, policies) = banded(words);
     let (first, own) = held_behind(&registry, &policies);
     let other = RequestHold::default();
@@ -527,16 +540,16 @@ async fn a_bands_own_wait_refuses_its_ticket_while_another_bands_waits_on() {
 }
 
 /// A band's own cap refuses its next request while another band still
-/// takes a ticket. The admission keeps two tickets, and its one entry of
-/// `bands` gives the band -100 one. A request of that band takes it. The
+/// takes a ticket. The admission keeps two tickets, and its queue of the
+/// band -100 alone keeps one. A request of that band takes it. The
 /// next one of that band is refused by the engine's typed word: its route
 /// answers 429 under the hold's own code, with the admission's hint, and
 /// its hold keeps nothing. The band zero's request comes behind that
-/// refusal, so the entry's cap alone refused: no entry names its band,
+/// refusal, so that queue's cap alone refused: its own queue has room,
 /// and it still takes a ticket.
 #[tokio::test(start_paused = true)]
 async fn a_bands_own_cap_refuses_its_next_request_while_another_band_still_takes_a_ticket() {
-    let (registry, policies) = banded(serde_json::json!({ "queue_size": 1 }));
+    let (registry, policies) = banded(serde_json::json!({ "size": 1 }));
     let (_first, _own) = held_behind(&registry, &policies);
     let hold = RequestHold::default();
     let miss = ask(&registry, &policies, Some(&hold)).expect_err("the band's hold is full");
@@ -546,13 +559,13 @@ async fn a_bands_own_cap_refuses_its_next_request_while_another_band_still_takes
     assert_eq!(read(&refusal), (limit, HOLD_FULL_CODE, Some("3")));
     let other = RequestHold::default();
     assert!(ask_in_band_zero(&registry, &policies, &other).is_err());
-    assert!(other.waits(), "a band that no entry names takes a ticket");
+    assert!(other.waits(), "a band of another queue takes a ticket");
 }
 
 /// A gateway's two regular workers, and its policies under [`banded_spec`]
-/// whose entry reserves half of every load limit. The spec's one load
+/// whose queue reserves half of every load limit. The spec's one load
 /// limit takes one send a worker, so its ceiling is two sends. The bands
-/// under the entry's band -100 read one of them, and that band reads both.
+/// under the queue's band -100 read one of them, and that band reads both.
 fn reserving() -> (Arc<WorkerRegistry>, PolicyRegistry) {
     let workers = [
         ("http://w:1", WorkerType::Regular, None),
@@ -566,8 +579,8 @@ fn reserving() -> (Arc<WorkerRegistry>, PolicyRegistry) {
 }
 
 /// One ask of the gateway's engine for a request of the band -200, which
-/// lies under the entry's band, with `hold` lent.
-fn ask_under_the_entry(
+/// lies under the queue's band, with `hold` lent.
+fn ask_under_the_queue(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
     hold: Option<&RequestHold>,
@@ -580,19 +593,19 @@ fn ask_under_the_entry(
     select_single(registry, policies, MODEL, POOL, None, inputs, stated)
 }
 
-/// An entry's reserve keeps its share of a load limit from the bands under
-/// the entry, in a gateway alone. The admission's one entry of `bands`
+/// A queue's reserve keeps its share of a load limit from the bands under
+/// the queue, in a gateway alone. The admission's queue of one band
 /// names the band -100 and reserves half of the load limit, which takes
 /// two sends. A request of the band -200 takes one. The next of that band
 /// finds its band's part full and takes a ticket, with one send free. A
-/// request of the entry's band is placed meanwhile: it takes the reserve's
+/// request of the queue's band is placed meanwhile: it takes the reserve's
 /// send. With the first placement given up that send still fills the lower
 /// band's part, and the ticket waits on. Once it is given up too the held
 /// request's turn comes, and it is placed.
 #[tokio::test(start_paused = true)]
 async fn a_bands_reserve_holds_the_bands_under_it_while_its_own_band_is_placed() {
     let (registry, policies) = reserving();
-    let ask_low = |hold: Option<&RequestHold>| ask_under_the_entry(&registry, &policies, hold);
+    let ask_low = |hold: Option<&RequestHold>| ask_under_the_queue(&registry, &policies, hold);
     let first = ask_low(None).expect("under its band's part");
     let hold = RequestHold::default();
     let held = ask_low(Some(&hold)).is_err();
@@ -755,7 +768,7 @@ fn ended(policies: &PolicyRegistry, end: &str) -> u64 {
 
 /// A band's starved ticket is tried first past its threshold. The
 /// admission holds every band up to zero behind the worker's one send, and
-/// its one entry of `bands` gives the band -100 a threshold of ten
+/// its queue of the band -100 alone gives it a threshold of ten
 /// seconds. A request of that band and one of the band zero each take a
 /// ticket. Room opens under the threshold, and the higher band's ticket
 /// goes first: the band -100 still waits. A second request of the band
@@ -800,15 +813,15 @@ async fn a_starved_ticket_of_a_band_is_tried_first_past_its_threshold() {
 static IDS: [u32; 8] = [0; 8];
 
 /// [`banded_spec`] whose load limit sizes a request by its tokens: ten
-/// tokens a worker, in the place of one send. Its entry of the band -100
-/// states a threshold of ten seconds, and `order` as its queue order.
+/// tokens a worker, in the place of one send. Its queue of the band -100
+/// states a threshold of ten seconds, and `order` as its order.
 fn ordered_spec(order: &str) -> PolicySpec {
     let words = serde_json::json!({
         "starvation_threshold_ms": 10_000,
-        "queue_order": order,
+        "order": order,
     });
     let mut text = serde_json::to_value(banded_spec(words)).expect("the spec's text");
-    let sized = serde_json::json!([{ "used": { "sent.tokens": 1 }, "capacity": 10 }]);
+    let sized = serde_json::json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 10 }]);
     text["admissions"]["batch"]["load_limits"] = sized;
     serde_json::from_value(text).expect("a spec whose load limit reads tokens")
 }
@@ -877,7 +890,7 @@ async fn under_fifo_a_small_request_waits_behind_a_large_one_that_does_not_fit()
 }
 
 /// Under `first-fit` the small request is placed while the large one
-/// waits. Room opens for the small request alone, under the entry's
+/// waits. Room opens for the small request alone, under the queue's
 /// threshold: its turn comes past the band's first ticket, and it is
 /// placed with its ticket. The large request still waits.
 #[tokio::test(start_paused = true)]
@@ -892,7 +905,7 @@ async fn under_first_fit_a_small_request_is_placed_while_a_large_one_waits() {
     assert!(placed.is_ok(), "the small request is placed at its turn");
 }
 
-/// Past the entry's threshold no request passes the large one. The two
+/// Past the queue's threshold no request passes the large one. The two
 /// requests wait eleven seconds, a second past the threshold: under a
 /// paused clock a ticket's age reads a moment short of the time slept.
 /// Room then opens for the small request alone, and neither goes: the
@@ -924,9 +937,9 @@ fn bounded_at_two(registry: &Arc<WorkerRegistry>, pair: bool) -> PolicyRegistry 
         ..RouterConfig::default()
     };
     let policies = PolicyRegistry::of_config(&config);
-    let mut document = holding_spec(60_000, pair);
-    let batch = document.admissions.get_mut("batch");
-    batch.expect("the spec's admission").queue_size = Some(2);
+    let mut text = serde_json::to_value(holding_spec(60_000, pair)).expect("the spec's text");
+    text["admissions"]["batch"]["scheduler"]["queues"][0]["size"] = 2.into();
+    let document: PolicySpec = serde_json::from_value(text).expect("a spec of two tickets");
     policies.set_engine(engine_under(registry, &document));
     policies
 }
@@ -1156,10 +1169,10 @@ async fn a_decode_call_that_takes_no_decode_keeps_the_pairs_part_on_its_line() {
 fn logging_at_a_share(registry: &Arc<WorkerRegistry>) -> PolicyRegistry {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
-        "admissions":{"batch":{"enabled":true,"share":0.5,
-            "load_limits":[{"used":{"sent.requests":1},"capacity":4}],
-            "queue_timeout_ms":60000,"queue_size":500,
-            "retry_after_s":{"min":10,"max":30}}},
+        "admissions":{"batch":{"share":0.5,
+            "load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":4}],
+            "scheduler":{"retry_after_s":{"min":10,"max":30},
+                "queues":[{"priority":{"max":-1},"size":500,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -1182,27 +1195,27 @@ fn logged(policies: &PolicyRegistry) -> [u64; 2] {
 /// The gateway's start takes an admission under `count-only` that states a
 /// share under 1, and the engine books a request that passes until its
 /// send. The one worker's load limit has room for four sends, and this host's
-/// half is two. Two requests of a held band pass, and nothing of them is
-/// sent yet: the third finds their parts in the load limit and is counted
-/// `would-hold`. It is placed all the same, since no request waits under
-/// `count-only`. A request given up ahead of its send books its part no
-/// more: with the three given up, the next passes.
+/// half is two. Three requests of a held band pass, the half and one request
+/// more, and nothing of them is sent yet: the fourth finds their parts in the
+/// load limit and is counted `would-hold`. It is placed all the same, since
+/// no request waits under `count-only`. A request given up ahead of its send
+/// books its part no more: with the four given up, the next passes.
 #[tokio::test]
 async fn a_log_only_admission_at_a_share_books_a_request_until_its_send() {
     let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
     let policies = logging_at_a_share(&registry);
     let place = || ask(&registry, &policies, None).expect("no request waits under count-only");
-    let unsent = [place(), place(), place()];
+    let unsent = [place(), place(), place(), place()];
     assert_eq!(
         logged(&policies),
-        [2, 1],
-        "two parts stand in the load limit ahead of a send"
+        [3, 1],
+        "three parts stand in the load limit ahead of a send"
     );
     drop(unsent);
     let next = place();
     assert_eq!(
         logged(&policies),
-        [3, 1],
+        [4, 1],
         "a request given up books its part no more"
     );
     drop(next);
@@ -1216,10 +1229,10 @@ fn keeping_spec() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-talk"]},
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
-        "admissions":{"batch":{"enabled":true,"mode":"enforce","priority":{"max":0},
-            "load_limits":[{"used":{"sent.requests":1},"capacity":1}],
-            "queue_timeout_ms":60000,"queue_size":1,
-            "retry_after_s":{"min":3,"max":3}}},
+        "admissions":{"batch":{
+            "load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":1}],
+            "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
+                "queues":[{"priority":{"max":0},"size":1,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch",
             "sessions":{"sticky_header":"x-talk","inflight_cap":65535,
                         "rule_placed":"untold"}}]}"#;
@@ -1339,3 +1352,7 @@ async fn a_request_a_sessions_rule_kept_from_the_profile_leaves_its_line_at_its_
         "the request is placed at its turn"
     );
 }
+
+/// A placed request that an arrival puts out, under its handler's watch.
+#[path = "hold/put_out.rs"]
+mod put_out;

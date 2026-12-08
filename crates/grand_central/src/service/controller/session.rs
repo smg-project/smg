@@ -78,6 +78,10 @@
 //! have taken a turn that its stream never carried. A session that a
 //! newer one replaced tells none.
 //!
+//! The leases of a gateway's requests that an arrival named to be put out
+//! are told on its session too, as `Preempt`: behind the turns, and off
+//! the same list ([`tell_named`]).
+//!
 //! The session's loop is polled with the stream it answers on, so no task
 //! outlives its stream: a gateway that stops reading its stream stops its
 //! own frames, and a stream that is dropped ends its session.
@@ -668,6 +672,9 @@ async fn session(
                 if !tell_turns(turns.as_deref(), || seat.replaced(), term, answers).await {
                     break Some(replaced());
                 }
+                // The leases that an arrival named to be put out, behind
+                // the turns and under the seat's word of that take.
+                tell_named(shared, turns.as_deref(), term, answers).await;
             }
             () = seat.superseded() => break Some(replaced()),
         }
@@ -732,6 +739,40 @@ async fn tell_turns(
         answers.frame(term, frame).await;
     }
     true
+}
+
+/// Tells the leases of the session's gateway that an arrival named to be
+/// put out ([`Turned::take_named`]): one `Preempt` frame a lease, in the
+/// order they were named, under `term`. The frame states the lease and no
+/// reason. The gateway's host decides: it puts the request out where no
+/// byte of its answer went, and the lease's end says which it was.
+///
+/// The list is the turns' own, so the frames go where the turns go: on a
+/// session of protocol 3 or later. A session older than that is of a build
+/// that reads no such frame.
+///
+/// Its caller told the turns first, under the seat's word
+/// ([`tell_turns`]). A session that a newer one replaces behind that word
+/// may write a frame that reaches no reader. That try is lost: the request
+/// runs on, and nothing names its lease again.
+///
+/// Each frame written counts as a try sent, in the engine's log alone
+/// ([`Shared::named_sent`]).
+async fn tell_named(shared: &Shared, turns: Option<&Turned>, term: u64, answers: &mut Answers) {
+    let Some(turns) = turns else {
+        return;
+    };
+    let named = turns.take_named();
+    if named.is_empty() {
+        return;
+    }
+    let sent = named.len();
+    for lease_id in named {
+        let reason = String::new();
+        let frame = controller_frame::Frame::Preempt(proto::Preempt { lease_id, reason });
+        answers.frame(term, frame).await;
+    }
+    shared.named_sent(sent);
 }
 
 /// The fence's verdict at `now` on a session welcomed under `term`:

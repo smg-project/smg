@@ -19,9 +19,10 @@ fn encode_profile(engine: &Engine) -> Option<u16> {
 /// with no endpoint too: the one under the places' name that it makes
 /// where the encoders' own places hold the request off every encoder
 /// that takes it. A side of the pair that its own places hold off is shed
-/// under the same name, and says no list. Each decision takes back the
-/// word of the one before where it begins, so any other answer leaves
-/// none.
+/// under the same name: the prefills' side says no list, and the decodes'
+/// side says the decodes, for the call that lent it the decodes a number
+/// counts. Each decision takes back the word of the one before where it
+/// begins, so any other answer leaves none.
 #[test]
 fn an_encode_decision_says_the_list_it_sheds_over() {
     let mut shedding = engine();
@@ -129,12 +130,20 @@ fn an_encode_decision_says_the_list_it_sheds_over() {
     // the first two encoders, and the decision says the same.
     assert_eq!(held(&off_encoders, [&open, &open, &first_two]), by_encoders);
     // The decode's places name the first decode, which takes no image
-    // under a request that asks images of its decode: no list either.
+    // under a request that asks images of its decode: the same name, and
+    // the decision says the decodes.
     let mut bed = Bed::new();
     bed.decodes = vec![row(0, Role::Decode, 1, 0), row(1, Role::Decode, 1, 0)];
     bed.decodes[0].vision = false;
     bed.decode_images = true;
-    assert_eq!(held(&bed, [&open, &first, &open]), (held_off, None));
+    let by_decodes = (held_off, Some(ShedOver::Decodes));
+    assert_eq!(held(&bed, [&open, &first, &open]), by_decodes);
+    // The prefill's bed once more behind it: its decision takes that word
+    // back, and says none.
+    let mut bed = Bed::new();
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 0)];
+    bed.prefill_classes = vec![2, 1];
+    assert_eq!(held(&bed, [&first, &open, &open]), (held_off, None));
 }
 
 /// Under a binding that sheds a pool the overload veto empties, encoders
@@ -365,15 +374,20 @@ fn a_column_of_another_length_and_a_binding_of_another_plan_decline() {
     );
 }
 
-/// An encode decision counts no number: one that states a number on its
-/// decode side ([`Constraints::target_worker`]) is declined under
-/// `target-worker`, beside places of that side and beside none, with an
-/// item and with none. The pair entry counts such a number.
+/// A number on an encode decision's decode side
+/// ([`Constraints::target_worker`]) is counted beside places of that side,
+/// with an item and with none, as the pair entry counts it: the number
+/// that reaches the one decode picks it, and a number past it is shed with
+/// no endpoint under `target-worker`. Beside no places the number is
+/// declined under that name, as the pair entry declines it. This entry
+/// declines it ahead of its pass: for a decode held to images the pass
+/// states places of its own, the decodes that take them, and the pair
+/// entry would count the number among those.
 #[test]
-fn a_number_on_the_decode_side_declines_an_encode_request() {
+fn a_number_on_the_decode_side_is_counted_beside_places_and_declined_beside_none() {
     let (bed, engine) = (Bed::new(), engine());
-    let (facts, pool) = bed.asked();
-    let shed = |keys: &[Identity<'static>], decode_cx: &Constraints<'_>| {
+    let shed = |bed: &Bed, keys: &[Identity<'static>], decode_cx: &Constraints<'_>| {
+        let (facts, pool) = bed.asked();
         let encode = EncodePool {
             encoders: &bed.encoders,
             facts: &bed.facts,
@@ -385,7 +399,7 @@ fn a_number_on_the_decode_side_declines_an_encode_request() {
             keys,
             one: None,
             references: false,
-            decode_images: false,
+            decode_images: bed.decode_images,
             ring: None,
         };
         let cx = Constraints::default();
@@ -406,17 +420,38 @@ fn a_number_on_the_decode_side_declines_an_encode_request() {
             Decision::Pick(_) | Decision::Queue(_) => None,
         }
     };
-    let numbered = |places| Constraints {
+    let numbered = |places, number| Constraints {
         places,
-        target_worker: Some(0),
+        target_worker: Some(number),
         ..Constraints::default()
     };
     let declined = Some((ShedReason::PolicyDeclined, "target-worker"));
+    let missed = Some((ShedReason::NoEndpoints, "target-worker"));
     for keys in [&bed.keys[..], &[]] {
-        assert_eq!(shed(keys, &numbered(Some(&[0]))), declined);
-        assert_eq!(shed(keys, &numbered(None)), declined);
-        assert_eq!(shed(keys, &Constraints::default()), None, "a pick");
+        let reached = shed(&bed, keys, &numbered(Some(&[0]), 0));
+        assert_eq!(reached, None, "the decode at the number is picked");
+        assert_eq!(
+            shed(&bed, keys, &numbered(Some(&[0]), 1)),
+            missed,
+            "past it"
+        );
+        assert_eq!(shed(&bed, keys, &numbered(None, 0)), declined);
+        assert_eq!(shed(&bed, keys, &Constraints::default()), None, "a pick");
     }
+    // A decode held to images beside one that takes none: the pass states
+    // the first decode's place, and the number is declined ahead of it.
+    let mut held = Bed::new();
+    held.decode_images = true;
+    held.decodes.push(Candidate {
+        vision: false,
+        ..row(1, Role::Decode, 1, 0)
+    });
+    for number in [0, 1] {
+        let answer = shed(&held, &held.keys, &numbered(None, number));
+        assert_eq!(answer, declined, "held to images, {number}");
+    }
+    let picked = shed(&held, &held.keys, &Constraints::default());
+    assert_eq!(picked, None, "held to images: a pick with no number");
 }
 
 /// What the pair entry answers, this entry answers the same when it admits

@@ -349,7 +349,7 @@ async fn by_the_part_its_worker_does_not_hold(heard: Heard, family: &str, counte
 /// limit in `count-only` that refuses none, so the controller's page tells
 /// which binding took a request.
 fn told_apart_by_the_estimate() -> PolicySpec {
-    let counting = r#"{"enabled":true,"rate_limits":
+    let counting = r#"{"rate_limits":
         [{"by":"admission","requests_per_minute":100000,"mode":"count-only"}]}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,

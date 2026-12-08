@@ -65,9 +65,9 @@ async fn the_service_tells_no_stage_the_issue_of_a_request_its_rule_keeps() {
 }
 
 /// A gateway's release takes back the claim its lease's decision made
-/// for a new key under two of the wire's six reasons, a late decision
+/// for a new key under two of the wire's seven reasons, a late decision
 /// and a failed commit: the key holds no pin behind it. Under each of
-/// the four others the claim stays. A gateway's sticky map keeps the pin
+/// the five others the claim stays. A gateway's sticky map keeps the pin
 /// of a request it selected for and never sent.
 #[tokio::test]
 async fn a_gateways_release_takes_a_claim_back_for_a_late_decision_and_a_failed_commit_alone() {
@@ -85,6 +85,7 @@ async fn a_gateways_release_takes_a_claim_back_for_a_late_decision_and_a_failed_
         (4, Stated::ClientGone, true),
         (5, Stated::Expired, true),
         (6, Stated::WorkerRemoved, true),
+        (7, Stated::Preempted, true),
     ];
     for (key, reason, stays) in rows {
         let answer = bed.ask(keyed(key, 1_000 + key)).await;

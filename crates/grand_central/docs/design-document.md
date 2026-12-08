@@ -96,6 +96,7 @@ A request with no item reads no encoder.
 A draw asks about any worker of its list, so the pair of a labelled binding is asked by no draw (`Engine::hold_to_labels`).
 A labelled pair whose decode's side alone reads a number counts it among the decodes its host lent, whatever their labels, and takes the decode it reaches only where that decode carries them (`Constraints::counted`).
 A number that reaches another sheds the pair under `target-worker`, for the decodes.
+A labelled encode request whose decode's side alone reads a number counts it so too, among the lent decodes that its encode pass admits (`Scratch::counted_places`).
 The validator takes the field under every plan, over a catalog that says its host holds labels (`StageRegistry::holding_labels`): the stock controller's and the SMG gateway's.
 A binding that says `override: allowed` lets a request name the profile that decides it.
 The validator takes that field in the build of a host that says it hands names (`StageRegistry::naming_profiles`), and refuses it in any other.
@@ -166,12 +167,19 @@ A frame that states no tenant is of none, and one that states no band is in band
 The engine of a document that states such a field keeps a table with no place in it.
 Each lookup misses that table, as the lookup of a model no binding names does, and the miss reads the bindings in document order with the request's facts.
 A lookup that finds its binding under any other document runs none of that, so such a document pays nothing for the fields.
+A host's list of one model's workers keeps the bindings its model's requests can take, where each asks a prompt's size, a band or nothing.
+It keeps none where one of them asks a band under a document that states a tenant's highest band, which cuts the band a match reads.
+A plain request of that model that is placed ahead of its maker is then asked by the kept bindings alone, so the document's other bindings cost it nothing.
 A host also asks some things of a model alone.
 They are answered where one binding takes the model's every request.
 Where the model's first binding states such a field, `needs_for` answers the union over the bindings its requests can take, and `place_for` says that no pick alone decides the place.
 A question about who holds a prompt (`affinity_rows_cap`, `warm_up_rule_for`) answers there for the first profile among those bindings that reads holders.
 The validator leaves a model's requests one such profile, or several that are named the same rows.
 Over the catalog of a host that asks by the placing calls it takes two that read rows of their own too: that host keeps a table of holders for each, and these questions answer for the first.
+
+Under a `single` binding whose canary profile alone reads who holds a prompt, the same questions answer for the canary's profile.
+The binding's own profile reads no holder there, so the list's one table is the canary's.
+`Engine::decide` asks no canary, so a host that decides by it names no rows there, and the lookup `overlap::decide` names no holder.
 
 A binding of the `pd-pair` plan or of the `epd` plan may state the prompt's size or a header, in a host's own process and through a served controller.
 A pair's first decision finds its binding by the request's facts, as a single request's does.

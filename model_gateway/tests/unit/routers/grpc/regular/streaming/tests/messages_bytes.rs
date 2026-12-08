@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use futures::StreamExt as _;
 use smg_grpc_client::vllm_engine::proto;
-use symphony::{formats::qwen3, CallSyntax};
+use symphony::formats::Table;
 use tokio::sync::oneshot;
 
 use super::{
@@ -24,15 +24,14 @@ use super::{
     },
     sse_bytes::assert_recorded_bytes,
 };
-use crate::routers::grpc::regular::symphony::{Assignment, Forbids};
+use crate::routers::grpc::regular::symphony::Assignment;
 
 struct MessagesScenario {
     name: &'static str,
     with_tools: bool,
     thinking: bool,
-    /// Symphony's Qwen3 table reads the message (the content-block machine writes the events)
-    /// instead of the reasoning and tool parsers.
-    symphony: bool,
+    /// Use Qwen call framing instead of a bare JSON call.
+    qwen_framing: bool,
     /// The served model; a Kimi name gives the tool call its deterministic id.
     model: &'static str,
     frames: Vec<proto::GenerateResponse>,
@@ -47,7 +46,7 @@ fn scenarios() -> Vec<MessagesScenario> {
             name: "messages_text",
             with_tools: false,
             thinking: false,
-            symphony: false,
+            qwen_framing: false,
             model: "fixture-model",
             frames: vec![
                 chunk(0, "Hello"),
@@ -60,7 +59,7 @@ fn scenarios() -> Vec<MessagesScenario> {
             name: "messages_symphony_text",
             with_tools: false,
             thinking: false,
-            symphony: true,
+            qwen_framing: true,
             model: "fixture-model",
             frames: vec![
                 chunk(0, "Hello"),
@@ -77,7 +76,7 @@ fn scenarios() -> Vec<MessagesScenario> {
             name: "messages_thinking_then_text",
             with_tools: false,
             thinking: true,
-            symphony: false,
+            qwen_framing: false,
             model: "fixture-model",
             frames: vec![
                 chunk(0, "<think>because"),
@@ -90,7 +89,7 @@ fn scenarios() -> Vec<MessagesScenario> {
             name: "messages_tool_use",
             with_tools: true,
             thinking: false,
-            symphony: false,
+            qwen_framing: false,
             model: "kimi-fixture",
             frames: vec![
                 chunk(0, r#"{"name": "lookup", "#),
@@ -103,7 +102,7 @@ fn scenarios() -> Vec<MessagesScenario> {
             name: "messages_length",
             with_tools: false,
             thinking: false,
-            symphony: false,
+            qwen_framing: false,
             model: "fixture-model",
             frames: vec![chunk(0, "a"), complete(0, "length")],
             must_contain: r#""stop_reason":"max_tokens""#,
@@ -128,33 +127,29 @@ async fn stream_bytes(scenario: &MessagesScenario) -> Vec<u8> {
         context_window: None,
         thinking_requested: scenario.thinking,
         thinking_text_returned: true,
-        reasoning_in_prefill: false,
-        tool_choice: None,
         has_tools: scenario.with_tools,
-        history_tool_calls_count: 0,
         chat_tools: if scenario.with_tools {
             chat_spec(true).tools.unwrap()
         } else {
             Vec::new().into()
         },
         stop_sequences: None,
-        symphony: scenario.symphony.then(|| Assignment {
-            format: Arc::new(qwen3(CallSyntax::Json)),
+        symphony: Assignment {
+            format: if scenario.qwen_framing || scenario.thinking {
+                Table::Qwen3.shared()
+            } else if scenario.with_tools {
+                Table::Json.shared()
+            } else {
+                Table::Plain.shared()
+            },
             prompt: "<|im_start|>assistant\n".to_string(),
-            forbids_calls: Forbids::Nothing,
-            past_the_end: false,
-            forcing: None,
-            opener: None,
-            forced_ids: None,
-            json_answer: false,
-            span: Span::none(),
-            marked: Arc::default(),
-        }),
+            forced_ids: utils::CallIdFamily::of(scenario.model).map(|family| (family, 0)),
+            ..Assignment::plain()
+        },
         first_tool_call_only: false,
-        parser_names: None,
     };
     let (tx, mut rx) = sse_channel();
-    let result = processor(scenario.with_tools)
+    let result = processor()
         .process_messages_streaming_chunks(
             stream,
             dispatch,
@@ -212,7 +207,7 @@ async fn ready_engine_messages_share_a_frame_after_the_first_token_on_the_messag
         created: 1,
         weight_version: None,
     };
-    let processor = processor(false);
+    let processor = processor();
     let reading = async {
         let result = processor
             .process_messages_streaming_chunks(
@@ -254,7 +249,7 @@ async fn ready_engine_messages_share_a_frame_after_the_first_token_on_the_messag
     let shape: Vec<usize> = events.iter().map(|(count, _)| *count).collect();
     assert_eq!(
         shape,
-        [1, 2, 1, 2, 3],
+        [1, 2, 1, 3, 2],
         "message_start alone, the block's start with the first token, the second token alone, the two after the gate together, the tail: {events:?}"
     );
     assert!(
@@ -272,7 +267,8 @@ async fn ready_engine_messages_share_a_frame_after_the_first_token_on_the_messag
         "{events:?}"
     );
     assert!(
-        events[4].1.starts_with("event: content_block_stop\n")
+        events[3].1.contains("event: content_block_stop\n")
+            && events[4].1.starts_with("event: message_delta\n")
             && events[4]
                 .1
                 .ends_with("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"),
@@ -302,7 +298,7 @@ async fn the_first_tokens_frame_is_pending_to_the_connection_before_the_burst_is
     )
     .await;
     let (tx, rx) = driven_channel();
-    let processor = processor(false);
+    let processor = processor();
     let spec = messages_spec(false);
     let reading = async move {
         let result = processor
@@ -382,7 +378,7 @@ async fn a_tool_call_whose_arguments_are_not_an_object_streams_an_empty_input() 
         name: "array_arguments_symphony",
         with_tools: true,
         thinking: false,
-        symphony: true,
+        qwen_framing: true,
         model: "fixture-model",
         frames: vec![
             chunk(0, "<tool_call>\n{\"name\": \"lookup\", \"arguments\": [1, "),
@@ -395,7 +391,7 @@ async fn a_tool_call_whose_arguments_are_not_an_object_streams_an_empty_input() 
         name: "array_arguments_parser",
         with_tools: true,
         thinking: false,
-        symphony: false,
+        qwen_framing: false,
         model: "kimi-fixture",
         frames: vec![
             chunk(0, r#"{"name": "lookup", "#),
@@ -424,7 +420,7 @@ async fn a_tool_call_whose_arguments_are_not_an_object_streams_an_empty_input() 
         name: "object_arguments_symphony",
         with_tools: true,
         thinking: false,
-        symphony: true,
+        qwen_framing: true,
         model: "fixture-model",
         frames: vec![
             chunk(

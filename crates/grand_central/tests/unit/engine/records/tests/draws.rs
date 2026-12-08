@@ -330,7 +330,7 @@ fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
         live.write::<false>(eight[fixed.position as usize].as_ref(), row);
     };
     let mut rows = vec![Candidate::default(); pool.len()];
-    let decision = engine.decide_drawn(
+    let decision = engine.decide_drawn::<false>(
         drawn.expect("a pick of two over eight workers is its draw's"),
         &facts,
         &unsaid,
@@ -744,8 +744,9 @@ fn a_request_held_to_places_is_written_whole_on_every_other_road() {
     let decided = std::thread::spawn(|| {
         let rule = FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
             used: [("load.waiting_uncached_tokens".to_owned(), 1.0)].into(),
-            capacity: Capacity::Fixed(1_000.0),
+            capacity_per_worker: Some(Capacity::Fixed(1_000.0)),
             headroom: 0.0,
+            capacity: None,
         }));
         let ((spec, _), clock) = (pair_filtered_by(Some(rule)), DecisionClock::new());
         let size = 4 * DRAW_FROM;
@@ -1214,8 +1215,9 @@ fn a_pick_of_two_beside_another_profile_draws_from_the_floor_of_every_profile() 
 fn a_pick_of_two_with_a_filter_of_another_kind_draws_from_the_floor_of_every_profile() {
     let rule = FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
         used: [("load.waiting_uncached_tokens".to_owned(), 1.0)].into(),
-        capacity: Capacity::Fixed(1_000.0),
+        capacity_per_worker: Some(Capacity::Fixed(1_000.0)),
         headroom: 0.0,
+        capacity: None,
     }));
     let ((alone, mixed), clock) = (pair_filtered_by(Some(rule)), DecisionClock::new());
     let decided = |spec: &AppliedSpec,
@@ -1320,7 +1322,7 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         live.write::<false>(workers[fixed.position as usize].as_ref(), row);
     };
     let mut rows = vec![Candidate::default(); pool.len()];
-    let decision = spec.engine().decide_drawn(
+    let decision = spec.engine().decide_drawn::<false>(
         drawn,
         &facts,
         &unsaid,

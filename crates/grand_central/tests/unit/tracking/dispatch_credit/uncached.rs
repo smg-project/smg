@@ -195,11 +195,11 @@ fn two_profiles_that_differ_in_the_uncached_credit_read_two_counts() {
 fn credited_under_a_load_limit() -> PolicySpec {
     let mut document = credited(Some(100));
     let admission = json!({
-        "enabled": true,
-        "load_limits": [{ "used": { "sent.uncached_tokens": 1 }, "capacity": 4000 }],
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "load_limits": [{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 4000 }],
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        },
     });
     let admission = serde_json::from_value(admission).expect("an admission");
     document.admissions.insert("batch".to_owned(), admission);

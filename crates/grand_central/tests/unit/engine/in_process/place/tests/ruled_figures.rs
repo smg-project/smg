@@ -340,10 +340,12 @@ fn scored(score: serde_json::Value) -> PolicySpec {
 /// states a route's rule by that word. `prefix-affinity`, `warmup-slice`,
 /// `least-load` and `resident-work` say yes. So does `least-cost` where it
 /// prices a worker with no report over the least cost, or ties the
-/// workers within a margin of it. So the presets `cache_aware`,
-/// `least_load` and `power_of_two` hold such a request. Every other stock
-/// scorer says no: `bucket` orders a prefill alone, and no single request
-/// is held under the ring.
+/// workers within a margin of it, and `consistent-hash` under a
+/// bounded-load rule, which holds a key's owner against the mean of the
+/// requests in flight. So the presets `cache_aware`, `least_load`,
+/// `power_of_two` and `prefix_hash` hold such a request. Every other stock
+/// scorer says no: `bucket` orders a prefill alone, and the ring with no
+/// such rule reads each worker by its place.
 #[test]
 fn a_stock_scorer_that_orders_by_its_rows_holds_a_ruled_request() {
     use serde_json::json;
@@ -401,15 +403,27 @@ fn a_stock_scorer_that_orders_by_its_rows_holds_a_ruled_request() {
         ("power_of_two", true),
         ("bucket", false),
         ("consistent_hashing", false),
-        ("prefix_hash", false),
+        ("prefix_hash", true),
         ("random", false),
         ("passthrough", false),
+        ("manual", false),
     ];
     for (name, holds) in presets {
         let mut document = PolicySpec::preset(name).expect("a built-in preset");
         document.generation = 1;
         assert_eq!(held(&document), holds.then_some(false), "{name}");
     }
+    // The ring's own preset, its stage under a bounded-load rule.
+    let mut bounded = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+    bounded.generation = 1;
+    for profile in bounded.profiles.values_mut() {
+        profile.score[0] = ScoreStage::ConsistentHash(ConsistentHashParams {
+            bounded_load: Some(BoundedLoadParams::default()),
+            ..ConsistentHashParams::default()
+        })
+        .into();
+    }
+    assert_eq!(held(&bounded), Some(false), "consistent_hashing, a bound");
     // The rotation holds such a request by its picker's word.
     let mut turns = PolicySpec::preset("round_robin").expect("a built-in preset");
     turns.generation = 1;

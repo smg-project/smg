@@ -19,9 +19,10 @@ fn holding_part() -> (&'static InProcess, Arc<ChainIndex>) {
           "cold":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
           "part":{"filter":["healthy","not-tried"],"pick":"round-robin"},
           "warm":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
-        "admissions":{"batch":{"enabled":true,"mode":"enforce",
-          "load_limits":[{"used":{"sent.requests":1},"capacity":1}],
-          "queue_timeout_ms":1000,"queue_size":1,"retry_after_s":{"min":1,"max":2}}},
+        "admissions":{"batch":{
+          "load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":1}],
+          "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":2},
+            "queues":[{"priority":{"max":-1},"size":1,"timeout_ms":1000}]}}},
         "bindings":[
           {"match":{"model":"*","uncached_tokens":{"min":1200}},"profile":"cold"},
           {"match":{"model":"*","uncached_tokens":{"min":512}},"profile":"part",

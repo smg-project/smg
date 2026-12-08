@@ -405,7 +405,7 @@ async fn the_hosts_engine_counts_no_second_answer_of_a_request_on_the_hosts_own_
     peer.read_hello().await;
     // Two workers of one send each: the load limit's ceiling is two.
     let mut tight = admitting("enforce");
-    let line = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let line = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let batch = tight.admissions.get_mut("batch").expect("the admission");
     batch.load_limits = serde_json::from_value(line).expect("a load limit");
     let host = Host::of(holds(tight), 2, &peer);
@@ -493,7 +493,7 @@ async fn a_pick_given_up_at_its_turn_leaves_the_engines_own_ticket_to_the_engine
     peer.read_hello().await;
     // Two workers of one send each: the load limit's ceiling is two.
     let mut tight = admitting("enforce");
-    let line = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let line = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let batch = tight.admissions.get_mut("batch").expect("the admission");
     batch.load_limits = serde_json::from_value(line).expect("a load limit");
     let host = Host::of(holds(tight), 2, &peer);

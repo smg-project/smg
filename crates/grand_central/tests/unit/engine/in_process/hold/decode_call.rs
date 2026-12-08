@@ -21,8 +21,8 @@ use crate::engine::{
 /// side's sends, four of them a prefill and `decodes` a decode.
 fn load_limits(decodes: u32) -> Value {
     json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": decodes },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": decodes },
     ])
 }
 
@@ -133,8 +133,10 @@ async fn a_decode_call_that_takes_no_decode_books_the_pairs_part_again() {
 
 /// Under `count-only` at a `share` under 1 the admission keeps a booking
 /// too, and holds no request. The part that stands again behind such a
-/// call fills this host's share of the decodes' room: the next pair is
-/// counted `would-hold`, and placed at once with no part booked.
+/// call fills this host's share of the decodes' room. One pair more
+/// passes beside it, as beside any part of the host's own, and the pair
+/// behind that one is counted `would-hold`, and placed at once with no
+/// part booked.
 #[tokio::test(start_paused = true)]
 async fn under_count_only_at_a_share_under_one_the_part_booked_again_is_counted() {
     // Two decodes of one send each: this host's half of their room is one.
@@ -163,15 +165,21 @@ async fn under_count_only_at_a_share_under_one_the_part_booked_again_is_counted(
     settle().await;
     assert_eq!(held(engine), (vec![0.0, 1.0], 1), "its part stands again");
 
+    // The part that stands again is this host's half of the decodes' room:
+    // one pair more passes beside it, and books its own.
     let second = engine.place(&request).expect("placed at once");
-    assert_eq!(counted(engine, AdmissionResult::Passed), 1);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 2);
+    assert_eq!(counted(engine, AdmissionResult::WouldHold), 0);
+    assert_eq!(held(engine), (vec![1.0, 2.0], 2), "the second's part");
+    let third = engine.place(&request).expect("placed at once");
+    assert_eq!(counted(engine, AdmissionResult::Passed), 2);
     assert_eq!(
         counted(engine, AdmissionResult::WouldHold),
         1,
-        "the part fills this host's share of the decodes' room"
+        "the part that stands again counts among this host's parts"
     );
-    assert_eq!(held(engine), (vec![0.0, 1.0], 1), "it books none");
-    drop((pair, second));
+    assert_eq!(held(engine), (vec![1.0, 2.0], 2), "it books none");
+    drop((pair, second, third));
     assert_eq!(kept_records(engine), 0);
     task.abort();
 }

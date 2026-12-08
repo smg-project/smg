@@ -188,6 +188,7 @@ impl VllmEngine for MockScheduler {
         &self,
         request: Request<vllm::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
+        let traceparent = super::trace_context(request.metadata());
         let mut req = request.into_inner();
         let asked = script::recorded().then(|| asked(&req));
         // An encode worker answers the encoder's completion alone: nothing
@@ -320,6 +321,7 @@ impl VllmEngine for MockScheduler {
                 encode_items: 0,
                 media: Box::new(move || media),
                 asked,
+                traceparent,
             })
             .await?;
         Ok(Response::new(Box::pin(
@@ -1077,6 +1079,28 @@ mod tests {
                 "score_ids": [],
             })])
         );
+    }
+
+    /// A scripted call keeps the `traceparent` its metadata carries.
+    #[tokio::test]
+    async fn a_scripted_call_keeps_its_trace_context() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_481);
+        script::enqueue(
+            &service.name,
+            vec![Answer::parse(&json!({"output_ids": [11]})).expect("an answer")],
+        )
+        .expect("a registered worker");
+        let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let mut call = Request::new(request("vw-trace", &[7, 8], false));
+        call.metadata_mut()
+            .insert("traceparent", traceparent.parse().expect("an ASCII value"));
+        let mut stream = service.generate(call).await.expect("accepted").into_inner();
+        while let Some(item) = stream.next().await {
+            item.expect("a frame");
+        }
+        let asked = script::asked(&service.name).expect("a registered worker");
+        assert_eq!(asked.len(), 1, "one scripted call");
+        assert_eq!(asked[0]["traceparent"], traceparent, "vLLM");
     }
 
     /// A call is kept as it takes its answer, beside the hit: one whose

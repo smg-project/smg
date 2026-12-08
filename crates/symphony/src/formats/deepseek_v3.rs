@@ -15,8 +15,7 @@
 //! fence ([`deepseek_v3_1`]). V3's template writes no thought; the table reads one between
 //! `<think>` and `</think>` all the same, since the checkpoints that share the call spelling and
 //! write a thought read with it: the DeepSeek R1 line (R1, R1-Zero, the bf16 mirror, the six
-//! distills, R1-0528 and R1-0528-Qwen3-8B, by id, and the gateway's older pairing `deepseek` +
-//! `deepseek_r1` under the `deepseek` alias), whose templates render V3's block from the history
+//! distills, R1-0528 and R1-0528-Qwen3-8B), whose templates render V3's block from the history
 //! and either open the thought in the prompt (`<think>` after the assistant header: R1, R1-Zero,
 //! the distills) or leave the model to open it (R1-0528, R1-0528-Qwen3-8B, the bf16 mirror); a
 //! thought must never land in the content.

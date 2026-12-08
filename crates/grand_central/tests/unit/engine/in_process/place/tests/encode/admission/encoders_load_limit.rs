@@ -43,8 +43,8 @@ pub(super) fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
 /// encoder, four an encoder.
 fn gated() -> Value {
     load_limited(json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
     ]))
 }
 

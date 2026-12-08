@@ -50,7 +50,7 @@ fn every_registry_table_labels_itself_and_the_rest_is_named() {
 #[test]
 fn a_series_is_built_at_its_first_read_alone() {
     let slots = SeriesSlots::new();
-    let index = series_index(NO_TABLE);
+    let index = series_index(Table::Qwen3.name());
     assert!(std::ptr::eq(slots.get(index), slots.get(index)));
     let built: Vec<usize> = (0..SERIES_COUNT)
         .filter(|&i| slots.0[i].get().is_some())
@@ -1390,52 +1390,6 @@ fn whitespace_before_text_or_a_call_is_not_an_empty_output() {
     assert!(!logs.contain("req-call"));
 }
 
-#[test]
-fn a_request_the_legacy_parsers_read_is_counted_by_reason_under_none() {
-    let scrape = rendered(|| {
-        record_fallback(Fallback::NoTable);
-        record_fallback(Fallback::NoTable);
-        record_fallback(Fallback::Passthrough);
-    });
-    let none = line_with(
-        &scrape,
-        FALLBACK,
-        &["reason=\"no_table\"", "table=\"none\""],
-    )
-    .expect("the no_table counter");
-    assert!(none.ends_with(" 2"), "{none}");
-    let passthrough = line_with(
-        &scrape,
-        FALLBACK,
-        &["reason=\"passthrough\"", "table=\"none\""],
-    )
-    .expect("the passthrough counter");
-    assert!(passthrough.ends_with(" 1"), "{passthrough}");
-    assert_eq!(
-        scrape
-            .lines()
-            .filter(|line| line.starts_with(FALLBACK))
-            .count(),
-        2,
-        "{scrape}"
-    );
-    assert!(!scrape.contains(OUTPUTS), "{scrape}");
-    // Every reason has a label of its own, in the spelling the dashboards read.
-    let every = [
-        (Fallback::NoTable, "no_table"),
-        (Fallback::ReasoningNameOnly, "reasoning_name_only"),
-        (Fallback::LegacyToolName, "legacy_tool_name"),
-        (Fallback::Passthrough, "passthrough"),
-    ];
-    for (why, label) in every {
-        assert_eq!(FALLBACK_REASONS[fallback_index(why)], label);
-    }
-    // `none` has a series of its own, apart from the template's and the hand-built formats'.
-    assert!(!std::ptr::eq(series(NO_TABLE), series(OTHER_TABLE)));
-    assert!(!std::ptr::eq(series(NO_TABLE), series(TEMPLATE)));
-    assert_eq!(series(NO_TABLE).fallback.len(), FALLBACK_REASONS.len());
-}
-
 /// The events of a call to `name`, as the engine gives them for a function the request did
 /// not declare: its event of no bytes, then the call's start.
 fn undeclared_call(index: u32, name: &str) -> [Event<'static>; 2] {
@@ -1872,18 +1826,6 @@ fn a_published_table_has_every_failure_class_at_zero_and_counts_on_it() {
         zero(REFUSED, &["table=\"qwen3\"", "reason=\"tool_use_input\""]),
         "{scrape}"
     );
-    // The fallback reasons count under `none`, never under a table.
-    for reason in &FALLBACK_REASONS {
-        assert!(
-            line_with(
-                &scrape,
-                FALLBACK,
-                &["table=\"qwen3\"", &format!("reason=\"{reason}\"")]
-            )
-            .is_none(),
-            "{reason}"
-        );
-    }
     // The histogram family is published with an empty distribution.
     assert!(
         zero(&format!("{MALFORMED_BYTES}_count"), &["table=\"qwen3\""]),
@@ -1891,24 +1833,6 @@ fn a_published_table_has_every_failure_class_at_zero_and_counts_on_it() {
     );
     // Nothing of another table.
     assert!(!scrape.contains("table=\"mistral\""), "{scrape}");
-}
-
-/// The requests no table reads are counted under `none` by four reasons known at start-up:
-/// their series exist at zero before any worker registers.
-#[test]
-fn the_startup_series_are_the_four_fallbacks_of_a_request_no_table_reads() {
-    let scrape = rendered(init_startup_series);
-    assert_eq!(FALLBACK_REASONS.len(), 4);
-    for reason in &FALLBACK_REASONS {
-        let line = line_with(
-            &scrape,
-            FALLBACK,
-            &["table=\"none\"", &format!("reason=\"{reason}\"")],
-        )
-        .expect(reason);
-        assert!(line.ends_with(" 0"), "{line}");
-    }
-    assert!(!scrape.contains(OUTPUTS), "{scrape}");
 }
 
 /// Records through kept handles reach the recorder's series: two failed outputs and one

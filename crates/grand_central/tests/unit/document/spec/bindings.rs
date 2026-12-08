@@ -438,7 +438,7 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
         .insert("c".into(), reads_rows.expect("the preset's profile"));
     let (path, what) = (
         at(".profiles.decode"),
-        "a canary profile that reads affinity rows of its own",
+        "a canary profile that reads affinity rows of its own on a pair's side",
     );
     let refused = apart.validate_in(&says, &[]).err();
     assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));

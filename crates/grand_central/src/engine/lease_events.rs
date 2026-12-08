@@ -21,10 +21,10 @@
 //! or the stages a later engine kept that stood by the lease's generation.
 //! A host that holds its decisions names the first as the engine itself,
 //! and a controller names either as a `Stood`, the first under no bound
-//! (`Engine::stands`). An engine whole whose requests book their parts on
-//! an admission's load limits is named apart (`Holding`): the rule tells that
-//! hearer where a booking ends, and tells no other hearer anything of one
-//! ([`Issuing::BOOKS`]).
+//! (`Engine::stands`). The rule tells the engine itself where a booking
+//! that a request keeps on an admission's load limits ends, and tells a
+//! `Stood` nothing of one ([`Issuing::BOOKS`]). A road out of line names
+//! the engine itself by a type of its own (`Apart`).
 //!
 //! A request its binding's sessions rule keeps from the profile is told to
 //! the session table at its dispatch, and to no stage ahead of its end
@@ -444,7 +444,9 @@ pub(crate) fn decode_as_issued(prefill: &Lease, first: &Target, session: Session
 ///
 /// Inlined at each place that reads it: a pair's word builds this lease
 /// where it reads it, and pays no call for it. A prefill's dispatch reads
-/// none, and neither does its end where no count of sends hears one.
+/// none, and neither does its end. A decode's end builds it once, for the
+/// count's call and for the stages' word, and builds none where neither
+/// takes that end.
 #[inline(always)]
 fn decode_lent(held: &HeldDecision<'_>) -> Option<Lease> {
     let first = held.decision.pick()?.targets.first()?;
@@ -494,7 +496,9 @@ pub(crate) fn decode_target(decision: &Decision) -> Option<Target> {
 /// - A completion ends the side its outcome names. The prefill's is told
 ///   under its lease as issued: every target of a pair's pick names the one
 ///   prefill. The decode's names the decode it went to. The counts of the
-///   engine in force hear that side's send end first ([`send_ended`]).
+///   engine in force hear that side's send end first ([`send_ended`]). A
+///   completion that no count takes and no stage of the issuing engine
+///   takes is told to nobody ([`Issuing::takes_completed`]).
 /// - A release ends the side it names, as issued, and with none both sides:
 ///   the session table hears each side it ends, then the stages do, the
 ///   prefill's first. It states no index of its own: the decode's names
@@ -666,30 +670,50 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
             // are told first. An engine that states no load limit pays this
             // test of its byte and nothing else, and no dispatch pays it.
             // A side that no count took ends none (`ends_a_send`).
-            if hearers.sends.ends_sends()
-                && ends_a_send(&hearers.dispatched, held.decision, outcome.side)
-            {
-                pair_send_ended(hearers.sends, held, said, decode_lent(held));
+            let counts = hearers.sends.ends_sends();
+            // The stages hear the end where one of the issuing engine
+            // takes a completion. An end that no count and no stage takes
+            // is told to nobody: the rule ends here, ahead of the decode's
+            // lent lease and of the stages' word.
+            let stages = hearers.issuing.filter(|engine| engine.takes_completed());
+            if !counts && stages.is_none() {
+                return;
             }
-            match (hearers.issuing, outcome.side) {
-                (Some(engine), Side::Prefill) => {
-                    // A decode that never went leaves with its prefill: its
-                    // part leaves the decodes' load limits. That is one
-                    // that still stands chosen, and one its host gave up by
-                    // name, of which no word was said. A decode that went
-                    // ended its part at its send or its issue: nothing of
-                    // it is booked here. A decode that was issued, with its
-                    // prefill or by a call, and that its sessions rule
-                    // keeps from the profile is still to go: its part stays
-                    // until its send. The booking ends ahead of the stages'
-                    // word, as at a release.
-                    if I::BOOKS {
+            // The decode's lent lease is read at a decode's end alone, by
+            // the count's call and by the stages' word: one build serves
+            // both, ahead of the call. A prefill's end builds none.
+            let decode = if outcome.side == Side::Decode {
+                decode_lent(held)
+            } else {
+                None
+            };
+            if counts {
+                if ends_a_send(&hearers.dispatched, held.decision, outcome.side) {
+                    pair_send_ended(hearers.sends, held, said, decode);
+                }
+                // A decode that never went leaves with its prefill: its
+                // part leaves the decodes' load limits. That is one that
+                // still stands chosen, and one its host gave up by name,
+                // of which no word was said. A decode that went ended its
+                // part at its send or its issue: nothing of it is booked
+                // here. A decode that was issued, with its prefill or by
+                // a call, and that its sessions rule keeps from the
+                // profile is still to go: its part stays until its send.
+                // The booking ends ahead of the stages' word, as at a
+                // release. It ends behind the test of a load limit: a
+                // part is booked on one, and the hearer that books is the
+                // engine in force itself. So a pair's end under a
+                // document that states none pays nothing for a booking.
+                if I::BOOKS && outcome.side == Side::Prefill {
+                    if let Some(engine) = hearers.issuing {
                         engine.left(held);
                     }
-                    engine.completed(prefill, &outcome);
                 }
+            }
+            match (stages, outcome.side) {
+                (Some(engine), Side::Prefill) => engine.completed(prefill, &outcome),
                 (Some(engine), Side::Decode) => {
-                    let (Some(decode), Some(pair)) = (decode_lent(held), held.target.pair) else {
+                    let (Some(decode), Some(pair)) = (decode, held.target.pair) else {
                         return;
                     };
                     if chosen {

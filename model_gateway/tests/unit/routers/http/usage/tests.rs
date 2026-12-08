@@ -126,7 +126,7 @@ fn buffered_usage_distinguishes_explicit_zero_from_absent_and_rejects_malformed(
 }
 
 #[test]
-fn buffered_usage_reads_its_counts_as_a_whole_json_value_does() {
+fn buffered_usage_validates_counts_and_keeps_the_last_value_of_a_repeated_key() {
     let read = |usage: &str| {
         extract_buffered_usage(
             CHAT_COMPLETIONS_ROUTE,
@@ -201,16 +201,17 @@ fn buffered_usage_reads_its_counts_as_a_whole_json_value_does() {
     for usage in ["5", "[1]", r#""usage""#] {
         assert_eq!(read(usage), None, "{usage}");
     }
-    // An object keyed first by the raw value token of serde_json reads as
-    // the JSON text of its string, and that text is read whole: a text that
-    // goes on past its value reads none.
+    // Only explicit numeric fields contribute to usage. A private member does
+    // not override its siblings, even when it comes first.
     let token = "$serde_json::private::RawValue";
-    let text = r#"{\"prompt_tokens\":5,\"completion_tokens\":1}"#;
+    let text = r#"{\"prompt_tokens\":9,\"completion_tokens\":8}"#;
+    assert_eq!(read(&format!(r#"{{"{token}":"{text}"}}"#)), None);
     assert_eq!(
-        read(&format!(r#"{{"{token}":"{text}"}}"#)),
+        read(&format!(
+            r#"{{"{token}":"{text}","prompt_tokens":5,"completion_tokens":1}}"#
+        )),
         counts(5, 1, None)
     );
-    assert_eq!(read(&format!(r#"{{"{token}":"{text} x"}}"#)), None);
 }
 
 #[test]
@@ -428,6 +429,16 @@ fn sse_tracker_reads_a_stream_the_same_however_it_is_chunked() {
         })
     };
     let cases = [
+        // Only the public token fields count, even in a nested Responses event.
+        (
+            RESPONSES_ROUTE,
+            concat!(
+                r#"data: {"type":"response.completed","response":{"usage":{"$serde_json::private::RawValue":"ignored","#,
+                r#""input_tokens":5,"output_tokens":1}}}"#,
+                "\n\n",
+            ),
+            chat(5, 1),
+        ),
         // LF, CRLF and CR line ends; the last usage wins.
         (
             CHAT_COMPLETIONS_ROUTE,
@@ -1252,31 +1263,134 @@ fn a_generate_stream_reports_the_counts_of_each_samples_last_frame() {
     }
 }
 
-/// A sample's last frame past the tracker's bound is skipped, as an event
-/// of that size is on every route: its sample reports nothing. Beside it, a
-/// sample of the same batch that ended under the bound reports its output
-/// and no prompt: its frame names its place.
+/// A sample's last frame past the tracker's bound is read as it passes,
+/// however its chunks cut it and on however many `data:` lines it comes,
+/// and reports as a frame under the bound does: one prompt with one sample
+/// reports its prompt and its output, a frame that names its place its
+/// output alone. A running frame of that size reports nothing.
 #[test]
-fn a_generate_sample_whose_last_frame_is_over_the_bound_reports_nothing() {
+fn a_generate_sample_whose_last_frame_is_over_the_bound_reports_its_counts() {
     let text = "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 64);
-    let over = |index: &str| {
+    let half = "x".repeat(MAX_SSE_USAGE_EVENT_BYTES / 2 + 64);
+    let meta = |reason: &str| {
         format!(
-            r#"{{"text":"{text}"{index},"meta_info":{{"finish_reason":{{"type":"length"}},"prompt_tokens":7,"completion_tokens":9}}}}"#
+            r#""meta_info":{{"finish_reason":{reason},"prompt_tokens":7,"completion_tokens":9}}}}"#
         )
     };
-    let mut alone = SseUsageTracker::new(GENERATE_ROUTE);
-    alone.feed(generate_stream(&[GENERATE_RUNNING, over("").as_str()]).as_bytes());
-    assert_eq!(alone.reported(), None);
-
-    let mut batch = SseUsageTracker::new(GENERATE_ROUTE);
-    batch.feed(generate_stream(&[GENERATE_FIRST, over(r#","index":1"#).as_str()]).as_bytes());
-    let output_alone = ReportedUsage {
-        input_tokens: 0,
-        output_tokens: 9,
+    let ended = meta(r#"{"type":"length"}"#);
+    let over = |index: &str| format!(r#"{{"text":"{text}"{index},{ended}"#);
+    let lines = format!("{{\"text\":\"{half}\",\ndata: \"more\":\"{half}\",{ended}");
+    let running = format!(r#"{{"text":"{text}",{}"#, meta("null"));
+    let usage = |input_tokens, output_tokens| ReportedUsage {
+        input_tokens,
+        output_tokens,
         cached_tokens: None,
         cache_write_tokens: None,
     };
-    assert_eq!(batch.reported(), Some(output_alone));
+    let streams = [
+        (
+            generate_stream(&[GENERATE_RUNNING, &over("")]),
+            Some(usage(7, 9)),
+        ),
+        (
+            generate_stream(&[GENERATE_RUNNING, &lines]),
+            Some(usage(7, 9)),
+        ),
+        (
+            generate_stream(&[GENERATE_FIRST, &over(r#","index":1"#)]),
+            Some(usage(0, 18)),
+        ),
+        (generate_stream(&[GENERATE_RUNNING, &running]), None),
+    ];
+    for (stream, reported) in streams {
+        for piece in [stream.len(), 4096, 65_537] {
+            let mut tracker = SseUsageTracker::new(GENERATE_ROUTE);
+            for chunk in stream.as_bytes().chunks(piece) {
+                tracker.feed(chunk);
+            }
+            assert_eq!(tracker.reported(), reported, "chunks of {piece} bytes");
+        }
+        // Cut in two inside the `data: ` of the frame past the bound: a part
+        // of it waits in the line buffer when the line crosses the bound.
+        let at = stream[..stream.find("xx").expect("the long text")]
+            .rfind("data: ")
+            .expect("its line")
+            + 3;
+        let mut tracker = SseUsageTracker::new(GENERATE_ROUTE);
+        tracker.feed(&stream.as_bytes()[..at]);
+        tracker.feed(&stream.as_bytes()[at..]);
+        assert_eq!(tracker.reported(), reported, "cut at byte {at}");
+    }
+}
+
+/// The scan of a frame past the bound reads what the parse of a frame under
+/// it reads, fed whole or a byte at a time: the keys it reads, the values it
+/// passes over and each shape that states nothing. A frame that writes a key
+/// of its own or of its `meta_info` with an escape states nothing to the
+/// scan alone.
+#[test]
+fn a_generate_frame_scan_reads_as_the_frame_parse() {
+    fn readers(frame: &str) -> [Option<ReportedUsage>; 3] {
+        let ended = |scan: FrameScan| {
+            let mut latest = None;
+            if let Some((placed, prompt, completion)) = scan.end() {
+                SseUsageTracker::sample_ended(&mut latest, placed, prompt, completion);
+            }
+            latest
+        };
+        let mut parsed = None;
+        SseUsageTracker::generate_frame(&mut parsed, frame.as_bytes());
+        let mut bytewise = FrameScan::default();
+        for byte in frame.as_bytes() {
+            bytewise.feed(std::slice::from_ref(byte));
+        }
+        [
+            parsed,
+            ended(FrameScan::new(b"", frame.as_bytes())),
+            ended(bytewise),
+        ]
+    }
+    let same = [
+        GENERATE_RUNNING,
+        GENERATE_LAST,
+        GENERATE_FIRST,
+        GENERATE_SECOND,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#" { "meta_info" : { "finish_reason" : "null" , "prompt_tokens" : 0 , "completion_tokens" : 9 } } "#,
+        r#"{"index":null,"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"index":false,"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason": null,"prompt_tokens":7,"completion_tokens":1}}"#,
+        r#"{"meta_info":{"spec":{"finish_reason":null},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"spec":{"\u0061":1},"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"text":"{[\"]}\\A","prompt_tokens":1,"logprobs":[[1,{"index":2}]],"meta_info":{"spec":{"a":[]},"finish_reason":{"type":"stop"},"prompt_tokens":7,"completion_tokens":18446744073709551615}}"#,
+        r#"[{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}]"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}} {}"#,
+        r#"{"index":0,"index":1,"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"prompt_tokens":8,"completion_tokens":9}}"#,
+        r#"{"meta_info":[7,9]}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7.0,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":-7,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":07,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7e0,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":"7","completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":18446744073709551616}}"#,
+    ];
+    for frame in same {
+        let [parsed, whole, bytewise] = readers(frame);
+        assert_eq!(whole, parsed, "{frame}");
+        assert_eq!(bytewise, parsed, "{frame} a byte at a time");
+    }
+    let escaped = [
+        r#"{"te\u0078t":"a","meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"\u0069d":"x","finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt\u005ftokens":7,"completion_tokens":9}}"#,
+    ];
+    for frame in escaped {
+        let [parsed, whole, bytewise] = readers(frame);
+        assert!(parsed.is_some(), "{frame}");
+        assert_eq!([whole, bytewise], [None, None], "{frame}");
+    }
 }
 
 /// Under a spec that limits tokens a `/generate` stream states its tokens

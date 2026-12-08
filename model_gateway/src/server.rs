@@ -64,6 +64,8 @@ pub mod posture;
 mod rate_limit_document;
 pub(crate) mod tls;
 
+#[cfg(feature = "gateway-api")]
+use smg_service_discovery::DiscoveryHost;
 use smg_service_discovery::{export_manifest, start_service_discovery, RuntimeDiscoveryConfig};
 // The HTTP client constructors and the process crypto provider they install
 // first live in the worker tree, which builds the worker-directed clients
@@ -80,6 +82,8 @@ use smg_worker::{
     registry::WorkerId,
 };
 
+#[cfg(feature = "gateway-api")]
+use crate::gateway_api::runtime::{GatewayApiRuntime, InferencePoolIntegration};
 use crate::{
     admin::{
         json::AdminJson,
@@ -90,8 +94,7 @@ use crate::{
         available_cpus, bind_socket_addr, dp_aware_deprecation_warning,
         dp_minimum_tokens_scheduler_scope_warning, redacted,
         runtime_worker_threads_oversubscription, unused_credentials_warnings,
-        validate_mesh_listener_port, validation::ConfigValidator, ConfigError, ParserChoice,
-        RouterConfig,
+        validate_mesh_listener_port, validation::ConfigValidator, ConfigError, RouterConfig,
     },
     endpoints::{
         conversations, messages::MessagesHeaders, models, parse, responses as response_handlers,
@@ -111,10 +114,10 @@ use crate::{
         runtime_metrics,
     },
     routers::{
-        common::{realtime::ws::RealtimeQueryParams, worker_selection::WorkerSelector},
+        common::{placement, realtime::ws::RealtimeQueryParams, worker_selection::WorkerSelector},
         error as route_error,
         gateway::Gateway,
-        grpc::{common::responses::spawn_unstored_sweeper, regular::symphony::telemetry},
+        grpc::common::responses::spawn_unstored_sweeper,
         http::router::StreamBodyState,
         RouterTrait,
     },
@@ -152,18 +155,12 @@ pub struct AppState {
     pub secrets: Option<Arc<SecretReloader>>,
 }
 
-async fn parse_function_call(
-    State(state): State<Arc<AppState>>,
-    AdminJson(req): AdminJson<ParseFunctionCallRequest>,
-) -> Response {
-    parse::parse_function_call(&state.context, &req).await
+async fn parse_function_call(AdminJson(req): AdminJson<ParseFunctionCallRequest>) -> Response {
+    parse::parse_function_call(&req)
 }
 
-async fn parse_reasoning(
-    State(state): State<Arc<AppState>>,
-    AdminJson(req): AdminJson<SeparateReasoningRequest>,
-) -> Response {
-    parse::parse_reasoning(&state.context, &req).await
+async fn parse_reasoning(AdminJson(req): AdminJson<SeparateReasoningRequest>) -> Response {
+    parse::parse_reasoning(&req)
 }
 
 /// An unknown URL: a JSON envelope, never an empty body.
@@ -258,13 +255,11 @@ fn generate(
     // argument and its binding both in the future axum boxes for every call.
     let model = body.model.clone();
     async move {
-        cancel
-            .guard(
-                state
-                    .router
-                    .route_generate(Some(&headers), &tenant_meta, body, &model),
-            )
-            .await
+        let route = state
+            .router
+            .route_generate(Some(&headers), &tenant_meta, body, &model);
+        let watched = placement::watched(&state.context.policy_registry, route);
+        cancel.guard(watched).await
     }
 }
 
@@ -282,13 +277,11 @@ fn v1_chat_completions(
     // binding in the future axum boxes for every call.
     let body = Arc::new(body);
     async move {
-        cancel
-            .guard(
-                state
-                    .router
-                    .route_chat(Some(&headers), &tenant_meta, body, &model),
-            )
-            .await
+        let route = state
+            .router
+            .route_chat(Some(&headers), &tenant_meta, body, &model);
+        let watched = placement::watched(&state.context.policy_registry, route);
+        cancel.guard(watched).await
     }
 }
 
@@ -302,13 +295,11 @@ fn v1_completions(
     // A plain fn, not an async fn, as in generate.
     let model = body.model.clone();
     async move {
-        cancel
-            .guard(
-                state
-                    .router
-                    .route_completion(Some(&headers), &tenant_meta, body, &model),
-            )
-            .await
+        let route = state
+            .router
+            .route_completion(Some(&headers), &tenant_meta, body, &model);
+        let watched = placement::watched(&state.context.policy_registry, route);
+        cancel.guard(watched).await
     }
 }
 
@@ -327,13 +318,11 @@ async fn rerank(
     ValidatedJson(body): ValidatedJson<RerankRequest>,
 ) -> Response {
     let model = body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_rerank(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    let route = state
+        .router
+        .route_rerank(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 /// The OpenAI-compatible rerank route: `V1RerankReqInput` (`query`,
@@ -349,13 +338,11 @@ async fn v1_rerank(
 ) -> Response {
     let rerank_body: RerankRequest = body.into();
     let model = rerank_body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_rerank(Some(&headers), &tenant_meta, rerank_body, &model),
-        )
-        .await
+    let route = state
+        .router
+        .route_rerank(Some(&headers), &tenant_meta, rerank_body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 fn v1_responses(
@@ -399,13 +386,11 @@ fn v1_responses(
             });
             return cancel.guard(prewarm).await;
         }
-        cancel
-            .guard(
-                state
-                    .router
-                    .route_responses(Some(&headers), &tenant_meta, body, &model),
-            )
-            .await
+        let route = state
+            .router
+            .route_responses(Some(&headers), &tenant_meta, body, &model);
+        let watched = placement::watched(&state.context.policy_registry, route);
+        cancel.guard(watched).await
     }
 }
 
@@ -419,14 +404,14 @@ fn v1_interactions(
     // A plain fn, not an async fn, as in generate.
     let model_id = body.model.clone().or_else(|| body.agent.clone());
     async move {
-        cancel
-            .guard(state.router.route_interactions(
-                Some(&headers),
-                &tenant_meta,
-                body,
-                model_id.as_deref(),
-            ))
-            .await
+        let route = state.router.route_interactions(
+            Some(&headers),
+            &tenant_meta,
+            body,
+            model_id.as_deref(),
+        );
+        let watched = placement::watched(&state.context.policy_registry, route);
+        cancel.guard(watched).await
     }
 }
 
@@ -438,13 +423,11 @@ async fn v1_decisions(
     ValidatedJson(body): ValidatedJson<DecisionsRequest>,
 ) -> Response {
     let model = body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_decisions(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    let route = state
+        .router
+        .route_decisions(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 async fn v1_systemone(
@@ -455,13 +438,11 @@ async fn v1_systemone(
     ValidatedJson(body): ValidatedJson<SystemOneRequest>,
 ) -> Response {
     let model = body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_systemone(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    let route = state
+        .router
+        .route_systemone(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 async fn v1_embeddings(
@@ -472,13 +453,11 @@ async fn v1_embeddings(
     ValidatedJson(body): ValidatedJson<EmbeddingRequest>,
 ) -> Response {
     let model = body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_embeddings(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    let route = state
+        .router
+        .route_embeddings(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 /// The Messages route: its typed headers ([`MessagesHeaders`]) are read
@@ -500,13 +479,11 @@ async fn v1_messages(
     // As for chat: the router layers below move this pointer, not the
     // parsed request.
     let body = Arc::new(body);
-    cancel
-        .guard(
-            state
-                .router
-                .route_messages(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    let route = state
+        .router
+        .route_messages(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 /// The count-tokens route reads the typed headers for the version refusal
@@ -520,13 +497,12 @@ async fn v1_messages_count_tokens(
     ValidatedJson(body): ValidatedJson<CountMessageTokensRequest>,
 ) -> Response {
     let model = body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_messages_count_tokens(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    let route =
+        state
+            .router
+            .route_messages_count_tokens(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 async fn v1_classify(
@@ -537,13 +513,11 @@ async fn v1_classify(
     ValidatedJson(body): ValidatedJson<ClassifyRequest>,
 ) -> Response {
     let model = body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_classify(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    let route = state
+        .router
+        .route_classify(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 async fn v1_audio_transcriptions(
@@ -553,15 +527,15 @@ async fn v1_audio_transcriptions(
     cancel: middleware::scheduler::PreemptionGuard,
     AudioTranscriptionMultipart { request, audio }: AudioTranscriptionMultipart,
 ) -> Response {
-    cancel
-        .guard(state.router.route_audio_transcriptions(
-            Some(&headers),
-            &tenant_meta,
-            &request,
-            audio,
-            &request.model,
-        ))
-        .await
+    let route = state.router.route_audio_transcriptions(
+        Some(&headers),
+        &tenant_meta,
+        &request,
+        audio,
+        &request.model,
+    );
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 // The stored-state routes act for the caller's tenant (`storage_tenant` of
@@ -1652,6 +1626,9 @@ pub fn build_apps(
     // WebSocket and WebRTC routes: auth + admission but no WASM middleware.
     // The hooks filter HTTP requests and responses; a realtime session is
     // upgraded away from HTTP and its frames are not run through modules.
+    // The WebRTC set-up reads its whole body, so it reads it under the body
+    // clocks of the other data routes; the WebSocket upgrade reads no body
+    // and arms no clock.
     let realtime_routes = Router::new()
         .route("/v1/realtime", get(v1_realtime_ws))
         .route("/v1/realtime/calls", post(v1_realtime_webrtc))
@@ -1660,7 +1637,11 @@ pub fn build_apps(
                 .layer(InertLayer(serving_auth_layer.clone()))
                 .layer(tenant_resolution_state.clone().layer())
                 .layer(InertLayer(priority_admission.clone()))
-                .layer(InertLayer(legacy_limit.clone())),
+                .layer(InertLayer(legacy_limit.clone()))
+                .layer(
+                    middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
+                        .layer(),
+                ),
         );
     let realtime_routes = if websocket_enabled {
         let max_payload_bytes = max_payload_size.min(responses_ws::MAX_PAYLOAD_BYTES);
@@ -1981,9 +1962,7 @@ fn pushed_request_id_layer(
 /// routes ran outside all of them: no log line, no metric (the metrics layer
 /// already labels them `other`), no `x-request-id`, no CORS headers.
 ///
-/// `debug_headers` keeps the debug headers on the responses (the routed
-/// worker's and the parser's, `--debug-headers`); without it they leave no
-/// response.
+/// `debug_headers` exposes the routed worker ID on responses.
 fn attach_edge_layers<S>(
     app: Router<S>,
     max_payload_size: usize,
@@ -2002,7 +1981,7 @@ where
         // once per layer call and a request clones the boxed stack at every
         // level, so one call costs one level where seven cost seven (and
         // their clones). Outermost first: the request id; the HTTP metrics;
-        // the debug headers (the routed worker, the parser), removed unless
+        // the routed worker ID, removed unless
         // `debug_headers` (outside the access log, which reads the worker
         // first); the access log; the trace
         // context on the response; the Messages
@@ -2655,12 +2634,19 @@ async fn build_app_context(
 /// What `--check-policy-spec` asks: the policy spec of `config` checked as
 /// a start checks it first ([`AppContextBuilder::spec_checked`]), over the
 /// table of policy stages the host added. Nothing is built or started, and
-/// a refusal reads as a start's own.
+/// a refusal reads as a start's own. A spec that passes is warned of as a
+/// start's engine warns of the spec it takes: the check starts no engine
+/// to say so.
 pub(crate) fn policy_spec_checked(
     config: &ServerConfig,
     extensions: Extensions,
 ) -> Result<(), String> {
-    AppContextBuilder::spec_checked(&config.router_config, extensions.policy_stages).map(drop)
+    let (policy, _) =
+        AppContextBuilder::spec_checked(&config.router_config, extensions.policy_stages)?;
+    if let Some((_, spec)) = &policy {
+        smg_grand_central::engine::InProcess::warn_of_start(spec);
+    }
+    Ok(())
 }
 
 /// What the start line says places this process's requests: the policy
@@ -2910,11 +2896,6 @@ pub async fn startup_with(
             warn!("Histogram families stay with the exporter: one registered there first");
         }
         metrics::init_startup_series();
-        // Under Symphony the series of a request no table reads exist at zero
-        // from the start; a table's own follow its model's first registration.
-        if config.router_config.parser == ParserChoice::Symphony {
-            telemetry::init_startup_series();
-        }
         handle
     });
 
@@ -3229,6 +3210,36 @@ pub async fn startup_with(
     // One bind-host rule for every listener: IPv6 with or without brackets.
     let addr = bind_socket_addr(&config.router_config.host, config.router_config.port)
         .map_err(|e| format!("Invalid address: {e}"))?;
+    let budget = ShutdownBudget::from_grace_secs(
+        config.shutdown_grace_period_secs,
+        config.shutdown_settle_secs,
+    );
+    let drain_timeout = budget.drain;
+    // The Gateway API runtime starts before the mesh server prepares so a
+    // failed start (no Kubernetes client, bad Lease config) never leaves a
+    // member that joined the mesh. Its listeners bind asynchronously, and
+    // `InferencePool` backends route through the allow-listed data-plane view
+    // while `InferencePool` Pod discovery reconciles pool-scoped workers.
+    #[cfg(feature = "gateway-api")]
+    let (gateway_api_shutdown, gateway_api_runtime) = GatewayApiRuntime::start_if_enabled(
+        &config.router_config,
+        addr.ip(),
+        drain_timeout,
+        [
+            config.prometheus_config.as_ref().map(|p| p.port),
+            config
+                .mesh_server_config
+                .as_ref()
+                .map(|m| m.bind_addr.port()),
+        ]
+        .into_iter()
+        .flatten(),
+        Some(InferencePoolIntegration {
+            data: apps.data.clone(),
+            host: (!under_controller).then(|| Arc::clone(&app_context) as Arc<dyn DiscoveryHost>),
+        }),
+    )
+    .await?;
     // The mesh listener binds and the mesh server prepares now, eagerly,
     // before the admin and HTTP listeners bind (see `prepare_mesh_server`).
     let mesh_server = prepare_mesh_server(mesh_server, config.mesh_server_config.as_ref()).await?;
@@ -3263,11 +3274,6 @@ pub async fn startup_with(
     let inflight_tracker = app_context.inflight_tracker.clone();
     // The gateway's own engine, whose admission step the shutdown closes.
     let engine = app_context.policy_registry.engine();
-    let budget = ShutdownBudget::from_grace_secs(
-        config.shutdown_grace_period_secs,
-        config.shutdown_settle_secs,
-    );
-    let drain_timeout = budget.drain;
     // A listener's failure leaves the mesh too (see `serve_until_drained`).
     let failure_mesh = mesh_handler.clone();
     #[expect(
@@ -3302,6 +3308,10 @@ pub async fn startup_with(
             |drain_timeout| {
                 handle_clone.graceful_shutdown(Some(drain_timeout));
                 admin_handle_clone.graceful_shutdown(Some(drain_timeout));
+                #[cfg(feature = "gateway-api")]
+                if let Some(token) = &gateway_api_shutdown {
+                    token.cancel();
+                }
             },
         )
         .await
@@ -3345,6 +3355,11 @@ pub async fn startup_with(
     leave_the_controller(&app_context).await;
 
     drop(discovery_tasks);
+
+    #[cfg(feature = "gateway-api")]
+    if let Some(runtime) = gateway_api_runtime {
+        runtime.shutdown().await;
+    }
 
     // This triggers background task cancellation, waits for tools, and denies approvals
     if let Some(orchestrator) = app_context.mcp_orchestrator.get() {
@@ -4675,14 +4690,10 @@ mod tests {
         }
     }
 
-    /// The headers a router describes its serving by (the worker's address,
-    /// the parser that read the answer) leave the gateway only under
-    /// `--debug-headers`; the edge removes them otherwise, whatever route set
-    /// them. A client's `X-SMG-Parser` request header still reaches the route.
+    /// Even a proxied parser identity is stripped. The routed worker ID follows the debug flag.
     #[tokio::test]
     async fn the_debug_headers_leave_only_under_debug_headers() {
-        use axum::{body::Body, http::HeaderMap, response::IntoResponse};
-        use http_body_util::BodyExt;
+        use axum::{body::Body, response::IntoResponse};
         use tower::ServiceExt;
 
         const WORKER: &str = "grpc://10.0.0.7:8080@3";
@@ -4690,15 +4701,13 @@ mod tests {
             let app = attach_edge_layers(
                 Router::new().route(
                     "/v1/chat/completions",
-                    post(|headers: HeaderMap| async move {
-                        // The route answers with the parser the request asked for.
-                        let asked = headers["x-smg-parser"].to_str().unwrap().to_owned();
+                    post(|| async {
                         (
                             [
-                                ("x-smg-routed-worker-id", WORKER.to_owned()),
-                                ("x-smg-parser", "symphony".to_owned()),
+                                ("x-smg-routed-worker-id", WORKER),
+                                ("x-smg-parser", "upstream"),
                             ],
-                            asked,
+                            "ok",
                         )
                             .into_response()
                     }),
@@ -4715,7 +4724,6 @@ mod tests {
                     http::Request::builder()
                         .method("POST")
                         .uri("/v1/chat/completions")
-                        .header("x-smg-parser", "legacy")
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -4733,13 +4741,7 @@ mod tests {
                 debug_headers.then(|| WORKER.to_owned()),
                 "debug_headers {debug_headers}"
             );
-            assert_eq!(
-                header("x-smg-parser"),
-                debug_headers.then(|| "symphony".to_owned()),
-                "debug_headers {debug_headers}"
-            );
-            let body = response.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(body, "legacy", "the request header reached the route");
+            assert!(header("x-smg-parser").is_none());
         }
     }
 

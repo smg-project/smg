@@ -104,6 +104,14 @@ A supplied spec's record carries none.
   `PlaceRequest::refusal_amount` reads that cell beside the call's typed refusal, `Refusal::Limit`.
   The call writes the cell at a limit's refusal alone, and nothing clears it.
 
+- A rate limit under `count-only` with no room for a request names its amount too ([count-only](rate-limit.md#count-only-and-what-an-operator-sees)), in a cell of its own: `PlaceRequest::would_refuse_kept`.
+  The request goes on, and the call clears no cell: lend one that holds none.
+  Under a controller the answer's amount is written in the same cell.
+
+- A host that asks a request once more inside its own call, behind a shed the placing call answered it, hands that shed to `InProcess::take_back`.
+  The shed's count is taken back, so the host's call counts its answer once.
+  Any other miss takes nothing back.
+
 - The engine catches a stage's panic in a decision and counts it (`DecisionEngine::faults`).
   A panic in the live decision answers `DecisionRefused::Faulted`, and a shadow's costs its request nothing.
 
@@ -128,8 +136,13 @@ A supplied spec's record carries none.
 - A pair's first pick states the same of its prefill, which its first target names, from the prefills' column.
   It states nothing of its decode.
 
-- Nothing is stated for a pair's decode decided again, nor for an encode request's pair.
-  An encode request that names a worker and is answered as a pair states what a pair does.
+- An encode request's pick states what a pair's does, of its prefill.
+  It does so with an item or with none, in every band, at a first ask and at a retry.
+
+- Nothing is stated for a pair's decode decided again.
+
+- Under a load limit that reads `sent.uncached_tokens`, an admission sizes an encode request of a held band by its prefills' column.
+  It sizes a pair the same way.
 
 - Nothing is stated for a pick the sessions rule keeps from the profile, nor under a profile that reads no affinity.
 
@@ -160,6 +173,15 @@ A supplied spec's record carries none.
 
 - A side of a pair is decided inside the token tree its host lends for the side's phase (`CacheIndexes::token_tree`).
   Its column holds the match in whole blocks, a tree a side.
+
+- A single request whose profile reads sent prefixes and is handed a whole column is decided inside the token tree lent for its place.
+  Its column holds the match in whole blocks, and its pick states its worker's entry of that column (`OverlapSource::Predictor`).
+
+- That road is for a request its host hands with no list of block hashes.
+  A request handed with its list is read by that list, in the engine's own record.
+
+- A host hands its list for every request of a place or for none.
+  Requests on the two roads do not see each other's sends.
 
 - A pair's pick states what its prefill holds in blocks, as under a host that lends no tree.
 
@@ -266,6 +288,20 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 - Where its dispatch counts among sends, every tally of sends in force counts it once, kept or built new.
   A dispatch told while an apply is under way can miss a tally that apply builds new.
 
+**A spec file that a host watches.**
+
+- A host that started from a spec file can watch that file: `document::operator::SpecFileWatch::start`, under the features `operator` and `in-process`.
+
+- The watch is the one a controller keeps of its own file.
+  It looks at the file each second, and reads a file that moved once the file stood still for one look.
+
+- Each such file is numbered the engine's next and handed to the host's own check, the one its start runs.
+  A document that the check takes goes to the host's `put`, which calls `InProcess::apply`.
+
+- A file that is not put in force is one warning and one count under `smg_policy_spec_apply_total{result="rejected"}`, and the spec in force stays.
+
+- The watch ends where its value is dropped.
+
 ## Worker objects
 
 A host built with `worker-host` can keep a worker object for each membership row.
@@ -282,7 +318,9 @@ A host whose `Watcher` opened on a link keeps none for a row that names another 
   A client certificate in them is presented to every such worker.
 
 - A gRPC worker's object and one of the host-local wire take no client from them.
-  The stock controller hands none: its discovery's workers take its found clients, and a worker a `RegisterWorker` call registered keeps the worker crate's own.
+
+- The stock controller hands its own, built with no client certificate and no private CA: a worker a `RegisterWorker` call registered takes its client from them.
+  Its discovery's workers take its found clients where its start gave a client identity or a CA, and its own else.
 
 - A host with breaker settings of its own hands the holder those settings with `Objects::with_circuit_breaker`.
   Each object is then built with them, and one laid in a standing object's place keeps that object's breaker.
@@ -344,6 +382,7 @@ The last column names the crate's own features that a feature turns on directly.
 
 - The stock controller hands its holder a gRPC connector (`Objects::with_connector`), which makes each object's engine connection.
   Without one, an object of a gRPC or a host-local worker refuses its connect.
+  A controller of your own can hand another ([Dial workers with a client of your own](service.md#dial-workers-with-a-client-of-your-own)).
 
 - The cache feed has two parts.
   `worker_host::KvAdapter` writes a worker's cache events to the index, and `worker_host::KvHost` gives each event subscription its row.
@@ -556,7 +595,7 @@ A request placed later than that finds its ticket ended: it is judged as a new o
 A request whose admission a later spec renamed or replaced passes at its turn with nothing booked.
 
 A ticket whose turn is never asked ends five seconds behind its turn or, with no turn, behind its longest wait.
-Until then a waiting ticket counts toward `queue_size`, and a turned one keeps the part its turn booked: `InProcess::give_up` is the host's word for it.
+Until then a waiting ticket counts toward the scheduler's cap, and a turned one keeps the part its turn booked: `InProcess::give_up` is the host's word for it.
 
 Under a controller the same word promises the same four steps.
 `Asked::place` answers `Unplaced::Held` with the ticket the controller queued the request under, and the asked call places the request again.
@@ -577,7 +616,7 @@ The first ask of a band that the host's own spec holds under `enforce` is kept b
 Its frame states its band's longest wait, and the call still returns at the host's wait, with the host's own ticket.
 That ticket's turn comes at once: its ask waits for the kept frame's answer, or sends a new frame where none is out.
 So the controller's limits charge such a request once, and a request that leaves gives a later answer back.
-The link's credit and the admission's `queue_size` bound the asks that tickets keep.
+The link's credit and the scheduler's cap bound the asks that tickets keep.
 
 Where the link had no credit, an ask on the host's own ticket is not sent, and the ticket's next wait ends as soon as the link has room.
 That wait ends one second on at the latest.
@@ -853,6 +892,7 @@ The lists below take the rows in that order.
 - Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column or reads an accounting time.
 
 - Under the kind `tree` the stock controller's engine can decide a single request in the controller's own token tree, while the model's KV tables hold no block.
+  A request hashed by its text is decided there while they hold one too: no table speaks of text.
 
 - A frame names its entry in that tree by its block hashes, behind one page of its cache partition.
   One hashed by its text names its windows the same way, and its match is stated in bytes.

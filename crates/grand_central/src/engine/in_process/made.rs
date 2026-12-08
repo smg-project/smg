@@ -42,6 +42,7 @@ use crate::{
         prefix_hash::HeadRule,
     },
     store::GatewayId,
+    tracking::KeyRead,
 };
 
 /// One request as the engine makes it of what its caller stated: the one
@@ -136,7 +137,9 @@ pub(super) struct Made<'r, 'a> {
     pub(super) panicked: OnceCell<Box<dyn Any + Send>>,
     /// What a decision was answered on the targets it asked
     /// ([`RequestMaker::sends_to`]): the call's pick takes these answers,
-    /// and reads none of those targets again.
+    /// and reads none of those targets again. A noted pick's place stands
+    /// here too, on the pick's own read of its worker
+    /// ([`Self::pick_read`]).
     pub(super) sent: Cell<Sent>,
     /// The same on the decodes of a pair's targets, by their places in the
     /// decode list: `sent` holds the prefills' then.
@@ -170,6 +173,16 @@ pub(super) struct Made<'r, 'a> {
     /// False for every other request, and under a document whose making
     /// leaves no list out.
     pub(super) side_trees: bool,
+    /// The kind of source the last making derived the routing value from,
+    /// in the clear or not: none where it derived none. None too under a
+    /// document no sessions rule of which can override a picker
+    /// ([`Engine::a_rule_overrides`](crate::engine::Engine::a_rule_overrides)):
+    /// no placement under it states a word. The walk that makes the
+    /// request's placement reads it there: a pair's and an encode
+    /// request's to judge their sides (`place::states_key_read`), and a
+    /// single request's to tell its guard the kind as it is
+    /// ([`DecisionGuard::tell_key_from`](crate::tracking::DecisionGuard)).
+    pub(super) key_from: Cell<KeyRead>,
     /// The number a pair's request names its decode by, where the decision
     /// counts it behind the prefill it picks ([`Call::named_decode`]): the
     /// request made states it ([`Constraints::target_worker`]). `None` for
@@ -181,7 +194,9 @@ pub(super) struct Made<'r, 'a> {
 /// asked which of them a prompt is stored for, in a lent tree, in a lent
 /// placement map or in the record of sent prefixes: each place asked, and
 /// whether the call sends to it. A pick's targets are asked best first up
-/// to the first one the call sends to, so a pick's targets fit.
+/// to the first one the call sends to, so a pick's targets fit. The place
+/// of a pick noted with its lease is kept the same way, by the pick's own
+/// read of its worker ([`Made::pick_read`]).
 #[derive(Clone, Copy)]
 pub(super) struct Sent {
     /// The places asked, in the order asked.
@@ -301,6 +316,7 @@ impl<'r, 'a> Made<'r, 'a> {
             held_first: 0,
             sized: false,
             side_trees: false,
+            key_from: Cell::new(KeyRead::NONE),
             named_decode: None,
         }
     }
@@ -366,6 +382,24 @@ impl<'r, 'a> Made<'r, 'a> {
             return None;
         }
         plain_of(self.request, self.missed, None).map(|plain| (plain, places))
+    }
+
+    /// Keeps the answer of a noted pick's one read of its worker
+    /// ([`super::single::noted`]): the pick read the worker at `place`
+    /// eligible, so the call's walk sends to it and reads it no second
+    /// time ([`Sent`]). A pick that holds no lease is handed on that one
+    /// read too.
+    ///
+    /// A request that states a route's rule keeps nothing: its rule is
+    /// asked at the walk, of a worker that is ready. Every request the
+    /// rotation held to its rule's workers states one ([`Self::held`]),
+    /// and its pick over a list at rest reads no worker.
+    pub(super) fn pick_read(&self, place: u32) {
+        if self.request.admits.is_none() {
+            let mut sent = self.sent.get();
+            sent.keep(place, true);
+            self.sent.set(sent);
+        }
     }
 
     /// The bare facts of the plain request `plain` was read of, under
@@ -449,7 +483,10 @@ impl<'r, 'a> Made<'r, 'a> {
     /// Whether the host lends one is not asked here. That lookup reads the
     /// list by an index of cache events and by the record of sent prefixes,
     /// and reads none of it for a request it decides inside a lent tree's
-    /// match or a lent placement map. A request its caller's ring places
+    /// match or a lent placement map. A decision that is handed its
+    /// column whole is decided inside a lent tree only for a request that
+    /// carries no list, as this rule makes it: one that carries its list
+    /// reads the record by it. A request its caller's ring places
     /// is made with no block hashed too, where no stage reads the list
     /// ([`Self::keyed_by_no_block`]): one over one list, and a pair on
     /// both its sides. Every other request is hashed at its making. Under
@@ -600,14 +637,30 @@ impl<'r, 'a> Made<'r, 'a> {
     /// too, the call's one ([`Self::estimated`]): the making states the
     /// same numbers.
     pub(super) fn matched(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
-        let mut facts = RequestFacts {
-            headers: self.shown_unkeyed(spec),
-            ..matched_of(self.request)
-        };
+        let mut facts = self.matched_whole(spec);
         if spec.engine().matches_by_estimate() {
             self.estimated(spec, &mut facts);
         }
         facts
+    }
+
+    /// [`Self::matched`] with no estimate stated: the request's whole
+    /// prompt counts as uncached, and no list is asked.
+    fn matched_whole(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
+        RequestFacts {
+            headers: self.shown_unkeyed(spec),
+            ..matched_of(self.request)
+        }
+    }
+
+    /// The place of the binding that the request's whole prompt finds
+    /// under `spec` ([`Self::matched_whole`]): the binding whose key
+    /// answers the number a request names its worker by
+    /// (`place::target::number`). That number is read ahead of the call's
+    /// one estimate, so its lookup takes none.
+    pub(super) fn taker_whole(&self, spec: &AppliedSpec) -> Option<u32> {
+        let whole = self.matched_whole(spec);
+        spec.engine().binding_position_of(&whole, whole.phase)
     }
 
     /// The call's one value of the prompt's block hashes, out of its cell:
@@ -711,6 +764,13 @@ impl<'r, 'a> Made<'r, 'a> {
     /// own prefill has moved the record since. So the decode's decision
     /// finds the binding that the pair's first decision found.
     ///
+    /// A request that carries a number under its binding's target source
+    /// is asked no list either ([`Self::carries_number`]): it states the
+    /// count zero. That number was read off the key of the binding that
+    /// the request's whole prompt finds, ahead of any estimate. So every
+    /// statement of its call is matched by its whole prompt, and the
+    /// binding that decides it is the one its number was read under.
+    ///
     /// The lookup is dated here, on the engine's clock: the list's table
     /// stands by that instant, as it does by a decision's.
     ///
@@ -737,6 +797,8 @@ impl<'r, 'a> Made<'r, 'a> {
             WorkerLists::Encode(lists) => Some(lists.pair.prefill),
             WorkerLists::None => None,
         };
+        // A request that carries its binding's number is asked no list.
+        let lent = lent.filter(|_| !(spec.names_target() && self.carries_number(spec)));
         let members = lent.and_then(|lent| self.engine.members_under(spec, lent));
         let held = members.map_or(0, |members| {
             let clock = self.engine.clock();
@@ -766,6 +828,21 @@ impl<'r, 'a> Made<'r, 'a> {
         let ticket = self.request.ticket?;
         let (own, model) = (GatewayId::LOCAL, self.request.model);
         self.engine.tickets.held_blocks(ticket.id, own, model)
+    }
+
+    /// Whether the request carries a number under the target source of
+    /// the binding that takes it under `spec`, a document a binding of
+    /// which matches by the estimate: the one binding that answers for its
+    /// model, or the one that its whole prompt finds
+    /// ([`Self::taker_whole`]). It is the lookup of the request's number
+    /// (`place::target::number`), asked where the estimate would be taken:
+    /// a request that carries one takes none.
+    fn carries_number(&self, spec: &AppliedSpec) -> bool {
+        let (bindings, request) = (spec.engine(), self.request);
+        let found = bindings.binding_position(request.model, request.phase());
+        let at = found.or_else(|| self.taker_whole(spec));
+        let sources = at.and_then(|at| spec.key_sources_at(at));
+        sources.is_some_and(|sources| sources.target_by(&ByKeptName::of(request)).is_some())
     }
 
     /// The headers of `spec`'s view that the request carries, each read

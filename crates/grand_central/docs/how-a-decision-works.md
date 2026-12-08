@@ -44,11 +44,11 @@ A request over an enforced limit is refused at once, with a retry hint.
 
 A hold queues low-priority requests while the workers are too busy.
 The admission's `load_limits` measure how busy they are.
-Each request has a *priority band*, a number for how urgent it is, and the admission lists the bands that may wait: by default, the bands below 0.
-A request that states no priority is in band 0, so by default it is never held.
+Each request has a *priority band*, a number for how urgent it is, and the admission's queues list the bands that may wait.
+A request that states no priority is in band 0: it is held only where a queue takes that band.
 A held request waits for its turn, then goes on to step 4 like any other.
 
-The hold acts only when the admission is on and its mode is `enforce`; in `count-only` mode it only counts.
+The hold acts only where a binding names the admission and its scheduler's mode is `enforce`; in `count-only` mode it only counts.
 A gateway holds requests only with its priority scheduler (`--priority-scheduler-enabled`) off, and with it on the gateway refuses `enforce`.
 Under a standalone Grand Central service, which other pages call the *controller*, the service keeps the queue.
 The request waits at its gateway, and the gateway asks the service again at the request's turn.
@@ -129,10 +129,12 @@ The gateway's answers:
 - Where every usable worker is overloaded and the binding sets `overload.shed_when_all_vetoed: true`, the answer is the overload refusal: 503 `worker_overload_protection_shed`, with `Retry-After`.
   With that setting on every binding, a request whose chosen worker became overloaded before the gateway sent it gets the same answer.
 - A pair over gRPC gets the overload refusal too, whatever the binding sets, when its decode worker frees no room for the request in time.
-- A full hold answers 429 `policy_hold_full`, as does a band at its own cap under `bands`, and a wait that ran out answers 429 `policy_hold_timeout`.
+- A full hold answers 429 `policy_hold_full`, as does a queue at its own `size`, and a wait that ran out answers 429 `policy_hold_timeout`.
   Both carry `Retry-After`.
+- A placed request that a queue with `can_preempt` puts out ahead of its answer's head answers 503 `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
+  An answer put out behind its 200 head ends there with no data frame: a stream ends with no event, and no header marks it.
 - A request over a rate limit answers 429 `policy_rate_limit_exceeded`, with `Retry-After`.
-  A request that asks more than a whole budget gets no `Retry-After`: no retry helps it.
+  A request that asks more than its limit states gets no `Retry-After`: no retry helps it.
 - A request that names a profile its binding cannot take answers 400 `unknown_policy_profile`.
 - A request that no binding takes answers 501 `no_policy_plan_for_model`.
 - At shutdown, every held request answers 503 `server_shutting_down`.
@@ -145,7 +147,7 @@ Some names a refusal can carry:
 | `binding-labels` | No worker carries the labels the binding asks for. |
 | `target-worker` | The request named a worker by number, and that worker cannot take it. |
 | `profile-override` | The request named a profile that its binding cannot take. |
-| `admission` | The admission's hold is full, or the request's band is at its own cap under `bands`. |
+| `admission` | The admission's hold is full, or the request's queue is at its own `size`. |
 | `admission-limit` | The request is over a rate limit. |
 
 When the profile itself removes every worker, the refusal as a rule names the filter that removed the last one.
@@ -191,10 +193,10 @@ The gateway holds it on a ticket of its own: it waits for an answer that is stil
 | weight | How much one scorer counts against the others; 1 by default. |
 | pick | The chosen worker, plus up to three alternates, best first. |
 | refusal (shed) | The answer when no worker is chosen; it names a reason. |
-| hold | A queue in which low-priority requests wait while workers are busy. |
+| hold | An admission's queues, in which low-priority requests wait while workers are busy. |
 | ticket | A held request's place in the queue. |
 | turn | The moment a held request may go on to its profile. |
-| priority band | A request's priority: 200, 100, 0 or -100; 0 when the request states none. |
+| priority band | A request's priority: 200, 100, 0 or -100; 0 when the request states none. A tenant's `max_priority` can cut it to a lower number. |
 | admission | A named block of the spec that holds rate limits, a hold, or both. |
 | `load_limits` | An admission's load limits: each compares how busy one model's workers on one side of a plan are with their capacity, which the spec states or each worker reports. |
 | `rate_limits` | An admission's rate limits: budgets of requests or tokens a minute. |

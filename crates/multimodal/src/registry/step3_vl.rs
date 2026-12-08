@@ -40,8 +40,9 @@ const PATCH_NEWLINE: &str = "<patch_newline>";
 /// result.
 const MAX_IMAGES_PER_REQUEST: usize = 8;
 
-/// The Step3-VL image spec (`model_type` `step3_vl`, and `step5_vl`, which
-/// the serving engine runs through the same processor and layout).
+/// The Step3-VL image spec (`model_type` `step3_vl`, and `step5_vl` and
+/// `step3p7`, which the serving engine runs through the same processor and
+/// layout).
 pub(super) struct Step3VLVisionSpec;
 
 impl Step3VLVisionSpec {
@@ -126,7 +127,10 @@ impl ModelProcessorSpec for Step3VLVisionSpec {
     }
 
     fn matches(&self, metadata: &ModelMetadata) -> bool {
-        matches!(metadata.config_model_type(), Some("step3_vl" | "step5_vl"))
+        matches!(
+            metadata.config_model_type(),
+            Some("step3_vl" | "step5_vl" | "step3p7")
+        )
     }
 
     fn hooks(&self, modality: Modality) -> Option<ModalityHooks> {
@@ -163,10 +167,15 @@ impl ModelProcessorSpec for Step3VLVisionSpec {
         }
     }
 
-    // `step5_vl` shares the processor, but its engines' rule at the
-    // boundary is not known: it reads as its configs stand.
+    // `step3p7` takes the `step3_vl` processor itself in the serving engine,
+    // so it reads the same rule. `step5_vl` shares the processor, but its
+    // engines' rule at the boundary is not known: it reads as its configs
+    // stand.
     fn reads_inclusive_window_selector(&self, model_config: &Value) -> bool {
-        model_config.get("model_type").and_then(Value::as_str) == Some("step3_vl")
+        matches!(
+            model_config.get("model_type").and_then(Value::as_str),
+            Some("step3_vl" | "step3p7")
+        )
     }
 
     fn placeholder_token(&self, _metadata: &ModelMetadata) -> RegistryResult<String> {
@@ -289,13 +298,16 @@ mod tests {
         out
     }
 
-    /// Both model types of the family resolve to the spec by `model_type`
-    /// alone; the id is an opaque path.
+    /// Every model type of the family resolves to the spec by `model_type`
+    /// alone (the id is an opaque path) and reads the boundary rule of its
+    /// engine: `step3p7` the inclusive one of `step3_vl`, whose processor it
+    /// takes; `step5_vl` its configs as they stand.
     #[test]
-    fn the_registry_resolves_both_model_types() {
+    fn the_registry_resolves_every_model_type_of_the_family() {
         let tokenizer = tokenizer();
         let registry = ModelRegistry::new();
-        for model_type in ["step3_vl", "step5_vl"] {
+        for (model_type, inclusive) in [("step3_vl", true), ("step5_vl", false), ("step3p7", true)]
+        {
             let config = config(model_type);
             let spec = registry
                 .lookup(&metadata(&tokenizer, &config))
@@ -305,6 +317,11 @@ mod tests {
                 spec.vision_processor(&config, &PreProcessorConfig::default(), Modality::Image)
                     .map(|processor| processor.model_name()),
                 Ok("step3_vl")
+            );
+            assert_eq!(
+                spec.reads_inclusive_window_selector(&config),
+                inclusive,
+                "{model_type}"
             );
         }
         let other = json!({"model_type": "step3_text"});

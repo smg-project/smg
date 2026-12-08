@@ -41,6 +41,8 @@ use openai_protocol::{
 };
 use reqwest::multipart::{Form, Part};
 use smg_external_router::worker::ExternalWorker;
+#[cfg(feature = "gateway-api")]
+use smg_worker::connection::http_client::WorkerHttpClientCache;
 use smg_worker::{
     identity::{
         basic::{BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
@@ -125,6 +127,10 @@ use crate::{
             tenant_rate_limit::{self, TenantCharge, TenantEstimate, TenantReservation},
             usage::{self, InterruptedUsage, StreamUsageObserver, TenantUsageTarget},
         },
+        inference_pool::{
+            pool_route_unsupported, pool_unavailable, scope_of_extensions, scope_of_meta,
+            with_pool_filter, InferencePoolScope, Outbound,
+        },
         BodyPolicy, RouterTrait,
     },
     wasm::module::{MiddlewareAttachPoint, WasmModuleAttachPoint},
@@ -198,6 +204,8 @@ struct TypedAttempt<'a, T> {
     /// ([`TenantCharge::samples_per_prompt`]), read before the lease took
     /// the request.
     samples: u32,
+    /// Optional Gateway API `InferencePool` scope attached to this request.
+    scope: Option<&'a InferencePoolScope>,
 }
 
 impl<T: TenantCharge> TypedAttempt<'_, T> {
@@ -233,6 +241,8 @@ struct TranscriptionAttempt<'a> {
     /// The engines a failed attempt was sent to; the next attempt selects
     /// away from them while another available worker is left.
     tried: &'a parking_lot::Mutex<Vec<String>>,
+    /// Optional Gateway API `InferencePool` scope attached to this request.
+    scope: Option<&'a InferencePoolScope>,
 }
 
 /// Regular router that uses injected load balancing policies
@@ -261,6 +271,9 @@ pub struct Router {
     /// Report worker-reported token usage by authenticated tenant on HTTP
     /// workers (`smg_tenant_tokens_total` / `smg_tenant_token_usage_outcomes_total`).
     tenant_token_metrics_enabled: bool,
+    /// Shared worker HTTP client cache for Gateway API per-pool `BackendTLSPolicy`.
+    #[cfg(feature = "gateway-api")]
+    worker_client_cache: Arc<WorkerHttpClientCache>,
 }
 
 trait RealtimeRestRequest: serde::Serialize + Clone {
@@ -330,29 +343,74 @@ impl Router {
             webrtc_stun_server: ctx.webrtc_stun_server.clone(),
             rate_limit_manager: ctx.rate_limit_manager.clone(),
             tenant_token_metrics_enabled: ctx.router_config.tenant_token_metrics_enabled,
+            #[cfg(feature = "gateway-api")]
+            worker_client_cache: ctx.worker_client_cache.clone(),
         })
     }
 
-    fn select_first_worker(&self) -> Result<Arc<dyn Worker>, String> {
+    /// Resolves the outbound HTTP client and target URL for `worker`, enforcing
+    /// `InferencePool` membership and any attached `BackendTLSPolicy`.
+    #[cfg_attr(
+        not(feature = "gateway-api"),
+        expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "uses worker_client_cache and returns Err when gateway-api is enabled"
+        )
+    )]
+    #[inline]
+    fn outbound_for<'w>(
+        &self,
+        worker: &'w dyn Worker,
+        route: &str,
+        scope: Option<&InferencePoolScope>,
+    ) -> Result<Outbound<'w>, Response> {
+        #[cfg(feature = "gateway-api")]
+        {
+            use crate::routers::inference_pool::outbound;
+            outbound(worker, route, scope, &self.worker_client_cache)
+        }
+        #[cfg(not(feature = "gateway-api"))]
+        {
+            let _ = scope;
+            Ok(Outbound::worker(worker, route))
+        }
+    }
+
+    fn select_first_worker(
+        &self,
+        scope: Option<&InferencePoolScope>,
+    ) -> Result<Arc<dyn Worker>, Response> {
         // proxy_get_request sends a plain HTTP GET to the returned worker, so
         // only HTTP-transport workers are eligible: a gRPC or ZMQ worker's
         // URL cannot serve it.
         self.worker_registry
             .get_routing_pool(UNKNOWN_MODEL_ID, RoutingPool::HttpRegular)
             .iter()
-            .find(|worker| worker.is_healthy())
+            .find(|worker| {
+                worker.is_healthy() && scope.is_none_or(|pool| pool.accepts(worker.as_ref()))
+            })
             .cloned()
-            .ok_or_else(|| "No workers are available".to_string())
+            .ok_or_else(|| match scope {
+                Some(pool) => pool_unavailable(format!(
+                    "No healthy workers available in InferencePool {pool}"
+                )),
+                None => error::service_unavailable("no_workers", "No workers are available"),
+            })
     }
 
     async fn proxy_get_request(&self, req: Request<Body>, endpoint: &str) -> Response {
         let headers = header_utils::copy_request_headers(&req);
+        let scope = scope_of_extensions(req.extensions());
 
-        match self.select_first_worker() {
+        match self.select_first_worker(scope) {
             Ok(worker) => {
-                let mut request_builder = worker
-                    .http_client()
-                    .get(format!("{}/{endpoint}", worker.base_url()));
+                let route = format!("/{endpoint}");
+                let outbound = match self.outbound_for(worker.as_ref(), &route, scope) {
+                    Ok(outbound) => outbound,
+                    Err(resp) => return resp,
+                };
+                let mut request_builder = outbound.client().get(outbound.url());
                 // A public route outside the auth middleware: the allow-listed
                 // caller headers go as they are and nothing is added (a
                 // configured worker key here would authenticate an anonymous
@@ -400,7 +458,7 @@ impl Router {
                     }
                 }
             }
-            Err(e) => error::service_unavailable("no_workers", e),
+            Err(resp) => resp,
         }
     }
 
@@ -425,13 +483,16 @@ impl Router {
         own: placement::OwnPlacer,
         model_id: &str,
         inputs: PlacementInputs<'_>,
+        scope: Option<&InferencePoolScope>,
         stated: impl FnOnce() -> placement::Stated,
     ) -> Result<placement::Placed, placement::SingleMiss> {
         // This router proxies plain HTTP to the worker's URL, so only HTTP
         // workers are candidates; nothing pins a wire on this path.
         let pool = RoutingPool::HttpRegular;
         let (workers, policies) = (&self.worker_registry, &self.policy_registry);
-        own.select_single(workers, policies, model_id, pool, None, inputs, stated)
+        with_pool_filter(inputs, scope, |inputs| {
+            own.select_single(workers, policies, model_id, pool, None, inputs, stated)
+        })
     }
 
     /// Asks the controller this gateway is under for the worker of one
@@ -444,10 +505,13 @@ impl Router {
         asking: &'k placement::Asking,
         model_id: &str,
         inputs: &PlacementInputs<'_>,
+        scope: Option<&InferencePoolScope>,
         stated: placement::Stated,
     ) -> placement::Ask<'k> {
         let pool = RoutingPool::HttpRegular;
-        asking.ask(&self.worker_registry, model_id, pool, None, inputs, stated)
+        with_pool_filter(*inputs, scope, |inputs| {
+            asking.ask(&self.worker_registry, model_id, pool, None, &inputs, stated)
+        })
     }
 
     /// [`Self::select_worker_for_model`] by `asked`, the answer of the
@@ -464,15 +528,18 @@ impl Router {
         asked: placement::AskedSingle<'_>,
         model_id: &str,
         inputs: PlacementInputs<'_>,
+        scope: Option<&InferencePoolScope>,
         stated: impl FnOnce() -> placement::Stated,
     ) -> Result<placement::Placed, placement::SingleMiss> {
         let pool = RoutingPool::HttpRegular;
         let (workers, policies) = (&self.worker_registry, &self.policy_registry);
         let snapshot = workers.get_routing_snapshot(model_id);
         let answer = Some(asked);
-        asking.placer().select_single_of(
-            workers, policies, model_id, &snapshot, pool, None, inputs, stated, answer,
-        )
+        with_pool_filter(inputs, scope, |inputs| {
+            asking.placer().select_single_of(
+                workers, policies, model_id, &snapshot, pool, None, inputs, stated, answer,
+            )
+        })
     }
 
     /// Select a local, realtime-capable worker for the given model, as the
@@ -634,7 +701,7 @@ impl Router {
             return Some(Err(placement::decision_failed(model_id)));
         }
         let site = "Router::select_realtime_worker";
-        let placed = self.selected_or_refusal(site, model_id, model_id, selected);
+        let placed = self.selected_or_refusal(site, model_id, model_id, None, selected);
         Some(placed.map(|placed| GatewayWorker::placed(&placed, headers)))
     }
 
@@ -646,6 +713,11 @@ impl Router {
         endpoint: &'static str,
         endpoint_label: &'static str,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(caller) {
+            return pool_route_unsupported(format!(
+                "Realtime routes are not supported for InferencePool {scope}"
+            ));
+        }
         let requested_model = body.model().unwrap_or_default();
         let canonical_model = self.worker_registry.resolve_model_alias(requested_model);
         let model = canonical_model.as_deref().unwrap_or(requested_model);
@@ -821,6 +893,7 @@ impl Router {
                 usage_target: usage_target.as_ref(),
                 body_tokens,
                 samples,
+                scope: scope_of_meta(caller.or(tenant_meta)),
             };
 
             let mut response = if let Some(denied) = denial {
@@ -1076,7 +1149,8 @@ impl Router {
             }
         };
         let site = "Router::route_typed_request";
-        let placed = match self.selected_or_refusal(site, route_id, served, selected) {
+        let placed = match self.selected_or_refusal(site, route_id, served, attempt.scope, selected)
+        {
             Ok(placed) => placed,
             Err(refusal) => return refusal,
         };
@@ -1150,7 +1224,7 @@ impl Router {
             let policies = &self.policy_registry;
             let stated = move || attempt.stated_of(policies.callers(), request);
             let inputs = PlacementInputs { hold, ..inputs };
-            self.select_worker_for_model(own, asked_under, inputs, stated)
+            self.select_worker_for_model(own, asked_under, inputs, attempt.scope, stated)
         })
     }
 
@@ -1183,7 +1257,7 @@ impl Router {
             // controller and the engine behind it match by one request.
             let stated = attempt.stated_of(self.policy_registry.callers(), request);
             let inputs = PlacementInputs { hold, ..inputs };
-            self.ask_worker(asking, model_id, &inputs, stated)
+            self.ask_worker(asking, model_id, &inputs, attempt.scope, stated)
         });
         let asked = ask.await;
         Self::with_attempt_inputs(attempt, |inputs, request| {
@@ -1194,7 +1268,14 @@ impl Router {
             let policies = &self.policy_registry;
             let stated = move || attempt.stated_of(policies.callers(), request);
             let inputs = PlacementInputs { hold, ..inputs };
-            self.select_asked_worker_for_model(asking, asked, model_id, inputs, stated)
+            self.select_asked_worker_for_model(
+                asking,
+                asked,
+                model_id,
+                inputs,
+                attempt.scope,
+                stated,
+            )
         })
     }
 
@@ -1212,6 +1293,7 @@ impl Router {
         function: &'static str,
         model_id: &str,
         drew_from: &str,
+        scope: Option<&InferencePoolScope>,
         selected: Result<placement::Placed, placement::SingleMiss>,
     ) -> Result<placement::Placed, Response> {
         match selected {
@@ -1227,12 +1309,30 @@ impl Router {
                 let registry = &self.worker_registry;
                 let pool = RoutingPool::HttpRegular;
                 let drawn = placement::candidates(registry, drew_from, pool, None);
+                let scoped_drawn: Option<Vec<Arc<dyn Worker>>> = if let Some(scope) = scope {
+                    let filtered: Vec<Arc<dyn Worker>> = drawn
+                        .as_slice()
+                        .iter()
+                        .filter(|w| scope.accepts(w.as_ref()))
+                        .cloned()
+                        .collect();
+                    if filtered.is_empty() {
+                        let refusal = pool_unavailable(format!(
+                            "No eligible workers in InferencePool {scope} for model '{model_id}'"
+                        ));
+                        return Err(self.report_refusal(function, model_id, refusal));
+                    }
+                    Some(filtered)
+                } else {
+                    None
+                };
+                let candidates = scoped_drawn.as_deref().unwrap_or_else(|| drawn.as_slice());
                 let shedding = registry.overload_shed_enabled();
                 // A model no plan binds is a verdict on the spec, which was
                 // searched under the model the placement drew from.
                 let unbound = placement::SingleMiss::Unnamed(placement::Unnamed::Unbound);
                 let named = if miss == unbound { drew_from } else { model_id };
-                let failure = placement::miss_failure(miss, drawn.as_slice(), named, shedding);
+                let failure = placement::miss_failure(miss, candidates, named, shedding);
                 let refusal = match failure {
                     PlacementFailure::NoCandidates => error::model_not_found(model_id),
                     PlacementFailure::AllOverloaded(refusal)
@@ -1378,6 +1478,7 @@ impl Router {
                     mode,
                     RelaySource::new(attempt.model_id, route, Arc::clone(worker)),
                     load_guard,
+                    attempt.scope,
                 )
                 .await
             }
@@ -1493,12 +1594,15 @@ impl Router {
         // other answer passes `settle` untouched, so the pool is read for an
         // answer that closes the window alone: the test is `settle`'s own.
         if closes_retry_window(&response) {
+            let pool = self
+                .worker_registry
+                .get_routing_pool(model_id, RoutingPool::HttpRegular);
+            let scope = attempt.scope;
             ledger.settle(
                 &mut response,
                 [worker],
-                self.worker_registry
-                    .get_routing_pool(model_id, RoutingPool::HttpRegular)
-                    .iter(),
+                pool.iter()
+                    .filter(move |w| scope.is_none_or(|s| s.accepts(w.as_ref()))),
             );
         }
         // A replayable failure: the retry re-selects away from this engine
@@ -1523,14 +1627,23 @@ impl Router {
     async fn route_simple_request(
         &self,
         headers: Option<&HeaderMap>,
+        scope: Option<&InferencePoolScope>,
         endpoint: &str,
         method: Method,
     ) -> Response {
         // TODO: currently the sglang worker is using in-memory state management, so this implementation has to fan out to all workers.
         // Eventually, we need to have router to manage the chat history with a proper database, will update this implementation accordingly.
-        let workers = self.worker_registry.get_all();
+        let mut workers = self.worker_registry.get_all();
+        if let Some(pool) = scope {
+            workers.retain(|worker| pool.accepts(worker.as_ref()));
+        }
         if workers.is_empty() {
-            return error::service_unavailable("no_workers", "No available workers");
+            return match scope {
+                Some(pool) => {
+                    pool_unavailable(format!("No available workers in InferencePool {pool}"))
+                }
+                None => error::service_unavailable("no_workers", "No available workers"),
+            };
         }
 
         // Caller Authorization takes precedence over each worker's API key;
@@ -1547,11 +1660,13 @@ impl Router {
             })
             .unwrap_or_default();
 
+        let route = format!("/{endpoint}");
         let futures: Vec<_> = workers
             .into_iter()
             .map(|worker| {
-                let url = format!("{}/{}", worker.base_url(), endpoint);
-                let client = worker.http_client().clone();
+                let outbound = self
+                    .outbound_for(worker.as_ref(), &route, scope)
+                    .map(|ob| (ob.client().clone(), ob.url().to_owned()));
                 let method = method.clone();
 
                 let headers = filtered_headers.clone();
@@ -1559,6 +1674,7 @@ impl Router {
                 let api_key = worker.api_key().cloned();
 
                 async move {
+                    let (client, url) = outbound?;
                     let mut request_builder = match method {
                         Method::GET => client.get(url),
                         Method::POST => client.post(url),
@@ -1696,6 +1812,7 @@ impl Router {
             start,
             ledger: &ledger,
             tried: &tried,
+            scope: scope_of_meta(caller),
         };
 
         // Endpoint input has nonempty audio: the multipart extractor rejects
@@ -1814,19 +1931,21 @@ impl Router {
         let load_guard =
             placed.guard_keeping_end(self.policy_registry.sticky_header_key(attempt.headers));
 
-        let res = match Self::send_transcription(
-            attempt.headers,
-            attempt.body,
-            audio,
-            resend,
-            &placed,
-            attempt.route,
-            attempt.canonical_model,
-            outcome,
-            attempt.ledger,
-            moves,
-        )
-        .await
+        let res = match self
+            .send_transcription(
+                attempt.headers,
+                attempt.body,
+                audio,
+                resend,
+                &placed,
+                attempt.route,
+                attempt.canonical_model,
+                outcome,
+                attempt.ledger,
+                moves,
+                attempt.scope,
+            )
+            .await
         {
             Ok(res) => res,
             Err(response) => {
@@ -1854,12 +1973,15 @@ impl Router {
             *moved.status_mut() = status;
             mark_upstream_answer(&mut moved);
             if closes_retry_window(&moved) {
+                let pool = self
+                    .worker_registry
+                    .get_routing_pool(attempt.model_id, RoutingPool::HttpRegular);
+                let scope = attempt.scope;
                 attempt.ledger.settle(
                     &mut moved,
                     [worker],
-                    self.worker_registry
-                        .get_routing_pool(attempt.model_id, RoutingPool::HttpRegular)
-                        .iter(),
+                    pool.iter()
+                        .filter(move |w| scope.is_none_or(|s| s.accepts(w.as_ref()))),
                 );
             }
             if moves && is_retryable_response(&moved) {
@@ -1922,7 +2044,13 @@ impl Router {
     ) -> Result<placement::Placed, Response> {
         Self::with_transcription_inputs(attempt, |inputs| {
             let inputs = PlacementInputs { hold, ..inputs };
-            self.select_transcription_worker(own, attempt.caller, attempt.model_id, inputs)
+            self.select_transcription_worker(
+                own,
+                attempt.caller,
+                attempt.model_id,
+                inputs,
+                attempt.scope,
+            )
         })
     }
 
@@ -1944,24 +2072,37 @@ impl Router {
         caller: Option<&TenantRequestMeta>,
         model_id: &str,
         inputs: PlacementInputs<'_>,
+        scope: Option<&InferencePoolScope>,
     ) -> Result<placement::Placed, Response> {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         let all_workers = snapshot.pool(RoutingPool::HttpRegular);
-        if all_workers.is_empty() {
+        if let Some(pool) = scope {
+            if !all_workers.iter().any(|w| pool.accepts(w.as_ref())) {
+                return Err(self.report_refusal(
+                    "Router::route_multipart_transcription",
+                    model_id,
+                    pool_unavailable(format!(
+                        "No eligible workers in InferencePool {pool} for model '{model_id}'"
+                    )),
+                ));
+            }
+        } else if all_workers.is_empty() {
             return Err(self.no_transcription_pool(model_id));
         }
         let (workers, policies) = (&self.worker_registry, &self.policy_registry);
         let (pool, stated) = (RoutingPool::HttpRegular, placement::Stated::nothing);
         let stated = placement::stating(policies, inputs.headers, caller, stated);
-        let placed = own.select_single_of(
-            workers, policies, model_id, &snapshot, pool, None, inputs, stated, None,
-        );
+        let placed = with_pool_filter(inputs, scope, |inputs| {
+            own.select_single_of(
+                workers, policies, model_id, &snapshot, pool, None, inputs, stated, None,
+            )
+        });
         // A transcription an admission holds is judged by nobody here: its
         // route reads the hold, and sends no word of this answer.
         if inputs.hold.is_some_and(placement::RequestHold::waits) {
             return Err(placement::decision_failed(model_id));
         }
-        placed.map_err(|miss| self.transcription_refusal(model_id, all_workers, miss))
+        placed.map_err(|miss| self.transcription_refusal(model_id, all_workers, scope, miss))
     }
 
     /// The worker of a transcription's attempt of a gateway under a
@@ -1991,7 +2132,18 @@ impl Router {
         let hold = Some(hold);
         let ask = {
             let snapshot = self.worker_registry.get_routing_snapshot(model_id);
-            if snapshot.pool(pool).is_empty() {
+            let pool_workers = snapshot.pool(pool);
+            if let Some(scope) = attempt.scope {
+                if !pool_workers.iter().any(|w| scope.accepts(w.as_ref())) {
+                    return Err(self.report_refusal(
+                        "Router::route_multipart_transcription",
+                        model_id,
+                        pool_unavailable(format!(
+                            "No eligible workers in InferencePool {scope} for model '{model_id}'"
+                        )),
+                    ));
+                }
+            } else if pool_workers.is_empty() {
                 return Err(self.no_transcription_pool(model_id));
             }
             Self::with_transcription_inputs(attempt, |inputs| {
@@ -2000,7 +2152,9 @@ impl Router {
                 let callers = self.policy_registry.callers();
                 let stated = callers.states(stated, attempt.headers, attempt.caller);
                 let inputs = PlacementInputs { hold, ..inputs };
-                asking.ask_of(model_id, &snapshot, pool, None, &inputs, stated)
+                with_pool_filter(inputs, attempt.scope, |inputs| {
+                    asking.ask_of(model_id, &snapshot, pool, None, &inputs, stated)
+                })
             })
         };
         let asked = ask.await;
@@ -2016,16 +2170,20 @@ impl Router {
             let (stated, answer) = (placement::Stated::nothing, Some(asked));
             let stated = placement::stating(policies, inputs.headers, attempt.caller, stated);
             let inputs = PlacementInputs { hold, ..inputs };
-            asking.placer().select_single_of(
-                workers, policies, model_id, &snapshot, pool, None, inputs, stated, answer,
-            )
+            with_pool_filter(inputs, attempt.scope, |inputs| {
+                asking.placer().select_single_of(
+                    workers, policies, model_id, &snapshot, pool, None, inputs, stated, answer,
+                )
+            })
         });
         // A transcription the gateway's own engine holds here is judged
         // by nobody: its route waits for the turn and asks again.
         if hold.is_some_and(placement::RequestHold::waits) {
             return Err(placement::decision_failed(model_id));
         }
-        placed.map_err(|miss| self.transcription_refusal(model_id, snapshot.pool(pool), miss))
+        placed.map_err(|miss| {
+            self.transcription_refusal(model_id, snapshot.pool(pool), attempt.scope, miss)
+        })
     }
 
     /// One attempt's inputs for the placement of a transcription, lent to
@@ -2072,12 +2230,33 @@ impl Router {
         &self,
         model_id: &str,
         all_workers: &[Arc<dyn Worker>],
+        scope: Option<&InferencePoolScope>,
         miss: placement::SingleMiss,
     ) -> Response {
+        let scoped_workers: Option<Vec<Arc<dyn Worker>>> = if let Some(pool) = scope {
+            let filtered: Vec<Arc<dyn Worker>> = all_workers
+                .iter()
+                .filter(|w| pool.accepts(w.as_ref()))
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
+                return self.report_refusal(
+                    "Router::route_multipart_transcription",
+                    model_id,
+                    pool_unavailable(format!(
+                        "No eligible workers in InferencePool {pool} for model '{model_id}'"
+                    )),
+                );
+            }
+            Some(filtered)
+        } else {
+            None
+        };
+        let candidates = scoped_workers.as_deref().unwrap_or(all_workers);
         // The verdict cannot tell a policy miss from a drained pool; the
         // pool can.
         let unavailable = || {
-            if all_workers.iter().any(|w| w.is_available()) {
+            if candidates.iter().any(|w| w.is_available()) {
                 "Policy returned no eligible worker"
             } else {
                 "All workers are unavailable (circuit breaker open or unhealthy)"
@@ -2089,7 +2268,7 @@ impl Router {
         // Retry-After, retryability and metric.
         let resp = match placement::miss_failure(
             miss,
-            all_workers,
+            candidates,
             model_id,
             self.worker_registry.overload_shed_enabled(),
         ) {
@@ -2130,6 +2309,7 @@ impl Router {
         reason = "the form inputs and the dispatch accounting are passed separately"
     )]
     async fn send_transcription<A: Borrow<AudioFile>>(
+        &self,
         headers: Option<&HeaderMap>,
         body: &TranscriptionRequest,
         audio: A,
@@ -2140,8 +2320,17 @@ impl Router {
         outcome: &RouteOutcome<'_>,
         ledger: &AttemptLedger,
         moves: bool,
+        scope: Option<&InferencePoolScope>,
     ) -> Result<reqwest::Response, Response> {
         let worker = placed.worker().as_ref();
+        let outbound = match self.outbound_for(worker, route, scope) {
+            Ok(outbound) => outbound,
+            Err(mut resp) => {
+                mark_non_retryable(&mut resp);
+                outcome.pre_send_error(&resp);
+                return Err(resp);
+            }
+        };
         let mut headers_with_trace = headers.cloned().unwrap_or_default();
         inject_trace_context_http(&mut headers_with_trace);
         let headers = Some(&headers_with_trace);
@@ -2153,11 +2342,10 @@ impl Router {
 
         let request = |audio: &AudioFile| {
             let form = build_transcription_form(body, audio, canonical_model)?;
-            let endpoint_url = worker.endpoint_url(route);
             // reqwest sets the multipart Content-Type (with boundary) itself; the
             // forward allow-list already excludes Content-Type/Content-Length.
             Ok::<_, String>(header_utils::apply_forwarded_request_headers(
-                worker.http_client().post(&endpoint_url).multipart(form),
+                outbound.client().post(outbound.url()).multipart(form),
                 headers,
                 worker.api_key(),
             ))
@@ -2251,6 +2439,10 @@ impl Router {
     // Send an already-serialized request body. The stale-connection resend
     // guard inside `send_with_stale_conn_retry` shares the body allocation by
     // refcount, so the bytes live exactly until the response head arrives.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal HTTP dispatch helper threading route, relay mode, and optional InferencePool scope"
+    )]
     async fn send_serialized_request(
         &self,
         headers: Option<&HeaderMap>,
@@ -2259,15 +2451,22 @@ impl Router {
         mode: StreamRelayMode,
         source: RelaySource,
         load_guard: WorkerLoadGuard,
+        scope: Option<&InferencePoolScope>,
     ) -> Response {
         let worker = source.worker();
         let api_key = worker.api_key().cloned();
-        let endpoint_url = worker.endpoint_url(route);
+        let outbound = match self.outbound_for(worker, route, scope) {
+            Ok(outbound) => outbound,
+            Err(mut resp) => {
+                mark_non_retryable(&mut resp);
+                return resp;
+            }
+        };
 
         let mut request_builder = attach_sized_body(
-            worker
-                .http_client()
-                .post(&endpoint_url)
+            outbound
+                .client()
+                .post(outbound.url())
                 .header(CONTENT_TYPE, HeaderValue::from_static("application/json")),
             body,
         );
@@ -2456,6 +2655,10 @@ impl Router {
     /// backpressure). The response relay is the buffered path's, with SSE
     /// detected from the worker's Content-Type because the request's `stream`
     /// flag is unread.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal streamed HTTP dispatch helper threading route, usage, and optional InferencePool scope"
+    )]
     async fn send_streamed_request(
         &self,
         headers: &HeaderMap,
@@ -2464,10 +2667,17 @@ impl Router {
         usage: Option<TenantUsageTarget>,
         source: RelaySource,
         load_guard: WorkerLoadGuard,
+        scope: Option<&InferencePoolScope>,
     ) -> Response {
         let worker = source.worker();
         let api_key = worker.api_key().cloned();
-        let endpoint_url = worker.endpoint_url(route);
+        let outbound = match self.outbound_for(worker, route, scope) {
+            Ok(outbound) => outbound,
+            Err(mut resp) => {
+                mark_non_retryable(&mut resp);
+                return resp;
+            }
+        };
 
         let progress = Arc::new(StreamProgress::new());
         let capped = CappedBodyStream::new(
@@ -2476,9 +2686,9 @@ impl Router {
             Arc::clone(&progress),
         );
 
-        let mut request_builder = worker
-            .http_client()
-            .post(&endpoint_url)
+        let mut request_builder = outbound
+            .client()
+            .post(outbound.url())
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .body(reqwest::Body::wrap_stream(capped));
         request_builder = header_utils::apply_forwarded_request_headers(
@@ -3531,13 +3741,14 @@ impl Router {
             headers: Some(req.headers()),
             ..Default::default()
         };
+        let scope = scope_of_extensions(req.extensions());
         // No body is parsed on this path: nothing is stated.
         let stated = placement::Stated::nothing;
         // Who decides is read under an engine alone, as the typed route
         // reads it.
         let own = placement::OwnPlacer(self.policy_registry.engine());
         let selected = if own.0.is_none() {
-            self.select_worker_for_model(own, model_id, inputs, stated)
+            self.select_worker_for_model(own, model_id, inputs, scope, stated)
         } else {
             // Under an engine the request states its caller alone, read
             // here as a value. Under a limit of tokens it cannot stream:
@@ -3568,7 +3779,7 @@ impl Router {
                 };
                 let selected = match &decider {
                     placement::Decider::Here(own) => {
-                        self.select_worker_for_model(*own, served, inputs, move || stated)
+                        self.select_worker_for_model(*own, served, inputs, scope, move || stated)
                     }
                     // A gateway under a controller asks it, and waits for
                     // its answer here and nowhere else. The ask states the
@@ -3576,10 +3787,12 @@ impl Router {
                     // where it places the answer, under the spec in force
                     // behind the wait.
                     placement::Decider::Controller(asking) => {
-                        let ask = self.ask_worker(asking, served, &inputs, stated);
+                        let ask = self.ask_worker(asking, served, &inputs, scope, stated);
                         let asked = ask.await;
                         let stated = || self.streamed_caller(&req).unwrap_or(stated);
-                        self.select_asked_worker_for_model(asking, asked, served, inputs, stated)
+                        self.select_asked_worker_for_model(
+                            asking, asked, served, inputs, scope, stated,
+                        )
                     }
                 };
                 let Some(turn) = placement::turn(hold, &self.policy_registry) else {
@@ -3591,7 +3804,7 @@ impl Router {
                     // model it was placed under: no body is read. The buffered
                     // path would ask under a new hold, for a second whole wait.
                     let site = "Router::route_streaming_request";
-                    match self.selected_or_refusal(site, served, served, selected) {
+                    match self.selected_or_refusal(site, served, served, scope, selected) {
                         Ok(placed) => break Ok(placed),
                         Err(refusal) => return Ok(refusal),
                     }
@@ -3653,6 +3866,7 @@ impl Router {
         .emit();
 
         let (parts, body) = req.into_parts();
+        let scope = scope_of_extensions(&parts.extensions);
         let usage_model_label = self.worker_registry.metric_model_label(worker.model_id());
         let usage_target = self.usage_target(
             parts.extensions.get::<TenantRequestMeta>(),
@@ -3671,6 +3885,7 @@ impl Router {
                 usage_target,
                 RelaySource::new(model_id, route, Arc::clone(worker)),
                 load_guard,
+                scope,
             )
             .await;
         InterruptedUsage::record_final(&mut response);
@@ -4015,7 +4230,7 @@ impl RouterTrait for Router {
     async fn cancel_response(
         &self,
         headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         response_id: &str,
     ) -> Response {
         // A URL reads `.` and `..` as steps of the path, percent-coded or
@@ -4032,8 +4247,13 @@ impl RouterTrait for Router {
             .collect::<String>()
             .replace('+', "%20");
         let endpoint = format!("v1/responses/{id}/cancel");
-        self.route_simple_request(headers, &endpoint, Method::POST)
-            .await
+        self.route_simple_request(
+            headers,
+            scope_of_meta(Some(tenant_meta)),
+            &endpoint,
+            Method::POST,
+        )
+        .await
     }
 
     async fn route_embeddings(
@@ -4187,6 +4407,11 @@ impl RouterTrait for Router {
     }
 
     async fn route_realtime_ws(&self, req: Request<Body>, model: &str) -> Response {
+        if let Some(scope) = scope_of_extensions(req.extensions()) {
+            return pool_route_unsupported(format!(
+                "Realtime WebSocket is not supported for InferencePool {scope}"
+            ));
+        }
         let (parts, _body) = req.into_parts();
 
         Metrics::record_router_request(
@@ -4218,6 +4443,11 @@ impl RouterTrait for Router {
     }
 
     async fn route_realtime_webrtc(&self, req: Request<Body>, model: &str) -> Response {
+        if let Some(scope) = scope_of_extensions(req.extensions()) {
+            return pool_route_unsupported(format!(
+                "Realtime WebRTC is not supported for InferencePool {scope}"
+            ));
+        }
         let (parts, body) = req.into_parts();
         let body = match to_bytes(body, WEBRTC_REQUEST_BODY_LIMIT).await {
             Ok(b) => b,
@@ -4285,6 +4515,10 @@ mod callers;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/holds.rs"]
 mod holds;
+
+#[cfg(all(test, feature = "gateway-api"))]
+#[path = "../../../tests/unit/routers/http/router/inference_pool.rs"]
+mod inference_pool;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/realtime_sessions.rs"]
@@ -4690,6 +4924,7 @@ mod tests {
             start: Instant::now(),
             ledger: &ledger,
             tried: &tried,
+            scope: None,
         };
         for _ in 0..2 {
             let moved = router
@@ -4845,7 +5080,21 @@ mod tests {
             webrtc_stun_server: None,
             rate_limit_manager: None,
             tenant_token_metrics_enabled: false,
+            #[cfg(feature = "gateway-api")]
+            worker_client_cache: test_worker_client_cache(),
         }
+    }
+
+    #[cfg(feature = "gateway-api")]
+    pub(super) fn test_worker_client_cache() -> Arc<WorkerHttpClientCache> {
+        use smg_worker::connection::http_client::WorkerHttpClientSettings;
+        Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
+            client_identity: None,
+            ca_certificates: Vec::new(),
+            upstream_http2: false,
+            request_timeout_secs: 60,
+            pool_idle_timeout_secs: 3,
+        }))
     }
 
     fn create_test_unhealthy_router() -> Router {
@@ -5169,7 +5418,7 @@ mod tests {
     #[test]
     fn test_select_first_worker_regular() {
         let router = create_test_regular_router();
-        let result = router.select_first_worker();
+        let result = router.select_first_worker(None);
 
         assert!(result.is_ok());
         let url = result.unwrap().url().to_string();
@@ -5189,7 +5438,7 @@ mod tests {
             .build();
         router.worker_registry.register_or_replace(Arc::new(grpc));
 
-        let url = router.select_first_worker().unwrap().url().to_string();
+        let url = router.select_first_worker(None).unwrap().url().to_string();
         assert!(
             url.starts_with("http://worker"),
             "picked a non-HTTP transport: {url}"
@@ -5202,13 +5451,13 @@ mod tests {
                 worker.set_status(openai_protocol::worker::WorkerStatus::NotReady);
             }
         }
-        assert!(router.select_first_worker().is_err());
+        assert!(router.select_first_worker(None).is_err());
     }
 
     #[test]
     fn test_select_first_worker_with_unhealthy_worker() {
         let router = create_test_unhealthy_router();
-        let result = router.select_first_worker();
+        let result = router.select_first_worker(None);
 
         assert!(result.is_ok());
         let url = result.unwrap().url().to_string();
@@ -5239,7 +5488,7 @@ mod tests {
             ..Default::default()
         };
         let stated = placement::Stated::nothing;
-        router.select_worker_for_model(own_placer(router), model_id, inputs, stated)
+        router.select_worker_for_model(own_placer(router), model_id, inputs, None, stated)
     }
 
     #[test]
@@ -5538,6 +5787,8 @@ mod tests {
             webrtc_stun_server: None,
             rate_limit_manager: None,
             tenant_token_metrics_enabled: false,
+            #[cfg(feature = "gateway-api")]
+            worker_client_cache: test_worker_client_cache(),
         }
     }
 
@@ -5669,13 +5920,14 @@ mod tests {
             usage_target: None,
             body_tokens: None,
             samples: 1,
+            scope: None,
         };
         let site = "Router::route_typed_request";
         let select = || {
             let own = own_placer(&router);
             let selected = router.select_worker_for_attempt(&attempt, own, UNKNOWN_MODEL_ID, None);
             let worker = router
-                .selected_or_refusal(site, UNKNOWN_MODEL_ID, UNKNOWN_MODEL_ID, selected)
+                .selected_or_refusal(site, UNKNOWN_MODEL_ID, UNKNOWN_MODEL_ID, None, selected)
                 .expect("the pool has a worker to give");
             worker.url().to_string()
         };
@@ -6418,6 +6670,8 @@ mod tests {
             webrtc_stun_server: None,
             rate_limit_manager: None,
             tenant_token_metrics_enabled: false,
+            #[cfg(feature = "gateway-api")]
+            worker_client_cache: test_worker_client_cache(),
         }
     }
 

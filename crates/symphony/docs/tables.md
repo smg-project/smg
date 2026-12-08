@@ -134,8 +134,7 @@ What this table says beyond the Qwen ones:
   turn's start, after a tool result), whole and streamed alike: the scanner takes the longer
   marker where the blank line stands and holds a newline that may begin it. The bare tag still
   opens a block written without the blank line, as it did; what precedes it is content. The V4
-  and V3.2 tables spell their openers the same way (their sections); the legacy `deepseek_v41`
-  parser strips exactly this blank line too.
+  and V3.2 tables spell their openers the same way.
 
 ## DeepSeek V4 (`deepseek_v4`)
 
@@ -148,9 +147,7 @@ V4.1's, and the registry reads each checkpoint with its own. Beyond that:
   as the forced-call tag this table writes allows when the prompt leaves the thought open: the free
   text before the block may close the thought or not, so the engine may write the block before
   `</think>`, and the table reads the call it forced. The family's reference encoder renders the close
-  first and its parser refuses a block inside the thought; the gateway's legacy reasoning parser for
-  this checkpoint ends the thought on `</think>` alone, so a block inside it stays in the thought
-  there; this table reads the call.
+  first and its parser refuses a block inside the thought.
 - **The block's opener is the blank line and the tag.** The template writes two newlines before
   the block (what this table's forced-call tag writes too, `Tags::DSML_V4.before_block`), and the
   family's reference parser (the model repository's `encoding` module) looks for the block as
@@ -161,8 +158,7 @@ V4.1's, and the registry reads each checkpoint with its own. Beyond that:
   (after a text preamble, after the thought's close, at a chat turn's start, after a tool result,
   in a turn the prompt leaves unopened), whole and streamed alike: the scanner takes the longer
   marker where the blank line stands and holds a newline that may begin it. The bare tag still
-  opens a block written without the blank line, as it did; what precedes it is content (the
-  legacy parser trims those newlines too). The prompt ends with `<think>` in thinking mode and
+  opens a block written without the blank line, as it did; what precedes it is content. The prompt ends with `<think>` in thinking mode and
   with `</think>` right after `<｜Assistant｜>` in chat mode, so the replay starts the output inside
   the thought or in the content. bellwether records the group's hand-written sets through the
   engine's copy of the encoder (V4-Pro shares the group and replays its sets under its own row):
@@ -196,8 +192,7 @@ V4.1's, and the registry reads each checkpoint with its own. Beyond that:
   between the invoke tag and its close, so an engine that constrains a call that way gets the
   shape back. The family's reference encoder writes parameter tags alone and its parser refuses
   the shape (`Tool name format error`), so it reads no call there. Before, the table read the call
-  with no arguments (`arguments: ""`), where the gateway's legacy `deepseek_dsml` parser passed the
-  object on. The structural tag this table writes is unchanged: a forced call is still written
+  with no arguments (`arguments: ""`). The structural tag this table writes is unchanged: a forced call is still written
   with parameter tags.
 - **A turn the prompt leaves unopened starts inside the thought.** The template writes
   `<｜Assistant｜>` and the thought's opener after a user message, and after a system message that
@@ -214,9 +209,7 @@ V4.1's, and the registry reads each checkpoint with its own. Beyond that:
   with. A prompt that is the thought's markers with no opener
   before them is such a prompt too: the corpus replay feeds the turn opener before the template's
   tail for this reason (the tail alone read a thinking-off turn's text as reasoning; the gateway
-  replays the whole prompt and never meets it). The legacy reasoning parser for this checkpoint starts
-  inside the thought whenever the request leaves thinking on, whatever the prompt; the two agree
-  on this shape. The V4.1 template opens the turn after a mid-conversation system message too, so
+  replays the whole prompt and never meets it). The V4.1 template opens the turn after a mid-conversation system message too, so
   its table meets no unopened turn. The table is pinned against the turns the
   family's reference encoder (the model repository's `encoding` module) renders for a tool-calling
   conversation, each read as the encoder's own parser reads it: every kind of value, two invokes in
@@ -259,8 +252,7 @@ Beyond that:
   engines' own parsers for either spelling read it. The registry reads V3.2,
   V3.2-Speciale and V3.2-Exp here (the Exp checkpoint's own template writes the earlier V3.1
   spelling, but the engine renders its architecture through the V3.2 encoder, and bellwether
-  records it so), the V4 checkpoints with theirs, and the `deepseek32` alias takes a deployment
-  that names the older parser to this table.
+  records it so) and the V4 checkpoints with their own tables.
 - **A string value that holds a closing tag is two parameters.** DSML writes a string raw, so a
   value holding `</｜DSML｜parameter>` and another parameter's opening tag reads as two parameters,
   to the encoder's own parser (it splits at the first closing tag) and to this table alike; the
@@ -346,9 +338,7 @@ is the terminal that leaves the call. Beyond that:
   read them either.
 - **A thought the template never writes.** V3's template has no thinking switch, yet the table
   keeps the thought rows (`<think>` opens it, `</think>` closes it, a calls block ends it) because
-  the checkpoints that share the call spelling and write a thought read with it: the DeepSeek R1
-  line, by id, and the gateway's older pairing `deepseek` + `deepseek_r1` under the `deepseek`
-  alias. The thought must never land in the content. The cost is a V3-0324 output that spells
+  the registered DeepSeek R1 checkpoints share the call spelling and write a thought. The thought must never land in the content. The cost is a V3-0324 output that spells
   `<think>` itself, which the reference keeps as content and the table reads as a thought; the
   recorded sets hold none.
 - **The R1 line is this table by id.** The templates of DeepSeek-R1, R1-Zero, the six distills,
@@ -359,12 +349,8 @@ is the terminal that leaves the call. Beyond that:
   thought and the prompt's replay puts it there; R1-0528's, R1-0528-Qwen3-8B's and the bf16
   mirror's end at the header, and the model writes `<think>` itself. The recorded sets (R1-0528, R1-0528-Qwen3-8B, the bf16
   mirror, Distill-Qwen-1.5B, Distill-Llama-8B) hold content alone, as the templates render a
-  message, and replay bitwise; the thought's two openings are held by the module's tests. Under
-  `--parser symphony` the ids select this table, so a deployment that named only the
-  `deepseek_r1` reasoning parser reads with the table by its model id; the reasoning parser's
-  name alone selects no table (it reads only a thought, and a table that reads V3's calls under
-  that name would be a wider reading than the name says), which an operator serving an R1 under an
-  opaque name settles by naming the table on both flags.
+  message, and replay bitwise. The module's tests cover both thought openings. A deployment
+  serving an unlisted R1 checkpoint can select `deepseek_v3` explicitly.
 - **The recorded set holds no call**, for the reason given under V3.1; the calls stand on the turns
   the template renders, held in the module's tests at every cut.
 - **A forced call's tag writes the block**, from the same rows as V3.1's: each call is
@@ -419,9 +405,7 @@ writes the thought as `<think>\n`, the reasoning, `\n</think>\n\n`, then the con
 model's to write and reach the reasoning and content streams (bellwether #17's question, as for
 Qwen3), the ones inside the block are its wrapping.
 
-A deployment whose model the registry does not list names this table by its own name: the
-gateway reads the family's name, `minimax`, with the M3 table there. A model of this line the
-registry lists keeps this table behind the family's name alone.
+For an unlisted checkpoint, select `minimax_m2` for the M2 line or `minimax_m3` for M3.
 
 ## MiniMax M3 (`minimax_m3`)
 
@@ -607,8 +591,7 @@ What the table says beyond the others:
   (`Format::without_calls_as_written`, for a reader that hands the rest of the text on to a
   reader of calls, shows those that open no thought). The
   thought and the answer read as with tools; a call the model writes anyway comes back as content
-  between the dropped framing (`search<|content_invoke_tool_json|>{...}`), as the legacy path
-  leaves it. Before this, the variant showed `<|end_message|><|message_model|><|content_text|>`
+  between the dropped framing (`search<|content_invoke_tool_json|>{...}`). Before this, the variant showed `<|end_message|><|message_model|><|content_text|>`
   and the answer's `<|end_message|>` as content on every request without tools.
 - **A request with tools and `tool_choice: none` reads with the table itself.** The gateway
   renders such a request's tools as it renders them under `auto`, as the engine's own server does
@@ -718,8 +701,7 @@ What the table says beyond the others:
   the name and `[ARGS]` to the schema, and nothing after it, as the template writes nothing: the
   object the schema accepts ends the tag. The gateway's older `mistral` parser and its tag read
   Mistral 7B v0.3's `[TOOL_CALLS][{…}]` list, another syntax, which the `mistral` table reads;
-  the names keep the two apart, `--tool-call-parser mistral` reads with that table under
-  `--parser symphony`, and the registry picks this one for the v13 groups.
+  the names keep the two apart, `--tool-call-parser mistral` reads with that table and the registry picks this one for the v13 groups.
 
 What the table leaves open: whether every engine takes a tag whose `end` is empty (xgrammar's
 structural tag allows it; the Symphony e2e lane says so for the engines it runs).
@@ -775,7 +757,7 @@ render no tool call at all. What the table says beyond the others:
 What the table leaves open: the live reading on an engine (owed with the family's weights);
 Magistral Small 2506, whose recommended system prompt has the model write its thought as plain
 `<think>…</think>` text, which this table has no rows for, and which stays out of the group until
-a table reads it (the gateway's older parsers serve it meanwhile); and the v11 tokenizer's
+a table reads it; and the v11 tokenizer's
 checkpoints (Mistral Small 3.2, Devstral Small 2507, Magistral Small 2509), whose templates write
 `[TOOL_CALLS]name[ARGS]{…}`, the v13 table's spelling without `[CALL_ID]`, and are not in the
 registry until a set records them.
@@ -804,7 +786,7 @@ What the table says beyond the others:
   the same. A delta that ends inside the token is held until the next byte decides. The token is
   read at the start only, as the family's own readers read it: after prose it is text, whole with
   the prose, and after the object it is text after the arguments. The gateway's older `llama`
-  parser, whose name the table answers to, took the token anywhere in the text and the prose
+  parser took the token anywhere in the text and the prose
   before it as content; that shape reads as content whole here, by the rule that no table scans
   for a marker, and a served Llama 3.1 Instruct checkpoint wrote the token first on every output
   that had it (248 of 248 in the recorded set). A request without tools reads with the table
@@ -1079,18 +1061,13 @@ the output as it comes, a marker where its state has a row for it and a block ob
   under the JSON-answer option both are text inside a string of the answer. That parser removed
   the text markers from all the text it read, and read an action block wherever it stood.
 
-The older parsers' names answer to this table: `cohere` for the calls, with the differences
-above, and `cohere_cmd` for the thought. On that parser's own cases the thought reads the same;
+The `command` table reads both calls and reasoning. On the older `cohere_cmd` parser's own
+cases the thought reads the same;
 what stands behind it does not: the table drops the answer's markers and the whitespace alone
 before them, where the `cohere_cmd` parser left the text behind the thought as written
 (`\n<|START_RESPONSE|>The answer is 42.<|END_RESPONSE|>`, which is `The answer is 42.` here).
 Streamed, the `cohere` parser read a call from one object alone between the action markers and
-gave the list the template renders back as text; the table gives the list's calls. Either name
-selects the table for both channels, as every name a table answers to does: beside `cohere`
-another reasoning parser's name no longer reads the thought (with `qwen3`, a `<think>` block
-stays in the answer), and `cohere_cmd` alone, where no other name and no registry row selects a
-reader, reads the calls as well, so a call in another family's form stays text. Under
-`--parser legacy` each name reads with its own parser.
+gave the list the template renders back as text; the table gives the list's calls.
 
 What it leaves open: the structural tag derived from the table spells a call `name` and
 `arguments`, which the table reads and the template does not write. A checkpoint whose template
@@ -1098,7 +1075,7 @@ writes the answer between `<|START_TEXT|>` and `<|END_TEXT|>` has no recorded ou
 here; the table drops the two markers from the answer. Command R v01's two recorded cases hold
 content alone: a call it writes in another spelling than the action markers (its `tool_use`
 template, which a request with tools selects, is not among the recorded sets) reads as content
-here, as it does with the legacy parser.
+here.
 
 ## MiniCPM5 (`minicpm5`)
 
@@ -1332,7 +1309,7 @@ written spelling is still open, with the tag of a request that owes no call.
 A JSON answer has no layout of its own. The registry lists the table under no
 repository name: its name selects it, and so does a model card whose architecture, model type or
 id its row names (`formats::table_for_card`). The gateway reads the family with it on the chat,
-Responses and Messages routes, under either `--parser` choice: no legacy parser reads the format.
+Responses and Messages routes.
 
 ## Kimi K2 (`kimi_k2`)
 
@@ -1347,7 +1324,7 @@ wrapper state for the block, an arguments state per call):
   turns thinking off; K2.7-Code's end with `<think>`, with no switch. The prompt's replay puts
   the output inside the thought or in content accordingly. Under K2 Instruct a `<think>` the
   model never writes would be read as a thought, the choice the DeepSeek V3 table made for the
-  same reason: one table serves the deployments that name the line's older parsers. One
+  same reason: one table covers checkpoints that share a call format and differ in how they open a thought. One
   departure from the older `kimi_thinking` parser, which read everything before `</think>` as
   the thought whether or not `<think>` came first: K2 Thinking starts in content here, so an
   output that closes a thought it never opened is content as written, the marker included (the
@@ -1424,9 +1401,7 @@ wrapper state for the block, an arguments state per call):
   from behind its last `◁think▷`, and not at all where it holds none. A call's id is minted, not
   the header's: the older parsers left the ids of this name to the gateway, which numbers them by
   the conversation for a model it knows as Kimi by its name, and still does. No group of the
-  registry reads with it: an operator names it. Under the gateway the name read alone gives way:
-  the registry's table reads a model it knows, and a table another source's names select reads the
-  others, as before the table came; `kimi` reads where nothing else does. Two departures from the
+  registry selects it automatically. An operator can select `kimi` explicitly. Two departures from the
   older `kimi` parser: text before `◁think▷` is content when the output is read whole, as the
   older parser's streamed reading had it (its whole reading put that text in the thought); and a
   thought between `<think>` and `</think>` is read as a thought, where the older parser left it in

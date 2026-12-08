@@ -277,13 +277,15 @@ async fn sized_on(router: &Router, capacity: u32, holders: bool) {
         (written, "p")
     };
     written["admissions"] = json!({ "batch": {
-        "enabled": true,
-        "mode": "enforce",
-        "priority": { "max": 0 },
-        "load_limits": [{ "used": { "sent.uncached_tokens": 1 }, "capacity": capacity }],
-        "queue_timeout_ms": 60_000,
-        "queue_size": 1,
-        "retry_after_s": { "min": 3, "max": 3 },
+        "load_limits": [{
+            "used": { "sent.uncached_tokens": 1 },
+            "capacity_per_worker": capacity,
+        }],
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 3, "max": 3 },
+            "queues": [{ "priority": { "max": 0 }, "size": 1, "timeout_ms": 60_000 }],
+        },
     } });
     let binding = json!({ "match": { "model": "*" }, "profile": profile, "admission": "batch" });
     written["bindings"] = json!([binding]);

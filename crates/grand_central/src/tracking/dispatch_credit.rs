@@ -21,7 +21,7 @@ use crate::tracking::rank_credit::{RankCredit, RankSend};
 use crate::{
     engine::{Candidate, RequestFacts, Target},
     tracking::{
-        rank_credit::{Credits, DispatchCounts, RankTable, SendSize, SentCredit},
+        rank_credit::{Credits, DispatchCounts, RankRows, RankTable, SendSize, SentCredit},
         Lease, Membership, Side,
     },
 };
@@ -996,40 +996,57 @@ pub(crate) struct UnlimitedPass<'a> {
 /// rule, and which pass reads is settled once a pass
 /// ([`DispatchCredit::limited`]): the pass of a count with no time limit
 /// and no report delay compares no cutoff and takes no delay off a sample.
-/// The count of sends of no stated size is as its word stands: beside a
-/// send that lands between the reads it may differ by that send.
+/// A pass makes its reads once ahead of the loop
+/// ([`DispatchCreditPass::rows`], [`UnlimitedPass::rows`]). The count of
+/// sends of no stated size is as its word stands: beside a send that lands
+/// between the reads it may differ by that send.
 pub(crate) trait ReportedSends {
     fn reported(&self, row: &Candidate) -> SentCredit;
 }
 
-impl ReportedSends for DispatchCreditPass<'_> {
+impl DispatchCreditPass<'_> {
+    /// The pass's reads for a stage's row loop, made once ahead of it: the
+    /// tally's slots, the cutoff and the delay are taken here, and the loop
+    /// loads none of them at a row.
     #[inline(always)]
-    fn reported(&self, row: &Candidate) -> SentCredit {
-        reported_through(&self.tally, row, |sample| self.through(sample))
+    pub(crate) fn rows(&self) -> impl ReportedSends + '_ {
+        let (delay, cutoff) = (self.delay, self.cutoff);
+        RowReads {
+            ranks: self.tally.rows(),
+            through: move |sample| released_through(sample, delay, cutoff),
+        }
     }
 }
 
-impl ReportedSends for UnlimitedPass<'_> {
+impl UnlimitedPass<'_> {
+    /// [`DispatchCreditPass::rows`] for a count with no time limit and no
+    /// report delay: a row's read releases through its report's sample.
     #[inline(always)]
-    fn reported(&self, row: &Candidate) -> SentCredit {
-        reported_through(&self.tally, row, |sample| sample)
+    pub(crate) fn rows(&self) -> impl ReportedSends + '_ {
+        RowReads {
+            ranks: self.tally.rows(),
+            through: |sample| sample,
+        }
     }
 }
 
-/// The sends of a row that holds a report, released through the instant
-/// `through` makes of the report's sample.
-#[inline(always)]
-fn reported_through(
-    tally: &Tally,
-    row: &Candidate,
-    through: impl FnOnce(u64) -> u64,
-) -> SentCredit {
-    debug_assert!(row.load.is_some(), "the row holds a report");
-    tally
-        .get(&(row.id, row.dp_rank))
-        .map_or_else(SentCredit::default, |since| {
-            since.sent_through(through(row.load_sampled_at_micros))
-        })
+/// One pass's reads of the rows that hold a report: the tally's slots, and
+/// the instant a row's read releases through, made of its report's sample.
+struct RowReads<'a, T> {
+    ranks: RankRows<'a>,
+    through: T,
+}
+
+impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
+    #[inline(always)]
+    fn reported(&self, row: &Candidate) -> SentCredit {
+        debug_assert!(row.load.is_some(), "the row holds a report");
+        self.ranks
+            .get(&(row.id, row.dp_rank))
+            .map_or_else(SentCredit::default, |since| {
+                since.sent_through((self.through)(row.load_sampled_at_micros))
+            })
+    }
 }
 
 #[cfg(test)]

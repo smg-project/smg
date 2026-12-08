@@ -17,7 +17,7 @@ categories = ["web-programming", "network-programming"]
 
 [features]
 default = ["grpc-client", "jemalloc-stats", "providers"]
-gateway-api = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:x509-parser"]
+gateway-api = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:x509-parser", "dep:smg-gateway-api", "smg-gateway-api/kubernetes"]
 tokenizers-v1 = ["llm-tokenizer/tokenizers-v1"]
 grpc-client = []
 jemalloc-stats = ["tikv-jemallocator/stats", "dep:tikv-jemalloc-ctl"]
@@ -95,8 +95,6 @@ uuid = { workspace = true, features = ["serde", "fast-rng"] }
 openai-protocol = { workspace = true, features = ["axum"] }
 smg-worker = { workspace = true, features = ["axum", "metrics", "runtime", "workflow"] }
 smg-service-discovery = { workspace = true, features = ["consul", "file", "fs-watch", "kubernetes", "slurm"] }
-reasoning-parser.workspace = true
-tool-parser.workspace = true
 smg-symphony.workspace = true
 smg-response-template = { workspace = true, features = ["symphony"] }
 wfaas.workspace = true
@@ -112,6 +110,7 @@ smg-wasm = { workspace = true, features = ["storage-hooks"] }
 smg-mesh.workspace = true
 smg-rl.workspace = true
 smg-grand-central = { workspace = true, features = ["in-process", "operator", "follower"] }
+smg-gateway-api = { workspace = true, optional = true }
 smg-grpc-client.workspace = true
 engine-zmq-client.workspace = true
 engine-zmq-adapter.workspace = true

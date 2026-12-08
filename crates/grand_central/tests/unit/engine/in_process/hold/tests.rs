@@ -14,7 +14,8 @@ use smg_worker::{
 
 use crate::{
     document::spec::{
-        Admission, AppliedSpec, BindingAdmission, DecodePick, FilterSpec, Override, PolicySpec,
+        Admission, AdmissionMode, AppliedSpec, BindingAdmission, DecodePick, FilterSpec, Override,
+        PolicySpec,
     },
     engine::{
         decision::{Decision, ShedReason, Targets, ADMISSION, ADMISSION_CLOSED},
@@ -52,8 +53,10 @@ mod bands;
 mod decode_call;
 mod limits;
 mod order;
+mod put_out;
 mod signals;
 mod sized;
+mod smallest_first;
 
 /// `document` under the generation `number`, whose first binding names
 /// the admission `batch`: on, under `enforce`, holding every band under
@@ -65,17 +68,28 @@ fn holding(
     queue_size: u16,
 ) -> PolicySpec {
     let written = json!({
-        "enabled": true,
-        "mode": "enforce",
         "load_limits": load_limits,
-        "queue_timeout_ms": 1000,
-        "queue_size": queue_size,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": queue_size, "timeout_ms": 1000 }],
+        },
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document
+}
+
+/// `document`, whose admission `batch` holds its bands in `queues` in
+/// place of its one queue, under that queue's size as the cap of them all.
+/// The queues leave no band under zero between them.
+fn queued(mut document: PolicySpec, queues: Value) -> PolicySpec {
+    let batch = document.admissions.get_mut("batch").expect("the admission");
+    let scheduler = batch.scheduler.as_mut().expect("a scheduler");
+    scheduler.size = scheduler.queues[0].size;
+    scheduler.queues = serde_json::from_value(queues).expect("the queues");
     document
 }
 
@@ -104,12 +118,12 @@ fn hosted(document: &PolicySpec) -> &'static InProcess {
 /// zero, with `load_limits` and the part `share` of each load limit's room.
 fn logging(mut document: PolicySpec, number: u64, load_limits: Value, share: f64) -> PolicySpec {
     let written = json!({
-        "enabled": true,
         "share": share,
         "load_limits": load_limits,
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        },
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = number;
@@ -191,7 +205,7 @@ fn request(
 #[test]
 fn a_request_that_passes_books_its_part_until_its_send_or_its_release() {
     // Two workers of two sends each: the load limit's ceiling is four.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -225,7 +239,7 @@ fn a_request_that_passes_books_its_part_until_its_send_or_its_release() {
 #[test]
 fn an_unbooked_requests_words_count_its_send_and_end_no_booking() {
     // Two workers of two sends each: the load limit's ceiling is four.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -247,16 +261,17 @@ fn an_unbooked_requests_words_count_its_send_and_end_no_booking() {
 /// Under `count-only` at a `share` under 1 a request of a held band that
 /// passes books its part as under `enforce`, in a host that does not say
 /// it holds requests. Requests that arrive together are judged against
-/// the room the others left, and this host uses its share of that room:
-/// the count says what `enforce` would hold. No request waits: one that
-/// does not pass is counted `would-hold` and placed at once with no part
-/// booked, and its send reaches the load limit as ever. A send and a release
-/// end a booking.
+/// the room the others left, and this host uses its share of that room
+/// and one part more: the count says what `enforce` would hold. No
+/// request waits: one that does not pass is counted `would-hold` and
+/// placed at once with no part booked, and its send reaches the load limit
+/// as ever. A send and a release end a booking.
 #[test]
 fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
     // Four workers of two sends each: the load limit's ceiling is eight,
-    // and this host's half of its room is four.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    // and this host's half of its room is four. A request passes where
+    // the host's other parts stand inside that half: four, and one more.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let engine = log_hosted(&logging(stock("round_robin"), 1, load_limits, 0.5));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
@@ -266,29 +281,33 @@ fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
     };
     let mut first = place();
     let second = place();
-    let passed = [place(), place()];
+    let passed = [place(), place(), place()];
     let mut over = place();
     let also_over = place();
-    assert_eq!(counted(engine, AdmissionResult::Passed), 4, "its half");
+    assert_eq!(
+        counted(engine, AdmissionResult::Passed),
+        5,
+        "its half and one part more"
+    );
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 2);
     assert_eq!(
         held(engine),
-        (vec![4.0], 4),
+        (vec![5.0], 5),
         "each pass is in the load limit ahead of its send, and no other request"
     );
     first.sent(Side::Single);
-    assert_eq!(held(engine), (vec![4.0], 3), "a send is read once");
+    assert_eq!(held(engine), (vec![5.0], 4), "a send is read once");
     over.sent(Side::Single);
-    assert_eq!(held(engine), (vec![5.0], 3), "read at its send alone");
+    assert_eq!(held(engine), (vec![6.0], 4), "read at its send alone");
     drop(second);
-    assert_eq!(held(engine), (vec![4.0], 2), "given up ahead of its send");
-    // Two sends and two bookings fill this host's half: the next request
-    // does not pass until a booking ends.
+    assert_eq!(held(engine), (vec![5.0], 3), "given up ahead of its send");
+    // Two sends and three bookings stand one part over this host's half:
+    // the next request does not pass until a booking ends.
     let third_over = place();
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 3);
     drop(passed);
     let fits = place();
-    assert_eq!(counted(engine, AdmissionResult::Passed), 5);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 6);
     assert_eq!(held(engine), (vec![3.0], 1));
     drop((first, over, also_over, third_over, fits));
     assert_eq!(held(engine), (vec![2.0], 0), "the two sends");
@@ -301,7 +320,7 @@ fn a_count_only_admission_at_a_share_under_one_books_a_pass_to_its_send() {
 #[test]
 fn a_count_only_admission_at_the_whole_share_books_nothing_behind_its_judgment() {
     // Two workers of two sends each: the load limit's ceiling is four.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let engine = log_hosted(&logging(stock("round_robin"), 1, load_limits, 1.0));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -348,7 +367,7 @@ fn a_count_only_admission_at_the_whole_share_books_nothing_behind_its_judgment()
 #[test]
 fn an_end_that_finds_no_booking_allocates_nothing() {
     // Two workers of four sends each: the load limit's ceiling is eight.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 4 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }]);
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
@@ -368,7 +387,7 @@ fn an_end_that_finds_no_booking_allocates_nothing() {
 #[test]
 fn a_request_its_rule_keeps_from_the_profile_books_until_its_send_or_its_release() {
     // Two workers of four sends each: the load limit's ceiling is eight.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 4 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }]);
     let mut document = holding(stock("round_robin"), 1, load_limits, 8);
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
@@ -415,7 +434,7 @@ fn a_request_its_rule_keeps_from_the_profile_books_until_its_send_or_its_release
 }
 
 /// A request of a held band with no room takes a ticket, and the
-/// admission holds its `queue_size` tickets at the most: the next request is
+/// admission's one queue holds its `size` tickets at the most: the next request is
 /// shed under the admission's name, with a retry hint of the admission's
 /// range. Room opens where a booked request is given up: the upkeep's pass
 /// reads the load limits again and gives the ticket its turn, with its part
@@ -424,7 +443,7 @@ fn a_request_its_rule_keeps_from_the_profile_books_until_its_send_or_its_release
 #[tokio::test]
 async fn a_request_with_no_room_waits_on_a_ticket_until_room_opens() {
     // Two workers of one send each: the load limit's ceiling is two.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -483,7 +502,7 @@ async fn a_request_with_no_room_waits_on_a_ticket_until_room_opens() {
 #[tokio::test]
 async fn a_pass_under_a_ticket_not_on_file_is_counted_as_a_new_arrivals() {
     // Two workers of one send each: the load limit's ceiling is two.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -526,7 +545,7 @@ async fn a_pass_under_a_ticket_not_on_file_is_counted_as_a_new_arrivals() {
 #[test]
 fn no_answer_is_counted_to_a_request_on_a_ticket_its_host_minted_itself() {
     // Two workers of one send each: the load limit's ceiling is two.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let document = holding(stock("round_robin"), 1, load_limits, 1);
     let engine = hosted(&document);
     let members = PublishedList::new(pool(2));
@@ -586,7 +605,7 @@ fn no_answer_is_counted_to_a_request_on_a_ticket_its_host_minted_itself() {
 async fn a_request_that_states_another_size_at_its_turn_ends_the_part_its_turn_booked() {
     // Two workers of a hundred tokens each: the load limit's ceiling is two
     // hundred.
-    let load_limits = json!([{ "used": { "sent.tokens": 1 }, "capacity": 100 }]);
+    let load_limits = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 100 }]);
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 1));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -635,7 +654,7 @@ async fn a_request_that_states_another_size_at_its_turn_ends_the_part_its_turn_b
 /// close's name. A request that fits passes all the same.
 #[tokio::test]
 async fn the_close_ends_a_ticket_and_declines_what_would_wait() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -690,7 +709,7 @@ async fn the_close_ends_a_ticket_and_declines_what_would_wait() {
 #[test]
 fn a_controllers_ask_states_its_ticket_its_term_and_whether_its_gateway_holds() {
     // Two workers of one send each: the load limit's ceiling is two.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
     let members = PublishedList::new(pool(2));
     let term = 3 << LeaseId::MINTED_UNDER;
@@ -769,7 +788,7 @@ fn a_controllers_ask_states_its_ticket_its_term_and_whether_its_gateway_holds() 
 #[test]
 fn a_new_leader_counts_the_hold_of_an_older_leaders_ticket() {
     // Two workers of one send each: the load limit's ceiling is two.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
     let members = PublishedList::new(pool(2));
     let term = 3 << LeaseId::MINTED_UNDER;
@@ -900,8 +919,8 @@ impl Sides {
 fn a_pair_books_its_prefill_to_its_send_and_its_decode_to_its_issue() {
     // Two prefills of two sends each, and two decodes of four.
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 2 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&holding(presets, 1, load_limits, 8));
@@ -941,15 +960,16 @@ fn a_pair_books_its_prefill_to_its_send_and_its_decode_to_its_issue() {
 /// A pair of a held band under `count-only` at a `share` under 1 takes the
 /// road of a pair whose admission holds requests. It is judged once, and
 /// a pass books its part on both pools under its lease, as under
-/// `enforce`. A pair with no room in this host's share of a pool is
-/// counted `would-hold` and placed at once, with no part booked.
+/// `enforce`. This host places its share of a pool's room and one pair
+/// more: the pair behind that one is counted `would-hold` and placed at
+/// once, with no part booked.
 #[test]
 fn a_pair_under_count_only_at_a_share_under_one_books_as_under_enforce() {
     // Two prefills of four sends each, and two decodes of eight: this
     // host's half of the prefills' room is four.
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 8 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 8 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = log_hosted(&logging(presets, 1, load_limits, 0.5));
@@ -966,14 +986,15 @@ fn a_pair_under_count_only_at_a_share_under_one_books_as_under_enforce() {
     assert_eq!(held(engine), (vec![1.0, 1.0], 0), "the prefill is a send");
 
     // Three more pairs fill this host's half of the prefills' room, and
-    // the next does not pass: its decode is a send at its issue, and its
-    // prefill is in no load limit ahead of its send.
-    let fitted: Vec<_> = (0..3).map(|_| place()).collect();
-    assert_eq!(held(engine), (vec![4.0, 4.0], 3));
+    // one pair more passes beside them: the host's other parts stand
+    // inside the half. The next does not pass: its decode is a send at its
+    // issue, and its prefill is in no load limit ahead of its send.
+    let fitted: Vec<_> = (0..4).map(|_| place()).collect();
+    assert_eq!(held(engine), (vec![5.0, 5.0], 4));
     let over = place();
-    assert_eq!(counted(engine, AdmissionResult::Passed), 4);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 5);
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 1);
-    assert_eq!(held(engine), (vec![4.0, 5.0], 3), "it books none");
+    assert_eq!(held(engine), (vec![5.0, 6.0], 4), "it books none");
     drop((first, fitted, over));
 }
 
@@ -1015,7 +1036,7 @@ fn asked(engine: &InProcess, lists: WorkerLists<'_>, seed: u64) -> Decision {
 fn a_controllers_single_under_count_only_is_counted_once_and_keeps_no_booking() {
     // Four workers of two sends each: the load limit's ceiling is eight, and a
     // half of its room is four.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let engine = served(&logging(stock("round_robin"), 1, load_limits, 0.5));
     let members = PublishedList::new(pool(4));
     for seed in 1..=6 {
@@ -1037,8 +1058,8 @@ fn a_controllers_pair_under_count_only_is_counted_once_and_keeps_no_booking() {
     // Two prefills of four sends each, and two decodes of eight: a half
     // of the prefills' room is four.
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 8 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 8 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = served(&logging(presets, 1, load_limits, 0.5));
@@ -1060,8 +1081,8 @@ fn a_controllers_pair_under_count_only_is_counted_once_and_keeps_no_booking() {
 #[test]
 fn a_later_decode_books_until_its_send_its_decode_call_or_its_prefills_end() {
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = holding(presets, 1, load_limits, 8);
@@ -1113,8 +1134,8 @@ fn a_later_decode_books_until_its_send_its_decode_call_or_its_prefills_end() {
 #[test]
 fn a_kept_decode_that_a_call_issues_books_on_to_its_send() {
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = holding(presets, 1, load_limits, 8);
@@ -1206,8 +1227,8 @@ fn a_kept_decode_that_a_call_issues_books_on_to_its_send() {
 #[test]
 fn a_kept_decode_issued_with_its_prefill_books_on_past_its_prefills_end() {
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = holding(presets, 1, load_limits, 8);
@@ -1282,8 +1303,8 @@ fn a_kept_side_books_on_to_its_send_under_count_only_at_a_share_under_one() {
     // Two workers a side of four sends each: this host's half of each
     // pool's room is four.
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = logging(presets, 1, load_limits, 0.5);
@@ -1399,7 +1420,7 @@ fn in_order_spec(mut document: PolicySpec) -> AppliedSpec {
 /// three.
 #[test]
 fn a_call_that_decides_again_is_asked_once_and_keeps_no_booking_of_a_pick_it_gave_up() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let engine = in_order(holding(stock("random"), 1, load_limits, 8));
     let list = pool(14);
     for worker in &list[..8] {
@@ -1476,7 +1497,7 @@ fn panicking(mut document: PolicySpec) -> &'static InProcess {
 #[test]
 fn a_decision_that_panics_leaves_no_part_booked() {
     let faulted = Some(Unplaced::Refused(DecisionRefused::Faulted));
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let engine = panicking(holding(stock("round_robin"), 1, load_limits, 8));
     let members = PublishedList::new(pool(2));
     for _ in 0..6 {
@@ -1487,8 +1508,8 @@ fn a_decision_that_panics_leaves_no_part_booked() {
     assert_eq!(held(engine), (vec![0.0], 0));
 
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 2 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 2 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = panicking(holding(presets, 2, load_limits, 8));
@@ -1500,16 +1521,17 @@ fn a_decision_that_panics_leaves_no_part_booked() {
     assert_eq!(held(engine), (vec![0.0, 0.0], 0));
 }
 
-/// A document one of whose admissions holds requests tells none of its
-/// leases their words in line: the number it tells in line by stands
-/// above its own, and no lease told under it bears that one. The last
-/// number a document can bear has none above it: the word stands at a
-/// number no document of the engine bears, one under its first document's
-/// or between two in a row. A document that holds nothing tells its own
-/// leases in line.
+/// A document one of whose admissions holds requests issues no decode
+/// side in line: the number it issues in line by stands above its own,
+/// and no lease told under it bears that one. The last number a document
+/// can bear has none above it: the word stands at a number no document of
+/// the engine bears, one under its first document's or between two in a
+/// row. A document that holds nothing issues in line behind its own
+/// leases. Each of them tells the words of its own leases in line, by its
+/// own number.
 #[test]
-fn a_document_that_holds_requests_tells_no_lease_in_line() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+fn a_document_that_holds_requests_issues_no_decode_side_in_line() {
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let holds = |number: u64| {
         validated(&holding(
             stock("round_robin"),
@@ -1524,16 +1546,21 @@ fn a_document_that_holds_requests_tells_no_lease_in_line() {
         validated(&document)
     };
     let told = |engine: &InProcess| engine.document.load_full().tells_in_line();
+    let words = |engine: &InProcess| engine.document.load_full().tells_own();
     let last = u64::MAX;
 
     let engine = InProcess::new(holds(0));
     assert_eq!(told(&engine), 1, "the number above its own");
+    assert_eq!(words(&engine), 0, "its leases' words by its own number");
     engine.apply(holds(1)).expect("a number above the standing");
     assert_eq!(told(&engine), 2);
+    assert_eq!(words(&engine), 1);
     engine.apply(plain(7)).expect("a number above the standing");
     assert_eq!(told(&engine), 7, "a document that holds nothing: its own");
+    assert_eq!(words(&engine), 7);
     engine.apply(holds(last)).expect("the last number");
     assert_eq!(told(&engine), 6, "between two documents in a row");
+    assert_eq!(words(&engine), last);
 
     let engine = InProcess::new(holds(last));
     assert_eq!(told(&engine), last - 1, "under the first document's");
@@ -1546,13 +1573,34 @@ fn a_document_that_holds_requests_tells_no_lease_in_line() {
     assert_eq!(told(&engine), last - 2);
 }
 
+/// A document one of whose admissions may put a placed request out tells
+/// no lease's word in line: the number stands above its own, where its
+/// decode calls' stands, and each word takes the door out of line, where a
+/// lease's last word ends its request's listing. A document whose queues
+/// state no such right tells its leases' words by its own number.
+#[test]
+fn a_document_that_may_put_a_request_out_tells_no_lease_in_line() {
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let holds = |number: u64| holding(stock("round_robin"), number, load_limits.clone(), 4);
+    let words = |engine: &InProcess| engine.document.load_full().tells_own();
+    let engine = InProcess::new(validated(&holds(1)));
+    assert_eq!(words(&engine), 1, "no queue states the right");
+    let next = validated(&put_out::putting_out(holds(2)));
+    engine.apply(next).expect("a number above the standing");
+    assert_eq!(words(&engine), 3, "the number above its own");
+    engine
+        .apply(validated(&holds(5)))
+        .expect("a number above the standing");
+    assert_eq!(words(&engine), 5);
+}
+
 /// A thread keeps a document for one entry more behind an apply, and may
 /// be told there a lease the next document issued. The document in force
 /// tells that word: the request's send ends its booking on the load limits of
 /// the document that booked it, and the load limit reads the request once.
 #[test]
 fn a_lease_of_the_next_document_is_told_by_the_document_in_force() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits.clone(), 8));
     // What a thread that read the first document keeps of it.
     let kept = engine.document.load_full();
@@ -1600,7 +1648,7 @@ fn a_lease_of_the_next_document_is_told_by_the_document_in_force() {
 #[test]
 fn a_request_that_names_its_profile_is_held_by_its_bindings_admission() {
     // Two workers of one send each: the load limit's ceiling is two.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let mut document = stock("round_robin");
     let other = document.profiles["round_robin"].clone();
     document.profiles.insert("other".to_owned(), other);
@@ -1613,8 +1661,8 @@ fn a_request_that_names_its_profile_is_held_by_its_bindings_admission() {
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let applied = applied.expect("the document validates");
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
-    // The document held for the named profile tells no lease in line
-    // either: it tells by the number of the document in force.
+    // The document held for the named profile issues no decode side in
+    // line either: it issues by the number of the document in force.
     let document = engine.in_force();
     let other = document
         .named(0, b"other")
@@ -1651,7 +1699,7 @@ fn a_request_that_names_its_profile_is_held_by_its_bindings_admission() {
 /// counted as passed, under `count-only` too, at either share.
 #[test]
 fn a_request_at_a_pool_with_no_worker_passes_with_nothing_booked() {
-    let load_limits = || json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limits = || json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let engines = [
         hosted(&holding(stock("round_robin"), 1, load_limits(), 8)),
         log_hosted(&logging(stock("round_robin"), 1, load_limits(), 0.5)),
@@ -1685,7 +1733,7 @@ fn a_request_at_a_pool_with_no_worker_passes_with_nothing_booked() {
 #[test]
 #[should_panic(expected = "the caller read the load limits' word")]
 fn the_step_holds_its_callers_word_to_the_load_limits_own() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let engine = log_hosted(&logging(stock("round_robin"), 1, load_limits, 1.0));
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
@@ -1718,7 +1766,7 @@ fn the_step_holds_its_callers_word_to_the_load_limits_own() {
 #[tokio::test]
 async fn a_ticket_that_waits_across_a_pushed_spec_has_a_list_asked() {
     // One worker of one send: the load limit's ceiling is one.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits.clone(), 8));
     let members = PublishedList::new(pool(1));
     let place = |ticket: Option<Ticket>| {
@@ -1761,8 +1809,8 @@ async fn a_ticket_that_waits_across_a_pushed_spec_has_a_list_asked() {
 #[test]
 fn a_chosen_decode_its_host_gives_up_by_name_leaves_with_its_prefill() {
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = holding(presets, 1, load_limits, 8);
@@ -1803,8 +1851,8 @@ fn a_chosen_decode_its_host_gives_up_by_name_leaves_with_its_prefill() {
 #[test]
 fn a_kept_decode_issued_with_its_prefill_books_on_past_its_prefills_release() {
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = holding(presets, 1, load_limits, 8);
@@ -1906,7 +1954,7 @@ fn panicking_at_an_end(mut document: PolicySpec) -> &'static InProcess {
 /// chosen leave no part on the load limits.
 #[test]
 fn a_stage_that_panics_at_a_leases_end_leaves_no_part_booked() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let engine = panicking_at_an_end(holding(stock("round_robin"), 1, load_limits, 8));
     let members = PublishedList::new(pool(2));
     let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
@@ -1916,8 +1964,8 @@ fn a_stage_that_panics_at_a_leases_end_leaves_no_part_booked() {
     assert_eq!(held(engine), (vec![0.0], 0), "a single given up");
 
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 2 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 2 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = holding(presets, 2, load_limits, 8);
@@ -1946,7 +1994,7 @@ fn a_stage_that_panics_at_a_leases_end_leaves_no_part_booked() {
 /// One whose document turns none on closes in silence.
 #[test]
 fn a_close_is_said_under_an_admission_and_is_silent_with_none() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
     let said = logged(|| engine.close_admission());
     assert_eq!(said.lines().count(), 1, "{said}");

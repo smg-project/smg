@@ -59,7 +59,7 @@ async fn native_responses_websocket_uses_auth_validation_and_grpc_tool_pipeline(
         .max_payload_size(1024 * 1024)
         .build_unchecked();
     config.health_check.disable_health_check = true;
-    config.tool_call_parser = Some("qwen".into());
+    config.tool_call_parser = Some("qwen3".into());
     config.api_key = Some("fixture-key".into());
     config.enable_responses_websocket = true;
     config.max_concurrent_requests = 1;

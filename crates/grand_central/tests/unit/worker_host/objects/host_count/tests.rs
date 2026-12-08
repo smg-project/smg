@@ -400,11 +400,13 @@ fn a_row_that_leaves_keeps_its_leases_on_its_object_until_they_end() {
     assert_eq!(Arc::strong_count(&object), 1, "the last end lets it go");
 }
 
-/// A worker's new life counts its own row's leases alone, on a running
-/// state of its own: the leases of the life before it stay on that
-/// life's object, and end there.
+/// A worker's new life reads the leases of the life before it. Its object
+/// is laid in the place of that life's and takes its running state, so
+/// the two step one number: an end of the life before it is taken off
+/// that number, and a lease of the new life books it. The old row's
+/// entry leaves with the replacement, so one row answers the number.
 #[test]
-fn a_workers_new_life_counts_its_own_rows_leases() {
+fn a_workers_new_life_reads_the_leases_of_the_life_before_it() {
     let replica = Replica::new();
     let old = replica.write(A);
     replica.file(1, old);
@@ -415,13 +417,16 @@ fn a_workers_new_life_counts_its_own_rows_leases() {
     let new = replica.life(A, 2);
     assert_ne!(old, new);
     let object = replica.at(A);
-    assert_eq!(object.load(), 0, "no lease of the life before it");
+    assert!(!Arc::ptr_eq(&before, &object), "another object");
+    assert_eq!(object.load(), 2, "the leases of the life before it");
+    let answers = [old, new].map(|row| replica.objects.count_of(row).is_some());
+    assert_eq!(answers, [false, true], "the old row's entry left");
     replica.file(3, new);
-    assert_eq!((object.load(), before.load()), (1, 2));
+    assert_eq!((object.load(), before.load()), (3, 3));
     replica.end(1);
     assert_eq!(
         (object.load(), before.load()),
-        (1, 1),
+        (2, 2),
         "an end of the life before it"
     );
     replica.end(3);

@@ -50,8 +50,9 @@ pub fn encode_single_token_stops(
                 Ok(encoding) => match encoding.token_ids() {
                     [id] => Some(*id),
                     ids => {
+                        // A stop is request text: neither event of this match
+                        // writes it, only its token count or the error.
                         debug!(
-                            stop = %stop,
                             token_count = ids.len(),
                             "string stop is not single-token; handled by router-side stop decoder"
                         );
@@ -60,7 +61,6 @@ pub fn encode_single_token_stops(
                 },
                 Err(e) => {
                     warn!(
-                        stop = %stop,
                         error = %e,
                         "Failed to encode string stop sequence; relying on router-side stop decoder"
                     );
@@ -124,10 +124,18 @@ pub fn take_vllm_string_stops(
 mod tests {
     use std::{
         cell::Cell,
+        fmt::{self, Write as _},
         hash::{Hash, Hasher},
+        sync::{Arc, Mutex},
     };
 
-    use super::append_new_ids;
+    use llm_tokenizer::{traits::Tokenizer, HuggingFaceTokenizer};
+    use tracing::{
+        field::{Field, Visit},
+        span, Event, Metadata, Subscriber,
+    };
+
+    use super::{append_new_ids, encode_single_token_stops};
 
     thread_local! {
         static COMPARISONS: Cell<u64> = const { Cell::new(0) };
@@ -178,6 +186,82 @@ mod tests {
                 work <= bound,
                 "{work} comparisons for {n} held and {n} new ids, over {bound}"
             );
+        }
+    }
+
+    /// The fields of every event of this module, one ` name=value` list an
+    /// event.
+    struct Capture(Arc<Mutex<Vec<String>>>);
+
+    impl Subscriber for Capture {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target() == "engine_zmq_adapter::stops"
+        }
+
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+        fn event(&self, event: &Event<'_>) {
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0.lock().unwrap().push(fields.0);
+        }
+
+        fn enter(&self, _: &span::Id) {}
+
+        fn exit(&self, _: &span::Id) {}
+    }
+
+    /// One event's fields, each written ` name=value`.
+    struct Fields(String);
+
+    impl Visit for Fields {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            write!(self.0, " {}={value:?}", field.name()).unwrap();
+        }
+    }
+
+    /// A word-level vocabulary of `hello` and `world` that lacks its own
+    /// unknown token: `hello world` encodes to two ids, and a word outside
+    /// the vocabulary fails to encode.
+    const TWO_WORDS: &str = r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
+        "decoder": null, "model": {"type": "WordLevel", "vocab": {"hello": 0, "world": 1},
+        "unk_token": "<unk>"}}"#;
+
+    #[test]
+    fn the_stop_events_write_the_count_and_the_error_but_not_the_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokenizer.json");
+        std::fs::write(&path, TWO_WORDS).unwrap();
+        let tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap());
+        // A stop of two tokens and a stop the vocabulary cannot encode: one
+        // reaches the debug event of the function, the other its warn event.
+        let stops = ["hello world".to_owned(), "stranger".to_owned()];
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut ids = Vec::new();
+        tracing::subscriber::with_default(Capture(Arc::clone(&events)), || {
+            encode_single_token_stops(&stops, &mut ids, Some(&tokenizer));
+        });
+
+        assert!(ids.is_empty(), "neither stop is a single token: {ids:?}");
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].contains(" token_count=2"), "{events:?}");
+        assert!(events[1].contains(" error="), "{events:?}");
+        for event in &*events {
+            for stop in &stops {
+                assert!(
+                    !event.contains(stop.as_str()),
+                    "an event writes the stop {stop:?}:{event}"
+                );
+            }
         }
     }
 }

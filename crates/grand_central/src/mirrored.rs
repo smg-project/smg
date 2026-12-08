@@ -105,6 +105,7 @@ pub fn release_reason() -> &'static [&'static str] {
             CommitFailed,
             Expired,
             WorkerRemoved,
+            Preempted,
         }
     )
 }

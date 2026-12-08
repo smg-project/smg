@@ -45,6 +45,9 @@ use crate::{
     tracking::{DecisionGuard, Placement},
 };
 
+mod encode;
+mod order;
+
 /// A prompt's tokens in these cases: 256 blocks, as many as a request
 /// carries hashes for.
 const PROMPT: u32 = 4_096;
@@ -57,7 +60,7 @@ const FLOOR: f64 = 1_024.0;
 /// One load limit of the tokens left to prefill over two workers of 6,144 each:
 /// its ceiling is three whole prompts.
 fn load_limits() -> Value {
-    json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 6144 }])
+    json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 6144 }])
 }
 
 /// A prompt of [`PROMPT`] tokens from `first` on: two that start 4,096
@@ -912,9 +915,9 @@ async fn a_ticket_keeps_the_part_it_was_issued_for() {
     );
 }
 
-/// An entry's reserve holds over a load limit of the tokens left to prefill
-/// as over any other. A band under the entry takes a ticket at its band's
-/// ceiling, and a request of the entry's band books into the reserve. The
+/// A queue's reserve holds over a load limit of the tokens left to prefill
+/// as over any other. A band under the queue takes a ticket at its band's
+/// ceiling, and a request of the queue's band books into the reserve. The
 /// ticket's turn books the part of its issue under that ceiling, and every
 /// booking ends whole: nothing stands booked behind the last request.
 #[tokio::test]
@@ -922,10 +925,16 @@ async fn a_reserve_holds_a_band_at_its_ceiling_of_the_tokens_left_to_prefill() {
     // Three whole prompts fill the load limit. The bands from -10 to -1
     // reserve a quarter of it: the bands under them read two prompts and a
     // quarter.
-    let mut document = holding(stock("cache_aware"), 1, load_limits(), 8);
-    let entry = json!({ "priority": { "min": -10, "max": -1 }, "reserved_share": 0.25 });
-    let batch = document.admissions.get_mut("batch");
-    batch.expect("the admission").bands = vec![serde_json::from_value(entry).expect("an entry")];
+    let queues = json!([
+        { "priority": { "max": -11 }, "size": 8, "timeout_ms": 1000 },
+        {
+            "priority": { "min": -10, "max": -1 },
+            "size": 8,
+            "timeout_ms": 1000,
+            "reserved_share": 0.25,
+        },
+    ]);
+    let document = queued(holding(stock("cache_aware"), 1, load_limits(), 8), queues);
     let (engine, _tree) = lending(validated(&document));
     let engine = kept(engine);
     let members = PublishedList::new(pool(2));
@@ -1054,7 +1063,7 @@ fn a_send_of_text_alone_counts_what_its_holder_leaves() {
 #[tokio::test]
 async fn a_ticket_of_a_load_limit_of_whole_tokens_books_its_whole_prompt_under_the_term() {
     // Two workers of 6,144 tokens each: the limit is three whole prompts.
-    let whole_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity": 6144 }]);
+    let whole_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 6144 }]);
     let engine = hosted(&holding(stock("round_robin"), 1, whole_tokens, 8));
     let members = PublishedList::new(pool(2));
     let tokens = prompt(0);
@@ -1134,10 +1143,23 @@ fn a_spec_whose_load_limit_reads_the_term_is_warned_of_its_read_depth() {
     deep.view.max_block_hashes = 257;
     let said = logged(|| _ = hosted(&deep));
     assert_eq!(warned(&said), 0, "a deeper view: {said}");
-    let whole_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity": 6144 }]);
+    let whole_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 6144 }]);
     let plain = holding(stock("round_robin"), 1, whole_tokens, 8);
     let said = logged(|| _ = hosted(&plain));
     assert_eq!(warned(&said), 0, "a load limit of whole tokens: {said}");
+
+    // The engine's door reads a checked spec as a start reads the one it
+    // takes ([`InProcess::warn_of_start`]): whether an admission's load
+    // limit is sized stands in the checked spec.
+    let sized = holding(stock("round_robin"), 1, load_limits(), 8);
+    let counted = logging(stock("round_robin"), 1, load_limits(), 0.5);
+    let at_door = logged(|| InProcess::warn_of_start(&validated(&sized)));
+    assert!(at_door.contains("by_match=false by_line=true"), "{at_door}");
+    for spec in [&sized, &counted, &deep, &plain] {
+        let at_door = logged(|| InProcess::warn_of_start(&validated(spec)));
+        let at_start = logged(|| _ = hosted(spec));
+        assert_eq!(warned(&at_door), warned(&at_start), "{at_door}");
+    }
 }
 
 /// A spec may hold both readers of the estimate: a binding that matches
@@ -1153,9 +1175,10 @@ fn a_match_by_the_estimate_stands_beside_a_load_limit_of_the_term() {
         "profiles":{
           "cold":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
           "warm":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
-        "admissions":{"batch":{"enabled":true,
-          "load_limits":[{"used":{"sent.uncached_tokens":1},"capacity":6144}],
-          "queue_timeout_ms":1000,"queue_size":8,"retry_after_s":{"min":1,"max":2}}},
+        "admissions":{"batch":{
+          "load_limits":[{"used":{"sent.uncached_tokens":1},"capacity_per_worker":6144}],
+          "scheduler":{"retry_after_s":{"min":1,"max":2},
+            "queues":[{"priority":{"max":-1},"size":8,"timeout_ms":1000}]}}},
         "bindings":[
           {"match":{"model":"*","uncached_tokens":{"min":4096}},"profile":"cold",
            "admission":"batch"},
@@ -1377,8 +1400,9 @@ fn count_only_counts_by_the_part_that_enforce_books() {
 
 /// Under `count-only` at a `share` under 1 a pass books its estimate, as
 /// under `enforce`: this host's half of the load limit is a prompt and a half,
-/// so behind one whole send two requests of the held prompt pass and the
-/// third is counted `would-hold`. Sized whole, none would pass.
+/// so behind one whole send two requests of the held prompt fill it, a
+/// third passes beside them as the one part more, and the fourth is
+/// counted `would-hold`. Sized whole, a second would not pass.
 #[test]
 fn a_share_under_one_books_a_pass_at_its_estimate() {
     let catalog = StageRegistry::builtin().stating_priorities();
@@ -1396,13 +1420,14 @@ fn a_share_under_one_books_a_pass_at_its_estimate() {
     };
     let mut first = place(0);
     first.sent(Side::Single);
-    let booked = [place(-100), place(-100)];
-    let half = 1.5 * f64::from(PROMPT);
-    assert_eq!(held(engine), (vec![half], 2), "each at the floor");
+    let booked = [place(-100), place(-100), place(-100)];
+    // The half, and the floor of the one part more.
+    let stood = 1.75 * f64::from(PROMPT);
+    assert_eq!(held(engine), (vec![stood], 3), "each at the floor");
     let over = place(-100);
-    assert_eq!(counted(engine, AdmissionResult::Passed), 2);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 3);
     assert_eq!(counted(engine, AdmissionResult::WouldHold), 1);
-    assert_eq!(held(engine), (vec![half], 2), "placed with no part");
+    assert_eq!(held(engine), (vec![stood], 3), "placed with no part");
     drop((booked, over));
     assert_eq!(held(engine), (vec![f64::from(PROMPT)], 0), "the send");
 }
@@ -1749,8 +1774,8 @@ fn pairing<'a>(
 /// decodes' is out of reach.
 fn pair_load_limits() -> Value {
     json!([
-        { "pool": "prefill", "used": { "sent.uncached_tokens": 1 }, "capacity": 6144 },
-        { "pool": "decode", "used": { "sent.uncached_tokens": 1 }, "capacity": 1_000_000 },
+        { "pool": "prefill", "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 6144 },
+        { "pool": "decode", "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 1_000_000 },
     ])
 }
 
@@ -2022,19 +2047,21 @@ fn a_pair_is_judged_by_its_estimate_under_count_only_as_under_enforce() {
 /// prompt of one has no room, and the load limits read as they did. A pair
 /// of a prompt nobody holds is counted `would-hold`.
 ///
-/// At the whole `share` three prefill sends stand first, of 9,216 tokens
-/// together under a ceiling of 12,288. At the half `share` this host's part
-/// of the ceiling is 6,144, and one send of 4,096 stands first.
+/// Three prefill sends stand first, of 9,216 tokens together under a
+/// ceiling of 12,288. At a `share` of three quarters they are this host's
+/// whole part of the ceiling. A pair at the floor passes beside them as
+/// the host's one part more, and a kept booking would hold the next. A
+/// whole prompt is more than the room that is left, at either share.
 #[test]
 fn the_lists_own_decision_judges_a_pair_by_its_estimate_under_count_only() {
     let (seen, other, unseen) = (prompt(0), prompt(1_000_000), prompt(2_000_000));
     let trace = [(0, &seen), (-100, &other), (-100, &seen)];
-    for (share, standing) in [(1.0, &trace[..]), (0.5, &trace[..1])] {
+    for share in [1.0, 0.75] {
         let presets = keyed_by_block(pair_presets());
         let engine = log_hosted(&logging(presets, 1, pair_load_limits(), share));
         let sides = Sides::two();
         let mut sent = Vec::new();
-        for &(priority, tokens) in standing {
+        for (priority, tokens) in trace {
             let entry = Entry(tokens);
             let placed = engine.place(&pairing(priority, None, sides.lists(), &entry, &()));
             let mut pair = placed.map(Placement::kept).expect("room");

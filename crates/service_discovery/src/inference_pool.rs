@@ -32,20 +32,34 @@ use std::{
     fmt,
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
+use futures::StreamExt;
 use k8s_openapi::{api::core::v1::Pod, apimachinery::pkg::apis::meta::v1::LabelSelector};
+use kube::{
+    api::Api,
+    runtime::{reflector, watcher, WatchStreamExt},
+    Client,
+};
 use openai_protocol::worker::{ConnectionMode, WorkerType};
 use smg_worker::{
     identity::endpoint::Endpoint,
     inference_pool::{InferencePoolKey, INFERENCE_POOL_LABEL},
 };
-use tracing::warn;
+use tokio::{
+    sync::{watch, Notify},
+    time,
+};
+use tracing::{debug, error, info, warn};
 
 use super::{
-    kubernetes::{pod_ip, pod_is_ready, POD_NAME_LABEL, POD_UID_LABEL},
+    config::DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
+    host::DiscoveryHost,
+    kubernetes::{drive_watch, pod_ip, pod_is_ready, POD_NAME_LABEL, POD_UID_LABEL},
     label_selector::{LabelSelectorError, LabelSelectorMatcher},
-    provider::DiscoveredWorker,
+    provider::{DiscoveredWorker, DiscoveryKind},
+    reconciler::{self, DesiredState},
 };
 
 /// The application protocol that puts a pool on gRPC (HTTP/2 over cleartext).
@@ -289,13 +303,6 @@ fn routable_pod(pod: &Pod) -> Option<(&str, &str, IpAddr)> {
 /// Callers that also want [`shadowed_inference_pool_endpoints`] project once
 /// with [`project_inference_pool_endpoints`], pass `&endpoints` to the shadow
 /// check, and move `endpoints` here so both read the same projection.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the InferencePool provider that hands these to the reconciler lands separately"
-    )
-)]
 pub(crate) fn inference_pool_workers(
     endpoints: Vec<InferencePoolEndpoint>,
 ) -> Vec<DiscoveredWorker> {
@@ -334,6 +341,125 @@ pub(crate) fn inference_pool_workers(
             })
         })
         .collect()
+}
+
+/// Configuration for [`run_inference_pool_discovery`].
+#[derive(Debug, Clone)]
+pub struct InferencePoolDiscoveryConfig {
+    /// Optional single namespace to watch Pods in (`None` watches all namespaces).
+    pub namespace: Option<String>,
+    /// Periodic reconciliation interval for retrying deferred or failed updates.
+    pub check_interval: Duration,
+}
+
+impl Default for InferencePoolDiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            namespace: None,
+            check_interval: Duration::from_secs(DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS),
+        }
+    }
+}
+
+/// Pure projection from live `InferencePoolTarget` specs and Pods into a
+/// reconciler [`DesiredState`], warning on endpoints shadowed by an earlier
+/// pool in key order.
+pub(crate) fn desired_inference_pool_state(
+    targets: &[InferencePoolTarget],
+    pods: &[Arc<Pod>],
+) -> DesiredState {
+    let endpoints = project_inference_pool_endpoints(targets, pods);
+    for shadowed in shadowed_inference_pool_endpoints(&endpoints) {
+        warn!(
+            pool = %shadowed.endpoint.pool,
+            kept_by = %shadowed.kept_by,
+            pod = %shadowed.endpoint.pod_name,
+            port = shadowed.endpoint.port,
+            "InferencePool endpoint shadowed by another pool at the same address; keeping lower pool key"
+        );
+    }
+    DesiredState::from_workers(inference_pool_workers(endpoints))
+}
+
+/// Runs one `InferencePool` worker reconciliation pass against `host`, dropping
+/// addresses owned by foreign sources so an `Upsert` never overwrites a manual,
+/// classic Kubernetes, or mesh-imported worker.
+pub(crate) async fn reconcile_inference_pools(
+    targets: &[InferencePoolTarget],
+    pods: &[Arc<Pod>],
+    host: &dyn DiscoveryHost,
+) {
+    let started_at = time::Instant::now();
+    let mut desired = desired_inference_pool_state(targets, pods);
+    reconciler::drop_foreign_addresses(&mut desired, host, DiscoveryKind::InferencePool);
+    reconciler::reconcile(&desired, DiscoveryKind::InferencePool, host, started_at).await;
+}
+
+/// Watches Kubernetes Pods and live `InferencePoolTarget` updates, reconciling
+/// `smg.ai/inference-pool`-labelled workers owned by `DiscoveryKind::InferencePool`.
+///
+/// Runs until dropped (the caller selects on its shutdown token) or until the
+/// `targets` watch sender is dropped.
+pub async fn run_inference_pool_discovery(
+    client: Client,
+    config: InferencePoolDiscoveryConfig,
+    mut targets: watch::Receiver<Vec<InferencePoolTarget>>,
+    host: Arc<dyn DiscoveryHost>,
+) {
+    let pods: Api<Pod> = match &config.namespace {
+        Some(namespace) => Api::namespaced(client, namespace),
+        None => Api::all(client),
+    };
+    let (store, writer) = reflector::store::<Pod>();
+    let notify = Notify::new();
+
+    let stream = watcher(pods, watcher::Config::default())
+        .modify(|pod| pod.metadata.managed_fields = None)
+        .default_backoff()
+        .reflect(writer)
+        .boxed();
+
+    let reconcile_loop = async {
+        if store.wait_until_ready().await.is_err() {
+            error!(
+                "InferencePool Pod watcher dropped before initial sync; reconciliation disabled"
+            );
+            return;
+        }
+        info!(
+            namespace = config.namespace.as_deref().unwrap_or("*"),
+            check_interval_secs = config.check_interval.as_secs(),
+            "InferencePool Pod store synced; reconciling on change and periodically"
+        );
+        let mut interval = time::interval(config.check_interval);
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        interval.tick().await;
+
+        let mut current_targets = targets.borrow_and_update().clone();
+        reconcile_inference_pools(&current_targets, &store.state(), host.as_ref()).await;
+
+        loop {
+            tokio::select! {
+                () = notify.notified() => {
+                    time::sleep(Duration::from_secs(1)).await;
+                }
+                changed = targets.changed() => {
+                    if changed.is_err() {
+                        debug!("InferencePool targets watch closed; stopping discovery");
+                        return;
+                    }
+                    current_targets.clone_from(&targets.borrow_and_update());
+                }
+                _ = interval.tick() => {}
+            }
+            reconcile_inference_pools(&current_targets, &store.state(), host.as_ref()).await;
+        }
+    };
+
+    tokio::select! {
+        () = drive_watch(stream, &notify) => {}
+        () = reconcile_loop => {}
+    }
 }
 
 #[cfg(test)]

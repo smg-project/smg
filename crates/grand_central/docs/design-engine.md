@@ -416,6 +416,9 @@ A pair's host states its standing vetoes the same way, the places each list's ve
 Each side reads its own, under an encode request too, and a pair's or an encode request's own mask is refused under the name `places`.
 An encode request's host states the encoders' vetoes beside their list as well (`EncodeLists::encoders_stalled`, `encoders_held`), and the encode side reads them.
 
+A pair's host answers its admission a worker at a time (`PairAdmission::has_capacity`, `PairAdmission::has_room`), or a side at once where it keeps no gate on it (`PairAdmission::open_sides`).
+A decision that reads its lists whole asks no place of a side its host says is open, and each row of that side reads as its place would answer.
+
 ### 5.5 The decision **[built]**
 
 ```rust
@@ -662,13 +665,29 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    The rule is asked of its pick all the same.
 
    A scorer holds a single request the same way where it orders by its rows (`Scorer::orders_by_its_rows`).
-   Such a scorer's order of two rows can turn on a third: it sets a row against a figure it takes over every row it is handed, their mean or their least.
+   Such a scorer's order of two rows can turn on a third: it sets a row against a figure over every row it is handed, their mean or their least.
    The rule is asked of every worker of the list ahead of the first decision, and every decision of the call is made among the workers the rule takes.
+
    So the figure counts no worker the request cannot be sent to, as under classic, which narrows its candidates by the rule ahead of its policy.
    Such a request takes the full path.
+
    The built-in `prefix-affinity`, `warmup-slice`, `least-load` and `resident-work` say so.
    So does `least-cost` where it prices a worker with no report over the least cost, or ties the workers within a margin of it.
-   So the `cache_aware`, `least_load` and `power_of_two` presets hold such a request.
+   So does `consistent-hash` under a bounded-load rule, which holds a key's owner against the mean of the requests in flight.
+   So the `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets hold such a request.
+
+   A first attempt that states no demand and no budget is the exception, over 16 workers or more, where every single place of the document is a draw of two (step 3).
+   Its place is drawn ahead of its making: the draw asks the rule of each worker drawn, and draws past one it refuses, as past one a filter refuses.
+   So it compares two distinct uniform draws among the rule's workers the filters keep: the full path's pick.
+   Past the draws' bound, or over a data-parallel engine's ranks, the rule is asked of the list and the full path decides.
+
+   A list whose draws ran out is asked with no draw tried for its next ruled requests, from one to fifteen, until a draw answers.
+   So a rule that takes few workers pays one draw in sixteen requests over a short list, and not one at each.
+   A longer list waits later and less: a draw that runs out costs the same over any list, and asking the list costs more.
+
+   Another rule's draw that answers ends that wait, so a list is wary for a while behind a request of a rule that takes few of its workers.
+   A ruled request over a wary list asks its rule of two workers drawn at random ahead of its draw, and of a third where the two differ.
+   Where the rule refuses most of them, no draw is tried, and the list is asked at once: the full path decides as before.
 
    Under a profile that holds no request so, the rule is asked of the worker picked.
    Where it refuses that worker, the call decides again among the workers the rule takes.
@@ -677,6 +696,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
 
    A pair and an encode request take the full path, and they are held to their rule's workers the same way where a picker that may decide a side of the pair takes turns.
    The rule is asked of every prefill and then of every decode ahead of the first decision.
+   For a pair's own request that states a hard demand it is asked among the workers that meet the demand.
    A list of which it refuses a worker and takes another is decided among the workers it takes, and a list of which it refuses none takes the turn a request with no rule takes.
    Where it takes no worker of a list, or no prefill that pairs with a decode, the first decision is made over the lists whole.
    A side of that decision takes no turn of its list where every profile that may decide the side runs under the crate's own `round-robin`.
@@ -684,6 +704,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    A host whose rule answers of a worker's construction alone can lend a cell beside it (`RuleCell`, `PlaceRequest::admits_kept`): one cell a rule, for the two lists of one generation.
    The first request asks, and the cell keeps the places the rule takes.
    A later request is held to them and asks the rule of neither list ahead.
+   A pair's own request that states a hard demand is held to the ones of them that meet the demand.
    Where they leave no prefill that pairs with a decode, or no decode, it is decided as the first was, over the lists whole.
    The rule is asked of each pick's two workers all the same, so a rule that turns under its cell sends no request to a worker it refuses.
    It costs the evenness of its turns, and a placement where it takes no kept place: that request is shed.
@@ -707,7 +728,8 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    A request that states none is picked there.
    One that states a key follows its key's settled pin there, where the rule's assignment decides its place's request with no key and the rule holds no cap (the short path, above).
    Any other one that states a key is made with the key that word derived, and its rule decides it: no source is read twice.
-   Where the counts of sends, with an admission's load limits, are all that take a lease's events and no sample is kept, the call asks that pick ahead of its maker too, and the placement owes its send (section 6).
+   Where the counts of sends, with an admission's load limits, are all that take a lease's events and no sample is kept, the call asks that pick ahead of its maker too.
+   The placement owes its send where a load limit can read it (section 6).
    It does so where one pick decides a single place for every request and the request of every other single place is built.
    So no single place asks a key or is decided with no request built, and no binding matches by a fact of the request.
    A request of another place has no pick by its list's word, and is asked its decision behind that word.
@@ -758,6 +780,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    It is asked under the size a decision asks its own draw from (step 7) too: with every row kept the draw's pick of a seed is the pass's at any size.
    Over any other list, and where that draw names no worker, the decision runs whole at that seed and its first worker takes the request.
    The worker is read once: one that leaves ready between that read and the call's answer is handed, as under a pick, and no alternate stands behind it.
+   A plain request that states a rule and no budget is drawn among the workers its rule takes, over 16 workers or more with no such ranks (step 1).
 
    A document a binding of which asks a fact of the request in its `match` is asked that draw too, where every single place is such a place but for its match and the document's `view` lists no header.
    A match by the estimated uncached tokens is the exception here too: no request of such a document is drawn ahead of its making.
@@ -980,7 +1003,10 @@ The types the two engines shared stay where they were moved ahead of the deletio
 - The record of sent prefixes leaves the single decision.
   Under a tree index that is built: no decision that is named its rows reads or writes it there, a request of a side's phase asked alone among them, but one whose prefix stage reads an accounting time, for a model whose index holds a block (section 4.5).
   The two trees a request is then decided in are the host's own, lent (section 4.5).
-  The record has not left a side of a pair, nor a single decision handed its column whole: a tree's match fills no column yet.
+  It has left a side of a pair that walks the token tree its host lends, and a single decision handed its column whole that is decided inside one.
+  The tree's match fills the column there.
+  Such a single decision takes the tree for a request that carries no list of hashes: one that carries its list still reads the record by it.
+  Every other side and every other such decision still read the record.
   Under a hash index it has left a request decided inside a placement map its host lends: that map names it alone, whatever the index holds.
   Another decision can still read it there.
 

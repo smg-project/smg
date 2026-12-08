@@ -15,7 +15,10 @@ use smg_worker::{
 use tokio::sync::Semaphore;
 
 use super::*;
-use crate::{middleware::scheduler, policies::cost as selection_cost, tenant::MAX_TENANT_ID_LEN};
+use crate::{
+    middleware::scheduler, policies::cost as selection_cost,
+    routers::grpc::regular::symphony::check_names, tenant::MAX_TENANT_ID_LEN,
+};
 
 /// The credential header names `routing_key_override.headers` may not carry
 /// (see [`ConfigValidator::validate_routing_key_headers`]). The Grand
@@ -519,6 +522,13 @@ impl ConfigValidator {
         Self::validate_tenant_api_keys(config)?;
         Self::validate_memory_history(config)?;
         Self::validate_model_aliases(config)?;
+        check_names(
+            config.tool_call_parser.as_deref(),
+            config.reasoning_parser.as_deref(),
+        )
+        .map_err(|error| ConfigError::ValidationFailed {
+            reason: error.to_string(),
+        })?;
         Self::validate_rl(config)?;
         Self::validate_prefill_admission(config)?;
         Self::validate_priority_scheduler(config)?;

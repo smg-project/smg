@@ -229,11 +229,10 @@ fn usage_that_cannot_be_read_whole_is_none() {
     );
 }
 
-/// An answer reads as a `serde_json::Value` reads it: an object keyed first
-/// by the raw-value token of `serde_json` as the JSON text of its value, and
-/// a text a `Value` refuses as no usage.
+/// Settlement reads the public wire fields. A private marker cannot supply counters,
+/// either directly or as JSON text hidden in a string.
 #[test]
-fn usage_reads_as_a_parsed_value_would() {
+fn usage_reads_only_public_token_fields() {
     let token = "$serde_json::private::RawValue";
     let counts = r#"{"prompt_tokens": 2, "completion_tokens": 5}"#;
     let entry = format!(r#"{{"text": "x", "meta_info": {counts}}}"#);
@@ -243,17 +242,25 @@ fn usage_reads_as_a_parsed_value_would() {
             "/v1/chat/completions",
             json!({"usage": {"prompt_tokens": {token: "2"}, "completion_tokens": 5}}),
         ),
-        // Not first, the token is a key like any other.
+        ("/generate", json!({"meta_info": {token: counts}})),
+        ("/generate", json!([{token: entry}])),
+        ("/generate", json!({token: format!("[{entry}]")})),
+    ] {
+        assert_eq!(parse(route, body.clone()), None, "{route}: {body}");
+    }
+    for (route, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"usage": {token: counts, "prompt_tokens": 2, "completion_tokens": 5}}),
+        ),
         (
             "/v1/chat/completions",
             json!({"usage": {"prompt_tokens": 2, token: "[]", "completion_tokens": 5}}),
         ),
         (
             "/generate",
-            json!({"text": "x", "meta_info": {token: counts}}),
+            json!({"text": {token: "no json"}, "meta_info": {"prompt_tokens": 2, "completion_tokens": 5}}),
         ),
-        ("/generate", json!([{token: entry}])),
-        ("/generate", json!({token: format!("[{entry}]")})),
     ] {
         assert_eq!(
             parse(route, body.clone()),
@@ -261,31 +268,8 @@ fn usage_reads_as_a_parsed_value_would() {
             "{route}: {body}"
         );
     }
-
-    for (route, body) in [
-        (
-            "/v1/chat/completions",
-            format!(r#"{{"usage": {{"{token}": "{{}}", "prompt_tokens": 2}}}}"#),
-        ),
-        (
-            "/v1/chat/completions",
-            format!(r#"{{"usage": {{"{token}": 2}}}}"#),
-        ),
-        (
-            "/generate",
-            format!(r#"{{"text": {{"{token}": "no json"}}, "meta_info": {counts}}}"#),
-        ),
-        (
-            "/generate",
-            format!(r#"{{"text": "\ud800", "meta_info": {counts}}}"#),
-        ),
-    ] {
-        assert_eq!(
-            usage_from_body(route, 1, body.as_bytes()),
-            None,
-            "{route}: {body}"
-        );
-    }
+    let body = format!(r#"{{"text": "\ud800", "meta_info": {counts}}}"#);
+    assert_eq!(usage_from_body("/generate", 1, body.as_bytes()), None);
     let mut not_utf8 = entry.into_bytes();
     not_utf8[10] = 0xff;
     assert_eq!(usage_from_body("/generate", 1, &not_utf8), None);
@@ -1011,9 +995,8 @@ fn an_estimate_reads_the_same_with_or_without_the_routing_text() {
 }
 
 /// A call's arguments count the words of the value they parse to: a key
-/// the object repeats once, with its last value, and an object keyed by
-/// serde_json's raw value token as the JSON text it holds. Arguments that do
-/// not parse count their runs.
+/// the object repeats once, with its last value. Arguments that do not parse
+/// count their runs.
 #[test]
 fn call_arguments_count_the_words_of_the_value_they_parse_to() {
     for arguments in [
@@ -1021,7 +1004,6 @@ fn call_arguments_count_the_words_of_the_value_they_parse_to() {
         r#"{"city":"Paris","days":3,"city":"Lyon and Nice"}"#,
         r#"{"a":{"b":1,"b":[1,2,3]},"a":"x y"}"#,
         r#"{"city":1,"city":"two words"}"#,
-        r#"{"$serde_json::private::RawValue":"[1, \"two words\"]"}"#,
         r#"{"x":1,"$serde_json::private::RawValue":"[1, 2]"}"#,
         r#"[true, null, -1.5e3, "a,b", {}]"#,
         r#""tab\tsplit""#,
@@ -1029,9 +1011,18 @@ fn call_arguments_count_the_words_of_the_value_they_parse_to() {
         let value: Value = serde_json::from_str(arguments).unwrap();
         assert_eq!(argument_words(arguments), json_words(&value), "{arguments}");
     }
+    // An object key and its string value are counted as written. JSON inside
+    // the string contributes its words just like any other argument string.
+    assert_eq!(
+        argument_words(r#"{"$serde_json::private::RawValue":"[1, \"two words\"]"}"#),
+        4
+    );
+    assert_eq!(
+        argument_words(r#"{"$serde_json::private::RawValue":"[1]","b":2}"#),
+        4
+    );
     for (arguments, runs) in [
         (r#"{"city":"Paris","days":3,"uni"#, 5),
-        (r#"{"$serde_json::private::RawValue":"[1]","b":2}"#, 6),
         (r#"{"a":1e400}"#, 2),
         ("", 0),
     ] {
@@ -1041,6 +1032,24 @@ fn call_arguments_count_the_words_of_the_value_they_parse_to() {
         );
         assert_eq!(argument_words(arguments), runs, "{arguments}");
     }
+}
+
+#[test]
+fn call_argument_depth_counts_containers_and_leaves_strings_literal() {
+    let wrap =
+        |arrays: usize, value: &str| format!("{}{value}{}", "[".repeat(arrays), "]".repeat(arrays));
+    // At 127 actual containers the key and its single-word string count once
+    // each, even when the string itself looks like deeply nested JSON.
+    let quoted = json!({"$serde_json::private::RawValue": wrap(DEPTH_LIMIT, "0")}).to_string();
+    let under = wrap(DEPTH_LIMIT - 2, &quoted);
+    assert_eq!(json_text_words(&under).unwrap(), 2);
+    assert_eq!(argument_words(&under), 2);
+
+    // A real object at depth 128 crosses the limit. The fallback counts both
+    // occurrences of the key, whereas a parsed object would keep the last.
+    let at_limit = wrap(DEPTH_LIMIT - 1, r#"{"k":1,"k":2}"#);
+    assert!(json_text_words(&at_limit).is_err());
+    assert_eq!(argument_words(&at_limit), 4);
 }
 
 /// The words of a call's arguments are counted as the parser reads them,
