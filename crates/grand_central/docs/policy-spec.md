@@ -616,7 +616,7 @@ A queue states what the scheduler keeps for a range of bands:
 - A bound that a queue's `priority` leaves out is open, and a queue that states no `priority` takes every band.
   A request whose band no queue takes is never held.
 
-- A spec that holds the bands under 0 alone writes `priority: { max: -1 }` on its queue.
+- A spec that holds the bands under 0 alone, as an admission of the old layout did by default, writes `priority: { max: -1 }` on its queue.
   A queue with no `priority` holds band 0 and every band above it too.
 
 - No band stands in two queues, and the queues' ranges leave no band between them.

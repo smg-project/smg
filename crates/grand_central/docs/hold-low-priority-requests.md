@@ -68,9 +68,14 @@ bindings:
 | a queue's `size` | 500 | The most requests the queue holds at once, from 1 to 65535. |
 | a queue's `timeout_ms` | 60000 | The longest a request waits in the queue, from 1 to 3599999 milliseconds. |
 
+A scheduler must state `retry_after_s` and `queues`, and each queue its `size` and `timeout_ms`: every other word has a default.
 The binding switches the admission on by naming it.
 An admission that no binding names is off: it checks and counts nothing.
 This spec writes only the words that it needs: [Load limits](#load-limits) lists a load limit's other words, and [Admissions](policy-spec.md#admissions) shows the block with every word.
+
+A spec from an earlier release may write words that left this block: it is refused at the first of them, one word at a time.
+[The field reference](spec-field-reference.md#the-eight-words-of-the-old-layout) says where each went.
+An admission that wrote no `priority` then held the bands below 0 alone, so its queue writes `priority: { max: -1 }`, as the queue above does.
 
 The load limit adds two values for each worker: its queued requests, `load.queued`, and the requests sent to it since its last load report that have not ended, `sent.requests`.
 `view.max_report_age_ms` is the longest age at which a load report still counts.
@@ -153,7 +158,7 @@ It reads the sends already made, so two requests decided at the same moment can 
 
 ## Where it runs
 
-A scheduler has two modes.
+An admission's `scheduler` has two modes.
 Under `count-only`, the default, it checks each request and counts what it would hold, and holds nothing.
 Under `enforce` it holds.
 
@@ -171,8 +176,9 @@ A hold stands under each plan.
 A binding's *plan* says which roles of worker one decision covers: [Prefill-decode and encode](prefill-decode-and-encode.md) explains the three plans.
 The `epd` plan covers a prefill-decode pair and *encode* workers, which serve a request's images and other media.
 
-A gateway whose priority scheduler is on (`--priority-scheduler-enabled`) refuses `enforce`: that scheduler already makes requests wait by class.
+A gateway whose priority scheduler is on (`--priority-scheduler-enabled`) refuses `enforce`: the priority scheduler already makes requests wait by class.
 It refuses at its start, and it refuses a spec with `enforce` that a controller pushes.
+The priority scheduler is the gateway's own, set by its flags; this page's plain *scheduler* is always an admission's `scheduler` block.
 
 ## Which requests it holds
 
@@ -201,7 +207,9 @@ A request whose band no queue takes is never held.
 
 A scheduler lists one to four queues, and each states its `size` and its `timeout_ms`: its cap and its longest wait.
 No band stands in two queues, and the queues' ranges leave no band between them.
+Every whole number is a band, so a scheduler that holds band 100 and band -100 holds each band between them too, in one of its queues.
 A request of a queue at its `size` is refused as at a full hold, while the other queues' requests are still held.
+
 The scheduler's own `size` bounds every queue together.
 Left out, that cap is the sum of the queues' sizes.
 
@@ -259,7 +267,7 @@ The scheduler's `size`, 500, bounds both queues together.
 A queue may also state `reserved_share`, a share of every load limit that the queues under it leave free.
 A request of such a lower queue waits at its own part of a load limit, while the queue's bands and those above them are still placed.
 A starved request is the exception: it is tried against the load limit's whole ceiling.
-A queue reserves only where another queue's band lies under it: the second queue above runs to the lowest band, so it may not.
+A queue reserves only where another queue's band lies under it: the example's second queue, `{ max: -1 }`, runs to the lowest band, so it may not.
 
 ## Load limits
 

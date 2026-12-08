@@ -217,6 +217,7 @@ A queue that states its `size` and `timeout_ms` alone reserves nothing, does not
 A spec that writes one of these words is refused at the word's path, and the refusal names its new place.
 The words stay known for one release.
 An admission of the old layout that wrote no `priority` held the bands under 0: its queue writes `priority: { max: -1 }`.
+Two other fields named `enabled` stand as they were: the form `admission: { enabled: false }` on a binding, and a binding's `overload.enabled`.
 
 | Old word | Type | Bounds | Written now |
 |---|---|---|---|

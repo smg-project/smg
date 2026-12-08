@@ -966,6 +966,43 @@ fn each_word_that_left_the_layout_is_refused_by_its_old_path() {
     assert!(serde_json::from_value::<Admission>(inside).is_err());
 }
 
+/// An admission of the old layout with a load limit wrote its cap, its
+/// longest wait and its retry range: none had a default. It wrote no range
+/// of bands where it held the bands under 0, the old default. So every such
+/// admission meets the cap's refusal, and that sentence names the range
+/// that holds the old bands. It names it every time, beside the new
+/// layout's words too: an old range is refused ahead of the cap, so no
+/// document that meets the cap's refusal still writes one. A queue that
+/// writes the named range holds the bands under 0, as before. A queue that
+/// leaves its range out holds band 0 and every band above it too.
+#[test]
+fn the_old_caps_refusal_names_the_range_that_holds_the_old_bands() {
+    let old = json!({
+        "load_limits": [{ "used": { "sent.requests": 1.0 }, "capacity": 4 }],
+        "queue_size": 8,
+        "queue_timeout_ms": 1000,
+        "retry_after_s": { "min": 1, "max": 2 }
+    });
+    let told = "admissions.held.queue_size = 8 is not left out: a queue under `scheduler.queues` \
+                states its `size` and holds the bands of its `priority`, every band where it \
+                states none; an admission of the old layout that wrote no `priority` held the \
+                bands under 0, and its queue writes `priority: { max: -1 }`; the cap over all \
+                queues is `scheduler.size`";
+    let beside = admission(json!({ "queue_size": 8 }));
+    for document in [listing(old), listing(beside)] {
+        assert_eq!(refusal(&document).to_string(), told);
+    }
+    // The range between the sentence's ticks, as a queue writes it.
+    let named = "priority: { max: -1 }";
+    assert!(told.contains(&format!("`{named}`")), "{told}");
+    let queue = |range: &str| -> AdmissionQueue {
+        let written = format!("{{ {range}size: 8, timeout_ms: 1000 }}");
+        serde_yaml::from_str(&written).expect("a well-formed queue")
+    };
+    assert_eq!(bands_of(&queue(&format!("{named}, "))), (i32::MIN, -1));
+    assert_eq!(bands_of(&queue("")), (i32::MIN, i32::MAX));
+}
+
 /// An admission of rate limits alone that a binding names is on, whatever
 /// it wrote before the layout turned, and is judged by every rule of one
 /// that is on: a limit by tenant under a host that states no tenant is told
