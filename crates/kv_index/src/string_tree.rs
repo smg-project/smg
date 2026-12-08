@@ -1493,13 +1493,41 @@ impl Tree {
         // puts the sweep (a pass over the whole map) off so the stop lands at
         // once, but one in a row at most: the next eviction sweeps whether it
         // finishes or stops too, so the map outgrows the tree's hashed nodes
-        // by two evictions at most. Concurrency: the swap hands the owed sweep
-        // to exactly one of two stopped evictions, and a sweep clears it, so
-        // no two stopped evictions in a row both put it off.
-        if !cancelled || self.sweep_owed.swap(true, Ordering::Relaxed) {
-            self.sweep_owed.store(false, Ordering::Relaxed);
-            self.hashed.retain(|_, node| node.strong_count() > 0);
+        // by two evictions at most.
+        //
+        // A completed eviction always sweeps. A stopped one defers when no
+        // debt is owed and pays it when one is, and one compare-exchange
+        // claims the debt: two stopped evictions running at once cannot both
+        // read the same debt as owed and sweep beside each other, and the
+        // loser of the exchange decides again from the value it found.
+        if !cancelled {
+            self.sweep_hashed();
+            return;
         }
+        loop {
+            if self
+                .sweep_owed
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+            if self
+                .sweep_owed
+                .compare_exchange(true, false, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.sweep_hashed();
+                return;
+            }
+        }
+    }
+
+    /// Drop the hashed records of nodes that are gone, and clear the debt a
+    /// stopped eviction left.
+    fn sweep_hashed(&self) {
+        self.sweep_owed.store(false, Ordering::Relaxed);
+        self.hashed.retain(|_, node| node.strong_count() > 0);
     }
 
     /// One eviction pass; whether `keep_going` stopped it (asked every
