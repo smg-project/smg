@@ -30,11 +30,11 @@
 //!   `<!-- a host that holds requests -->` turns on a hold: it runs over a
 //!   catalog that states each request's priority band and holds requests,
 //!   as an SMG gateway's does with its priority scheduler off, and the
-//!   stock catalog refuses it at the admission's `enabled`;
+//!   stock catalog refuses it at the admission's name;
 //! - a `yaml` block of any page under the mark `<!-- refused -->` is a
 //!   document the validator refuses, and the fenced text after it ends with
-//!   the validator's words: the guarantees page shows two, and the policy
-//!   spec's page two;
+//!   the validator's words: the guarantees page shows two, the policy
+//!   spec's page four and the page of rate limits by tenant one;
 //! - the three stage tables of the stages' page and of the page of
 //!   reference tables, each between its `begin` and `end` marks, name the
 //!   catalog's filters, scorers and pickers: every name, no other, in the
