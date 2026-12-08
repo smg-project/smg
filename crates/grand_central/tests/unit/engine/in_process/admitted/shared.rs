@@ -615,6 +615,44 @@ fn an_engine_awaits_a_count_under_auto_alone() {
     assert!(!engine.awaits_hosts(), "it stands at the count");
 }
 
+/// Under `count-only` a hold whose `share` is `auto` holds nobody while
+/// no count is in force, as ever: each request is placed. Its count reads
+/// what `enforce` would do there: a part of nothing passes one request,
+/// and each one beyond it counts as `would-hold`. Behind the upkeep at
+/// one host the whole room is the host's, and the next request passes.
+#[test]
+fn a_count_only_hold_under_auto_counts_what_it_would_hold_until_a_count() {
+    let mut document = stock("round_robin");
+    document.view.max_report_age_ms = Some(15_000);
+    let mut document = admitting(document, 1, queued_and_sent());
+    for admission in document.admissions.values_mut() {
+        admission.share_written = ShareWritten::Word(AUTO_SHARE.to_owned());
+    }
+    let catalog = StageRegistry::builtin()
+        .stating_priorities()
+        .stating_hosts();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let applied = applied.expect("the document validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let (_list, members) = staffed(engine);
+    assert!(engine.awaits_hosts());
+    let mut flying: Vec<_> = (0..4).map(|_| sent(engine, &members, -100)).collect();
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (1, 3),
+        "a part of nothing passes one, and each was placed"
+    );
+    engine.set_hosts(count(1));
+    swept(engine);
+    flying.push(sent(engine, &members, -100));
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (2, 3),
+        "the whole room at one host"
+    );
+    drop(flying);
+}
+
 /// The stock rotation under the generation `number`, with no admission.
 fn applied_plain(number: u64) -> AppliedSpec {
     let mut document = stock("round_robin");

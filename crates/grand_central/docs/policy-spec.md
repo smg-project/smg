@@ -469,7 +469,10 @@ A request can be as large as the room, so at the worst that is as many rooms as 
 `share: auto` gives a host one part of as many as there are hosts that decide alone under the spec.
 The host states that count to the engine, and again as it moves.
 Each limit's part follows at the engine's next upkeep, and a counter keeps what it spent.
-Until a first count is stated, a rate limit under `auto` refuses with a retry hint of one second, and a load limit passes one request at a time.
+
+Until a first count is stated, a host's part is nothing.
+Under `enforce`, a rate limit then refuses with a retry hint of one second, and a load limit passes one request at a time where the room holds it.
+Under `count-only` nobody is refused or held: the series count `would-refuse` and `would-hold` instead.
 
 A program that links the library states its count: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the call.
 An SMG gateway states no count in this build: its validator refuses `auto`, in its own spec and in one that a controller pushes.

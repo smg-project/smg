@@ -367,7 +367,8 @@ impl Budget {
 /// A judgment reads the budget by the count of its writes, which is odd
 /// while a write stands: a read that met a write reads again. So no
 /// judgment reads one amount of two budgets, and none takes a lock for
-/// the read. One writer at a time, the engine's upkeep.
+/// the read. One writer at a time: a turn holds its document's lock of
+/// the turns (`Admitted::turn`).
 #[derive(Debug)]
 struct Following {
     writes: AtomicU64,
@@ -398,9 +399,15 @@ impl Following {
     /// `own` with the first `N` amounts as the last write left them. An
     /// amount past them is one that such a limit does not state, and no
     /// share moves it.
+    ///
+    /// A read that met a write reads again: at once a few times, a write
+    /// being a handful of stores, and then with its thread given up
+    /// between two reads. A writer that lost its processor in a write is
+    /// so waited out, and no reader spins a processor through its absence.
     #[inline(always)]
     fn read<const N: usize>(&self, own: &Budget) -> Budget {
         let mut budget = *own;
+        let mut again = 0_u32;
         loop {
             let before = self.writes.load(SeqCst);
             for (amount, words) in budget.0.iter_mut().zip(&self.words).take(N) {
@@ -412,9 +419,28 @@ impl Following {
             if before & 1 == 0 && self.writes.load(SeqCst) == before {
                 return budget;
             }
-            std::hint::spin_loop();
+            Self::wait_out(&mut again);
         }
     }
+
+    /// One wait of a read that met a write ([`Self::read`]), the
+    /// `again`th: a processor's pause for the first [`Self::SPINS`], and
+    /// the thread given up from there on. Out of line: a turn of the
+    /// count is rare, and a read that met none runs no instruction of it.
+    #[cold]
+    #[inline(never)]
+    fn wait_out(again: &mut u32) {
+        if *again < Self::SPINS {
+            *again += 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+
+    /// How many times a read that met a write reads again at once, ahead
+    /// of giving its thread up between two reads.
+    const SPINS: u32 = 64;
 
     /// Puts `budget` in force: every read behind the call's end reads it
     /// whole.
@@ -1254,8 +1280,9 @@ impl Limit {
     /// once, and under a smaller one a counter that stands over its new
     /// bucket refuses until the refill has paid.
     ///
-    /// The engine's upkeep calls it, and no request does: one call at a
-    /// time.
+    /// The engine calls it under its document's lock of the turns
+    /// (`Admitted::turn`), at its upkeep and where it puts a document in
+    /// force, and no request does: one call at a time.
     pub(crate) fn turn(&self, share: f64, now: u64) {
         let Some(following) = &self.following else {
             return;

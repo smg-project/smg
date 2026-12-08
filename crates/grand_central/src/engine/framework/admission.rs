@@ -1706,8 +1706,13 @@ pub(crate) struct Admitted {
     follows: bool,
     /// The count of hosts that the amounts of those admissions stand at
     /// ([`Self::turn`]): zero from the build on, while no count was
-    /// stated.
+    /// stated. Stored behind a turn's other writes, and read by a host's
+    /// question whether the engine still awaits a count
+    /// ([`Self::awaits_hosts`]): a thread that reads the count reads
+    /// those writes too.
     hosts: AtomicU32,
+    /// The turns' own lock: one turn runs at a time ([`Self::turn`]).
+    turning: Mutex<()>,
 }
 
 impl Admitted {
@@ -1733,6 +1738,7 @@ impl Admitted {
             hears_no_report: AtomicBool::new(false),
             follows: false,
             hosts: AtomicU32::new(0),
+            turning: Mutex::default(),
         }
     }
 
@@ -2277,7 +2283,7 @@ impl Admitted {
     /// `false` from that turn on, and for a document none of whose
     /// admissions follows.
     pub(crate) fn awaits_hosts(&self) -> bool {
-        self.follows && self.hosts.load(Relaxed) == 0
+        self.follows && self.hosts.load(Acquire) == 0
     }
 
     /// States the amounts of the admissions that follow the count of
@@ -2301,14 +2307,18 @@ impl Admitted {
     ///
     /// The engine calls it where it puts a document in force, ahead of
     /// the document's first request, and at its upkeep. No request does.
-    /// The restates' lock is held for the call, so one turn runs at a
-    /// time.
+    /// A lock of the turns' own is held for the call, so one turn runs at
+    /// a time. The limits turn outside the restates' lock, as the
+    /// upkeep's pass walks them ([`Self::swept`]): a settle walks a table
+    /// by tenant, and no report and no model's first request waits on it.
+    /// That lock is held for the holds' parts alone.
     pub(crate) fn turn(&self, hosts: u32, clock: &DecisionClock, now: Instant) {
-        if !self.follows {
+        let stands = |hosts: u32| hosts == 0 || self.hosts.load(Relaxed) == hosts;
+        if !self.follows || stands(hosts) {
             return;
         }
-        let kept = self.kept.lock();
-        if hosts == 0 || self.hosts.load(Relaxed) == hosts {
+        let _turning = self.turning.lock();
+        if stands(hosts) {
             return;
         }
         let part = 1.0 / f64::from(hosts);
@@ -2318,17 +2328,20 @@ impl Admitted {
                 limit.turn(part, now_micros);
             }
         }
-        for (at, of) in self.admissions.iter().enumerate() {
-            if !of.hold.follows() {
-                continue;
-            }
-            of.part.store(part.to_bits(), Relaxed);
-            let made = kept.known.iter().filter(|known| known.admission == at);
-            for known in made {
-                known.load_limits.share.store(part.to_bits(), Relaxed);
+        {
+            let kept = self.kept.lock();
+            for (at, of) in self.admissions.iter().enumerate() {
+                if !of.hold.follows() {
+                    continue;
+                }
+                of.part.store(part.to_bits(), Relaxed);
+                let made = kept.known.iter().filter(|known| known.admission == at);
+                for known in made {
+                    known.load_limits.share.store(part.to_bits(), Relaxed);
+                }
             }
         }
-        self.hosts.store(hosts, Relaxed);
+        self.hosts.store(hosts, Release);
     }
 
     /// The count of hosts that the amounts of the admissions that follow
