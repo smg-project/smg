@@ -178,6 +178,24 @@ fn a_pass_gives_turns_from_the_smallest_up_while_room_lasts() {
     assert_eq!(spec.pool().booked.get(), 2);
 }
 
+/// An order of one ticket runs no pass by size: there is nothing to choose
+/// among. Its ticket goes by arrival, as the pass would give it. No look
+/// is taken, and the ticket leaves the order by size with its turn.
+#[test]
+fn an_order_of_one_ticket_goes_by_arrival_and_leaves_the_order_by_size() {
+    let spec = smallest_first();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let lone = filed(&tickets, &spec, &of_size(-100, 1, 2), now);
+    assert!(!none_by_size(&tickets), "it waits by size");
+
+    spec.pool().looks.set(0);
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, lone), Some(Wait::Now), "by arrival");
+    assert_eq!(looks(&spec), 0, "nothing to choose among");
+    assert!(none_by_size(&tickets), "it left the order by size");
+}
+
 /// A ticket's size is its tokens left to prefill where its part states
 /// them, and else its prompt's tokens: the number its load limits book it
 /// by. So a long prompt with little left goes ahead of a shorter one.

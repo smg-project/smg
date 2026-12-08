@@ -429,6 +429,12 @@ impl Order {
         self.arrivals.is_empty()
     }
 
+    /// How many tickets wait.
+    #[inline(always)]
+    pub(super) fn len(&self) -> usize {
+        self.arrivals.len()
+    }
+
     /// The tickets of `run`, in the order.
     #[inline(always)]
     pub(super) fn range(&self, run: impl RangeBounds<Key>) -> Range<'_, Key> {

@@ -175,6 +175,50 @@ fn tenants_take_turns_one_ticket_a_turn() {
     assert_eq!(turns, [a1, b1, a2, a3]);
 }
 
+/// An order of one ticket keeps its pass under `tenant-fair`: the rings
+/// hear a turn from the pass alone. So the lone ticket's turn takes the
+/// pass's look, and takes the ticket out of its tenant's line.
+#[test]
+fn a_lone_ticket_takes_its_turn_from_the_pass() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let [lone] = filed(&tickets, &spec, now, [of_tenant(1, A)]);
+    assert_eq!(lined(&tickets), Some(1), "it stands in its tenant's line");
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, lone), Some(Wait::Now));
+    assert_eq!(spec.pool().looks.get(), 1, "the pass's look");
+    assert_eq!(lined(&tickets).unwrap_or(0), 0, "it left its line");
+}
+
+/// Beside an entry whose order gives every turn, an order of one ticket
+/// under `first-fit` runs no pass either. Where that ticket's booking
+/// fails there is nothing to choose among, and no look is taken. Once room
+/// opens, the ticket takes its turn by arrival.
+#[test]
+fn beside_an_order_that_gives_every_turn_a_lone_ticket_of_first_fit_runs_no_pass() {
+    const OTHER: i32 = BAND + 50;
+    let entries = [
+        ((OTHER, OTHER), QueueOrder::FirstFit),
+        ((BAND, BAND), QueueOrder::TenantFair),
+    ];
+    let (tickets, spec, now) = (Tickets::default(), ordered(&entries), Instant::now());
+    let [lone] = filed(&tickets, &spec, now, [asked(OTHER, 1)]);
+
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, lone), None, "no room is free");
+    assert_eq!(spec.pool().looks.get(), 0, "nothing to choose among");
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, lone), Some(Wait::Now), "by arrival");
+    assert_eq!(
+        spec.pool().looks.get(),
+        0,
+        "a turn by arrival looks at none"
+    );
+}
+
 /// Under entries that may put a placed request out, a filing takes its
 /// second road ([`Tickets::sought_behind`]), and a ticket filed there
 /// joins its tenant's line all the same. One tenant's two tickets came

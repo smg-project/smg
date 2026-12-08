@@ -1017,6 +1017,10 @@ Under `best-fit`, `smallest-first` and `tenant-fair` the order's pass goes first
 Behind it the band's earliest tickets take their turns by arrival, each while it fits: behind the order's reach the band goes by arrival.
 The first one that does not fit ends the turn: no lower band goes, and the ticket is tried again at the next turn.
 
+An order of one ticket has nothing to choose among: where it is woken, `first-fit`, `best-fit` and `smallest-first` run no pass over it.
+Its ticket is tried by arrival, and takes the turn that a pass would give it.
+`tenant-fair` keeps its pass there, since a turn by arrival tells its ring nothing.
+
 **`first-fit`, as built.**
 
 - **A look** judges a ticket's part beside every booked part, by the booking's own rule, and writes no sum.
@@ -1036,7 +1040,7 @@ The first one that does not fit ends the turn: no lower band goes, and the ticke
   The order's first tickets take their turns first, each while it fits.
   The pass then reads the band of the first ticket that does not fit, and no lower band.
 
-- **Where a pass runs**: where an order is woken and its first ticket does not fit, and behind a filing whose part would fit.
+- **Where a pass runs**: where an order of two tickets or more is woken and its first ticket does not fit, and behind a filing whose part would fit.
   The filing takes one look at its own part first.
 
 - **A ticket that passes ends as `turn`.**
@@ -1863,11 +1867,13 @@ Log lines come at an edge, and none at a request:
 - **Under such a spec a ticket's issue reads 21.0 more**, and 22.6 with one entry: the arrival's own road takes 12.0 of them, and 26.0 across a turn.
 
 - **`first-fit`, as built.**
-  A look reads 114 instructions.
-  Under the word, a ticket's issue pays 163 to 165 instructions more than under an entry that ages, and its turn 444.
-  An order that stops at a full load limit pays 1,261 more.
+  A look reads 113 instructions.
+  Under the word, a ticket's issue pays 163 to 165 instructions more than under an entry that ages, and its turn 412 to 418.
+  An order that stops at a full load limit pays 610 to 614 more.
 
-- **An order woken at a full load limit over 32 tickets reads 11,028 to 11,029 instructions**, where it read 13,682 to 13,687.
+- **The counted turn and the counted stop hold one ticket, and run no pass**: [The order inside a band](#the-order-inside-a-band) says where a woken order of one ticket runs none.
+
+- **An order woken at a full load limit over 32 tickets reads 10,642 to 10,644 instructions**, where it read 13,682 to 13,687.
   Behind its first look the pass reads the measure and ends, where it took a look at each ticket.
 
 - **A spec without the word reads level**: between 2.3 instructions fewer and 2.0 more.
@@ -1875,11 +1881,11 @@ Log lines come at an edge, and none at a request:
   Main's six cells read level.
 
 - **`best-fit`, as built.**
-  A turn reads the measure once, 135 instructions, and a look reads 124.
-  Under the word a ticket's issue reads level with first-fit's, and its turn pays 918 to 919 instructions more than first-fit's.
+  A pass reads the measure once a turn, 135 instructions, and a look reads 123.
+  Under the word a ticket's issue reads level with first-fit's, and its turn pays 10 instructions more than first-fit's.
 
-- **Under `best-fit` an order that stops at a full load limit pays 110 to 111 fewer than first-fit's.**
-  The measure says that the ticket cannot fit, and no look is taken.
+- **Under `best-fit` an order that stops at a full load limit pays 187 to 188 fewer than first-fit's.**
+  First-fit's wake tries the booking that fails twice, and best-fit's once.
 
 - **The worst pass under `best-fit` loses 32 bookings**: 32 reads of the measure and 528 looks, about 70,000 instructions by those figures.
   No cell counts it.

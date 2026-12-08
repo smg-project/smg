@@ -1561,6 +1561,10 @@ impl File {
     /// stops. An entry that says such an order ages: the validator refuses
     /// one that states no threshold.
     ///
+    /// An order of one ticket runs no pass: there is nothing to choose
+    /// among, and the turns that follow this call try that ticket by
+    /// arrival ([`Self::wake`]).
+    ///
     /// Out of line: a document whose entries all say `fifo` runs none of
     /// it.
     #[cold]
@@ -1585,7 +1589,12 @@ impl File {
             order.leave_first(Some(ticket));
             *waiting = waiting.saturating_sub(1);
         }
-        Self::chosen(tickets, turned, (order, waiting), room, now);
+        // An order of one ticket has nothing to choose among: a pass
+        // could give that ticket alone, and the turns that follow this
+        // call try it by arrival.
+        if order.len() > 1 {
+            Self::chosen(tickets, turned, (order, waiting), room, now);
+        }
     }
 
     /// Every turn of an order under a document one of whose orders gives
@@ -1601,6 +1610,12 @@ impl File {
     /// fit, no lower band goes. A band of any other order takes its turns
     /// as under [`Self::fits_ahead`]: its first tickets while each fits,
     /// then its pass.
+    ///
+    /// An order of one ticket runs no such pass: that ticket goes by
+    /// arrival, as the pass would give it. `tenant-fair` keeps its pass
+    /// there, whose rings hear a turn from the pass alone. Nor does an
+    /// order of one ticket run the pass of a band of another order,
+    /// behind that band's first turns.
     ///
     /// The turns by arrival are given here, each band's behind its pass,
     /// and the order's own turns do not follow ([`Self::wake`]): those go
@@ -1623,12 +1638,19 @@ impl File {
         // The band whose pass went: it goes once a band.
         let mut passed = None;
         while let Some(&(Reverse(band), id)) = order.first() {
-            let every = BandTerms::every_turn(entries.order_of(band).0);
+            let by = entries.order_of(band).0;
+            let every = BandTerms::every_turn(by);
             if every && passed != Some(band) {
                 passed = Some(band);
-                Self::chosen(tickets, turned, (&mut *order, &mut *waiting), room, now);
-                // The pass may have given the first ticket its turn.
-                continue;
+                // An order of one ticket has nothing to choose among: its
+                // ticket goes by arrival below, as the pass would give it.
+                // The rings of `tenant-fair` hear a turn from the pass
+                // alone, so that order keeps its pass.
+                if order.len() > 1 || by == QueueOrder::TenantFair {
+                    Self::chosen(tickets, turned, (&mut *order, &mut *waiting), room, now);
+                    // The pass may have given the first ticket its turn.
+                    continue;
+                }
             }
             let Some(ticket) = tickets.get_mut(&id) else {
                 // No record: the key leaves, as in the order's own turns.
@@ -1647,7 +1669,13 @@ impl File {
             order.leave_first(Some(ticket));
             *waiting = waiting.saturating_sub(1);
         }
-        Self::chosen(tickets, turned, (order, waiting), room, now);
+        // Behind the turns the order is empty, or a band of another order
+        // stopped at its first ticket: its pass is owed, as under
+        // `fits_ahead`, and an order of one ticket has nothing to choose
+        // among there either.
+        if order.len() > 1 {
+            Self::chosen(tickets, turned, (order, waiting), room, now);
+        }
     }
 
     /// Gives the tickets that a band's order chooses their turns: the
