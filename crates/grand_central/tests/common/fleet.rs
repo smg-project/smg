@@ -468,6 +468,8 @@ fn serve_engine(
                 return;
             }
         };
+        // A port handed out again keeps a finished engine's overrides.
+        mock_worker::overrides::fresh_for_port(addr.port());
         let config = Arc::new(EngineConfig {
             engine: engine_params(),
             ..wire_config(kind, addr.port(), ranks)
