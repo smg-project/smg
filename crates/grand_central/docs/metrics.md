@@ -481,6 +481,16 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - An arrival that looked and put nobody out counts nothing.
   The two counters above do not move for a request put out: its first answer was `passed` or `held`.
 
+- Under a controller the request's own gateway puts it out, so the count is written at the end of the lease that the controller named.
+  That end is a release as abandoned, or an end as cancelled that states no time to a first token.
+
+- The contract states no word of its own for a request put out.
+  So a named lease that its own client cancels ahead of a first token counts here too.
+
+- A named lease that ends any other way counts as a lost try: nobody was put out, and the series counts nothing.
+  Mostly a byte went first.
+  A lease whose worker failed by itself ends so too.
+
 - A turn that no ask took up before the shutdown counts as `closed` there, by the wait to its turn.
   The ask that takes it up counts none.
 
@@ -595,6 +605,12 @@ A new spec's engine starts each load limit anew: it says again a load limit it f
 
 A host's `InProcess::close_admission` writes the step's close to the log once, with the requests the close refuses.
 It writes the line under a spec whose bindings name an admission, and wherever the close ended a ticket.
+
+A controller's engine writes one line of the leases it named to be put out: `requests named to be put out`.
+The line states four counts since the engine's start: the frames sent, the requests put out, the tries lost, and the names that no frame carried.
+No frame carries a name where the gateway's session takes no such list, or where its list holds 1,024 names.
+It comes where a count moved, a minute behind the last line at the soonest, and at the step's close.
+No series counts a lost try.
 
 ### A tenant's highest band
 

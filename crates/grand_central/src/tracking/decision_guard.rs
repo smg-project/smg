@@ -76,6 +76,8 @@
 
 #[cfg(feature = "in-process")]
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+#[cfg(feature = "follower")]
+use std::sync::Arc;
 use std::{
     fmt,
     ops::Deref,
@@ -107,7 +109,7 @@ use crate::{
 use crate::{
     engine::{
         demands::Demands,
-        framework::{EncodeItems, EncodePlaced},
+        framework::{admission::put_out::Mark, EncodeItems, EncodePlaced},
         view::Phase,
         GivenUp,
     },
@@ -1716,6 +1718,20 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         if let Arm::Link(linked) = &mut self.arm {
             linked.host = Some(host);
         }
+    }
+
+    /// The wait of the request that this handle's answer placed, for a
+    /// host that takes it: the mark that its controller's `Preempt` takes
+    /// where the frame names the handle's lease
+    /// ([`Link::waits_put_out`]). `None` for a handle of the host's own
+    /// engine, for an answer that carries no lease, and where the link
+    /// hands no wait.
+    pub(crate) fn waits_put_out(&self) -> Option<Arc<Mark>> {
+        let Arm::Link(linked) = &self.arm else {
+            return None;
+        };
+        let leased = self.lease()?;
+        linked.link.waits_put_out(leased.lease.id.0)
     }
 
     /// Whether a decode call over the handle's link took the decode side

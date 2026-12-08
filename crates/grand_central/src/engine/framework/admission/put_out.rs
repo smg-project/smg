@@ -5,9 +5,15 @@
 //! A request is listed where it is placed, by its host's word, and leaves
 //! the list at the first byte of its answer, at the end of its placement,
 //! or where an arrival puts it out. One atomic word holds which
-//! ([`Listed`]): each side takes it by one compare-and-swap from the first
+//! ([`Mark`]): each side takes it by one compare-and-swap from the first
 //! state, so exactly one wins, and a request that was put out is never
 //! un-marked.
+//!
+//! A controller lists the lease of a request that a host placed by its
+//! answer, where it hears the request's send ([`List::list_named`]). It
+//! hears no word of that host's wait, and no first byte. So an arrival
+//! that takes such an entry's mark only names the lease, and the entry
+//! leaves the list at the lease's end.
 //!
 //! The list stands off the lock of the file of tickets, in shards of its
 //! own. A listing takes one shard's lock. Leaving the list takes none: the
@@ -25,7 +31,7 @@ use std::{
     cmp::Reverse,
     sync::{
         atomic::{
-            AtomicU32, AtomicU64, AtomicU8,
+            AtomicI32, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{AcqRel, Acquire, Relaxed},
         },
         Arc, Weak,
@@ -69,46 +75,68 @@ const ENDED: u8 = 3;
 /// put out hands one room on, once.
 const HANDED: u8 = 4;
 
-/// One listed request: its band, its part and its mark.
+/// The mark of one placed request that may be put out, and what wakes its
+/// host's wait. A listed request keeps one ([`Listed`]). A request that a
+/// host placed by its controller's answer keeps one on no list: its
+/// controller lists the request's lease, and the frame that names that
+/// lease takes the mark ([`Self::put_out`]).
 #[derive(Debug)]
-pub(crate) struct Listed {
-    /// [`TAKEN`] while the request may be put out, then how it left the
-    /// list. Whoever moves it off that state lessens the count of its
-    /// class.
-    mark: AtomicU8,
+pub(crate) struct Mark {
+    /// [`TAKEN`] while the request may be put out, then how that ended.
+    word: AtomicU8,
     /// What wakes the host's wait where the request is put out.
     waker: Mutex<Option<Waker>>,
-    band: i32,
-    part: Part,
-    pools: u8,
-    /// Its class and its shard: where its count stands.
-    class: u8,
-    shard: u8,
-    /// Its turn among the list's listings: the higher was placed later.
-    turn: u64,
 }
 
-impl Listed {
-    /// The pools its part books.
-    pub(crate) const fn pools(&self) -> u8 {
-        self.pools
+impl Mark {
+    /// The mark of a request that may be put out.
+    pub(crate) fn new() -> Self {
+        Self {
+            word: AtomicU8::new(TAKEN),
+            waker: Mutex::new(None),
+        }
+    }
+
+    /// [`Self::new`] with `waker` laid ahead of any wait: the mark of a
+    /// lease that a controller lists ([`List::list_named`]). No host polls
+    /// such a mark, so its waker stands from the listing on, and the
+    /// arrival that names the lease wakes it.
+    #[cfg(feature = "controller")]
+    fn waking(waker: Waker) -> Self {
+        Self {
+            word: AtomicU8::new(TAKEN),
+            waker: Mutex::new(Some(waker)),
+        }
     }
 
     /// Whether an arrival put the request out.
     fn was_put_out(&self) -> bool {
-        matches!(self.mark.load(Acquire), PUT_OUT | HANDED)
+        matches!(self.word.load(Acquire), PUT_OUT | HANDED)
     }
 
     /// Whether the request may still be put out.
     fn stands(&self) -> bool {
-        self.mark.load(Relaxed) == TAKEN
+        self.word.load(Relaxed) == TAKEN
     }
 
     /// Takes the mark to `to` where the request may still be put out:
     /// whether this call took it.
     fn take(&self, to: u8) -> bool {
-        let taken = self.mark.compare_exchange(TAKEN, to, AcqRel, Acquire);
+        let taken = self.word.compare_exchange(TAKEN, to, AcqRel, Acquire);
         taken.is_ok()
+    }
+
+    /// Whether the mark reads `word`.
+    fn reads(&self, word: u8) -> bool {
+        self.word.load(Acquire) == word
+    }
+
+    /// Takes the mark of a request that an arrival put out to the word of
+    /// a room handed on, by one compare-and-swap: whether this call took
+    /// it ([`List::ended`]).
+    fn hands(&self) -> bool {
+        let handed = self.word.compare_exchange(PUT_OUT, HANDED, AcqRel, Acquire);
+        handed.is_ok()
     }
 
     /// The host's wait: ready where the request was put out. Any other
@@ -140,6 +168,137 @@ impl Listed {
             waker.wake();
         }
     }
+
+    /// The request is named to be put out: its controller's frame names
+    /// its lease. Whether this call took the mark, and woke the host's
+    /// wait. It does not where the request's first byte went, where the
+    /// request ended, or where a frame named it before.
+    #[cfg(feature = "follower")]
+    pub(crate) fn put_out(&self) -> bool {
+        let took = self.take(PUT_OUT);
+        if took {
+            self.wake();
+        }
+        took
+    }
+
+    /// The first byte of the request's answer goes: whether it may go, as
+    /// a listed request reads it ([`List::first_byte`]).
+    #[cfg(feature = "follower")]
+    pub(crate) fn first_byte(&self) -> bool {
+        self.take(FIRST_BYTE) || !self.was_put_out()
+    }
+
+    /// The host's wait is let go: whether the request stands put out, as a
+    /// listed request reads it ([`List::let_go`]). The link of a host ends
+    /// the mark so too, where the request's lease ends there: a frame that
+    /// names the lease behind that end takes nothing.
+    #[cfg(feature = "follower")]
+    pub(crate) fn ended(&self) -> bool {
+        !self.take(ENDED) && self.reads(PUT_OUT)
+    }
+}
+
+/// One listed request: its band, its part and its mark.
+#[derive(Debug)]
+pub(crate) struct Listed {
+    /// The request's mark. Whoever moves it off its first state lessens
+    /// the count of the request's class.
+    mark: Mark,
+    band: i32,
+    part: Part,
+    pools: u8,
+    /// Its class and its shard: where its count stands.
+    class: u8,
+    shard: u8,
+    /// Its turn among the list's listings: the higher was placed later.
+    turn: u64,
+    /// For a lease that a controller listed ([`List::list_named`]): the
+    /// band of the arrival that named it, written where it is named, and
+    /// [`UNNAMED`] until then. Such a request is not counted there. Its
+    /// host may send a byte first, so its controller counts it where the
+    /// lease ends with none ([`LoadLimits::count_put_out`]). `None` for a
+    /// request that its host's own engine listed.
+    named: Option<AtomicI32>,
+}
+
+/// What the entry of a lease that a controller listed keeps for the band
+/// of its arrival until an arrival names it ([`List::put_out`]). No arrival
+/// bears this band and names a request: no band lies under it.
+const UNNAMED: i32 = i32::MIN;
+
+impl Listed {
+    /// The pools its part books.
+    pub(crate) const fn pools(&self) -> u8 {
+        self.pools
+    }
+
+    /// Whether an arrival put the request out.
+    fn was_put_out(&self) -> bool {
+        self.mark.was_put_out()
+    }
+
+    /// The request's band.
+    #[cfg(feature = "controller")]
+    pub(crate) const fn band(&self) -> i32 {
+        self.band
+    }
+
+    /// The band of the arrival that named the lease, for a lease that a
+    /// controller listed: read behind the mark ([`List::ended`]). One
+    /// arrival names a lease, so the band is that arrival's.
+    #[cfg(feature = "controller")]
+    pub(crate) fn named_by(&self) -> Option<i32> {
+        let by = self.named.as_ref()?.load(Relaxed);
+        (by != UNNAMED).then_some(by)
+    }
+
+    /// Whether the request may still be put out.
+    fn stands(&self) -> bool {
+        self.mark.stands()
+    }
+
+    /// Takes the mark to `to` where the request may still be put out:
+    /// whether this call took it.
+    fn take(&self, to: u8) -> bool {
+        self.mark.take(to)
+    }
+
+    /// The host's wait ([`Mark::poll_put_out`]).
+    pub(crate) fn poll_put_out(&self, cx: &mut Context<'_>) -> Poll<()> {
+        self.mark.poll_put_out(cx)
+    }
+
+    /// Wakes the host's wait, behind the mark.
+    fn wake(&self) {
+        self.mark.wake();
+    }
+}
+
+/// What a controller keeps of a lease whose request an arrival may put out,
+/// under the lease's number
+/// ([`Admitted::keep_out`](super::Admitted::keep_out)). A controller hears
+/// no word of a host's wait. So it lists the lease of every such request
+/// where it hears the request's send, and names that lease to its gateway
+/// where an arrival puts the request out.
+#[cfg(feature = "controller")]
+#[derive(Debug)]
+pub(crate) enum OfLease {
+    /// From the lease's filing to the word of its send: the request as the
+    /// admission step passed it. It holds the load limits whose list takes
+    /// the request, its part with the pools that part books, and its band.
+    Offered {
+        room: Arc<LoadLimits>,
+        part: Part,
+        pools: u8,
+        band: i32,
+    },
+    /// From the word of its send to the lease's end: the request's entry
+    /// on the list of those load limits.
+    Listed {
+        room: Arc<LoadLimits>,
+        listed: Arc<Listed>,
+    },
 }
 
 /// One shard of a list: the requests of each class in the order of their
@@ -243,6 +402,36 @@ impl List {
     /// first: behind a listing a class of a shard holds no more ended
     /// entries than live ones.
     pub(crate) fn list(&self, part: Part, pools: u8, band: i32) -> Option<Arc<Listed>> {
+        self.list_as(part, pools, band, Mark::new(), None)
+    }
+
+    /// [`Self::list`] for the lease of a request that a controller placed,
+    /// where that controller hears the request's send. No host waits on
+    /// such an entry: `waker` is woken where an arrival names the lease,
+    /// and tells the gateway that holds it. The request is counted as put
+    /// out by nobody there ([`Listed::named_by`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn list_named(
+        &self,
+        part: Part,
+        pools: u8,
+        band: i32,
+        waker: Waker,
+    ) -> Option<Arc<Listed>> {
+        let named = Some(AtomicI32::new(UNNAMED));
+        self.list_as(part, pools, band, Mark::waking(waker), named)
+    }
+
+    /// The one body of a listing: `mark` is the entry's mark, and `named`
+    /// says whether the entry is a lease's ([`Self::list_named`]).
+    fn list_as(
+        &self,
+        part: Part,
+        pools: u8,
+        band: i32,
+        mark: Mark,
+        named: Option<AtomicI32>,
+    ) -> Option<Arc<Listed>> {
         if !self.holds(band) {
             return None;
         }
@@ -252,14 +441,14 @@ impl List {
         let shard = self.shards.get(at)?;
         let live = shard.live.get(class)?;
         let listed = Arc::new(Listed {
-            mark: AtomicU8::new(TAKEN),
-            waker: Mutex::new(None),
+            mark,
             band,
             part,
             pools,
             class: u8::try_from(class).unwrap_or(0),
             shard: u8::try_from(at).unwrap_or(0),
             turn,
+            named,
         });
         let mut classes = shard.listed.lock();
         let of_class = classes.get_mut(class)?;
@@ -303,10 +492,7 @@ impl List {
             self.left(listed);
             return false;
         }
-        let handed = listed
-            .mark
-            .compare_exchange(PUT_OUT, HANDED, AcqRel, Acquire);
-        handed.is_ok()
+        listed.mark.hands()
     }
 
     /// The host's wait for `listed` is let go: whether the request stands
@@ -318,7 +504,7 @@ impl List {
             self.left(listed);
             return false;
         }
-        listed.mark.load(Acquire) == PUT_OUT
+        listed.mark.reads(PUT_OUT)
     }
 
     /// Whether a request of a band under `floor` stands listed, read off
@@ -349,9 +535,18 @@ impl List {
     /// goes, and of that band the one placed last: one compare-and-swap
     /// takes its mark. Where its first byte or its end took the mark first,
     /// nobody is put out.
+    ///
+    /// `by` is the arrival's band. A lease that a controller listed takes
+    /// it ahead of its mark, by one compare-and-swap from [`UNNAMED`]: the
+    /// arrival whose band the entry takes tries the mark, and any other
+    /// gives up there, as where the mark is lost. The walk holds no lock
+    /// where it ends, so two arrivals may choose one request. The lease's
+    /// end reads the mark first, so it reads the band of the one arrival
+    /// that put the request out, and never ahead of that write.
     pub(crate) fn put_out(
         &self,
         floor: i32,
+        by: i32,
         serves: impl Fn(Part, u8) -> bool,
     ) -> Option<Arc<Listed>> {
         if !self.any_under(floor) {
@@ -394,7 +589,13 @@ impl List {
                 break;
             }
         }
-        let out = best.filter(|listed| listed.take(PUT_OUT))?;
+        let out = best.filter(|listed| {
+            let names = listed.named.as_ref().is_none_or(|named| {
+                let took = named.compare_exchange(UNNAMED, by, Relaxed, Relaxed);
+                took.is_ok()
+            });
+            names && listed.take(PUT_OUT)
+        })?;
         self.left(&out);
         out.wake();
         Some(out)
@@ -533,6 +734,11 @@ impl LoadLimits {
     /// Nobody is put out for a lack on a load limit whose count of sends
     /// takes no end ([`ends_free`]): no request's end frees room there, so
     /// a request put out would go for nothing.
+    ///
+    /// The request is counted as put out here, by both bands. A lease that
+    /// a controller listed is only named here: the arrival's band is left
+    /// with its entry, and its controller counts it where the lease ends
+    /// with no byte sent ([`Self::count_put_out`]).
     pub(crate) fn put_out(&self, part: Part, pools: u8, band: i32) -> Option<i32> {
         let list = self.outs.as_deref()?;
         let floor = self.hold.entries.right_of(band)?;
@@ -562,9 +768,19 @@ impl LoadLimits {
                 lack <= 0.0 || frees >= lack
             })
         };
-        let out = list.put_out(floor, serves)?;
-        self.counts.put_out(out.band, band);
+        let out = list.put_out(floor, band, serves)?;
+        if out.named.is_none() {
+            self.counts.put_out(out.band, band);
+        }
         Some(out.band)
+    }
+
+    /// Counts one request of `band` as put out by an arrival of `by`: a
+    /// controller's count, at the end of a lease that it named and that
+    /// ended with no byte sent ([`Listed::named_by`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn count_put_out(&self, band: i32, by: i32) {
+        self.counts.put_out(band, by);
     }
 
     /// Drops the ended entries of the list these load limits keep: the

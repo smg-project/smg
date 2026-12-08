@@ -8010,6 +8010,12 @@ pub(crate) const ADMISSIONS: u8 = 64;
 /// tokens ([`Engine::match_requests`]): the engine's own placing call takes
 /// the estimate of each request it makes under the generation.
 pub(crate) const ESTIMATES: u8 = 128;
+/// An admission of the generation may put a placed request out: a queue
+/// of its scheduler states the right ([`Engine::admit`]). A controller reads
+/// the word where it decides a frame, beside [`ESTIMATES`] and by the same
+/// test. The admissions set it, so it stands with their feature.
+#[cfg(feature = "in-process")]
+pub(crate) const PUTS_OUT: u8 = 1;
 
 /// How a send told out of line reaches the tallies of sends
 /// (`Engine::tells`): one byte of two bits, the first for a tally that

@@ -489,11 +489,14 @@ fn decide_at(
                         None => {
                             let maker = maker.naming_entry(depth, spec.block_size());
                             // Under a document a binding of which matches
-                            // by the estimate the decider takes it first,
-                            // out of line. Any other pays this one test.
-                            if spec.engine().matches_by_estimate() {
+                            // by the estimate the decider takes it first.
+                            // Under one whose admission may put a placed
+                            // request out it decides in a host's place.
+                            // Both stand out of line, behind one word: any
+                            // other document pays this one test.
+                            if spec.engine().decides_apart() {
                                 let asked = (frame, &read, depth);
-                                decide_estimated(front, members, asked, maker, &asker, now)
+                                decide_apart(front, members, asked, maker, &asker, now)
                             } else {
                                 front.decide_without_lease_asked(&maker, &asker, now)
                             }
@@ -510,7 +513,15 @@ fn decide_at(
                                 read: &read,
                                 asker,
                             };
-                            let decided = decide_named(front, spec, frame, maker, named, now);
+                            // Decided in its host's place too, under a
+                            // document whose admission may put a placed
+                            // request out: one test of that word here, and
+                            // the word itself out of line.
+                            let decided = if spec.engine().puts_out() {
+                                decide_named_apart(front, spec, frame, maker, named, now)
+                            } else {
+                                decide_named(front, spec, frame, maker, named, now)
+                            };
                             count_undialed(places, own);
                             return decided;
                         }
@@ -604,6 +615,81 @@ fn decide_estimated(
 /// whole prompt finds.
 pub(super) fn estimate_taken() -> (u16, u32) {
     ESTIMATED.replace((0, 0))
+}
+
+/// The decision of a single request's frame under a document that sets its
+/// decision apart ([`Engine::decides_apart`]), behind what [`decide_at`]
+/// read for it. Under a document a binding of which matches by the estimate
+/// the decider takes the estimate first ([`decide_estimated`]).
+///
+/// Under a document whose admission may put a placed request out
+/// (`can_preempt`), the thread decides in the place of the request's host
+/// ([`in_process::consenting`]). A host's own engine lists a request that
+/// its host took a wait for. A controller hears no word of that wait, so it
+/// lists every request such an admission passes, and the request's host
+/// decides where its controller names the request. The request that the
+/// admission step passed waits with the calling thread for the filing of
+/// its pick ([`rebooked`]).
+///
+/// Out of line and cold: a frame under any other document holds no part of
+/// it, and pays the one test of its document's word.
+#[cold]
+#[inline(never)]
+fn decide_apart(
+    front: Loaded<'_, '_>,
+    members: &PoolMembers,
+    asked: (&Checked, &FrameLists<'_>, usize),
+    maker: EntryRequest<'_>,
+    asker: &Asker,
+    now: Instant,
+) -> Result<(Decision, Option<Shadowed>), DecisionRefused> {
+    let engine = front.deciding_spec().engine();
+    let decide = || {
+        if engine.matches_by_estimate() {
+            decide_estimated(front, members, asked, maker, asker, now)
+        } else {
+            front.decide_without_lease_asked(&maker, asker, now)
+        }
+    };
+    if engine.puts_out() {
+        in_process::consenting(decide, files_booked)
+    } else {
+        decide()
+    }
+}
+
+/// [`decide_named`] under a document whose admission may put a placed
+/// request out: the thread decides in the place of the request's host
+/// ([`in_process::consenting`]), as for a frame that names no worker
+/// ([`decide_apart`]).
+///
+/// Out of line and cold: a frame under any other document holds no part of
+/// it, and pays the one test of its document's word.
+#[cold]
+#[inline(never)]
+fn decide_named_apart(
+    front: Loaded<'_, '_>,
+    spec: &AppliedSpec,
+    frame: &Checked,
+    maker: FrameRequest<'_>,
+    named: Named<'_>,
+    now: Instant,
+) -> Result<(Decision, Booked), DecisionRefused> {
+    let decide = || decide_named(front, spec, frame, maker, named, now);
+    in_process::consenting(decide, files_booked)
+}
+
+/// The seed of `decided` where the deciding thread files a lease for it
+/// whose request booked its part: a pick that names a first target, under
+/// that word. The test is the filing's own ([`issue`]). A request that an
+/// admission offers to an arrival stands booked, so the thread keeps one
+/// for no decision whose filing would not take it ([`rebooked`]). The
+/// admission step left that request under the decision's seed.
+fn files_booked<T>(decided: &Result<(Decision, T), DecisionRefused>) -> Option<u64> {
+    let booked = |pick: &Pick| pick.targets.booked() && pick.targets.first().is_some();
+    let (decision, _) = decided.as_ref().ok()?;
+    let files = decision.pick().is_some_and(booked);
+    files.then(|| decision.trace().seed)
 }
 
 /// The hash ring the replica lends a decision of the request of `frame`
@@ -1257,6 +1343,18 @@ fn decide_sides(
                         held: &[],
                     })
                 };
+                // Under a document whose admission may put a placed request
+                // out, the thread decides in the place of the pair's host,
+                // as for a single request ([`decide_apart`]). The word is
+                // said ahead of the decision and ended behind it, each out
+                // of line and around the whole of it: the decision's own
+                // rows stand as they stood, and under any other document
+                // it pays the two tests of that word. The pair that the
+                // admission step passed waits with the thread for the
+                // pair's filing, which keeps it under the pair's one lease
+                // ([`rebooked`]). A decision that places nothing leaves
+                // none.
+                let consent = spec.engine().puts_out().then(in_process::Consenting::begun);
                 let decided = match (prefills, decodes, encoders) {
                     (Taken::Held(prefills), Taken::Held(decodes), Taken::Held(encoders)) => {
                         let pair = PairLists {
@@ -1372,6 +1470,9 @@ fn decide_sides(
                         front.decide_without_lease(&over_none(), now)
                     }
                 };
+                if let Some(consent) = consent {
+                    consent.decided(files_booked(&decided));
+                }
                 // Counted whatever the decision came to.
                 let encoders_undialed = if keyed { encoder_places.undialed() } else { 0 };
                 let undialed = places.undialed() + decode_places.undialed() + encoders_undialed;
@@ -2075,9 +2176,14 @@ fn refiled(stages: &Engine, booked: bool, seed: u64, filed: Option<&Lease>) {
 /// not have run, and no filing of a later frame may find the word. Its
 /// request keeps its charge, as a pick that is filed no lease does
 /// ([`refiled`]).
+///
+/// The request that the frame's decision left with the thread for an
+/// arrival that may put it out ends here too
+/// ([`in_process::take_offered`]): it is listed under no lease.
 #[cold]
 pub(crate) fn faulted() {
     in_process::take_unfiled();
+    drop(in_process::take_offered());
 }
 
 /// At the filing of a pick whose request booked its part on an
@@ -2090,6 +2196,14 @@ pub(crate) fn faulted() {
 /// The file tells the lease here first, ahead of its stages. So a stage's
 /// call that unwinds the filing leaves the booking under a lease on file,
 /// and that lease's release ends it.
+///
+/// Under a document whose admission may put a placed request out, the
+/// request that the admission step passed waited with this thread for the
+/// filing ([`in_process::take_offered`]). It is taken here, once, whether
+/// or not a lease stands, and the engine keeps it under the lease's number
+/// from here: the word of the lease's send lists it ([`lease_words`]). Such
+/// a request stands booked, so its pick comes here. A booked pick under any
+/// other document pays one test of the word.
 ///
 /// Out of line and cold: a pick that booked nothing holds no part of it.
 ///
@@ -2105,6 +2219,12 @@ fn rebooked(stages: &Engine, seed: u64, filed: Option<&Lease>) {
         None => {
             let both = lease_events::FIRST_POOL | lease_events::DECODE_POOL;
             admitted.unbook(Key::Seed(seed), both);
+        }
+    }
+    if stages.puts_out() {
+        let offered = in_process::take_offered();
+        if let Some((lease, offered)) = filed.zip(offered) {
+            admitted.keep_out(lease.id.0, offered);
         }
     }
 }

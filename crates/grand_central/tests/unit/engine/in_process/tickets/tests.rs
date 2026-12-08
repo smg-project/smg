@@ -65,6 +65,14 @@ impl Turned {
     pub(crate) fn take(&self) -> Vec<u64> {
         self.take_unless(|| false).unwrap_or_default()
     }
+
+    /// Names the lease of number `lease` to be put out, and answers whether
+    /// the list took the name: the way of a session's case, for a number
+    /// that stands for no lease on file.
+    #[cfg(feature = "controller")]
+    pub(crate) fn tell_named(&self, lease: u64) -> bool {
+        self.name(lease)
+    }
 }
 
 /// Room may have opened in `admission`'s load limits for `model`: a case wakes

@@ -2,9 +2,10 @@
 //! single's lease from the answer its asker took to the report of its end,
 //! what a page says of it, where no page is sent, the hello behind one
 //! whose pages a controller refused by name, and the lease that leaves the
-//! table with no report of its end. Then the pins the link keeps: where
-//! each keyed single was sent last, the pages that list them, and the keys
-//! the table lets go. A pair's two sides have a module of their own.
+//! table with no report of its end. The wait that a host took for a
+//! request ends with its lease. Then the pins the link keeps: where each
+//! keyed single was sent last, the pages that list them, and the keys the
+//! table lets go. A pair's two sides have a module of their own.
 
 mod pairs;
 
@@ -405,6 +406,40 @@ async fn an_end_lost_with_a_queue_or_dropped_by_the_line_is_listed_no_more() {
     assert_eq!(link.frames_dropped(), 1);
     assert_eq!(said(&link, PAGED), (0, Vec::new()));
     assert!(states_all(&link, PAGED), "the list is whole, and empty");
+}
+
+/// Whether a frame's reader still takes the mark of the wait under `lease`
+/// behind `reports`. It reads the mark ahead of them, as the reader does
+/// under the link's lock, and swaps behind them.
+fn taken_behind(link: &Link, lease: u64, reports: &[gateway_frame::Frame]) -> bool {
+    let mark = link.waits_put_out(lease);
+    let mark = mark.expect("a side of the lease stands");
+    for report in reports {
+        link.queue_frame(report.clone());
+    }
+    mark.put_out()
+}
+
+/// The wait that a host took for a request ends with the report of its
+/// lease's end. A frame's reader that read the mark ahead of that end
+/// swaps behind it in vain, under whichever side the end names. An end
+/// that waits in the line ends the wait all the same, though its lease
+/// stays listed. The mark of a lease that stands is taken.
+#[tokio::test]
+async fn the_end_of_a_lease_ends_the_wait_of_its_request() {
+    let mut peer = Peer::speaking(8, PAGED);
+    let link = peer.link.clone();
+    for (id, lease) in [(1, 7), (2, 8), (3, 9), (4, 10)] {
+        let _ = taken(&mut peer, id, picked(lease, &[70])).await;
+    }
+    assert!(taken_behind(&link, 7, &[sent(7, 0)]), "its lease stands");
+    assert!(!taken_behind(&link, 8, &[completed(8)]));
+    let named = release(9, Side::Decode, released::Reason::ClientGone);
+    assert!(!taken_behind(&link, 9, &[named]), "under any side");
+
+    peer.end_session().await;
+    assert!(!taken_behind(&link, 10, &[completed(10)]));
+    assert_eq!(said(&link, PAGED).0, 2, "the end in the line stays listed");
 }
 
 /// The entries of `count` leases laid in the link's table as their askers'

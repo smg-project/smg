@@ -57,6 +57,8 @@
 //! counted where the upkeep ends it: as abandoned where its turn came,
 //! and as waited out otherwise.
 
+#[cfg(feature = "controller")]
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::{
     cell::Cell,
     cmp::Reverse,
@@ -803,11 +805,31 @@ type Place = (Instant, Reverse<i32>, u64);
 /// nowhere. A ticket that leaves the file leaves the list
 /// ([`Self::left`]). So the list holds no more than the file does,
 /// whatever a session takes of it.
+///
+/// The session is told a second list on the same word: the leases of the
+/// gateway's requests that an arrival named to be put out
+/// ([`Self::name`]).
 #[derive(Debug, Default)]
 pub(crate) struct Turned {
     tickets: Mutex<BTreeSet<Place>>,
+    /// The leases that an arrival named to be put out, in the order they
+    /// were named, until the gateway's session takes them
+    /// ([`Self::take_named`]): [`NAMED_MOST`] at the most.
+    #[cfg(feature = "controller")]
+    named: Mutex<Vec<u64>>,
+    /// Whether a lease stands named and not taken: written under the lock
+    /// of the named leases, and read with no lock by a session's take
+    /// ([`Self::take_named`]).
+    #[cfg(feature = "controller")]
+    any_named: AtomicBool,
     wake: Notify,
 }
+
+/// The most leases that wait named for one gateway's session
+/// ([`Turned::name`]). A lease named past them is told to nobody: its
+/// request runs on, and the arrival waits on its ticket.
+#[cfg(feature = "controller")]
+const NAMED_MOST: usize = 1_024;
 
 impl Turned {
     /// Lists the ticket of `place`, whose turn came.
@@ -815,6 +837,40 @@ impl Turned {
         self.tickets.lock().insert(place);
         // A word said while no session waits keeps its permit.
         self.wake.notify_one();
+    }
+
+    /// Lists the lease of number `lease`, which an arrival named to be put
+    /// out, and says the list's word: whether the list took it. A list
+    /// that holds [`NAMED_MOST`] leases takes no more.
+    #[cfg(feature = "controller")]
+    fn name(&self, lease: u64) -> bool {
+        let mut named = self.named.lock();
+        let takes = named.len() < NAMED_MOST;
+        if takes {
+            named.push(lease);
+            self.any_named.store(true, Ordering::Release);
+            drop(named);
+            self.wake.notify_one();
+        }
+        takes
+    }
+
+    /// Takes the leases named so far, in the order they were named. A
+    /// session takes them behind the turns ([`Self::take_unless`]), under
+    /// the seat's word of that take.
+    ///
+    /// A session asks at each wake of its list, and most wakes are a
+    /// turn's: where no lease stands named the take reads one word and
+    /// takes no lock. A lease named behind that read says the list's word
+    /// again ([`Self::name`]), so the session's next wake takes it.
+    #[cfg(feature = "controller")]
+    pub(crate) fn take_named(&self) -> Vec<u64> {
+        if !self.any_named.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut named = self.named.lock();
+        self.any_named.store(false, Ordering::Release);
+        std::mem::take(&mut *named)
     }
 
     /// Ends where a turn was listed since the last wait ended.
@@ -1699,6 +1755,28 @@ impl File {
         }
     }
 
+    /// Lists the lease of number `lease`, which an arrival's ask named to
+    /// be put out, for the session of `gateway`, which holds it
+    /// ([`Turned::name`]): whether a list took the name. The arrival named
+    /// it with this file's lock let go, behind the filing of its own
+    /// ticket ([`Tickets::sought`]): the file is taken again for this list
+    /// alone.
+    ///
+    /// A gateway whose session never took its list has none here: its
+    /// lease is told to nobody. That is a gateway on a session older than
+    /// the first that takes tickets, and a build of that age reads no such
+    /// word. A list that is full takes no name either. No frame carries
+    /// such a name ([`Tries::untold`]).
+    ///
+    /// Out of line and cold: only an arrival that named a lease calls it.
+    #[cfg(feature = "controller")]
+    #[cold]
+    #[inline(never)]
+    fn name_out(&self, gateway: GatewayId, lease: u64) -> bool {
+        let turned = self.turned.get(&gateway);
+        turned.is_some_and(|turned| turned.name(lease))
+    }
+
     /// Takes a ticket off the file, and out of its order where it waits.
     /// One whose turn came leaves its gateway's list too
     /// ([`Turned::left`]): no session is told the turn of a ticket that
@@ -1850,6 +1928,90 @@ impl File {
     }
 }
 
+/// What a controller's engine counts of the leases it named to be put out
+/// ([`Turned::name`]), for its own log and for nothing else: no series and
+/// no field of a snapshot reads the counts.
+///
+/// - **Sent**: the frames that left, one a lease, counted where a session
+///   wrote them.
+/// - **Put out**: the named leases that ended as a host gives a request up
+///   ahead of its first byte.
+/// - **Lost**: the named leases that ended any other way: nobody was put
+///   out. Mostly a byte went first.
+/// - **Untold**: the names that no frame carried. The gateway's session
+///   took no list, or its list was full ([`NAMED_MOST`]). Such a lease
+///   counts as lost at its end too, as one told too late does.
+///
+/// A lease that was named and has not ended counts in neither of the
+/// second and the third yet.
+#[cfg(feature = "controller")]
+#[derive(Debug, Default)]
+pub(super) struct Tries {
+    sent: AtomicU64,
+    put_out: AtomicU64,
+    lost: AtomicU64,
+    untold: AtomicU64,
+    /// The four as the log's last line said them, and when it did.
+    said: Mutex<([u64; 4], Option<Instant>)>,
+}
+
+/// The least time between two lines that the log is written of those
+/// counts at the upkeep's passes ([`Tries::say`]).
+#[cfg(feature = "controller")]
+const TRIES_SAID_EVERY: Duration = Duration::from_secs(60);
+
+#[cfg(feature = "controller")]
+impl Tries {
+    /// `frames` frames left, each naming one lease.
+    fn sent(&self, frames: u64) {
+        self.sent.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    /// A named lease ended as given up ahead of its first byte: its request
+    /// was put out.
+    pub(super) fn put_out(&self) {
+        self.put_out.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A named lease ended any other way: the try is lost.
+    pub(super) fn lost(&self) {
+        self.lost.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A lease was named and no list took the name: no frame carries it.
+    fn untold(&self) {
+        self.untold.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The four counts: sent, put out, lost, untold.
+    fn read(&self) -> [u64; 4] {
+        let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
+        [&self.sent, &self.put_out, &self.lost, &self.untold].map(read)
+    }
+
+    /// Writes the counts to the log in one line, where one of them moved
+    /// since the last line. At a pass of the upkeep, `now`, a line is
+    /// written a minute behind the last one at the soonest. With no
+    /// instant the line is written at once: the close says where the
+    /// counts ended. An engine that named no lease takes no lock here.
+    fn say(&self, now: Option<Instant>) {
+        let counts = self.read();
+        if counts == [0; 4] {
+            return;
+        }
+        let mut said = self.said.lock();
+        let (told, at) = *said;
+        let soon = |now: Instant, at: Instant| now.saturating_duration_since(at) < TRIES_SAID_EVERY;
+        if told == counts || now.zip(at).is_some_and(|(now, at)| soon(now, at)) {
+            return;
+        }
+        *said = (counts, now.or(at));
+        drop(said);
+        let [sent, put_out, lost, untold] = counts;
+        info!(sent, put_out, lost, untold, "requests named to be put out");
+    }
+}
+
 /// The engine's file of tickets.
 #[derive(Debug, Default)]
 pub(crate) struct Tickets {
@@ -1857,6 +2019,9 @@ pub(crate) struct Tickets {
     /// The tickets a controller issued this host's requests.
     #[cfg(feature = "follower")]
     asked: asked::AskedTickets,
+    /// What a controller's engine counts of the leases it named.
+    #[cfg(feature = "controller")]
+    pub(super) tries: Tries,
 }
 
 impl Tickets {
@@ -1875,6 +2040,8 @@ impl Tickets {
             file: Mutex::new(file),
             #[cfg(feature = "follower")]
             asked: asked::AskedTickets::default(),
+            #[cfg(feature = "controller")]
+            tries: Tries::default(),
         }
     }
 
@@ -2260,6 +2427,22 @@ impl Tickets {
             .lock()
             .seeks(id, (listed, looks), room.entries(), now);
         if let Some((part, pools, band)) = seeker {
+            // The request put out may be one that a controller listed by its
+            // lease: the put-out left that lease with this thread, and it is
+            // taken here, in the same step. The session of the gateway that
+            // holds it is told: the file is taken again for that list alone,
+            // behind the look. A name that no list took is counted: no frame
+            // carries it. A host's own request leaves no lease, and its
+            // put-out takes the file no second time.
+            #[cfg(feature = "controller")]
+            if room.put_out(part, pools, band) {
+                if let Some((gateway, lease)) = put_out::take_named() {
+                    if !self.file.lock().name_out(gateway, lease) {
+                        self.tries.untold();
+                    }
+                }
+            }
+            #[cfg(not(feature = "controller"))]
             room.put_out(part, pools, band);
         }
     }
@@ -2954,6 +3137,42 @@ impl InProcess {
         if refused > 0 || in_force.spec.engine().admitted().is_some() {
             info!(refused, "the admission step closed");
         }
+        // Where a controller's engine named leases to be put out, the
+        // close says where its counts of them ended.
+        #[cfg(feature = "controller")]
+        self.tickets.tries.say(None);
+    }
+
+    /// Counts `frames` frames that left a session of a controller, each
+    /// naming one lease to be put out ([`Tries`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn named_sent(&self, frames: usize) {
+        let frames = u64::try_from(frames).unwrap_or(u64::MAX);
+        self.tickets.tries.sent(frames);
+    }
+
+    /// What the engine counted of the leases it named to be put out
+    /// ([`Tries`]): the frames sent, the requests put out, and the tries
+    /// lost.
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn tries(&self) -> [u64; 3] {
+        let [sent, put_out, lost, _] = self.tickets.tries.read();
+        [sent, put_out, lost]
+    }
+
+    /// The names that the engine counted as carried by no frame
+    /// ([`Tries`]).
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn untold(&self) -> u64 {
+        let [.., untold] = self.tickets.tries.read();
+        untold
+    }
+
+    /// The upkeep's word of those counts: one line of the log a minute at
+    /// the most, while a count moved ([`Tries::say`]).
+    #[cfg(feature = "controller")]
+    pub(super) fn say_tries(&self, now: Instant) {
+        self.tickets.tries.say(Some(now));
     }
 }
 
