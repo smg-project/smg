@@ -12083,12 +12083,12 @@ impl Engine {
         })
     }
 
-    /// Whether the profile a decision resolves to reads sent prefixes: a
-    /// stage of it reads them, in the rows its decisions are named
-    /// ([`Self::affinity_rows_cap`]) or, where it is named no row, in the
-    /// column it is handed whole. The answer is of what the
-    /// build kept: the in-process engine asks it as it reads a pool's
-    /// table, and no stage is asked again.
+    /// Whether the profile that answers for the holders of `model`
+    /// ([`Self::holders`]) reads sent prefixes: a stage of it reads them,
+    /// in the rows its decisions are named ([`Self::affinity_rows_cap`])
+    /// or, where it is named no row, in the column it is handed whole.
+    /// The answer is of what the build kept: the in-process engine asks
+    /// it as it reads a pool's table, and no stage is asked again.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn reads_sent_for(&self, model: &str, phase: Phase) -> bool {
         self.needs.sent_prefixes
@@ -12286,18 +12286,20 @@ impl Engine {
         self.most_rows
     }
 
-    /// The accounting time, in milliseconds, of the profile a decision of
-    /// `phase` for `model` resolves to: `0` where it writes none, and
-    /// where no binding matches. Under a time the engine over worker
-    /// lists reads and writes its record of sent prefixes for every worker
-    /// of a list whose model's index holds a block, and reads a placement
-    /// while it is inside the time: what the router decided and the
-    /// engines have not yet reported. It is the classic policy's
-    /// `selection_accounting_ttl_ms`. The pool's table reads the word
-    /// once, beside the record's ([`Self::pool_record_for`]), and of the
-    /// same profile ([`Self::holders`]): where the model's first binding
-    /// asks a fact of the request, the first of its bindings whose profile
-    /// reads who holds a prompt. A binding's shadow reads under no time.
+    /// The accounting time, in milliseconds, of the profile that answers
+    /// for the holders of `model` at `phase` ([`Self::holders`]): `0`
+    /// where it writes none, and where no binding matches. Under a time
+    /// the engine over worker lists reads and writes its record of sent
+    /// prefixes for every worker of a list whose model's index holds a
+    /// block, and reads a placement while it is inside the time: what the
+    /// router decided and the engines have not yet reported. It is the
+    /// classic policy's `selection_accounting_ttl_ms`. The pool's table
+    /// reads the word once, beside the record's
+    /// ([`Self::pool_record_for`]), and of the same profile: where the
+    /// model's first binding asks a fact of the request, the first of its
+    /// bindings whose profile reads who holds a prompt, and under a canary
+    /// that alone reads who holds a prompt, the canary's. A binding's
+    /// shadow reads under no time.
     #[cfg(feature = "in-process")]
     pub(crate) fn accounting_for(&self, model: &str, phase: Phase) -> u32 {
         self.holders(model, phase).map_or(0, |(_, index, _)| {

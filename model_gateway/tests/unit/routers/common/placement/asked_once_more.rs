@@ -12,13 +12,21 @@
 //! thread: twice the calls of one ask say that the engine was asked twice
 //! ([`kept`]). The engine counts the shed that answers a call, once: where
 //! a second ask follows, the first ask's count is taken back.
+//!
+//! A pair that its second ask places under a rate limit is charged once:
+//! that case stands in a file of its own ([`charged_once`]).
 
 use std::{cell::Cell, time::Duration};
 
 use smg_grand_central::engine::{DecisionRefused, ADMISSION_LIMIT};
 
 use super::*;
-use crate::routers::common::prefill_admission::{PrefillAdmission, PrefillAdmissionAttempt};
+use crate::routers::common::{
+    placement::hold::limited_spec,
+    prefill_admission::{PrefillAdmission, PrefillAdmissionAttempt},
+};
+
+mod charged_once;
 
 thread_local! {
     /// The calls of [`Keeps`] on this thread since the last read ([`kept`]).
@@ -67,6 +75,17 @@ const FIRST: &str = "grpc://p:1";
 /// The filter keeps the worker at `place`, and makes the first prefill
 /// ready at each call where `lifts`.
 fn under_keeps(first: Stands, place: Option<u32>, lifts: bool) -> (WorkerRegistry, PolicyRegistry) {
+    limited_under_keeps(first, place, lifts, None)
+}
+
+/// [`under_keeps`] with the pair's binding under an admission of the rate
+/// limits `limits`, where the case states some ([`limited_spec`]).
+fn limited_under_keeps(
+    first: Stands,
+    place: Option<u32>,
+    lifts: bool,
+    limits: Option<serde_json::Value>,
+) -> (WorkerRegistry, PolicyRegistry) {
     let registry = pd_registry(&[
         (FIRST, WorkerType::Prefill, Some("NixlConnector")),
         ("grpc://p:2", WorkerType::Prefill, Some("NixlConnector")),
@@ -87,6 +106,9 @@ fn under_keeps(first: Stands, place: Option<u32>, lifts: bool) -> (WorkerRegistr
     let prefill = document.profiles.get_mut("prefill");
     let prefill = prefill.expect("the prefill's profile");
     prefill.filter.push("keeps".into());
+    if let Some(limits) = limits {
+        document = limited_spec(document, limits);
+    }
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     engine_on(&policies, spec.expect("the stages hold the filter"));
