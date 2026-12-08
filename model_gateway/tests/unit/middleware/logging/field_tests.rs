@@ -592,7 +592,7 @@ async fn the_text_format_carries_the_selected_fields_only() {
 /// fields. One that selects the field alone writes it beside the keys the
 /// line has always had.
 #[tokio::test]
-async fn the_budget_a_count_only_limit_lacked_is_written_where_it_is_selected_alone() {
+async fn the_budget_a_count_only_limit_lacked_is_written_only_where_it_is_selected() {
     let others: Vec<AccessLogField> = AccessLogField::ALL
         .into_iter()
         .filter(|field| *field != AccessLogField::WouldRefuse)

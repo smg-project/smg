@@ -740,11 +740,12 @@ The table stays for the decisions that cite it, and the rows under it are the de
 - **An SMG gateway writes the amount in its access log**, where `--access-log-fields` lists `would_refuse`.
   The record of such a request carries `would_refuse` with the name of the limit's field, as `requests_per_minute`.
   `LimitAmount::name` says that name.
-  A record that does not select the field carries none, and no other log line names the request.
+  The field stands on the request's span: under such a selection every line that the gateway writes under that span behind the placement carries it, the record among them.
+  A gateway that does not select the field writes it nowhere, and none writes a line of its own for such a request.
 
 - **The gateway lends the cell on each request that Grand Central places**, in its own process and under a controller.
-  A request that it places in a task of its own writes nothing, as no request's record is current there.
-  Such are a streamed Responses request that calls tools, and a background response.
+  A request that it places in a task of its own writes nothing, as no request's span is current there.
+  Such are a streamed Responses request that binds MCP servers, and a background response.
 
 ## What can go wrong
 

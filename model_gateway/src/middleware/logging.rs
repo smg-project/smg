@@ -83,7 +83,7 @@ pub struct ReportedRefusal;
 /// (a field never recorded is never written, so a line keeps the fields it
 /// has always had) and the layer records a field only when it is selected,
 /// so an unselected field costs a request nothing. One field no layer
-/// records, `would_refuse`: its span declares it where it is selected alone
+/// records, `would_refuse`: its span declares it only where it is selected
 /// ([`RequestSpan`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AccessLogFields(u16);
@@ -304,7 +304,7 @@ fn is_probe_path(path: &str) -> bool {
 /// field to widen back to the URI.
 ///
 /// The maker holds the fields its gateway's access log selects. One field
-/// is declared where it is selected alone, `would_refuse`: a placement
+/// is declared only where it is selected, `would_refuse`: a placement
 /// records it on the span that is current, with no selection at hand
 /// ([`would_refuse`]), and a span that does not declare a field takes no
 /// record of it.
@@ -381,9 +381,11 @@ impl<B> MakeSpan<B> for RequestSpan {
 /// that a rate limit under `count-only` had no room for, by the name of
 /// the limit's field. The span is the one that is current where the
 /// request's placement ran. A span that does not declare the field takes
-/// nothing, so the word is written where the field is selected alone
-/// ([`RequestSpan`]). A placement that runs under another span, or in a
-/// task of its own with no span of a request, writes none.
+/// nothing, so the word is written only where the field is selected
+/// ([`RequestSpan`]). There every line that is written under the span from
+/// then on carries it, the request's record among them. A placement that
+/// runs under another span, or in a task of its own with no span of a
+/// request, writes none.
 #[cold]
 pub(crate) fn would_refuse(amount: &str) {
     Span::current().record("would_refuse", amount);
