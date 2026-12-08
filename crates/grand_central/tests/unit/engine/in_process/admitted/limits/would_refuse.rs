@@ -100,7 +100,6 @@ fn a_limit_of_requests_beside_another_admissions_tokens_tells_its_amount() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 1 }]);
     let mut document = limiting(stock("least_load"), 1, limits);
     let sized = json!({
-        "enabled": true,
         "rate_limits": [{ "by": "admission", "tokens_per_minute": 9000 }],
     });
     let sized: Admission = serde_json::from_value(sized).expect("a well-formed admission");

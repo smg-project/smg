@@ -23,7 +23,7 @@ fn counting(generation: u64, profiles: &Value, bindings: &Value) -> AppliedSpec 
         "apiVersion": "smg.policy/v1",
         "generation": generation,
         "profiles": profiles,
-        "admissions": { "batch": { "enabled": true, "rate_limits": [limit] } },
+        "admissions": { "batch": { "rate_limits": [limit] } },
         "bindings": bindings
     });
     let document: PolicySpec = serde_json::from_value(written).expect("a document of this build");
