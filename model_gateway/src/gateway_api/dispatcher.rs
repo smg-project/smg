@@ -53,7 +53,7 @@ use tokio::{
     time::{sleep, sleep_until, timeout, timeout_at, Instant, Sleep},
 };
 use tower::ServiceExt;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use url::Url;
 
 use crate::{
@@ -404,28 +404,16 @@ impl GatewayApiDispatcher {
             .dispatch_inner(listener_port, expected_scheme, req)
             .await;
         if let Some((subject, spiffe_uri, method, path)) = mtls_access {
-            if let Some(spiffe_uri) = spiffe_uri.as_deref() {
-                info!(
-                    target: "smg::gateway_api::access",
-                    %method,
-                    path = %path,
-                    listener_port,
-                    status_code = response.status().as_u16(),
-                    client_cert_subject = %subject,
-                    client_cert_spiffe_uri = %spiffe_uri,
-                    "handled mTLS Gateway API request"
-                );
-            } else {
-                info!(
-                    target: "smg::gateway_api::access",
-                    %method,
-                    path = %path,
-                    listener_port,
-                    status_code = response.status().as_u16(),
-                    client_cert_subject = %subject,
-                    "handled mTLS Gateway API request"
-                );
-            }
+            debug!(
+                target: "smg::gateway_api::access",
+                %method,
+                path = %path,
+                listener_port,
+                status_code = response.status().as_u16(),
+                client_cert_subject = %subject,
+                client_cert_spiffe_uri = spiffe_uri.as_deref(),
+                "handled mTLS Gateway API request"
+            );
         }
         response
     }

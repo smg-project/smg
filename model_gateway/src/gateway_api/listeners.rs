@@ -17,13 +17,20 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener},
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
     task::{Context, Poll},
     time::Duration,
 };
 
 use arc_swap::ArcSwap;
-use axum::{Extension, Router};
+use axum::{
+    http::{header::CONNECTION, HeaderValue, StatusCode, Version},
+    response::{IntoResponse, Response},
+    Extension, Router,
+};
 use axum_server::{
     accept::{Accept, NoDelayAcceptor},
     tls::TlsInfo,
@@ -31,6 +38,7 @@ use axum_server::{
     Handle,
 };
 use futures::future::join_all;
+use futures_util::future::{ready, Either, Ready};
 use rustls::{
     crypto::ring,
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
@@ -204,15 +212,21 @@ impl ClientCertIdentity {
 /// Acceptor wrapper placed beneath `RustlsAcceptor` so every accepted TLS
 /// connection lazily extracts [`ClientCertIdentity`] once from
 /// [`axum_server::tls::TlsInfo::peer_certificates`] and injects it into every
-/// request on that connection.
+/// request on that connection, while rejecting stale keep-alive/HTTP2
+/// connections if frontend client-certificate validation is later enabled or
+/// rotated.
 #[derive(Clone, Debug)]
 struct ClientCertAcceptor<A> {
     inner: A,
+    active_digest: Arc<ArcSwap<Option<[u8; 32]>>>,
 }
 
 impl<A> ClientCertAcceptor<A> {
-    fn new(inner: A) -> Self {
-        Self { inner }
+    fn new(inner: A, active_digest: Arc<ArcSwap<Option<[u8; 32]>>>) -> Self {
+        Self {
+            inner,
+            active_digest,
+        }
     }
 }
 
@@ -228,39 +242,56 @@ where
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
 
     fn accept(&self, stream: I, service: S) -> Self::Future {
+        // Capture the active CA policy digest BEFORE the TLS handshake starts
+        // so a concurrent CA rotation can never stamp a pre-rotation handshake
+        // with the new digest.
+        let established_digest = **self.active_digest.load();
+        let active_digest = Arc::clone(&self.active_digest);
         let inner = self.inner.accept(stream, service);
         Box::pin(async move {
             let (stream, service) = inner.await?;
-            Ok((stream, ClientCertService::new(service)))
+            Ok((
+                stream,
+                ClientCertService::new(service, established_digest, active_digest),
+            ))
         })
     }
 }
 
 /// Per-connection Tower service that parses [`ClientCertIdentity`] at most once
-/// from the connection's `Arc<TlsInfo>` extension and attaches it to every
-/// request served on that connection.
+/// from the connection's `Arc<TlsInfo>` extension, attaches it to every request
+/// served on that connection, and rejects stale connections with
+/// `421 Misdirected Request` once mTLS is enabled or its CA trust store rotates.
 #[derive(Clone, Debug)]
 struct ClientCertService<S> {
     inner: S,
     identity: Arc<OnceLock<Option<ClientCertIdentity>>>,
+    established_digest: Option<[u8; 32]>,
+    active_digest: Arc<ArcSwap<Option<[u8; 32]>>>,
 }
 
 impl<S> ClientCertService<S> {
-    fn new(inner: S) -> Self {
+    fn new(
+        inner: S,
+        established_digest: Option<[u8; 32]>,
+        active_digest: Arc<ArcSwap<Option<[u8; 32]>>>,
+    ) -> Self {
         Self {
             inner,
             identity: Arc::new(OnceLock::new()),
+            established_digest,
+            active_digest,
         }
     }
 }
 
 impl<S, B> Service<http::Request<B>> for ClientCertService<S>
 where
-    S: Service<http::Request<B>>,
+    S: Service<http::Request<B>, Response = Response>,
 {
-    type Response = S::Response;
+    type Response = Response;
     type Error = S::Error;
-    type Future = S::Future;
+    type Future = Either<Ready<Result<Response, S::Error>>, S::Future>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
@@ -278,10 +309,24 @@ where
                 }
             }
         });
+        if let Some(required) = **self.active_digest.load() {
+            if self.established_digest != Some(required) || identity.is_none() {
+                let mut resp = (
+                    StatusCode::MISDIRECTED_REQUEST,
+                    "client certificate validation policy changed; reconnect required",
+                )
+                    .into_response();
+                if req.version() < Version::HTTP_2 {
+                    resp.headers_mut()
+                        .insert(CONNECTION, HeaderValue::from_static("close"));
+                }
+                return Either::Left(ready(Ok(resp)));
+            }
+        }
         if let Some(identity) = identity {
             req.extensions_mut().insert(identity.clone());
         }
-        self.inner.call(req)
+        Either::Right(self.inner.call(req))
     }
 }
 
@@ -567,37 +612,34 @@ enum PreparedProtocol {
 struct ActiveHttpsState {
     resolver: Arc<DynamicSniResolver>,
     rustls_cfg: RustlsConfig,
-    /// BLAKE3 digest of the active client-CA trust store, or `None` when
-    /// client-certificate validation is disabled.
-    client_validation_digest: Option<[u8; 32]>,
+    /// Shared BLAKE3 digest of the active client-CA trust store, or `None` when
+    /// client-certificate validation is disabled. Read by [`ClientCertAcceptor`]
+    /// and [`ClientCertService`] to reject stale keep-alive/HTTP2 connections
+    /// after mTLS enablement or CA rotation.
+    active_client_validation_digest: Arc<ArcSwap<Option<[u8; 32]>>>,
 }
 
 impl ActiveHttpsState {
     fn update_in_place(
         &mut self,
-        alpn_protocols: &[Vec<u8>],
         port: u16,
         table: SniTable,
-        client_validation: Option<PreparedClientValidation>,
-    ) -> Result<(), ListenerError> {
-        let new_digest = client_validation.as_ref().map(|cv| cv.digest);
-        if new_digest == self.client_validation_digest {
-            self.resolver.swap_compiled(table);
-        } else {
-            let new_cfg = self.resolver.build_server_config_with_verifier(
-                alpn_protocols.to_vec(),
-                client_validation.map(|cv| cv.verifier),
-            )?;
-            self.resolver.swap_compiled(table);
+        new_digest: Option<[u8; 32]>,
+        reloaded_cfg: Option<Arc<ServerConfig>>,
+    ) {
+        self.resolver.swap_compiled(table);
+        if let Some(new_cfg) = reloaded_cfg {
+            // Reload rustls first so any connection accepted after the digest
+            // store is guaranteed to negotiate under `new_cfg`.
             self.rustls_cfg.reload_from_config(new_cfg);
-            self.client_validation_digest = new_digest;
+            self.active_client_validation_digest
+                .store(Arc::new(new_digest));
             info!(
                 port,
                 client_auth = new_digest.is_some(),
                 "hot-reloaded HTTPS listener client-certificate validation"
             );
         }
-        Ok(())
     }
 }
 
@@ -615,6 +657,16 @@ struct ActiveListener {
     join_handle: Option<JoinHandle<()>>,
     done_rx: watch::Receiver<bool>,
     https: Option<ActiveHttpsState>,
+    /// Monotonic generation incremented only when a new TCP socket is bound in
+    /// [`ListenerManager::spawn_listener`].
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by unit tests to prove in-place reload retains the socket"
+        )
+    )]
+    bind_generation: u64,
     /// Once `graceful_shutdown` has been signaled, dropping the handle wrapper
     /// (for example because a caller cancelled `reconcile` or `shutdown_all`)
     /// must NOT call immediate `Handle::shutdown()` and abort in-flight work.
@@ -698,6 +750,7 @@ pub struct ListenerManager {
     /// own pending drain instead of failing with `EADDRINUSE`.
     /// Always acquired after `active` (never before).
     draining: Mutex<Vec<PendingDrain>>,
+    next_bind_generation: AtomicU64,
 }
 
 impl ListenerManager {
@@ -709,6 +762,7 @@ impl ListenerManager {
             lifecycle: Mutex::new(()),
             active: Mutex::new(HashMap::new()),
             draining: Mutex::new(Vec::new()),
+            next_bind_generation: AtomicU64::new(1),
         }
     }
 
@@ -746,6 +800,43 @@ impl ListenerManager {
             let mut active = self.active.lock().await;
             let mut draining = self.draining.lock().await;
             draining.retain(|p| !*p.done_rx.borrow());
+            // Pre-build every reloaded rustls `ServerConfig` BEFORE mutating
+            // `active`, `removed`, or `protocol_changed`, so a `TlsConfig`
+            // error never drops an active listener without graceful drain.
+            let mut reloaded_configs: HashMap<u16, Arc<ServerConfig>> = HashMap::new();
+            for (port, proto) in &prepared {
+                let PreparedProtocol::Https {
+                    client_validation, ..
+                } = proto
+                else {
+                    continue;
+                };
+                let existing_https =
+                    active.get(port).and_then(|l| l.https.as_ref()).or_else(|| {
+                        if *port != 0 && !seen_ports.contains(&0) {
+                            active
+                                .get(&0)
+                                .filter(|l| l.local_addr.port() == *port)
+                                .and_then(|l| l.https.as_ref())
+                        } else {
+                            None
+                        }
+                    });
+                let Some(https) = existing_https else {
+                    continue;
+                };
+                let new_digest = client_validation.as_ref().map(|cv| cv.digest);
+                if new_digest != **https.active_client_validation_digest.load() {
+                    let new_cfg = https.resolver.build_server_config_with_verifier(
+                        self.config.alpn_protocols.clone(),
+                        client_validation
+                            .as_ref()
+                            .map(|cv| Arc::clone(&cv.verifier)),
+                    )?;
+                    reloaded_configs.insert(*port, new_cfg);
+                }
+            }
+
             let mut unmatched = Vec::new();
 
             for (port, proto) in prepared {
@@ -758,12 +849,13 @@ impl ListenerManager {
                             client_validation,
                         },
                     ) => {
+                        let new_digest = client_validation.as_ref().map(|cv| cv.digest);
                         https.update_in_place(
-                            &self.config.alpn_protocols,
                             port,
                             table,
-                            client_validation,
-                        )?;
+                            new_digest,
+                            reloaded_configs.remove(&port),
+                        );
                     }
                     (Some(_), new_proto) => {
                         if let Some(old) = active.remove(&port) {
@@ -818,12 +910,13 @@ impl ListenerManager {
                             },
                         ) = (&mut old.https, new_proto)
                         {
+                            let new_digest = client_validation.as_ref().map(|cv| cv.digest);
                             https.update_in_place(
-                                &self.config.alpn_protocols,
                                 port,
                                 table,
-                                client_validation,
-                            )?;
+                                new_digest,
+                                reloaded_configs.remove(&port),
+                            );
                         }
                         active.insert(port, old);
                     } else {
@@ -954,6 +1047,17 @@ impl ListenerManager {
         self.active.lock().await.get(&port).map(|l| l.local_addr)
     }
 
+    /// Returns the monotonic socket bind generation for `port`, incremented
+    /// only when a new TCP socket is bound.
+    #[cfg(test)]
+    pub(crate) async fn bind_generation(&self, port: u16) -> Option<u64> {
+        self.active
+            .lock()
+            .await
+            .get(&port)
+            .map(|l| l.bind_generation)
+    }
+
     /// Gracefully drains and stops all managed listeners concurrently.
     pub async fn shutdown_all(&self) {
         let timeout = Some(self.config.graceful_shutdown_timeout);
@@ -1067,6 +1171,8 @@ impl ListenerManager {
             } => {
                 let resolver = Arc::new(DynamicSniResolver::from_compiled(table));
                 let client_validation_digest = client_validation.as_ref().map(|cv| cv.digest);
+                let active_client_validation_digest =
+                    Arc::new(ArcSwap::from_pointee(client_validation_digest));
                 let server_cfg = resolver.build_server_config_with_verifier(
                     self.config.alpn_protocols.clone(),
                     client_validation.map(|cv| cv.verifier),
@@ -1078,6 +1184,7 @@ impl ListenerManager {
                         source,
                     })?;
                 let serve_handle = handle.clone();
+                let acceptor_digest = Arc::clone(&active_client_validation_digest);
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "ListenerManager owns the JoinHandle and drains and awaits every listener on removal or shutdown"
@@ -1088,8 +1195,10 @@ impl ListenerManager {
                         .map(|acceptor| {
                             ConnectionLimitAcceptor::new(
                                 ConnectionTimeoutAcceptor::new(
-                                    acceptor
-                                        .acceptor(ClientCertAcceptor::new(NoDelayAcceptor::new())),
+                                    acceptor.acceptor(ClientCertAcceptor::new(
+                                        NoDelayAcceptor::new(),
+                                        acceptor_digest,
+                                    )),
                                     timeouts,
                                 ),
                                 BoundedListener::GatewayApi,
@@ -1107,19 +1216,20 @@ impl ListenerManager {
                     Some(ActiveHttpsState {
                         resolver,
                         rustls_cfg,
-                        client_validation_digest,
+                        active_client_validation_digest,
                     }),
                     task,
                 )
             }
         };
 
+        let bind_generation = self.next_bind_generation.fetch_add(1, Ordering::Relaxed);
         info!(
             %local_addr,
             tls = https.is_some(),
             client_auth = https
                 .as_ref()
-                .is_some_and(|h| h.client_validation_digest.is_some()),
+                .is_some_and(|h| h.active_client_validation_digest.load().is_some()),
             "started dynamic Gateway API listener"
         );
         Ok(ActiveListener {
@@ -1128,6 +1238,7 @@ impl ListenerManager {
             join_handle: Some(join_handle),
             done_rx,
             https,
+            bind_generation,
             draining: false,
         })
     }

@@ -79,8 +79,17 @@ pub const SMG_CONTROLLER_NAME: &str = "smg.ai/gateway-controller";
 
 /// Base Gateway API features advertised on an accepted `GatewayClass`
 /// (`status.supportedFeatures`, GEP-2162).
+///
+/// Extended `HTTPRoute` features are added incrementally as conformance
+/// coverage expands.
 pub const GATEWAY_CLASS_BASE_SUPPORTED_FEATURES: &[&str] =
     &["Gateway", "HTTPRoute", "ReferenceGrant"];
+
+/// Gateway API feature name for `BackendTLSPolicy` (`gateway.networking.k8s.io/v1`).
+///
+/// Advertised on an accepted `GatewayClass` only when
+/// [`CompilerConfig::config_maps_watched`] is enabled.
+pub const BACKEND_TLS_POLICY_FEATURE: &str = "BackendTLSPolicy";
 
 /// Gateway API feature name for `Gateway.spec.tls.frontend` client-certificate
 /// validation (`mode: AllowValidOnly`, GEP-91).
@@ -393,6 +402,7 @@ pub fn compile(
         let supported_features = if accepted {
             let mut names: Vec<&str> = GATEWAY_CLASS_BASE_SUPPORTED_FEATURES.to_vec();
             if config.config_maps_watched {
+                names.push(BACKEND_TLS_POLICY_FEATURE);
                 names.push(GATEWAY_FRONTEND_CLIENT_CERT_VALIDATION_FEATURE);
                 names.sort_unstable();
             }

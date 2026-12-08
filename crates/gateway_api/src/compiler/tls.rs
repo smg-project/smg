@@ -96,22 +96,68 @@ impl fmt::Debug for CompiledTlsCertificate {
 }
 
 /// Resolved frontend client-certificate validation CA bundle (GEP-91) with a
-/// deterministic BLAKE3 digest for hot CA reload detection.
-#[derive(Clone, PartialEq, Eq)]
+/// deterministic BLAKE3 digest over the sorted unique parsed DER certificates
+/// for hot CA reload detection and cross-listener agreement checks.
+#[derive(Clone)]
 pub struct CompiledClientValidation {
     /// PEM-encoded CA certificate bundles resolved from `caCertificateRefs`,
     /// sorted deterministically.
     pub ca_pems: Vec<Vec<u8>>,
-    /// Deterministic BLAKE3 digest over the sorted `ca_pems`.
+    /// Deterministic BLAKE3 digest over the canonical set of CA certificates.
     pub digest: [u8; 32],
 }
 
+impl PartialEq for CompiledClientValidation {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest
+    }
+}
+
+impl Eq for CompiledClientValidation {}
+
 fn compute_client_validation_digest(sorted_ca_pems: &[Vec<u8>]) -> [u8; 32] {
+    let mut ders: Vec<Vec<u8>> = Vec::new();
+    let mut all_parsed = !sorted_ca_pems.is_empty();
+    for pem in sorted_ca_pems {
+        let mut count = 0usize;
+        for item in CertificateDer::pem_slice_iter(pem) {
+            match item {
+                Ok(cert) => {
+                    ders.push(cert.as_ref().to_vec());
+                    count += 1;
+                }
+                Err(_) => {
+                    all_parsed = false;
+                    break;
+                }
+            }
+        }
+        if count == 0 {
+            all_parsed = false;
+        }
+        if !all_parsed {
+            break;
+        }
+    }
+
     let mut hasher = blake3::Hasher::new();
     hash_bytes(&mut hasher, CLIENT_VALIDATION_DIGEST_DOMAIN);
-    hasher.update(&(sorted_ca_pems.len() as u64).to_le_bytes());
-    for pem in sorted_ca_pems {
-        hash_bytes(&mut hasher, pem);
+    if all_parsed {
+        ders.sort();
+        ders.dedup();
+        hasher.update(&(ders.len() as u64).to_le_bytes());
+        for der in &ders {
+            hash_bytes(&mut hasher, der);
+        }
+    } else {
+        // Fallback for invalid/empty PEM payloads (e.g. negative tests exercising
+        // fail-closed runtime validation): hash the raw sorted deduped PEMs with
+        // a distinct tag so they never collide with valid DER digests.
+        hash_bytes(&mut hasher, b"raw-pem-fallback");
+        hasher.update(&(sorted_ca_pems.len() as u64).to_le_bytes());
+        for pem in sorted_ca_pems {
+            hash_bytes(&mut hasher, pem);
+        }
     }
     *hasher.finalize().as_bytes()
 }

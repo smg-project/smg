@@ -2002,6 +2002,7 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
         .await
         .unwrap();
     let initial_addr = manager.active_addr(port).await.unwrap();
+    let initial_gen = manager.bind_generation(port).await.unwrap();
 
     // 2. Client with NO certificate -> TLS handshake fails.
     let no_cert_client = mtls_client(&server_v1, None, "mtls.example.com", initial_addr);
@@ -2068,6 +2069,11 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
         Some(initial_addr),
         "CA rotation must hot-reload without rebinding"
     );
+    assert_eq!(
+        manager.bind_generation(port).await,
+        Some(initial_gen),
+        "CA rotation must retain the existing listening socket"
+    );
 
     // Old client cert (ca_v1) is now rejected on a fresh connection.
     let stale_v1 = mtls_client(
@@ -2120,6 +2126,7 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
         .await
         .unwrap();
     assert_eq!(manager.active_addr(port).await, Some(initial_addr));
+    assert_eq!(manager.bind_generation(port).await, Some(initial_gen));
 
     // Client trusting only server_v1 now fails server verification, while
     // client trusting server_v2 with client_v2 succeeds.
@@ -2189,6 +2196,11 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
         .await
         .unwrap();
     assert_eq!(manager.active_addr(port).await, Some(initial_addr));
+    assert_eq!(
+        manager.bind_generation(port).await,
+        Some(initial_gen),
+        "disabling client validation must retain the existing listening socket"
+    );
     let open_client = mtls_client(&server_v2, None, "mtls.example.com", initial_addr);
     let resp = open_client
         .get(format!("https://mtls.example.com:{port}/whoami"))
@@ -2197,6 +2209,158 @@ async fn frontend_mtls_enforces_client_certs_hot_reloads_ca_and_preserves_sni_ro
         .unwrap();
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text().await.unwrap(), "none");
+
+    manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn frontend_mtls_rejects_stale_keepalive_connections_on_enable_and_ca_rotation() {
+    let server = generate_self_signed("mtls.example.com", &["mtls.example.com"], 250);
+    let ca_v1 = generate_test_ca("keepalive-ca-v1", 251);
+    let ca_v2 = generate_test_ca("keepalive-ca-v2", 252);
+    let client_v1 = sign_client_cert(
+        &ca_v1,
+        "keepalive-v1",
+        &["keepalive-v1.local"],
+        &["spiffe://cluster.local/ns/default/sa/ka-v1"],
+        253,
+    );
+
+    let router = Router::new().route(
+        "/whoami",
+        get(|id: Option<Extension<ClientCertIdentity>>| async move {
+            match id {
+                Some(Extension(id)) => id.subject,
+                None => "none".to_owned(),
+            }
+        }),
+    );
+    let cfg = ListenerSetConfig {
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        graceful_shutdown_timeout: Duration::from_secs(2),
+        alpn_protocols: vec![b"http/1.1".to_vec()],
+        ..ListenerSetConfig::default()
+    };
+    let manager = ListenerManager::new(router, cfg);
+    let port = pick_distinct_unused_ports(1)[0];
+
+    let build_keepalive_h1 = |client_cert: Option<&PemKeyPair>, addr: SocketAddr| {
+        install_crypto_provider();
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(&server.cert_pem) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let builder = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots);
+        let mut tls_cfg = match client_cert {
+            Some(pair) => {
+                let certs: Vec<CertificateDer<'static>> =
+                    CertificateDer::pem_slice_iter(&pair.cert_pem)
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap();
+                let key = PrivateKeyDer::from_pem_slice(&pair.key_pem).unwrap();
+                builder.with_client_auth_cert(certs, key).unwrap()
+            }
+            None => builder.with_no_client_auth(),
+        };
+        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        http_client_builder()
+            .http1_only()
+            .pool_max_idle_per_host(1)
+            .use_preconfigured_tls(tls_cfg)
+            .resolve("mtls.example.com", addr)
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap()
+    };
+
+    // (a) Start without mTLS and warm an unauthenticated HTTP/1.1 keep-alive connection.
+    manager
+        .reconcile(vec![ListenerBinding {
+            port,
+            protocol: ListenerProtocol::Https(SniTableConfig {
+                certificates: BTreeMap::from([("mtls.example.com".to_owned(), server.clone())]),
+                default: None,
+                client_validation: None,
+            }),
+        }])
+        .await
+        .unwrap();
+    let addr = manager.active_addr(port).await.unwrap();
+    let gen0 = manager.bind_generation(port).await.unwrap();
+
+    let unauth_keepalive = build_keepalive_h1(None, addr);
+    let r1 = unauth_keepalive
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r1.text().await.unwrap(), "none");
+
+    // Enable mTLS with ca_v1 in-place (same bind_generation).
+    manager
+        .reconcile(vec![ListenerBinding {
+            port,
+            protocol: ListenerProtocol::Https(SniTableConfig {
+                certificates: BTreeMap::from([("mtls.example.com".to_owned(), server.clone())]),
+                default: None,
+                client_validation: Some(CompiledClientValidation::new(vec![ca_v1.pem.clone()])),
+            }),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(manager.bind_generation(port).await, Some(gen0));
+
+    // Reusing the pre-existing unauthenticated keep-alive connection MUST fail closed with 421.
+    let r2 = unauth_keepalive
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(
+        r2.headers().get(CONNECTION).and_then(|v| v.to_str().ok()),
+        Some("close")
+    );
+
+    // (b) Warm an authenticated HTTP/1.1 keep-alive connection under ca_v1.
+    let v1_keepalive = build_keepalive_h1(Some(&client_v1), addr);
+    let r3 = v1_keepalive
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    assert!(r3.text().await.unwrap().contains("CN=keepalive-v1"));
+
+    // Rotate client CA to ca_v2 in-place (same bind_generation).
+    manager
+        .reconcile(vec![ListenerBinding {
+            port,
+            protocol: ListenerProtocol::Https(SniTableConfig {
+                certificates: BTreeMap::from([("mtls.example.com".to_owned(), server.clone())]),
+                default: None,
+                client_validation: Some(CompiledClientValidation::new(vec![ca_v2.pem.clone()])),
+            }),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(manager.bind_generation(port).await, Some(gen0));
+
+    // Reusing the pre-rotation ca_v1 keep-alive connection MUST fail closed with 421.
+    let r4 = v1_keepalive
+        .get(format!("https://mtls.example.com:{port}/whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(
+        r4.headers().get(CONNECTION).and_then(|v| v.to_str().ok()),
+        Some("close")
+    );
 
     manager.shutdown_all().await;
 }

@@ -553,30 +553,36 @@ fn plan_listener(
                 let mut client_validation = None;
                 if let Some(validation) = frontend_validation {
                     if validation.ca_certificate_refs.is_empty() {
+                        let msg = "frontend TLS validation requires at least one caCertificateRef"
+                            .to_owned();
                         if cert_resolved.is_ok() {
-                            cert_resolved = Err((
-                                reasons::INVALID_CA_CERTIFICATE_REF,
-                                "frontend TLS validation requires at least one caCertificateRef"
-                                    .to_owned(),
-                            ));
+                            cert_resolved = Err((reasons::INVALID_CA_CERTIFICATE_REF, msg.clone()));
                         }
+                        accepted = Err((reasons::NO_VALID_CA_CERTIFICATE, msg));
                     } else {
                         let mut ca_pems = Vec::with_capacity(validation.ca_certificate_refs.len());
                         let mut ca_ok = true;
+                        let mut first_ca_err: Option<(&'static str, String)> = None;
                         for reference in &validation.ca_certificate_refs {
                             match resolve_frontend_ca_ref(reference, namespace, secrets) {
                                 Ok(pem) => ca_pems.push(pem),
                                 Err(e) => {
                                     ca_ok = false;
-                                    if cert_resolved.is_ok() {
-                                        cert_resolved = Err(e);
+                                    if first_ca_err.is_none() {
+                                        first_ca_err = Some(e);
                                     }
-                                    break;
                                 }
                             }
                         }
                         if ca_ok {
                             client_validation = Some(CompiledClientValidation::new(ca_pems));
+                        } else if let Some(err) = first_ca_err {
+                            if ca_pems.is_empty() {
+                                accepted = Err((reasons::NO_VALID_CA_CERTIFICATE, err.1.clone()));
+                            }
+                            if cert_resolved.is_ok() {
+                                cert_resolved = Err(err);
+                            }
                         }
                     }
                 }

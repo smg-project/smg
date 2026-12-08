@@ -134,6 +134,7 @@ fn accepted_chain_routes_to_a_native_pool() {
     assert_eq!(
         watched_features,
         vec![
+            "BackendTLSPolicy",
             "Gateway",
             "GatewayFrontendClientCertificateValidation",
             "HTTPRoute",
@@ -500,8 +501,8 @@ spec:
     assert_cond(
         &listeners[1].conditions,
         types::ACCEPTED,
-        "True",
-        reasons::ACCEPTED,
+        "False",
+        reasons::NO_VALID_CA_CERTIFICATE,
     );
     assert_cond(
         &listeners[1].conditions,
@@ -535,6 +536,12 @@ spec:
         .unwrap();
     assert_cond(
         &listeners[1].conditions,
+        types::ACCEPTED,
+        "False",
+        reasons::NO_VALID_CA_CERTIFICATE,
+    );
+    assert_cond(
+        &listeners[1].conditions,
         types::RESOLVED_REFS,
         "False",
         reasons::INVALID_CA_CERTIFICATE_REF,
@@ -561,6 +568,12 @@ spec:
             .listeners
             .as_ref()
             .unwrap();
+        assert_cond(
+            &listeners[1].conditions,
+            types::ACCEPTED,
+            "False",
+            reasons::NO_VALID_CA_CERTIFICATE,
+        );
         assert_cond(
             &listeners[1].conditions,
             types::RESOLVED_REFS,
@@ -703,6 +716,61 @@ spec:
     assert_eq!(deduped_val.digest, digest_ab);
     assert_eq!(deduped_val.ca_pems.len(), 2);
 
+    // Combined PEM bundle [CA_A + CA_B] equals separate [CA_A, CA_B] by parsed DER set.
+    let combined_pem = format!("{ca1_pem}\n{ca2_pem}");
+    let combined_val = CompiledClientValidation::new(vec![combined_pem.into_bytes()]);
+    let split_val = CompiledClientValidation::new(vec![
+        ca1_pem.as_bytes().to_vec(),
+        ca2_pem.as_bytes().to_vec(),
+    ]);
+    assert_eq!(combined_val.digest, split_val.digest);
+    assert_eq!(combined_val, split_val);
+
+    // 5b. Partial CA failure (>=1 valid ref + >=1 invalid ref): Accepted=True,
+    //     ResolvedRefs=False, Programmed=False (fail closed).
+    f.inputs.config_maps = vec![make_cm("ml", "ca-a", Some(&ca1_pem))];
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: cert}]}
+  tls:
+    frontend:
+      default:
+        validation:
+          mode: AllowValidOnly
+          caCertificateRefs:
+          - {group: '', kind: ConfigMap, name: missing-ca}
+          - {group: '', kind: ConfigMap, name: ca-a}")];
+    let partial_state = f.compile();
+    let partial_listeners = partial_state.status.gateways[&ObjectKey::new("ml", "gw")]
+        .listeners
+        .as_ref()
+        .unwrap();
+    assert_cond(
+        &partial_listeners[0].conditions,
+        types::ACCEPTED,
+        "True",
+        reasons::ACCEPTED,
+    );
+    assert_cond(
+        &partial_listeners[0].conditions,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::INVALID_CA_CERTIFICATE_REF,
+    );
+    assert_cond(
+        &partial_listeners[0].conditions,
+        types::PROGRAMMED,
+        "False",
+        reasons::INVALID,
+    );
+    assert!(partial_state.routes.listeners().is_empty());
+
     // 6. Wrong kind (Secret) -> InvalidCACertificateKind, Programmed=False.
     f.inputs.gateways = vec![obj("
 metadata: {name: gw, namespace: ml}
@@ -723,6 +791,12 @@ spec:
         .listeners
         .as_ref()
         .unwrap();
+    assert_cond(
+        &listeners[0].conditions,
+        types::ACCEPTED,
+        "False",
+        reasons::NO_VALID_CA_CERTIFICATE,
+    );
     assert_cond(
         &listeners[0].conditions,
         types::RESOLVED_REFS,
@@ -760,6 +834,12 @@ spec:
         .listeners
         .as_ref()
         .unwrap();
+    assert_cond(
+        &listeners[0].conditions,
+        types::ACCEPTED,
+        "False",
+        reasons::NO_VALID_CA_CERTIFICATE,
+    );
     assert_cond(
         &listeners[0].conditions,
         types::RESOLVED_REFS,
@@ -928,7 +1008,8 @@ spec:
         None
     );
 
-    // 11. Empty caCertificateRefs fails closed with InvalidCACertificateRef.
+    // 11. Empty caCertificateRefs fails closed with Accepted=False/NoValidCACertificate
+    //     and ResolvedRefs=False/InvalidCACertificateRef.
     f.inputs.gateways = vec![obj("
 metadata: {name: gw, namespace: ml}
 spec:
@@ -948,6 +1029,12 @@ spec:
         .listeners
         .as_ref()
         .unwrap();
+    assert_cond(
+        &listeners[0].conditions,
+        types::ACCEPTED,
+        "False",
+        reasons::NO_VALID_CA_CERTIFICATE,
+    );
     assert_cond(
         &listeners[0].conditions,
         types::RESOLVED_REFS,
