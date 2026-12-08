@@ -556,7 +556,8 @@ impl RouterConfig {
     ///   bound on requests in flight, at its scheduler's `size`. A held
     ///   request keeps its place in flight, so full holds would leave no
     ///   place to the requests that end a wait. A cap the document leaves
-    ///   out is the sum of its queues' sizes.
+    ///   out is the sum of its queues' sizes: the refusal then says
+    ///   `unset`, and that sum.
     ///
     /// An admission that no binding names is off, and is never counted.
     fn holds_fit(
@@ -581,7 +582,12 @@ impl RouterConfig {
             let cap = scheduler.cap();
             held = held.saturating_add(usize::try_from(cap).unwrap_or(usize::MAX));
             if in_flight.is_some_and(|bound| held >= bound) {
-                let cap = cap.to_string();
+                // A cap the document leaves out is no word of its file: the
+                // value says so, and where the number comes from.
+                let cap = match scheduler.size {
+                    Some(size) => size.to_string(),
+                    None => format!("unset (its queues' sizes sum to {cap})"),
+                };
                 return Err(refused(name, "size", cap, HOLDS_REACH_IN_FLIGHT));
             }
         }
