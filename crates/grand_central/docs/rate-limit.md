@@ -65,7 +65,7 @@ No flag is new.
 | 27 | A changed request to a worker: where an admission that a binding names limits tokens, the gateway asks every chat or completions stream over HTTP for its usage frame. | Yes. The gateway keeps the frame from a client that did not ask for it: decision 35. |
 | 28 | The refusal names the amount with no room: a read of the crate beside its typed refusal, a field of the wire's shed, and a word of the gateway's message. | Yes. |
 | 29 | One series of tokens by kind, and one label on the first series: the amount that refused. | As [listed](#count-only-and-what-an-operator-sees). |
-| 38 | A count-only limit that had no room names its amount to the request's host: a cell lent on the request, and a field of the wire's decision. An SMG gateway writes it in its access log, as the field `would_refuse`. | Yes. |
+| 38 | A count-only limit that had no room names its amount to the request's host, in a lent cell and in the wire's decision. An SMG gateway logs it as `would_refuse`. | Yes. |
 | 39 | One word in a limit: `burst_s`, the seconds of each amount that its counter holds. | Yes: 1 to 60, and 60 where left out. Seconds serve every amount and follow `share`; a burst stated as a count would suit one amount alone. |
 | 40 | A request that asks more than its counter's bucket and no more than the amount that the limit states: room on a full counter, and a debt for the rest. | Yes. One that asks more than the stated amount is still refused, with the hint zero. |
 
@@ -740,11 +740,15 @@ The table stays for the decisions that cite it, and the rows under it are the de
 - **An SMG gateway writes the amount in its access log**, where `--access-log-fields` lists `would_refuse`.
   The record of such a request carries `would_refuse` with the name of the limit's field, as `requests_per_minute`.
   `LimitAmount::name` says that name.
-  The field stands on the request's span: under such a selection every line that the gateway writes under that span behind the placement carries it, the record among them.
-  A gateway that does not select the field writes it nowhere, and none writes a line of its own for such a request.
+
+- **The field stands on the request's span.**
+  Under such a selection every line the gateway writes under that span behind the placement carries it, the record among them.
+  A gateway that does not select the field writes it nowhere, and none writes a line of its own for the request.
 
 - **A gateway that selects the field lends the cell on each request that Grand Central places**, in its own process and under a controller.
-  A request that it places in a task where no request's span is current writes nothing.
+  A gateway that does not select it lends none: its request pays one test.
+
+- **A request placed in a task where no request's span is current writes nothing.**
   A streamed Responses request that binds MCP servers is such, and so is a background response that is not streamed.
 
 ## What can go wrong
