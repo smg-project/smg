@@ -44,7 +44,7 @@ use crate::{
     policies::consistent_hashing::target_source,
     stages::{pickers::push_drawn, registry::StageRegistry, Lifecycle},
     store::GatewayId,
-    tracking::lease::Side,
+    tracking::{lease::Side, Placement},
 };
 
 mod ended;
@@ -1814,14 +1814,15 @@ fn a_send_owed_under_no_lease_is_in_a_load_limit_of_the_tokens_left_to_prefill()
     );
 }
 
-/// Such a send of text alone counts on that load limit by its text's bytes
-/// over four, less what its pick states that its worker holds. The string
-/// tree its host lends holds the text whole for the worker that a leased
-/// request of it went to. So the owed send counts the floor of the count
-/// that the load limit reads, and the engine's upkeep reads the same of
-/// that count.
-#[test]
-fn a_send_of_text_owed_under_no_lease_counts_what_its_holder_leaves() {
+/// Two requests of one text of 4,096 tokens under an engine of its own,
+/// each behind its send: a request of the held band, leased, and a request
+/// of the plain model, whose send is owed under no lease. The string tree
+/// that the host lends holds the text whole for the worker that the leased
+/// request went to, and the owed pick states so of that worker. `then` is
+/// handed the engine, the leased placement and the owed one.
+fn owed_behind_a_leased_send_of_text(
+    then: impl FnOnce(&'static InProcess, Placement<'_>, Placement<'_>),
+) {
     use crate::engine::{
         in_process::single::tests::{lending_text, Words},
         Prompt,
@@ -1861,10 +1862,23 @@ fn a_send_of_text_owed_under_no_lease_counts_what_its_holder_leaves() {
     assert!(Arc::ptr_eq(&owed.worker, &leased.worker), "its holder");
     assert_eq!(owed.overlap.blocks, owed.overlap.of, "held whole");
     owed.sent(Side::Single);
-    let floored = [(4096.0 + 1024.0, 16384.0, 2)];
-    assert_eq!(load_limits_of(engine), floored, "the floor");
-    engine.admitted_swept(Instant::now());
-    assert_eq!(load_limits_of(engine), floored, "by the count too");
+    then(engine, leased, owed);
+}
+
+/// Such a send of text alone counts on that load limit by its text's bytes
+/// over four, less what its pick states that its worker holds. The string
+/// tree its host lends holds the text whole for the worker that a leased
+/// request of it went to. So the owed send counts the floor of the count
+/// that the load limit reads, and the engine's upkeep reads the same of
+/// that count.
+#[test]
+fn a_send_of_text_owed_under_no_lease_counts_what_its_holder_leaves() {
+    owed_behind_a_leased_send_of_text(|engine, _leased, _owed| {
+        let floored = [(4096.0 + 1024.0, 16384.0, 2)];
+        assert_eq!(load_limits_of(engine), floored, "the floor");
+        engine.admitted_swept(Instant::now());
+        assert_eq!(load_limits_of(engine), floored, "by the count too");
+    });
 }
 
 /// The end of such a send gives back what the send put in. The spec's
@@ -1875,52 +1889,19 @@ fn a_send_of_text_owed_under_no_lease_counts_what_its_holder_leaves() {
 /// leased request's own end then leaves the load limit empty.
 #[test]
 fn the_end_of_a_send_of_text_owed_under_no_lease_gives_back_what_it_counted() {
-    use crate::engine::{
-        in_process::single::tests::{lending_text, Words},
-        Prompt,
-    };
-    // Two workers of 8,192 tokens each: the load limit's ceiling is 16,384.
-    let load_limits =
-        json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 8192 }]);
-    let document = beside_a_plain_model(admitting(stock("cache_aware"), 1, load_limits));
-    let (engine, _tree) = lending_text(applied(&document));
-    let engine: &'static InProcess = Box::leak(Box::new(engine));
-    let members = PublishedList::new(pool(2));
-    let lists = || WorkerLists::Single(members.lent());
-    // Four bytes a token: a text of 4,096 tokens.
-    let text = "a".repeat(16_384);
-    let entry = Words(&text);
-    let prompt = Prompt {
-        text: Some(entry.0),
-        entry: Some(&entry),
-        ..Prompt::NONE
-    };
-    // The tree holds the text for the worker of this leased request.
-    let leased = PlaceRequest {
-        prompt,
-        ..request(-100, 0, lists())
-    };
-    let mut leased = engine.place(&leased).expect("a placement");
-    leased.sent(Side::Single);
-    let plain = PlaceRequest {
-        prompt,
-        ..PlaceRequest::of("plain", lists())
-    };
-    let mut owed = engine.place(&plain).expect("a placement");
-    assert!(owed.owes_events(), "a send is owed");
-    assert_eq!(owed.overlap.blocks, owed.overlap.of, "held whole");
-    owed.sent(Side::Single);
-    engine.admitted_swept(Instant::now());
-    let floored = [(4096.0 + 1024.0, 16384.0, 2)];
-    assert_eq!(load_limits_of(engine), floored, "the floor");
-    drop(owed);
-    engine.admitted_swept(Instant::now());
-    assert_eq!(
-        load_limits_of(engine),
-        [(4096.0, 16384.0, 2)],
-        "its end takes the floor out, ahead of any report"
-    );
-    drop(leased);
-    engine.admitted_swept(Instant::now());
-    assert_eq!(load_limits_of(engine), [(0.0, 16384.0, 2)]);
+    owed_behind_a_leased_send_of_text(|engine, leased, owed| {
+        engine.admitted_swept(Instant::now());
+        let floored = [(4096.0 + 1024.0, 16384.0, 2)];
+        assert_eq!(load_limits_of(engine), floored, "the floor");
+        drop(owed);
+        engine.admitted_swept(Instant::now());
+        assert_eq!(
+            load_limits_of(engine),
+            [(4096.0, 16384.0, 2)],
+            "its end takes the floor out, ahead of any report"
+        );
+        drop(leased);
+        engine.admitted_swept(Instant::now());
+        assert_eq!(load_limits_of(engine), [(0.0, 16384.0, 2)]);
+    });
 }
