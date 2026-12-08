@@ -6,7 +6,10 @@
 use super::*;
 use crate::{
     document::{spec::Bounds, PolicySettings, RoutingSettings},
-    tracking::{placement::KeyReads, KeyRead},
+    tracking::{
+        placement::{KeyReads, Told},
+        KeyRead,
+    },
 };
 
 pub(super) const NO_KEY: [KeyRead; 2] = [KeyRead::NONE; 2];
@@ -449,6 +452,145 @@ fn a_making_keeps_the_keys_source_only_where_a_rule_can_override_a_picker() {
         };
         assert_eq!(made.key_from.get(), kept, "{name}");
     }
+}
+
+/// A single request's walk reads no verdict for the word. Its guard is told
+/// the kind of its key's source beside its profile's word, in one byte
+/// ([`Told`]), and keeps no word a call stated. The placement reads the
+/// word off that byte and the decision its guard holds: the source under
+/// each verdict of the key. It states nothing under a decision that carries
+/// none, under a picker that leaves the placement to its rule, and of a
+/// request that joined no kind. A word a call stated stands whatever the
+/// byte says. A key at its cap on every worker holds no lease, and states
+/// nothing.
+#[test]
+fn a_single_requests_word_is_read_off_the_byte_and_the_decision_its_guard_holds() {
+    let engine = overridden(PolicySettings::RoundRobin, Assignment::MinLoad);
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let headers = [(MANUAL_SESSION_HEADER, "talk-1")];
+    let request = PlaceRequest {
+        headers: &headers,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    // The worker a placement names; of its guard, whether it was told the
+    // header's kind beside a picker that picks by itself, the word a call
+    // stated into it, and whether its decision carries a verdict; and the
+    // word the placement states.
+    let stated = || {
+        let mut placement = engine.place(&request).expect("a placement");
+        let taken = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
+        let at = list.iter().position(taken).expect("a worker of the list");
+        let held = placement.lease_mut().map(|held| {
+            let told = Told::of(held.takes_end(), true).keyed(KeyRead::HEADER);
+            let pick = held.decision().pick();
+            let verdict = pick.is_some_and(|pick| pick.session_verdict != SessionVerdict::None);
+            (held.was_told() == told, held.stated_key_read(), verdict)
+        });
+        (at, held, placement.key_read())
+    };
+    let header = [KeyRead::HEADER, KeyRead::NONE];
+    let told = Some((true, KeyReads::NONE, true));
+    let claimed = stated();
+    let home = claimed.0;
+    assert_eq!(claimed, (home, told, header), "a claim");
+    assert_eq!(stated(), (home, told, header), "its pin");
+    // The byte under a copy of the pin's decision, and other bytes under
+    // that decision.
+    let mut pinned = engine.place(&request).expect("a placement");
+    let held = pinned.lease_mut().expect("a lease");
+    let (byte, ends, mut bare) = (held.was_told(), held.takes_end(), *held.decision());
+    assert_eq!(byte.key_read(&bare), header, "under its decision");
+    let by_rule = Told::of(ends, false).keyed(KeyRead::HEADER);
+    assert_eq!(by_rule.key_read(&bare), NO_KEY, "a picker left to its rule");
+    assert_eq!(Told::of(ends, true).key_read(&bare), NO_KEY, "no kind");
+    if let Decision::Pick(pick) = &mut bare {
+        pick.session_verdict = SessionVerdict::None;
+    }
+    assert_eq!(byte.key_read(&bare), NO_KEY, "under no verdict");
+    let both = KeyReads::of([KeyRead::HEADER, KeyRead::REQUEST_ID]);
+    held.set_key_read(both);
+    assert_eq!(pinned.key_read(), both.sides(), "two words a call stated");
+    drop(pinned);
+    // A worker that holds `held` requests, two of them the key's: the
+    // rule's cap.
+    let at_cap = |at: usize, held: usize| {
+        for of_the_key in 0..held {
+            list[at].increment_load();
+            if of_the_key < 2 {
+                list[at].increment_routing_key_load("talk-1");
+            }
+        }
+    };
+    at_cap(home, 3);
+    let respilled = stated();
+    let moved = respilled.0;
+    assert_ne!(moved, home, "the key leaves a pin at its cap");
+    assert_eq!(respilled, (moved, told, header), "a respill");
+    // Every worker at the cap, and the third the lightest: the request
+    // goes there, to no pin of the key's. Its placement holds no lease,
+    // and states nothing.
+    let third = 3 - home - moved;
+    at_cap(moved, 3);
+    at_cap(third, 2);
+    assert_eq!(stated(), (third, None, NO_KEY), "at its cap");
+}
+
+/// `manual`'s document with a second binding ahead of its own: a prompt of
+/// eight token ids or more is placed by a rotation under `manual`'s rule,
+/// which so stands over a picker, and every other prompt by `manual`.
+fn manual_beside_a_rotation() -> PolicySpec {
+    let mut document = PolicySpec::preset("manual").expect("a built-in preset");
+    let turns = PolicySpec::preset("round_robin").expect("a built-in preset");
+    let turns = turns.profiles.get("round_robin").cloned();
+    let profiles = &mut document.profiles;
+    profiles.insert("round_robin".to_owned(), turns.expect("the profile"));
+    let mut first = document.bindings[0].clone();
+    first.profile = Some("round_robin".to_owned());
+    first.matcher.prompt_tokens = Some(Bounds {
+        min: Some(8),
+        max: None,
+    });
+    document.bindings.insert(0, first);
+    document
+}
+
+/// Under a document one profile of which is placed by its rule, a request
+/// of one side states by the profile that placed it. A request a rotation
+/// places under the rule states its key's source, and one that `manual`
+/// places states none. Both guards are told the header's kind, each beside
+/// its own profile's word: the walk of neither asks the engine of a
+/// profile.
+#[test]
+fn a_single_request_beside_a_profile_placed_by_its_rule_states_by_its_own_profile() {
+    let engine = hosted(engine_of(&manual_beside_a_rotation()));
+    let members = PublishedList::new(pool(4));
+    let headers = [(MANUAL_SESSION_HEADER, "talk-1")];
+    // The label of the profile that placed the request, whether its guard
+    // was told the header's kind beside a picker that picks by itself, and
+    // beside one left to its rule, and the word the placement states.
+    let stated = |tokens: &'static [u32]| {
+        let mut request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        request.prompt.tokens = Some(tokens);
+        let mut placement = engine.place(&request).expect("a placement");
+        let told = placement.lease_mut().map(|held| {
+            let ends = held.takes_end();
+            let told = |picks| Told::of(ends, picks).keyed(KeyRead::HEADER);
+            (
+                held.was_told() == told(true),
+                held.was_told() == told(false),
+            )
+        });
+        (placement.profile, told, placement.key_read())
+    };
+    let header = [KeyRead::HEADER, KeyRead::NONE];
+    let turns = ("round_robin", Some((true, false)), header);
+    assert_eq!(stated(LONG), turns, "under a rotation");
+    let pinned = ("manual", Some((false, true)), NO_KEY);
+    assert_eq!(stated(SHORT), pinned, "under manual");
 }
 
 /// A kept placement states what its placement stated.

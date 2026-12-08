@@ -15,7 +15,7 @@ use crate::{
         decision_slots::tests::admitted::admitting,
         lifecycle::{
             self,
-            tests::{a_released, open},
+            tests::{a_dispatched, a_released, open},
         },
     },
     tracking::lease::Lease,
@@ -420,4 +420,68 @@ fn a_held_frame_no_prefill_is_counted_for_takes_a_ticket_too() {
 fn a_held_frame_whose_pair_no_prefill_opens_takes_a_ticket_too() {
     left_unread_takes_a_ticket("round_robin", 0);
     left_unread_takes_a_ticket("round_robin", 1);
+}
+
+/// [`holding_document`] of one send a worker, whose admission holds the
+/// bands from -100 to -1 in the place of band 0. Its first queue gives
+/// the bands from -10 to -1 the right to put a placed request of a lower
+/// band out (`can_preempt`), and its second holds the bands under them.
+/// Two requests wait at the most.
+fn granting_document() -> PolicySpec {
+    let mut document = holding_document(1);
+    let written = serde_json::json!({
+        "load_limits": [
+            { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
+            { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
+        ],
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "size": 2,
+            "queues": [
+                {
+                    "priority": { "min": -10, "max": -1 },
+                    "size": 2,
+                    "timeout_ms": 60000,
+                    "can_preempt": true,
+                },
+                { "priority": { "min": -100, "max": -11 }, "size": 2, "timeout_ms": 60000 },
+            ],
+        },
+    });
+    let admission = serde_json::from_value(written).expect("a well-formed admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document
+}
+
+/// An encode request stands on its controller's list as its pair does,
+/// under its pair's one lease, from its prefill's send. The word that its
+/// items went out to their encoder comes first, and the file tells it to
+/// nobody: it lists nothing. An arrival of a band with the right that
+/// finds the prefills full names the lease, once, to the gateway that
+/// holds it.
+#[test]
+fn an_encode_request_is_named_by_its_pairs_one_lease() {
+    let (bed, _) = holding_under(&granting_document());
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = store.with_snapshot(|world| world.front().turned_of(GATEWAY));
+    let of_band = |n: u8, band: i32| {
+        let mut frame = held_frame(n, None);
+        frame.facts.as_mut().expect("the frame's facts").priority = band;
+        frame
+    };
+    let lease = filed(&bed, of_band(1, -100));
+    for side in [proto::Side::Encode, proto::Side::Prefill] {
+        let sent = proto::Dispatched {
+            side: side.into(),
+            ..a_dispatched(lease.id.0)
+        };
+        lifecycle::dispatched(store, &hand, &sent, Instant::now()).expect("the frame reads");
+    }
+
+    let (held, placed) = answered(&bed, of_band(2, -5));
+    let _ticket = ticket_of(&held);
+    assert_eq!(encoders_of(placed.as_ref()), [], "it is placed nowhere");
+    assert_eq!(session.take_named(), [lease.id.0], "the pair's one lease");
 }

@@ -1045,10 +1045,12 @@ impl EncodeLists<'_> {
                 // that credits a remainder then takes its prefill's send
                 // less what that worker holds. A request that its step
                 // sizes is such a request by its sizing, and pays no test
-                // of the two words.
+                // of the two words. The document's own word of that
+                // profile stands ahead of the model's lookup, in a call
+                // that stands out of line.
                 if stepped.sizes()
                     || (engine.needs_for_phase(Phase::Prefill).affinity
-                        && engine.profile_reads_affinity(facts.model, Phase::Prefill))
+                        && engine.encode_states_prefill(facts.model))
                 {
                     let column = Feed::Column(prefill_column);
                     overlap::state(answer, column, facts, spec.block_size());

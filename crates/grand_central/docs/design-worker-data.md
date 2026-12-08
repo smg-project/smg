@@ -47,6 +47,7 @@ The classes are derived once for a `G` and a pairing mode, at the first ask, and
 
 A controller knows no admission window of a gateway.
 So it reads a pair's admission open (`OpenAdmission`), as the rows its store builds state it.
+It says both sides open at once (`PairAdmission::open_sides`), so a pair's decision over its whole lists asks it of no place.
 The gateway that asks gates capacity when it commits: the HTTP pair router and the gRPC pair stage each place the answer under their own prefill admission's read (section 11).
 The gRPC encode stage places an encode request's answer so too.
 The crate's call for a pair reads that admission where it places the answer: of the target's two places (`Asked::place`).

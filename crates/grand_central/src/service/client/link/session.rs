@@ -47,7 +47,7 @@ use super::{
     PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
 };
 use crate::{
-    engine::view::WorkerId,
+    engine::{framework::admission::put_out::Mark, view::WorkerId},
     service::{
         client::{
             fit, hello, numbered, reads_demands, reads_names, Answer, Error, Stub, VetoRefused,
@@ -884,8 +884,33 @@ impl Shared {
                     Self::end(state, session, Error::FrameQueueFull);
                 }
             }
+            // The lease of a request that its controller puts out. The
+            // frame goes on a session of any version: a build that reads
+            // none of it drops it with every frame it does not know. The
+            // mark of the wait that its host took is taken outside the
+            // lock: taking it wakes that wait. A lease the link holds no
+            // more is named in vain, and so is one whose host took no
+            // wait: nothing is told, and no frame answers. A pair's lease
+            // is found by whichever of its two sides still stands. The end
+            // of the lease may leave the link between the read of the mark
+            // and the swap: that end ended the mark, and the swap takes
+            // nothing.
+            Some(controller_frame::Frame::Preempt(named)) => {
+                let wait = state.wait_of(named.lease_id);
+                drop(state);
+                if let Some(wait) = wait {
+                    wait.put_out();
+                }
+            }
             _ => {}
         }
+    }
+
+    /// [`Link::waits_put_out`], under the link's lock.
+    ///
+    /// [`Link::waits_put_out`]: super::Link::waits_put_out
+    pub(super) fn waits_put_out(&self, lease: u64) -> Option<Arc<Mark>> {
+        self.state.lock().waits(lease)
     }
 
     pub(super) fn read_decide(&self, session: u64, frame: DecideAnswer) {

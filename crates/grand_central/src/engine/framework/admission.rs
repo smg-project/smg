@@ -321,7 +321,7 @@ use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
 use super::{
     limits::{self, Limit},
-    Engine, ADMISSIONS,
+    Engine, ADMISSIONS, PUTS_OUT,
 };
 use crate::{
     document::spec::RateLimitBy,
@@ -2854,12 +2854,40 @@ impl Engine {
     /// ([`Admitted::named_at`]). A limit of tokens asks the lease of each
     /// request it charges, and no count out of line: that lease's end
     /// trues the request up ([`Admitted::trues_at`]).
+    ///
+    /// Where a queue of an admission's scheduler may put a placed request
+    /// out, the generation's flags say so ([`PUTS_OUT`]).
     pub(crate) fn admit(&mut self, admitted: Admitted) {
         if admitted.has_load_limits() {
             self.seat_flags |= ADMISSIONS;
         }
+        if admitted.puts_out() {
+            self.seat_flags |= PUTS_OUT;
+        }
         self.admitted = Some(Arc::new(admitted));
         self.count_sends();
+    }
+
+    /// Whether an admission of the document may put a placed request out
+    /// ([`Admitted::puts_out`]), as the generation's flags keep the word. A
+    /// controller stands in a host's place for such a request's wait: it
+    /// reads the word where it files a booked pick and tells a booked
+    /// lease's word.
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) const fn puts_out(&self) -> bool {
+        self.seat_flags & PUTS_OUT != 0
+    }
+
+    /// Whether a controller decides a single request's frame out of line.
+    /// It does where a binding of the document matches by the estimate
+    /// ([`Self::matches_by_estimate`]), and where an admission may put a
+    /// placed request out ([`Self::puts_out`]). One test of the
+    /// generation's flags answers for both.
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) const fn decides_apart(&self) -> bool {
+        self.seat_flags & (super::ESTIMATES | PUTS_OUT) != 0
     }
 
     /// What the engine keeps of the admissions that are on: `None` under

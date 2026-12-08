@@ -223,6 +223,18 @@ pub trait PairAdmission: fmt::Debug {
     /// for this request: one that nothing waiting at its gate is in line
     /// for, or the room the request holds there already.
     fn has_room(&self, decode: usize) -> bool;
+
+    /// The sides the host answers whole at this instant: whether every
+    /// prefill of the prefill list has capacity, and whether every decode
+    /// of the decode list has a room. A decision that reads its lists
+    /// whole asks it once, and asks no place of a side it says is open:
+    /// each row of that side reads as [`Self::has_capacity`] or
+    /// [`Self::has_room`] would answer it, with no call a row. A host that
+    /// keeps no gate on a side says so here. The provided body says
+    /// neither side, and every place is asked.
+    fn open_sides(&self) -> (bool, bool) {
+        (false, false)
+    }
 }
 
 /// What a pair's host answered of the places one decision's draws asked
@@ -1709,10 +1721,11 @@ impl<'a> PairLists<'a> {
                 // decision alone, where the request's own profile reads who
                 // holds the prompt at the prefill phase: the decode asked
                 // again has no prefill to state of, and a shadow's rows say
-                // nothing of the live pick.
+                // nothing of the live pick. The document's own word of
+                // that profile stands ahead of the model's lookup.
                 if held.is_none()
                     && engine.needs_for_phase(Phase::Prefill).affinity
-                    && engine.profile_reads_affinity(facts.model, Phase::Prefill)
+                    && engine.states_prefill(facts.model)
                 {
                     let column = Feed::Column(prefill_column);
                     overlap::state(decision, column, facts, spec.block_size());
@@ -2047,24 +2060,76 @@ pub(super) fn shed_over() -> Option<ShedOver> {
 /// place in its list ([`Candidate::position`]): the decode asked again
 /// hands its one prefill's record. A record past the classes takes class
 /// `0`, which pairs with nobody.
+///
+/// The host is asked once for the sides it answers whole
+/// ([`PairAdmission::open_sides`]), ahead of the first record: a side it
+/// says is open is asked of no place, and each of its records takes the
+/// bit with no call. Laid in line: a host that says neither side is
+/// asked of its places in the caller's own two loops.
+///
+/// The line is that host's. A host that says a side open leaves it by a
+/// call whichever way the test is laid, so its two arms are marked as the
+/// roads off the line: the two loops in line keep their registers as they
+/// do with no test ahead of them.
+#[inline(always)]
 pub(super) fn stamp(
     prefills: &mut [Candidate],
     decodes: &mut [Candidate],
     classes: &PartnerClasses,
     admission: &dyn PairAdmission,
 ) {
+    match admission.open_sides() {
+        (false, false) => stamp_with(
+            prefills,
+            decodes,
+            classes,
+            |at| admission.has_capacity(at),
+            |at| admission.has_room(at),
+        ),
+        (true, true) => {
+            std::hint::cold_path();
+            stamp_open(prefills, decodes, classes);
+        }
+        (capacity, room) => {
+            std::hint::cold_path();
+            stamp_one_open(prefills, decodes, classes, admission, capacity, room);
+        }
+    }
+}
+
+/// [`stamp`] for a host that says both sides open: every record takes
+/// its bit, and the host is asked of no place. Kept out of line: its two
+/// loops hold no call, and one body serves every caller.
+#[inline(never)]
+fn stamp_open(prefills: &mut [Candidate], decodes: &mut [Candidate], classes: &PartnerClasses) {
+    stamp_with(prefills, decodes, classes, |_| true, |_| true);
+}
+
+/// [`stamp`] for a host that says one side open: that side's records
+/// take the bit with no call, and the host is asked of each place of the
+/// other. Kept out of line, as [`stamp_open`] is.
+#[inline(never)]
+fn stamp_one_open(
+    prefills: &mut [Candidate],
+    decodes: &mut [Candidate],
+    classes: &PartnerClasses,
+    admission: &dyn PairAdmission,
+    capacity: bool,
+    room: bool,
+) {
     stamp_with(
         prefills,
         decodes,
         classes,
-        |at| admission.has_capacity(at),
-        |at| admission.has_room(at),
+        |at| capacity || admission.has_capacity(at),
+        |at| room || admission.has_room(at),
     );
 }
 
 /// [`stamp`] with each place's two bits as `capacity` and `room` answer
-/// them: the host itself, or what a decision read of it already
-/// ([`GatesRead::stamp`]).
+/// them: the host itself, a side it says is open, or what a decision
+/// read of it already ([`GatesRead::stamp`]). No side is taken whole
+/// behind a draw: the answers a draw was given stand.
 fn stamp_with(
     prefills: &mut [Candidate],
     decodes: &mut [Candidate],

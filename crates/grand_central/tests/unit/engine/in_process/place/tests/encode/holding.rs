@@ -130,6 +130,28 @@ fn an_encode_request_whose_prefill_profile_reads_no_holder_states_none() {
     }
 }
 
+/// An encode host's own documents say the word a pass states by, as a
+/// pair's do: under the `epd` presets whose prefill profile reads who
+/// holds a prompt the build says it, and under those that read none it
+/// says none. The word is the lookup's under both, by the call the encode
+/// pass asks it through. The documents written by hand, two of them
+/// stating a request field, stand in the pair's case of the same name.
+#[test]
+fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
+    let words = |document: &PolicySpec, model: &str| {
+        let made = engine_of(document);
+        let spec = made.standing_spec();
+        let rules = spec.engine();
+        let looked = rules.profile_reads_affinity(model, Phase::Prefill);
+        assert_eq!(rules.encode_states_prefill(model), looked, "{model}");
+        (rules.prefills_read_holders(), looked)
+    };
+    let reads = document("cache_aware", false);
+    assert_eq!(words(&reads, MODEL), (true, true), "every binding reads");
+    let drawn = document("round_robin", false);
+    assert_eq!(words(&drawn, MODEL), (false, false), "none reads");
+}
+
 /// Under the uncached credit an encode request's prefill send counts what
 /// is left by the engine's record of sent prefixes, as a pair's does: the
 /// prefill profile's count takes the send less the share of its tokens

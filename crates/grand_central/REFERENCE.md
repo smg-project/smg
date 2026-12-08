@@ -319,9 +319,10 @@ Each refusal that prints "is not in this build" has an item here.
   A host that states no request's tenant refuses `tenant-fair` as not in this build.
   The policy spec has [the built orders](docs/policy-spec.md#admissions).
 
-- A placed request put out before its first byte, at an SMG gateway or by the standalone service: a queue's `can_preempt`.
-  Each takes the word, and puts no request out.
-  A Rust program that links the crate runs it, through `InProcess::preemptible`.
+- A placed request put out before its first byte, at an SMG gateway: a queue's `can_preempt`.
+  The gateway takes the word, and puts no request out, alone and under a controller.
+  The standalone service names the lease of a request that an arrival may put out to the gateway that holds it, and an SMG gateway gives up no request for that name.
+  A Rust program that links the crate runs it, through `InProcess::preemptible`: in its own process, and under a controller for a request that the controller's answer placed.
   The policy spec has [the word](docs/policy-spec.md#admissions).
 
 - A picker that places by the `sessions` rule on the encode side of an `epd` canary (`canary.profiles.encode`): the validator refuses it by its path.

@@ -21,6 +21,7 @@ use crate::{
 
 mod left;
 mod pair;
+mod put_out;
 mod sends;
 
 /// The term the cases' requests are judged under.

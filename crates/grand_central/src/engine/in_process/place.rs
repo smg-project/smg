@@ -683,18 +683,23 @@ fn key_verdicts(decision: &Decision) -> Option<(Option<u16>, bool)> {
     Some((first, decode))
 }
 
-/// States what a placement states of its request's routing key
-/// ([`Placement::key_read`]) into the guard its walk made for it
-/// ([`Placement::taken`]): where the last making derived the key from a
-/// source, the kind of that source for each side whose decision carries a
-/// verdict of the key under a picker of the profile's own
-/// ([`key_read_into`]).
+/// States what the placement of a pair or of an encode request states of
+/// its request's routing key ([`Placement::key_read`]) into the guard its
+/// walk made for it ([`Placement::taken`]): where the last making derived
+/// the key from a source, the kind of that source for each side whose
+/// decision carries a verdict of the key under a picker of the profile's
+/// own ([`key_read_into`]).
 ///
 /// `from` is the maker's own cell, read here and not ahead of the walk: a
 /// request with no key pays one test of it, and its ask carries nothing
 /// across the walk for the word. A keyed request pays that one test too
 /// under a document no sessions rule of which can override a picker: its
 /// making kept no source.
+///
+/// A single request's walk states nothing here: its guard is told the
+/// cell's kind beside its profile's word
+/// ([`DecisionGuard::tell_key_from`]), and its placement reads the
+/// decision's verdict where it is asked.
 #[inline(always)]
 fn states_key_read(
     engine: Loaded<'_, '_>,
@@ -719,8 +724,8 @@ fn states_key_read(
 ///
 /// Out of line: a request with no key holds nothing of it. A pair's
 /// decode side is judged one call further out
-/// ([`decode_key_read_into`]), so a single request with a key saves no
-/// register for that side's lookup.
+/// ([`decode_key_read_into`]), so a request whose decode side carries no
+/// verdict saves no register for that side's lookup.
 #[inline(never)]
 fn key_read_into(
     engine: Loaded<'_, '_>,
@@ -786,8 +791,11 @@ pub(super) type Sides = (Arc<dyn Worker>, Option<Arc<dyn Worker>>);
 /// be sent to, or the ids of those that cannot: a single request's worker,
 /// or each side of a pair by its own id. `states` is handed the guard of
 /// the placement a leased walk makes, where it is made
-/// ([`Placement::taken`]): the call's word on the request's routing key
-/// ([`states_key_read`]).
+/// ([`Placement::taken`]): the call's word on the request's routing key.
+/// A pair's and an encode request's judge their sides there
+/// ([`states_key_read`]), and a single request's joins the kind of its
+/// key's source to what the guard was told
+/// ([`DecisionGuard::tell_key_from`]).
 ///
 /// `None` where no target holds. The decision is then given up by name
 /// ([`give_up`]), and the ids `sides` named join `missed`, each once: the

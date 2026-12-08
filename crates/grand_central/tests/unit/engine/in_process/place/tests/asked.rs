@@ -45,6 +45,7 @@ mod frames;
 mod held_lists;
 mod pairs;
 mod profiles;
+mod put_out;
 mod vetoes;
 
 /// The id each case's request states: one byte, as the peer answers it.

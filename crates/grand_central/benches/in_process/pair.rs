@@ -324,7 +324,8 @@ fn over(side: &[Arc<dyn Worker>]) {
 }
 
 /// A pair's host with no limit of its own: every prefill has capacity and
-/// every decode a room.
+/// every decode a room. It says both sides open at once, as a host that
+/// keeps no gate does, so a whole pass asks it of no place.
 #[derive(Debug)]
 pub(super) struct Open;
 
@@ -336,9 +337,14 @@ impl PairAdmission for Open {
     fn has_room(&self, _: usize) -> bool {
         true
     }
+
+    fn open_sides(&self) -> (bool, bool) {
+        (true, true)
+    }
 }
 
 /// A pair's host every prefill of which holds its limit: none has capacity.
+/// It keeps no gate on its decodes, and says that side open.
 #[derive(Debug)]
 struct Full;
 
@@ -350,10 +356,16 @@ impl PairAdmission for Full {
     fn has_room(&self, _: usize) -> bool {
         true
     }
+
+    fn open_sides(&self) -> (bool, bool) {
+        (false, true)
+    }
 }
 
 /// A pair's host whose first decodes alone have a room: every prefill has
-/// capacity, and no decode from the stated place on has a room.
+/// capacity, and no decode from the stated place on has a room. It keeps
+/// no gate on its prefills, and says that side open: a whole pass asks it
+/// of each decode alone.
 #[derive(Debug)]
 struct Rooms(usize);
 
@@ -364,6 +376,10 @@ impl PairAdmission for Rooms {
 
     fn has_room(&self, decode: usize) -> bool {
         decode < self.0
+    }
+
+    fn open_sides(&self) -> (bool, bool) {
+        (true, false)
     }
 }
 
