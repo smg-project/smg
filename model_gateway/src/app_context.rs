@@ -1202,14 +1202,15 @@ impl AppContextBuilder {
             .policy_document_in_force_over(stages)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
         // A spec that reads a request's band needs one this gateway can
-        // state: an admission that is on and states a load limit reads it, and
-        // so does a binding that matches by a priority. An admission of
-        // limits alone holds no request and reads none. The scheduler's
-        // settings are read here for that one question.
+        // state: an admission that a binding names and that states a load
+        // limit reads it, and so does a binding that matches by a priority.
+        // An admission of limits alone holds no request and reads none. The
+        // scheduler's settings are read here for that one question.
         let mut admissions = document.admissions.iter();
-        let on = admissions
-            .find(|(_, admission)| admission.enabled && !admission.load_limits.is_empty());
-        let on = on.map(|(name, _)| format!("admissions.{name}.enabled = true"));
+        let on = admissions.find(|(name, admission)| {
+            document.names_admission(name) && !admission.load_limits.is_empty()
+        });
+        let on = on.map(|(name, _)| format!("admissions.{name}"));
         let mut bindings = document.bindings.iter();
         let banded = bindings.position(|binding| binding.matcher.priority.is_some());
         let banded = banded.map(|at| format!("bindings[{at}].match.priority"));

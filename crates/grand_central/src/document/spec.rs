@@ -1591,8 +1591,77 @@ const MAX_ADMISSION_WAIT_MS: u32 = 3_599_999;
 /// charge names each limit of a list in one bit of four.
 pub(crate) const MAX_ADMISSION_LIMITS: usize = 4;
 
-/// The most entries an admission's `bands` lists.
-const MAX_ADMISSION_BANDS: usize = 4;
+/// The most queues an admission's scheduler lists.
+const MAX_ADMISSION_QUEUES: usize = 4;
+
+/// A word that left the layout, as a document still writes it: a scalar
+/// by its text, a list by the count of its entries, a map by its fields.
+/// The field that keeps one stands for one release, only so that such a
+/// document is refused by the word's old path in a sentence that names
+/// its new place. Its schema is `null` alone, and a printed spec never
+/// writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Written(pub(crate) String);
+
+impl<'de> Deserialize<'de> for Written {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AsWritten;
+
+        impl<'de> Visitor<'de> for AsWritten {
+            type Value = Written;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a value")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(Written(value.to_string()))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(Written(value.to_string()))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(Written(value.to_string()))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(Written(value.to_string()))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(Written(value.to_owned()))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(Written("null".to_owned()))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut count = 0_usize;
+                while seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    count += 1;
+                }
+                let entries = if count == 1 { "entry" } else { "entries" };
+                Ok(Written(format!("{count} {entries}")))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut fields = Vec::new();
+                while let Some((Written(name), Written(value))) = map.next_entry()? {
+                    fields.push(format!("{name}: {value}"));
+                }
+                if fields.is_empty() {
+                    return Ok(Written("{}".to_owned()));
+                }
+                Ok(Written(format!("{{ {} }}", fields.join(", "))))
+            }
+        }
+
+        deserializer.deserialize_any(AsWritten)
+    }
+}
 
 /// How an admission treats a request of a band it may hold, and how one of
 /// its limits treats a request over its budget.
@@ -1642,8 +1711,11 @@ pub struct AdmissionLoadLimit {
     ))]
     pub used: BTreeMap<String, f64>,
     /// One worker's capacity in the units of `used`: a number above zero,
-    /// or a signal the document declares, written `signal.<name>`.
-    pub capacity: Capacity,
+    /// or a signal the document declares, written `signal.<name>`. A load
+    /// limit that leaves it out is refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Capacity")]
+    pub capacity_per_worker: Option<Capacity>,
     /// The share of the capacity kept free: from 0 to under 1.
     #[serde(default, skip_serializing_if = "is_default")]
     #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
@@ -1656,6 +1728,11 @@ pub struct AdmissionLoadLimit {
     )]
     #[schemars(extend("exclusiveMinimum" = 0, "maximum" = 1))]
     pub reopen: f64,
+    /// The word left the layout: it is written `capacity_per_worker`. A
+    /// load limit that still writes it is refused by this path.
+    #[serde(default, skip_serializing)]
+    #[schemars(with = "()")]
+    pub(crate) capacity: Option<Written>,
 }
 
 impl AdmissionLoadLimit {
@@ -1771,7 +1848,7 @@ impl AdmissionRateLimit {
 }
 
 /// The order in which the waiting tickets of one band take their turns
-/// where room opens, as an entry of an admission's `bands` states it.
+/// where room opens, as a queue of an admission's scheduler states it.
 /// Bands stay strict among themselves, but for a starved ticket.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -1791,110 +1868,111 @@ pub enum QueueOrder {
     TenantFair,
 }
 
-/// One entry of an admission's `bands`: what the admission says of the
-/// tickets of a range of its bands, and the share of its load limits that
-/// the bands under them leave free. Its words are the hold's, so only an
-/// admission with a load limit lists an entry. A band that no entry names
-/// reads the admission's own words, and reserves nothing.
+/// One queue of an admission's scheduler: the tickets of a range of
+/// bands, and the share of the load limits that the bands under them
+/// leave free. A request whose band stands in the queue's range may wait
+/// in it. A queue that states its `size` and its `timeout_ms` alone
+/// reserves nothing, does not age and is `fifo`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
-pub struct AdmissionBand {
-    /// The entry's bands: `min` and `max`, both inclusive, inside the
-    /// admission's `priority`. Write one bound or both. No band stands in
-    /// two entries.
-    pub priority: Bounds<i32>,
-    /// The most tickets of the entry's bands in one host: from 1 to the
-    /// admission's `queue_size`. Left out, it is the admission's.
+pub struct AdmissionQueue {
+    /// The queue's bands: `min` and `max`, both inclusive. Write one bound
+    /// or both. Left out, the queue takes every band, and is its
+    /// scheduler's one queue. No band stands in two queues, and the
+    /// queues' ranges leave no band between them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Bounds<i32>>,
+    /// The most tickets of the queue's bands in one host: from 1 to 65535,
+    /// and at most the scheduler's `size` where that is written. A queue
+    /// that leaves it out is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1))]
-    pub queue_size: Option<u16>,
-    /// The longest a ticket of the entry's bands waits, from its issue, in
-    /// milliseconds: from 1 to 3599999. Left out, it is the admission's.
+    pub size: Option<u16>,
+    /// The longest a ticket of the queue's bands waits, from its issue, in
+    /// milliseconds: from 1 to 3599999. A queue that leaves it out is
+    /// refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
-    pub queue_timeout_ms: Option<u32>,
+    pub timeout_ms: Option<u32>,
     /// The share of every load limit's ceiling that the bands under the
-    /// entry leave free, but for a starved ticket: from 0 to under 1
-    /// (default 0). An admission's shares sum under 1, and an entry
-    /// reserves only where a held band lies under it.
+    /// queue leave free, but for a starved ticket: from 0 to under 1
+    /// (default 0). A scheduler's shares sum under 1, and a queue reserves
+    /// only where another queue's band lies under it.
     #[serde(default, skip_serializing_if = "is_default")]
     #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
     pub reserved_share: f64,
     /// The age, in milliseconds, at which the first waiting ticket of the
-    /// entry's bands is starved: where room opens, it is tried ahead of
+    /// queue's bands is starved: where room opens, it is tried ahead of
     /// every higher band, against each load limit's whole ceiling: no
-    /// entry's `reserved_share` holds it back. From 1 to under the entry's
-    /// longest wait: its own `queue_timeout_ms`, or the admission's. Left
-    /// out, the entry's tickets do not age.
+    /// queue's `reserved_share` holds it back. From 1 to under the queue's
+    /// `timeout_ms`. Left out, the queue's tickets do not age.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
     pub starvation_threshold_ms: Option<u32>,
-    /// The order of the waiting tickets of each of the entry's bands:
-    /// `fifo`, or `first-fit`, which needs the entry's
+    /// The order of the waiting tickets of each of the queue's bands:
+    /// `fifo`, or `first-fit`, which needs the queue's
     /// `starvation_threshold_ms`. `best-fit`, `smallest-first` and
     /// `tenant-fair` are listed, and refused until a build has them. Left
     /// out, it is `fifo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queue_order: Option<QueueOrder>,
+    pub order: Option<QueueOrder>,
+}
+
+/// The scheduler of an admission's hold: whether it holds, the range of a
+/// refusal's retry hint, the cap over all its queues, and the queues. An
+/// admission states one where it has a load limit, and only there. A
+/// request whose band no queue takes never waits.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AdmissionScheduler {
+    /// Whether the admission holds, or judges and counts alone (default
+    /// `count-only`).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub mode: AdmissionMode,
+    /// The range a refusal's retry hint is drawn from, in seconds: `min`
+    /// and `max`, each from 1 to 65535, `min` at or under `max`. A
+    /// scheduler that leaves it out is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<Bounds<u16>>,
+    /// The most tickets the admission holds in one host, over all its
+    /// queues: from 1 to 65535. Left out, it is the sum of the queues'
+    /// sizes, which is then 65535 at the most. Written, it bounds each
+    /// queue's `size`, and the sizes may sum over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("minimum" = 1))]
+    pub size: Option<u16>,
+    /// The queues: from 1 to 4. Among them the list's order says nothing:
+    /// a higher band goes first, but for a starved ticket.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("minItems" = 1, "maxItems" = MAX_ADMISSION_QUEUES))]
+    pub queues: Vec<AdmissionQueue>,
+}
+
+impl AdmissionScheduler {
+    /// The most tickets the scheduler holds in one host, over all its
+    /// queues: its `size`, or the sum of the queues' sizes where it writes
+    /// none. A queue that leaves its size out adds nothing: the validator
+    /// refuses it.
+    #[must_use]
+    pub fn cap(&self) -> u32 {
+        let sizes = self.queues.iter().filter_map(|queue| queue.size);
+        self.size
+            .map_or_else(|| sizes.map(u32::from).sum(), u32::from)
+    }
 }
 
 /// An admission of a document's `admissions`, which its bindings name: a
 /// hold, a list of rate limits, or both. With a load limit it is a hold: it
-/// keeps one cap in a host, and one order and its load limits' sums for
-/// each model. An admission that is off, and one that no binding names, is
-/// checked for its shape and does nothing.
+/// states a scheduler, and keeps one cap in a host, and one order and its
+/// load limits' sums for each model. An admission that a binding names is
+/// on. One that no binding names is checked for its shape and does
+/// nothing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Admission {
-    /// The switch v1 reserved (default `false`).
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub enabled: bool,
-    /// Whether the admission holds, or judges and counts alone (default
-    /// `count-only`). A word of the hold: an admission with no load limit leaves
-    /// it at its default.
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub mode: AdmissionMode,
-    /// The bands the admission may hold: `min` and `max`, both inclusive
-    /// (default `{ max: -1 }`, every band under 0). A word of the hold: an
-    /// admission with no load limit leaves it at its default.
-    #[serde(
-        default = "Admission::default_bands",
-        skip_serializing_if = "Admission::holds_default_bands"
-    )]
-    pub priority: Bounds<i32>,
-    /// The load limits of the hold: at most 4. An admission with no load
-    /// limit holds no request, and one that is on then states a rate limit.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("maxItems" = MAX_ADMISSION_LOAD_LIMITS))]
-    pub load_limits: Vec<AdmissionLoadLimit>,
-    /// The longest a ticket waits, from its issue, in milliseconds: from 1
-    /// to 3599999. An admission with a load limit that leaves it out is
-    /// refused, and so is one with no load limit that writes it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
-    pub queue_timeout_ms: Option<u32>,
-    /// The most tickets the admission holds in one host: from 1 to 65535.
-    /// An admission with a load limit that leaves it out is refused, and so is
-    /// one with no load limit that writes it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
-    pub queue_size: Option<u16>,
-    /// The range a refusal's retry hint is drawn from, in seconds: `min`
-    /// and `max`, each from 1 to 65535, `min` at or under `max`. An
-    /// admission with a load limit that leaves it out is refused, and so is one
-    /// with no load limit that writes it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_after_s: Option<Bounds<u16>>,
-    /// What the admission says of the tickets of a range of its bands, by
-    /// entry: at most 4. A band that no entry names reads the admission's
-    /// own `queue_size` and `queue_timeout_ms`, and the admission's
-    /// `queue_size` bounds the tickets of every band together. A word of
-    /// the hold: an admission with no load limit lists no entry.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("maxItems" = MAX_ADMISSION_BANDS))]
-    pub bands: Vec<AdmissionBand>,
     /// The part of a load limit's room and of a rate limit's budget one
     /// host may use, where several hosts decide alone: above 0, at most 1
     /// (default 1).
@@ -1916,6 +1994,56 @@ pub struct Admission {
         extend("maxItems" = MAX_ADMISSION_LIMITS)
     )]
     pub rate_limits: Vec<AdmissionRateLimit>,
+    /// The load limits of the hold: at most 4. An admission with a load
+    /// limit states a `scheduler`. One with none holds no request, and
+    /// states a rate limit where a binding names it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("maxItems" = MAX_ADMISSION_LOAD_LIMITS))]
+    pub load_limits: Vec<AdmissionLoadLimit>,
+    /// The scheduler of the hold: written where the admission has a load
+    /// limit, and only there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduler: Option<AdmissionScheduler>,
+    /// The word left the layout: an admission is on where a binding names
+    /// it, and off where none does. An admission that still writes it is
+    /// refused by this path.
+    #[serde(default, skip_serializing)]
+    #[schemars(with = "()")]
+    pub(crate) enabled: Option<Written>,
+    /// The word left the layout: it is written `scheduler.mode`. An
+    /// admission that still writes it is refused by this path.
+    #[serde(default, skip_serializing)]
+    #[schemars(with = "()")]
+    pub(crate) mode: Option<Written>,
+    /// The word left the layout: each queue states its own range,
+    /// `scheduler.queues[N].priority`. An admission that still writes it
+    /// is refused by this path.
+    #[serde(default, skip_serializing)]
+    #[schemars(with = "()")]
+    pub(crate) priority: Option<Written>,
+    /// The word left the layout: a queue states its `size` under
+    /// `scheduler.queues`, and the cap over all queues is
+    /// `scheduler.size`. An admission that still writes it is refused by
+    /// this path.
+    #[serde(default, skip_serializing)]
+    #[schemars(with = "()")]
+    pub(crate) queue_size: Option<Written>,
+    /// The word left the layout: a queue states its `timeout_ms` under
+    /// `scheduler.queues`. An admission that still writes it is refused by
+    /// this path.
+    #[serde(default, skip_serializing)]
+    #[schemars(with = "()")]
+    pub(crate) queue_timeout_ms: Option<Written>,
+    /// The word left the layout: it is written `scheduler.retry_after_s`.
+    /// An admission that still writes it is refused by this path.
+    #[serde(default, skip_serializing)]
+    #[schemars(with = "()")]
+    pub(crate) retry_after_s: Option<Written>,
+    /// The list left the layout: it is written `scheduler.queues`. An
+    /// admission that still writes it is refused by this path.
+    #[serde(default, skip_serializing)]
+    #[schemars(with = "()")]
+    pub(crate) bands: Option<Written>,
 }
 
 /// A list a document may write with nothing under its key: the key then
@@ -1929,24 +2057,18 @@ where
 }
 
 impl Admission {
-    /// Whether the admission may hold a request: it is on, under
-    /// `enforce`.
+    /// Whether the admission may hold a request: its scheduler is under
+    /// `enforce`. An admission that no binding names holds none, whatever
+    /// it states ([`PolicySpec::names_admission`]).
     #[must_use]
     pub const fn holds(&self) -> bool {
-        self.enabled && matches!(self.mode, AdmissionMode::Enforce)
-    }
-
-    /// The bands an admission may hold where the document writes none:
-    /// every band under 0.
-    fn default_bands() -> Bounds<i32> {
-        Bounds {
-            min: None,
-            max: Some(-1),
-        }
-    }
-
-    fn holds_default_bands(bands: &Bounds<i32>) -> bool {
-        *bands == Self::default_bands()
+        matches!(
+            &self.scheduler,
+            Some(AdmissionScheduler {
+                mode: AdmissionMode::Enforce,
+                ..
+            })
+        )
     }
 
     const fn whole_share() -> f64 {
@@ -2749,6 +2871,16 @@ impl PolicySpec {
     #[must_use]
     pub fn index_for(&self, model: &str) -> Option<(&str, &IndexSpec)> {
         index_matching(&self.index, model)
+    }
+
+    /// Whether a binding names the admission `name`: such an admission is
+    /// on. One that no binding names is checked for its shape and does
+    /// nothing.
+    #[must_use]
+    pub fn names_admission(&self, name: &str) -> bool {
+        self.bindings.iter().any(|binding| {
+            matches!(&binding.admission, Some(BindingAdmission::Named(named)) if named == name)
+        })
     }
 
     /// The shed word the bindings say, taken together

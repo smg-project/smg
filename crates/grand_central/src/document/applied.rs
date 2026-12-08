@@ -21,8 +21,8 @@ use crate::engine::sticky_sessions::SessionTable;
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
-        Admission, AdmissionRateLimit, DecodePick, Digest, HashDepth, HashDepths, Needs,
-        OverloadSwitch, Pairing, PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
+        AdmissionRateLimit, DecodePick, Digest, HashDepth, HashDepths, Needs, OverloadSwitch,
+        Pairing, PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
     },
     engine::{
         framework::Engine,
@@ -266,7 +266,7 @@ impl AppliedSpec {
                 .map(|name| (name.as_str().into(), KeptName::of(name)))
                 .collect(),
             names_target: key_sources.iter().flatten().any(KeySources::names_target),
-            limits_tokens: limits_tokens(document.admissions.values()),
+            limits_tokens: limits_tokens(document),
             #[cfg(feature = "in-process")]
             named: Box::default(),
             keys_whole: key_sources
@@ -979,11 +979,15 @@ impl AppliedSpec {
     }
 }
 
-/// Whether one of `admissions` is on and states a limit of tokens: a limit
-/// that writes `tokens_per_minute`, or the budget of one kind of token.
-fn limits_tokens<'a>(mut admissions: impl Iterator<Item = &'a Admission>) -> bool {
+/// Whether an admission of `document` is on and states a limit of tokens:
+/// a binding names it, and one of its limits writes `tokens_per_minute`,
+/// or the budget of one kind of token.
+fn limits_tokens(document: &PolicySpec) -> bool {
     let of_tokens = AdmissionRateLimit::counts_tokens;
-    admissions.any(|admission| admission.enabled && admission.rate_limits.iter().any(of_tokens))
+    let mut admissions = document.admissions.iter();
+    admissions.any(|(name, admission)| {
+        document.names_admission(name) && admission.rate_limits.iter().any(of_tokens)
+    })
 }
 
 /// The profiles `binding` names for the requests a routing key keys: its
