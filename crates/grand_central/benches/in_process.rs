@@ -504,6 +504,19 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The `cache_aware` cell under a profile that is named no row: its
+    // second warm-up stage rules by another window, so each turn is
+    // handed its column whole. A turn names its entry in the tree its
+    // host lends, the one the `cache_aware` cell is decided inside.
+    Cell {
+        name: "cache_aware_whole",
+        document: handed_whole,
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "cache_aware_held",
         document: || preset("cache_aware"),
@@ -1849,6 +1862,22 @@ fn affinity_with(parameter: &str, value: f32) -> PolicySpec {
     *slot = stage(&format!(
         r#"{{"prefix-affinity":{{"weight":4,"{parameter}":{value}}}}}"#
     ));
+    document
+}
+
+/// The `cache_aware_whole` cell's document: the `cache_aware` preset with a
+/// second `warmup-slice` stage that rules by another window than the
+/// preset's own. No one ruling then names the profile's warming rows, so
+/// the profile is named no row and each decision is handed its column
+/// whole.
+fn handed_whole() -> PolicySpec {
+    let mut document = preset("cache_aware");
+    let profile = document.profiles.get_mut("cache_aware");
+    let profile = profile.expect("the preset's profile");
+    let second = r#"{"warmup-slice":{"weight":1,"secs":7}}"#;
+    profile
+        .score
+        .push(serde_json::from_str(second).expect("a scorer"));
     document
 }
 

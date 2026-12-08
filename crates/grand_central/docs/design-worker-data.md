@@ -262,6 +262,7 @@ That record has three faults, each seen on a cluster (section 13.3):
 
    So under a tree index a side's column holds what its own side sent, and nothing of a request of its phase that was asked alone and named its rows.
    One that was handed its column whole can write the model's record as the side can, and the side's column can read it.
+   Where both are decided inside the token tree lent for the side's phase, each reads there what the other sent, and neither writes the record.
 
    Under either kind of index the record keys nothing of a request of token ids that holds no whole block.
    Such a request is named nobody and written for nobody.
@@ -422,7 +423,8 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   A host of its own that asks a side's phase alone is named by its index or by the tree it lends for that phase, else by nobody.
 
   A side of a pair that walks the token tree its host lends no longer uses the hash table, two items below, and every other side of a pair still does.
-  So does a single decision whose profile is named no row and is handed its column whole: a tree's match fills the column of a pair's side alone.
+  A single decision whose profile is named no row and reads the hash table is decided inside its lent token tree for a request that carries no list of hashes, below.
+  Every other decision that is handed its column whole still uses the hash table.
   Under a hash index it left a single request that is decided inside a placement map its host lends (above).
   Another decision can still read it there: where the host lends no map, at a phase other than the single one, or for a profile that is handed its column whole.
 - **[built]** A prefill-decode pair decided over worker lists reads the host's index of cache events and the hash table for each side, by the side's own list: the index, where the request has token ids, for the workers it holds a block for, and the hash table for the others.
@@ -443,6 +445,16 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   A host lends a side its tree from the start.
   Where a list's table was read with none lent, the decision that reads the first table lent one still reads the hash table.
   The one call (`InProcess::place`) hashes no block of a pair's prompt where both of its lists hold such a tree: a side that walks reads no hash, and a side that walks no tree after all has them hashed for its read of the hash table. **[planned]** A side's string tree, for a request given as text: such a request reads the hash table on both sides.
+- **[built]** A single decision that is handed its column whole reads the token tree lent for its place.
+  Its profile is named no row and reads the hash table.
+  Its request has token ids and carries no list of hashes, its host names its entry, and the model's index holds no block.
+  The match fills its column, in whole blocks, and the same walk stores the request for the worker of the first target its caller sends to.
+  The hash table is neither read nor written for that request, and the one call hashes no block of its prompt.
+  At a side's phase the tree is the side's own: such a request asked alone and the pair's side read there what the other sent.
+  Every other request of such a profile keeps its road: one that carries its list of hashes, a request given as text, one whose host names no entry, and each beside an index that holds a block.
+  The road follows what the request carries: a host that hashed ahead reads the hash table by its hashes, and one that hashed nothing pays the tree's walk.
+  So a host that hashes ahead keeps two stores, and its hash table still knows a prompt by its first 256 blocks.
+  The crate's controller is such a host: every frame carries its block hashes.
 
 A decision of the engine publishes no insert to other gateways.
 
@@ -456,6 +468,7 @@ Section 14's entry of `cache_aware` holds the cases of a single request that fol
 On main it lends both trees to a single request, and a token tree of its own to each side of a pair, under a document that reads the prefixes sent to each worker (section 9.2).
 A single request with token ids is decided inside its token tree, by classic's own key.
 That holds where its model has no index of cache events, or one that holds no block, and its profile reads sent prefixes and names the holders' rows.
+It holds too for a profile that is handed its column whole, where the request carries no list of hashes: the built item above has the rule.
 A request the gateway holds as text alone is decided inside its string tree, by classic's own key, under such a profile and whatever the model's index holds.
 Under a tree index a single request with token ids of a model whose index holds a block reads the index alone, where the table its decision takes read the index as holding one and a prefix stage of its profile reads cache events.
 Where that stage writes an accounting time (`accounting_ttl_ms`), such a request reads the engine's record of sent prefixes beside the index, and its pick is written there: a placement names its worker for that many milliseconds after its last send, as the classic policy's booked dispatch does beside its index of cache events.

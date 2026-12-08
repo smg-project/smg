@@ -12146,7 +12146,10 @@ impl Engine {
     /// in the rows its decisions are named ([`Self::affinity_rows_cap`])
     /// or, where it is named no row, in the column it is handed whole.
     /// The answer is of what the build kept: the in-process engine asks
-    /// it as it reads a pool's table, and no stage is asked again.
+    /// it as it reads a pool's table, and no stage is asked again. Under
+    /// a tree index a table that is handed its column whole asks its host
+    /// for the place's token tree by this word: a request decided inside
+    /// that tree reads its sent prefixes there, and no record.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn reads_sent_for(&self, model: &str, phase: Phase) -> bool {
         self.needs.sent_prefixes
@@ -12264,8 +12267,10 @@ impl Engine {
     /// profile that reads no record, and no single reader reads alone.
     /// That decision keeps the index's holders first. Handed its column
     /// whole, or named its rows under a hash index, it reads and writes
-    /// the record as a profile that reads cache events does. Named its
-    /// rows under a tree index it reads no record and writes none.
+    /// the record as a profile that reads cache events does: its table
+    /// holds no tree for a column, since the word of
+    /// [`Self::reads_sent_for`] is false there. Named its rows under a
+    /// tree index it reads no record and writes none.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn pool_record_for(&self, model: &str, phase: Phase) -> Option<bool> {
         if self.reads_sent_for(model, phase) {

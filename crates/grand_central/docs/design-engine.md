@@ -1003,7 +1003,10 @@ The types the two engines shared stay where they were moved ahead of the deletio
 - The record of sent prefixes leaves the single decision.
   Under a tree index that is built: no decision that is named its rows reads or writes it there, a request of a side's phase asked alone among them, but one whose prefix stage reads an accounting time, for a model whose index holds a block (section 4.5).
   The two trees a request is then decided in are the host's own, lent (section 4.5).
-  The record has not left a side of a pair, nor a single decision handed its column whole: a tree's match fills no column yet.
+  It has left a side of a pair that walks the token tree its host lends, and a single decision handed its column whole that is decided inside one.
+  The tree's match fills the column there.
+  Such a single decision takes the tree for a request that carries no list of hashes: one that carries its list still reads the record by it.
+  Every other side and every other such decision still read the record.
   Under a hash index it has left a request decided inside a placement map its host lends: that map names it alone, whatever the index holds.
   Another decision can still read it there.
 

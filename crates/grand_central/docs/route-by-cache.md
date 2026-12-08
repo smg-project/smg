@@ -86,7 +86,14 @@ A standalone service keeps one tree for both kinds of request.
 The stage reads it for a request with token ids only while the index holds no block, and for a request with only its text whatever the index holds.
 [The `index` block](#the-index-block) bounds those trees.
 
-The exception is a profile with a [plugin](policy-spec.md#plugins)'s stage: it reads no such tree, and for the last two rows it reads the record of sent prefixes.
+The exception is a profile that is named no rows.
+Such a profile holds a [plugin](policy-spec.md#plugins)'s stage, a host-registered stage that is shown the whole pool, or two `warmup-slice` windows of different rules.
+
+For the second row such a profile reads the tree for a request that carries no list of block hashes.
+For a request that carries its list it reads the record of sent prefixes.
+An SMG gateway's request carries none, unless a stage of the spec reads the hashes itself.
+Such a stage is `consistent-hash` with `prefix_tokens`, a binding's `match.uncached_tokens`, or a plugin's stage that declares the hashes.
+For the last row it reads the record of sent prefixes.
 
 For one side of such a pair, the stage decides worker by worker.
 A worker with blocks in the index is matched by its cache events, and any other worker by the record of prefixes sent to it.

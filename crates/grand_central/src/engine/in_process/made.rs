@@ -483,7 +483,10 @@ impl<'r, 'a> Made<'r, 'a> {
     /// Whether the host lends one is not asked here. That lookup reads the
     /// list by an index of cache events and by the record of sent prefixes,
     /// and reads none of it for a request it decides inside a lent tree's
-    /// match or a lent placement map. A request its caller's ring places
+    /// match or a lent placement map. A decision that is handed its
+    /// column whole is decided inside a lent tree only for a request that
+    /// carries no list, as this rule makes it: one that carries its list
+    /// reads the record by it. A request its caller's ring places
     /// is made with no block hashed too, where no stage reads the list
     /// ([`Self::keyed_by_no_block`]): one over one list, and a pair on
     /// both its sides. Every other request is hashed at its making. Under

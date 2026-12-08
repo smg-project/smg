@@ -272,6 +272,7 @@ The crate's engine reads `kind`, `max_size` and `ttl_s`, for a pool whose profil
 
 - Under `tree`, a side of a pair can write the record, and so can a single decision that is handed its column whole.
   A decision that is named its rows writes none.
+  Neither does a request decided inside a token tree its host lends: the tree holds it.
 
 - Under `tree`, a `prefix-affinity` stage's `accounting_ttl_ms` above zero makes one more writer.
   It is a single decision that is named its rows, for a model whose index of cache events holds a block.
