@@ -673,6 +673,19 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    So does `consistent-hash` under a bounded-load rule, which holds a key's owner against the mean of the requests in flight.
    So the `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets hold such a request.
 
+   A first attempt that states no demand and no budget is the exception, over 16 workers or more, where every single place of the document is a draw of two (step 3).
+   Its place is drawn ahead of its making: the draw asks the rule of each worker drawn, and draws past one it refuses, as past one a filter refuses.
+   So it compares two distinct uniform draws among the rule's workers the filters keep: the full path's pick.
+   Past the draws' bound, or over a data-parallel engine's ranks, the rule is asked of the list and the full path decides.
+
+   A list whose draws ran out is asked with no draw tried for its next ruled requests, from one to fifteen, until a draw answers.
+   So a rule that takes few workers pays one draw in sixteen requests over a short list, and not one at each.
+   A longer list waits later and less: a draw that runs out costs the same over any list, and asking the list costs more.
+
+   Another rule's draw that answers ends that wait, so a list is wary for a while behind a request of a rule that takes few of its workers.
+   A ruled request over a wary list asks its rule of two workers drawn at random ahead of its draw, and of a third where the two differ.
+   Where the rule refuses most of them, no draw is tried, and the list is asked at once: the full path decides as before.
+
    Under a profile that holds no request so, the rule is asked of the worker picked.
    Where it refuses that worker, the call decides again among the workers the rule takes.
    Under the crate's own `passthrough`, which picks in the list's order, the call decides no second time there: the rule is asked on of the list in that order, from the worker behind the pick, and the first eligible worker it takes is the request's place.
@@ -764,6 +777,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    It is asked under the size a decision asks its own draw from (step 7) too: with every row kept the draw's pick of a seed is the pass's at any size.
    Over any other list, and where that draw names no worker, the decision runs whole at that seed and its first worker takes the request.
    The worker is read once: one that leaves ready between that read and the call's answer is handed, as under a pick, and no alternate stands behind it.
+   A plain request that states a rule and no budget is drawn among the workers its rule takes, over 16 workers or more with no such ranks (step 1).
 
    A document a binding of which asks a fact of the request in its `match` is asked that draw too, where every single place is such a place but for its match and the document's `view` lists no header.
    A match by the estimated uncached tokens is the exception here too: no request of such a document is drawn ahead of its making.

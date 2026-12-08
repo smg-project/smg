@@ -527,8 +527,11 @@ pub(super) enum SingleFirst {
     /// bare facts are given names the place, with no request made. Under
     /// a match by a fact of the request those facts state what a match
     /// reads too, and that decision finds the request's binding by them.
-    /// A request that is not plain, or that states a route's rule, is
-    /// asked a decision. A place that draw decides but for the charge of
+    /// A request that is not plain is asked a decision. So is one that
+    /// states a route's rule, but for a plain one with no budget that a
+    /// scorer holds to its rule, over sixteen workers or more: its draw
+    /// asks the rule of the workers it lands on, and names its place among
+    /// the ones the rule takes. A place that draw decides but for the charge of
     /// its binding's admission counts as one: its request is charged
     /// ahead of its draw ([`FirstAsk::draws_charged`]).
     Drawn,

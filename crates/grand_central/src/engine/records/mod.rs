@@ -95,6 +95,7 @@ use smg_worker::{
 pub use self::single::decide;
 pub(crate) use self::single::{
     decide_by_canary, decide_by_request, decide_or_again, decide_retried, pick_drawn,
+    pick_drawn_ruled,
 };
 use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},

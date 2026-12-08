@@ -149,6 +149,21 @@ The `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets are su
 The engine asks the rule of every worker of the list first.
 It does so in a host's own process: a served controller is sent no rule, and decides over the whole list.
 
+The `power_of_two` preset spares a first attempt that states no demand and no budget that cost, over sixteen workers or more.
+Its two workers are drawn among the ones the rule takes: the rule is asked of each worker a draw lands on, and of no other.
+Where the rule takes too few workers for two draws to hold, it is asked of the list as above.
+So it is over a list that holds a worker of several ranks, and under a spec that names another kind of single place beside such a profile.
+
+A rule that takes few workers runs its draws out often.
+So behind draws that did not hold, the list's next requests under a rule try no draw: one, then three, seven and fifteen, until a draw holds again.
+A list of 64 workers or more waits later and for fewer requests, and one of 4,096 or more does not wait.
+
+Another rule's draw that holds ends that wait.
+So a list keeps, for a while, that a rule taking few of its workers sent it a request.
+A request under a rule then has the rule asked of two workers drawn at random ahead of its draw, and of a third where the two differ.
+Where the rule refuses most of them, no draw is tried: the rule is asked of the list at once.
+So on a list whose requests state two rules, the one that takes few workers pays those calls and not a draw at each request.
+
 Under these scorers a pair and an encode request are not decided so: their first decision reads every worker their filters keep.
 Neither is a request under `bucket`, which places a prefill.
 

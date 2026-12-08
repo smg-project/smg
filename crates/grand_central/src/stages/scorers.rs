@@ -627,8 +627,9 @@ impl Scorer for ResidentWork {
         true
     }
 
-    /// Yes: such a row costs the best row that counts its resident
-    /// tokens, and its own requests in flight on top.
+    /// Yes: a row with no report, or whose report counts no resident
+    /// tokens, costs the best row that counts them, and its own requests
+    /// in flight on top.
     fn orders_by_its_rows(&self) -> bool {
         true
     }
