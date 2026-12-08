@@ -511,8 +511,12 @@ With no controller, each gateway keeps its own hold and its own view of the work
 Set it to one over the number of gateways, or together they can pass that many times the room.
 The scheduler's cap then bounds each gateway, not all of them together.
 
+A gateway's part is `share` of what the workers' reports leave of the ceiling, and its requests that no report states yet count against it.
 A gateway keeps its other requests inside its part, and one request more may pass the part where the room holds it.
-So a request that asks more than one gateway's part still gets its turn, and together the gateways can exceed the room by one request each.
+So a request that asks more than one gateway's part still gets its turn.
+
+Gateways whose shares sum to 1 can still exceed the room, by one request each.
+A request can be as large as the room, so at the worst that is as many rooms as there are gateways.
 
 Under a controller, the controller counts the room once for every gateway, and reads no `share`.
 

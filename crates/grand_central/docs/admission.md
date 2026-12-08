@@ -522,8 +522,8 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   A part over the whole ceiling fits a load limit at or under its `reopen` mark, and under its ceiling.
 
 - **Fitting under a `share`.**
-  With `share` under 1 a request fits a load limit only where its gateway's other requests stand inside that part of the load limit's room.
-  The request itself may pass the part: it fits where the room holds it beside them.
+  With `share` under 1 a gateway's part is `share` of what the workers' reports leave of the ceiling.
+  A request fits where its gateway's other requests that no report states yet stand inside that part, and the room holds the request beside them.
 
 - So a request that asks more than that part still fits where the pool is quiet, and a gateway can stand over its part by one request.
   A part that the whole ceiling cannot hold fits as before, by the `reopen` mark alone.
@@ -1353,14 +1353,16 @@ For those bands that changes the design's decision 6, which lets a gateway decid
   An encode request's frame takes a ticket there as a pair's does, with an item or with none, and no encoder until its turn.
 
 **With no controller, each gateway holds alone.**
-A fleet of several gateways that each run the spec pays three things:
+A fleet of several gateways that each run the spec pays four things:
 
 - The order holds inside one gateway.
   A low band can take its turn at one gateway while a higher band waits at another.
 
 - No gateway sees another's sends before the workers' next reports.
   Set `share` to one over the number of gateways, or together they can pass that many times the room.
-  Set so, they can still pass it by one request each.
+
+- Gateways whose shares sum to 1 can still exceed the room, by one request each.
+  A request can be as large as the room, so at the worst that is as many rooms as there are gateways.
 
 - Under `share`, a gateway with nothing held leaves its part unused.
   And the scheduler's cap bounds each gateway, not the fleet.
