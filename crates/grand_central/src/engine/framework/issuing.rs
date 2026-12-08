@@ -983,12 +983,8 @@ pub(crate) trait Issuing: Copy {
     /// Whether a stage of this hearer takes a lease's end
     /// ([`Self::completed`]). The rule of a pair's words asks it ahead of
     /// an end's word: an end that no stage and no count of sends takes is
-    /// told to nobody, and builds nothing for a word. A hearer that keeps
-    /// no such answer says yes, and is told every end.
-    #[inline(always)]
-    fn takes_completed(self) -> bool {
-        true
-    }
+    /// told to nobody, and builds nothing for a word.
+    fn takes_completed(self) -> bool;
 
     /// A release whole, as [`Lifecycle::on_released`] tells it: the
     /// session table, then the stages.
@@ -1144,6 +1140,14 @@ impl Issuing for Stood<'_> {
     fn completed(self, lease: &Lease, outcome: &Outcome) {
         let stages = self.stages(self.engine.taking(EventKind::Completed));
         tell_completed(stages, lease, outcome);
+    }
+
+    // The engine's list answers: where it names no stage, none that
+    // stood takes an end. A stage of the list whose profile did not
+    // stand is passed over by the word's own walk, as before.
+    #[inline]
+    fn takes_completed(self) -> bool {
+        !self.engine.taking(EventKind::Completed).is_empty()
     }
 }
 
