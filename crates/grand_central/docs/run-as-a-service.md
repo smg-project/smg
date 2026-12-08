@@ -330,6 +330,8 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Size a pair's load limit by uncached tokens | A controller refuses `sent.uncached_tokens` on a load limit of the `prefill` or `decode` side. It takes the name on the `single` side. |
 | Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
 | Have the controller place an encode request with an item that names its worker by a number | The gateway decides that request itself. |
+| Run a stage of your own that keeps load reports | A controller tells such a stage no report yet. Under it a spec that holds one reads no load report. No stock stage keeps reports. |
+| Poll a worker's load more often than once a second | The controller's `--load-monitor-interval` counts whole seconds, 1 at the least. A gateway alone polls as often as every 100 ms, with `--load-monitor-interval-ms`. |
 | Reach a worker over ZMQ | A controller refuses a worker of the ZMQ wire, registered or found by its discovery. That wire is one gateway's, and neither names a gateway yet. |
 | Speak HTTP/2 over clear text to a worker of the controller's list | The gateway dials it over HTTP/1.1, also under `--upstream-http2`, unless discovery found it at an `http://` address. |
 | Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |
