@@ -304,7 +304,7 @@ A queue that states its `size` and `timeout_ms` alone reserves nothing, does not
 Every other order needs `starvation_threshold_ms`: the validator refuses one in a queue that does not age.
 
 A queue may say `can_preempt: true` only where another queue's band lies under it.
-A request of its bands that would wait may then put out one placed request of a lower band, before the first data frame of its answer.
+A request of its bands that would wait may then put out one placed request of a lower band, before that request's first data frame.
 The request put out is refused with a retry hint of one second, and its room goes to the first waiting request.
 That room can come late or not at all: [The policy spec](policy-spec.md#admissions) lists the cases.
 
