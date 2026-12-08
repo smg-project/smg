@@ -377,6 +377,30 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
     );
 }
 
+/// A limit that states its seconds of burst is built with buckets of that
+/// part of each budget, under the admission's `share` too. One that states
+/// sixty, or none, is built with buckets of the whole budget.
+#[test]
+fn a_limit_is_built_with_its_documents_seconds_of_burst() {
+    // Six hundred requests a minute at a share of a half: three hundred,
+    // five of them a second.
+    let rows = [
+        (json!({ "requests_per_minute": 600, "burst_s": 2 }), 10),
+        (json!({ "requests_per_minute": 600, "burst_s": 60 }), 300),
+        (json!({ "requests_per_minute": 600 }), 300),
+    ];
+    for (mut limit, held) in rows {
+        limit["by"] = json!("admission");
+        let limits = json!([limit]);
+        let counted = validated(&limiting(single(), limits.clone(), 0.5)).expect("in this build");
+        let engine = counted.engine();
+        let admitted = engine.admitted().expect("an admission is on");
+        let built = &admitted.limits_of(0)[0];
+        let passed = |_: &u32| built.charge(0, 0, 0, |_| ()) == Answer::Passed;
+        assert_eq!((0..1_000).filter(passed).count(), held, "{limits}");
+    }
+}
+
 /// An admission of load limits and rate limits is turned on with both: the
 /// engine keeps its load limits as before, and its rate limits beside them.
 /// A rate limit under the plan `epd` is taken as a load limit is: an encode

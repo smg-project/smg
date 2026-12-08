@@ -692,6 +692,27 @@ fn a_whole_number_past_64_bits_reads_as_a_fraction_as_the_json_form_does() {
     );
 }
 
+/// A limit's seconds of burst are a whole number. A fraction is refused
+/// where the document is read, in both forms: at the word's own path, and
+/// by what the word takes.
+#[test]
+fn a_fraction_of_a_limits_seconds_of_burst_is_refused_at_the_words_path() {
+    let refused = "admissions.held.rate_limits[0].burst_s: invalid type: floating point `1.5`, \
+                   expected u32";
+    let yaml = "apiVersion: smg.policy/v1\nprofiles:\n  default: {pick: random}\n\
+                admissions:\n  held:\n    rate_limits:\n      \
+                - {requests_per_minute: 600, burst_s: 1.5}\n";
+    let json = br#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"pick":"random"}},"admissions":{"held":{"rate_limits":[{"requests_per_minute":600,"burst_s":1.5}]}}}"#;
+    assert_eq!(
+        refusal(Format::Yaml, yaml.as_bytes()),
+        format!("not a policy spec in yaml: {refused}")
+    );
+    assert_eq!(
+        refusal(Format::Json, json),
+        format!("not a policy spec in json: {refused}")
+    );
+}
+
 /// One document in both forms, with `number` the weight of its one
 /// scorer: what the YAML form reads, which the JSON form reads too.
 fn weighted(number: &str) -> PolicySpec {

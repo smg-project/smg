@@ -8,6 +8,13 @@
 //! budget in a minute and never past it. A request is charged once, as one
 //! request and the tokens that its host states of its body.
 //!
+//! **The bucket.** A bucket holds its limit's seconds of burst of the
+//! amount ([`Limit::bursting`]): the whole budget at sixty, where a limit
+//! states none. A request needs room in the bucket for what it asks, or
+//! the whole bucket where it asks more than the bucket holds, and it takes
+//! its whole ask: the refill pays what crosses the bucket. One that asks
+//! more than the whole budget is never taken ([`Lack::room`]).
+//!
 //! **Count-only.** A limit judges a request and counts its answer
 //! ([`Answer`]). A request the limit has room for is charged. One it has
 //! no room for takes nothing, and is counted as one the limit would
@@ -81,7 +88,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use tracing::warn;
 
-use super::limit_hint::{Lack, Wait};
+use super::limit_hint::{Lack, Wait, MINUTE_SECS};
 use crate::{
     document::spec::{RateLimitBy, MAX_ADMISSIONS, MAX_ADMISSION_LIMITS},
     engine::decision::LimitAmount,
@@ -227,14 +234,33 @@ pub(crate) enum Answer {
     PastBound = 4,
 }
 
-/// One amount of a limit for a minute, and what it fills again in a
-/// microsecond. An amount the limit does not state is infinite: a request
-/// always has room in it, and a refill gives back whatever was taken of
-/// it.
+/// One amount of a limit for a minute, what its bucket holds of it, and
+/// what it fills again in a microsecond. An amount the limit does not
+/// state is infinite: a request always has room in it, and a refill gives
+/// back whatever was taken of it.
 #[derive(Clone, Copy, Debug)]
 struct Amount {
     whole: f64,
+    /// The most a counter holds spent of the amount with room left: the
+    /// whole amount, or the part of it that the limit's seconds of burst
+    /// fill ([`Budget::bursting`]).
+    bucket: f64,
     a_micro: f64,
+}
+
+impl Amount {
+    /// What a request that asks `asked` of the amount meets where `spent`
+    /// is spent of it: the limit's one test ([`Lack::room`]) and its wait
+    /// ([`Lack::wait`]) both read this.
+    #[inline(always)]
+    fn lack(&self, spent: f64, asked: f64) -> Lack {
+        Lack {
+            asked,
+            spent,
+            budget: self.whole,
+            bucket: self.bucket,
+        }
+    }
 }
 
 /// A limit's amounts, in the order of [`AMOUNTS`]. A counter reads as many
@@ -244,15 +270,34 @@ struct Budget([Amount; AMOUNTS.len()]);
 
 impl Budget {
     /// The budget of a limit that states `amounts` for a minute, in the
-    /// order of [`AMOUNTS`], in a host that holds `share` of them.
+    /// order of [`AMOUNTS`], in a host that holds `share` of them. Each
+    /// bucket holds its whole amount.
     fn of(amounts: [Option<u32>; AMOUNTS.len()], share: f64) -> Self {
         Self(amounts.map(|stated| {
             let whole = stated.map_or(f64::INFINITY, |stated| f64::from(stated) * share);
             Amount {
                 whole,
+                bucket: whole,
                 a_micro: whole / MINUTE_MICROS,
             }
         }))
+    }
+
+    /// The budget with buckets that hold `seconds` of each amount's rate:
+    /// that many sixtieths of the amount. At sixty a bucket is its whole
+    /// amount, to the bit. Under sixty the product stands ahead of the
+    /// division, so a bucket of a whole count is that count. The amount
+    /// times a rounded part of sixty may fall just under it, and the
+    /// bucket's last request would find no room. The refill does not
+    /// move: an amount fills whole in a minute, whatever its bucket holds.
+    fn bursting(mut self, seconds: u32) -> Self {
+        let seconds = f64::from(seconds);
+        let whole_minute = seconds >= MINUTE_SECS;
+        for amount in &mut self.0 {
+            let part = amount.whole * seconds / MINUTE_SECS;
+            amount.bucket = if whole_minute { amount.whole } else { part };
+        }
+        self
     }
 
     /// Which amounts the limit states, in the order of [`AMOUNTS`].
@@ -307,12 +352,14 @@ impl<const N: usize> Counter<N> {
 
     /// Charges one request of `tokens` tokens at `now`, where each amount
     /// of `budget` has room for what the request asks of it
-    /// ([`Size::asks`]). Returns whether they had: with no room in one,
-    /// the counter takes nothing.
+    /// ([`Size::asks`], [`Lack::room`]). Returns whether they had: with no
+    /// room in one, the counter takes nothing. A request that is charged
+    /// takes its whole ask, also where it asks more than a bucket holds:
+    /// the refill pays what crosses the bucket.
     fn charge(&mut self, budget: &Budget, tokens: impl Size, now: u64) -> bool {
         self.refill(budget, now);
         let mut stands = self.spent.iter().zip(tokens.asks::<N>()).zip(&budget.0);
-        let room = stands.all(|((spent, ask), amount)| spent + ask <= amount.whole);
+        let room = stands.all(|((spent, ask), amount)| amount.lack(*spent, ask).room());
         if room {
             self.take(tokens);
         }
@@ -327,14 +374,7 @@ impl<const N: usize> Counter<N> {
     /// It says no wait exactly where [`Self::charge`] finds room.
     fn wait(&self, budget: &Budget, tokens: impl Size) -> Wait {
         let stands = self.spent.iter().zip(tokens.asks::<N>()).zip(&budget.0);
-        let waits = stands.map(|((spent, asked), amount)| {
-            let lack = Lack {
-                asked,
-                spent: *spent,
-                budget: amount.whole,
-            };
-            lack.wait()
-        });
+        let waits = stands.map(|((spent, asked), amount)| amount.lack(*spent, asked).wait());
         waits.reduce(Wait::max).unwrap_or(Wait::None)
     }
 
@@ -349,7 +389,7 @@ impl<const N: usize> Counter<N> {
         let mut named = LimitAmount::Requests;
         for (((amount, spent), ask), of) in stands.zip(&budget.0) {
             named = amount;
-            if spent + ask > of.whole {
+            if !of.lack(spent, ask).room() {
                 break;
             }
         }
@@ -1026,6 +1066,20 @@ impl Limit {
         }
         self.by_kind = kinds.iter().any(Option::is_some);
         self.counts_tokens |= self.by_kind;
+        self
+    }
+
+    /// The limit with buckets that hold `seconds` of each amount's rate,
+    /// from 1 to 60: the document's seconds of burst. A wave behind a quiet
+    /// spell then passes that part of a minute's amount and no more, and
+    /// the amount keeps its sum over time. At sixty the limit is as it
+    /// was: a bucket holds its whole amount.
+    ///
+    /// Called where the limit is made, behind [`Self::with_kinds`]: it
+    /// sizes the buckets of the amounts that the limit states by then.
+    #[must_use]
+    pub(crate) fn bursting(mut self, seconds: u32) -> Self {
+        self.budget = self.budget.bursting(seconds);
         self
     }
 

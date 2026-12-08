@@ -156,6 +156,7 @@ A limit of tokens counts a response's tokens where a host decides the request in
 The standalone service settles them for each request that it decides, at the end that the request's gateway reports of its lease.
 A pair's is its decode's end, and so is an `epd` request's.
 A limit may state a budget for each kind of token: a host's own process runs it, and the standalone service runs it for each request that it decides.
+A limit's `burst_s` bounds its burst: a counter holds that many seconds of each amount, and 60 where the word is left out.
 
 A document lists an admission's limits under `rate_limits`, and each is checked for its shape.
 The block v1 reserved on a binding is still read: `admission: { enabled: false }` names no admission, and `{ enabled: true }` stays refused.

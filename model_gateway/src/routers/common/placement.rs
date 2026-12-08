@@ -4729,6 +4729,10 @@ mod head_places;
 mod holders_by_profile;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/limit_burst.rs"]
+mod limit_burst;
+
+#[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/limit_refusal.rs"]
 mod limit_refusal;
 
