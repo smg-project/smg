@@ -79,12 +79,12 @@ use super::{
 use crate::{
     document::KeySource,
     engine::{
-        decision::Share,
+        decision::{Decision, Share},
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused},
         in_process::{InProcess, Loaded},
         records::worker_id,
         view::{Session, WorkerId},
-        Overlap, PlaceRequest, Unplaced,
+        Overlap, PlaceRequest, SessionVerdict, Unplaced,
     },
     store::GatewayId,
 };
@@ -126,10 +126,13 @@ impl KeyRead {
 }
 
 /// A placement's two words on its routing key in one byte, the first
-/// side's low ([`Placement::key_read`]): what the call that places a
-/// request states where its walk makes the placement's guard
-/// ([`Placement::taken`]), and what that guard keeps. A request with no
-/// key states nothing: its guard is made with [`Self::NONE`].
+/// side's low ([`Placement::key_read`]): what the call that places a pair
+/// or an encode request states where its walk makes the placement's guard
+/// ([`Placement::taken`]). That guard keeps them in the byte it is told
+/// ([`Told`]). A request with no key states nothing: its guard is made
+/// with no word. So is the guard of a single request, which is told its
+/// key's source alone: the placement reads its word off that byte and its
+/// decision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct KeyReads(u8);
 
@@ -148,6 +151,115 @@ impl KeyReads {
     #[must_use]
     pub(crate) const fn sides(self) -> [KeyRead; 2] {
         [KeyRead(self.0 & 0x0f), KeyRead(self.0 >> 4)]
+    }
+}
+
+/// What the call that places a request states of its leased placement in
+/// one byte, where its walk makes the placement's guard
+/// ([`Placement::taken`]), and what that guard keeps.
+///
+/// Two words are the deciding profile's own, kept beside its label
+/// ([`Loaded::told_at`]): whether the document takes an end, and whether
+/// the profile's picker picks by itself. The call joins its word on the
+/// request's routing key. For a single request that is the kind of source
+/// the key came from ([`DecisionGuard::tell_key_from`]): the placement
+/// reads it with its decision's verdict where it is asked
+/// ([`Placement::key_read`]). A call that judges its sides, a pair's or an
+/// encode request's, states both sides' words
+/// ([`DecisionGuard::set_key_read`]).
+///
+/// The sides' words lie where their own byte holds them ([`KeyReads`]),
+/// the first side's low and the decode side's high. The profile's two
+/// words lie between them, and the mark of a call's stated words
+/// ([`Self::STATED`]) above the decode side's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Told(u8);
+
+impl Told {
+    /// Both sides' words on the key ([`KeyReads`]'s own bits).
+    const SIDES: u8 = 0x33;
+    /// The document takes an end.
+    const ENDS: u8 = 0x04;
+    /// The profile's picker picks by itself: a sessions rule that read a
+    /// key stood over it as an override.
+    const PICKS: u8 = 0x08;
+    /// The sides' words are a call's own judgement, stated as they stand
+    /// ([`Self::stating`]). Unset, the first side's bits are the kind of
+    /// source a single request's key came from ([`Self::keyed`]).
+    const STATED: u8 = 0x40;
+
+    /// The word of a profile under a document that takes an end or takes
+    /// none (`ends`), whose picker picks by itself or leaves the placement
+    /// to its sessions rule (`picks`).
+    #[must_use]
+    pub(crate) const fn of(ends: bool, picks: bool) -> Self {
+        let ends = if ends { Self::ENDS } else { 0 };
+        let picks = if picks { Self::PICKS } else { 0 };
+        Self(ends | picks)
+    }
+
+    /// The word with the kind of source a single request's key came
+    /// `from`, in the first side's bits.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn keyed(self, from: KeyRead) -> Self {
+        Self(self.0 | from.0)
+    }
+
+    /// The word with both sides' words as a call that judged them states
+    /// them (`read`), in place of any stated before.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn stating(self, read: KeyReads) -> Self {
+        Self((self.0 & !Self::SIDES) | read.0 | Self::STATED)
+    }
+
+    /// Both sides' words as a call stated them ([`Self::stating`]), and
+    /// none where no call did: a single request's kind is no such word.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn stated(self) -> KeyReads {
+        if self.0 & Self::STATED == 0 {
+            KeyReads::NONE
+        } else {
+            KeyReads(self.0 & Self::SIDES)
+        }
+    }
+
+    /// Whether the document takes an end.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn takes_end(self) -> bool {
+        self.0 & Self::ENDS != 0
+    }
+
+    /// What a placement states of its routing key
+    /// ([`Placement::key_read`]), by the `decision` its guard holds.
+    ///
+    /// The words a call stated stand as they are. A single request states
+    /// the kind of source its call joined, where the decision carries a
+    /// verdict of the key and the profile's picker picks by itself.
+    /// Nothing replaces the decision of a single request behind its
+    /// placement, so the verdict read here is the one its walk met.
+    ///
+    /// A request with no key is answered by one test of the byte, as is
+    /// every side that states none: the decision is read for a single
+    /// request's kind alone.
+    #[inline]
+    #[must_use]
+    pub(crate) fn key_read(self, decision: &Decision) -> [KeyRead; 2] {
+        let words = self.0 & Self::SIDES;
+        if words == 0 {
+            return [KeyRead::NONE; 2];
+        }
+        if self.0 & Self::STATED != 0 {
+            return KeyReads(words).sides();
+        }
+        let pick = decision.pick();
+        let read = self.0 & Self::PICKS != 0
+            && pick.is_some_and(|pick| pick.session_verdict != SessionVerdict::None);
+        let first = if read { KeyRead(words) } else { KeyRead::NONE };
+        [first, KeyRead::NONE]
     }
 }
 
@@ -940,8 +1052,9 @@ impl Placement<'_> {
     ) -> Option<Self> {
         let pick = decided.decision.pick();
         // Read here, in the call that decided: the trace's number is a
-        // position in the document that decided.
-        let profile = pick.map(|pick| engine.label_at(pick.trace.profile));
+        // position in the document that decided. The profile's word on
+        // its leases stands beside its label, and is read with it.
+        let profile = pick.map(|pick| engine.told_at(pick.trace.profile));
         let target = pick.and_then(|pick| pick.targets.as_slice().get(index).copied());
         // A pick states what its first target's worker holds: the request
         // is stated it where it goes to that worker. A single request's
@@ -971,18 +1084,23 @@ impl Placement<'_> {
         } else {
             None
         });
-        let (profile, target) = (profile?, target?);
+        let ((profile, told), target) = (profile?, target?);
         let encoders = match held.guard_mut() {
             Some(held) => {
                 // Stated here, in the call that decided: a word of the
                 // lease goes to the stages that stood at its issue,
                 // whatever document is in force when the placement is
-                // split.
-                held.set_takes_end(engine.tells_ends());
+                // split. One byte holds it with the profile's word on a
+                // routing key ([`Told`]), read off the profile's row with
+                // its label.
+                held.set_told(told);
                 held.take(index)?;
                 // The word on the request's routing key stands with the
-                // lease ([`Self::key_read`]): its call states it here, of
-                // the decision the guard holds. Behind the take, which
+                // lease ([`Self::key_read`]): its call states it here. A
+                // single request's joins the kind of its key's source to
+                // that byte, and reads nothing of the decision. A pair's
+                // and an encode request's judge their sides by the
+                // decision the guard holds. Behind the take, which
                 // reads the guard last: a call that may write the guard
                 // ahead of it has every later read load its field again.
                 states(held);
@@ -1045,7 +1163,9 @@ impl Placement<'_> {
     ) -> Option<Self> {
         let mut held = Held(held.lease().is_some().then_some(held));
         if let Some(held) = held.guard_mut() {
-            held.set_takes_end(true);
+            // A controller's answer carries no word of a rule's read: the
+            // guard is told its end alone.
+            held.set_told(Told::of(true, false));
             held.take(index)?;
         }
         Some(Self {
@@ -1162,8 +1282,8 @@ impl Placement<'_> {
     /// where the rule stands over the profile's own picker, as an override
     /// of that picker: the request's one side or a pair's prefill first,
     /// then a pair's decode. A side states it where its decision carries a
-    /// verdict of the key ([`SessionVerdict`](crate::engine::SessionVerdict),
-    /// and a pair's decode side's [`DecodeVerdict`](crate::engine::DecodeVerdict)).
+    /// verdict of the key ([`SessionVerdict`], and a pair's decode side's
+    /// [`DecodeVerdict`](crate::engine::DecodeVerdict)).
     ///
     /// [`KeyRead::NONE`] for every other side. Under a picker that leaves
     /// the placement to the rule there is no override, and nothing is
@@ -1181,11 +1301,19 @@ impl Placement<'_> {
     /// controller's placement: its answer carries no word of a rule's
     /// read. A kept placement states what its placement stated
     /// ([`Self::kept`]).
+    ///
+    /// A pair's and an encode request's words are the ones their call
+    /// wrote where it made the placement. A single request has its word
+    /// read here, off what its guard holds: the kind of its key's source
+    /// beside its profile's word, and its decision's verdict. The call
+    /// that placed it read no verdict for the word.
     #[must_use]
     #[inline]
     pub fn key_read(&self) -> [KeyRead; 2] {
-        let held = self.held.guard();
-        held.map_or(KeyReads::NONE, DecisionGuard::key_read).sides()
+        match self.held.guard() {
+            Some(held) => held.was_told().key_read(held.decision()),
+            None => [KeyRead::NONE; 2],
+        }
     }
 
     /// The placement without what it borrowed of its request, the routing
