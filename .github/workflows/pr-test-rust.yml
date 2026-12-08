@@ -1030,8 +1030,6 @@ jobs:
             rust-symphony:
               - *rust-infra
               - 'crates/symphony/**'
-              - 'crates/tool_parser/**'
-              - 'crates/reasoning_parser/**'
               - 'crates/response_template/**'
               - 'crates/protocols/**'
               - 'crates/worker/**'
@@ -1231,7 +1229,7 @@ jobs:
           # the other engines' rows or the PD, EPD, DP and worker-side media lanes
           # exercise (the policies the PD and EPD routers resolve, the KV index the
           # cache-aware policy of the EPD suite reads, the media pipeline with its
-          # worker-side and 4-GPU classes, the tool parser whose forced-call grammars
+          # worker-side and 4-GPU classes, Symphony, whose forced-call grammars
           # each engine's own backend compiles).
           CORE_EVERY_ENGINE = "chat-completions agentic vendor"
           CORE_EVERY_ENGINE_GO = CORE_EVERY_ENGINE + " go-bindings"
@@ -1404,7 +1402,7 @@ jobs:
               ("crates/tokenizer/**",                            "go-bindings"),
               # Symphony and the response templates it compiles: the default
               # parser, read on every lane's chat, messages and responses path
-              ("crates/symphony/**",                             CORE_EVERY_ENGINE),
+              ("crates/symphony/**",                             CORE_EVERY_ENGINE_GO),
               ("crates/response_template/**",                    CORE_EVERY_ENGINE),
               # the Rust servicer and the ZMQ wire: lanes of the chat family
               ("crates/engine_servicer/**",                      "chat-completions"),
@@ -1418,17 +1416,7 @@ jobs:
               ("crates/external_router/src/anthropic/**",        "agentic vendor"),
               ("crates/external_router/src/gemini/**",           "agentic vendor"),
               ("crates/external_router/**",                      FULL),
-              # crates the gateway links on every suite's path: the core; the Go
-              # library links the tool parser directly too (and the tokenizer, the
-              # protocols and the gRPC client: the tokenizer's row names the Go lane,
-              # the other two reach every lane); the tool parser, the media pipeline
-              # and the KV index the core on every engine (the forced-call grammars
-              # the parser builds, structural tags and JSON schemas, are compiled by
-              # each engine's own grammar backend and the tool-choice cases run them
-              # on every engine; the worker-side media lanes and the 4-GPU Llama-4
-              # class; the EPD suite's cache-aware policy)
-              ("crates/tool_parser/**",                          CORE_EVERY_ENGINE_GO),
-              ("crates/reasoning_parser/**",                     CORE),
+              # The media pipeline runs on every engine; the Go bindings also exercise KV routing.
               ("crates/multimodal/**",                           CORE_EVERY_ENGINE),
               ("crates/kv_index/**",                             CORE_EVERY_ENGINE_GO),
               ("crates/data_connector/**",                       CORE),

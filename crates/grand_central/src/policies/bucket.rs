@@ -147,13 +147,6 @@ const WINDOW_CAP: usize = 1 << 20;
 /// model's next worker starts from an even split and a new cadence.
 const EMPTIED_CAP: usize = 64;
 
-/// A member no surviving row has taken in the decision in progress.
-const FREE: u8 = 0;
-/// A member a surviving row has taken.
-const SEATED: u8 = 1;
-/// A member whose place is kept: its worker left the model.
-const AWAY: u8 = 2;
-
 /// The partition left the table.
 const LEFT: u8 = 1;
 /// The partition keeps a place for a worker that left its model.
@@ -268,6 +261,10 @@ struct Pool {
     away: Vec<u32>,
     /// The ranges in ascending order, contiguous from zero while any stand.
     ranges: Vec<Range>,
+    /// The ranges a size is looked up in: those of the members a row can
+    /// take, and each kept place's range joined to the one that serves it
+    /// ([`Self::open_ranges`]). Equal to `ranges` while no place is kept.
+    open: Vec<Range>,
     /// The bookings of the window, oldest first.
     window: VecDeque<Booking>,
     /// The tokens the window holds.
@@ -291,15 +288,11 @@ struct Pool {
     /// The stamp of the emptying that left the partition listing nobody,
     /// zero while it lists a worker and before it listed one.
     emptied: u64,
-    /// Each member in the decision in progress: taken by a surviving row
-    /// ([`SEATED`]), by none ([`FREE`]), or a kept place ([`AWAY`]), which
-    /// is marked where the partition keeps one. Reused from decision to
-    /// decision.
-    seated: Vec<u8>,
-    /// What a decision's marks start from where the partition keeps a
-    /// place: every member free and each kept place marked. Empty where
-    /// it keeps none. Written where a kept place comes, goes or moves.
-    blank: Vec<u8>,
+    /// The last stamp a surviving row was handed ([`Self::seat`]).
+    stamp: u64,
+    /// The stamp the seating pass in progress started behind: a member
+    /// whose stamp is past it is taken in that pass.
+    since: u64,
     /// The rows of the view in the decision in progress that the partition
     /// does not list and the fence names, each by its place in the view and
     /// its worker's id, in the view's order. Written where the decision
@@ -314,6 +307,9 @@ struct Member {
     id: WorkerId,
     /// The tokens of the window booked on this worker.
     load: u64,
+    /// The stamp of the surviving row that took the member last, zero
+    /// before any did.
+    seat: u64,
 }
 
 /// The sizes one member owns, both ends included.
@@ -349,6 +345,9 @@ struct Loads {
     most: u64,
     least: u64,
     lightest: usize,
+    /// Whether a worker stood in two of the surviving rows: a member's
+    /// stamp then names the first of its rows alone.
+    twice: bool,
 }
 
 impl Bucket {
@@ -511,6 +510,7 @@ impl Pool {
         Self {
             members: Vec::new(),
             ranges: Vec::new(),
+            open: Vec::new(),
             window: VecDeque::new(),
             total: 0,
             cut_for: 0,
@@ -518,8 +518,8 @@ impl Pool {
             by_id: FxHashMap::default(),
             state: 0,
             emptied: 0,
-            seated: Vec::new(),
-            blank: Vec::new(),
+            stamp: 0,
+            since: 0,
             fenced: Vec::new(),
             sizes: Vec::new(),
             away: Vec::new(),
@@ -676,6 +676,7 @@ impl Pool {
         self.away.insert(rank, place);
         self.move_member(member, self.shown() + rank);
         self.kept_places_moved();
+        self.open_ranges();
         true
     }
 
@@ -695,22 +696,42 @@ impl Pool {
         // head.
         self.move_member(member, place.saturating_sub(rank));
         self.kept_places_moved();
+        self.open_ranges();
         true
     }
 
-    /// The partition's state and its marks follow its kept places and its
-    /// members. With no place kept it keeps none, owes no settling and
-    /// holds no marks. With one, a decision's marks start from every
-    /// member free and each kept place marked ([`Self::seat`]).
+    /// The partition's state follows its kept places: with none it keeps
+    /// none and owes no settling.
     fn kept_places_moved(&mut self) {
-        self.blank.clear();
         if self.away.is_empty() {
             self.state &= !(KEEPS | SETTLES);
-            return;
+        } else {
+            self.state |= KEEPS;
         }
-        self.state |= KEEPS;
-        self.blank.resize(self.shown(), FREE);
-        self.blank.resize(self.members.len(), AWAY);
+    }
+
+    /// Write the ranges a size is looked up in again, from the ranges and
+    /// the kept places: a kept place's range joins the range below it, and
+    /// the one above where none stands below, as a removed worker's does
+    /// ([`Self::remove`]). So a size of a kept place goes to the seated
+    /// owner below, else above, and a kept place costs no lookup a step.
+    fn open_ranges(&mut self) {
+        let shown = self.shown() as u32;
+        self.open.clear();
+        // The lower end of the kept ranges that no open range stands below.
+        let mut lower = None;
+        for range in &self.ranges {
+            if range.member < shown {
+                self.open.push(Range {
+                    lower: lower.take().unwrap_or(range.lower),
+                    ..*range
+                });
+            } else if let Some(below) = self.open.last_mut() {
+                below.upper = range.upper;
+            } else {
+                lower = lower.or(Some(range.lower));
+            }
+        }
     }
 
     /// A worker joined somewhere: where the partition keeps a place, its
@@ -766,8 +787,17 @@ impl Pool {
     fn member_of(&self, position: u32, id: WorkerId) -> Option<u32> {
         match self.members.get(position as usize) {
             Some(member) if member.id == id => Some(position),
-            _ => self.by_id.get(&id).copied(),
+            _ => Self::looked_up(&self.by_id, id),
         }
+    }
+
+    /// The member `id` names. It stands out of line, off the road of a row
+    /// that stands at its member's position: laid into the seating pass,
+    /// the lookup took the registers the pass counts in.
+    #[cold]
+    #[inline(never)]
+    fn looked_up(by_id: &FxHashMap<WorkerId, u32>, id: WorkerId) -> Option<u32> {
+        by_id.get(&id).copied()
     }
 
     /// Write every member's place under its id again, after the places
@@ -786,65 +816,112 @@ impl Pool {
     /// that no survivor is seated. A row behind fenced rows of the view is
     /// looked for that many places nearer the listing's head, where it
     /// stands when the view is older than their leave. `KEPT` is the pass
-    /// of a partition that keeps a place: a survivor whose place is kept
-    /// ends it with `None` too, by the test every row pays for a worker of
-    /// two rows. The view shows that worker again, and the listing gives
-    /// it its place back.
+    /// of a partition that keeps a place: it seats among the members a row
+    /// can take alone, so a survivor whose place is kept stands past them
+    /// and ends the pass with `None` too, by the bound every row's member
+    /// is read under. The view shows that worker again, and the listing
+    /// gives it its place back.
+    ///
+    /// A member is taken by a stamp. Each surviving row has one, counted up
+    /// from the last the pool handed out, and a member whose stamp is past
+    /// the pass's start is taken in it. So nothing is cleared between two
+    /// decisions, and a member's stamp tells its first row's place among
+    /// the survivors, which the decision's lead is written by. The pass
+    /// stands out of line: laid into the scorer, its loop kept the loads
+    /// and the lists' addresses in memory, a store and a load a row.
+    #[inline(never)]
     fn seat<const LISTED: bool, const KEPT: bool>(
         &mut self,
         candidates: &[Candidate],
         kept: &[u32],
     ) -> Option<Loads> {
-        self.seated.clear();
-        if KEPT && self.blank.len() == self.members.len() {
-            // Every member free, each kept place marked.
-            self.seated.extend_from_slice(&self.blank);
+        let seats = if KEPT {
+            self.shown()
         } else {
-            self.seated.resize(self.members.len(), FREE);
-        }
-        let mut loads: Option<Loads> = None;
+            self.members.len()
+        };
+        // The pass's stamps are handed out before a row is read: a pass
+        // that ends early leaves none that a later pass could meet.
+        let since = self.stamp;
+        self.since = since;
+        self.stamp = since + kept.len() as u64;
+        let Self {
+            members,
+            by_id,
+            fenced,
+            ..
+        } = self;
+        let members = members.get_mut(..seats)?;
+        let (mut most, mut least, mut lightest) = (0u64, u64::MAX, usize::MAX);
+        let mut twice = false;
         // How many of the view's fenced rows stand before the row at hand.
         let mut behind = 0;
-        for &row in kept {
+        for (stamp, &row) in (since + 1..).zip(kept) {
             let id = candidates[row as usize].id;
             if LISTED {
-                while self.fenced.get(behind).is_some_and(|&(at, _)| at < row) {
+                while fenced.get(behind).is_some_and(|&(at, _)| at < row) {
                     behind += 1;
                 }
             }
-            let Some(member) = self.member_of(row.wrapping_sub(behind as u32), id) else {
-                if LISTED && self.fenced.iter().any(|&(_, fenced)| fenced == id) {
-                    continue;
-                }
-                return None;
+            let position = row.wrapping_sub(behind as u32) as usize;
+            let member = match members.get(position) {
+                Some(member) if member.id == id => position,
+                _ => match Self::looked_up(by_id, id) {
+                    Some(member) => member as usize,
+                    None if LISTED && fenced.iter().any(|&(_, fenced)| fenced == id) => continue,
+                    None => return None,
+                },
             };
-            let member = member as usize;
-            if self.seated[member] != FREE {
-                if KEPT && self.seated[member] == AWAY {
-                    return None;
-                }
+            // A member past the seats is a kept place's: the view shows
+            // its worker again.
+            let taken = members.get_mut(member)?;
+            if taken.seat > since {
+                twice = true;
                 continue;
             }
-            self.seated[member] = SEATED;
-            let load = self.members[member].load;
-            loads = Some(match loads {
-                None => Loads {
-                    most: load,
-                    least: load,
-                    lightest: member,
-                },
-                Some(so_far) => Loads {
-                    most: so_far.most.max(load),
-                    least: so_far.least.min(load),
-                    lightest: if load < so_far.least {
-                        member
-                    } else {
-                        so_far.lightest
-                    },
-                },
-            });
+            taken.seat = stamp;
+            let load = taken.load;
+            most = most.max(load);
+            if load < least {
+                least = load;
+                lightest = member;
+            }
         }
-        loads
+        if lightest == usize::MAX {
+            return Self::seated_at_the_top(members, since, twice);
+        }
+        Some(Loads {
+            most,
+            least,
+            lightest,
+            twice,
+        })
+    }
+
+    /// The loads of a pass in which no seated member's load read under the
+    /// type's top. Nobody was seated, or every seated load stands at the
+    /// top: the first member seated is then the lightest, as the pass's
+    /// own order has it.
+    #[cold]
+    fn seated_at_the_top(members: &[Member], since: u64, twice: bool) -> Option<Loads> {
+        let (lightest, _) = members
+            .iter()
+            .enumerate()
+            .filter(|(_, member)| member.seat > since)
+            .min_by_key(|(_, member)| member.seat)?;
+        Some(Loads {
+            most: u64::MAX,
+            least: u64::MAX,
+            lightest,
+            twice,
+        })
+    }
+
+    /// The place among the survivors of the first row that took `member`
+    /// in the decision in progress.
+    fn row_of(&self, member: usize) -> Option<usize> {
+        let seat = self.members.get(member)?.seat;
+        seat.checked_sub(self.since + 1).map(|at| at as usize)
     }
 
     /// List every row of the view the partition does not list, in the
@@ -876,6 +953,7 @@ impl Pool {
                 self.members.push(Member {
                     id: candidate.id,
                     load: 0,
+                    seat: 0,
                 });
                 if !self.away.is_empty() {
                     // The row is the listing's last, and it stands behind
@@ -888,8 +966,6 @@ impl Pool {
         let joined = self.members.len() != listed;
         if joined {
             self.split_evenly();
-            // The marks of the kept places cover the rows that joined.
-            self.kept_places_moved();
         }
         joined || back
     }
@@ -916,6 +992,7 @@ impl Pool {
                 });
             }
         }
+        self.open_ranges();
         self.cut_for = 0;
     }
 
@@ -964,6 +1041,7 @@ impl Pool {
                 range.member -= 1;
             }
         }
+        self.open_ranges();
         self.cut_for = 0;
         true
     }
@@ -1174,14 +1252,17 @@ impl Pool {
                 lower = size.saturating_add(1);
             }
         }
+        self.open_ranges();
     }
 
     /// The member a size goes to among the seated: the owner of the size's
     /// range, else the nearest seated owner below it in the partition, else
-    /// the nearest above; by its position in `members`.
+    /// the nearest above; by its position in `members`. The lookup is over
+    /// the open ranges, where a kept place's sizes stand under the range
+    /// that serves them.
     fn owner(&self, tokens: u32) -> Option<usize> {
         let at = self
-            .ranges
+            .open
             .binary_search_by(|range| {
                 if tokens < range.lower {
                     Ordering::Greater
@@ -1194,9 +1275,13 @@ impl Pool {
             .ok()?;
         (0..=at)
             .rev()
-            .chain(at + 1..self.ranges.len())
-            .map(|at| self.ranges[at].member as usize)
-            .find(|&member| self.seated[member] == SEATED)
+            .chain(at + 1..self.open.len())
+            .map(|at| self.open[at].member as usize)
+            .find(|&member| {
+                self.members
+                    .get(member)
+                    .is_some_and(|member| member.seat > self.since)
+            })
     }
 }
 
@@ -1526,7 +1611,15 @@ impl Scorer for Bucket {
             } else {
                 pool.owner(sized_by(facts.prompt_tokens, facts.prompt_chars))
             };
-            if let Some(id) = leads.and_then(|member| pool.worker(member)) {
+            if !loads.twice {
+                // Each worker stands in one row: the lead's is the row
+                // that took its member.
+                if let Some(at) = leads.and_then(|member| pool.row_of(member)) {
+                    if let Some(score) = out.get_mut(at) {
+                        *score = 1.0;
+                    }
+                }
+            } else if let Some(id) = leads.and_then(|member| pool.worker(member)) {
                 for (&row, score) in kept.iter().zip(out) {
                     if candidates[row as usize].id == id {
                         *score = 1.0;

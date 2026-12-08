@@ -64,7 +64,7 @@ impl InProcess {
     ///   too. `band` is one of the contract's four numbers, or `other`.
     ///   `result` is `passed` or `would-hold` under `count-only`, and
     ///   `passed`, `held`, `full` or `closed` under an admission that
-    ///   holds requests. One that lists entries of `bands` writes
+    ///   holds requests. One whose queues give an entry writes
     ///   `band-full` too: a request shed at its entry's own cap while the
     ///   admission's hold had room. `full` counts the admission's cap, and
     ///   a request that found both caps reached.
@@ -76,7 +76,10 @@ impl InProcess {
     ///   `load_limit` is the load limit's place in its admission's list,
     ///   from zero. A load limit that counts no worker reads a ratio of 1:
     ///   its pool has no room. A load limit of the encoders whose pool
-    ///   holds no list with a worker reads 0: it closes nothing.
+    ///   holds no list with a worker reads 0: it closes nothing. A host
+    ///   under a controller writes neither row of a load limit that reads
+    ///   a load report: it hears none, so that load limit counts nothing
+    ///   there.
     /// - `smg_policy_admission_tickets_total{admission,band,end}`, a
     ///   counter: the tickets that ended, one end a ticket. `end` is
     ///   `turn` where the ask that followed the ticket's turn took it up,
@@ -84,13 +87,13 @@ impl InProcess {
     ///   file at [`Self::close_admission`], a turn not yet taken up too,
     ///   `client` where its host gave it up ([`Self::give_up`]), and
     ///   `abandoned` where no ask took its turn up within the turn's
-    ///   bound. An admission whose entries of `bands` state a
+    ///   bound. An admission whose queues state a
     ///   `starvation_threshold_ms` writes a sixth end, `aged`: a taken-up
     ///   turn that came to its ticket starved, in the place of `turn`. A
     ///   band keeps its rows behind a spec whose range leaves it out,
     ///   where a ticket of it ended.
     /// - `smg_policy_admission_held{admission}`, a gauge: the tickets
-    ///   that wait now, the count the admission's `queue_size` bounds, or
+    ///   that wait now, the count the scheduler's cap bounds, or
     ///   two such counts in a host under a controller (below). A ticket
     ///   whose turn came is not in it, taken up or not.
     /// - `smg_policy_admission_wait_seconds{admission}`, a histogram: one
@@ -110,7 +113,7 @@ impl InProcess {
     ///   `follower`), and counts it whole. Among the requests it is `held`
     ///   at the ticket's issue, or `full`, `band-full` or `closed` where it
     ///   is shed there. The ticket has one end with its wait, and the gauge
-    ///   counts it while it waits, beside the engine's own: `queue_size`
+    ///   counts it while it waits, beside the engine's own: the cap
     ///   bounds each of the two counts, so the gauge can read up to twice
     ///   that. Its end is `turn` where its controller's answer takes its
     ///   place, a pick, a shed and a ticket alike, and where its host's

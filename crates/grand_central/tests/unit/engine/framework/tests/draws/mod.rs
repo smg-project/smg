@@ -170,7 +170,7 @@ fn a_pick_of_two_draws_over_a_small_pool_before_its_records_are_written() {
                 *row = *fixed;
             };
             let mut buffer = vec![Candidate::default(); pool.len()];
-            let got = engine.decide_drawn(
+            let got = engine.decide_drawn::<false>(
                 draw.expect("a pair's draw"),
                 facts,
                 &shared,
@@ -440,7 +440,7 @@ fn a_small_pools_pick_of_two_over_least_requests_ends_its_draw_at_a_refused_row(
                 *row = *fixed;
             };
             let mut buffer = vec![Candidate::default(); pool.len()];
-            let got = engine.decide_drawn(
+            let got = engine.decide_drawn::<false>(
                 draw.expect("a draw of two"),
                 &facts,
                 &shared,

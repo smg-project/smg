@@ -97,11 +97,11 @@ pub(super) mod unplaced;
 mod with_shadow;
 
 use std::{
-    cell::RefCell,
-    panic::{catch_unwind, AssertUnwindSafe},
+    cell::{Cell, RefCell},
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     ptr,
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, OnceLock,
     },
     time::Instant,
@@ -136,7 +136,7 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        release, AloneAsks, AloneProfile, Canary, Engine, Holding, Issuing, NotAlone, OwnPicker,
+        release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, NotAlone, OwnPicker,
         Picker, Place, PoolWord, ShadowRows,
     },
     lease_events,
@@ -254,7 +254,10 @@ pub struct InProcess {
     words: AtomicU8,
     /// Held while a change of membership is told and while a new document
     /// is put in force ([`Self::apply`]), so no word is told to a document
-    /// that a new one is replacing. No decision takes it.
+    /// that a new one is replacing. A host's word that it asks a controller
+    /// is first said under it too (`Self::asks_a_controller`). No decision
+    /// takes it. The asking call that says that word first waits for it,
+    /// once in the engine's life.
     telling: Mutex<()>,
     /// The pools made so far: each draws the place its turns start at from
     /// its number.
@@ -281,6 +284,13 @@ pub struct InProcess {
     /// refused with the standing one kept. The engine's own, for its life:
     /// a scrape reads the two counts ([`Self::render_series`]).
     spec_applies: series::SpecApplies,
+    /// Whether the engine's host asks a controller
+    /// (`Self::asks_a_controller`, under the feature `follower`). Such a
+    /// host hears no load report, and each document put in force is told
+    /// so ahead of its store ([`Self::apply`]). Written under the
+    /// telling's lock, behind the telling of the document in force. The
+    /// engine's own, for its life: the word is never taken back.
+    asks: AtomicBool,
     /// The last lease id reserved. A pair's lease writes it, and a thread
     /// once for a run of its single requests' ids (`single::lease_id`):
     /// one atomic step, on cache lines of its own. It starts at the bit of
@@ -459,6 +469,13 @@ pub(crate) struct PoolMembers {
     /// draw ([`PoolFacts::word`](super::view::PoolFacts::word)), so the
     /// pick and that draw turn the one rotation.
     rotation: OwnWord,
+    /// How the list's last draws under a route's rule ended
+    /// ([`Self::ruled_draw_behind`]): how many named no place in a row,
+    /// how many of its next ruled requests are asked whole, and whether a
+    /// rule that takes few of its workers sent a request to the list not
+    /// long ago. A word of its own, as the rotation is: a request asked
+    /// whole behind such a draw writes it.
+    ruled_draws: OwnWord,
     /// What a whole decision reads of the list beside its workers' live
     /// state ([`Self::records`]): made with the value where a list's cell
     /// is filled ([`InProcess::pool_members_with_fixed_facts`]). A value
@@ -555,11 +572,193 @@ const LABELLED_ASKED: u8 = 2;
 #[repr(align(128))]
 struct OwnWord(AtomicU64);
 
+/// The half of a list's word of its ruled draws that counts the ruled
+/// requests still asked whole ([`PoolMembers::ruled_draw_behind`]): the
+/// low one. The high half counts the draws that named no place in a row
+/// ([`RULED_OUTS_AT`]), and says above that count whether the list is
+/// wary ([`RULED_WARY_AT`]).
+const RULED_LEFT: u64 = (1 << RULED_OUTS_AT) - 1;
+/// Where the count of ruled draws that named no place in a row stands in
+/// that word: the eight bits from here ([`RULED_OUTS`]).
+const RULED_OUTS_AT: u32 = 32;
+/// That count's bits, once it is moved down.
+const RULED_OUTS: u64 = 0xFF;
+/// The most ruled draws a list counts as run out in a row. Behind so many
+/// the shortest list a draw is asked of is asked whole for fifteen ruled
+/// requests, so a rule whose draws all run out pays one draw in sixteen
+/// requests there.
+const RULED_OUTS_MOST: u64 = 4;
+/// The size of the shortest list a draw is asked of under a route's rule,
+/// as a power of two ([`super::framework::DRAW_FROM`]): what a longer
+/// list's wait is counted from ([`PoolMembers::ruled_draw_out`]).
+const RULED_SHORTEST: u32 = super::framework::DRAW_FROM.ilog2();
+/// Where a list's wariness stands in its word of ruled draws, above the
+/// count of draws: zero where the list is not wary
+/// ([`PoolMembers::ruled_draw_behind`]).
+const RULED_WARY_AT: u32 = 40;
+/// What a list's wariness is set to where a rule that takes few of its
+/// workers sent a request to the list ([`PoolMembers::ruled_draw_out`]).
+const RULED_WARY_MOST: u64 = 15;
+/// The bits of a draw's seed that say whether its answer counts a wary
+/// list's wariness one down: all clear, at one answer in 256
+/// ([`PoolMembers::ruled_draw_answered`]). So a list stays wary for about
+/// 3,800 answered draws behind the last request of such a rule, and its
+/// word is written at one of them in 256.
+const RULED_WARY_STEP: u64 = 0xFF;
+/// The share of the shortest list's workers under which a rule takes few
+/// of them, as a power of two: one in eight
+/// ([`PoolMembers::ruled_draw_out`]).
+const RULED_FEW: u32 = 3;
+
+/// What a ruled request does ahead of its draw, under a list's word that
+/// keeps something of its last ruled draws
+/// ([`PoolMembers::ruled_draw_behind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuledBehind {
+    /// The draw is made.
+    Draw,
+    /// The request is one of those the list is asked whole for: no draw
+    /// is tried.
+    Whole,
+    /// The list is wary, and the workers asked first turned the request
+    /// away: no draw is tried, and the request's end is told the list
+    /// ([`PoolMembers::ruled_draw_out`]).
+    TurnedAway,
+}
+
 impl PoolMembers {
     /// The workers of the pool: the list the value was made from.
     #[must_use]
     pub fn workers(&self) -> &Arc<[Arc<dyn Worker>]> {
         &self.workers
+    }
+
+    /// The list's word of how its last draws under a route's rule ended,
+    /// as it reads (`place::single::drawn_under_rule`). Zero where it
+    /// keeps nothing of them: the request's draw is made at once, and a
+    /// draw that answers then writes nothing. Under any other word the
+    /// request asks what it does ahead of its draw
+    /// ([`Self::ruled_draw_behind`]).
+    ///
+    /// The word is the list's and no rule's: two rules over one list
+    /// share it. It steers what a request costs and nothing of its
+    /// answer: by either road the request is placed among its rule's
+    /// workers, by one rule. No request waits for another's word: two
+    /// requests may both draw where one draw was due.
+    fn ruled_draw_word(&self) -> u64 {
+        self.ruled_draws.0.load(Ordering::Relaxed)
+    }
+
+    /// What a ruled request does ahead of its draw under `word`, the
+    /// list's word where it keeps something of its last ruled draws
+    /// ([`Self::ruled_draw_word`]).
+    ///
+    /// A draw that runs out is paid beside the list its request then
+    /// asks, so a rule that takes few workers would pay both at every
+    /// request. Behind one such draw the list's next ruled request is
+    /// asked whole. Behind two in a row its next three are, then seven,
+    /// then fifteen ([`RULED_OUTS_MOST`]), and a draw that answers ends
+    /// it. A rule whose draws all run out so pays one draw in sixteen
+    /// requests. A longer list waits later and less
+    /// ([`Self::ruled_draw_out`]). A request the list is asked whole for
+    /// is counted here, by one store.
+    ///
+    /// That wait is ended by any rule's draw that answers. So on a list
+    /// whose requests state two rules, one that takes most workers would
+    /// keep ending it, and each request of one that takes few would draw
+    /// and run out. A list such a rule sent a request to is therefore
+    /// wary for a while ([`RULED_WARY_AT`]). Its ruled requests are asked
+    /// `most_take` ahead of a draw: whether the rule takes most of three
+    /// workers drawn at random, by the two asked first where they agree.
+    /// A request they turn away tries no draw. One they pass draws as
+    /// before, so a rule that takes most workers pays two calls of its
+    /// rule more on such a list, and one that takes few pays those calls
+    /// in place of a draw that runs out.
+    #[inline(never)]
+    fn ruled_draw_behind(&self, word: u64, most_take: impl FnOnce() -> bool) -> RuledBehind {
+        if word & RULED_LEFT != 0 {
+            self.ruled_draws.0.store(word - 1, Ordering::Relaxed);
+            return RuledBehind::Whole;
+        }
+        if word >> RULED_WARY_AT != 0 && !most_take() {
+            return RuledBehind::TurnedAway;
+        }
+        RuledBehind::Draw
+    }
+
+    /// The end of a draw under a route's rule that named a place, under
+    /// a `word` that kept something ([`Self::ruled_draw_word`]): it ends
+    /// the list's count of draws that named no place, and its wait. A
+    /// wary list stays wary. One answer in 256 counts its wariness one
+    /// down, by the bits of the draw's `seed` ([`RULED_WARY_STEP`]): so
+    /// the word of a list that stays wary is written at few of its
+    /// requests, and the list forgets a rule that comes no more.
+    fn ruled_draw_answered(&self, word: u64, seed: u64) {
+        let wary = word >> RULED_WARY_AT;
+        let wary = wary.saturating_sub(u64::from(seed & RULED_WARY_STEP == 0));
+        let ended = wary << RULED_WARY_AT;
+        if ended != word {
+            self.ruled_draws.0.store(ended, Ordering::Relaxed);
+        }
+    }
+
+    /// The end of a ruled request that was sent to the list behind a
+    /// draw that named no place, or behind the workers a wary list asked
+    /// first (`asked_first`, [`Self::ruled_draw_behind`]). `taken` is how
+    /// many workers of the list its rule takes, where the list's answer
+    /// says it: the places the call was held to, and none for a rule
+    /// that shed its request. The word is read again here: the request
+    /// that was sent to the list wrote nothing of it.
+    ///
+    /// A draw that names no place counts one more, to
+    /// [`RULED_OUTS_MOST`] at the most, and the list is asked whole for
+    /// one ruled request less than two to that power: one, three, seven,
+    /// fifteen.
+    ///
+    /// A longer list waits later and less. What a draw that runs out
+    /// costs does not grow with the list, and what asking the list costs
+    /// does, so the same draws weigh less on a longer list. For each four
+    /// times the workers of the shortest list a draw is asked of
+    /// ([`RULED_SHORTEST`]), the count stands one lower in that power. So
+    /// a list of 64 workers bears one draw run out before it waits, and
+    /// is asked whole for seven requests at the most. One of 256 bears
+    /// two and waits three, and from 4,096 workers on no list waits.
+    ///
+    /// A request the workers asked first turned away paid no draw, so it
+    /// counts one lower again: the shortest list waits behind the second
+    /// such request in a row, and for seven requests at the most.
+    ///
+    /// A rule that takes few workers makes the list wary
+    /// ([`RULED_WARY_MOST`]): one worker in eight of the shortest list or
+    /// fewer ([`RULED_FEW`]), and half that share for each four times its
+    /// workers. Under such a rule a draw costs more than it saves. A rule
+    /// that takes more leaves the list as wary as it stood: its draw ran
+    /// out by chance. Where the workers asked first turned its request
+    /// away, nothing is counted of it.
+    ///
+    /// A list the draw is not asked of, one that holds an engine's ranks,
+    /// reads as one whose draws run out.
+    fn ruled_draw_out(&self, asked_first: bool, taken: Option<usize>) {
+        let word = self.ruled_draws.0.load(Ordering::Relaxed);
+        let workers = self.workers.len();
+        let size = workers.checked_ilog2().unwrap_or(0);
+        let borne = size.saturating_sub(RULED_SHORTEST) / 2;
+        let few = taken.is_some_and(|taken| taken << (RULED_FEW + borne) <= workers);
+        if asked_first && !few {
+            return;
+        }
+        let outs = (((word >> RULED_OUTS_AT) & RULED_OUTS) + 1).min(RULED_OUTS_MOST);
+        let borne = u64::from(borne) + u64::from(asked_first);
+        let whole = (1 << outs.saturating_sub(borne)) - 1;
+        let wary = if few {
+            RULED_WARY_MOST
+        } else {
+            word >> RULED_WARY_AT
+        };
+        let ended = wary << RULED_WARY_AT | outs << RULED_OUTS_AT | whole;
+        if ended != word {
+            self.ruled_draws.0.store(ended, Ordering::Relaxed);
+        }
     }
 
     /// The list's records under the document `spec`, on `clock`: the half
@@ -960,6 +1159,7 @@ impl InProcess {
             held: HeldFaults::default(),
             band_cuts: AtomicU64::new(0),
             spec_applies: series::SpecApplies::at_start(),
+            asks: AtomicBool::new(false),
             leases: OwnWord(AtomicU64::new(LeaseId::OWN)),
             sessions,
             affinity: Affinity::default(),
@@ -1175,35 +1375,17 @@ impl InProcess {
     }
 
     /// [`Self::told_of`] for a lease that `document` does not tell in
-    /// line ([`InForce::tells_in_line`]): one an earlier document issued,
-    /// any lease under a document that holds requests or states a limit
-    /// of tokens, and one a later document issued. Out of line: a word of
-    /// a document that does neither keeps one telling in its caller, and
-    /// such a word is told here for the requests an apply finds in
-    /// flight.
+    /// line ([`InForce::tells_own`]): one an earlier document issued,
+    /// any lease under a document that states a limit of tokens, and one
+    /// a later document issued. Out of line: a word of a document that
+    /// states no such limit keeps one telling in its caller, and such a
+    /// word is told here for the requests an apply finds in flight.
     ///
-    /// A lease of the document's own comes here with every word where the
-    /// document holds requests. It is tested first, and as in line
-    /// ([`Self::told_own`]): a word the document takes nowhere ends at
-    /// that test, before this door keeps anything for another road.
-    ///
-    /// The test reads the number whose leases the document tells as its
-    /// own ([`InForce::tells_own`]): its own number, by the one compare
-    /// this door always paid. Under a document that states a limit of
-    /// tokens no lease bears that number, and a lease of the document's
-    /// own goes on with the others ([`Self::told_apart`]), where its word
-    /// is told with the limits' part.
-    #[cold]
-    #[inline(never)]
-    fn told_older(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
-        if held.lease.generation == document.tells_own() {
-            return self.told_own(document, held, said);
-        }
-        self.told_elsewhere(document, held, said);
-    }
-
-    /// One word of a lease another document than `document` issued
-    /// ([`Self::told_older`]).
+    /// A lease of the document's own is told in line, under a document
+    /// that holds requests too. Under a document that states a limit of
+    /// tokens no lease bears the number told in line, and a lease of the
+    /// document's own comes here with every word ([`Self::told_apart`]),
+    /// where it is told with the limits' part.
     ///
     /// A lease of a later document than `document` is told by the
     /// document in force, read anew. A thread may keep a document for one
@@ -1213,7 +1395,7 @@ impl InProcess {
     /// and a booking its request keeps ends by it.
     #[cold]
     #[inline(never)]
-    fn told_elsewhere(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+    fn told_older(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         if held.lease.generation > document.spec.generation() {
             return self.told_apart(&self.document.load_full(), held, said);
         }
@@ -1221,7 +1403,7 @@ impl InProcess {
     }
 
     /// One word of a lease told by `document` out of line
-    /// ([`Self::told_elsewhere`]). The stages that stood by an earlier
+    /// ([`Self::told_older`]). The stages that stood by an earlier
     /// lease's generation hear its word ([`InForce::stood_at`]). A lease
     /// of the document's own comes here where the document was read
     /// anew ([`Self::told_own`]), and with every word under a document
@@ -1262,13 +1444,15 @@ impl InProcess {
         }
     }
 
-    /// One word that `document` takes, of a lease of its own, told with
-    /// the ends of its request's booking ([`Holding`]). Out of line, and
-    /// one body for its callers ([`Self::told_own`]).
+    /// One word that `document` takes, of a lease of its own, told to the
+    /// engine itself as in line, with the ends of its request's booking
+    /// ([`Issuing::BOOKS`]). Out of line, and one body for its callers
+    /// ([`Self::told_own`]). The engine is named here by this road's own
+    /// type ([`Apart`]): the telling in line keeps its one caller.
     #[inline(never)]
     fn told_held(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         let sends = document.spec.engine();
-        self.told_of(Holding(sends), sends, held, said);
+        self.told_of(Apart(sends), sends, held, said);
     }
 
     /// [`Self::told_own`] under a document that states a limit of tokens
@@ -1510,6 +1694,41 @@ impl InProcess {
         document::holds_of(self.words.load(Ordering::Acquire))
     }
 
+    /// Says that the engine's host asks a controller. The asking call says
+    /// it where an ask had no answer, and the reader of a controller's
+    /// pushed specs says it at its start
+    /// ([`apply_pushes`](crate::service::client::apply_pushes)). Such a
+    /// host hears no load report: its controller alone hears them. So the
+    /// document in force is told ([`Self::hear_no_report`]), and each
+    /// document put in force behind the word is told ahead of its store
+    /// ([`Self::apply`]). The word is the engine's own, for its life. A
+    /// call behind the first reads one byte.
+    ///
+    /// The first saying holds the telling's lock, as an apply does. It
+    /// tells the document of the cell and then stores the word. So an
+    /// apply reads the word as it stood at the apply's start, and no
+    /// document is stored untold behind the word. The caller holds no
+    /// lock of the engine's.
+    #[cfg(feature = "follower")]
+    pub(crate) fn asks_a_controller(&self) {
+        if self.asks.load(Ordering::Acquire) {
+            return;
+        }
+        let _held = self.telling.lock();
+        Self::hear_no_report(self.document.load().spec.engine());
+        self.asks.store(true, Ordering::Release);
+    }
+
+    /// Tells `engine`, a document's, that its host hears no load report
+    /// ([`Admitted::hear_no_report`](crate::engine::framework::admission::Admitted::hear_no_report)):
+    /// a load limit of it that reads a report counts nothing here. A
+    /// document that turns no admission on holds nothing to tell.
+    fn hear_no_report(engine: &Engine) {
+        if let Some(admitted) = engine.admitted() {
+            admitted.hear_no_report();
+        }
+    }
+
     /// The profile a request names in the header its host names: the bytes
     /// of that header's value, whole, as its client wrote them, and no
     /// bytes where the request states none. `header` is the host's own
@@ -1603,6 +1822,7 @@ impl InProcess {
             // A pool starts its turns at a drawn worker, so a fleet whose
             // membership keeps changing does not lean on its first one.
             rotation: OwnWord(AtomicU64::new(mixed(epoch) >> 32)),
+            ruled_draws: OwnWord(AtomicU64::new(0)),
             records: OnceLock::new(),
             ahead: OnceLock::new(),
             wires: OnceLock::new(),
@@ -2159,6 +2379,35 @@ impl InProcess {
     ) -> Result<R, DecisionRefused> {
         match catch_unwind(AssertUnwindSafe(decide)) {
             Ok(decided) => decided,
+            Err(payload) => {
+                release(payload);
+                self.held.decisions.fetch_add(1, Ordering::Relaxed);
+                Err(DecisionRefused::Faulted)
+            }
+        }
+    }
+
+    /// A draw that asks a host's rule, under the engine's catch
+    /// ([`Self::caught`]): `asking` is set while the rule is asked. A panic
+    /// raised then is the rule's own, so it is raised again here with its
+    /// payload. It passes to the caller and counts no fault of the engine,
+    /// as a rule's panic inside a decision does ([`Made::asks`]). Any
+    /// other panic costs its request alone and is counted, as under that
+    /// catch.
+    ///
+    /// The rule is so asked under no catch of its own: a draw pays two
+    /// writes of the flag for each worker it asks the rule of.
+    ///
+    /// Built into its caller, as that catch is.
+    #[inline(always)]
+    fn caught_asking<R>(
+        &self,
+        asking: &Cell<bool>,
+        decide: impl FnOnce() -> Result<R, DecisionRefused>,
+    ) -> Result<R, DecisionRefused> {
+        match catch_unwind(AssertUnwindSafe(decide)) {
+            Ok(decided) => decided,
+            Err(payload) if asking.get() => resume_unwind(payload),
             Err(payload) => {
                 release(payload);
                 self.held.decisions.fetch_add(1, Ordering::Relaxed);
@@ -3042,6 +3291,48 @@ impl Loaded<'_, '_> {
         self.first_decided(records, workers, live, facts)
     }
 
+    /// [`Self::place_drawn`] for a plain request that states a rule of
+    /// its route (`takes`, the rule as its caller asks it): the first
+    /// target of the profile's draw of two, made among the workers the
+    /// rule takes
+    /// ([`records::pick_drawn_ruled`](super::records::pick_drawn_ruled)).
+    /// The rule is asked of the workers the draws land on and of no
+    /// other: of two, where it takes both and every test keeps both.
+    ///
+    /// `None` where that draw is not asked of the list or holds no two
+    /// rows: a list under sixteen workers, where a refused row ends a
+    /// draw; a list that holds an engine's ranks; and a draw whose bound
+    /// of refused rows ran out, as under a rule that takes few workers.
+    /// The call then asks the rule of the list and decides among the
+    /// workers it takes, as it does for every other request so held.
+    ///
+    /// The draw is asked whether the list stands or not. From sixteen
+    /// rows on a draw is made again behind a row a test refuses, so a
+    /// worker that is not ready is drawn past, as one the rule refuses
+    /// is.
+    pub(super) fn place_drawn_ruled(
+        self,
+        members: &PoolMembers,
+        profile: AloneProfile,
+        facts: &mut super::view::RequestFacts<'_>,
+        now: Instant,
+        takes: &impl Fn(&dyn Worker) -> bool,
+    ) -> Option<super::decision::Target> {
+        let spec = &self.document.spec;
+        let engine = spec.engine();
+        let records = members.records(spec, &self.clock);
+        if records.len() < super::framework::DRAW_FROM || records.has_ranks() {
+            return None;
+        }
+        let kept = self.document.reads_loads.then(|| self.loads.newest());
+        let loads = kept.as_ref().and_then(|newest| newest.as_ref());
+        let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
+            .turning(&members.rotation.0);
+        facts.now_micros = live.now_micros();
+        let workers = members.workers();
+        super::records::pick_drawn_ruled(engine, records, profile, workers, &live, facts, takes)
+    }
+
     /// The first target of the whole decision of `facts` over `records`,
     /// the records of `workers`, read as `live` says
     /// ([`records::decide`](super::records::decide)): what the decision
@@ -3104,6 +3395,10 @@ impl Loaded<'_, '_> {
     /// place). Under a document that takes a word on a lease and keeps no
     /// sample, that pick is answered as a pick of no limit is there: its
     /// place, or the pick noted with its lease ([`single::noted`]).
+    ///
+    /// A pick noted for a request the engine's own call states keeps the
+    /// answer of its one read of its worker ([`Made::pick_read`]): the
+    /// call's walk reads that worker no second time.
     ///
     /// A single request that call made holds no lease
     /// ([`single::unleased`]) under a document where a count of sends is
@@ -3309,6 +3604,12 @@ impl Loaded<'_, '_> {
             // plain request's text is passed over, for its characters.
             let text = (maker.prompt_chars(), maker.prompt_bytes());
             if single::noted(self, pick, members, plain, text, now, whole) {
+                // The pick read its worker eligible. The walk of the call
+                // that states the request takes that answer, and reads the
+                // worker no second time.
+                if let Some(made) = late {
+                    made.pick_read(pick.place);
+                }
                 sample::noted(self, maker, now, whole.as_ref());
                 return Ok(None);
             }
@@ -3601,13 +3902,14 @@ impl DecisionEngine for InProcess {
         // outlived a stage that stood. Its dispatch is counted by every
         // count of sends in force: a send is a fact of its worker,
         // whatever document decided it.
-        // A document that holds requests tells no lease in line: each
-        // word of one goes by the same door, where the ends of a booking
-        // are told ([`InForce::tells_in_line`]). So does a document that
-        // states a limit of tokens: a lease's end is trued up behind
-        // that door.
+        // A document that states a limit of tokens tells no lease in
+        // line: each word of one goes by the door out of line, where a
+        // lease's end is trued up ([`InForce::tells_own`]). A document
+        // that holds requests tells its leases here, as any other does:
+        // the engine itself hears where a booking ends
+        // ([`Issuing::BOOKS`]).
         let document = self.in_force();
-        if held.lease.generation != document.tells_in_line() {
+        if held.lease.generation != document.tells_own() {
             self.told_older(&document, held, said);
         } else if match held.lease.side {
             Side::Single => document.takes(kind),

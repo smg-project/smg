@@ -987,14 +987,13 @@ fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
         labelled.bindings[at].matcher.labels = vec!["tier=gold".to_owned()];
         turned.push((format!("a label on binding {at}"), labelled));
         let load_limit = serde_json::json!({
-            "enabled": true,
-            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
-            "queue_timeout_ms": 1000,
-            "queue_size": 8,
-            "retry_after_s": { "min": 1, "max": 2 },
+            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }],
+            "scheduler": {
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            },
         });
         let limit = serde_json::json!({
-            "enabled": true,
             "rate_limits": [{ "by": "admission", "requests_per_minute": 3 }],
         });
         for (what, written) in [

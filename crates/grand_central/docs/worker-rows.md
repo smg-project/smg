@@ -83,6 +83,27 @@ A host's registration and removal steps write rows at a membership door, `worker
 - A patch of a row's labels moves neither word.
   The row keeps both under a label that says others, until the worker's next registration.
 
+- It reads an encoder's and a prefill's end of the encode handoff of the worker's own parts.
+  The standing row has no word in it, and a worker of another role keeps the standing row's end.
+
+- The runtime states the form, by the worker crate's table (`smg_worker::pd::encode::encode_handoff`).
+  Three labels state a role on a connector, by that crate's rule (`ec_role`): `supports_ec_transfer`, `ec_role` and `ec_connector`.
+
+- Under a prepared input the worker's capability states its contract (`prepared_contract`).
+  The end takes an item's references where the worker processes them and its form is a push or a prepared input.
+
+- A registration by the `RegisterWorker` call states its end itself (`WorkerSpec.encode`).
+  A block it states is the row's, whole, and an empty one states no end.
+
+- A new row whose registration states no block is read as a found encoder or prefill is, by the registration's own runtime and labels.
+  A registration that states none over a standing row keeps the row's end, whatever its runtime and labels say.
+
+- Such a new row states no contract: a registration carries no prepared-input capability.
+  So under a prepared input it has no end until a registration states the block.
+
+- A patch of a row's labels moves no part of the end.
+  The row keeps it under labels that say another, until the worker's next registration.
+
 - The steps of [Running worker jobs over a local store](#running-worker-jobs-over-a-local-store) call the door.
   A controller built with the `discovery` feature runs them for the workers its discovery finds.
 
@@ -282,6 +303,9 @@ A job's earlier steps have refusals of their own.
 
 - So are a found worker's two words on media by reference.
   A standing rank fails the later attempt where its row's words are not the worker's own, and an `Upsert` job lays the ranks then.
+
+- So is a found encoder's or prefill's end of the encode handoff.
+  A standing rank fails the later attempt where its row's end is not the worker's own, and an `Upsert` job lays the ranks then.
 
 - An `Upsert` write takes away the engine's standing rows that the job's workers do not state.
   Another maker's row among them refuses the write, and nothing is written.

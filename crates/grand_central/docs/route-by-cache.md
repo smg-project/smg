@@ -82,8 +82,8 @@ Under `merged` and a `tree` index, a request that is not one side of a [prefill-
 
 Cache events are blocks of tokens, so a request that has only its text is never matched against them.
 Under this preset an SMG gateway keeps two such trees, one of token ids and one of text.
-A standalone service keeps one tree for both kinds of request, and the stage reads it only while the index holds no block.
-While the index holds a block, a request with only its text has no holder at such a service.
+A standalone service keeps one tree for both kinds of request.
+The stage reads it for a request with token ids only while the index holds no block, and for a request with only its text whatever the index holds.
 [The `index` block](#the-index-block) bounds those trees.
 
 The exception is a profile with a [plugin](policy-spec.md#plugins)'s stage: it reads no such tree, and for the last two rows it reads the record of sent prefixes.

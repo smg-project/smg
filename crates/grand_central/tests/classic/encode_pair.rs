@@ -65,6 +65,13 @@
 //! prefill's form as it reads an encoder's, from the runtime, so a prefill
 //! here states the form its runtime's encoders state in the row.
 //!
+//! Each recorded form holds one thing more ([`found_forms`]): the form the
+//! crate's own reading states of an encoder a controller finds ([`facts`]).
+//! The encoder is built as a worker object of the runtime its row records,
+//! and the reading states the recorded form of it. A row's runtime is read
+//! there as its sheet spells it, so this holds a recorded sheet and not the
+//! inline rows, whose runtimes are tokens.
+//!
 //! The recorder writes three forms, and a row states what this crate's
 //! encode rule reads of each: a role on a connector under a push, nothing
 //! under a rendezvous, and under a prepared input the contract of an
@@ -103,11 +110,12 @@ use smg_grand_central::{
     policies::consistent_hashing::LentRing,
     store::{EncodeHandoff, EncodeOffer},
     tracking::{Outcome as Ended, Side as Sent, TransportClass},
+    worker_host::facts,
 };
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     model_card::ModelCard,
-    worker::{HealthCheckConfig, WorkerStatus, WorkerType},
+    worker::{HealthCheckConfig, RuntimeType, WorkerStatus, WorkerType},
 };
 
 /// The model every worker of a row serves.
@@ -355,6 +363,26 @@ fn offers(row: &Row) -> Result<(Vec<EncodeOffer>, Vec<EncodeOffer>), String> {
     Ok((encoders, prefills))
 }
 
+/// The recorded forms of a row that the crate's own reading of a found
+/// encoder does not state. Each encoder whose row records a form, of a
+/// runtime the worker crate knows by its name, is built as an encoder of
+/// that runtime, with no label: a form is its runtime's alone.
+fn found_forms(row: &Row) -> Vec<String> {
+    let encoders = row.encoders.iter().enumerate();
+    let unstated = encoders.filter_map(|(at, encoder)| {
+        let recorded = handoff(Some(encoder.handoff?));
+        let runtime = encoder.runtime.parse::<RuntimeType>().ok()?;
+        let built = <BasicWorkerBuilder>::new(address("encoders", at))
+            .worker_type(WorkerType::Encode)
+            .runtime_type(runtime)
+            .build();
+        let stated = facts(&built, None).encode.handoff;
+        let differs = stated != recorded;
+        differs.then(|| format!("encoder {at}: found, it states {stated:?} for {recorded:?}"))
+    });
+    unstated.collect()
+}
+
 /// What of the encode rule's part of one row does not replay, request by
 /// request. A row with no offers in this crate's shape ([`offers`]) is not
 /// replayed: the one line says why.
@@ -373,7 +401,7 @@ fn replay(row: &Row) -> Vec<String> {
             .zip(&of_prefills)
             .map(|(worker, offer)| EncodeMember::of(&worker.runtime, offer)),
     );
-    let mut found = Vec::new();
+    let mut found = found_forms(row);
     if row.requests.len() != row.outcome.sequence.len() {
         found.push(format!(
             "{} requests and {} answers",

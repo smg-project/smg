@@ -435,7 +435,7 @@ impl RouterConfig {
     /// issued id would come back under `x-request-id`
     /// (`issued_ids_return`). Under a controller's address the first holds
     /// no cap against this gateway's bound on requests in flight: a pushed
-    /// spec's `queue_size` caps the whole fleet's held requests. A judge
+    /// spec's cap (`scheduler.size`) is the whole fleet's. A judge
     /// that `own` brought stays and is asked first, and the gateway's
     /// behind it ([`StageRegistry::judged_also_by`]). Answers of a caller
     /// that `own` brought do not stay: the gateway's replace them, and a
@@ -450,8 +450,8 @@ impl RouterConfig {
     pub fn stage_table(&self, own: Option<StageRegistry>) -> StageRegistry {
         let trusted = self.tenant_resolution.trust_tenant_header;
         let scheduler = self.priority_scheduler_enabled.then_some(BESIDE_SCHEDULER);
-        // A controller's `queue_size` caps its whole fleet's held requests:
-        // this gateway's own bound judges no cap under an address.
+        // A controller's cap (`scheduler.size`) is its whole fleet's: this
+        // gateway's own bound judges no cap under an address.
         let in_flight = if self.grand_central_address.is_some() {
             None
         } else {
@@ -548,38 +548,47 @@ impl RouterConfig {
     /// is on (`max_concurrent_requests`) and the gateway follows no
     /// controller.
     ///
-    /// - Any such admission where the gateway keeps no hold, at its `mode`.
-    ///   Beside the priority scheduler a request is held for its class
-    ///   already, and it waits for its class in one hold alone.
+    /// - Any such admission where the gateway keeps no hold, at its
+    ///   scheduler's `mode`. Beside the priority scheduler a request is
+    ///   held for its class already, and it waits for its class in one
+    ///   hold alone.
     /// - The admission at which the caps of such admissions reach the
-    ///   bound on requests in flight, at its `queue_size`. A held request
-    ///   keeps its place in flight, so full holds would leave no place to
-    ///   the requests that end a wait. A cap the document leaves out
-    ///   counts as none: its own check refuses that admission, behind the
-    ///   judge.
+    ///   bound on requests in flight, at its scheduler's `size`. A held
+    ///   request keeps its place in flight, so full holds would leave no
+    ///   place to the requests that end a wait. A cap the document leaves
+    ///   out is the sum of its queues' sizes: the refusal then says
+    ///   `unset`, and that sum.
+    ///
+    /// An admission that no binding names is off, and is never counted.
     fn holds_fit(
         document: &PolicySpec,
         no_hold: Option<&'static str>,
         in_flight: Option<usize>,
     ) -> Result<(), SpecError> {
         let refused = |name: &str, field: &str, value: String, reason| SpecError::BadField {
-            path: format!("admissions.{name}.{field}"),
+            path: format!("admissions.{name}.scheduler.{field}"),
             value,
             reason,
         };
         let mut held = 0_usize;
         for (name, admission) in &document.admissions {
-            if !admission.holds() {
+            let on = admission.holds() && document.names_admission(name);
+            let Some(scheduler) = admission.scheduler.as_ref().filter(|_| on) else {
                 continue;
-            }
+            };
             if let Some(reason) = no_hold {
                 return Err(refused(name, "mode", "enforce".to_owned(), reason));
             }
-            let cap = admission.queue_size.unwrap_or_default();
-            held += usize::from(cap);
+            let cap = scheduler.cap();
+            held = held.saturating_add(usize::try_from(cap).unwrap_or(usize::MAX));
             if in_flight.is_some_and(|bound| held >= bound) {
-                let cap = cap.to_string();
-                return Err(refused(name, "queue_size", cap, HOLDS_REACH_IN_FLIGHT));
+                // A cap the document leaves out is no word of its file: the
+                // value says so, and where the number comes from.
+                let cap = match scheduler.size {
+                    Some(size) => size.to_string(),
+                    None => format!("unset (its queues' sizes sum to {cap})"),
+                };
+                return Err(refused(name, "size", cap, HOLDS_REACH_IN_FLIGHT));
             }
         }
         Ok(())
@@ -587,8 +596,8 @@ impl RouterConfig {
 
     /// The most requests this gateway holds on a ticket at one time under
     /// a controller's address: what its routes count a held request
-    /// against at its first wait. There `queue_size` is the fleet's and the
-    /// judge holds no cap against this gateway's bound
+    /// against at its first wait. There the spec's cap is the fleet's and
+    /// the judge holds no cap against this gateway's bound
     /// ([`Self::stage_table`]), so the gateway keeps the bound by its own
     /// count: one fewer than the bound on requests in flight, and none
     /// beside the priority scheduler, which holds a request for its class

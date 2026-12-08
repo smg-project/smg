@@ -2,6 +2,10 @@
 //! order for the band's next ticket, books the part of each one it is
 //! given, and tells the order what became of it. An order that gives its
 //! band's every turn goes ahead of the band's earliest ticket.
+//!
+//! Each filing of the cases takes one look at its own part
+//! ([`File::fits_behind`]). A case that counts the looks of a turn sets the
+//! count to nothing behind its filings.
 
 use super::*;
 use crate::engine::{
@@ -58,8 +62,9 @@ impl Chooses for Latest {
 
 /// A document whose one room has no free place and holds 64 tickets. Its
 /// one entry names the cases' band, ages at half a second, and says
-/// `best-fit`: a word whose order gives every turn, and that no build
-/// answers for yet.
+/// `best-fit`: a word whose order gives every turn. Where that order
+/// would choose, the cases blind the room's looks, so that it finds no
+/// ticket to give and their own order chooses alone.
 fn every_turn() -> Spec {
     let entry = BandTerms {
         bands: (BAND, BAND),
@@ -89,14 +94,18 @@ fn three(tickets: &Tickets, spec: &Spec, now: Instant) -> [u64; 3] {
 /// What goes ahead of the turns of the cases' order, as a turn asks it
 /// ([`File::starved`]), then one pass of the cases' own order over their
 /// band where `passes` ([`File::pass`]): the two steps of a band's turn,
-/// as the file takes them under an order with a build.
-fn turn(tickets: &Tickets, room: &dyn Room, now: Instant, passes: bool) {
+/// as the file takes them under an order with a build. The first step
+/// runs the pass of the entry's own order: the room's looks are blind
+/// there, so that pass gives no turn.
+fn turn(tickets: &Tickets, room: &Pool, now: Instant, passes: bool) {
     let mut file = tickets.file.lock();
     let file = &mut *file;
     let waits = file.held.get_mut(ADMISSION).expect("tickets wait");
     let order = waits.orders.get_mut(MODEL).expect("tickets wait");
     let (filed, turned) = (&mut file.tickets, &mut file.turned);
+    room.blind.set(true);
     File::starved::<true>(filed, turned, (&mut *order, &mut waits.waiting), room, now);
+    room.blind.set(false);
     if passes {
         let asks = (BAND, now, AGE);
         File::pass::<Latest>(filed, turned, (order, &mut waits.waiting), room, asks);
@@ -167,6 +176,7 @@ fn a_starved_earliest_ticket_ends_the_pass_ahead_of_the_order() {
 
     spec.pool().free.set(1);
     spec.pool().largest.set(PART.tokens);
+    spec.pool().looks.set(0);
     HEARD.take();
     turn(&tickets, spec.pool(), now + AGE, true);
     assert_eq!(stands(&tickets, small), None, "it fits, and waits");
@@ -179,16 +189,18 @@ fn a_starved_earliest_ticket_ends_the_pass_ahead_of_the_order() {
 /// where it fits: a turn's own loop tries that ticket once, behind the
 /// band's pass. Here the next booking is lost, and nothing goes: a try
 /// ahead of the pass would have taken that loss, and left the room to the
-/// turn's loop. The word of the cases' entry has no build, so its pass
-/// gives no turn: at the next turn the earliest ticket goes by arrival,
-/// and no look was taken at any.
+/// turn's loop. The room's looks are blind, so the pass of the entry's
+/// order gives no turn: at the next turn the earliest ticket goes by
+/// arrival, and no look was counted at any.
 #[test]
 fn behind_the_pass_a_turn_tries_the_earliest_ticket_by_arrival() {
     let spec = every_turn();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let [first, second, last] = three(&tickets, &spec, now);
 
+    spec.pool().looks.set(0);
     spec.pool().free.set(1);
+    spec.pool().blind.set(true);
     spec.pool().loses.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(spec.pool().loses.get(), 0, "one try, behind the pass");

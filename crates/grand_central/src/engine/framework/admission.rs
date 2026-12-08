@@ -126,7 +126,7 @@
 //!   limit's flag behind its read ([`LoadLimits::latched`]). It stores a
 //!   load limit's flag by an exchange from the value it read, and behind
 //!   its open it reads the flags once more and closes the latch where one
-//!   is set. Under entries of `bands` that reserve a share, a load limit
+//!   is set. Under queues that reserve a share, a load limit
 //!   crosses and clears for each level of bands by that level's own
 //!   ceiling: its flag and the latch keep one bit a level, and each bit is
 //!   marked, stored and opened so.
@@ -306,7 +306,7 @@
 use std::{
     sync::{
         atomic::{
-            AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
+            AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
         Arc, Weak,
@@ -352,7 +352,7 @@ const CROSSED: u32 = 1;
 /// it goes to the file of tickets, and passes no ticket there. It stands
 /// over the bits of the levels.
 const WAITS: u32 = 1 << BandEntries::LEVELS;
-/// The bit of a model's latch that says an entry of the admission's `bands`
+/// The bit of a model's latch that says a queue of the admission's scheduler
 /// reserves room. It stands as long as the load limits do, over [`WAITS`]:
 /// the latch of such an admission is never zero, so its request reads its
 /// band's level behind the one word every request reads first
@@ -648,6 +648,13 @@ impl LoadLimitRule {
         (capacity > 0.0).then_some((used, self.bound * capacity, sends))
     }
 
+    /// Whether the load limit counts a worker by its report alone
+    /// ([`Self::part`]): its sum names a field of a load report or a
+    /// signal, or its capacity is a signal's.
+    fn reads_report(&self) -> bool {
+        self.loads || !self.signals.is_empty() || self.capacity.is_some()
+    }
+
     /// What `part` adds to the load limit's use.
     fn asked(&self, part: Part) -> f64 {
         self.terms.sent_requests + f64::from(part.tokens) * self.terms.sent_tokens
@@ -779,16 +786,16 @@ pub(crate) enum Judged {
     WouldHold,
     /// Under `enforce`: it took a ticket.
     Held,
-    /// Under `enforce`: the admission held its `queue_size` tickets, and
-    /// the request was shed. A request of a host that holds none is
+    /// Under `enforce`: the admission held as many tickets as its scheduler's
+    /// cap, and the request was shed. A request of a host that holds none is
     /// counted here too, where it would have been held.
     Full,
     /// Under `enforce`: the step was closed, and the request was shed.
     Closed,
-    /// Under `enforce`: the entry of the request's band held its own
-    /// `queue_size` tickets while the admission's hold had room, and the
+    /// Under `enforce`: the queue of the request's band held its own
+    /// `size` of tickets while the admission's hold had room, and the
     /// request was shed. Where both stand at their caps the request is
-    /// counted as [`Self::Full`]: a larger cap of the entry's would not
+    /// counted as [`Self::Full`]: a larger size of the queue's would not
     /// have held it. The last, so that each earlier answer keeps its cell.
     BandFull,
 }
@@ -819,7 +826,7 @@ pub(crate) enum TicketEnd {
     /// Its turn came, and no ask took it up within the turn's bound.
     Abandoned,
     /// The ask that followed its turn took the turn up, and the turn came
-    /// to it starved: past the age its entry of `bands` states
+    /// to it starved: past the age its queue states
     /// (`starvation_threshold_ms`), whether or not another ticket waited
     /// ahead of it. It stands in the place of [`Self::Turn`] for such a
     /// ticket.
@@ -954,6 +961,11 @@ pub(crate) struct LoadLimits {
     /// it ([`LoadLimits::number`]).
     number: u64,
     counts: Arc<Counts>,
+    /// Whether the host of these load limits hears no load report: it asks
+    /// a controller, which alone hears them ([`Admitted::hear_no_report`]).
+    /// A load limit that reads a report counts nothing there
+    /// ([`Self::counts_nothing`]).
+    hears_no_report: AtomicBool,
 }
 
 impl LoadLimits {
@@ -1000,6 +1012,7 @@ impl LoadLimits {
             name: name.into(),
             number: MADE.fetch_add(1, Relaxed) + 1,
             counts: Arc::clone(counts),
+            hears_no_report: AtomicBool::new(false),
         }
     }
 
@@ -1073,15 +1086,27 @@ impl LoadLimits {
     }
 
     /// Whether a load limit of these counts a worker by its report alone
-    /// ([`LoadLimitRule::part`]): its sum names a field of a load report
-    /// or a signal, or its capacity is a signal's. A host that hears no
-    /// load report counts no worker on such a load limit, which stands
-    /// crossed there for as long as its spec stands.
+    /// ([`LoadLimitRule::reads_report`]). A host that hears no load report
+    /// counts no worker on such a load limit, which stands crossed there
+    /// for as long as its spec stands.
     pub(crate) fn reads_reports(&self) -> bool {
-        let reports = |rule: &LoadLimitRule| {
-            rule.loads || !rule.signals.is_empty() || rule.capacity.is_some()
-        };
-        self.rules.iter().any(reports)
+        self.rules.iter().any(LoadLimitRule::reads_report)
+    }
+
+    /// Whether the host of these load limits hears no load report
+    /// ([`Admitted::hear_no_report`]): it asks a controller. A request
+    /// that states no ticket is then held under no load limit that reads a
+    /// report, whichever call brings it (`hold::step`).
+    pub(crate) fn hears_no_report(&self) -> bool {
+        self.hears_no_report.load(Relaxed)
+    }
+
+    /// Whether `rule` counts nothing in this host: it reads a report, and
+    /// the host hears none. Such a load limit is told nowhere. No turn of
+    /// it is said ([`Self::edges`]), and no series shows it
+    /// ([`Admitted::uses_told`]).
+    fn counts_nothing(&self, rule: &LoadLimitRule) -> bool {
+        rule.reads_report() && self.hears_no_report()
     }
 
     /// Counts `judged` for a request of the band `priority`: the answer
@@ -1624,6 +1649,13 @@ pub(crate) struct Admitted {
     /// number before placed its request ahead of the entry. A worker that
     /// leaves the set moves no number.
     listed_born: AtomicU64,
+    /// Whether an admission keeps a booking ([`Hold::keeps`]): said once,
+    /// where the admission is turned on ([`Self::holds`]).
+    keeps: bool,
+    /// Whether the engine's host hears no load report: it asks a controller
+    /// ([`Self::hear_no_report`]). The load limits made behind the word
+    /// bear it from their making ([`Self::load_limits`]).
+    hears_no_report: AtomicBool,
 }
 
 impl Admitted {
@@ -1645,6 +1677,8 @@ impl Admitted {
             sized: false,
             listed: ArcSwap::default(),
             listed_born: AtomicU64::new(0),
+            keeps: false,
+            hears_no_report: AtomicBool::new(false),
         }
     }
 
@@ -1928,6 +1962,7 @@ impl Admitted {
             }
         }
         self.sized |= rules.iter().any(|rule| rule.left.is_some());
+        self.keeps |= hold.keeps();
         self.admissions.push(Admission {
             name: name.into(),
             bands,
@@ -1977,9 +2012,9 @@ impl Admitted {
         (loads, sizes || limits.any(Limit::counts_tokens))
     }
 
-    /// The longest wait of `admission` (`queue_timeout_ms`), where it holds
+    /// The longest wait of `admission` (a queue's `timeout_ms`), where it holds
     /// requests of the band `priority` under `enforce`: the word of the
-    /// band's entry of `bands`, or the admission's own for a band that no
+    /// band's entry, or the hold's own for a band that no
     /// entry names. `None` for any other band or mode, and for a place that
     /// holds no admission. Read off the document's own table: no load limit
     /// is made for it, and no lock taken ([`Self::load_limits`]).
@@ -2016,6 +2051,21 @@ impl Admitted {
         }
     }
 
+    /// The engine's host hears no load report: it asks a controller, and a
+    /// controller alone hears them. A load limit that reads a report then
+    /// counts no worker for as long as its spec stands, so it counts
+    /// nothing here. No series shows it ([`Self::uses_told`]), no turn of
+    /// it is said ([`LoadLimits::edges`]), and it holds no request that
+    /// states no ticket (`hold::step`). The load limits made so far are
+    /// told, and those made later bear the word ([`Self::load_limits`]). A
+    /// second call changes nothing.
+    pub(crate) fn hear_no_report(&self) {
+        self.hears_no_report.store(true, Relaxed);
+        for known in &self.kept.lock().known {
+            known.load_limits.hears_no_report.store(true, Relaxed);
+        }
+    }
+
     /// The load limits of `admission` for `model`, made at the model's first
     /// ask: an admission keeps its load limits' sums for each model.
     pub(crate) fn load_limits(&self, admission: usize, model: &str) -> Option<Arc<LoadLimits>> {
@@ -2028,6 +2078,12 @@ impl Admitted {
         let counts = of.counts.load_full();
         let load_limits = LoadLimits::new(&of.name, of.bands, &of.rules, of.hold, &counts);
         let load_limits = Arc::new(load_limits);
+        // Under a host that hears no load report they bear the word from
+        // their making: their first restate says no turn of a load limit
+        // that reads one.
+        if self.hears_no_report.load(Relaxed) {
+            load_limits.hears_no_report.store(true, Relaxed);
+        }
         kept.known.push(Known {
             admission,
             model: model.into(),
@@ -2363,23 +2419,51 @@ impl Admitted {
     /// removed or replaced leaves them, and a snapshot keeps its own ids
     /// alone, as a count of sends forgets such a worker's ranks. A worker
     /// that registers under an id that left is listed again where a pool
-    /// takes it of its next list. Under the restates' lock, as every write
-    /// of the set is. The set's number stands: a worker that leaves turns
+    /// takes it of its next list. Each write of the set is under the
+    /// restates' lock. The set's number stands: a worker that leaves turns
     /// no list's kept no into a yes.
+    ///
+    /// A change that can take no id from the set returns ahead of the
+    /// lock: every other kind of change, a removed or replaced id that no
+    /// pool took (one lookup in the set as it stands) and a snapshot over
+    /// an empty set. A pool that takes such an id behind the lookup lists
+    /// it as it would behind the whole change. A snapshot is tested
+    /// against a sorted copy of its ids: rare, so a sorted copy is cheaper
+    /// than a scan of the snapshot for each listed worker.
     fn unlisted(&self, change: &crate::tracking::Membership<'_>) {
         use crate::tracking::Membership;
-        let stays = |id: &WorkerId| match change {
-            Membership::Removed(gone) | Membership::Replaced { old: gone, .. } => id != gone,
-            Membership::Snapshot(ids) => ids.contains(id),
-            _ => true,
-        };
-        let _kept = self.kept.lock();
-        let listed = self.listed.load_full();
-        if listed.iter().all(stays) {
-            return;
+        match change {
+            Membership::Removed(gone) | Membership::Replaced { old: gone, .. } => {
+                if !self.listed.load().contains(gone) {
+                    return;
+                }
+                let _kept = self.kept.lock();
+                let listed = self.listed.load_full();
+                if listed.contains(gone) {
+                    let mut left = FxHashSet::clone(&listed);
+                    left.remove(gone);
+                    self.listed.store(Arc::new(left));
+                }
+            }
+            Membership::Snapshot(ids) => {
+                if self.listed.load().is_empty() {
+                    return;
+                }
+                let mut sorted: Vec<u64> = ids.iter().map(|id| id.0).collect();
+                sorted.sort_unstable();
+                let stays = |id: &WorkerId| sorted.binary_search(&id.0).is_ok();
+                let _kept = self.kept.lock();
+                let listed = self.listed.load_full();
+                if !listed.iter().all(stays) {
+                    let left: FxHashSet<WorkerId> = listed.iter().copied().filter(stays).collect();
+                    self.listed.store(Arc::new(left));
+                }
+            }
+            Membership::Added(_)
+            | Membership::Relabelled(_)
+            | Membership::Resized(_)
+            | Membership::Left { .. } => {}
         }
-        let left: FxHashSet<WorkerId> = listed.iter().copied().filter(stays).collect();
-        self.listed.store(Arc::new(left));
     }
 
     /// Goes on from the counts of `standing`, the engine this one takes
@@ -2500,8 +2584,8 @@ impl Admitted {
             for ((band, counts), held) in bands.zip(&kept.judged).zip(holds) {
                 // An admission under `count-only` gives two answers, and one
                 // that holds requests the others. The answer of an entry's
-                // own cap is told where the admission lists an entry: a
-                // document without `bands` reads no row of it.
+                // own cap is told where the admission's hold keeps an entry: a
+                // document whose queues give none reads no row of it.
                 let hold = &admission.hold;
                 let told = |result: &AdmissionResult| match result {
                     AdmissionResult::Passed => true,
@@ -2570,7 +2654,8 @@ impl Admitted {
     }
 
     /// Tells `each` every load limit of each model that was asked: its use, its
-    /// ceiling and the workers it counts.
+    /// ceiling and the workers it counts. A load limit that counts nothing
+    /// in this host is told to nobody ([`LoadLimits::counts_nothing`]).
     pub(crate) fn uses(&self, mut each: impl FnMut(AdmissionLoadLimitUse<'_>)) {
         self.uses_told(|load_limit, _| each(load_limit));
     }
@@ -2587,6 +2672,11 @@ impl Admitted {
             };
             let load_limits = &known.load_limits;
             for (load_limit, (rule, sums)) in load_limits.limits().enumerate() {
+                // A load limit that counts nothing in this host is told to
+                // nobody: the next one keeps its own place's number.
+                if load_limits.counts_nothing(rule) {
+                    continue;
+                }
                 let (used, ceiling) = load_limits.used(rule, sums);
                 let workers = sums.workers.load(Relaxed);
                 let idle = workers == 0
@@ -2725,7 +2815,7 @@ impl Engine {
 pub(crate) struct TicketCounts<'a> {
     /// The admission's name in its document.
     pub(crate) admission: &'a str,
-    /// Whether an entry of the admission's `bands` ages
+    /// Whether a queue of the admission's scheduler ages
     /// ([`BandEntries::ages`]): its tickets may end as
     /// [`TicketEnd::Aged`]. An admission whose document states no such
     /// word shows that end only where its name counted one.
@@ -2761,17 +2851,17 @@ pub enum AdmissionResult {
     WouldHold,
     /// Under `enforce`: the request took a ticket.
     Held,
-    /// Under `enforce`: the admission held its `queue_size` tickets, and
-    /// the request was shed under `admission`.
+    /// Under `enforce`: the admission held as many tickets as its scheduler's
+    /// cap, and the request was shed under `admission`.
     Full,
     /// Under `enforce`: the step was closed, and the request was shed
     /// under `admission-closed`.
     Closed,
-    /// Under `enforce`: the entry of the request's band in `bands` held
-    /// its own `queue_size` tickets while the admission's hold had room,
+    /// Under `enforce`: the queue of the request's band held
+    /// its own `size` of tickets while the admission's hold had room,
     /// and the request was shed under `admission`. A request that finds
-    /// both at their caps is counted as [`Self::Full`]. An admission that
-    /// lists no entry tells no count of it.
+    /// both at their caps is counted as [`Self::Full`]. An admission whose
+    /// queues give no entry tells no count of it.
     BandFull,
 }
 

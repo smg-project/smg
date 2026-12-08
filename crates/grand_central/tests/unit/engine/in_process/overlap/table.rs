@@ -9,22 +9,25 @@ use super::*;
 #[test]
 fn a_lists_table_stands_for_a_second() {
     let (affinity, host, _) = hosted(true);
-    // The index holds a block, another worker's of another prompt: a host
-    // hands no index that holds none, and is then asked for its tree too.
+    // The index holds a block, another worker's of another prompt. A
+    // table's read asks the host twice: for its index, and for its token
+    // tree, which a request of text reads beside an index where the host
+    // lends no string tree. A host that hands no index while it holds no
+    // block is asked for its tree too.
     let index = host.index.as_ref().expect("the index");
     store(index, 3, &hashes_of(&prompt(9_000, 1)));
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
     let asked = prompt(1_000, 4);
-    let reads = || host.asked.load(Ordering::Relaxed);
-    assert_eq!(reads(), 0);
+    let asks = || host.asked.load(Ordering::Relaxed);
+    assert_eq!(asks(), 0);
     bed.holders(&asked, NOW);
-    assert_eq!(reads(), 1);
+    assert_eq!(asks(), 2, "one read: the index and the token tree");
     for step in 1..100 {
         bed.holders(&asked, NOW + step * (SECOND / 100) - 1);
     }
-    assert_eq!(reads(), 1);
+    assert_eq!(asks(), 2, "the table stands");
     bed.holders(&asked, NOW + SECOND);
-    assert_eq!(reads(), 2);
+    assert_eq!(asks(), 4, "a second read");
     // Blocks stored behind a read are named by the next one.
     store(index, 2, &hashes_of(&asked));
     assert!(bed.holders(&asked, NOW + SECOND + 1).is_empty());

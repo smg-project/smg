@@ -224,7 +224,7 @@ fn a_shadow_of_other_filters_is_named_rows_of_its_own_under_a_sample() {
     // A rule of the document is a stage of its own: the engine folds
     // its profile into no one test.
     let ruled = |profile: &mut ProfileSpec| {
-        let rule = r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity":8}}"#;
+        let rule = r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity_per_worker":8}}"#;
         profile
             .filter
             .push(serde_json::from_str(rule).expect("a rule"));

@@ -58,7 +58,7 @@ fn admitting(pair: bool, generation: u64, admission: &Value) -> PolicySpec {
 /// [`admitting`] under an admission that is on with no load limit: `limits`, at
 /// `share`.
 fn limiting(pair: bool, generation: u64, share: f64, limits: &Value) -> PolicySpec {
-    let admission = json!({ "enabled": true, "share": share, "rate_limits": limits });
+    let admission = json!({ "share": share, "rate_limits": limits });
     admitting(pair, generation, &admission)
 }
 
@@ -319,12 +319,12 @@ fn a_controllers_catalog_takes_limits_and_keeps_one_refusal() {
     // halves run.
     let lined = |mode: &str| {
         json!({
-            "enabled": true,
-            "mode": mode,
-            "load_limits": [{ "used": { "sent.requests": 1.0 }, "capacity": 4.0 }],
-            "queue_timeout_ms": 1000,
-            "queue_size": 8,
-            "retry_after_s": { "min": 1, "max": 2 },
+            "load_limits": [{ "used": { "sent.requests": 1.0 }, "capacity_per_worker": 4.0 }],
+            "scheduler": {
+                "mode": mode,
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            },
             "rate_limits": limits
         })
     };
@@ -364,7 +364,7 @@ fn counting(stock: &PolicySpec) -> PolicySpec {
     let mut written = serde_json::to_value(stock).expect("the document serializes");
     written["generation"] = json!(1);
     let limit = json!({ "by": "admission", "tokens_per_minute": 10 });
-    written["admissions"] = json!({ "batch": { "enabled": true, "rate_limits": [limit] } });
+    written["admissions"] = json!({ "batch": { "rate_limits": [limit] } });
     written["bindings"][0]["admission"] = json!("batch");
     serde_json::from_value(written).expect("a well-formed document")
 }
@@ -474,7 +474,7 @@ fn encoding(generation: u64, limits: &Value) -> PolicySpec {
             "prefills": { "filter": ["healthy"], "pick": "random" },
             "decodes": { "filter": ["healthy"], "pick": "random" }
         },
-        "admissions": { "batch": { "enabled": true, "rate_limits": limits } },
+        "admissions": { "batch": { "rate_limits": limits } },
         "bindings": [{ "plan": "epd", "profiles": sides, "admission": "batch" }]
     });
     serde_json::from_value(written).expect("a well-formed document")

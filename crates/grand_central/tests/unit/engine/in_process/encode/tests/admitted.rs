@@ -37,7 +37,7 @@ fn admitting_at(requests: u32, capacity: u32, share: f64) -> Host {
 /// admission.
 fn admitting_under(document: PolicySpec, requests: u32, capacity: u32, share: f64) -> Host {
     let sends = json!({ "sent.requests": 1 });
-    let prefills = json!({ "pool": "prefill", "used": sends, "capacity": capacity });
+    let prefills = json!({ "pool": "prefill", "used": sends, "capacity_per_worker": capacity });
     admitting_over(document, json!([prefills]), (requests, share), 2)
 }
 
@@ -48,8 +48,8 @@ fn admitting_by_its_encoders(encoders: usize) -> Host {
     let mut document = stock();
     document.view.max_report_age_ms = Some(15_000);
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
     ]);
     admitting_over(document, load_limits, (100, 1.0), encoders)
 }
@@ -72,8 +72,8 @@ fn admitting_another_model_by_its_encoders() -> Host {
     }
     document.bindings.insert(0, other);
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
     ]);
     admitting_over(document, load_limits, (100, 1.0), 2)
 }
@@ -95,12 +95,12 @@ fn admitting_over(
     encoders: usize,
 ) -> Host {
     let written = json!({
-        "enabled": true,
         "load_limits": load_limits,
         "rate_limits": [{ "by": "admission", "requests_per_minute": requests, "mode": "enforce" }],
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        },
     });
     let mut admission: Admission =
         serde_json::from_value(written).expect("a well-formed admission");
@@ -499,7 +499,8 @@ fn an_encode_request_of_a_singles_binding_counts_at_its_whole_prompt() {
         keys: &keys,
         ..EncodeItems::default()
     };
-    let load_limits = json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 6144 }]);
+    let load_limits =
+        json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 6144 }]);
     for share in [1.0, 0.5] {
         let single = PolicySpec::preset("round_robin").expect("a built-in preset");
         let host = admitting_over(single, load_limits.clone(), (100, share), 2);

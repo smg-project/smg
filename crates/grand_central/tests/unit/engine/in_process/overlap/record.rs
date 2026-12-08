@@ -29,7 +29,7 @@ fn a_naming_over_a_list_of_no_worker_asks_for_no_hashes() {
     let bed = Bed::new(affinity, preset("cache_aware"), 0);
     let empty = PromptHashes::default();
     let asked = Cell::new(0);
-    decide_hashed(
+    decide_hashed::<Never>(
         &bed.affinity,
         &bed.pool,
         &bed.spec,
@@ -46,7 +46,7 @@ fn a_naming_over_a_list_of_no_worker_asks_for_no_hashes() {
         },
         &|_, _, _| None,
         Instant::now,
-        |_| shed(),
+        |_, _| shed(),
     );
     assert_eq!(asked.get(), 0, "the prompt's hashes are not asked for");
     let standing = bed.pool.table.load();

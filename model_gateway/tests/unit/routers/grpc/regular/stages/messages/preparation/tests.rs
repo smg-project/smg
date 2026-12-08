@@ -40,15 +40,12 @@ async fn the_stage_renders_output_config_effort() {
     use openai_protocol::messages::CreateMessageRequest;
     use serde_json::{json, Value};
 
-    use crate::{
-        config::ParserChoice,
-        routers::{
-            common::snapshot::WorkerRegistry,
-            grpc::{
-                common::stages::PipelineStage,
-                context::{PreparationOutput, RequestContext},
-                regular::stages::{messages::MessagePreparationStage, testing::components_over},
-            },
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            common::stages::PipelineStage,
+            context::{PreparationOutput, RequestContext},
+            regular::stages::{messages::MessagePreparationStage, testing::components_over},
         },
     };
 
@@ -62,11 +59,7 @@ async fn the_stage_renders_output_config_effort() {
         .load(MODEL, MODEL, "test", || async move { Ok(tokenizer) })
         .await
         .unwrap();
-    let components = components_over(
-        tokenizer_registry,
-        Arc::new(WorkerRegistry::new()),
-        ParserChoice::Legacy,
-    );
+    let components = components_over(tokenizer_registry, Arc::new(WorkerRegistry::new()));
     for (output_config, rendered) in [
         (json!({"effort": "high"}), Ok("effort=high")),
         (json!({"effort": 2}), Ok("effort=2")),
@@ -110,15 +103,12 @@ async fn the_stage_hands_the_render_the_request_models_profile() {
     use openai_protocol::{messages::CreateMessageRequest, profile::ProviderProfile};
     use serde_json::json;
 
-    use crate::{
-        config::ParserChoice,
-        routers::{
-            common::snapshot::WorkerRegistry,
-            grpc::{
-                common::stages::PipelineStage,
-                context::{PreparationOutput, RequestContext},
-                regular::stages::{messages::MessagePreparationStage, testing::components_over},
-            },
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            common::stages::PipelineStage,
+            context::{PreparationOutput, RequestContext},
+            regular::stages::{messages::MessagePreparationStage, testing::components_over},
         },
     };
 
@@ -135,11 +125,7 @@ async fn the_stage_hands_the_render_the_request_models_profile() {
             .await
             .unwrap();
     }
-    let components = components_over(
-        tokenizer_registry,
-        Arc::new(WorkerRegistry::new()),
-        ParserChoice::Legacy,
-    );
+    let components = components_over(tokenizer_registry, Arc::new(WorkerRegistry::new()));
     for (model, profile, rendered) in [
         (
             "MiniMax-M3",
@@ -192,17 +178,14 @@ async fn the_stage_constrains_the_answer_to_the_output_formats_schema() {
     use openai_protocol::messages::CreateMessageRequest;
     use serde_json::json;
 
-    use crate::{
-        config::ParserChoice,
-        routers::{
-            common::snapshot::WorkerRegistry,
-            grpc::{
-                common::stages::PipelineStage,
-                context::{PreparationOutput, RequestContext},
-                regular::{
-                    stages::{messages::MessagePreparationStage, testing::components_over},
-                    symphony,
-                },
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            common::stages::{helpers::TagForStart, PipelineStage},
+            context::{PreparationOutput, RequestContext},
+            regular::{
+                stages::{messages::MessagePreparationStage, testing::components_over},
+                symphony,
             },
         },
     };
@@ -216,11 +199,7 @@ async fn the_stage_constrains_the_answer_to_the_output_formats_schema() {
         .load(MODEL, MODEL, "test", || async move { Ok(tokenizer) })
         .await
         .unwrap();
-    let components = components_over(
-        tokenizer_registry,
-        Arc::new(WorkerRegistry::new()),
-        ParserChoice::Legacy,
-    );
+    let components = components_over(tokenizer_registry, Arc::new(WorkerRegistry::new()));
     let schema = json!({
         "type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]
     });
@@ -264,6 +243,9 @@ async fn the_stage_constrains_the_answer_to_the_output_formats_schema() {
                 assert!(!first_token, "{extra}");
                 Some(constraint.to_tuple())
             }
+            Ok(symphony::Prepared::Answer(answer)) => answer
+                .schema()
+                .map(|schema| ("json_schema".to_string(), schema.to_string())),
             Ok(symphony::Prepared::None) => None,
             other => panic!("{extra}: {other:?}"),
         };
@@ -368,19 +350,16 @@ fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_its_template_rendere
     use openai_protocol::messages::CreateMessageRequest;
     use serde_json::json;
 
-    use crate::{
-        config::ParserChoice,
-        routers::{
-            common::snapshot::WorkerRegistry,
-            grpc::{
-                common::stages::PipelineStage,
-                context::{PreparationOutput, RequestContext},
-                regular::{
-                    stages::{messages::MessagePreparationStage, testing::components_over},
-                    symphony,
-                },
-                utils::{forced_calls, PREPARED_TOOLS_SERIAL},
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            common::stages::PipelineStage,
+            context::{PreparationOutput, RequestContext},
+            regular::{
+                stages::{messages::MessagePreparationStage, testing::components_over},
+                symphony,
             },
+            utils::{forced_calls, PREPARED_TOOLS_SERIAL},
         },
     };
 
@@ -403,11 +382,7 @@ fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_its_template_rendere
             .load(MODEL, MODEL, "test", || async move { Ok(tokenizer) })
             .await
             .unwrap();
-        let components = components_over(
-            tokenizer_registry,
-            Arc::new(WorkerRegistry::new()),
-            ParserChoice::Symphony,
-        );
+        let components = components_over(tokenizer_registry, Arc::new(WorkerRegistry::new()));
         let mut behind_each = Vec::new();
         for _ in 0..2 {
             let request: CreateMessageRequest = serde_json::from_value(json!({

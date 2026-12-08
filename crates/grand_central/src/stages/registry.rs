@@ -986,7 +986,7 @@ impl StageRegistry {
     /// An admission in `enforce` is for such a host: under one that cannot
     /// hold, a held request would be refused where the document says that
     /// it waits. So the validator refuses an admission that is on in
-    /// `enforce` by its `mode` under a catalog that does not say this.
+    /// `enforce` by its scheduler's `mode` under a catalog that does not say this.
     /// Under this catalog the engine over worker lists holds such an
     /// admission's requests: it answers a held request a ticket
     /// (`Unplaced::Held`).

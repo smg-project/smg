@@ -4,7 +4,8 @@
 //! other workers, and the holders that pass stand. The cases hold the four
 //! caps a second read holds, its order, what it leaves as made, and the
 //! namings that ask no test: one under its cap, one of a profile with no
-//! sample, and one the record of sent prefixes fills.
+//! sample, one the record of sent prefixes fills, one the public entry
+//! makes, and one behind a pin's answer.
 
 use std::{cell::Cell, collections::BTreeSet};
 
@@ -22,7 +23,7 @@ impl Bed {
         kept: impl Fn(&RequestFacts<'_>, &[AffinityHolder]) -> Option<Option<usize>>,
     ) -> Named {
         let mut named = None;
-        let decision = decide_hashed(
+        let decision = decide_hashed::<Never>(
             &self.affinity,
             &self.pool,
             &self.spec,
@@ -39,7 +40,8 @@ impl Bed {
                 kept(facts, holders)
             },
             Instant::now,
-            |facts| {
+            |facts, capped| {
+                assert!(!capped, "a decision asked once is told of no cap");
                 named = facts.named.map(Named::of);
                 shed()
             },
@@ -51,7 +53,7 @@ impl Bed {
     /// [`Self::decide_kept`] under a pass that refuses the rows of
     /// `refused` and keeps every other, and how many times its test was
     /// asked.
-    fn refusing(
+    pub(super) fn refusing(
         &self,
         facts: &RequestFacts<'_>,
         places: Option<&[u32]>,
@@ -80,18 +82,27 @@ fn held_by(index: &ChainIndex, asked: &PromptHashes, held: &[(usize, usize)]) {
 /// A list of eight workers under a sample of `sample`, over an index in
 /// which the workers of `held` hold the first blocks of a prompt of six:
 /// the bed, and the prompt.
-fn refused_bed(sample: u32, held: &[(usize, usize)]) -> (Bed, PromptHashes) {
+pub(super) fn refused_bed(sample: u32, held: &[(usize, usize)]) -> (Bed, PromptHashes) {
+    refused_bed_of(8, sample, held)
+}
+
+/// [`refused_bed`] over a list of `count` workers.
+pub(super) fn refused_bed_of(
+    count: usize,
+    sample: u32,
+    held: &[(usize, usize)],
+) -> (Bed, PromptHashes) {
     let (affinity, _, index) = hosted(true);
     let asked = prompt(1_000, 6);
     held_by(&index.expect("the index"), &asked, held);
-    let bed = Bed::new(affinity, sampled(sample), 8);
+    let bed = Bed::new(affinity, sampled(sample), count);
     let cap = bed.spec.engine().affinity_rows_cap(MODEL, Phase::Single);
     assert_eq!(cap, sample, "the sample caps a naming");
     (bed, asked)
 }
 
 /// The rows of a naming's holders.
-fn rows_of(named: &Named) -> Vec<u32> {
+pub(super) fn rows_of(named: &Named) -> Vec<u32> {
     named.holders.iter().map(|&(row, _, _)| row).collect()
 }
 
@@ -306,7 +317,7 @@ fn a_request_held_to_places_reads_once_more_within_them() {
 /// A list of twenty workers under a sample of `sample`, whose host lends a
 /// token tree that holds one prompt for its first `tenants` workers: the
 /// bed, and the prompt's token ids.
-fn refused_tree(sample: u32, tenants: u32) -> (Bed, Vec<u32>) {
+pub(super) fn refused_tree(sample: u32, tenants: u32) -> (Bed, Vec<u32>) {
     let (affinity, _tree) = lending(false);
     let bed = Bed::new(affinity, sampled(sample), 20);
     let asked = tokens(1_000, 4);
@@ -494,7 +505,8 @@ fn a_second_read_leaves_the_warming_rows_as_they_stood() {
 /// workers a head was sent to until the model's first cache event. Three
 /// were sent it under a sample of two, and the pass refuses all three. The
 /// naming's second read is the index's, and this naming asks the index
-/// nothing.
+/// nothing. A decision that may be asked again is told nothing of the cap
+/// for it, over a list that its profile draws from too, and is asked once.
 ///
 /// The classic policy has no such road: under a hash index it reads its
 /// table of placements (`live_holders_in` in
@@ -515,7 +527,7 @@ fn a_cap_the_record_fills_stands_as_made_and_asks_no_test() {
     let profile = profile.expect("the preset's profile");
     profile.pick = PickStage::Best(BestParams { sample: 2 }).into();
     let spec = AppliedSpec::validate(&document).expect("the document validates");
-    let bed = Bed::new(affinity, spec, 8);
+    let bed = Bed::new(affinity, spec, 16);
     let head = prompt(1_000, 4);
     for w in 0..3 {
         bed.decide(&request(&head, 7, NOW), Some(w));
@@ -529,6 +541,63 @@ fn a_cap_the_record_fills_stands_as_made_and_asks_no_test() {
     );
     let sent = |&(row, index, record): &(u32, u32, u32)| row < 3 && (index, record) == (0, 4);
     assert!(plain.holders.iter().all(sent), "{:?}", plain.holders);
+    let (asks, tests) = bed.asked_again(&facts, None, None, &[0, 1, 2], true);
+    assert_eq!(asks.len(), 1, "asked once");
+    let unsaid = (&plain, Cap::Unsaid);
+    assert_eq!(
+        (&asks[0].0, asks[0].1),
+        unsaid,
+        "nothing is said of the cap"
+    );
+    assert!(tests.is_empty(), "{tests:?}");
     let (named, asked) = bed.refusing(&facts, None, None, &[0, 1, 2]);
     assert_eq!((named, asked), (plain, 0));
+}
+
+/// The lookup's public entry hands a naming no test of a pass's
+/// ([`decide`]): a host of its own decides a side's phase asked alone
+/// through it. A full sample stands as made there. Under a sample of one
+/// the deepest holder is named alone, whatever a pass would refuse, where
+/// the engine's own entry under a pass that refuses that holder names the
+/// one behind it.
+#[test]
+fn the_public_entry_asks_a_full_sample_no_test() {
+    let (bed, asked) = refused_bed(1, &[(0, 4), (1, 2)]);
+    let facts = request(&asked, 7, NOW);
+    let plain = bed.decide(&facts, None).expect("rows named");
+    assert_eq!(plain.holders, [(0, 4, 0)]);
+    let (read_past, _) = bed.refusing(&facts, None, None, &[0]);
+    assert_eq!(read_past.holders, [(1, 2, 0)]);
+}
+
+/// A pin's answer handed through the lookup asks the naming's test of
+/// nothing ([`decide_behind`]): the answer is made, and a full sample
+/// stands as made behind it. Under a sample of one the deepest holder is
+/// named alone, so a pin to the holder behind it states a miss. Under a
+/// sample of two both are named, and the same pin states its worker's two
+/// blocks.
+#[test]
+fn a_pins_answer_handed_through_the_lookup_asks_no_test() {
+    let stated = |sample: u32| {
+        let (bed, asked) = refused_bed(sample, &[(0, 4), (1, 2)]);
+        let decision = decide_behind(
+            &bed.affinity,
+            &bed.pool,
+            &bed.spec,
+            &bed.workers,
+            &bed.ids,
+            &mut request(&asked, 7, NOW),
+            |_| None,
+            || None,
+            |_| true,
+            || None,
+            Instant::now,
+            bed.affinity.leaves(),
+            picked(1, bed.ids[1]),
+        );
+        let pick = decision.pick().expect("the pin's pick");
+        pick.overlap().blocks
+    };
+    assert_eq!(stated(1), 0, "the holder behind a full sample is not named");
+    assert_eq!(stated(2), 2);
 }

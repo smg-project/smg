@@ -122,6 +122,8 @@ async fn word_within(addr: SocketAddr, wanted: ServingStatus, bound: Duration) -
 async fn mock_engine() -> (SocketAddr, oneshot::Sender<()>) {
     let listener = TcpListener::bind(loopback()).await.expect("a port");
     let addr = listener.local_addr().expect("its address");
+    // A port handed out again keeps a finished engine's overrides.
+    mock_worker::overrides::fresh_for_port(addr.port());
     let cfg = Arc::new(mock_worker::config::Config {
         grpc_base_port: addr.port(),
         grpc_count: 1,

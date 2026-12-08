@@ -51,7 +51,8 @@ Its data stands in an in-memory store (`store/memory.rs`), in the worker crate's
   a decision reads it through the engine's two index traits (`worker_host/kv_read.rs`): for a single request of token ids of a model whose index holds a block, and on a pair's side beside the engine's own record of sent prompts, which can speak there for a worker the index holds no block for.
   On a pair's side the record can speak for every worker on a request given as text, or under a side's profile that reads the record alone (`source: predictor`).
   Under a tree index a single request reads no record, unless its profile is named no row and is handed its column whole.
-  While the index holds no block, a single request of token blocks that is named its rows can be decided in the controller's own tree of sent prefixes (section 4.5)
+  While the index holds no block, a single request of token blocks that is named its rows can be decided in the controller's own tree of sent prefixes (section 4.5).
+  A single request hashed by its text can be decided in that tree whatever the index holds
 
 - leases: not replicated to a standby: a replica that takes the lead learns a gateway's single leases and its pairs' from the pages behind its hello (the `HelloPage` frames that follow its `Hello`), where they list them;
   a lease that counts for its session key steps that key's count on its worker's object, which a controller's in-flight cap reads (10.2);
@@ -183,8 +184,13 @@ For any other, the frame's one decision is the engine's over its three lists, he
 
 What that decision answers for its encoders stands, and so does a gap it names over the lists whole, as in the one call (section 8.2).
 Any other shed of it with no endpoint, or for workers over their thresholds, is the pair's shed under `target-worker`.
-Where the decode's side alone reads the number, the frame is shed under that name for the decode's side, and the engine is asked nothing.
-Holding such a frame to the decode it names is **[planned]** (section 8.2).
+
+Where the decode's side alone reads the number, the frame's one decision is lent the decodes the gateway can be sent to.
+It counts the number itself, as a pair's frame's does **[built]**.
+It counts among the lent decodes that its encode pass admits, behind the prefill it picks, as in the one call (section 8.2).
+
+A number that reaches none of them sheds the frame under `target-worker`, for the decode's side, and any other answer of that decision stands as it is.
+Under a binding that lists labels such a frame is shed that way whatever its number, as in the one call: counting it there is **[planned]** (section 8.2).
 
 An encode request's frame that states no number pays one test of it.
 A controller older than this read decides the frame as one that names no worker.

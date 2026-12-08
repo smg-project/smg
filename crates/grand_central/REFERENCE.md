@@ -72,6 +72,11 @@ What feeds each signal, and the views a host supplies, stand on [the embedding p
 The standalone service stands on [a page of its own](docs/service.md): its flags, its worker discovery, the calls it serves and the client a host calls it with.
 A host that decides in its own process reads [Embed the engine](docs/embedding.md).
 
+An SMG gateway that asks the service runs in *remote mode*.
+Remote mode is a preview in this release.
+It works as these pages say, within the limits they list, and its behaviour and its wire may still change in a later release.
+[What remote mode cannot do yet](docs/run-as-a-service.md#what-remote-mode-cannot-do-yet) and [What works where](docs/what-works-where.md) list the limits.
+
 An SMG gateway under the service places its pair router's token count itself.
 [A gateway that calls the service](docs/service.md#a-gateway-that-calls-the-service) says why.
 
@@ -287,10 +292,10 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).
   [The admission step](docs/admission.md) and [the rate limit](docs/rate-limit.md) are the designs.
 
-- A band's queue order other than `fifo` and `first-fit`: `queue_order` in an entry of an admission's `bands`.
-  The spec lists `best-fit`, `smallest-first` and `tenant-fair`, and the validator refuses each by its name in every host.
-  Every host that holds requests runs `first-fit`, in an entry that states a `starvation_threshold_ms`.
-  The policy spec has [the two built orders](docs/policy-spec.md#admissions).
+- A queue's order other than `fifo`, `first-fit` and `best-fit`: `order` in a queue of an admission's `scheduler`.
+  The spec lists `smallest-first` and `tenant-fair`, and the validator refuses each by its name in every host.
+  Every host that holds requests runs `first-fit` and `best-fit`, each in a queue that states a `starvation_threshold_ms`.
+  The policy spec has [the built orders](docs/policy-spec.md#admissions).
 
 - A picker that places by the `sessions` rule on the encode side of an `epd` canary (`canary.profiles.encode`): the validator refuses it by its path.
   A `canary` under `pd-pair` or `epd` in a host whose stage catalog does not say that a later decode is handed its pair's first decision: `StageRegistry::following_first_decisions`.

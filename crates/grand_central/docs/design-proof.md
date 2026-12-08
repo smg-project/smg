@@ -210,7 +210,7 @@ One tenant flooded a limit of 240 requests a minute by tenant, while three other
 
 A hold ran over six mock workers that each ran eight requests at a time; the controller read their load every ten seconds.
 One admission held the bands below 0 at a capacity of 8 a worker, over the workers' running and queued requests and the controller's own sends.
-Its longest wait (`queue_timeout_ms`) was 60 seconds, its `queue_size` 500 requests, and its `Retry-After` 10 to 30 seconds.
+Its one queue's longest wait (`timeout_ms`) was 60 seconds, the queue's `size` 500 requests, and its `Retry-After` 10 to 30 seconds.
 A bulk tenant in band -100 sent from 48 clients with no pause between requests.
 An interactive tenant in band 0 sent from 16 clients, 15 with three gateways, that paused one to three seconds.
 
@@ -228,7 +228,7 @@ An interactive tenant in band 0 sent from 16 clients, 15 with three gateways, th
 - Three gateways shared one hold: each gateway's bulk requests were answered 94 to 96 times in every whole minute.
 - A longest wait of 2 seconds, the bulk tenant alone: a wait that ran out was refused at the longest wait and not before.
   The run's 223 refusals were each a 429 under `policy_hold_timeout` after 2,003 to 2,028 ms, with a `Retry-After` of 10 to 30 seconds.
-- A `queue_size` of 4, the bulk tenant alone: a full hold refused at once.
+- A queue's `size` of 4, the bulk tenant alone: a full hold refused at once.
   The run's 216 refusals were each a 429 under `policy_hold_full` with a `Retry-After` of 10 to 30 seconds.
   A refusal of the measured window took 2.2 ms at p50, and the controller never held more than 4 tickets.
 - The controller's pod deleted under the load: the gateway decided by its own engine from 2.2 to 15.2 seconds after the delete, and under the controller again at 16.2 seconds.

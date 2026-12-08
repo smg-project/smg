@@ -1551,6 +1551,11 @@ impl InProcess {
     /// standing document while a later one is applied is counted too: the
     /// two documents' engines count into the same cells.
     ///
+    /// In a host under a controller a request that the engine decides
+    /// under a load limit that reads a load report is counted in no
+    /// answer. That host hears no report, and the request goes on with no
+    /// ticket.
+    ///
     /// The call takes no lock and allocates nothing. Under a document
     /// that turns no admission on it tells nothing.
     pub fn admission_counts(&self, each: impl FnMut(AdmissionCount<'_>)) {
@@ -1563,7 +1568,9 @@ impl InProcess {
     /// it stands, for each model whose requests were asked so far: what
     /// its workers hold, what they can hold and how many of them the load limit
     /// counts. A load limit of a document that is no longer in force is told no
-    /// more.
+    /// more. Neither is one that reads a load report, in a host under a
+    /// controller: that host hears none, so the load limit counts nothing
+    /// there.
     ///
     /// It takes the lock the load limits are restated under, for one read of
     /// each load limit: `each` must not ask the engine a decision.

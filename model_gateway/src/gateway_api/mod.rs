@@ -5,6 +5,7 @@
 pub mod config;
 pub mod dispatcher;
 pub mod listeners;
+pub mod runtime;
 pub mod service_proxy;
 
 pub use config::{

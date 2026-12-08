@@ -49,7 +49,7 @@ mod pushes;
 /// One load limit over the plan's one pool that counts this host's sends alone,
 /// `capacity` a worker: a worker with no report is counted too.
 fn sends_alone(capacity: u32) -> Value {
-    json!([{ "used": { "sent.requests": 1 }, "capacity": capacity }])
+    json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": capacity }])
 }
 
 /// The engine of the cases that read reports, its list of two workers,
@@ -59,7 +59,8 @@ fn sends_alone(capacity: u32) -> Value {
 /// was asked, and a report of each worker was read: one request waits on
 /// each, of a limit of four.
 fn run() -> (&'static InProcess, Arc<[Arc<dyn Worker>]>, PublishedList) {
-    let load_limits = json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity": 2 }]);
+    let load_limits =
+        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     document.view.max_report_age_ms = Some(15_000);
     let engine = hosted(&document);
@@ -150,12 +151,12 @@ fn a_load_limit_reads_its_report_alone_once_the_sends_behind_it_have_ended() {
 /// that holds requests.
 fn holding(mut document: PolicySpec, load_limits: Value) -> &'static InProcess {
     let written = json!({
-        "enabled": true,
-        "mode": "enforce",
         "load_limits": load_limits,
-        "queue_timeout_ms": 1000,
-        "queue_size": 1,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 1, "timeout_ms": 1000 }],
+        },
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = 1;
@@ -244,7 +245,7 @@ fn a_send_in_flight_counts_until_its_end_is_told() {
 /// One load limit over the plan's one pool that reads the tokens of this host's
 /// sends that are left to prefill, 4,096 a worker.
 fn tokens_left() -> Value {
-    json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity": 4096 }])
+    json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 4096 }])
 }
 
 /// One request of the prompt `ids` over `members`, of a band that no
@@ -343,7 +344,7 @@ fn an_end_takes_no_send_that_a_report_states() {
 #[test]
 fn a_profiles_stage_reads_an_ended_send_until_a_report_states_it() {
     let mut document = stock("round_robin");
-    let room = json!({ "has-room": { "used": { "sent.requests": 1 }, "capacity": 1 } });
+    let room = json!({ "has-room": { "used": { "sent.requests": 1 }, "capacity_per_worker": 1 } });
     let room: FilterSpec = serde_json::from_value(room).expect("a rule of `has-room`");
     let profile = document.profiles.get_mut("round_robin");
     profile.expect("the preset's profile").filter.push(room);
@@ -380,8 +381,8 @@ fn a_profiles_stage_reads_an_ended_send_until_a_report_states_it() {
 #[test]
 fn a_pairs_side_leaves_its_own_load_limit_at_its_own_end() {
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 100 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&admitting(presets, 1, load_limits));
@@ -477,8 +478,7 @@ fn a_document_with_a_load_limit_takes_a_single_requests_end_in_either_mode() {
 /// nothing there, and the load limit reads each send to its limit.
 #[test]
 fn an_end_follows_the_counts_report_delay_and_takes_nothing_under_a_time_limit() {
-    let load_limits =
-        || json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity": 100 }]);
+    let load_limits = || json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 100 }]);
     let hosted_with = |ttl_ms: Option<u32>, delay_ms: Option<u32>| {
         let mut document = stock("least_load");
         let profile = document.profiles.get_mut("least_load");

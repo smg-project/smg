@@ -412,8 +412,8 @@ fn a_load_limits_count_that_follows_one_goes_on_beside_a_profile_that_keeps_its_
 #[test]
 fn of_two_load_limits_on_one_count_the_load_limit_whose_delay_changes_reads_its_sends_on() {
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 100 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
     ]);
     let presets = || PolicySpec::pair_presets("least_load", "least_load").expect("presets");
     let engine = hosted(&admitting(presets(), 1, load_limits.clone()));
@@ -484,8 +484,8 @@ fn of_two_load_limits_on_one_count_the_load_limit_whose_delay_changes_reads_its_
 #[test]
 fn of_two_load_limits_counts_that_read_one_standing_count_each_reads_its_sends_on() {
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 100 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
     ]);
     let presets = || PolicySpec::pair_presets("least_load", "least_load").expect("presets");
     let engine = hosted(&admitting(beside_stood(presets()), 1, load_limits.clone()));
@@ -550,8 +550,8 @@ fn of_two_load_limits_counts_that_read_one_standing_count_each_reads_its_sends_o
 #[test]
 fn a_copy_that_is_told_on_takes_each_word_told_behind_a_pushs_last_step() {
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 100 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
     ]);
     let presets = || PolicySpec::pair_presets("least_load", "least_load").expect("presets");
     let engine = hosted(&admitting(presets(), 1, load_limits.clone()));
@@ -610,8 +610,8 @@ fn a_copy_that_is_told_on_takes_each_word_told_behind_a_pushs_last_step() {
 /// the four load limits read one count.
 fn two_models(number: u64, delays: [Option<u32>; 2]) -> PolicySpec {
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 100 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
     ]);
     let presets = PolicySpec::pair_presets("least_load", "least_load").expect("presets");
     let mut document = admitting(presets, number, load_limits);
@@ -738,8 +738,7 @@ fn decodes_load_limit_stated_anew(
     before: Option<u32>,
     behind: Option<u32>,
 ) -> Vec<(f64, f64, u32)> {
-    let load_limit =
-        |pool: &str| json!({ "pool": pool, "used": { "sent.requests": 1 }, "capacity": 100 });
+    let load_limit = |pool: &str| json!({ "pool": pool, "used": { "sent.requests": 1 }, "capacity_per_worker": 100 });
     let presets = |delay_ms: Option<u32>| {
         let presets = PolicySpec::pair_presets("least_load", "least_load");
         let mut document = presets.expect("presets");
@@ -836,8 +835,8 @@ fn a_load_limit_under_an_admission_of_another_name_is_stated_anew() {
 #[test]
 fn a_pairs_load_limit_goes_on_with_the_count_that_its_own_pools_load_limit_read() {
     let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 100 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
     ]);
     let presets = |delay_ms: u32| {
         let presets = PolicySpec::pair_presets("least_load", "least_load");

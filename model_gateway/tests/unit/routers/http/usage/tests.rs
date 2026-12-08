@@ -126,7 +126,7 @@ fn buffered_usage_distinguishes_explicit_zero_from_absent_and_rejects_malformed(
 }
 
 #[test]
-fn buffered_usage_reads_its_counts_as_a_whole_json_value_does() {
+fn buffered_usage_validates_counts_and_keeps_the_last_value_of_a_repeated_key() {
     let read = |usage: &str| {
         extract_buffered_usage(
             CHAT_COMPLETIONS_ROUTE,
@@ -201,16 +201,17 @@ fn buffered_usage_reads_its_counts_as_a_whole_json_value_does() {
     for usage in ["5", "[1]", r#""usage""#] {
         assert_eq!(read(usage), None, "{usage}");
     }
-    // An object keyed first by the raw value token of serde_json reads as
-    // the JSON text of its string, and that text is read whole: a text that
-    // goes on past its value reads none.
+    // Only explicit numeric fields contribute to usage. A private member does
+    // not override its siblings, even when it comes first.
     let token = "$serde_json::private::RawValue";
-    let text = r#"{\"prompt_tokens\":5,\"completion_tokens\":1}"#;
+    let text = r#"{\"prompt_tokens\":9,\"completion_tokens\":8}"#;
+    assert_eq!(read(&format!(r#"{{"{token}":"{text}"}}"#)), None);
     assert_eq!(
-        read(&format!(r#"{{"{token}":"{text}"}}"#)),
+        read(&format!(
+            r#"{{"{token}":"{text}","prompt_tokens":5,"completion_tokens":1}}"#
+        )),
         counts(5, 1, None)
     );
-    assert_eq!(read(&format!(r#"{{"{token}":"{text} x"}}"#)), None);
 }
 
 #[test]
@@ -428,6 +429,16 @@ fn sse_tracker_reads_a_stream_the_same_however_it_is_chunked() {
         })
     };
     let cases = [
+        // Only the public token fields count, even in a nested Responses event.
+        (
+            RESPONSES_ROUTE,
+            concat!(
+                r#"data: {"type":"response.completed","response":{"usage":{"$serde_json::private::RawValue":"ignored","#,
+                r#""input_tokens":5,"output_tokens":1}}}"#,
+                "\n\n",
+            ),
+            chat(5, 1),
+        ),
         // LF, CRLF and CR line ends; the last usage wins.
         (
             CHAT_COMPLETIONS_ROUTE,

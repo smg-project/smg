@@ -23,7 +23,7 @@ use axum::{
 use rand::RngExt;
 // What the cases beside this file read of an answer.
 #[cfg(test)]
-use smg_grand_central::engine::{ShedReason, BINDING, PROFILE_OVERRIDE, TARGET_WORKER};
+use smg_grand_central::engine::{BINDING, PROFILE_OVERRIDE, TARGET_WORKER};
 pub(crate) use smg_grand_central::tracking::{
     Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent,
 };
@@ -31,8 +31,8 @@ use smg_grand_central::{
     engine::{
         Asked, Declined, DecodeAsked, EncodeItems, EncodeLists, InProcess, IssuedSession, LentList,
         LimitAmount, MediaCounts, OverlapSource, PairAdmission, PairLists, PairSide, Phase,
-        PlaceRequest, References, Refusal as EngineRefusal, RequestHold as EngineHold, Ticket,
-        Turn, Unplaced, WorkerLists,
+        PlaceRequest, References, Refusal as EngineRefusal, RequestHold as EngineHold, ShedReason,
+        Ticket, Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     tracking::{Placement, PlacementSide},
@@ -208,8 +208,10 @@ pub(crate) struct PlacementInputs<'a> {
     /// Whether the route asks Grand Central this request again at one
     /// attempt: a selection that the prefill admission runs again
     /// ([`Self::at_run`]), and the encode route's asks behind its first in
-    /// one run. A pair's request then states it, and no ticket
-    /// (`with_pair_request`). A single request is asked once.
+    /// one run. A pair's placement sets it too, for the one ask more that
+    /// it makes itself behind a shed (`pair_came_free`). A pair's request
+    /// then states it, and no ticket (`with_pair_request`). A single
+    /// request is asked once.
     pub asked_again: bool,
 }
 
@@ -2248,8 +2250,8 @@ pub(crate) fn turn(hold: RequestHold, policies: &impl Borrow<PolicyRegistry>) ->
 /// Under a controller's address a gateway keeps fewer held requests at one
 /// time than its bound on requests in flight
 /// ([`PolicyRegistry::wait_place`]). A held request keeps its place in
-/// flight, and a pushed spec's `queue_size` is the whole fleet's, which no
-/// check holds under this gateway's bound. A request takes one place, at
+/// flight, and a pushed spec's cap is the whole fleet's, which no check
+/// holds under this gateway's bound. A request takes one place, at
 /// its first wait, on a controller's ticket or on one of the gateway's
 /// own. Its wait keeps the box and answers it inside the next hold, so
 /// the place stands across the ask again, and a later wait reads the room
@@ -3454,6 +3456,16 @@ fn with_pair_request<'e, R>(
 /// A refusal of the policy spec by the engine's typed word is
 /// [`PlacementFailure::Refused`], read ahead of a decline and for no side
 /// ([`refusal_answer`]).
+///
+/// A pair that the gateway's own engine shed for want of a worker, while a
+/// worker that the request may use came free on each side, is asked of the
+/// engine once more, and that answer is the call's ([`pair_came_free`]): a
+/// classic placement makes one pass more there. Nothing of the first miss
+/// is written, and the engine takes its count back
+/// ([`InProcess::take_back`]). An encode request, a pair under a
+/// controller's answer and an ask that was itself made again at its
+/// attempt are asked once.
+///
 /// Any other miss is judged from the pools, as a classic pass judges its own
 /// ([`failure_from`]). Where a pair stands over the vetoes alone
 /// ([`pairs_over_vetoes`]) no side is read as closed, and the role is the
@@ -3605,6 +3617,11 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     // The amount that a limit's refusal of the request names: the ask
     // below reads it off the request, which the refusal's answer outlives.
     let mut lacking = None;
+    // Whether the call is a pair's own, with no items, that the gateway's
+    // own engine alone answers: read ahead of the ask, which takes a
+    // controller's answer. Each caller hands both as constants, so no
+    // placed request pays for the word.
+    let own = encode.is_none() && answer.is_none();
     let placed = with_pair_request(
         engine,
         registry,
@@ -3718,6 +3735,33 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
             return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
         }
         Err(unplaced) => {
+            // A pair that the gateway's own engine shed while a worker of
+            // each side came free is asked of it once more, and that
+            // answer is the call's: nothing of this miss is written.
+            if own && pair_came_free(pairs, wire, &inputs, &unplaced) {
+                // This miss is not the call's answer, so the engine takes
+                // its count back: the call counts its second answer alone.
+                engine.take_back(&unplaced);
+                // The request says that it is asked again at its attempt:
+                // the engine charges no limit a second time, and the word
+                // keeps this ask from a third.
+                let inputs = PlacementInputs {
+                    asked_again: true,
+                    ..inputs
+                };
+                return pair_by_engine(
+                    engine,
+                    registry,
+                    policies,
+                    model_id,
+                    pairs,
+                    wire,
+                    prefill_capacity,
+                    inputs,
+                    stated_before(stated),
+                    no_answer,
+                );
+            }
             return Err(pair_unplaced(
                 registry,
                 policies,
@@ -3775,6 +3819,79 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         "Grand Central placed a PD pair"
     );
     Ok(pair)
+}
+
+/// Whether a pair that the gateway's own engine shed is asked of it once
+/// more ([`pair_and_encoders_by_engine`]). The engine shed it for want of a
+/// worker ([`ShedReason::NoEndpoints`]), and a worker that the request may
+/// use is available on each side now: on the request's wire, taken by the
+/// route's own rule, and available, the three tests the verdict reads a
+/// side by ([`pair_unplaced`]). The engine read its workers ahead of this
+/// read. So a veto that lifted between the two reads leaves a refusal on
+/// lists that can take the pair, the state in which a classic placement
+/// makes its one pass more ([`classic_pair`]). A pair that stands over the
+/// vetoes alone ([`pairs_over_vetoes`]) asks nothing more: the engine's
+/// first decision judged it.
+///
+/// Nothing else is asked again: a shed as saturated, a limit's refusal, a
+/// full or closed hold, a decline by name, among them a worker that the
+/// request names, a decision the engine refused, or a side with no such
+/// worker at this read. Nor is an ask that was itself made again at its
+/// attempt ([`PlacementInputs::asked_again`]): the engine is asked once
+/// more at the most.
+///
+/// The test is wider than a veto that lifted. A stage, a binding's labels
+/// or a hard demand that keeps nobody of a side sheds the pair for want of
+/// a worker too, and no word of that shed tells it from a lifted veto:
+/// where each side holds an available worker, such a pair is asked twice.
+/// The engine counts the one shed that answers the call: the first ask's
+/// count is taken back ahead of the second ask. Each side is read by
+/// itself, so an available prefill needs no available partner: an
+/// available non-partner can cause the one ask more, as it can cause a
+/// classic placement's second pass.
+///
+/// The pair that the second ask places books no part of its admission's
+/// load limits ahead of its send: an ask made again is judged against no
+/// admission, as a selection that the prefill admission runs again is.
+/// Its send is counted at its dispatch.
+#[cold]
+#[inline(never)]
+fn pair_came_free(
+    pairs: &PdPairIndex,
+    wire: Option<WireConstraint>,
+    inputs: &PlacementInputs<'_>,
+    unplaced: &Unplaced,
+) -> bool {
+    let no_endpoint =
+        matches!(unplaced, Unplaced::Shed { reason, .. } if *reason == ShedReason::NoEndpoints);
+    let named = unplaced.refusal().is_some() || unplaced.declined().is_some();
+    if !no_endpoint || named || inputs.asked_again {
+        return false;
+    }
+    let open = |pool: &[Arc<dyn Worker>]| {
+        pool.iter().any(|worker| {
+            WireConstraint::admits(wire, worker.as_ref())
+                && inputs
+                    .candidate_filter
+                    .is_none_or(|accepts| accepts(worker.as_ref()))
+                && worker.is_available()
+        })
+    };
+    open(&pairs.prefill) && open(&pairs.decode_pool)
+}
+
+/// What a pair stated of its request, as the call a pair's placement
+/// takes ([`pair_by_engine`]): for the ask made once more, whose request
+/// was stated ahead of its first ask.
+fn stated_before(stated: Stated) -> impl FnOnce() -> Stated {
+    move || stated
+}
+
+/// No controller's answer, as the call a pair's placement takes
+/// ([`pair_by_engine`]): the ask made once more is the gateway's own
+/// engine's.
+fn no_answer<'k>() -> Option<AskedPair<'k>> {
+    None
 }
 
 /// The verdict on a pair that Grand Central did not place, for any cause but

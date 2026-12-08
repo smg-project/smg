@@ -354,8 +354,8 @@ fn a_named_encode_request_goes_by_one_estimate() {
             // The prefills' counts sends against a capacity the case does
             // not reach, and the encoders' reads the requests that wait.
             let limits = json!([
-                { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
-                { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
+                { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
+                { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
             ]);
             let admission = serde_json::from_value(load_limited(limits));
             let admission = admission.expect("a well-formed admission");
@@ -451,7 +451,7 @@ fn three_lists_with_no_item_are_estimated_over_their_prefill_list_under_a_pair_b
 fn a_declined_request_with_an_item_is_charged_by_the_binding_its_estimate_names() {
     let mut document = cold_pairs_document();
     let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
-    let admission = serde_json::from_value(json!({ "enabled": true, "rate_limits": limits }));
+    let admission = serde_json::from_value(json!({ "rate_limits": limits }));
     let admission = admission.expect("a well-formed admission");
     document.admissions.insert("cold".to_owned(), admission);
     document.bindings[0].admission = Some(BindingAdmission::Named("cold".to_owned()));

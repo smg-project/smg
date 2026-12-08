@@ -116,8 +116,13 @@ cargo bench -p smg-grand-central --locked --features in-process --bench in_proce
 - `--admission enforced-queue` has every request take a ticket.
   Its load limit holds `--room` requests, one by default and fewer than the callers, or one under a single caller.
 
-- `--order` names the order of the requests' band by its `queue_order` word, in an entry that ages.
+- `--order` names the order of the requests' band by its queue's `order` word, in a queue that ages.
   A run of `enforced-queue` takes it, and so does a run that times one caller's ticket.
+
+- `--sizes` has the requests of `enforced-queue` state prompts of that many sizes.
+  Its load limit then counts tokens, and `--room` is of the largest prompt: fewer than the callers hold of the mean one.
+
+- Under `enforced-queue`, `--tenants` has the requests state as many tenants: an order that reads a ticket's size or its tenant then has tickets to choose among.
 
 The line says the decisions a second and the time of one decision, of a stretch that reads no clock inside.
 It says `p50_ns` and `p99_ns`, the middle and the 99th percentile of one decision's time, of a second stretch that reads the clock once a decision.
@@ -126,7 +131,7 @@ It says `p50_ns` and `p99_ns`, the middle and the 99th percentile of one decisio
 A line of `enforced-mix` counts its requests by kind, and times each call of the engine by kind.
 Its `turned_per_s` is the turns taken up a second on their own: its decisions a second count each pass too.
 Its decisions a second hold each caller's wait for its turn, so they say little of the engine.
-A line of `enforced-queue` says the same, with its `room` and, where the run names one, its `order`.
+A line of `enforced-queue` says the same, with its `room` and, where the run names them, its `order`, `sizes` and `tenants`.
 Under `--room 1` its turns pass one behind another, each behind the wake of one parked caller.
 
 What such a line cannot say:

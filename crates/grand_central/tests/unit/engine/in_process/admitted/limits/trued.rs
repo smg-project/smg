@@ -585,7 +585,7 @@ fn a_binding_that_names_no_admission_keeps_its_bare_place_under_a_limit_of_token
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
-        "admissions":{"batch":{"enabled":true,
+        "admissions":{"batch":{
           "rate_limits":[{"by":"admission","tokens_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"free"},"profile":"turns"},

@@ -383,7 +383,7 @@ fn a_fault_at_a_charged_place_costs_its_request_alone() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
-        "admissions":{"batch":{"enabled":true,
+        "admissions":{"batch":{
           "rate_limits":[{"by":"admission","requests_per_minute":600}]}},
         "bindings":[{"match":{"model":"*"},"profile":"turns","admission":"batch"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");

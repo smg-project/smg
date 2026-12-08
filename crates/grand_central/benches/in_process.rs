@@ -74,17 +74,17 @@
 //! an order that is woken while that load limit is full, and stops at its
 //! first ticket. One caller asks the one call (`--entry
 //! place`) of a single request's cell. `--bands 1` has the admission of
-//! such a run list an entry of `bands` for the requests' band, with a cap
+//! such a run list a queue of its own for the requests' band, with a cap
 //! and a longest wait of its own: each ticket then reads its entry's words
 //! and is counted under its entry. `--bands 2` has that entry state the age
 //! at which its first ticket is starved too: no ticket of the run waits so
 //! long, and each turn asks. `--bands 3` has it say `first-fit` too: each
 //! filing takes a look at its part, and an order that stops reads on
 //! through its first ticket's band. `--order W` names the order by its
-//! `queue_order` word, in an entry that ages: for one caller's ticket,
-//! and for the callers of `enforced-queue`, which take no `--bands`.
-//! `--reserve 1` has an admission that
-//! holds the requests' band list an entry of `bands` over that band, which
+//! `order` word, in an entry that ages: for one caller's ticket,
+//! and for the callers of `enforced-queue`, which take no `--bands` and
+//! keep the other bands' cap and wait. `--reserve 1` has an admission that
+//! holds the requests' band list a queue of its own over that band, which
 //! reserves a quarter of every load limit: each request is then judged
 //! under its band's own ceiling. `--reserve 2` has that entry list the
 //! band under the requests' instead: each request then reads its level
@@ -196,6 +196,10 @@
 //! limit (the bench's `threads` file). `--admission enforced-queue` has
 //! every request of the callers take one: its load limit holds `--room N`
 //! requests: one by default, fewer than the callers or a lone caller's one.
+//! `--sizes K` has the requests of such a queue state prompts of `K` sizes
+//! under a load limit that counts tokens, and `--tenants K` has them state
+//! `K` tenants: its tickets then differ, as an order by size, by fit or by
+//! tenant needs them to (the bench's `admitted` file).
 //!
 //! The cells named `host_...` and `pair_host_...` decide under a preset
 //! with one stage a host registers itself, validated over that host's
@@ -556,6 +560,28 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "cache_aware_one_prompt",
         document: || preset("cache_aware"),
+        ..Cell::PLAIN
+    },
+    // The `cache_aware_one_prompt` cell on a host that keeps an index of
+    // cache events that holds a block and lends both of its trees beside
+    // it, as a gateway does. A turn of token ids is the index's
+    // (`--entry place`). One stated as text is decided inside the string
+    // tree (`--entry place_text`).
+    Cell {
+        name: "cache_aware_one_prompt_beside",
+        document: || preset("cache_aware"),
+        behind: indexed::lends_both,
+        ..Cell::PLAIN
+    },
+    // The same on a host that holds no text: it lends a token tree alone
+    // beside its index, and names a turn stated as text in that tree by
+    // windows, as the crate's controller names a served request. A turn of
+    // token ids is the index's (`--entry place`). One stated as text is
+    // decided inside the token tree (`--entry place_text`).
+    Cell {
+        name: "cache_aware_one_prompt_served",
+        document: || preset("cache_aware"),
+        behind: indexed::lends_tokens,
         ..Cell::PLAIN
     },
     Cell {
@@ -2051,8 +2077,8 @@ struct Run {
     elsewhere: bool,
     /// Whether that other model's admission keeps a load limit of its encoders.
     elsewhere_encoders: bool,
-    /// Whether the admission of a run that times a ticket lists an entry
-    /// of `bands` for the band of the cell's requests: the bench's
+    /// Whether the admission of a run that times a ticket lists a queue
+    /// of its own for the band of the cell's requests: the bench's
     /// `admitted` file reads it.
     bands: bool,
     /// Whether that entry states the age at which its first ticket is
@@ -2061,11 +2087,11 @@ struct Run {
     /// Whether that entry says `first-fit`, too (`--bands 3`): it ages as
     /// under `--bands 2`.
     first_fit: bool,
-    /// The order that an entry of `bands` says for the band of the cell's
+    /// The order that a queue of its own says for the band of the cell's
     /// requests (`--order`), beside the age at which its first ticket is
     /// starved: the bench's `admitted` file reads it.
     order: Option<String>,
-    /// Where the cell's admission lists an entry of `bands` that reserves a
+    /// Where the cell's admission lists a queue of its own that reserves a
     /// share of every load limit: 1 over the band of the cell's requests,
     /// 2 under it, 0 nowhere. The bench's `admitted` file reads it.
     reserve: u8,
@@ -2155,8 +2181,13 @@ struct Run {
     /// `threads` file reads it.
     seconds: u64,
     shadow: Shadowed,
+    /// How many sizes the prompts of a run of `enforced-queue` take turns
+    /// among; `0`, the default, leaves each request the plain prompt: the
+    /// bench's `admitted` file reads it.
+    sizes: u64,
     /// How many tenants the requests of a run under a limit by tenant take
-    /// turns among; `0`, the default, leaves them the bench's 1,024.
+    /// turns among; `0`, the default, leaves them the bench's 1,024. A run
+    /// of `enforced-queue` states as many, and none under `0`.
     tenants: u64,
     /// How many workers at the end of the list are out of service; `0`
     /// leaves every worker ready, and the list at rest.
@@ -2215,6 +2246,7 @@ fn run() -> Run {
         room: 0,
         seconds: 0,
         shadow: Shadowed::No,
+        sizes: 0,
         tenants: 0,
         unready: 0,
         upkeep_thread: true,
@@ -2303,6 +2335,10 @@ fn run() -> Run {
                     "other" => Shadowed::Other,
                     other => panic!("no shadow {other}"),
                 };
+            }
+            "--sizes" => {
+                run.sizes = number();
+                assert!(run.sizes >= 2, "--sizes: two sizes at the least");
             }
             "--tenants" => {
                 run.tenants = number();

@@ -312,7 +312,7 @@ async fn an_edit_that_asks_a_requests_id_under_a_spec_that_asks_none_is_refused(
 /// An edit while a request is held. The spec holds a request behind one
 /// send a worker. A first request takes the send, and the next takes a
 /// ticket and waits. An edit of the profile's pick takes force: the request
-/// waits on, on the ticket it took. The next edit writes the admission's
+/// waits on, on the ticket it took. The next edit writes the scheduler's
 /// mode `count-only`, which holds nobody: the turn of the request that
 /// waited comes, though the request ahead still keeps its send, and the
 /// engine places it. The request ahead, placed three specs before, ends as
@@ -337,7 +337,7 @@ async fn a_held_request_waits_on_across_an_edit_and_goes_where_an_edit_ends_the_
     let still = tokio::time::timeout(Duration::from_millis(300), &mut wait).await;
     assert!(still.is_err(), "the request waits on");
 
-    edited["admissions"]["batch"]["mode"] = "count-only".into();
+    edited["admissions"]["batch"]["scheduler"]["mode"] = "count-only".into();
     file.replace(&edited.to_string());
     until("the edit that ends the hold", || in_force(&app).0 == 3).await;
     let hold = in_time(wait).await.expect("the turn comes");
@@ -353,10 +353,10 @@ async fn in_time<T>(wait: impl std::future::Future<Output = T>) -> T {
     waited.expect("the wait ends in time")
 }
 
-/// The other word that ends a hold: an edit that writes the admission's
-/// `enabled: false` ends it as `count-only` does. The turn of the request
-/// that waited comes, though the request ahead still keeps its send, and
-/// the engine places it.
+/// The other edit that ends a hold: one that takes the admission's name
+/// from its binding switches the admission off, and ends the hold as
+/// `count-only` does. The turn of the request that waited comes, though
+/// the request ahead still keeps its send, and the engine places it.
 #[tokio::test]
 async fn a_held_request_goes_where_an_edit_switches_its_admission_off() {
     let holding = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
@@ -370,7 +370,12 @@ async fn a_held_request_goes_where_an_edit_switches_its_admission_off() {
     let wait = placement::turn(hold, &app.policy_registry).expect("the request waits");
 
     let mut edited = holding.clone();
-    edited["admissions"]["batch"]["enabled"] = false.into();
+    let binding = edited["bindings"][0]
+        .as_object_mut()
+        .expect("the spec's one binding");
+    binding
+        .remove("admission")
+        .expect("the binding names the admission");
     file.replace(&edited.to_string());
     until("the edit that ends the hold", || in_force(&app).0 == 2).await;
     let hold = in_time(wait).await.expect("the turn comes");

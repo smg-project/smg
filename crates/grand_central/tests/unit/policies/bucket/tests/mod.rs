@@ -152,10 +152,34 @@ fn kept_of(scorer: &Bucket, model: &str) -> Vec<WorkerId> {
         "the kept places ascend: {:?}",
         pool.away
     );
+    assert_eq!(pool.open, open_of(&pool), "the open ranges");
     pool.members[pool.shown()..]
         .iter()
         .map(|member| member.id)
         .collect()
+}
+
+/// What a partition's open ranges must be: each range under the member
+/// that serves it, the nearest below that a row can take, else the nearest
+/// above, and the ranges one member serves joined.
+fn open_of(pool: &Pool) -> Vec<Range> {
+    let shown = pool.shown() as u32;
+    let mut open: Vec<Range> = Vec::new();
+    for (at, range) in pool.ranges.iter().enumerate() {
+        let serves = (0..=at)
+            .rev()
+            .chain(at + 1..pool.ranges.len())
+            .map(|at| pool.ranges[at].member)
+            .find(|&member| member < shown);
+        let Some(member) = serves else {
+            continue;
+        };
+        match open.last_mut() {
+            Some(last) if last.member == member => last.upper = range.upper,
+            _ => open.push(Range { member, ..*range }),
+        }
+    }
+    open
 }
 
 /// How many partitions the workers' index names under `id`: where a
@@ -178,6 +202,7 @@ fn ranges(scorer: &Bucket) -> Vec<(u32, u32, u32)> {
     let partition = of(scorer, "m");
     let pool = partition.lock();
     let order = in_order(&pool);
+    assert_eq!(pool.open, open_of(&pool), "the open ranges");
     pool.ranges
         .iter()
         .map(|range| {

@@ -4,6 +4,10 @@
 //! A single request under a picker that takes turns, or under a scorer
 //! that orders by its rows, has its rule asked of every worker of its
 //! list ahead of its first decision, and of its pick behind that.
+//! Under a picker that draws two workers, over sixteen workers or more,
+//! such a request's place is drawn among the workers its rule takes: the
+//! rule is asked of the workers drawn, and of the list only where the
+//! draws name no place.
 //! In a pair's cell under `--refused limit` every call waits for a
 //! prefill's room: the rule is asked of both lists before the call waits.
 //! Where a picker that may decide a side of the pair takes turns it is asked
@@ -36,7 +40,8 @@
 //! of them is read once. What a rule that refuses one worker costs such a
 //! request is this entry's count less the `place` entry's. Under a scorer
 //! that orders by its rows the rule is asked of the list ahead too, and
-//! the request is decided whole among the workers the rule takes. Under a
+//! the request is decided whole among the workers the rule takes, but
+//! where its place is drawn among them (above). Under a
 //! profile that holds no request so, the rule is asked of the pick, and
 //! of the list
 //! where the pick is the worker it refuses. Under `passthrough` the pick

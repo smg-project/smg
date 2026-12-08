@@ -19,8 +19,9 @@ pub(super) fn budget_of(sent: &proto::DecideRequest) -> Duration {
 /// ([`holding`]).
 fn holding_for(wait_ms: u32) -> InProcess {
     let mut document = admitting("enforce");
-    let batch = document.admissions.get_mut("batch");
-    batch.expect("the admission").queue_timeout_ms = Some(wait_ms);
+    let batch = document.admissions.get_mut("batch").expect("the admission");
+    let scheduler = batch.scheduler.as_mut().expect("a scheduler");
+    scheduler.queues[0].timeout_ms = Some(wait_ms);
     holds(document)
 }
 
@@ -445,8 +446,9 @@ async fn kept_then_spec<'h>(
     let asked = timeout(PATIENCE, ask).await.expect("its host's wait ends");
     let mut next = admitting("enforce");
     next.generation = 2;
-    let batch = next.admissions.get_mut("batch");
-    batch.expect("the admission").queue_timeout_ms = Some(hold_ms);
+    let batch = next.admissions.get_mut("batch").expect("the admission");
+    let scheduler = batch.scheduler.as_mut().expect("a scheduler");
+    scheduler.queues[0].timeout_ms = Some(hold_ms);
     let catalog = StageRegistry::builtin()
         .stating_priorities()
         .holding_requests();

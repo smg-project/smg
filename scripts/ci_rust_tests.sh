@@ -11,7 +11,8 @@
 #   ci_rust_tests.sh build <shard>         compile the shard's tests (cargo test --no-run)
 #   ci_rust_tests.sh run <shard>           run the shard's tests
 #   ci_rust_tests.sh lint <leg>            one lint configuration: all-features (clippy with every feature, then
-#                                          the workspace's rustdoc under -D warnings), self-hosted, anthropic-only,
+#                                          Grand Central's rustdoc with its private items and the workspace's,
+#                                          both under -D warnings), self-hosted, anthropic-only,
 #                                          default-build (the default feature set compiles without OpenCV)
 #   ci_rust_tests.sh check                 verify shard ownership of workspace packages and gateway test binaries
 #
@@ -65,7 +66,7 @@ packages_of() {
         bindings)   echo smg-python smg-golang ;;
         tokenizer)  echo llm-tokenizer ;;
         multimodal) echo llm-multimodal ;;
-        symphony)   echo smg-symphony tool-parser reasoning-parser smg-response-template ;;
+        symphony)   echo smg-symphony smg-response-template ;;
         agentic)    echo data-connector smg-mcp smg-wasm wfaas ;;
         protocols)  echo openai-protocol smg-worker smg-external-router smg-service-discovery smg-gateway-api smg-auth smg-rl smg-client openapi-gen ;;
         engine)     echo smg-grpc-client engine-zmq-client engine-zmq-adapter engine-servicer mock-worker gateway-perf ;;
@@ -127,7 +128,7 @@ commands_of() {
         symphony)
             # Nothing else in the shard depends on the template crate, so its feature set here is exactly
             # its symphony feature: a second invocation of it alone would build and run the same units again.
-            echo "-p smg-symphony -p tool-parser -p reasoning-parser -p smg-response-template --features smg-response-template/symphony" ;;
+            echo "-p smg-symphony -p smg-response-template --features smg-response-template/symphony" ;;
         agentic)
             echo "-p data-connector -p smg-mcp -p smg-wasm -p wfaas --features smg-wasm/storage-hooks"
             # Opt-in (#[ignore]) cases against the database the workflow creates for the job.
@@ -216,6 +217,8 @@ lint() {
     case "$1" in
         all-features)
             (set -x; cargo clippy --all-targets --all-features -- -D warnings)
+            # Grand Central's docs with its private items: a link in a private item's page is read here alone.
+            (set -x; RUSTDOCFLAGS='-D warnings' cargo doc -p smg-grand-central --no-deps --all-features --document-private-items)
             # The workspace's public documentation, every feature on, builds without a warning,
             # so a moved or renamed item cannot leave a dangling or private link behind.
             (set -x; RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features) ;;

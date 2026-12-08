@@ -104,6 +104,10 @@ A supplied spec's record carries none.
   `PlaceRequest::refusal_amount` reads that cell beside the call's typed refusal, `Refusal::Limit`.
   The call writes the cell at a limit's refusal alone, and nothing clears it.
 
+- A host that asks a request once more inside its own call, behind a shed the placing call answered it, hands that shed to `InProcess::take_back`.
+  The shed's count is taken back, so the host's call counts its answer once.
+  Any other miss takes nothing back.
+
 - The engine catches a stage's panic in a decision and counts it (`DecisionEngine::faults`).
   A panic in the live decision answers `DecisionRefused::Faulted`, and a shadow's costs its request nothing.
 
@@ -570,7 +574,7 @@ A request placed later than that finds its ticket ended: it is judged as a new o
 A request whose admission a later spec renamed or replaced passes at its turn with nothing booked.
 
 A ticket whose turn is never asked ends five seconds behind its turn or, with no turn, behind its longest wait.
-Until then a waiting ticket counts toward `queue_size`, and a turned one keeps the part its turn booked: `InProcess::give_up` is the host's word for it.
+Until then a waiting ticket counts toward the scheduler's cap, and a turned one keeps the part its turn booked: `InProcess::give_up` is the host's word for it.
 
 Under a controller the same word promises the same four steps.
 `Asked::place` answers `Unplaced::Held` with the ticket the controller queued the request under, and the asked call places the request again.
@@ -591,7 +595,7 @@ The first ask of a band that the host's own spec holds under `enforce` is kept b
 Its frame states its band's longest wait, and the call still returns at the host's wait, with the host's own ticket.
 That ticket's turn comes at once: its ask waits for the kept frame's answer, or sends a new frame where none is out.
 So the controller's limits charge such a request once, and a request that leaves gives a later answer back.
-The link's credit and the admission's `queue_size` bound the asks that tickets keep.
+The link's credit and the scheduler's cap bound the asks that tickets keep.
 
 Where the link had no credit, an ask on the host's own ticket is not sent, and the ticket's next wait ends as soon as the link has room.
 That wait ends one second on at the latest.
@@ -867,6 +871,7 @@ The lists below take the rows in that order.
 - Under the kind `tree` this record names none for a single request, unless its profile is handed a whole column or reads an accounting time.
 
 - Under the kind `tree` the stock controller's engine can decide a single request in the controller's own token tree, while the model's KV tables hold no block.
+  A request hashed by its text is decided there while they hold one too: no table speaks of text.
 
 - A frame names its entry in that tree by its block hashes, behind one page of its cache partition.
   One hashed by its text names its windows the same way, and its match is stated in bytes.

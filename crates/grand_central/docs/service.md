@@ -6,6 +6,11 @@ With no controller, the stock gateway decides in its own process.
 Under `--grand-central-address` the gateway follows the service's worker list, and runs the policy spec that the service pushes.
 It asks the service for a single request's worker, for a pair's two workers, and for an encode request's pair with its encoders.
 
+A gateway that asks the service runs in *remote mode*.
+Remote mode is a preview in this release.
+It works as these pages say, within the limits they list, and its behaviour and its wire may still change in a later release.
+[What remote mode cannot do yet](run-as-a-service.md#what-remote-mode-cannot-do-yet) and [What works where](what-works-where.md) list the limits.
+
 This page covers its flags, its worker discovery, the calls it serves and the client a host calls it with.
 
 [Run Grand Central as a service](run-as-a-service.md) has the operator's steps.
@@ -470,6 +475,14 @@ The stock image holds neither command, so the provider cannot start there: run i
 
 - A registration whose label moves either word writes the row in place too.
 
+- A found encoder's row and a found prefill's row state the worker's end of the encode handoff.
+  The controller reads it of the worker's runtime and its labels, as a gateway's own selection reads them.
+
+- The runtime states the form, and the `supports_ec_transfer`, `ec_role` and `ec_connector` labels state a role on a connector.
+  So an encode request over found workers is handed to the encoders that serve its prefill.
+
+- A registration whose labels move the end writes the row in place too.
+
 ### What a pass does not register
 
 - A worker that requires mTLS is not registered by a controller that was started with no [client identity](#the-client-identity): every probe of it fails.
@@ -663,6 +676,9 @@ The `client` feature turns on `follower` and `controller` together.
   It is a single request over the prefill workers.
   A `Decide` frame names no worker list, and the service would read the model's `single` workers for it.
   The gateway's own engine places it, and the service holds no lease of it.
+
+- A load limit of that engine that reads a load report holds the count on no ticket.
+  No load report reaches that gateway.
 
 - On the gRPC routes a request held to one runtime and transport is asked: every retry, and a first attempt that names an adapter or asks for token scoring.
   The service numbers each row by its runtime over its transport and tells the number beside the row (`WorkerRow.wire_number`).

@@ -350,7 +350,7 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
         let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"ruled"}"#;
         let later = format!(r#"{{"match":{{"model":"m"}},"profile":"{later}"}}"#);
         let mut document = document(&format!("{sized},{later}"));
-        let rule = r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity":8}}"#;
+        let rule = r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity_per_worker":8}}"#;
         let mut ruled = aware();
         ruled
             .filter

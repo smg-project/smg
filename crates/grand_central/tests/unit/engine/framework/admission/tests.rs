@@ -4,8 +4,10 @@
 
 use std::{
     cell::RefCell,
+    cmp::Reverse,
     rc::Rc,
     sync::{atomic::Ordering::Relaxed, Arc},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -35,6 +37,7 @@ use crate::{
 
 mod charged;
 mod limited;
+mod measure;
 mod reserved;
 mod shared;
 mod signals;
@@ -1979,5 +1982,96 @@ fn a_worker_that_leaves_is_among_the_workers_a_pool_took_no_more() {
     room.admitted
         .membership(&Membership::Snapshot(&room.ids[3..]));
     assert_eq!(listed(), [false, false, false, true], "the one that stands");
+    assert_eq!(room.admitted.listed_born(), took, "nobody was taken since");
+}
+
+/// Whether `admitted` hears each of `changes` within `wait` while this
+/// thread holds the restates' lock. A second thread tells them, and ends
+/// inside the wait only where none of them asks that lock. The lock is
+/// given back ahead of the join: a change that asks it ends behind the
+/// wait, and hangs no case.
+fn heard_under_the_lock(admitted: &Admitted, changes: &[Membership<'_>], wait: Duration) -> bool {
+    thread::scope(|scope| {
+        let held = admitted.kept.lock();
+        let teller = scope.spawn(|| {
+            for change in changes {
+                admitted.membership(change);
+            }
+        });
+        let until = Instant::now() + wait;
+        while !teller.is_finished() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let heard = teller.is_finished();
+        drop(held);
+        heard
+    })
+}
+
+/// A change that can take no worker from the set asks no lock: a snapshot
+/// and a removed id while no pool took a list, each kind that names no
+/// leaver, and a removed or replaced id that no pool took. A listed worker
+/// that leaves is written under the lock, as every write of the set is.
+#[test]
+fn a_change_that_takes_no_listed_worker_asks_no_lock() {
+    const LONG: Duration = Duration::from_secs(5);
+    const SHORT: Duration = Duration::from_millis(100);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let room = keeping(&[(CostTerm::SentRequests, 1.0)], 4.0, &tally, 4);
+    let (admitted, ids) = (&room.admitted, &room.ids);
+    let unasked = [Membership::Snapshot(&ids[3..]), Membership::Removed(ids[0])];
+    assert!(
+        heard_under_the_lock(admitted, &unasked, LONG),
+        "no pool took a list: the set is empty"
+    );
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let (models, stranger) = ([MODEL.to_owned()], WorkerId(9_001));
+    let nobody_leaves = [
+        Membership::Added(stranger),
+        Membership::Relabelled(ids[0]),
+        Membership::Resized(ids[0]),
+        Membership::left(ids[0], &models),
+        Membership::Removed(stranger),
+        Membership::replaced(stranger, WorkerId(9_002)),
+    ];
+    assert!(
+        heard_under_the_lock(admitted, &nobody_leaves, LONG),
+        "no listed worker leaves"
+    );
+    assert!(admitted.lists_one(&ids[..1]), "the first worker stands");
+    let leaves = [Membership::Removed(ids[0])];
+    assert!(
+        !heard_under_the_lock(admitted, &leaves, SHORT),
+        "a listed worker's leave waits for the lock"
+    );
+    assert!(!admitted.lists_one(&ids[..1]), "and is written behind it");
+}
+
+/// A snapshot keeps each listed worker it names, in whatever order it
+/// names them and beside ids that no pool took, and each listed worker it
+/// leaves out leaves the set: the set is tested against a sorted copy of
+/// the snapshot's ids.
+#[test]
+fn a_snapshot_in_any_order_keeps_the_listed_workers_it_names() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let room = keeping(&[(CostTerm::SentRequests, 1.0)], 4.0, &tally, 6);
+    let one = |id: &WorkerId| room.admitted.lists_one(&[*id]);
+    let listed = || room.ids.iter().map(one).collect::<Vec<_>>();
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    assert_eq!(listed(), [true; 6], "the pool's first list");
+    let took = room.admitted.listed_born();
+    // Every listed worker and two ids that no pool took, the greatest id
+    // first: an order that a search of ascending ids misses.
+    let mut all = room.ids.clone();
+    all.extend([WorkerId(0), WorkerId(u64::MAX)]);
+    all.sort_unstable_by_key(|id| Reverse(id.0));
+    room.admitted.membership(&Membership::Snapshot(&all));
+    assert_eq!(listed(), [true; 6], "each listed worker is named");
+    // Three of them beside a stranger, in no order.
+    let some = [room.ids[4], WorkerId(9_001), room.ids[0], room.ids[2]];
+    room.admitted.membership(&Membership::Snapshot(&some));
+    assert_eq!(listed(), [true, false, true, false, true, false]);
     assert_eq!(room.admitted.listed_born(), took, "nobody was taken since");
 }

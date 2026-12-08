@@ -21,7 +21,7 @@ fn beside(document: PolicySpec, limits: Option<Value>) -> PolicySpec {
     free.matcher.model = "free".into();
     free.admission = None;
     if let Some(limits) = limits {
-        let written = json!({ "enabled": true, "rate_limits": limits });
+        let written = json!({ "rate_limits": limits });
         let counted: Admission = serde_json::from_value(written).expect("a well-formed admission");
         document.admissions.insert("counted".to_owned(), counted);
         free.admission = Some(BindingAdmission::Named("counted".to_owned()));
@@ -201,9 +201,9 @@ fn a_labelled_place_keeps_its_charged_pick_beside_a_limit_of_tokens() {
         "profiles":{"gold":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
         "admissions":{
-          "counted":{"enabled":true,
+          "counted":{
             "rate_limits":[{"by":"admission","requests_per_minute":600}]},
-          "batch":{"enabled":true,
+          "batch":{
             "rate_limits":[{"by":"admission","tokens_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"free","labels":["tier=gold"]},"profile":"gold",
@@ -296,7 +296,7 @@ fn a_request_made_under_a_limit_of_tokens_is_asked_no_labelled_pick() {
         "profiles":{"gold":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
         "admissions":{
-          "batch":{"enabled":true,
+          "batch":{
             "rate_limits":[{"by":"admission","tokens_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"free","labels":["tier=gold"]},"profile":"gold"},

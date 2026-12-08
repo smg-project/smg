@@ -314,6 +314,8 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
 - **[built]** A request given as text can be decided the same way in the string tree its host lends, where the host names the request's entry by its text (`RequestMaker::text_key`).
   The tree is asked for whatever the model's index holds: an index speaks of token blocks.
   The gateway lends its string trees, and names a request's entry there by classic's own key.
+  A host that lends no string tree can name such a request in its token tree, by ids of its own making.
+  The engine asks for that tree beside an index that holds a block too, and a request of text alone reads it there.
 
 - **[built]** A decision inside a lent tree reads the match by its own two numbers: its size and the request's, in the tree's unit, tokens or UTF-8 bytes, a partition's marker in neither.
   A host whose ids are no token ids states how many tokens one page of its tree stands for (`TokenKey::page_tokens`), and the engine counts both numbers by it.
@@ -344,9 +346,10 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   So under a profile that reads sent prefixes, a host that lends its trees and names the entry of each request that hands a prompt meets none of the three: the gateway does.
   With no tree lent, a single request whose rows the engine names under a tree index is named its holders by the index, or by nothing.
 
-  Beside an index that holds a block no other profile is lent a token tree.
+  Beside an index that holds a block no other profile's request of token ids is decided in a token tree.
   So a prefix stage that reads sent prefixes alone, beside another stage that reads the index's holders, is told none for a request of token ids there.
   A request given as text, whose host names its entry, can be decided in the lent string tree all the same, and that stage is then told its match.
+  So can one in the token tree of a host that lends no string tree.
 
   Under a hash index the hash table can name a single request too, where no lent placement map decides it: for the workers the index holds no block for, and for none where the index names it alone.
   Where the request's profile reads the hash table alone, the table's holders are named ahead of the index's.
@@ -367,9 +370,9 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   A table read between the chain index's link of a model's first block and its count for that worker reads the worker as holding none.
   The index then names nobody for that worker until the table's next read, as for any worker's first block under an index that already holds one.
   Counting ahead of the link, in the index's own crate, ends it.
-- **[built]** A naming that fills the picker's sample is held to the pass's own test before the decision.
+- **[built]** A naming that fills the picker's sample is held to the pass's own test.
   Past the sample the holders named are a draw: of the index's deepest holders, or of a tree's match.
-  A draw full of holders that the pass refuses would hide one that it takes.
+  A draw full of refused holders would hide one that the pass takes.
 
   A table of placements that a host lends has a rule of its own, above.
   There a boundary whose holders the pass refuses is passed for the next, and the test also asks whether a soft filter steps aside.
@@ -382,6 +385,11 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   The index's lookup reads within the workers not refused.
   A tree's match is drawn again among its other workers, with no second walk of the tree.
 
+  A plain single decision is not asked that test ahead: its own draw puts the profile's filters to each holder named.
+  Where they keep none, the draw makes no decision, and the engine reads once more and asks it again.
+  So a full sample whose holder passes pays no test of its own.
+  Any other decision has the test asked ahead of it: one behind a step, a canary or a second profile, and one that draws nothing, as over a list of fewer than sixteen workers.
+
   The holders of that second read are asked in the lookup's own order: the deepest first, and those of one depth in a drawn order.
   Those that pass stand, a sample of them at most.
   Where none does, the first naming stands, and the pass rules on its rows itself.
@@ -390,6 +398,7 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   The holders named first are a draw of the sample, tested behind the draw.
   Classic takes its deepest holders among the workers it may send to.
   Where none of the deepest it drew is one, it reads every such holder (`top_group`).
+
   And the samples are five: where every holder within five samples is refused, a holder that the pass takes is not named.
   The request is then decided among the first naming's rows, where classic follows that holder.
 
@@ -397,6 +406,10 @@ The engine decides inside the lent tree's one walk, as classic does, and the wal
   The second read is the index's: the hash table is not read again, and its holders past the sample are not asked.
   Where the naming asks the index nothing, a full sample stands as made and the test is not asked.
   That is so under a hash index whose host lends no table, until the model's first cache event.
+
+  A fourth bound is the count's.
+  A naming short of its sample is not read past, also where the sample cut its lookup: the record of sent prefixes and the index can name one worker twice, and it counts once.
+  The draw's own ask leaves that corner: whoever asks the test, it is asked by the count of holders that stand.
 
   The test answers none where the pass alone can say which rows stay, and the naming then stands as made.
   That is so under a filter that does not answer row by row, and under one that declares the naming's column or the key's counts.
@@ -475,6 +488,7 @@ A frame hashed by windows of text names its entry the same way, a page a window.
 Its key states the tokens one window stands for: the window's bytes over four.
 Its leading page is the partition's seed with every bit turned, so the two kinds share no entry in the one tree.
 The engine states such a request's match in bytes again, and it ends where a window ends.
+Such a frame reads no index: it is decided inside the tree beside an index of cache events that holds a block too.
 
 The controller keeps the tree as a host must.
 It holds each model's tree to that model's `index` entry: `max_size`, in tokens summed over the workers, met every `sweep_s` seconds.
@@ -492,7 +506,6 @@ A frame can state a block so long that its blocks' tokens together pass 4,294,96
 A frame that states another block size than the spec's is counted at the spec's by the size's pass.
 A frame of text whose window is no whole number of four bytes names no entry, and is named no holder.
 A served text request's match is whole windows in bytes, where a gateway's string tree counts exact UTF-8 bytes.
-Beside an index of cache events that holds a block the tree is not asked for, so a frame of text is named no holder there.
 A frame that names its worker writes no entry.
 An entry is written at the decision, for the answer's first target: an answer that does not leave has written it, and a gateway that sends to a later target leaves the tree naming the first.
 A replica's trees are its own: one that takes the lead holds nothing of what the leader before it sent.

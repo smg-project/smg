@@ -588,6 +588,51 @@ async fn a_fact_past_its_bound_fails_a_registration_by_its_name() {
     assert_eq!(f.store.epoch(), 0);
 }
 
+/// A found encoder's row weighs its end of the encode handoff. Two
+/// workers that discovery finds hold the same labels, which fill their
+/// rows and state the producer's role on a connector: a decode, whose row
+/// states no end and weighs the row's bound, and an encoder, whose row
+/// weighs its end more. The decode's job writes its row. The encoder's job
+/// fails at the door's step by the row's name, in the store's words, is
+/// tried no second time and writes nothing.
+#[tokio::test]
+async fn a_found_encoders_row_past_its_bound_fails_its_registration_by_the_rows_name() {
+    let filled = |kind: WorkerType, last: usize| -> Arc<dyn Worker> {
+        let mut built = <BasicWorkerBuilder>::new(URL)
+            .model(ModelCard::new("model"))
+            .worker_type(kind)
+            .runtime_type(RuntimeType::Vllm)
+            .label("supports_ec_transfer", "true")
+            .label("ec_role", "ec_producer")
+            .label("ec_connector", "c")
+            .label("fill", "x".repeat(last));
+        for at in 0..4 {
+            built = built.label(format!("fill-{at}"), "x".repeat(3_900));
+        }
+        Arc::new(built.build())
+    };
+    let maker = Registrant::provider("discovery", URL).expect("the spec's address is the key");
+    let weight = |built: &Arc<dyn Worker>| found::stated(built.as_ref(), None, None).weight(&maker);
+    let last = WorkerFacts::ROW_BYTES - weight(&filled(WorkerType::Decode, 0));
+    for (kind, fits) in [(WorkerType::Decode, true), (WorkerType::Encode, false)] {
+        let f = Fixture::new();
+        let mut cx = f.registration(WorkerJobAsker::Discovery, vec![filled(kind, last)]);
+        let write = f.write();
+        let answer = write.execute(&mut cx).await;
+        if fits {
+            assert_eq!(answer.expect("a row at its bound"), StepResult::Success);
+            continue;
+        }
+        let error = answer.expect_err("a row past its bound");
+        assert_eq!(
+            error.to_string(),
+            "Step failed: write_workers_at_door - row: a row is at most 16384 bytes on the wire"
+        );
+        assert!(!StepExecutor::<Registration>::is_retryable(&write, &error));
+        assert_eq!(f.store.epoch(), 0);
+    }
+}
+
 struct Shut(MembershipWriteRefused);
 
 impl MembershipWriter for Shut {

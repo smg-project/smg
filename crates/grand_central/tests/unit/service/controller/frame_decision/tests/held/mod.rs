@@ -360,7 +360,8 @@ fn the_words_of_a_filed_lease_end_the_booking_of_its_request() {
 fn an_end_that_no_dispatch_came_ahead_of_takes_nothing_of_a_send_in_flight() {
     let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
     document.generation = 1;
-    let load_limits = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 4 }]);
+    let load_limits =
+        serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }]);
     let bed = bed_of(holding_with(
         document,
         load_limits,
@@ -524,7 +525,8 @@ fn a_stage_that_unwinds_a_lease_word_leaves_no_part_booked() {
     document.generation = 1;
     let profile = document.profiles.get_mut("random");
     profile.expect("the preset's profile").pick = "unwinds".into();
-    let load_limit = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+    let load_limit =
+        serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let bed = bed_of(holding_with(document, load_limit, catalog));
     let store = &bed.0;
     let hand = open(store, GATEWAY);
@@ -554,7 +556,8 @@ fn a_controller_reads_no_share_and_hands_out_the_whole_room() {
     let halved = |catalog: StageRegistry| {
         let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
         document.generation = 1;
-        let load_limit = serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity": 1 }]);
+        let load_limit =
+            serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
         bed_of(holding_at(0.5, document, load_limit, catalog))
     };
     let alone = halved(StageRegistry::builtin());

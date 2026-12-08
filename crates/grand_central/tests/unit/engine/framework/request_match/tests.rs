@@ -390,10 +390,10 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
             r#"{{"apiVersion":"smg.policy/v1",
                 "profiles":{{"first":{{"filter":["healthy"],"pick":"random"}},
                     "second":{{"filter":["healthy"],"pick":"passthrough"}}}},
-                "admissions":{{"batch":{{"enabled":true,{mode}
-                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity":2}}],
-                    "queue_timeout_ms":1000,"queue_size":8,
-                    "retry_after_s":{{"min":1,"max":2}}}}}},
+                "admissions":{{"batch":{{
+                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":2}}],
+                    "scheduler":{{{mode}"retry_after_s":{{"min":1,"max":2}},
+                        "queues":[{{"priority":{{"max":-1}},"size":8,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{bindings}]}}"#
         );
         let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
@@ -556,20 +556,20 @@ fn the_engine_says_which_facts_of_a_caller_a_binding_asks() {
 
 /// An admission that is on judges a request by its band, so its document
 /// reads the band though no binding matches by one. The same admission
-/// turned off reads nothing of a caller.
+/// that no binding names is off, and reads nothing of a caller.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_engine_says_an_admission_that_is_on_reads_a_band() {
-    let asks = |enabled: bool| {
+    let asks = |named: bool| {
+        let name = if named { r#","admission":"batch""# } else { "" };
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1",
                 "profiles":{{"first":{{"filter":["healthy"],"pick":"random"}}}},
-                "admissions":{{"batch":{{"enabled":{enabled},
-                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity":2}}],
-                    "queue_timeout_ms":1000,"queue_size":8,
-                    "retry_after_s":{{"min":1,"max":2}}}}}},
-                "bindings":[{{"match":{{"model":"*"}},"profile":"first",
-                    "admission":"batch"}}]}}"#
+                "admissions":{{"batch":{{
+                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":2}}],
+                    "scheduler":{{"retry_after_s":{{"min":1,"max":2}},
+                        "queues":[{{"priority":{{"max":-1}},"size":8,"timeout_ms":1000}}]}}}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"first"{name}}}]}}"#
         );
         let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
         let engine = document.validate_in(&stating(), &[]);

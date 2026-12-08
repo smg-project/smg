@@ -80,6 +80,8 @@ use smg_worker::{
     registry::WorkerId,
 };
 
+#[cfg(feature = "gateway-api")]
+use crate::gateway_api::runtime::GatewayApiRuntime;
 use crate::{
     admin::{
         json::AdminJson,
@@ -90,8 +92,7 @@ use crate::{
         available_cpus, bind_socket_addr, dp_aware_deprecation_warning,
         dp_minimum_tokens_scheduler_scope_warning, redacted,
         runtime_worker_threads_oversubscription, unused_credentials_warnings,
-        validate_mesh_listener_port, validation::ConfigValidator, ConfigError, ParserChoice,
-        RouterConfig,
+        validate_mesh_listener_port, validation::ConfigValidator, ConfigError, RouterConfig,
     },
     endpoints::{
         conversations, messages::MessagesHeaders, models, parse, responses as response_handlers,
@@ -114,7 +115,7 @@ use crate::{
         common::{realtime::ws::RealtimeQueryParams, worker_selection::WorkerSelector},
         error as route_error,
         gateway::Gateway,
-        grpc::{common::responses::spawn_unstored_sweeper, regular::symphony::telemetry},
+        grpc::common::responses::spawn_unstored_sweeper,
         http::router::StreamBodyState,
         RouterTrait,
     },
@@ -152,18 +153,12 @@ pub struct AppState {
     pub secrets: Option<Arc<SecretReloader>>,
 }
 
-async fn parse_function_call(
-    State(state): State<Arc<AppState>>,
-    AdminJson(req): AdminJson<ParseFunctionCallRequest>,
-) -> Response {
-    parse::parse_function_call(&state.context, &req).await
+async fn parse_function_call(AdminJson(req): AdminJson<ParseFunctionCallRequest>) -> Response {
+    parse::parse_function_call(&req)
 }
 
-async fn parse_reasoning(
-    State(state): State<Arc<AppState>>,
-    AdminJson(req): AdminJson<SeparateReasoningRequest>,
-) -> Response {
-    parse::parse_reasoning(&state.context, &req).await
+async fn parse_reasoning(AdminJson(req): AdminJson<SeparateReasoningRequest>) -> Response {
+    parse::parse_reasoning(&req)
 }
 
 /// An unknown URL: a JSON envelope, never an empty body.
@@ -1988,9 +1983,7 @@ fn pushed_request_id_layer(
 /// routes ran outside all of them: no log line, no metric (the metrics layer
 /// already labels them `other`), no `x-request-id`, no CORS headers.
 ///
-/// `debug_headers` keeps the debug headers on the responses (the routed
-/// worker's and the parser's, `--debug-headers`); without it they leave no
-/// response.
+/// `debug_headers` exposes the routed worker ID on responses.
 fn attach_edge_layers<S>(
     app: Router<S>,
     max_payload_size: usize,
@@ -2009,7 +2002,7 @@ where
         // once per layer call and a request clones the boxed stack at every
         // level, so one call costs one level where seven cost seven (and
         // their clones). Outermost first: the request id; the HTTP metrics;
-        // the debug headers (the routed worker, the parser), removed unless
+        // the routed worker ID, removed unless
         // `debug_headers` (outside the access log, which reads the worker
         // first); the access log; the trace
         // context on the response; the Messages
@@ -2924,11 +2917,6 @@ pub async fn startup_with(
             warn!("Histogram families stay with the exporter: one registered there first");
         }
         metrics::init_startup_series();
-        // Under Symphony the series of a request no table reads exist at zero
-        // from the start; a table's own follow its model's first registration.
-        if config.router_config.parser == ParserChoice::Symphony {
-            telemetry::init_startup_series();
-        }
         handle
     });
 
@@ -3243,6 +3231,31 @@ pub async fn startup_with(
     // One bind-host rule for every listener: IPv6 with or without brackets.
     let addr = bind_socket_addr(&config.router_config.host, config.router_config.port)
         .map_err(|e| format!("Invalid address: {e}"))?;
+    let budget = ShutdownBudget::from_grace_secs(
+        config.shutdown_grace_period_secs,
+        config.shutdown_settle_secs,
+    );
+    let drain_timeout = budget.drain;
+    // The Gateway API runtime starts before the mesh server prepares so a
+    // failed start (no Kubernetes client, bad Lease config) never leaves a
+    // member that joined the mesh. Its listeners bind asynchronously, and
+    // `InferencePool` backends fail closed until pool-scoped routing lands.
+    #[cfg(feature = "gateway-api")]
+    let (gateway_api_shutdown, gateway_api_runtime) = GatewayApiRuntime::start_if_enabled(
+        &config.router_config,
+        addr.ip(),
+        drain_timeout,
+        [
+            config.prometheus_config.as_ref().map(|p| p.port),
+            config
+                .mesh_server_config
+                .as_ref()
+                .map(|m| m.bind_addr.port()),
+        ]
+        .into_iter()
+        .flatten(),
+    )
+    .await?;
     // The mesh listener binds and the mesh server prepares now, eagerly,
     // before the admin and HTTP listeners bind (see `prepare_mesh_server`).
     let mesh_server = prepare_mesh_server(mesh_server, config.mesh_server_config.as_ref()).await?;
@@ -3277,11 +3290,6 @@ pub async fn startup_with(
     let inflight_tracker = app_context.inflight_tracker.clone();
     // The gateway's own engine, whose admission step the shutdown closes.
     let engine = app_context.policy_registry.engine();
-    let budget = ShutdownBudget::from_grace_secs(
-        config.shutdown_grace_period_secs,
-        config.shutdown_settle_secs,
-    );
-    let drain_timeout = budget.drain;
     // A listener's failure leaves the mesh too (see `serve_until_drained`).
     let failure_mesh = mesh_handler.clone();
     #[expect(
@@ -3316,6 +3324,10 @@ pub async fn startup_with(
             |drain_timeout| {
                 handle_clone.graceful_shutdown(Some(drain_timeout));
                 admin_handle_clone.graceful_shutdown(Some(drain_timeout));
+                #[cfg(feature = "gateway-api")]
+                if let Some(token) = &gateway_api_shutdown {
+                    token.cancel();
+                }
             },
         )
         .await
@@ -3359,6 +3371,11 @@ pub async fn startup_with(
     leave_the_controller(&app_context).await;
 
     drop(discovery_tasks);
+
+    #[cfg(feature = "gateway-api")]
+    if let Some(runtime) = gateway_api_runtime {
+        runtime.shutdown().await;
+    }
 
     // This triggers background task cancellation, waits for tools, and denies approvals
     if let Some(orchestrator) = app_context.mcp_orchestrator.get() {
@@ -4689,14 +4706,10 @@ mod tests {
         }
     }
 
-    /// The headers a router describes its serving by (the worker's address,
-    /// the parser that read the answer) leave the gateway only under
-    /// `--debug-headers`; the edge removes them otherwise, whatever route set
-    /// them. A client's `X-SMG-Parser` request header still reaches the route.
+    /// Even a proxied parser identity is stripped. The routed worker ID follows the debug flag.
     #[tokio::test]
     async fn the_debug_headers_leave_only_under_debug_headers() {
-        use axum::{body::Body, http::HeaderMap, response::IntoResponse};
-        use http_body_util::BodyExt;
+        use axum::{body::Body, response::IntoResponse};
         use tower::ServiceExt;
 
         const WORKER: &str = "grpc://10.0.0.7:8080@3";
@@ -4704,15 +4717,13 @@ mod tests {
             let app = attach_edge_layers(
                 Router::new().route(
                     "/v1/chat/completions",
-                    post(|headers: HeaderMap| async move {
-                        // The route answers with the parser the request asked for.
-                        let asked = headers["x-smg-parser"].to_str().unwrap().to_owned();
+                    post(|| async {
                         (
                             [
-                                ("x-smg-routed-worker-id", WORKER.to_owned()),
-                                ("x-smg-parser", "symphony".to_owned()),
+                                ("x-smg-routed-worker-id", WORKER),
+                                ("x-smg-parser", "upstream"),
                             ],
-                            asked,
+                            "ok",
                         )
                             .into_response()
                     }),
@@ -4729,7 +4740,6 @@ mod tests {
                     http::Request::builder()
                         .method("POST")
                         .uri("/v1/chat/completions")
-                        .header("x-smg-parser", "legacy")
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -4747,13 +4757,7 @@ mod tests {
                 debug_headers.then(|| WORKER.to_owned()),
                 "debug_headers {debug_headers}"
             );
-            assert_eq!(
-                header("x-smg-parser"),
-                debug_headers.then(|| "symphony".to_owned()),
-                "debug_headers {debug_headers}"
-            );
-            let body = response.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(body, "legacy", "the request header reached the route");
+            assert!(header("x-smg-parser").is_none());
         }
     }
 

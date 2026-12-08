@@ -4,7 +4,9 @@
 //! place of the naming: the holder behind it is named, and the pick states
 //! that worker's own blocks. The cases beside them hold what does not turn:
 //! a naming one of whose holders passes, a naming the pass refuses whole, a
-//! request a demand cuts, and a filter that reads the naming.
+//! request a demand cuts, and a filter that reads the naming. Two more hold
+//! a list that its profile draws from: a first attempt's own draw asks the
+//! filters there, and the picks are those of a list written whole.
 
 use kv_index::{ChainBlockMap, ChainIndex, ContentHash, StoredBlock};
 
@@ -328,6 +330,183 @@ fn a_filter_that_reads_the_naming_is_asked_by_its_pass_alone() {
         profile.filter.push(FilterSpec::Name("warm".to_owned()));
     });
     assert_eq!(kept.picks(States::default()), BTreeSet::from([(0, 3)]));
+}
+
+/// The depths of a list of sixteen workers, the least that the profile
+/// draws from, whose first workers hold the prompt as deep as `held` says.
+fn sixteen(held: &[usize]) -> [usize; 16] {
+    let mut depths = [0; 16];
+    depths[..held.len()].copy_from_slice(held);
+    depths
+}
+
+/// Over a list that its profile draws from, a first attempt's own draw
+/// holds a full sample to the filters, and the engine reads past the
+/// holders it refuses: the picks are those of a list written whole. Sixteen
+/// workers under a sample of two, whose two deepest holders are refused in
+/// turn by their thresholds, by their readiness and by a veto of the host.
+#[test]
+fn a_draw_that_refuses_a_full_sample_is_read_past() {
+    let bed = || Kept::new(2, &sixteen(&[3, 3, 1]));
+    let behind = BTreeSet::from([(2, 1)]);
+    let kept = bed();
+    for hot in &kept.list[..2] {
+        hot.set_overloaded(true);
+    }
+    assert_eq!(kept.picks(States::default()), behind, "over thresholds");
+    let kept = bed();
+    for unready in &kept.list[..2] {
+        unready.set_status(WorkerStatus::NotReady);
+    }
+    assert_eq!(kept.picks(States::default()), behind, "not ready");
+    let vetoed = States {
+        stalled: &[0, 1],
+        held: &[1],
+        ..States::default()
+    };
+    assert_eq!(bed().picks(vetoed), behind, "behind the host's veto");
+    // A full sample one of whose holders passes decides as it stands.
+    let kept = bed();
+    kept.list[0].set_overloaded(true);
+    assert_eq!(kept.picks(States::default()), BTreeSet::from([(1, 3)]));
+}
+
+/// A decision made on the thread between an answer to ask again and the ask
+/// behind it leaves that ask no draw to take: it draws for itself, and the
+/// picks are those of a host that decides nothing in between. A filter of
+/// the host's own decides a request of another list each time it is asked.
+/// The lookup's test asks it between the two asks, where the thread's
+/// buffers are free: the decision made there writes them, and the rows it
+/// kept stand where the draw left its own. Sixteen workers under a sample
+/// of two, whose two deepest holders are over their thresholds.
+#[test]
+fn a_decision_between_the_two_asks_leaves_no_draw_to_take() {
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    use crate::engine::Filter;
+
+    thread_local! {
+        /// What the filter does at each ask: the case's nested decision.
+        static NESTED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    }
+
+    /// Keeps every worker, and makes the thread's nested decision at each
+    /// ask.
+    #[derive(Debug)]
+    struct Deciding;
+
+    impl Filter for Deciding {
+        fn name(&self) -> &'static str {
+            "deciding"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            NESTED.with_borrow(|nested| {
+                if let Some(decide) = nested {
+                    decide();
+                }
+            });
+            true
+        }
+
+        fn row_wise(&self) -> bool {
+            true
+        }
+    }
+
+    let kept = Kept::under(2, &sixteen(&[3, 3, 1]), &[], |document, stages, _| {
+        let added = stages.filter("deciding", || Box::new(Deciding));
+        added.expect("a free name");
+        let profile = document.profiles.get_mut("cache_aware");
+        let profile = profile.expect("the preset's profile");
+        profile.filter.push(FilterSpec::Name("deciding".to_owned()));
+    });
+    for hot in &kept.list[..2] {
+        hot.set_overloaded(true);
+    }
+    let behind = BTreeSet::from([(2, 1)]);
+    assert_eq!(kept.picks(States::default()), behind, "nothing in between");
+    // Another list's request, decided at each ask of the filter: a list of
+    // twenty-four workers that hold nothing, each request under its seed.
+    let other = Rc::new(Kept::new(2, &[0; 24]));
+    let seed = Cell::new(0);
+    NESTED.set(Some(Box::new(move || {
+        let mut asked = request();
+        seed.set(seed.get() + 1);
+        asked.facts.seed = seed.get();
+        let decided = decided(&other.engine, &Asks::of(asked, Some(&other.members)));
+        assert!(decided.decision.pick().is_some(), "the nested decision");
+    })));
+    let picks = kept.picks(States::default());
+    NESTED.set(None);
+    assert_eq!(picks, behind, "a decision made between the two asks");
+}
+
+/// A full sample whose holder passes is put to the filters once over a list
+/// that its profile draws from: the decision's own draw asks them, and no
+/// test runs ahead of it. So for a first attempt and for a retry. Over a
+/// shorter list the decision draws nothing, the test is asked ahead of it,
+/// and the holder is asked twice. A filter of the host's own counts its
+/// asks about the deepest holder, which a sample of one names.
+#[test]
+fn a_full_sample_whose_holder_passes_is_put_to_the_filters_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::engine::Filter;
+
+    /// Keeps every worker, and counts its asks about one.
+    #[derive(Debug)]
+    struct Counted(WorkerId, Arc<AtomicUsize>);
+
+    impl Filter for Counted {
+        fn name(&self) -> &'static str {
+            "counted"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, row: &Candidate, _: &Constraints<'_>) -> bool {
+            if row.id == self.0 {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+            true
+        }
+
+        fn row_wise(&self) -> bool {
+            true
+        }
+    }
+
+    // The asks about the deepest holder that sixteen decisions make, each
+    // of which picks it: first attempts, then retries that tried the last
+    // worker of the list.
+    let asks_over = |depths: &[usize]| {
+        let asks = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&asks);
+        let kept = Kept::under(1, depths, &[], move |document, stages, list| {
+            let deep = worker_id(list[0].as_ref());
+            let made = move || Box::new(Counted(deep, Arc::clone(&counted))) as Box<dyn Filter>;
+            stages.filter("counted", made).expect("a free name");
+            let profile = document.profiles.get_mut("cache_aware");
+            let profile = profile.expect("the preset's profile");
+            profile.filter.push(FilterSpec::Name("counted".to_owned()));
+        });
+        let deepest = BTreeSet::from([(0, 3)]);
+        asks.store(0, Ordering::Relaxed);
+        assert_eq!(kept.picks(States::default()), deepest);
+        let first = asks.swap(0, Ordering::Relaxed);
+        let tried = [kept.id(depths.len() - 1)];
+        let retry = States {
+            tried: &tried,
+            ..States::default()
+        };
+        assert_eq!(kept.picks(retry), deepest);
+        (first, asks.load(Ordering::Relaxed))
+    };
+    assert_eq!(asks_over(&sixteen(&[3, 2])), (16, 16), "once a decision");
+    let short = [3, 2, 0, 0, 0, 0, 0, 0];
+    assert_eq!(asks_over(&short), (32, 32), "the test, then the pass");
 }
 
 /// A retry is named another worker of a tree's match. The host lends its

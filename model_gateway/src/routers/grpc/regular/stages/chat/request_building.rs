@@ -63,8 +63,7 @@ fn reasoning_decision(
 /// the chat endpoint and the transcription endpoint: the request's media
 /// assembled and its reasoning decision taken, then the sequence the chat and
 /// Messages stages share ([`backed_plan::build`]) with the chat request's
-/// client builder and sampling mask. Returns the plan, the attempt stamp and
-/// the rendered reasoning state; the caller supplies the `ResponseSpec`.
+/// client builder and sampling mask. Returns the plan and the attempt stamp; the caller supplies the `ResponseSpec`.
 /// `provider` is the model's profile as the request's preparation derived it
 /// (`ProcessingState::provider`); `generation_prompt` and
 /// `continued_final_message` are the rendered prompt's (`ProcessedMessages`).
@@ -93,7 +92,7 @@ pub(crate) async fn build_chat_backed_plan(
     engine_stop_ids: Vec<u32>,
     id_prefix: &'static str,
     settings: PlanSettings,
-) -> Result<(ExecutionPlan, AttemptStamp, bool), Response> {
+) -> Result<(ExecutionPlan, AttemptStamp), Response> {
     let multimodal_data = helpers::assemble_prompt_media(ctx, "build_chat_backed_plan").await?;
 
     // The plan needs the decision alone; the prompt's closed thought shapes the
@@ -107,7 +106,7 @@ pub(crate) async fn build_chat_backed_plan(
         continued_final_message,
     );
 
-    let (plan, stamp) = backed_plan::build(
+    backed_plan::build(
         ctx,
         backed_plan::Inputs {
             function: "build_chat_backed_plan",
@@ -138,8 +137,7 @@ pub(crate) async fn build_chat_backed_plan(
             request.extend_stop_token_ids(&engine_stop_ids);
             Ok(request)
         },
-    )?;
-    Ok((plan, stamp, require_reasoning))
+    )
 }
 
 impl ChatRequestBuildingStage {
@@ -189,8 +187,7 @@ impl ChatRequestBuildingStage {
         // assignment, decided as for a Messages request (`reading::decide`):
         // the `auto` tag derives for the request over the tools its
         // `tool_choice` leaves callable, on the reasoning state the plan takes
-        // (`reasoning_decision`). The state records which parser reads the
-        // response, for the response's header.
+        // (`reasoning_decision`).
         let reading::Decided {
             table_tag,
             tool_constraints,
@@ -221,7 +218,6 @@ impl ChatRequestBuildingStage {
             },
         )?;
         let format_set_aside = set_aside_for(
-            assignment.is_some(),
             chat_request.response_format.is_some(),
             tool_constraints.as_ref(),
             whole_turn,
@@ -232,18 +228,13 @@ impl ChatRequestBuildingStage {
         // none for a table that names none, none under `ignore_eos`; the ids
         // of the format's own encoding stand in only for a model that itself
         // marks the table.
-        let engine_stop_ids = assignment
-            .as_ref()
-            .map(|assignment| {
-                helpers::table_stop_ids(
-                    ctx,
-                    assignment.format.engine_stops(),
-                    marked_by_the_model,
-                    chat_request.ignore_eos,
-                )
-            })
-            .unwrap_or_default();
-        let (plan, stamp, reasoning_in_prefill) = build_chat_backed_plan(
+        let engine_stop_ids = helpers::table_stop_ids(
+            ctx,
+            assignment.format.engine_stops(),
+            marked_by_the_model,
+            chat_request.ignore_eos,
+        );
+        let (plan, stamp) = build_chat_backed_plan(
             ctx,
             &chat_request,
             provider,
@@ -261,20 +252,10 @@ impl ChatRequestBuildingStage {
         )
         .await?;
 
-        // The table that reads the response says whether it reads a call with
-        // no tool declared: the spec's rule reads the word of the table as
-        // assigned (`symphony::assign_for`; its variant without calls answers
-        // `false`), `false` where the legacy parsers read.
-        let table_reads = assignment
-            .as_ref()
-            .is_some_and(|assignment| assignment.format.reads_calls_without_tools());
-        // Only the client-facing usage drops them; settlement keeps the engine's count.
-        let mut spec = ChatResponseSpec::for_request(chat_request.as_ref(), provider, table_reads);
+        // Only client-facing usage drops the unbilled prompt tokens.
+        let mut spec = ChatResponseSpec::for_request(chat_request.as_ref(), provider, assignment);
         spec.unbilled_prompt_tokens = unbilled_prompt_tokens;
         spec.image_tokens = image_tokens;
-        spec.reasoning_in_prefill = reasoning_in_prefill;
-        spec.symphony = assignment;
-        spec.parser_names.clone_from(&ctx.state.parser_names);
 
         Ok(BuildOutput {
             plan,
@@ -301,14 +282,12 @@ impl ChatRequestBuildingStage {
 /// `regular::symphony::constraint`) or when the whole turn's grammar is the
 /// constraint, which stands in for a `regex` or an `ebnf` too.
 fn set_aside_for(
-    symphony_reads: bool,
     names_a_format: bool,
     tool_constraints: Option<&(String, String)>,
     whole_turn: bool,
 ) -> FormatSetAside {
-    let answered = symphony_reads
-        && names_a_format
-        && tool_constraints.is_some_and(|(kind, _)| kind == "structural_tag");
+    let answered =
+        names_a_format && tool_constraints.is_some_and(|(kind, _)| kind == "structural_tag");
     FormatSetAside {
         response_format: answered || whole_turn,
         grammar: whole_turn,

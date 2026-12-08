@@ -189,9 +189,17 @@ fn two_moves_in_a_row_end_with_the_table_at_the_objects_newest_status() {
 
 /// A mock engine that serves `model` behind a port of its own: its
 /// address, what stops it and its task.
+///
+/// The engine starts from fresh overrides. The mock worker keeps what a
+/// case told an engine to answer under the engine's port, for the life of
+/// the process, and the system hands a port out again. An engine that took
+/// the overrides that stand would answer as a finished engine of another
+/// case was told to: with no model info, where that case left it so. A case
+/// that asks the port's overrides behind this call is handed these.
 pub(crate) async fn engine(model: &str) -> (String, oneshot::Sender<()>, JoinSet<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let addr = listener.local_addr().expect("the port's address");
+    mock_worker::overrides::fresh_for_port(addr.port());
     let config = mock_worker::config::Config {
         grpc_base_port: addr.port(),
         grpc_count: 1,

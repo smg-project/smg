@@ -11,9 +11,14 @@ A *controller* is Grand Central's standalone service: the `smg-grand-central` pr
 | Program | What it is |
 |---|---|
 | Gateway alone | An SMG gateway with `--grand-central on` and no controller. |
-| Gateway under a controller | An SMG gateway that asks a controller, with `--grand-central-address`. |
-| Controller | The standalone `smg-grand-central` program. |
+| Gateway under a controller | An SMG gateway that asks a controller, with `--grand-central-address`. A preview in this release. |
+| Controller | The standalone `smg-grand-central` program. A preview in this release. |
 | Library | A Rust program that links the crate, built with its `in-process` Cargo feature. |
+
+A gateway under a controller runs in *remote mode*, and the controller is the program that it asks.
+Remote mode is a preview in this release.
+It works as these pages say, within the limits they list, and its behaviour and its wire may still change in a later release.
+This page's two controller columns and [What remote mode cannot do yet](run-as-a-service.md#what-remote-mode-cannot-do-yet) list the limits.
 
 The *validator* checks a spec before a program runs it.
 A library program gives the validator a *stage catalog*: the list of stages the program offers.
@@ -56,11 +61,12 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | A canary profile whose hash ring differs from its binding's profile: in its form, in `prefix_tokens`, or in having one at all | Yes, on a `single` binding in a spec with no match on the request | No | No | Yes, on a `single` binding in a spec with no match on the request, unless the program hands the engine its own ring and builds its requests itself |
 | A canary profile that reads cached-block rows where its binding's profile reads none | Yes, on a `single` binding that names no shadow, in a spec with no match on the request | Not yet proved | Yes, on the same binding | Yes, on the same binding |
 | An [admission](policy-spec.md#admissions) under `count-only` | Yes | Yes | Yes | Yes. With a load limit: `stating_priorities` |
-| An admission's hold, `mode: enforce`: a queue where requests wait while workers are busy | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
-| A band's own queue in an admission's hold, [`bands`](policy-spec.md#admissions) | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
-| A band's reserve in an admission's hold, [`reserved_share`](policy-spec.md#admissions) | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
-| A band's held request that goes ahead of higher bands once it has waited long enough, [`starvation_threshold_ms`](policy-spec.md#admissions) | Yes on a `single` binding, without `--priority-scheduler-enabled`. On a `pd-pair` or `epd` binding: not yet proved | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
-| A band's held request that goes ahead of its band's first one, where it fits and the first one does not, [`queue_order: first-fit`](policy-spec.md#admissions) | Not yet proved, without `--priority-scheduler-enabled` | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
+| An admission's hold, `mode: enforce`: queues where requests wait while workers are busy | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
+| More than one queue in an admission's hold, [`queues`](policy-spec.md#admissions) | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
+| A queue's reserve in an admission's hold, [`reserved_share`](policy-spec.md#admissions) | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
+| A queue's held request that goes ahead of higher bands once it has waited long enough, [`starvation_threshold_ms`](policy-spec.md#admissions) | Yes on a `single` binding, without `--priority-scheduler-enabled`. On a `pd-pair` or `epd` binding: not yet proved | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
+| A queue's held request that goes ahead of its band's first one, where it fits and the first one does not, [`order: first-fit`](policy-spec.md#admissions) | Not yet proved, without `--priority-scheduler-enabled` | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
+| A queue's held request that goes ahead of its band's earlier ones, where it fills the tightest load limit best, [`order: best-fit`](policy-spec.md#admissions) | Not yet proved, without `--priority-scheduler-enabled` | Not yet proved, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
 | An admission's hold on an `epd` binding | Yes, without `--priority-scheduler-enabled` | Yes, without `--priority-scheduler-enabled` | Yes, for a gateway that holds requests | `stating_priorities` and `holding_requests` |
 | An admission's load limit of the `single` side that reads [`sent.uncached_tokens`](admission.md#a-requests-size): the tokens a worker still has to compute | Yes. A request counts whole under a profile that names no holders, and less what its worker holds under one that names them | Not yet proved | Yes, by the controller's own index of cache events. A request counts whole under a profile that names no holders, or where its blocks are cut at another size | Yes |
 | That load limit on a `pd-pair` binding's `prefill` or `decode` side | Not yet proved | No | No | Yes |
@@ -89,7 +95,7 @@ A gateway's start refuses some more specs for what its own settings are: [What t
 ## Not built in any program
 
 - Under the `epd` plan, a load limit of the encode pool that reads the tally of sends: a `sent.` name.
-- A band's queue order other than `fifo` and `first-fit`: the spec lists `best-fit`, `smallest-first` and `tenant-fair`, and the validator refuses each by its name.
+- A band's queue order other than `fifo`, `first-fit` and `best-fit`: the spec lists `smallest-first` and `tenant-fair`, and the validator refuses each by its name.
 - A plugin without code of your own: neither the gateway nor the controller loads one from a list.
 - A prefill-decode gateway with the `manual` policy on one side, where `--routing-key-override` places the other side.
 - An `overload` block chosen by the request.

@@ -1315,7 +1315,7 @@ message PairingDescriptor {
 // is the pair's, and no part of this. A host derives from the offers of its
 // workers which encoders hand an item to which prefills.
 message EncodeOffer {
-  // Unspecified is no end, as a registration that names no form reads.
+  // Unspecified is no end, as a block that names no form reads.
   EncodeHandoff handoff = 1;
   // The worker states the producer role: an encoder's, under a push.
   bool producer = 2;
@@ -1553,7 +1553,13 @@ message WorkerSpec {
   // images under any other value and under no such label.
   optional bool vision = 16;
   // The worker's end of the encode handoff. A block that is present is the
-  // row's, whole: an empty one states no end. Unset keeps the row's.
+  // row's, whole: an empty one states no end. Unset keeps the row's. A new
+  // row that states none takes its end as a worker the controller's
+  // discovery found does, where it is an encoder or a prefill: the form by
+  // its runtime, and under a push the role and the connector that its
+  // labels `supports_ec_transfer`, `ec_role` and `ec_connector` state
+  // together. It states no contract, so under a prepared input it has no
+  // end until a block states one.
   EncodeOffer encode = 17;
   // The worker's priority. Unset keeps the row's, and a new row that states
   // none stands at zero.

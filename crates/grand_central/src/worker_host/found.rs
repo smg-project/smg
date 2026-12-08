@@ -1,18 +1,29 @@
 //! The facts a worker object states of its row.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use smg_worker::{
     identity::basic::Worker,
     labels::{accepts_media_refs, runs_gateway_pipeline, SUPPORTS_VISION_LABEL},
-    pd::pairing::PAIRING_PROTOCOL_LABEL,
-    worker::{ConnectionMode, ConstrainedDecoding, HealthCheckConfig, WorkerSpec},
+    pd::{
+        encode::{ec_role, encode_handoff, prepared_contract, EncodeHandoff as Form},
+        pairing::PAIRING_PROTOCOL_LABEL,
+        prepared_input::PreparedInputCapability,
+    },
+    worker::{
+        ConnectionMode, ConstrainedDecoding, HealthCheckConfig, RuntimeType, WorkerSpec, WorkerType,
+    },
 };
 
 use super::{
     membership_writer::Over,
     object::{role, KV_CONNECTOR_LABEL, KV_ENGINE_ID_LABEL},
 };
+#[cfg(feature = "controller")]
+use crate::engine::view::Role;
 use crate::{
     engine::{
         demands::DemandFacts,
@@ -20,7 +31,7 @@ use crate::{
     },
     store::{
         pairing::{PairingDescriptor, LAYOUT_FACTS},
-        HealthPolicy, HttpVersion, Overload, WorkerFacts, WorkerRow,
+        EncodeHandoff, EncodeOffer, HealthPolicy, HttpVersion, Overload, WorkerFacts, WorkerRow,
     },
 };
 
@@ -69,6 +80,93 @@ pub(crate) fn takes_images<'a>(label: impl FnOnce(&str) -> Option<&'a String>) -
     label(SUPPORTS_VISION_LABEL).is_none_or(|says| says != "false")
 }
 
+/// The label that names the connector a worker states its role on.
+const EC_CONNECTOR_LABEL: &str = "ec_connector";
+
+/// A worker's end of the encode handoff, as a gateway's own selection reads
+/// a worker: the form its runtime hands an encoded item on in, the roles
+/// its labels state on a connector, that connector, whether it takes an
+/// item's references, and under a prepared input its contract. The form,
+/// the roles and the contract are the worker crate's rules
+/// ([`encode_handoff`], [`ec_role`], [`prepared_contract`]).
+///
+/// The parts are the worker's own: its `runtime`, its type, its `labels`,
+/// whether it processes media by reference (`references`), and the
+/// prepared-input capability it carries (`prepared`). No worker object is
+/// read, so a door reads a worker by this one rule wherever it holds the
+/// parts. The reading of a found worker does ([`facts`]), and so does a
+/// registration call's new row that states no end of its own, where a
+/// build holds that door.
+///
+/// An end takes an item's references where the worker processes them and
+/// its form is a push or a prepared input: a worker that meets at a
+/// rendezvous takes the items its host processed, and no other.
+///
+/// The offer is stated as the store's door holds one
+/// ([`EncodeOffer::normalized`]): a connector past the blanks around it,
+/// and a blank one as none. So a worker that states its row again finds
+/// the row unmoved.
+pub(crate) fn encode_offer(
+    runtime: RuntimeType,
+    kind: WorkerType,
+    labels: &HashMap<String, String>,
+    references: bool,
+    prepared: Option<&PreparedInputCapability>,
+) -> EncodeOffer {
+    let handoff = match encode_handoff(runtime) {
+        Some(Form::Push) => EncodeHandoff::Push,
+        Some(Form::Rendezvous) => EncodeHandoff::Rendezvous,
+        Some(Form::PreparedInput) => EncodeHandoff::PreparedInput,
+        None => EncodeHandoff::None,
+    };
+    let refers = matches!(handoff, EncodeHandoff::Push | EncodeHandoff::PreparedInput);
+    let contract = prepared
+        .filter(|_| handoff == EncodeHandoff::PreparedInput)
+        .and_then(|stated| prepared_contract(stated, kind));
+    let offer = EncodeOffer {
+        handoff,
+        producer: ec_role(labels, "ec_producer"),
+        consumer: ec_role(labels, "ec_consumer"),
+        connector: labels.get(EC_CONNECTOR_LABEL).cloned(),
+        references: refers && references,
+        contract,
+    };
+    offer.normalized()
+}
+
+/// The end of the encode handoff of a registration call's new row whose
+/// registration states no block of one: what a found worker's row states
+/// ([`encode_offer`]), read off the registration's own words. Those are
+/// the row's runtime as its registration names it (`engine_kind`), its
+/// role, the registration's `labels`, and whether the worker processes
+/// media by reference, as the row's demand facts say (`references`).
+///
+/// A row of another role than an encoder's or a prefill's states no end,
+/// as the reading of a found worker reads none of such a worker. A runtime
+/// is read as the worker crate reads a name: one that crate does not know
+/// is no runtime, and states no end.
+///
+/// A registration carries no prepared-input capability. So under a
+/// prepared input the row states the form and no contract, which is no
+/// end: a contract is a registration's block to state.
+#[cfg(feature = "controller")]
+pub(crate) fn unstated_end(
+    engine_kind: &str,
+    role: Role,
+    labels: &HashMap<String, String>,
+    references: bool,
+) -> EncodeOffer {
+    let kind = match role {
+        Role::Encode => WorkerType::Encode,
+        Role::Prefill => WorkerType::Prefill,
+        Role::Single | Role::Decode => return EncodeOffer::default(),
+    };
+    match engine_kind.parse::<RuntimeType>() {
+        Ok(runtime) => encode_offer(runtime, kind, labels, references, None),
+        Err(_) => EncodeOffer::default(),
+    }
+}
+
 /// The facts a provider states of a worker it found, from the object to the
 /// row as the module's table describes. Facts the object does not carry
 /// come from the standing row, or from the store's defaults. The models are
@@ -107,6 +205,16 @@ pub(crate) fn takes_images<'a>(label: impl FnOnce(&str) -> Option<&'a String>) -
 /// and a bit laid on a standing row by another hand does not outlast
 /// this reading.
 ///
+/// An encoder's and a prefill's end of the encode handoff is the worker's
+/// own word too, and no standing row's. This reading takes it of the
+/// worker's runtime, its labels and the prepared-input capability it
+/// carries, by the worker crate's rules ([`encode_handoff`], [`ec_role`],
+/// [`prepared_contract`]), as a gateway's own selection reads a worker. So
+/// a registration whose labels move the end writes it in place, whatever
+/// the standing row states, and an end laid on a standing row by another
+/// hand does not outlast this reading. A worker of another role keeps the
+/// standing row's end: no rule reads an end of it.
+///
 /// The pairing descriptor is the standing row's here too. A host that
 /// states the worker's own reads it of the worker ([`pairing_descriptor`]).
 /// The controller's door states none: its log carries no descriptor. A row
@@ -132,6 +240,14 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
     let checks = &metadata.health_config;
     let (models, widest) = cards(worker);
     let context_window = widest.filter(|_| spec.connection_mode == ConnectionMode::Grpc);
+    let references = accepts_media_refs(worker);
+    let encode = match spec.worker_type {
+        kind @ (WorkerType::Encode | WorkerType::Prefill) => {
+            let prepared = worker.prepared_input();
+            encode_offer(spec.runtime_type, kind, &spec.labels, references, prepared)
+        }
+        WorkerType::Regular | WorkerType::Decode => standing.encode.clone(),
+    };
     let facts = WorkerFacts {
         key: spec.url.clone(),
         engine: engine_of(worker).to_owned(),
@@ -150,7 +266,7 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
         labels: labels(spec, worker.kv_engine_id()),
         zone: standing.zone.clone(),
         pairing: standing.pairing.clone(),
-        encode: standing.encode.clone(),
+        encode,
         vision: takes_images(|name| spec.labels.get(name)),
         max_running: standing.max_running,
         kv_block_size: spec
@@ -179,7 +295,7 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
         drain_settle_secs: window(checks, standing.drain_settle_secs),
         demand_facts: DemandFacts {
             window: context_window.unwrap_or(standing.demand_facts.window),
-            references: accepts_media_refs(worker),
+            references,
             host_pipeline: runs_gateway_pipeline(worker),
             ..standing.demand_facts
         },

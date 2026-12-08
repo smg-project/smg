@@ -622,6 +622,13 @@ impl<'m> Unfiled<'m> {
 /// answer. Under load limits that count sends alone it is judged as any
 /// arrival is, by this host's own count.
 ///
+/// So does every request that states no ticket, once the load limits know
+/// that their host hears no load report
+/// ([`LoadLimits::hears_no_report`]). One that the engine's own placing
+/// call brings, as a route that asks no controller makes it, is held there
+/// as little as one that had no answer. A request that states a ticket
+/// takes its turn's booking as before.
+///
 /// Under `count-only` the same judgment counts and holds nothing. A request
 /// that does not pass is counted `would-hold` and decided at once, with
 /// no part booked: no ticket is issued, and none is taken back. At a pool
@@ -762,10 +769,13 @@ fn step_as<'m>(
     // is held under no load limit that reads a report ([`unjudged`]). Its
     // host hears no load report under a controller, so such a load limit
     // counts no worker there, and would hold the request to its longest
-    // wait. The request goes on, with no ticket and no count. The test
-    // stands behind the load limits' own pass: a request that fits pays
-    // nothing for it.
-    if unjudged(late) && load_limits.reads_reports() {
+    // wait. The request goes on, with no ticket and no count. So does one
+    // that states no ticket, by whichever call, once the load limits know
+    // of such a host ([`LoadLimits::hears_no_report`]). The test stands
+    // behind the load limits' own pass: a request that fits pays nothing
+    // for it.
+    let unheard = ticket.is_none() && load_limits.hears_no_report();
+    if (unjudged(late) || unheard) && load_limits.reads_reports() {
         return Step::Go;
     }
     if !enforce {
@@ -956,15 +966,10 @@ fn filed<'m>(
             trace,
         }))
     };
-    // Under an entry that says `first-fit` the order may choose a ticket
-    // behind its filing: the same ask, with that pass out of line.
+    // Under an entry that says an order other than `fifo` the order may
+    // choose a ticket at its filing: the ask's own pass, out of line.
     let room = &**load_limits;
-    let admitted = if room.hold().entries.chooses() {
-        own.tickets.admit_choosing(&asked, room, own.document, now)
-    } else {
-        own.tickets.admit(&asked, room, own.document, now)
-    };
-    match admitted {
+    match own.tickets.admit(&asked, room, own.document, now) {
         // A new arrival's pass is counted, whatever ticket it stated but
         // one its host minted itself.
         tickets::Admitted::Arrived { booked } => passed(

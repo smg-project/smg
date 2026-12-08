@@ -42,7 +42,7 @@
 //! and a first ask of a band the host's own document holds. That ticket
 //! of the host's own keeps the first ask while it is out. Its frame states
 //! the longest wait of the request's band, which is the admission's but
-//! for a band that an entry of its `bands` names, and the request's next
+//! for a band that an entry names, and the request's next
 //! ask sends no frame:
 //! it waits for the first frame's answer. Where no ask is out, the next
 //! ask sends a new frame. A
@@ -1865,7 +1865,7 @@ impl<G: Generation> Asked<'_, G> {
     /// ask that states it waits for the first frame's answer, with no
     /// second frame ([`InProcess::place_asked`]). The admission's cap
     /// bounds those tickets in
-    /// one host, and the cap of an entry of its `bands` those of the
+    /// one host, and the cap of an entry those of the
     /// entry's bands: a request over either is shed under the admission's
     /// name. The host's engine counts such a request and its ticket in
     /// the admission's series ([`InProcess::render_series`]), and its
@@ -2000,6 +2000,10 @@ impl<G: Generation> Asked<'_, G> {
                 // takes it at that ticket's turn, with the turn's booking
                 // ([`tickets::engines`]).
                 let engines = |stated: Ticket| tickets::engines(stated.id);
+                // A host whose ask has no answer asks a controller, and
+                // says so to its engine where no reader of its controller's
+                // specs said it first ([`InProcess::asks_a_controller`]).
+                engine.asks_a_controller();
                 let request = &PlaceRequest {
                     unjudged: !request.ticket.is_some_and(engines),
                     ..*request

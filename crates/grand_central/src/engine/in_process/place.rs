@@ -1400,8 +1400,9 @@ impl InProcess {
     /// orders by its rows
     /// ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows)),
     /// a single request's
-    /// rule is asked of its whole list first, but for the one exception
-    /// the rule's own doc names ([`PlaceRequest::admits`]). Behind the
+    /// rule is asked of its whole list first, but for the exceptions
+    /// the rule's own doc names ([`PlaceRequest::admits`]): a draw of two
+    /// workers asks it of the workers drawn. Behind the
     /// first decision
     /// none of whose picks can be sent to, whether the rule refused them
     /// or they were not ready, it is given up and the rule is asked of
@@ -1647,8 +1648,11 @@ impl InProcess {
     /// rule is asked of no list there. It books its decode with
     /// its prefill, as a pair's own does. Under a binding whose decode
     /// side alone is such a ring, a request the pass is laid for that
-    /// names a worker is shed under `target-worker` for the decode's
-    /// side: an encode request's decision counts no number.
+    /// names a worker goes to the decode at its number, behind the
+    /// prefill its profile picks: its decision counts the number among
+    /// the decodes its encode pass admits. A number that reaches none of
+    /// them sheds the request under `target-worker` for the decode's
+    /// side, and so does every number under a binding that lists labels.
     ///
     /// Declined by name ([`ShedReason::PolicyDeclined`]): a request that
     /// carries encode items over other lists than an encode request's
@@ -1764,7 +1768,7 @@ impl InProcess {
     /// this call: one dropped before its first poll gives the ticket up
     /// too. A ticket whose turn is never asked ends five seconds behind
     /// its turn or, with no turn, behind its longest wait. Until then a
-    /// waiting ticket counts toward `queue_size`, and a turned one keeps
+    /// waiting ticket counts toward the hold's cap, and a turned one keeps
     /// the part its turn booked: [`Self::give_up`] is the host's word for
     /// it.
     ///

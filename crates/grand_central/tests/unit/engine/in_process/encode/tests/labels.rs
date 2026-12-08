@@ -238,8 +238,8 @@ fn a_labelled_encode_requests_demand_is_judged_among_the_workers_that_carry_its_
 /// lists no label. One list alone is no pair: over a list of no decode
 /// the answer is the pair's own over no candidate. A subset hint is the
 /// pair's to answer by its name. A request that names its decode by a
-/// number is declined under the number's name by the engine's pass, which
-/// counts none. No worker of these lists carries the label.
+/// number beside no places is declined under the number's name by the
+/// engine's pass. No worker of these lists carries the label.
 #[test]
 fn what_stands_ahead_of_an_encode_requests_labels_shed_reads_as_under_any_binding() {
     let none: &[bool] = &[false, false];
@@ -262,4 +262,61 @@ fn what_stands_ahead_of_an_encode_requests_labels_shed_reads_as_under_any_bindin
         refused(&carrying(gold(MODEL), [none; 3]), None, None).0,
         none_carries(Some(PairSide::Prefill)).0
     );
+}
+
+/// A number beside places, under a binding that lists labels, misses its
+/// worker for the decode's side, whatever the number and whatever the
+/// decodes carry. The pass counts a number among the decodes it is lent,
+/// and the door takes no labels' road with one: its count under labels is
+/// not built. Under a binding that lists no label the same request is
+/// placed.
+///
+/// Beside no places the number is declined by the pass under either
+/// binding, with a demand as with none. Where the demand leaves a decode
+/// out, its cut states places that the decodes' host never lent, and the
+/// number counts none of them.
+#[test]
+fn a_labelled_encode_requests_number_misses_beside_places_and_is_declined_beside_none() {
+    let all: &[bool] = &[true, true];
+    let missed = (
+        ShedReason::NoEndpoints,
+        "target-worker",
+        Some(PairSide::Decode),
+    );
+    let declined = Some((ShedReason::PolicyDeclined, "target-worker"));
+    let on_seven = Demands {
+        runtime: 7,
+        ..Demands::default()
+    };
+    for (model, labelled) in [(MODEL, true), ("model-b", false)] {
+        let mut host = carrying(gold(model), [all; 3]);
+        for list in 0..3 {
+            host.says(list, |_| on(7));
+        }
+        host.places = [None, Some(vec![0, 1])];
+        for number in [0, 1] {
+            let answer = refused(&host, None, Some(number));
+            if labelled {
+                assert_eq!(answer, (Some(missed), 0), "{model}: {number}");
+            } else {
+                assert_eq!(answer.0, None, "{model}: {number} is placed");
+            }
+        }
+        host.places = [None, None];
+        for demands in [Demands::default(), on_seven] {
+            host.demands = demands;
+            let answer = refused(&host, None, Some(1)).0;
+            let said = answer.map(|(reason, stage, _)| (reason, stage));
+            assert_eq!(said, declined, "{model}: beside no places");
+        }
+        // The first decode is on another runtime, so the demand's cut states
+        // the second decode's place alone.
+        host.demands = on_seven;
+        host.says(1, |place| on(if place == 0 { 8 } else { 7 }));
+        for number in [0, 1] {
+            let answer = refused(&host, None, Some(number)).0;
+            let said = answer.map(|(reason, stage, _)| (reason, stage));
+            assert_eq!(said, declined, "{model}: {number} beside a cut");
+        }
+    }
 }

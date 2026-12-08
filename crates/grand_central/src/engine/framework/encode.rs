@@ -1002,9 +1002,13 @@ impl Engine {
     /// `affinity-column`, as the pair entry names it. So does
     /// a column on the request, or rows named on it, before a stage of the
     /// encode side is asked. A number on the decode side
-    /// ([`Constraints::target_worker`]) names `target-worker`: this entry
-    /// counts none. A request's one call holds an encode request to the
-    /// pair it names by the places of that pair's two lists.
+    /// ([`Constraints::target_worker`]) beside no places names
+    /// `target-worker`, as the pair entry names it. Beside places the
+    /// pair's decision counts it among the decodes this pass admits: a
+    /// decode that takes no images takes no number of a request held to
+    /// them. A request's one call holds an encode request to the pair it
+    /// names by the places of that pair's two lists, and lends the decodes'
+    /// places where the decode's side alone reads the number.
     ///
     /// The one list this side hands on in a pool's stead, the encoders it
     /// offers a key, is numbered anew. A mask ([`Constraints::stalled`])
@@ -1236,12 +1240,20 @@ impl Engine {
             *room = turned_away(ShedReason::PolicyDeclined, AFFINITY_COLUMN, unbound);
             return;
         }
-        // This entry counts no number: one on its decode side is declined.
-        // A request's call holds an encode request to the pair it names by
-        // places.
+        // A number on the decode side beside no places is declined, as the
+        // pair's entry declines it. Beside places the pair's decision
+        // counts it below, among the decodes this pass admits. The road of
+        // a number is said to be the rare one, so that its read of the
+        // places stays behind the test of the number: built as one test
+        // with it, that read costs a decision that states no number five
+        // instructions or more here, and behind a call more still
+        // (counted with Callgrind).
         if decode_cx.target_worker.is_some() {
-            *room = turned_away(ShedReason::PolicyDeclined, TARGET_WORKER, unbound);
-            return;
+            std::hint::cold_path();
+            if decode_cx.places.is_none() {
+                *room = turned_away(ShedReason::PolicyDeclined, TARGET_WORKER, unbound);
+                return;
+            }
         }
         debug_assert_indexed(encode.encoders);
         debug_assert_cells(encode.signal_cells, encode.encoders);
@@ -1463,7 +1475,9 @@ impl Engine {
         // No gap of the pairs' membership stands, and the encoders' places
         // hold the request off every encoder that takes it. The decision
         // says whose places they are ([`Scratch::shed_over`]): a side of
-        // the pair held off below bears the same name, and says no word.
+        // the pair held off below bears the same name. The decodes' side
+        // says its word there too, and the prefills' says none: no call
+        // reads one behind that refusal.
         if held_off {
             scratch.shed_over = Some(ShedOver::Encoders);
             *room = gap(PLACES);
@@ -1508,6 +1522,10 @@ impl Engine {
             let (whole, stated) = (pools.decodes.len(), decode_cx.places);
             let admitted = admitted_places(&mut side.decode_places, whole, stated, sees);
             let Some(places) = admitted else {
+                // The decision says the decodes: a call that lent it the
+                // decodes its request's number counts tells this refusal
+                // from the prefills' by the word.
+                scratch.shed_over = Some(ShedOver::Decodes);
                 *room = gap(PLACES);
                 return;
             };

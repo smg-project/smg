@@ -121,6 +121,15 @@ request ──> route (HTTP or gRPC, any family)
   A side with nobody open is the fleet's own state, and it is the role, the prefills first, whatever side the engine's refusal names.
   Where both sides stand open, the role is the side the engine's refusal names, and the decode's where it names none.
 
+  One refusal is asked of the engine once more ahead of that verdict: a pair's own request that the engine shed for want of a worker.
+  It is asked where each side holds a worker that the request may use and that is available now: ready, with its circuit not open, under its thresholds and under no liveness doubt.
+  A veto can lift between the engine's read of a worker and the gateway's, and classic makes one pass more there.
+  The second answer is the request's, and no pair is asked a third time.
+  The first refusal's count is taken back ahead of the second ask (`InProcess::take_back`), so the engine counts the answer of the call, once.
+  An encode request and a pair under a controller's answer are asked once.
+  A refusal that no veto caused is asked twice in that state too: a stage, a binding's labels or a hard demand that keeps nobody of a side.
+  A pair that the second ask places books no part of its admission's load limits ahead of its send, as a pair asked again behind a prefill's wait books none.
+
   The role's pool gives the verdict.
   A pool that the gateway sheds for overload keeps its overload answer, and the refusal's line names no stage of the engine.
   Any other pool reads as unavailable, whatever stage emptied a side.
@@ -165,9 +174,9 @@ request ──> route (HTTP or gRPC, any family)
   A client that leaves gives its ticket up, behind its turn too.
   A full hold and a closed step are the engine's typed word of a refusal (`Unplaced::refusal`), read where a limit's refusal is: every route answers them, behind a pool nobody is in, which keeps its own.
 
-  The start refuses an admission under `enforce` beside the priority scheduler, at its `mode`: a request waits for its class in one hold alone.
-  With no controller it also refuses the admission at which the caps of such admissions reach `max_concurrent_requests`, at its `queue_size`: a held request keeps its place in flight.
-  Under a controller `queue_size` is the fleet's, so the gateway refuses no spec by it.
+  The start refuses an admission under `enforce` beside the priority scheduler, at its `scheduler.mode`: a request waits for its class in one hold alone.
+  With no controller it also refuses the admission at which the caps of such admissions reach `max_concurrent_requests`, at its `scheduler.size`: a held request keeps its place in flight.
+  Under a controller that cap is the fleet's, so the gateway refuses no spec by it.
   It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
   A pair that had its turn takes its prefill slot like any pair.
@@ -197,7 +206,8 @@ request ──> route (HTTP or gRPC, any family)
   The engine's first ask then places nobody where classic places the request, or places it where classic refuses it.
   Behind such a miss the number is counted once more, as classic counts it (below).
 
-  Where the decode's side alone runs consistent hashing, the engine places no such request (section 8.2), also where classic places it.
+  Where the decode's side alone runs consistent hashing, the engine's first ask counts the decode's number itself, behind the prefill its profile picks (section 8.2).
+  It counts among the decodes the route's rules take and its encode pass admits, as classic counts among the open partners its filter takes.
   A number that reaches no worker is the engine's miss too, said ahead of the binding's verdict below.
   For the first ask the gateway's whole rule for a request that names its worker is **[planned]**: behind a miss the stage states it (below).
 

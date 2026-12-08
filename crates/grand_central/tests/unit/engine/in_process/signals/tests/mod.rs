@@ -212,7 +212,7 @@ fn reads(signal: &str, pick: &str) -> String {
 /// capacity.
 const ROOM: &str = r#"{"has-room":{
     "used":{"signal.kv_tokens_used":1,"request.prompt_tokens":1},
-    "capacity":"signal.kv_tokens_capacity"}}"#;
+    "capacity_per_worker":"signal.kv_tokens_capacity"}}"#;
 
 fn url(at: usize) -> String {
     format!("http://worker-{at}:8000")

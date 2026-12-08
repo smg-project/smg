@@ -69,13 +69,13 @@ profiles:
       - healthy
       - has-room:
           used: { load.resident_tokens: 1, sent.tokens: 1, request.prompt_tokens: 1 }
-          capacity: 200000
+          capacity_per_worker: 200000
           headroom: 0.05
     score: [least-load]
     pick: best
 ```
 
-- A worker has room where `used <= (1 - headroom) * capacity`.
+- A worker has room where `used <= (1 - headroom) * capacity_per_worker`.
 
 - `used` adds each named value times its coefficient, in the document's units.
 
@@ -97,7 +97,7 @@ profiles:
 
 - A `sent.` name reads the profile's count of sends, so the profile may set `sent_ttl_ms`.
 
-- `capacity` is a number above zero, or a declared signal written `signal.<name>`.
+- `capacity_per_worker` is a number above zero, or a declared signal written `signal.<name>`.
 
 - A worker whose capacity reads zero or less has no room, and so has one whose capacity has no fresh value.
 
@@ -105,7 +105,7 @@ profiles:
 
 - An empty map is refused by the part it lacks.
 
-- A null under the name is refused with both forms named: a rule with `used` and `capacity`, or the bare name, which reads the host's bit.
+- A null under the name is refused with both forms named: a rule with `used` and `capacity_per_worker`, or the bare name, which reads the host's bit.
   That holds whichever reader takes the document.
 
 - A profile that names the rule is asked a filter at a time.
@@ -148,6 +148,21 @@ So the mean, and the least cost, count no worker the request cannot be sent to.
 The `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets are such profiles.
 The engine asks the rule of every worker of the list first.
 It does so in a host's own process: a served controller is sent no rule, and decides over the whole list.
+
+The `power_of_two` preset spares a first attempt that states no demand and no budget that cost, over sixteen workers or more.
+Its two workers are drawn among the ones the rule takes: the rule is asked of each worker a draw lands on, and of no other.
+Where the rule takes too few workers for two draws to hold, it is asked of the list as above.
+So it is over a list that holds a worker of several ranks, and under a spec that names another kind of single place beside such a profile.
+
+A rule that takes few workers runs its draws out often.
+So behind draws that did not hold, the list's next requests under a rule try no draw: one, then three, seven and fifteen, until a draw holds again.
+A list of 64 workers or more waits later and for fewer requests, and one of 4,096 or more does not wait.
+
+Another rule's draw that holds ends that wait.
+So a list keeps, for a while, that a rule taking few of its workers sent it a request.
+A request under a rule then has the rule asked of two workers drawn at random ahead of its draw, and of a third where the two differ.
+Where the rule refuses most of them, no draw is tried: the rule is asked of the list at once.
+So on a list whose requests state two rules, the one that takes few workers pays those calls and not a draw at each request.
 
 Under these scorers a pair and an encode request are not decided so: their first decision reads every worker their filters keep.
 Neither is a request under `bucket`, which places a prefill.
@@ -374,7 +389,7 @@ The classic policy draws from a generator of its thread, so its picks do not rep
   Its sizes go to the worker below it meanwhile, else to the one above.
   When it serves the model again, it takes its range back and no other range moves.
 
-- The next worker that joins settles the kept places.
+- The next worker that registers, of any model or role, settles the kept places at each model's next prefill request.
   A worker that is back by then keeps its place, and any other loses it: the sizes are split evenly among the workers left.
 
 - A model whose last worker left keeps its booked sizes, and its next workers' ranges are cut from them.
@@ -387,6 +402,7 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 **Limits.**
 The stage keeps the booked sizes of at most 64 models that have no worker.
+Each of them keeps its window of bookings, so 64 such windows may stand.
 Past that, the model that lost its workers first starts again from an even split.
 
 **Differences from the gateway's built-in `bucket`.**
@@ -571,6 +587,7 @@ With no tree lent, or no entry named, the engine names it no holder.
 Under the kind `hash` no tree is asked for.
 
 - Cache events are token blocks, so the index of cache events is never asked for a text request.
+  A host that lends no string tree has its token tree read for one beside an index that holds a block too.
 
 - Where `prefix-affinity` reads the record of sent prefixes, it speaks for every worker of a text request's list, whatever the index holds for the worker.
 

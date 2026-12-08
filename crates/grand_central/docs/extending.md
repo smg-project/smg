@@ -542,6 +542,9 @@ The stock `prefix-affinity`, `warmup-slice`, `least-load` and `resident-work` an
 So does `least-cost` where its `unreported` says `over-least`, or its `margin` is above zero.
 So does `consistent-hash` where it sets `bounded_load`.
 
+A stock picker that draws two workers spares a first attempt with no demand and no budget that cost: the draw asks the rule of the workers it lands on.
+It does so in a spec whose every single place is such a draw, over sixteen workers or more, none of several ranks.
+
 These methods may move behind one `hints()` value before the first release.
 [`best` with a sample](stages.md#best-with-a-sample) lists the stock scorers that work on a draw.
 

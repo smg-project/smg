@@ -54,10 +54,10 @@ const NUMBERED: &str = r#", "routing_key": { "sources": [
 /// its profile.
 fn estimating(held: bool, key: &str) -> AppliedSpec {
     let (admissions, admission) = if held {
-        let admissions = r#""admissions": { "batch": { "enabled": true, "mode": "enforce",
-            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 1 }],
-            "queue_timeout_ms": 1000, "queue_size": 8,
-            "retry_after_s": { "min": 1, "max": 2 } } },"#;
+        let admissions = r#""admissions": { "batch": {
+            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
+            "scheduler": { "mode": "enforce", "retry_after_s": { "min": 1, "max": 2 },
+              "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }] } } },"#;
         (admissions, r#", "admission": "batch""#)
     } else {
         ("", "")

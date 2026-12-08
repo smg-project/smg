@@ -500,3 +500,89 @@ fn a_spent_budget_answers_behind_a_first_decisions_wait_once_its_rule_was_asked(
         assert_eq!((engine.faults(), engine.unheard()), (0, 0));
     }
 }
+
+/// A pair's own request that states a hard demand and reads a cell whose
+/// word stands reads no clock at its hold, as one that states no demand
+/// reads none: the count of its budget starts at its first ask. Both
+/// pickers of the pair take turns, and the rule refuses the first
+/// prefill. A first request fills the cell. A second states an input
+/// window, which every worker meets: its hold reads the cell's word and
+/// asks the rule of no list, so its call keeps no instant. With no cell
+/// lent the same request's hold asks the rule, and the count starts ahead
+/// of it. So it does over a cell that holds no word yet, and over one
+/// that keeps the prefills' word alone: a rule that takes no prefill
+/// leaves the decodes unasked, and a later call may ask them.
+#[test]
+fn a_demanding_pair_that_reads_a_standing_cell_reads_no_clock_at_its_hold() {
+    use super::super::super::pair::Ahead;
+
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 1;
+    let engine = hosted(engine_of(&document));
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let refused = lists.prefill_id(0);
+    let rule = |worker: &dyn Worker| worker_id(worker) != refused;
+    let cell = RuleCell::new();
+    let pair = lists.under(&classes, &Open);
+    let filling = PlaceRequest {
+        budget_micros: 10_000_000,
+        admits: Some(&rule),
+        admits_kept: Some(&cell),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+    };
+    let placement = engine.place(&filling).expect("the rule's pair");
+    assert_eq!(lists.places(&placement).0, 1, "the prefill the rule takes");
+    drop(placement);
+
+    let demanding = PlaceRequest {
+        demands: Demands {
+            input_window: 1_024,
+            ..Demands::default()
+        },
+        ..filling
+    };
+    let mut call = Call::default();
+    let held = Ahead::apart(engine.loaded(), &demanding, &pair, &mut call);
+    assert!(held.is_ok_and(|held| held.takes_of_both), "the cell's word");
+    assert!(call.began.is_none(), "a word that stands: no clock is read");
+
+    let unlent = PlaceRequest {
+        admits_kept: None,
+        ..demanding
+    };
+    let mut call = Call::default();
+    let held = Ahead::apart(engine.loaded(), &unlent, &pair, &mut call);
+    assert!(held.is_ok_and(|held| held.takes_of_both), "the rule's word");
+    assert!(call.began.is_some(), "the rule is asked: the count starts");
+
+    let fresh = RuleCell::new();
+    let first = PlaceRequest {
+        admits_kept: Some(&fresh),
+        ..demanding
+    };
+    let mut call = Call::default();
+    let held = Ahead::apart(engine.loaded(), &first, &pair, &mut call);
+    assert!(
+        held.is_ok_and(|held| held.takes_of_both),
+        "the word it keeps"
+    );
+    assert!(call.began.is_some(), "no word yet: the count starts");
+
+    let nobody = |_: &dyn Worker| false;
+    let half = RuleCell::new();
+    let alone = PlaceRequest {
+        admits: Some(&nobody),
+        admits_kept: Some(&half),
+        ..demanding
+    };
+    for _ in 0..2 {
+        let mut call = Call::default();
+        let held = Ahead::apart(engine.loaded(), &alone, &pair, &mut call);
+        assert!(held.is_ok_and(|held| held.nobody), "no prefill is taken");
+        let kept = (half.prefills.get().is_some(), half.decodes.get().is_some());
+        assert_eq!(kept, (true, false), "the prefills' word alone");
+        assert!(call.began.is_some(), "one word of two: the count starts");
+    }
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}

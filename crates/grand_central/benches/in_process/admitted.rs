@@ -99,8 +99,8 @@
 //! pass from caller to caller: under `--room 1` one behind another, each
 //! behind the wake of the one caller whose turn came.
 //!
-//! `--bands 1`: the admission of a run that times a ticket lists one entry
-//! of `bands`, for band 0 alone, with a cap of 4 tickets and a longest
+//! `--bands 1`: the admission of a run that times a ticket lists one queue
+//! of its own, for band 0 alone, with a cap of 4 tickets and a longest
 //! wait of half a second: each ticket of the run reads its entry's two
 //! words and is counted under its entry. No run reaches the cap. The count
 //! beside the same run without the switch is what a band's own words cost
@@ -112,24 +112,35 @@
 //! the entry's first ticket is asked its age and the order goes on. The
 //! count beside `--bands 1` is what an entry that ages costs such a turn.
 //!
-//! `--bands 3`: that entry says `first-fit` too (`queue_order`). A ticket's
+//! `--bands 3`: that entry says `first-fit` too (`order`). A ticket's
 //! filing then takes a look at its part, and an order that stops at its
 //! first ticket reads on through that ticket's band. The count beside
 //! `--bands 2` is what the word costs: a look a filing, and under
 //! `enforced-stopped` a pass over the one ticket that waits.
 //!
-//! `--order W`: the admission lists one entry for band 0 that says the
-//! order `W` by its word (`queue_order`) and ages at 400 milliseconds, as
+//! `--order W`: the admission lists one queue for band 0 that says the
+//! order `W` by its word (`order`) and ages at 400 milliseconds, as
 //! every order but `fifo` asks. Under a run that times one caller's ticket
 //! the entry keeps the cap and the wait of `--bands`, so `--order
 //! first-fit` is the document of `--bands 3`. Under `enforced-queue` it
-//! takes the admission's own cap and wait, which hold a ticket of every
+//! takes the other bands' cap and wait, which hold a ticket of every
 //! caller: the turns a second beside the same run under another order are
 //! what an order costs a queue with every caller in it. An order that the
 //! validator refuses stops the run in the validator's words.
 //!
-//! `--reserve 1`: the admission holds band 1 too, and lists an entry of
-//! `bands` for it that reserves a quarter of every load limit. Each request
+//! `--sizes K`: the plain prompt is cut into `K` equal parts, and each
+//! request of a run of `enforced-queue` states its first part, its first
+//! two, and so on to all `K`: one of those prompts, by its turn's seed.
+//! The load limit then counts tokens (`sent.tokens`) and holds `--room` of
+//! the largest prompt, so a ticket fits by its size: a small one where a
+//! large one does not. `--tenants K`: each request of such a run states
+//! one of `K` tenants by its turn's seed. Without the two, every ticket of
+//! a queue is one prompt of no tenant, and an order that reads a ticket's
+//! size, its fit or its tenant finds them all equal: the line then says
+//! what the order costs to keep, and nothing of what it chooses.
+//!
+//! `--reserve 1`: the admission holds band 1 too, and lists a queue of
+//! its own for it that reserves a quarter of every load limit. Each request
 //! of the run, of band 0, reads its band's level and is judged under three
 //! quarters of each load limit's ceiling, which no run reaches. A run that
 //! times a ticket keeps the load limit that one request fills: its band's
@@ -138,7 +149,7 @@
 //! of a band under it. An admission that holds the requests' band takes
 //! the switch.
 //!
-//! `--reserve 2`: the admission lists that entry for band -1, under the
+//! `--reserve 2`: the admission lists that queue for band -1, under the
 //! requests' own. Each request of the run reads its band's level, with no
 //! reserve over it, and is judged under each load limit's whole ceiling.
 //! The count beside the same run without the switch is what the entry
@@ -219,9 +230,14 @@
 //! the limits' name. The count beside the run under `enforce` sets a
 //! refused request against a passed one.
 
+use std::borrow::Cow;
+
 use smg_grand_central::{
     document::{AppliedSpec, BindingAdmission, PolicySpec},
-    engine::{InProcess, PlaceRequest, PublishedList, Ticket, Unplaced, WorkerLists},
+    engine::{
+        InProcess, PlaceRequest, PromptEntry, PublishedList, Ticket, TokenKey, Unplaced,
+        WorkerLists,
+    },
     stages::StageRegistry,
     tracking::{Placement, ReleaseReason},
 };
@@ -272,19 +288,25 @@ pub(super) fn room(run: &Run) -> usize {
 /// cell, by one caller at the one call: the load limit holds one request, so a
 /// second caller's turn would find it full. And one that names its
 /// admission at another model's binding anywhere but in an encode
-/// request's cell, and one that lists an entry of `bands` where it times
+/// request's cell, and one that lists a queue of one band where it times
 /// no ticket of one caller, and one that reserves room where its admission
 /// does not hold the requests' band. A run of `enforced-mix` takes any
 /// number of callers, at the one call of a single request's cell and by
 /// the clock (`--seconds`): its load limit holds a request a caller. It
 /// takes no `--limit`: its requests state no tenant, so a limit by tenant
 /// would count none of them, and a refused request is none of its kinds.
-/// So it is with a run of `enforced-queue`, whose load limit holds fewer
-/// requests than the run has callers, or the one caller's one: with room
-/// for every caller the order would empty, and a request would pass. A run
-/// names its order (`--order`) where it times one caller's ticket or every
-/// caller's (`enforced-queue`), and beside no `--bands`: the order's entry
-/// is the one entry of the requests' band.
+/// A run of `enforced-queue` takes none either, whatever tenant its
+/// requests state (`--tenants`): a refused request is none of its kinds.
+/// Its load limit holds fewer requests than the run has callers, or the
+/// one caller's one: with room for every caller the order would empty, and
+/// a request would pass. A run names its order (`--order`) where it times
+/// one caller's ticket or every caller's (`enforced-queue`), and beside no
+/// `--bands`: the order's entry is the one entry of the requests' band. A
+/// run of `enforced-queue` alone states sizes for its prompts (`--sizes`):
+/// no more of them than the plain prompt has tokens. Its room then counts
+/// the largest prompt, and a caller holds the mean one: the room stays
+/// under what the callers hold. And it reserves no room (`--reserve`): a
+/// band's share of room for one would not hold the largest prompt.
 pub(super) fn fits(run: &Run) {
     let by_its_file = ["pair_", "encode_"]
         .iter()
@@ -301,7 +323,7 @@ pub(super) fn fits(run: &Run) {
     );
     assert!(
         !run.ticketed.by_many() || run.limit.is_none(),
-        "--limit: a request of enforced-mix or enforced-queue states no tenant, and a refused one is none of its kinds"
+        "--limit: no run of enforced-mix or enforced-queue takes one: a refused request is none of its kinds"
     );
     assert!(
         run.room == 0 || run.ticketed == Ticketed::Queue,
@@ -317,7 +339,7 @@ pub(super) fn fits(run: &Run) {
     );
     assert!(
         run.line == Term::Requests || run.ticketed == Ticketed::No,
-        "--line: a run that times a ticket keeps its load limit of requests"
+        "--line: a run that times a ticket names no term: its load limit counts requests, or tokens under --sizes"
     );
     assert!(
         !run.bands || !(run.ticketed == Ticketed::No || run.ticketed.by_many()),
@@ -330,6 +352,25 @@ pub(super) fn fits(run: &Run) {
     assert!(
         run.order.is_none() || !run.bands,
         "--order: its entry is the one entry of the requests' band, beside no --bands"
+    );
+    assert!(
+        run.sizes == 0 || run.ticketed == Ticketed::Queue,
+        "--sizes: a run of enforced-queue"
+    );
+    assert!(
+        run.sizes as usize <= place::PROMPT.len(),
+        "--sizes: no more sizes than the plain prompt has tokens"
+    );
+    // The room counts the largest prompt, and a caller holds the mean one:
+    // half the smallest and the largest together.
+    let sizes = run.sizes as usize;
+    assert!(
+        sizes == 0 || 2 * sizes * room(run) < run.callers.max(2) * (sizes + 1),
+        "--sizes: room for fewer of the largest prompt than the callers hold of the mean one: with more, most requests would pass"
+    );
+    assert!(
+        sizes == 0 || run.reserve == 0,
+        "--sizes: beside no --reserve: a band's share of room for one would not hold the largest prompt"
     );
     assert!(
         run.reserve == 0 || run.admission == Some(true),
@@ -371,6 +412,16 @@ impl Term {
             Self::Tokens => "sent.tokens",
             Self::Uncached => "sent.uncached_tokens",
         }
+    }
+}
+
+/// The term of the run's load limits: what the run states (`--line`), and
+/// under `--sizes` the tokens, by which a ticket fits or does not.
+const fn line(run: &Run) -> Term {
+    if run.sizes == 0 {
+        run.line
+    } else {
+        Term::Tokens
     }
 }
 
@@ -478,7 +529,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     // shadow of another model put ahead of it.
     let own = run.other_models + usize::from(run.shadow == Shadowed::Other);
     let binding = &document.bindings[own];
-    let mut written = vec![r#""enabled":true"#.to_owned()];
+    let mut written = Vec::new();
     // Whether a load limit reads the encoders' reports: under the plan `epd`.
     let mut gated = false;
     if let Some(held) = run.admission {
@@ -494,7 +545,9 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // A run that times a ticket keeps a load limit that one request fills:
         // its ceiling, over the list's workers, is a request and a half.
         // Under `enforced-mix` it holds one request a caller, and a half,
-        // and under `enforced-queue` the run's room, and a half.
+        // and under `enforced-queue` the run's room, and a half. Under
+        // `--sizes` that room is in tokens: as many of the largest prompt,
+        // and half a token.
         // Any other run's load limit no run reaches, in requests or in tokens.
         let capacity = match run.ticketed {
             Ticketed::No if run.line != Term::Requests => "1e12".to_owned(),
@@ -503,11 +556,17 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
                 (1.5 / run.workers as f64).to_string()
             }
             Ticketed::Mix => ((run.callers as f64 + 0.5) / run.workers as f64).to_string(),
+            Ticketed::Queue if run.sizes != 0 => {
+                let step = place::PROMPT.len() / run.sizes as usize;
+                let tokens = room(run) * step * run.sizes as usize;
+                ((tokens as f64 + 0.5) / run.workers as f64).to_string()
+            }
             Ticketed::Queue => ((room(run) as f64 + 0.5) / run.workers as f64).to_string(),
         };
-        let term = run.line.word();
-        let load_limit =
-            |pool: &&str| format!(r#"{{{pool}"used":{{"{term}":1}},"capacity":{capacity}}}"#);
+        let term = line(run).word();
+        let load_limit = |pool: &&str| {
+            format!(r#"{{{pool}"used":{{"{term}":1}},"capacity_per_worker":{capacity}}}"#)
+        };
         let mut load_limits: Vec<_> = pools.iter().map(load_limit).collect();
         // Under `elsewhere` no request of the run is the admission's: its
         // document writes no load limit of the encoders, but for the word that
@@ -515,62 +574,11 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         let load_limited = !run.elsewhere || run.elsewhere_encoders;
         gated = binding.profiles.contains_key("encode") && load_limited;
         if gated {
-            load_limits
-                .push(r#"{"pool":"encode","used":{"load.queued":1},"capacity":1e9}"#.to_owned());
-        }
-        if run.enforced {
-            written.push(r#""mode":"enforce""#.to_owned());
+            let encode = r#"{"pool":"encode","used":{"load.queued":1},"capacity_per_worker":1e9}"#;
+            load_limits.push(encode.to_owned());
         }
         if run.shared {
             written.push(r#""share":0.5"#.to_owned());
-        }
-        // Under `--reserve 1` the admission holds the band over the
-        // requests' too: its entry reserves room there.
-        if held {
-            let most = u8::from(run.reserve == 1);
-            written.push(format!(r#""priority":{{"max":{most}}}"#));
-        }
-        // An entry for the band of the run's requests, inside the cap and
-        // under the wait that the admission states below. Where it ages,
-        // its threshold stands under its own wait. An entry that says
-        // `first-fit` ages too, as the validator asks. And one for the
-        // band over it, which reserves a quarter of every load limit: the
-        // requests' band reads the rest. Or that one for the band under
-        // it: the requests' band reads the whole.
-        let mut entries = Vec::new();
-        // The entry of a run that names its order. It ages, as every order
-        // but `fifo` asks. One caller's keeps the cap and the wait of
-        // `--bands`. The entry of `enforced-queue` takes the admission's
-        // own, which hold a ticket of every caller.
-        let ordered = run.order.as_ref().map(|order| {
-            let own = if run.ticketed.by_many() {
-                ""
-            } else {
-                r#""queue_size":4,"queue_timeout_ms":500,"#
-            };
-            format!(
-                r#"{{"priority":{{"min":0,"max":0}},{own}"starvation_threshold_ms":400,"queue_order":"{order}"}}"#
-            )
-        });
-        if let Some(ordered) = &ordered {
-            entries.push(ordered.as_str());
-        }
-        if run.bands {
-            entries.push(if run.first_fit {
-                r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500,"starvation_threshold_ms":400,"queue_order":"first-fit"}"#
-            } else if run.ages {
-                r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500,"starvation_threshold_ms":400}"#
-            } else {
-                r#"{"priority":{"min":0,"max":0},"queue_size":4,"queue_timeout_ms":500}"#
-            });
-        }
-        match run.reserve {
-            1 => entries.push(r#"{"priority":{"min":1,"max":1},"reserved_share":0.25}"#),
-            2 => entries.push(r#"{"priority":{"min":-1,"max":-1},"reserved_share":0.25}"#),
-            _ => {}
-        }
-        if !entries.is_empty() {
-            written.push(format!(r#""bands":[{}]"#, entries.join(",")));
         }
         // The most tickets that wait at once: eight, or where many callers
         // take them two a caller where that is more, so no ticket of the
@@ -580,9 +588,91 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         } else {
             8
         };
+        // The highest band that the scheduler holds: the band of the run's
+        // requests, zero. Under `--reserve 1` it holds the band over the
+        // requests' too: a queue reserves room there. A run whose requests
+        // are not held holds the bands under theirs.
+        let most = if held {
+            i32::from(run.reserve == 1)
+        } else {
+            -1
+        };
+        // A queue of its own for the band of the run's requests, inside
+        // the cap and under the wait that the other bands' queues state
+        // below. Where it ages, its threshold stands under its own wait. A
+        // queue that says `first-fit` ages too, as the validator asks. And
+        // one for the band over it, which reserves a quarter of every load
+        // limit: the requests' band reads the rest. Or that one for the
+        // band under it: the requests' band reads the whole.
+        let mut own: Vec<(i32, String)> = Vec::new();
+        // The queue of a run that names its order. It ages, as every order
+        // but `fifo` asks. One caller's keeps the cap and the wait of
+        // `--bands`. The queue of `enforced-queue` takes the cap and the
+        // wait of the other bands, which hold a ticket of every caller.
+        if let Some(order) = &run.order {
+            let sized = if run.ticketed.by_many() {
+                format!(r#""size":{waiting},"timeout_ms":1000"#)
+            } else {
+                r#""size":4,"timeout_ms":500"#.to_owned()
+            };
+            let words = format!(r#"{sized},"starvation_threshold_ms":400,"order":"{order}""#);
+            own.push((0, words));
+        }
+        if run.bands {
+            let words = if run.first_fit {
+                r#""size":4,"timeout_ms":500,"starvation_threshold_ms":400,"order":"first-fit""#
+            } else if run.ages {
+                r#""size":4,"timeout_ms":500,"starvation_threshold_ms":400"#
+            } else {
+                r#""size":4,"timeout_ms":500"#
+            };
+            own.push((0, words.to_owned()));
+        }
+        let reserving = format!(r#""size":{waiting},"timeout_ms":1000,"reserved_share":0.25"#);
+        match run.reserve {
+            1 => own.push((1, reserving)),
+            2 => own.push((-1, reserving)),
+            _ => {}
+        }
+        own.sort_by_key(|(band, _)| *band);
+        // The scheduler's queues, from the lowest band: each band that has
+        // a queue of its own, and one queue a stretch of the held bands
+        // between them, with the cap and the wait of every band that no
+        // queue of its own names.
+        let stretch = |least: Option<i32>, last: i32| {
+            let least = least.map_or_else(String::new, |least| format!(r#""min":{least},"#));
+            format!(r#"{{"priority":{{{least}"max":{last}}},"size":{waiting},"timeout_ms":1000}}"#)
+        };
+        let mut queues = Vec::new();
+        let mut least = None;
+        for (band, words) in &own {
+            if least.is_none_or(|least| least < *band) {
+                queues.push(stretch(least, band - 1));
+            }
+            queues.push(format!(
+                r#"{{"priority":{{"min":{band},"max":{band}}},{words}}}"#
+            ));
+            least = Some(band + 1);
+        }
+        if least.is_none_or(|least| least <= most) {
+            queues.push(stretch(least, most));
+        }
+        // The cap over all queues is written where a band has a queue of
+        // its own: one queue alone is its own cap.
+        let cap = if own.is_empty() {
+            String::new()
+        } else {
+            format!(r#""size":{waiting},"#)
+        };
+        let mode = if run.enforced {
+            r#""mode":"enforce","#
+        } else {
+            ""
+        };
         written.push(format!(
-            r#""load_limits":[{}],"queue_timeout_ms":1000,"queue_size":{waiting},"retry_after_s":{{"min":1,"max":2}}"#,
-            load_limits.join(",")
+            r#""load_limits":[{}],"scheduler":{{{mode}"retry_after_s":{{"min":1,"max":2}},{cap}"queues":[{}]}}"#,
+            load_limits.join(","),
+            queues.join(",")
         ));
     }
     // The limits of a run that names them at another model's binding: they
@@ -646,7 +736,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         document.admissions.insert("batch".to_owned(), admission);
     }
     if let Some(limits) = apart {
-        let limited = format!(r#"{{"enabled":true,{limits}}}"#);
+        let limited = format!("{{{limits}}}");
         let limited = serde_json::from_str(&limited).expect("an admission");
         document.admissions.insert("limited".to_owned(), limited);
     }
@@ -712,6 +802,66 @@ pub(super) fn asked<'h>(host: &'h Host, ticket: Option<Ticket>) -> Result<Placem
     let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
     request.prompt.tokens = Some(&place::PROMPT);
     request.prompt.entry = Some(&place::Whole);
+    request.ticket = ticket;
+    host.engine.place(&request)
+}
+
+/// One of the prompts of a run under `--sizes`: the plain prompt's first
+/// token ids, and their entry in a token tree, under no cache partition.
+pub(super) struct Cut(&'static [u32]);
+
+impl PromptEntry for Cut {
+    fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+        Some(TokenKey::of(Cow::Borrowed(self.0), 0))
+    }
+}
+
+/// The prompts of a run under `--sizes`, from the smallest: the plain
+/// prompt cut into as many equal parts, then its first part, its first two,
+/// and so on. None for a run that states no sizes. They stand to the
+/// program's end, as the engine that reads them does.
+pub(super) fn cuts(run: &Run) -> &'static [Cut] {
+    let sizes = run.sizes as usize;
+    let step = place::PROMPT.len().checked_div(sizes).unwrap_or(0);
+    let cuts = (1..=sizes).map(|parts| Cut(&place::PROMPT[..parts * step]));
+    cuts.collect::<Vec<_>>().leak()
+}
+
+/// What the request of a caller's turn states in a queue whose tickets
+/// differ. Where the run states sizes, one of `cuts` by the upper half of
+/// the turn's `seed`: `None` is the plain prompt. Where it states tenants,
+/// one of `tenants` by the seed's lower half, as a run under a limit by
+/// tenant names them: 0 is no tenant. So a ticket's size says nothing of
+/// its tenant.
+pub(super) fn stated(cuts: &'static [Cut], tenants: u64, seed: u64) -> (Option<&'static Cut>, u64) {
+    let cut = (!cuts.is_empty()).then(|| &cuts[(seed >> 32) as usize % cuts.len()]);
+    let tenant = match tenants {
+        0 => 0,
+        tenants => (seed % tenants + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+    };
+    (cut, tenant)
+}
+
+/// [`asked`] in a queue whose tickets differ: the request states the prompt
+/// `cut`, the plain one under `None`, and the tenant of the fingerprint
+/// `tenant`, none under 0 ([`stated`]).
+pub(super) fn asked_of<'h>(
+    host: &'h Host,
+    ticket: Option<Ticket>,
+    (cut, tenant): (Option<&'static Cut>, u64),
+) -> Result<Placement<'h>, Unplaced> {
+    let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+    match cut {
+        Some(cut) => {
+            request.prompt.tokens = Some(cut.0);
+            request.prompt.entry = Some(cut);
+        }
+        None => {
+            request.prompt.tokens = Some(&place::PROMPT);
+            request.prompt.entry = Some(&place::Whole);
+        }
+    }
+    request.tenant_hash = tenant;
     request.ticket = ticket;
     host.engine.place(&request)
 }
@@ -813,7 +963,7 @@ pub(super) fn word(run: &Run) -> String {
         1 => " reserve=1",
         _ => " reserve=2",
     };
-    let load_limit = match (run.admission, run.line) {
+    let load_limit = match (run.admission, line(run)) {
         (Some(_), Term::Tokens) => " load limit=tokens",
         (Some(_), Term::Uncached) => " load limit=uncached",
         (Some(_), Term::Requests) | (None, _) => "",
@@ -850,5 +1000,11 @@ pub(super) fn word(run: &Run) -> String {
         Some(order) => format!(" order={order}"),
         None => String::new(),
     };
-    format!("{admission}{room}{bands}{order}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}")
+    let sizes = match run.sizes {
+        0 => String::new(),
+        sizes => format!(" sizes={sizes}"),
+    };
+    format!(
+        "{admission}{room}{sizes}{bands}{order}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}"
+    )
 }

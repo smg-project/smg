@@ -709,7 +709,7 @@ fn the_output_limit_a_caller_states_reserves_room_under_the_documents_rule() {
     let document = r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{
         "filter":["healthy",{"has-room":{
             "used":{"candidate.in_flight":100,"request.max_output_tokens":1},
-            "capacity":1000}}],
+            "capacity_per_worker":1000}}],
         "pick":"passthrough"}}}"#;
     let document: PolicySpec = serde_json::from_str(document).expect("a well-formed document");
     let engine = hosted(engine_of(&document));

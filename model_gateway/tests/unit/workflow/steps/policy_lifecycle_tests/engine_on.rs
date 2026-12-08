@@ -32,7 +32,6 @@ pub(super) fn app_context(mut config: RouterConfig) -> Arc<AppContext> {
     let mut context = AppContext::clone(&app_context_for_tests(
         config.clone(),
         Arc::new(WorkerRegistry::new()),
-        None,
     ));
     context.policy_registry = Arc::new(PolicyRegistry::of_config(&config));
     let monitor = WorkerMonitor::new(

@@ -495,7 +495,7 @@ impl InProcess {
     /// so. Behind the host's close the request reads the close's shed.
     /// A request that is shed here lets its first ask go.
     ///
-    /// A band that an entry of the admission's `bands` names reads the
+    /// A band that an entry of the admission's hold names reads the
     /// entry's own words here too: its ticket waits the entry's longest
     /// wait, and the entry's cap bounds how many requests of its bands
     /// wait so, beside the admission's cap over every band.
@@ -558,7 +558,7 @@ impl InProcess {
         file.minted += 1;
         let seed = file.minted;
         let waiting = file.own.get(name).copied().unwrap_or(0);
-        // An entry of the admission's `bands` that names the band bounds
+        // An entry of the admission's hold that names the band bounds
         // the tickets of its own bands that the file minted itself: they
         // are counted here, up to the entry's cap, and none is counted
         // while the admission's own tickets are fewer than that. A band
@@ -634,7 +634,7 @@ impl InProcess {
     /// every binding of the request's model names, in `enforce`, for the
     /// request's band, under a host that holds requests. Beside it, the
     /// longest wait of the request's band there: the admission's, or the
-    /// one that an entry of its `bands` states for the band. `None` where
+    /// one that an entry of its hold states for the band. `None` where
     /// this host places the request itself.
     /// A band outside the one range that the document's admissions hold
     /// leaves ahead of its model's bindings. The document alone is read:
