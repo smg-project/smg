@@ -27,7 +27,7 @@ use kube::{
     Api, Client,
 };
 use smg_gateway_api::{
-    compiler::{CompiledGatewayState, CompilerConfig, SMG_CONTROLLER_NAME},
+    compiler::{CompiledGatewayState, CompilerConfig, SelfEndpointPicker, SMG_CONTROLLER_NAME},
     crds::GatewayStatusAddress,
     matcher::{
         AppProtocol, CompiledListener, ListenerProtocol as RouteListenerProtocol, RouteTable,
@@ -116,6 +116,9 @@ pub struct GatewayApiRuntimeOptions {
     /// Addresses published in `Gateway.status.addresses`. When empty, existing
     /// addresses written by external controllers are left untouched.
     pub gateway_addresses: Vec<GatewayStatusAddress>,
+    /// SMG's own Kubernetes Service accepted as `InferencePool.spec.endpointPickerRef`
+    /// (for GAIE <=v1.5 pools where the field is required).
+    pub self_endpoint_picker: Option<SelfEndpointPicker>,
     /// Ports reserved for static SMG listeners (data, admin, probe, metrics, mesh)
     /// that dynamic Gateway API listeners must never attempt to bind.
     pub reserved_ports: BTreeSet<u16>,
@@ -141,6 +144,7 @@ impl Default for GatewayApiRuntimeOptions {
             watch_backend_tls: false,
             watch_namespace_labels: false,
             gateway_addresses: Vec::new(),
+            self_endpoint_picker: None,
             reserved_ports: BTreeSet::new(),
             listener_config: ListenerSetConfig::default(),
             dispatcher_config: GatewayApiDispatcherConfig::default(),
@@ -178,6 +182,7 @@ impl GatewayApiRuntimeOptions {
                 value: addr.value,
             })
             .collect();
+        let self_endpoint_picker = gw_cfg.parsed_endpoint_picker()?;
 
         let mut reserved_ports = BTreeSet::from([router_config.port]);
         if let Some(admin_port) = router_config.admin_port {
@@ -200,6 +205,7 @@ impl GatewayApiRuntimeOptions {
             watch_backend_tls: gw_cfg.watch_backend_tls,
             watch_namespace_labels: false,
             gateway_addresses,
+            self_endpoint_picker,
             reserved_ports,
             listener_config: ListenerSetConfig {
                 bind_ip,
@@ -221,6 +227,11 @@ impl GatewayApiRuntimeOptions {
         GatewayControllerConfig {
             compiler: CompilerConfig {
                 controller_name: self.controller_name.clone(),
+                // Accepts GAIE <=v1.5 InferencePools whose required endpointPickerRef
+                // names SMG's own Service. Until production startup wires a pool-scoped
+                // inference router, data-plane requests to accepted pools still fail
+                // closed with 503.
+                self_endpoint_picker: self.self_endpoint_picker.clone(),
                 gateway_addresses: self.gateway_addresses.clone(),
                 require_secret_objects: self.watch_secrets,
                 ..CompilerConfig::default()

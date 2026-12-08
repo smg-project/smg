@@ -1120,6 +1120,8 @@ fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
         "10.20.30.40",
         "--gateway-address",
         "Hostname:gw.example.com",
+        "--gateway-endpoint-picker",
+        "ml-serving/smg-router:30000",
         "--admin-port",
         "9001",
         "--health-check-port",
@@ -1153,6 +1155,26 @@ fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
             "10.20.30.40".to_string(),
             "Hostname:gw.example.com".to_string(),
         ]
+    );
+    assert_eq!(
+        enabled_cfg.gateway_api.endpoint_picker.as_deref(),
+        Some("ml-serving/smg-router:30000")
+    );
+
+    // Invalid `--gateway-endpoint-picker` fails `ConfigValidator` through the real CLI path.
+    let bad_epp_err = router_config(&argv(&[
+        "--gateway-api",
+        "--gateway-name",
+        "ml-serving/inference.gw",
+        "--gateway-endpoint-picker",
+        "http://smg-router:30000",
+        "--admin-port",
+        "9001",
+    ]))
+    .unwrap_err();
+    assert!(
+        bad_epp_err.to_string().contains("endpoint_picker"),
+        "{bad_epp_err}"
     );
 
     // Invalid `--gateway-address` fails `ConfigValidator` through the real CLI path.

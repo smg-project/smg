@@ -47,7 +47,10 @@ cargo build --release -p smg --bin smg --features gateway-api
 - Optional flags: `--gateway-class-name` (default `smg`),
   `--gateway-controller-name` (default `smg.ai/gateway-controller`),
   `--gateway-lease-name`, `--gateway-address` (repeatable; publishes
-  `Gateway.status.addresses`), `--gateway-watch-secrets`, and
+  `Gateway.status.addresses`), `--gateway-endpoint-picker`
+  (`[namespace/]service[:port]`; accepts `InferencePool.spec.endpointPickerRef`
+  pointing at SMG's own Service for GAIE <=v1.5 pools, while GAIE >=v1.6 pools
+  can omit `endpointPickerRef`), `--gateway-watch-secrets`, and
   `--gateway-watch-backend-tls`.
 - For Kubernetes deployment via Helm, see
   [`deploy/helm/smg/README.md`](../../deploy/helm/smg/README.md#gateway-api)

@@ -62,6 +62,7 @@ CLI_ONLY = {
     "--gateway-api": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-class-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-controller-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
+    "--gateway-endpoint-picker": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-lease-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-name": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
     "--gateway-watch-backend-tls": "behind the opt-in gateway-api Cargo feature; not part of the default launcher CLI",
