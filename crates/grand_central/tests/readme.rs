@@ -276,9 +276,10 @@ const README_COMMANDS: usize = 1;
 const REFERENCE_COMMANDS: usize = 1;
 
 /// The commands the service's page shows, counted the same way: the
-/// service's build and its start, the build with discovery and a start that
-/// reads a file of workers.
-const SERVICE_COMMANDS: usize = 4;
+/// service's build and its start, the build with discovery, a start that
+/// reads a file of workers and the run of the example of a program's own
+/// client.
+const SERVICE_COMMANDS: usize = 5;
 
 /// The documents the pages show refused: two stand on the guarantees page,
 /// four on the policy spec's page and one on the page of rate limits by

@@ -108,10 +108,24 @@ fn door_of(
     Arc<Objects<Members>>,
     Arc<dyn MembershipWriter>,
 ) {
+    let overload = Config::DEFAULT_WORKER_OVERLOAD;
+    door_over(leads, |store| {
+        WorkerObjects::stating(store, overload, found)
+    })
+}
+
+/// [`door`] over the holder `build` makes of the door's store.
+fn door_over(
+    leads: bool,
+    build: impl FnOnce(Arc<MemoryStore>) -> WorkerObjects,
+) -> (
+    Arc<MemoryStore>,
+    Arc<Objects<Members>>,
+    Arc<dyn MembershipWriter>,
+) {
     let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     MemoryStore::set_term(store.as_ref(), TERM);
-    let overload = Config::DEFAULT_WORKER_OVERLOAD;
-    let objects = WorkerObjects::stating(Arc::clone(&store), overload, found).holder();
+    let objects = build(Arc::clone(&store)).holder();
     let calls = MembershipCalls::based(Arc::clone(&store), log, 0, Arc::clone(&objects));
     let leading = move || {
         if leads {
@@ -1232,4 +1246,48 @@ async fn a_registration_asks_the_clients_its_rows_object_holds() {
     let jobs = jobs_over(&objects, writer, &dial);
     let own = objects.http_clients().expect("the replica's own clients");
     assert!(!Arc::ptr_eq(&jobs.clients, own));
+}
+
+/// A registration dials through the connector the replica's holder builds
+/// each row's object with. Under a stock bind that is the engine clients'
+/// own. Where a bind stated a host's connector, it is that one
+/// (`Controller::bind_dialing`).
+#[tokio::test]
+async fn a_registration_dials_through_the_connector_its_rows_object_dials_through() {
+    use smg_worker::{connection::engine::EngineConnector, workflow::WorkflowHost};
+
+    use super::super::tests::client::Lines;
+
+    let jobs_over = |objects: &Arc<Objects<Members>>, writer| {
+        let (overload, timing) = (Config::DEFAULT_WORKER_OVERLOAD, StartTiming::default());
+        let dial = ClientTls::default();
+        let owed = Arc::default();
+        let jobs = Jobs::swept(
+            objects,
+            writer,
+            overload,
+            timing,
+            &dial,
+            owed,
+            ENDED_RUN_KEPT,
+        );
+        jobs.expect("the two definitions")
+    };
+
+    // A stock holder: the engine clients' connector, its objects' own.
+    let (_store, objects, writer) = door(true);
+    let jobs = jobs_over(&objects, writer);
+    let held = objects.connector().expect("the stock holder's connector");
+    assert_eq!(format!("{held:?}"), "GrpcConnector");
+    assert!(Arc::ptr_eq(&jobs.engine_connector(), held));
+
+    // A holder that a bind handed a host's connector.
+    let handed: Arc<dyn EngineConnector> = Arc::new(Lines);
+    let (_store, objects, writer) = door_over(true, |store| {
+        let overload = Config::DEFAULT_WORKER_OVERLOAD;
+        let found = FoundDial::default();
+        WorkerObjects::with_connector(store, Arc::clone(&handed), overload, found)
+    });
+    let jobs = jobs_over(&objects, writer);
+    assert!(Arc::ptr_eq(&jobs.engine_connector(), &handed));
 }

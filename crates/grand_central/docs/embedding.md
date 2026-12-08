@@ -382,6 +382,7 @@ The last column names the crate's own features that a feature turns on directly.
 
 - The stock controller hands its holder a gRPC connector (`Objects::with_connector`), which makes each object's engine connection.
   Without one, an object of a gRPC or a host-local worker refuses its connect.
+  A controller of your own can hand another ([Dial workers with a client of your own](service.md#dial-workers-with-a-client-of-your-own)).
 
 - The cache feed has two parts.
   `worker_host::KvAdapter` writes a worker's cache events to the index, and `worker_host::KvHost` gives each event subscription its row.

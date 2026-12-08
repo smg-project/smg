@@ -703,13 +703,46 @@ async fn the_bound_controller_holds_the_stages_the_run_is_handed() {
     stages.filter("any", || Box::new(Any)).expect("a free name");
     let dir = tempfile::tempdir().expect("a temp dir");
     let source = SpecSource::Store(dir.path().to_owned());
-    let controller = bind(config, stages, &[], source).await.expect("binds");
+    let controller = bind(config, stages, None, &[], source)
+        .await
+        .expect("binds");
     assert!(controller
         .stage_registry()
         .filters()
         .any(|name| name == "any"));
     // The stock build holds no such stage.
     assert!(StageRegistry::builtin().filters().all(|name| name != "any"));
+}
+
+/// The connector the run is handed is the one the bound controller's
+/// worker objects dial through, and its discovery's registrations with
+/// them ([`super::run_dialing`]). A run that is handed none dials through
+/// the engine clients' own, as before.
+#[cfg(feature = "discovery")]
+#[tokio::test]
+async fn the_bound_controller_dials_through_the_connector_the_run_is_handed() {
+    use smg_grpc_client::engine_port::GrpcConnector;
+    use smg_worker::connection::engine::EngineConnector;
+
+    // A connector of the host's own: an allocation that is not the bind's.
+    let handed: Arc<dyn EngineConnector> = Arc::new(GrpcConnector);
+    let config = parse(&EPHEMERAL).config().expect("the flags are in order");
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let source = SpecSource::Store(dir.path().to_owned());
+    let dials = Some(Arc::clone(&handed));
+    let bound = bind(config, StageRegistry::builtin(), dials, &[], source).await;
+    let held = bound.expect("binds").workers();
+    let connector = held.connector().expect("the handed connector");
+    assert!(Arc::ptr_eq(connector, &handed));
+
+    let config = parse(&EPHEMERAL).config().expect("the flags are in order");
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let source = SpecSource::Store(dir.path().to_owned());
+    let bound = bind(config, StageRegistry::builtin(), None, &[], source).await;
+    let held = bound.expect("binds").workers();
+    let connector = held.connector().expect("the stock bind's connector");
+    assert!(!Arc::ptr_eq(connector, &handed));
+    assert_eq!(format!("{connector:?}"), "GrpcConnector");
 }
 
 /// A spec file's document names the stages the run is handed: a stage
@@ -724,7 +757,7 @@ async fn a_spec_file_names_the_stages_the_run_is_handed() {
     std::fs::write(&path, document).expect("the file");
     let start = |stages: StageRegistry| {
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-        bind(config, stages, &[], SpecSource::File(path.clone()))
+        bind(config, stages, None, &[], SpecSource::File(path.clone()))
     };
 
     let mut stages = StageRegistry::builtin();
@@ -787,7 +820,7 @@ async fn a_spec_file_that_names_a_stage_in_need_of_the_lifecycle_starts() {
         stages
             .scorer("level", move || Box::new(Level(needs)))
             .expect("a free name");
-        bind(config, stages, &[], SpecSource::File(path.clone()))
+        bind(config, stages, None, &[], SpecSource::File(path.clone()))
     };
     let profile = |score: &str| {
         format!("apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [{score}]\n    pick: best\n")
@@ -826,7 +859,7 @@ async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
         std::fs::write(&path, document).expect("the file");
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
         let stages = StageRegistry::builtin();
-        bind(config, stages, &[], SpecSource::File(path.clone()))
+        bind(config, stages, None, &[], SpecSource::File(path.clone()))
     };
     for document in [
         pair.to_string(),
@@ -857,6 +890,7 @@ async fn a_spec_file_starts_under_each_source_of_prefix_affinity() {
         bind(
             config,
             StageRegistry::builtin(),
+            None,
             &[],
             SpecSource::File(path.clone()),
         )
@@ -890,6 +924,7 @@ async fn a_listener_named_as_told_is_one_the_flags_mount() {
             bind(
                 config,
                 StageRegistry::builtin(),
+                None,
                 &cli.identity_as_told,
                 cli.spec_source().expect("the flags name a store"),
             )
@@ -1023,7 +1058,7 @@ fn a_refused_start_ends_the_run_with_a_call_still_blocked() {
 
     let (ended, end) = mpsc::channel();
     thread::spawn(move || {
-        let _ = ended.send(super::run_with(cli, stages));
+        let _ = ended.send(super::run_with(cli, stages, None));
     });
     let waited = end.recv_timeout(Duration::from_secs(5));
     drop(release);
@@ -1169,7 +1204,7 @@ fn a_command_line_past_the_parser_with_no_spec_source_is_refused() {
         .finish();
     let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let code = tracing::subscriber::with_default(subscriber, || {
-        super::run_with(cli, StageRegistry::builtin())
+        super::run_with(cli, StageRegistry::builtin(), None)
     });
     assert_eq!(code, ExitCode::FAILURE);
     let said = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
@@ -1233,6 +1268,7 @@ async fn a_spec_store_starts_on_its_newest_generation() {
         bind(
             config,
             StageRegistry::builtin(),
+            None,
             &[],
             SpecSource::Store(path),
         )
@@ -1293,7 +1329,7 @@ async fn a_document_whose_bindings_differ_on_the_overload_switch_ends_the_start(
     std::fs::write(&file, &differs).expect("the file");
     let start = |source: SpecSource| {
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-        bind(config, StageRegistry::builtin(), &[], source)
+        bind(config, StageRegistry::builtin(), None, &[], source)
     };
 
     match start(SpecSource::Store(store.clone())).await {
@@ -1349,7 +1385,7 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
     let paired = format!("{head}{long}    {pair}  - {pair}");
     let start = |source: SpecSource| {
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-        bind(config, StageRegistry::builtin(), &[], source)
+        bind(config, StageRegistry::builtin(), None, &[], source)
     };
 
     let store = dir.path().join("store");
@@ -1432,7 +1468,7 @@ async fn a_spec_store_refuses_the_start_beside_a_lease_another_replica_can_take(
     assert!(matches!(config.election.lease, LeasePlace::File(_)));
 
     let source = SpecSource::Store(store.clone());
-    match bind(config, StageRegistry::builtin(), &[], source).await {
+    match bind(config, StageRegistry::builtin(), None, &[], source).await {
         Err(refused @ Error::SpecStore {
             source: StoreRefused::BesideASharedLease,
             ..
@@ -1471,6 +1507,7 @@ async fn a_spec_file_is_applied_at_the_start_under_a_lease_in_the_process_alone(
         bind(
             config,
             StageRegistry::builtin(),
+            None,
             &[],
             SpecSource::File(file.clone()),
         )

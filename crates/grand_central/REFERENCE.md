@@ -378,7 +378,7 @@ Each refusal that prints "is not in this build" has an item here.
   Where the row's earlier stream is still being removed from it, the opening waits for that removal's end: the new subscription then reads no cursor the removal takes away, and the removal passes over none of its batches.
 
 - An engine connection over the host-local ZMQ wire.
-  A controller built with the `worker-host` feature hands each worker object a gRPC connector alone, and an object connects to its engine at its first use.
+  The stock controller hands each worker object a gRPC connector alone, and an object connects to its engine at its first use.
   A worker that serves only the ZMQ wire gets no connection there, so nothing that controller reads from an engine reaches it for that worker.
   The controller sends such a worker no health probe: a row that names its one gateway is host-local, and the controller cannot dial it.
   Its row turns ready by its registration's connect signal, which a row whose policy turns probes off gets; with its probes on, nothing readies it yet.

@@ -11,7 +11,7 @@ Remote mode is a preview in this release.
 It works as these pages say, within the limits they list, and its behaviour and its wire may still change in a later release.
 [What remote mode cannot do yet](run-as-a-service.md#what-remote-mode-cannot-do-yet) and [What works where](what-works-where.md) list the limits.
 
-This page covers its flags, its worker discovery, the calls it serves and the client a host calls it with.
+This page covers its flags, its worker discovery, a controller of your own, the calls it serves and the client a host calls it with.
 
 [Run Grand Central as a service](run-as-a-service.md) has the operator's steps.
 [Embed the engine](embedding.md) covers a host that decides in its own process.
@@ -515,6 +515,61 @@ The stock image holds neither command, so the provider cannot start there: run i
 
 [What is not built yet](../REFERENCE.md#what-is-not-built-yet) lists what discovery does not do yet.
 [Discovery flags](../src/service/controller/workers/discovery/flags.rs)
+
+## A controller of your own
+
+A program built on this crate can be the controller.
+Its `main` calls `service::controller::run` with the program's stage catalog, and gets the stock command line.
+[Register a Rust stage](extending.md#register-a-rust-stage) covers the catalog.
+
+### Dial workers with a client of your own
+
+The stock controller dials a gRPC worker with the engine clients, by each runtime's own protocol.
+A program whose workers speak another protocol hands the controller a connector for its own client.
+The connector is the worker crate's `EngineConnector`, the one a host's worker objects take ([Cargo features](embedding.md#cargo-features)).
+
+| Entry | It takes | For a program that |
+|---|---|---|
+| `service::controller::run_dialing` | The stage catalog and the connector. | Takes the stock command line. |
+| `Controller::bind_dialing` | A `Config`, the stage catalog and the connector. | Builds its own `Config` and serves the controller itself. |
+
+`run` and `Controller::bind_with` keep their behavior: a controller started through them dials as before.
+
+The controller asks the connector for each read of a worker whose row states the gRPC wire.
+
+| Read | What the controller calls |
+|---|---|
+| A registration by the discovery | `dial_grpc` once, then `connect_grpc` for a runtime. On the connection: `health_answer`, `model_labels` and `server_labels`. |
+| A health probe | `health_answer`, on the connection that `connect_grpc` gave the worker's object. |
+| A load read | `get_loads` on that connection at each poll, or `subscribe_load_records` where the connection serves the stream. |
+| The cache feed | `subscribe_kv_events` on that connection, for a worker whose cache events an index reads. |
+
+- A registration that is told no runtime asks for each runtime the worker crate knows.
+  The row states the first one the connector answers for as its engine kind.
+
+- A connection must answer `health_answer`.
+  A call that fails is a failed probe, and a registration reaches a worker and tells its runtime by that answer.
+
+- A connection may answer `Unimplemented` to `server_labels`, `get_loads` and the two stream calls where its protocol has none.
+  The controller then goes without the labels, the load report or the stream.
+
+- A found worker whose `model_labels` answers `Unimplemented` stands under no model of its own, or under the model its source states by a label.
+
+- A worker that speaks HTTP is dialed with the controller's own HTTP clients.
+  The connector is asked for such a worker's load source alone (`http_load_source`).
+
+- The stock command line alone selects a discovery.
+  A program that builds its own `Config` runs none, and its workers arrive by registration calls.
+
+- The controller keeps the rest: the discovery's passes, a registration's steps and bounds, the probe schedule, the load monitor's interval, the rows and the leases.
+
+The `own_client` example hands a controller a client of a made-up protocol:
+
+```sh
+cargo run -p smg-grand-central --features controller --example own_client
+```
+
+[The example](../examples/own_client/main.rs) · [Its client](../examples/own_client/client.rs)
 
 ## A gateway that calls the service
 
