@@ -313,8 +313,8 @@ With another size no block of a prompt matches the service's index of cache even
 
 A gateway that has no token ids for a request hashes its text instead, in windows of a fixed number of bytes.
 The service records such a request by its windows, and a window counts as a block.
-Under the `cache_aware` preset, the service stops using its tree for such a request once the model's index of cache events holds a block.
-The request then has no holder, since Grand Central's own record is not read for it either.
+Under the `cache_aware` preset, the service keeps using its tree for such a request once the model's index of cache events holds a block.
+Such a request reads no cache event, so its holders are the workers that the tree names.
 [A request hashed by its text](stages.md#a-request-hashed-by-its-text) has the rules.
 
 Under `consistent_hashing`, a routing key keeps the worker that the gateway's own ring gives it.
