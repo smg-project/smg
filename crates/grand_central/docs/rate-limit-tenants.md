@@ -58,7 +58,8 @@ bindings:
     admission: shared
 ```
 
-Each tenant may send 600 requests and two million tokens a minute, and a request past either is refused.
+Each tenant's budget is 600 requests and two million tokens a minute, and a request that finds no room in either is refused.
+The example writes no `burst_s`, so a budget starts with a minute's amount, and one minute can take up to twice that: [How a budget is counted](#how-a-budget-is-counted).
 All tenants together may send thirty million tokens a minute.
 That second limit is only counted, since `count-only` is its default.
 
@@ -159,6 +160,7 @@ An SMG gateway knows a caller as `auth:research` where its tenant API key was gi
 | `uncached_tokens_per_minute` | The budget in uncached input tokens, from 1 to 4294967295. | No budget of its own |
 | `cached_tokens_per_minute` | The budget in cached input tokens, from 1 to 4294967295. | No budget of its own |
 | `output_tokens_per_minute` | The budget in output tokens, from 1 to 4294967295. | No budget of its own |
+| `burst_s` | The seconds of each amount that a full bucket holds, from 1 to 60: [How a budget is counted](#how-a-budget-is-counted). | `60` |
 | `mode` | `count-only` checks and counts; `enforce` also refuses. | `count-only` |
 
 A limit sets one amount at least, of the five, and a request needs room in each.
