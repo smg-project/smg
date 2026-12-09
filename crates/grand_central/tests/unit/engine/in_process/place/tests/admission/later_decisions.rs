@@ -116,7 +116,7 @@ fn the_places_a_rule_takes_are_ascending_and_hold_every_later_pick() {
     // A request that states no rule keeps no places.
     let unruled = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
     hold_to_rule(&unruled, Some(members.lent()), None, &mut call.admitted).expect("no rule");
-    assert_eq!(call.admitted, None);
+    assert_eq!(call.admitted.as_deref(), None);
     hold_to_rule(&request, Some(members.lent()), None, &mut call.admitted)
         .expect("the rule takes workers");
     let places: Vec<u32> = thirds().map(|at| at as u32).collect();

@@ -77,7 +77,7 @@ pub(super) struct Made<'r, 'a> {
     /// made in its cell, once a call, and `hashes` stays empty. Where the
     /// call says so, the request is made with no routing value and no
     /// client's value, whatever its sources hold ([`Call::unkeyed`]).
-    pub(super) of_call: Option<&'r Call>,
+    pub(super) of_call: Option<&'r Call<'r>>,
     /// The headers of the document's view that the request carries, made
     /// at the request's first making.
     pub(super) headers: OnceCell<Vec<Header<'a>>>,

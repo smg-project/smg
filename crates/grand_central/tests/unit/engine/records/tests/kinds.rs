@@ -210,6 +210,52 @@ fn the_places_of_one_kind_have_the_key_the_list_keeps_of_its_rows() {
     assert_eq!(alike.key_at(&[0]), None);
 }
 
+/// A list lends the places of the one kind that meets a demand as it keeps
+/// them, and writes the places of several kinds into a list of their
+/// holder's own ([`PoolRecords::held_to`]). Either way they are the places
+/// [`PoolRecords::meeting`] keeps of every place, under its answer. Of six
+/// workers three are on one runtime with no window, two are on another,
+/// and one is on the first with a window of 64. Two requests that stay on
+/// the second runtime are lent the same two places, the list's own, and
+/// the list answers their key. A request that stays on the first runtime
+/// is met by two kinds, and one that states no demand by every kind: each
+/// holds a list of its own. No kind is on a third runtime: no places. A
+/// list of one kind keeps no kinds, and its holder a list of its own.
+#[test]
+fn the_places_of_the_one_kind_that_meets_a_demand_are_lent() {
+    /// The places a holder is handed: the ones the judgement keeps.
+    fn held(pool: &PoolRecords, demands: Demands) -> Option<HeldPlaces<'_>> {
+        let (unmet, places) = pool.held_to(demands);
+        let kept = places.as_deref().unwrap_or_default().to_vec();
+        assert_eq!(judged(pool, demands, None), (unmet, kept));
+        places
+    }
+    let stated = [on(7, 0), on(8, 0), on(7, 0), on(8, 0), on(7, 0), on(7, 64)];
+    let pool = stating(&stated);
+    assert_eq!(kinds_of(&stated), Some(3));
+    let none = Demands::default();
+    let stays = |runtime| Demands { runtime, ..none };
+    let (first, again) = (held(&pool, stays(8)), held(&pool, stays(8)));
+    let (Some(HeldPlaces::Lent(first)), Some(HeldPlaces::Lent(again))) = (first, again) else {
+        panic!("the places of one kind are lent");
+    };
+    assert_eq!(first, [1, 3]);
+    assert!(ptr::eq(first, again), "the list's own places");
+    let key = RoundRobin::set_key(pool.fixed(), &[1, 3]);
+    assert_eq!(pool.key_at(first), Some(key));
+    assert_eq!(pool.key_at(&[1, 3]), Some(key), "compared, where not lent");
+    // Two kinds, every kind, and no kind.
+    let several = held(&pool, stays(7));
+    assert_eq!(several.as_deref(), Some(&[0, 2, 4, 5][..]));
+    assert!(matches!(several, Some(HeldPlaces::Own(_))));
+    assert!(matches!(held(&pool, none), Some(HeldPlaces::Own(_))));
+    assert!(held(&pool, stays(9)).is_none());
+
+    let alike = stating(&[on(7, 0); 4]);
+    assert!(matches!(held(&alike, stays(7)), Some(HeldPlaces::Own(_))));
+    assert!(held(&alike, stays(8)).is_none());
+}
+
 /// A request its host holds to places is judged of those places alone, and
 /// keeps them in the places' order. A place the list does not hold is
 /// passed over. The answer names a demand only where a place judged fails

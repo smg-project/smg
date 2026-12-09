@@ -1170,7 +1170,7 @@ fn sent_to_list<'a>(
 ) -> Result<Placement<'a>, Unplaced> {
     let mut call = Call::default();
     let placed = single(engine, request, Some(list), &mut call);
-    let taken = match (&placed, &call.admitted) {
+    let taken = match (&placed, call.admitted.as_deref()) {
         (_, Some(places)) => Some(places.len()),
         (
             Err(Unplaced::Shed {
@@ -1577,11 +1577,11 @@ pub(super) fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
 /// arguments than its decision's at an ask's last call, a plain request
 /// paid 2 more.
 #[inline(never)]
-pub(super) fn not_plain<'a>(
+pub(super) fn not_plain<'a, 'l>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
-    list: Option<LentList<'_>>,
-    call: &mut Call,
+    list: Option<LentList<'l>>,
+    call: &mut Call<'l>,
 ) -> Result<Placement<'a>, Unplaced> {
     debug_assert!(request.admits.is_none(), "a rule is asked of a decision");
     if request.demands.is_none() {
