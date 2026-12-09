@@ -12,8 +12,11 @@
 //! The rows of a kind are a set a rotation turns: the workers a request
 //! is picked among where that kind alone meets its demand. The list keeps
 //! the key of each such set, made with the kinds, so that pick folds no
-//! row ([`Kinds::key_at`]).
+//! row ([`Kinds::key_at`]). It lends the places of that kind as it keeps
+//! them to the call that is held to them, so the hold allocates nothing
+//! and copies no place ([`Kinds::held_to`]).
 
+use super::HeldPlaces;
 use crate::engine::demands::{DemandFacts, Demands, UnmetDemand};
 
 /// The most kinds a list's records keep: a judgement's answers stand in
@@ -149,25 +152,18 @@ impl Kinds {
         among: Option<&[u32]>,
         kept: &mut Vec<u32>,
     ) -> Option<UnmetDemand> {
-        // The kinds that meet the demands, a bit a kind.
-        let mut meet = 0u64;
-        let mut unmet = None;
         let Some(among) = among else {
-            for (kind, &(vision, facts)) in self.stated.iter().enumerate() {
-                match demands.unmet_by(vision, facts) {
-                    None => meet |= 1 << kind,
-                    failed => unmet = unmet.max(failed),
-                }
-            }
+            let (meet, unmet) = self.judged(demands);
             if meet.is_power_of_two() {
                 kept.extend_from_slice(self.places_of(meet.trailing_zeros() as usize));
             } else if meet != 0 {
-                let rows = (0u32..).zip(&self.of_row);
-                let met = rows.filter(|&(_, &kind)| (meet >> kind) & 1 != 0);
-                kept.extend(met.map(|(place, _)| place));
+                self.keep_several(meet, kept);
             }
             return unmet;
         };
+        // The kinds that meet the demands, a bit a kind.
+        let mut meet = 0u64;
+        let mut unmet = None;
         // The kinds judged so far, a bit a kind: one of the places is of
         // each.
         let mut judged = 0u64;
@@ -193,6 +189,59 @@ impl Kinds {
         unmet
     }
 
+    /// [`Self::meeting`] of every place for a holder of the places: what
+    /// that judgement keeps and answers, with the places as their holder
+    /// keeps them ([`HeldPlaces`]). Where one kind alone meets the demands
+    /// its places are lent as the list keeps them: nothing is allocated,
+    /// no place is copied and nothing is written. Where several kinds do,
+    /// their places are written into a list of the holder's own, sized for
+    /// the list. No places where no kind meets the demands.
+    pub(super) fn held_to(
+        &self,
+        demands: Demands,
+    ) -> (Option<UnmetDemand>, Option<HeldPlaces<'_>>) {
+        let (meet, unmet) = self.judged(demands);
+        if meet == 0 {
+            return (unmet, None);
+        }
+        if meet.is_power_of_two() {
+            let alone = self.places_of(meet.trailing_zeros() as usize);
+            debug_assert!(!alone.is_empty(), "each kind holds a row");
+            return (unmet, Some(HeldPlaces::Lent(alone)));
+        }
+        let mut kept = Vec::with_capacity(self.of_row.len());
+        self.keep_several(meet, &mut kept);
+        (unmet, Some(HeldPlaces::Own(kept)))
+    }
+
+    /// The kinds whose workers meet `demands`, a bit a kind, and the last
+    /// of the demands that the other kinds fail first: the judgement of
+    /// every place, once a kind, with no place kept. Built into its two
+    /// callers ([`Self::meeting`], [`Self::held_to`]): each runs the walk
+    /// in its own lines.
+    #[inline(always)]
+    fn judged(&self, demands: Demands) -> (u64, Option<UnmetDemand>) {
+        let mut meet = 0u64;
+        let mut unmet = None;
+        for (kind, &(vision, facts)) in self.stated.iter().enumerate() {
+            match demands.unmet_by(vision, facts) {
+                None => meet |= 1 << kind,
+                failed => unmet = unmet.max(failed),
+            }
+        }
+        (meet, unmet)
+    }
+
+    /// The places of the rows of the several kinds of `meet`, pushed onto
+    /// `kept` in the list's order: each row's kind is read. Built into its
+    /// two callers.
+    #[inline(always)]
+    fn keep_several(&self, meet: u64, kept: &mut Vec<u32>) {
+        let rows = (0u32..).zip(&self.of_row);
+        let met = rows.filter(|&(_, &kind)| (meet >> kind) & 1 != 0);
+        kept.extend(met.map(|(place, _)| place));
+    }
+
     /// The key of the set of the rows at `places`, where they are every
     /// row of one kind in the list's order ([`Self::of`]): what a
     /// judgement of every place keeps where one kind alone meets the
@@ -200,10 +249,11 @@ impl Kinds {
     /// workers of one kind. It is the key a rotation folds of those rows,
     /// answered as the list keeps it.
     ///
-    /// The places are held to the kind's own, compared as they stand, four
-    /// bytes a place: places that are as many as a kind's and are not its
-    /// rows have no key here. `None` for those, for the rows of several
-    /// kinds, and for no place.
+    /// Places the list lent are the kind's own, known by where they stand
+    /// ([`Self::held_to`]): no place is compared. Any others are held to
+    /// the kind's, compared as they stand, four bytes a place: places that
+    /// are as many as a kind's and are not its rows have no key here.
+    /// `None` for those, for the rows of several kinds, and for no place.
     ///
     /// Asked by whoever turns the set, of the places it holds: nothing is
     /// told by the judgement that kept them. Told there, beside the
@@ -213,7 +263,8 @@ impl Kinds {
     #[inline]
     pub(super) fn key_at(&self, places: &[u32]) -> Option<u64> {
         let kind = usize::from(*self.of_row.get(*places.first()? as usize)?);
-        if self.places_of(kind) != places {
+        let own = self.places_of(kind);
+        if !std::ptr::eq(own, places) && own != places {
             return None;
         }
         self.keys.get(kind).copied()

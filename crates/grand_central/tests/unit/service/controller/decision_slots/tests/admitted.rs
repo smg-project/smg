@@ -43,6 +43,37 @@ pub(crate) fn admitting(load_limit: &str, bindings: &str) -> AppliedSpec {
         .expect("a controller's catalog takes an admission under count-only")
 }
 
+/// A controller answers no request, so it says no word of a `refusal`
+/// block, whatever catalog it is handed. Over the catalog a controller
+/// serves, a document whose admission that is on writes one is refused at
+/// the block's path, as under any host that answers by none: over the
+/// stock catalog, and over one that came saying the word.
+#[test]
+fn a_controllers_catalog_refuses_a_written_refusal_block() {
+    use crate::document::spec::SpecError;
+
+    let document = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": { "p": { "pick": "random" } },
+          "admissions": { "batch": { "rate_limits": [
+            { "requests_per_minute": 600, "refusal": { "status": 529 } }
+          ] } },
+          "bindings": [{ "profile": "p", "admission": "batch" }]
+        }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    let path = "admissions.batch.rate_limits[0].refusal";
+    let said = StageRegistry::builtin().answering_refusal_blocks();
+    for handed in [StageRegistry::builtin(), said] {
+        let catalog = Controller::served_catalog(handed);
+        let refused = document.validate_in(&catalog, &[]).err();
+        assert!(
+            matches!(&refused, Some(SpecError::NotInBuild { path: at, .. }) if at == path),
+            "{refused:?}"
+        );
+    }
+}
+
 /// What the bed's admission counted of band 0: the requests that passed,
 /// then those it would hold.
 fn judged(bed: &Bed) -> [u64; 2] {

@@ -1696,7 +1696,7 @@ pub(super) fn again<'a>(
         }
         super::Named::Neither | super::Named::Prefill => {}
     }
-    let (mut prefills, mut decodes) = (None, None);
+    let (mut prefills, mut decodes) = (None::<Vec<u32>>, None);
     // What the call answers where one decision more, held to the rule's
     // prefills alone, sheds no request over them.
     let mut unjudged = None;

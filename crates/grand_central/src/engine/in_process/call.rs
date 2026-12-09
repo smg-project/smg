@@ -16,6 +16,7 @@ use crate::{
     engine::{
         decision::{PairSide, ShedReason, BUDGET, MAX_TARGETS},
         prompt_hashes::PromptHashes,
+        records::HeldPlaces,
         view::WorkerId,
     },
     tracking::Placement,
@@ -86,8 +87,13 @@ pub(super) enum Named {
 }
 
 /// What one ask of a call hands on to the next.
+///
+/// A call is one placing call's own: made in it, and gone at its end. So
+/// it may borrow of the list that call is lent, for `'l`: the places a
+/// list's records lend it stand in no list of its own
+/// ([`Self::admitted`]).
 #[derive(Default)]
-pub(super) struct Call {
+pub(super) struct Call<'l> {
     /// The workers the call's asks named that could not be sent to, each
     /// once, by the id the list's records name it by: a single request's
     /// targets, and each side of a pair's by its own. The next ask's
@@ -185,9 +191,14 @@ pub(super) struct Call {
     /// single request's alone: the places of a pair's two lists stand
     /// beside its later asks (`pair`).
     ///
+    /// They are a list of the call's own, or one kind's places lent by the
+    /// list's records where that kind alone meets a held request's demand
+    /// ([`HeldPlaces`]): such a hold allocates nothing, copies no place
+    /// and writes nothing of the list's.
+    ///
     /// [`target`]: super::place::target
     /// [`Constraints::places`]: crate::engine::view::Constraints::places
-    pub(super) admitted: Option<Vec<u32>>,
+    pub(super) admitted: Option<HeldPlaces<'l>>,
     /// Whether [`Self::admitted`] stands by the hold of the crate's own
     /// rotation, ahead of the call's first ask (`hold_ahead` for a rule's
     /// workers, `held_to_demand` for the ones that meet a demand). That
@@ -244,7 +255,7 @@ pub(super) struct Call {
     pub(super) began: Option<Instant>,
 }
 
-impl Call {
+impl Call<'_> {
     /// Starts the count of the request's budget ahead of the call's first
     /// decision, for what the call does ahead of it: a rule asked of the
     /// list there spends the request's time (`hold_ahead`), and so does

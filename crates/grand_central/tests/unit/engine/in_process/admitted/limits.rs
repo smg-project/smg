@@ -47,6 +47,7 @@ mod drawn;
 mod enforced;
 mod kinds;
 mod narrowed;
+mod refusal_block;
 mod trued;
 mod would_refuse;
 

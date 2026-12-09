@@ -7038,27 +7038,15 @@ impl Binding {
         (self.plan == Plan::Single).then_some(self.shadow).flatten()
     }
 
-    /// Whether a request of `model` in `phase` resolves to the binding,
-    /// where no binding in front of it matches. `glob` is what the
-    /// binding's pattern asks ([`Self::pattern`]): an engine reads it once,
-    /// when it is built ([`Entry`]).
-    #[inline(always)]
-    fn matches_as(&self, glob: &Glob, model: &str, phase: Phase) -> bool {
-        // One id is the commonest pattern: asked first, by a plain branch.
-        let model_ok = if matches!(glob, Glob::Exact) {
-            self.model == model
-        } else {
-            glob.covers(&self.model, model)
-        };
-        model_ok && self.covers(phase)
-    }
-
     /// Whether the binding's plan has a profile for a request of `phase`
     /// ([`profile_index`]). The one profile of the `single` plan decides a
     /// request of any phase that stands alone. A plan of several sides has
     /// one for each of its sides' phases. A request of any other phase
     /// passes over the binding: a single request over a pair's, and a
     /// request of the encode phase over a `pd-pair` binding.
+    ///
+    /// The build and the validator ask it, once a document. A request's
+    /// lookup asks the byte that the engine keeps of it ([`Entry::covers`]).
     fn covers(&self, phase: Phase) -> bool {
         profile_index(self, phase).is_some()
     }
@@ -7590,6 +7578,14 @@ pub struct Engine {
     /// engine's lookup of a request's binding then reads it
     /// ([`Self::entry`], [`Self::binding_position`], a shadow's run).
     by_model: Option<Box<ByModel>>,
+    /// The phases at which the document's first binding takes every
+    /// request, whatever its model: its pattern is `*`, and its plan has a
+    /// profile for the phase ([`Entry::covers`]), a bit each by the
+    /// phase's slot. Zero where the first binding names a model, and under
+    /// a document of no binding. A walk tests this byte first
+    /// ([`Self::walk`]): where the phase's bit stands, no binding is
+    /// passed and no model's text is read.
+    every_model: u8,
     /// A shadow's placing assignment beside each binding, in the same
     /// order. Empty when no binding names a shadow.
     shadow_placing: Box<[Option<Assignment>]>,
@@ -8858,9 +8854,9 @@ impl ByModel {
             // The id matches the model. Ask whether the plan has a
             // profile for this phase.
             let matches = if named {
-                entry.binding.covers(phase)
+                entry.covers(phase)
             } else {
-                entry.binding.matches_as(&entry.glob, model, phase)
+                entry.takes(model, phase)
             };
             if matches {
                 return Some(at);
@@ -8958,6 +8954,11 @@ struct Entry {
     /// What the binding's model pattern asks ([`Binding::pattern`]), read
     /// once when the engine is built.
     glob: Glob,
+    /// The phases the binding's plan has a profile for
+    /// ([`Binding::covers`]), a bit each by the phase's slot ([`slot`]).
+    /// Written once when the engine is built: a lookup's cover test is
+    /// one load and one test of this byte ([`Self::covers`]).
+    covered: u8,
     /// The assignment that places a request of the binding ([`placed_by`]):
     /// the rule's own, or `delegate` where no rule stands, as the binding's
     /// profile reads it under the single plan. Written once when the engine
@@ -9070,6 +9071,30 @@ const _: () = {
         i += 1;
     }
 };
+
+impl Entry {
+    /// Whether a request of `model` in `phase` resolves to the binding,
+    /// where no binding in front of it matches: its pattern covers the
+    /// model, and its plan has a profile for the phase.
+    #[inline(always)]
+    fn takes(&self, model: &str, phase: Phase) -> bool {
+        // One id is the commonest pattern: asked first, by a plain branch.
+        let named = if matches!(self.glob, Glob::Exact) {
+            self.binding.model == model
+        } else {
+            self.glob.covers(&self.binding.model, model)
+        };
+        named && self.covers(phase)
+    }
+
+    /// Whether the binding's plan has a profile for a request of `phase`
+    /// ([`Binding::covers`]), by the byte that the build kept: one load
+    /// and one test.
+    #[inline(always)]
+    fn covers(&self, phase: Phase) -> bool {
+        self.covered & (1 << slot(phase)) != 0
+    }
+}
 
 /// What a binding's sessions rule reads for a decision of `phase` beyond
 /// its profile's stages: the key under the view's headers, and the per-key
@@ -9900,6 +9925,9 @@ impl Engine {
                     holders_by: binding.profile,
                     sides: u32::try_from(place).ok().filter(|_| shadowed),
                     glob: binding.pattern().glob(),
+                    covered: PHASES.iter().fold(0, |bits, &phase| {
+                        bits | (u8::from(binding.covers(phase)) << slot(phase))
+                    }),
                     placing: placed_by(declared, by_assignment),
                     vetoed: AllVetoed::default(),
                     sides_placed,
@@ -9915,6 +9943,9 @@ impl Engine {
             })
             .collect::<Vec<Entry>>();
         let by_model = ByModel::of(&bindings);
+        let of_every_model = |first: &&Entry| matches!(first.glob, Glob::Any);
+        let first = bindings.first().filter(of_every_model);
+        let every_model = first.map_or(0, |first| first.covered);
         #[cfg(feature = "in-process")]
         let shadow_rings = bindings.iter().any(|entry| {
             let shadow = entry.binding.single_shadow().map(usize::from);
@@ -9927,6 +9958,7 @@ impl Engine {
             profiles: profiles.into_iter().map(Arc::new).collect(),
             bindings,
             by_model,
+            every_model,
             shadow_placing: shadow_placing.into_boxed_slice(),
             shadow_rows: shadow_rows.into_boxed_slice(),
             shadow_sides: shadow_sides.into_boxed_slice(),
@@ -10234,7 +10266,7 @@ impl Engine {
     /// the rows of the standing count under the same settings, and the
     /// standing engine told that count each end, under a document that
     /// stated a load limit too. Such a count takes ends on as the count
-    /// before it did ([`DispatchCredit::ends_carried`]). So does a load
+    /// before it did ([`DispatchCredit::ends_behind`]). So does a load
     /// limit's count that took a copy of the count its load limit read: the
     /// copy holds that count's ended sends, and is handed each later word
     /// ([`Self::copy_before`]).
@@ -10252,10 +10284,7 @@ impl Engine {
         if !self.ends_sends() {
             return;
         }
-        match stood.filter(|_| standing.ends_sends()) {
-            Some(since) => credit.ends_carried(since),
-            None => credit.ends_from(self.generation),
-        }
+        credit.ends_behind(stood.filter(|_| standing.ends_sends()), self.generation);
     }
 
     /// Keeps the standing engine's profile objects where nothing they were
@@ -12016,10 +12045,7 @@ impl Engine {
     fn entry(&self, model: &str, phase: Phase) -> Option<&Entry> {
         match &self.by_model {
             Some(by_model) => by_model.entry(&self.bindings, model, phase),
-            None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, model, phase))
-            }
+            None => self.walk(model, phase).map(|(_, entry)| entry),
         }
     }
 
@@ -12035,11 +12061,38 @@ impl Engine {
     }
 
     /// The place of the first binding that matches a request of `model`
-    /// at `phase`, by a walk of the bindings in the document's order.
+    /// at `phase`, by a walk of the bindings in the document's order
+    /// ([`Self::walk`]).
     #[inline(always)]
     fn walked(&self, model: &str, phase: Phase) -> Option<usize> {
-        let mut bindings = self.bindings.iter();
-        bindings.position(|entry| entry.binding.matches_as(&entry.glob, model, phase))
+        self.walk(model, phase).map(|(at, _)| at)
+    }
+
+    /// The first binding that matches a request of `model` at `phase`,
+    /// with its place, under a document that the engine walks: none of its
+    /// bindings asks a fact of the request.
+    ///
+    /// One test stands ahead of the walk. Where the document's first
+    /// binding is of every model and its plan has a profile for the phase
+    /// ([`Self::every_model`]), that binding is the answer: no binding is
+    /// passed and no model's text is read.
+    ///
+    /// The walk is a plain loop, read inside each caller: the model and
+    /// the phase stay in registers there. A walk that stands apart as a
+    /// function of its own costs a spec of several bindings a call at
+    /// each lookup, and one that is handed its state through its caller's
+    /// memory costs more.
+    #[inline(always)]
+    fn walk(&self, model: &str, phase: Phase) -> Option<(usize, &Entry)> {
+        if self.every_model & (1 << slot(phase)) != 0 {
+            return self.bindings.first().map(|first| (0, first));
+        }
+        for (at, entry) in self.bindings.iter().enumerate() {
+            if entry.takes(model, phase) {
+                return Some((at, entry));
+            }
+        }
+        None
     }
 
     pub(crate) fn binding_at(&self, at: u32) -> Option<&Binding> {
@@ -13721,6 +13774,7 @@ impl Engine {
             holders_by: _,
             sides: _,
             glob: _,
+            covered: _,
             placing,
             vetoed,
             sides_placed: _,
@@ -14056,7 +14110,7 @@ impl Engine {
             }
             None => {
                 let mut bound = self.bindings.iter().zip(&self.shadow_placing);
-                bound.find(|(entry, _)| entry.binding.matches_as(&entry.glob, model, phase))?
+                bound.find(|(entry, _)| entry.takes(model, phase))?
             }
         };
         let placing = (*placing)?;

@@ -1909,3 +1909,34 @@ fn a_generation_under_a_handed_digest_takes_its_documents_pairing_mode() {
     let own = AppliedSpec::validate(&document).expect("a preset validates");
     assert_eq!(own.pairing(), Pairing::Strict);
 }
+
+/// The generation of a profile that a request may name shares the
+/// `refusal` blocks of its document's own generation. A named profile
+/// rewrites no admission and no binding's admission, so one table serves
+/// them all, and no such generation keeps a copy of a block's headers.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_named_profiles_generation_shares_its_documents_refusal_blocks() {
+    let document = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": { "p": { "pick": "random" }, "q": { "pick": "random" } },
+          "admissions": { "batch": { "rate_limits": [{
+            "requests_per_minute": 600,
+            "refusal": { "status": 529, "headers": { "x-busy": "limit" } }
+          }] } },
+          "bindings": [{ "profile": "p", "admission": "batch", "override": "allowed" }]
+        }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .naming_profiles()
+        .answering_refusal_blocks();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("it validates");
+    // The binding's own profile holds no generation; the other holds one.
+    let named = applied.named.iter().filter_map(|named| named.spec.as_ref());
+    let shared: Vec<bool> = named
+        .map(|spec| Arc::ptr_eq(&spec.refusals, &applied.refusals))
+        .collect();
+    assert_eq!(shared, [true], "the one other profile's generation");
+}

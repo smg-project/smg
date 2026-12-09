@@ -77,7 +77,7 @@ pub(super) struct Made<'r, 'a> {
     /// made in its cell, once a call, and `hashes` stays empty. Where the
     /// call says so, the request is made with no routing value and no
     /// client's value, whatever its sources hold ([`Call::unkeyed`]).
-    pub(super) of_call: Option<&'r Call>,
+    pub(super) of_call: Option<&'r Call<'r>>,
     /// The headers of the document's view that the request carries, made
     /// at the request's first making.
     pub(super) headers: OnceCell<Vec<Header<'a>>>,
@@ -1478,10 +1478,28 @@ impl Made<'_, '_> {
     /// ([`admitted::charge`](super::admitted::charge)). A request that the
     /// step refuses ahead of a making takes the amount from the step's
     /// shed (`names_amount`).
-    pub(super) fn refused_for(&self, amount: Option<LimitAmount>) {
+    ///
+    /// The limit's `refusal` block is named beside it, by that amount
+    /// ([`PlaceRequest::refusal_block_kept`]): the block of the admission
+    /// that the binding at `at` names under the document `own` reads. The
+    /// step found the admission's limits by that place, so the block costs
+    /// no lookup of its own.
+    pub(super) fn refused_for(&self, own: Loaded<'_, '_>, at: u32, amount: Option<LimitAmount>) {
         if let Some(kept) = self.request.refusal_amount_kept {
             kept.set(amount);
         }
+        super::refusal::told_at(own, self.request, at, amount);
+    }
+
+    /// Writes the scheduler's `refusal` block of the admission
+    /// `admission` in the cell that the call's request lends
+    /// ([`PlaceRequest::refusal_block_kept`]), under the document `own`
+    /// reads. The scheduler's step says it where it holds the request,
+    /// for the refusal that the wait may end in, and where it finds the
+    /// queue full: it knows its admission by name, so the block costs no
+    /// lookup of a binding.
+    pub(super) fn held_by(&self, own: Loaded<'_, '_>, admission: &str) {
+        super::refusal::told_scheduler(own, self.request, admission);
     }
 
     /// Whether the call sends to the worker at `place` of `list`, one

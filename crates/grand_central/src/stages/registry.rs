@@ -463,6 +463,9 @@ pub struct StageRegistry {
     /// (`Self::holding_requests`, in a build with the `in-process`
     /// feature).
     holds_requests: bool,
+    /// Whether the host answers a refused request by the `refusal` block
+    /// of the place that refused it ([`Self::answering_refusal_blocks`]).
+    answers_refusal_blocks: bool,
     /// Whether the host hands a pair's decode decided again the pair's
     /// first decision ([`Self::following_first_decisions`]).
     follows_first_decisions: bool,
@@ -586,6 +589,7 @@ impl StageRegistry {
             issues_session_ids: false,
             holds_labels: false,
             holds_requests: false,
+            answers_refusal_blocks: false,
             follows_first_decisions: false,
             reads_holders_by_profile: false,
             states_deciding_places: false,
@@ -1011,6 +1015,46 @@ impl StageRegistry {
     /// Whether the host holds a request on a ticket until its turn.
     pub(crate) fn holds_requests(&self) -> bool {
         self.holds_requests
+    }
+
+    /// The catalog of a host that answers a refused request by the
+    /// `refusal` block of the place that refused it. The host lends each
+    /// placing call a cell that holds none
+    /// (`PlaceRequest::refusal_block_kept`), reads the block beside the
+    /// refusal (`PlaceRequest::refusal_block`), and answers with the
+    /// block's status and its headers. It keeps the cell of the call that
+    /// held a request, for the wait that runs out (`Turn::Waited`).
+    ///
+    /// A written block is for such a host: under any other, the answer
+    /// would keep the host's own status and drop the block's headers. So
+    /// the validator refuses a block that an admission which is on writes,
+    /// at the block's path, under a catalog that does not say this. A
+    /// place that writes no block asks no word.
+    ///
+    /// The word is of the requests that the host's own engine decides. A
+    /// call that asks a controller hands no block of its controller's
+    /// answer. The standalone controller answers no request and says no
+    /// such word, whatever catalog it is handed: it refuses a written
+    /// block, as any such catalog does.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn answering_refusal_blocks(mut self) -> Self {
+        self.answers_refusal_blocks = true;
+        self
+    }
+
+    /// The catalog less that word, whatever it was handed: the standalone
+    /// controller's ([`Self::answering_refusal_blocks`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn answering_no_refusal_blocks(mut self) -> Self {
+        self.answers_refusal_blocks = false;
+        self
+    }
+
+    /// Whether the host answers a refused request by the `refusal` block
+    /// of the place that refused it.
+    pub(crate) fn answers_refusal_blocks(&self) -> bool {
+        self.answers_refusal_blocks
     }
 
     /// The catalog of a host that asks the engine by its placing calls
@@ -1613,6 +1657,7 @@ impl fmt::Debug for StageRegistry {
             .field("issues_session_ids", &self.issues_session_ids)
             .field("holds_labels", &self.holds_labels)
             .field("holds_requests", &self.holds_requests)
+            .field("answers_refusal_blocks", &self.answers_refusal_blocks)
             .field("follows_first_decisions", &self.follows_first_decisions)
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
             .field("states_deciding_places", &self.states_deciding_places)

@@ -775,7 +775,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
 
    - no single decision of the document reads cache affinity (step 6).
 
-   Of the built-in stages the `power-of-two` picker and the `least-load` scorer say it, so the `power_of_two` preset is decided so.
+   Of the built-in stages the `power-of-two` picker and the `least-load` and `least-requests` scorers say it, so the `power_of_two` preset is decided so, and so is that profile over `least-requests`.
    The steps then run over the request's *bare facts*: the model, the phase, a seed drawn as a built request's is, the budget, the prompt's size in tokens, the length of its text in characters and in bytes, and the request's id.
    At one seed the decision names the same workers, issues the same lease and tells each stage the same as the decision over the built request.
    Under a document where a count of sends is all that takes a lease's event, and no sample is kept, the bare decision issues no lease.

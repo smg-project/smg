@@ -88,6 +88,7 @@ pub(super) mod put_out;
 // words.
 #[cfg(feature = "controller")]
 pub(crate) use put_out::{consenting, sent_no_byte, take_offered, Consenting};
+pub(super) mod refusal;
 pub(super) mod request;
 pub(super) mod request_hold;
 mod sample;
@@ -4292,8 +4293,10 @@ fn resting(members: &PoolMembers, places: usize) -> Option<&PoolRecords> {
 
 /// The most places whose key a request folds with no question to their
 /// list of a key it keeps ([`set_at_rest`]): four. The question costs a
-/// request what the fold of four rows costs it, counted with Callgrind,
-/// so that few places gain nothing by it.
+/// request what the fold of four rows costs it where the list compares
+/// the places, counted with Callgrind, so that few places gain nothing by
+/// it. Places the list lent are known by where they stand and cost less
+/// to ask of: four or fewer of them are folded all the same.
 const FOLDS_ITS_KEY: usize = 4;
 
 /// The key of the set of the workers of `members` at `places`, where the
