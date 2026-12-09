@@ -940,7 +940,7 @@ fn asked_on<'l>(
     if places.is_empty() {
         return Err(shed_under_admits());
     }
-    call.admitted = Some(places);
+    call.admitted = Some(places.into());
     Ok(None)
 }
 

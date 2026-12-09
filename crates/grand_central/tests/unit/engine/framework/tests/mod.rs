@@ -49,9 +49,10 @@ mod sheds;
 mod side_traces;
 
 impl Binding {
-    /// [`Self::matches_as`], of a binding no engine holds.
+    /// What an engine's entry answers for the binding ([`Entry::takes`]),
+    /// of a binding no engine holds.
     fn matches(&self, model: &str, phase: Phase) -> bool {
-        self.matches_as(&self.pattern().glob(), model, phase)
+        self.pattern().glob().covers(&self.model, model) && self.covers(phase)
     }
 }
 

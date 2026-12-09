@@ -1104,6 +1104,12 @@ fn filed<'m>(
             if counted {
                 load_limits.count(facts.priority, Judged::Held);
             }
+            // The scheduler's `refusal` block, for the refusal that the
+            // wait may end in: a made request's host reads it with the
+            // ticket.
+            if let Some(made) = late {
+                made.held_by(own, load_limits.name());
+            }
             Step::Answer(Decision::Queue(Queue {
                 ticket: id,
                 max_wait_micros,
@@ -1122,6 +1128,10 @@ fn filed<'m>(
             } else {
                 Judged::Full
             };
+            // The scheduler's `refusal` block answers a full queue.
+            if let Some(made) = late {
+                made.held_by(own, load_limits.name());
+            }
             refused(judged, reason, ADMISSION, retry_after_secs)
         }
         tickets::Admitted::Closed { retry_after_secs } => {

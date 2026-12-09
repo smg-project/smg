@@ -60,11 +60,11 @@ use crate::engine::in_process::{lists::LentList, Loaded};
 /// [`pair::again`]: super::pair::again
 #[cold]
 #[inline(never)]
-pub(super) fn hold_to_rule(
+pub(super) fn hold_to_rule<P: From<Vec<u32>>>(
     request: &PlaceRequest<'_>,
     list: Option<LentList<'_>>,
     stated: Option<&[u32]>,
-    held: &mut Option<Vec<u32>>,
+    held: &mut Option<P>,
 ) -> Result<(), Unplaced> {
     if held.is_some() || request.admits.is_none() {
         return Ok(());
@@ -87,7 +87,7 @@ pub(super) fn hold_to_rule(
     if places.is_empty() {
         return Err(shed_under_admits());
     }
-    *held = Some(places);
+    *held = Some(places.into());
     Ok(())
 }
 
@@ -126,7 +126,7 @@ pub(super) fn hold_ahead(
     if places.is_empty() {
         return taken_by_none(engine, request, list);
     }
-    call.admitted = Some(places);
+    call.admitted = Some(places.into());
     call.held_by_rotation = rotation;
     Ok(())
 }

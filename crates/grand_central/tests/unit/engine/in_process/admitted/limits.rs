@@ -54,6 +54,7 @@ mod drawn;
 mod enforced;
 mod entries;
 mod narrowed;
+mod refusal_block;
 mod trued;
 
 /// The prompt of each request of these cases: four token ids.

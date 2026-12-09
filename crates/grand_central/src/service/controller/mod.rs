@@ -461,6 +461,13 @@ impl Controller {
     /// So the validator holds through it each prefix depth to the view's
     /// blocks.
     ///
+    /// It takes a third word off: that the host answers a refused request
+    /// by the `refusal` block of the place that refused it. A controller
+    /// answers no request, and its answer to the gateway that asked
+    /// carries no status and no header. So the validator refuses through
+    /// it a written block of an admission that is on, at the block's
+    /// path, over whatever catalog it is handed.
+    ///
     /// It says of itself that its requests are made of frames. A frame
     /// states one list of ring places, by the word of the profile that
     /// decides its request (its binding's own, or the one the request
@@ -516,6 +523,7 @@ impl Controller {
             .reading_no_share()
             .reading_no_holders_by_profile()
             .lending_no_rings()
+            .answering_no_refusal_blocks()
             .stating_places_by_frames()
     }
 

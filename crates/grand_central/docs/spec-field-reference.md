@@ -200,6 +200,7 @@ Every other load limit refuses it.
 | `retry_after_s` | map of `min` and `max` | Each 1 to 65535, `min` at or under `max` | Required | The range a refusal's retry hint is drawn from, in seconds. |
 | `size` | integer | 1 to 65535 | The sum of the queues' sizes, 65535 at the most | The most requests held at one time over all the queues: in one gateway, or at a controller for all its gateways. |
 | `queues` | list of queues | 1 to 4 | Required | The queues, each for a range of priority bands. |
+| `refusal` | map | See [below](#refusal) | Status 503 and no header | How a request is answered that a full queue refuses, or that waited its queue's `timeout_ms`. |
 
 ### `admissions.<name>.scheduler.queues[]`
 
@@ -230,6 +231,7 @@ Requests that state no tenant share one budget of the limit's own amounts.
 | `output_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in output tokens a minute: the tokens of the answer. |
 | `burst_s` | integer | 1 to 60 | `60` | The seconds of each amount that a limit's counter holds: what bounds a burst. |
 | `tenants` | map of tenant id to amounts | Each id listed in the document's `tenants`, except `*` | Empty | The amounts a named tenant has in place of the limit's. |
+| `refusal` | map | See [below](#refusal); the limits of one admission that state one amount answer alike | Status 429 and no header | How a request over the limit's budget is answered. |
 
 `tokens_per_minute` charges the whole stated prompt at the decision.
 A good end corrects that charge if the request reports its true prompt count.
@@ -254,6 +256,30 @@ Where the host states no tenant, a limit without tenant entries counts every req
 | The limit's `tenants`, for an unlisted id or `*` | The tenant “is not in tenants”, as for a binding's |
 | The amount's own path in an admission that is on, checking each limit's amounts before its tenants' | “a rate limit's amount that times `share` is under 1” |
 | A limit's `tenants` with an entry in an admission that is on, under a host that states no tenant | “a rate limit's amounts for a tenant, under a host that states no tenant” |
+
+### `refusal`
+
+A rate limit and a scheduler each take the block, with the same two keys.
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `status` | integer | 400 to 599 | 429 in a rate limit, 503 in a scheduler | The status of the answer to a request that the place refuses. |
+| `headers` | map of names to texts | At most 64, and 8192 bytes of names and texts; a lowercase header name, written once, outside those below; a text of printable ASCII with no space at either end | `{}` | The headers added to that answer, as written: none is computed from a budget. |
+
+No block names a header that the answer's host writes itself:
+
+- the retry hint, `retry-after`;
+- the headers of the answer's body: `content-length`, `content-type`, `content-encoding` and `transfer-encoding`;
+- those of its connection: `connection`, `keep-alive`, `proxy-connection`, `te`, `trailer` and `upgrade`.
+
+The retry hint of a refusal stays computed, and the code in the answer's body stays as it is.
+The limits of one admission that state one amount answer alike.
+A limit states each amount that it writes, and each that one of its tenant entries writes.
+
+A host says on its stage registry that it answers by the block: `StageRegistry::answering_refusal_blocks`.
+Under any other host a block in an admission that a binding names is refused.
+The refusal names the block's path: `admissions.<name>.rate_limits[N].refusal`, or `admissions.<name>.scheduler.refusal`.
+The engine hands such a host the block of the place that refused, beside the refusal: [Admissions](policy-spec.md#admissions) has the rules.
 
 ### The seven words of the old layout
 

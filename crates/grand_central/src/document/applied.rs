@@ -17,7 +17,7 @@ use crate::document::spec::{
     ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
-use crate::engine::sticky_sessions::SessionTable;
+use crate::engine::{sticky_sessions::SessionTable, Refusals};
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
@@ -161,6 +161,12 @@ pub struct AppliedSpec {
     /// The document's signals, resolved, in column order
     /// ([`AppliedSpec::signal_columns`]).
     signal_columns: Arc<[SignalColumn]>,
+    /// The `refusal` blocks of the document's admissions, by a binding's
+    /// place ([`AppliedSpec::refusals`]): one table, which the generation
+    /// of each profile that a request may name shares
+    /// ([`AppliedSpec::naming`]).
+    #[cfg(feature = "in-process")]
+    refusals: Arc<Refusals>,
 }
 
 impl AppliedSpec {
@@ -280,6 +286,8 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             held_under: 0,
             key_sources,
+            #[cfg(feature = "in-process")]
+            refusals: Arc::new(Refusals::of(document)),
         }
     }
 
@@ -304,7 +312,9 @@ impl AppliedSpec {
     ///
     /// Each validation builds every profile's stages once more. The engine
     /// that takes this generation lets them go for this generation's own
-    /// ([`Self::take_named`]).
+    /// ([`Self::take_named`]). The `refusal` blocks are kept once: a named
+    /// profile rewrites no admission and no binding's admission, so its
+    /// generation shares this one's table and holds no copy of a header.
     #[cfg(feature = "in-process")]
     fn naming(
         mut self,
@@ -349,7 +359,9 @@ impl AppliedSpec {
                     let Ok(built) = rewritten.built(catalog, denied_headers) else {
                         continue;
                     };
-                    Some(Self::of(&rewritten, digest, built))
+                    let mut variant = Self::of(&rewritten, digest, built);
+                    variant.refusals = Arc::clone(&self.refusals);
+                    Some(variant)
                 };
                 named.push(NamedProfile {
                     binding: place,
@@ -406,7 +418,18 @@ impl AppliedSpec {
             named: Box::default(),
             keys_whole: true,
             overload_switch: OverloadSwitch::On,
+            #[cfg(feature = "in-process")]
+            refusals: Arc::default(),
         }
+    }
+
+    /// The `refusal` blocks of the document's admissions, each prepared
+    /// where the document was validated: what a host answers a refusal
+    /// under this generation with. The unbound start holds the answers of
+    /// a place that writes no block.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn refusals(&self) -> &Refusals {
+        &self.refusals
     }
 
     /// The document's signals, resolved, in column order: a signal's place

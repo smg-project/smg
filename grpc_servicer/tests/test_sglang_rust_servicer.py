@@ -1482,6 +1482,12 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
 
 def test_native_media_processor_launch_options(monkeypatch):
     """Forward native processor settings and enforce positive admission limits."""
+    from smg_grpc_servicer.rust_lifecycle import ServicerConfigError
+    from smg_grpc_servicer.sglang import mm_defaults
+
+    fetch_env_vars = tuple(env for spec in mm_defaults._FETCH_OPTION_SPECS for env in spec[1:3])
+    for name in fetch_env_vars:
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("SMG_SGLANG_MM_PROCESSOR", "smg")
     monkeypatch.setenv("SMG_SGLANG_MM_MAX_INFLIGHT", "8")
     monkeypatch.setattr(rust, "_model_config", lambda _: SimpleNamespace(dtype="bfloat16"))
@@ -1492,7 +1498,52 @@ def test_native_media_processor_launch_options(monkeypatch):
     assert options["smg_media_processor"]["model_dir"] == str(_server_args().model_path)
     assert options["smg_media_processor"]["max_inflight"] == 8
     assert options["smg_media_processor"]["engine_item_limits"] == {"image": 2, "video": 1}
+    assert options["smg_media_processor"]["fetch_timeout_ms"] == 10_000
+    assert options["smg_media_processor"]["video_fetch_timeout_ms"] == 30_000
+    assert options["smg_media_processor"]["fetch_max_retries"] == 0
+    assert options["smg_media_processor"]["fetch_initial_backoff_ms"] == 50
+    assert options["smg_media_processor"]["fetch_max_backoff_ms"] == 5_000
     assert "encode_dispatcher" not in options
+
+    monkeypatch.setenv("SMG_SGLANG_MM_FETCH_TIMEOUT_MS", "20000")
+    monkeypatch.setenv("SMG_MM_VIDEO_FETCH_TIMEOUT_MS", "60000")
+    monkeypatch.setenv("SMG_SGLANG_MM_FETCH_MAX_RETRIES", "2")
+    monkeypatch.setenv("SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS", "100")
+    monkeypatch.setenv("SMG_MM_FETCH_MAX_BACKOFF_MS", "1500")
+    custom = rust.SglangLauncher().server_extras(
+        _server_args(limit_mm_data_per_request={"image": 2, "video": 1}), "/tok"
+    )
+    assert custom["smg_media_processor"]["fetch_timeout_ms"] == 20_000
+    assert custom["smg_media_processor"]["video_fetch_timeout_ms"] == 60_000
+    assert custom["smg_media_processor"]["fetch_max_retries"] == 2
+    assert custom["smg_media_processor"]["fetch_initial_backoff_ms"] == 100
+    assert custom["smg_media_processor"]["fetch_max_backoff_ms"] == 1_500
+
+    monkeypatch.setenv("SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS", "50")
+    monkeypatch.delenv("SMG_SGLANG_MM_DTYPE", raising=False)
+    model_config_called = False
+    threads_called = False
+
+    def fail_model_config(_):
+        nonlocal model_config_called
+        model_config_called = True
+        raise AssertionError("_model_config must not run on invalid fetch env")
+
+    def fail_threads():
+        nonlocal threads_called
+        threads_called = True
+        raise AssertionError("configure_threads must not run on invalid fetch env")
+
+    monkeypatch.setattr(rust, "_model_config", fail_model_config)
+    monkeypatch.setattr("smg_grpc_servicer.sglang.mm_defaults.configure_threads", fail_threads)
+    with pytest.raises(ServicerConfigError, match="SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS"):
+        rust.SglangLauncher().server_extras(_server_args(), "/tok")
+    assert not model_config_called
+    assert not threads_called
+    monkeypatch.setattr(rust, "_model_config", lambda _: SimpleNamespace(dtype="bfloat16"))
+    monkeypatch.setattr("smg_grpc_servicer.sglang.mm_defaults.configure_threads", lambda: None)
+    for env_name in fetch_env_vars:
+        monkeypatch.delenv(env_name, raising=False)
     with pytest.raises(ValueError, match="encode disaggregation"):
         rust.SglangLauncher().server_extras(
             _server_args(language_only=True, encoder_transfer_backend="zmq_to_scheduler"),
@@ -1512,6 +1563,10 @@ def test_native_media_processor_launch_options(monkeypatch):
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16", "float16"])
 def test_native_media_dtype(monkeypatch, dtype):
     """Pass each supported vision dtype to the native worker."""
+    from smg_grpc_servicer.sglang import mm_defaults
+
+    for name in (env for spec in mm_defaults._FETCH_OPTION_SPECS for env in spec[1:3]):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("SMG_SGLANG_MM_PROCESSOR", "smg")
     monkeypatch.setenv("SMG_SGLANG_MM_DTYPE", dtype)
     options = rust.SglangLauncher().server_extras(_server_args(), "/tok")

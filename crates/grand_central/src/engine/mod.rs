@@ -83,6 +83,10 @@ pub use in_process::policy_labels::{PolicyLabelHost, PolicyLabels};
 #[cfg(feature = "in-process")]
 pub use in_process::put_out::Preemptible;
 #[cfg(feature = "in-process")]
+pub use in_process::refusal::RefusalBlock;
+#[cfg(feature = "in-process")]
+pub(crate) use in_process::refusal::Refusals;
+#[cfg(feature = "in-process")]
 pub use in_process::request::issued::IssuedSession;
 #[cfg(feature = "in-process")]
 pub use in_process::request::RuleCell;

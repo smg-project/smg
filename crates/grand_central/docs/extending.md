@@ -82,12 +82,18 @@ Over any other it refuses the field as not in this build.
 | `asking_by_placing_calls` | It asks the engine by the placing calls alone: `InProcess::place`, `InProcess::place_by`, `InProcess::place_overriding`, `InProcess::place_asked`, `InProcess::place_asked_overriding` and what their answers hand on. No maker of its own makes a request. | What its sum opens: what `keying_by_binding` and `following_first_decisions` open, and what its three words with no call of their own open, below. |
 | `following_first_decisions` | It asks a pair's later decode with what its first decision held. The placing calls do so, and `PairLists::decide` with the pair's target. Over worker ids, `Engine::decide_decode_held` takes its seed. | `canary` on a `pd-pair` or an `epd` binding. |
 | `holding_requests` | It keeps a request that an admission holds, with its connection, until the request's turn. Then it asks the engine again with the ticket. | `mode: enforce` on an admission. The engine over worker lists then holds a request of a held band and answers its ticket (`Unplaced::Held`). |
+| `answering_refusal_blocks` | It lends each placing call an empty cell, `PlaceRequest::refusal_block_kept`, and answers a refused request by the block that `PlaceRequest::refusal_block` reads: its status, and its headers added. | `refusal` on a rate limit or a scheduler of an admission that a binding names. |
 
 Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`.
-`naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
+`naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests`, `answering_refusal_blocks` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
+
 The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids`, `stating_tenants` and `stating_priorities`, and `holding_requests` where its priority scheduler is off.
+It does not say `answering_refusal_blocks`, so its start refuses a spec whose admission that is on writes a `refusal` block.
+
 The standalone service says `stating_tenants`, `stating_priorities`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids` and `holding_requests` of itself, over every catalog it is bound over.
 Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
+It answers no request itself and does not say `answering_refusal_blocks`: it refuses a spec that writes such a block too.
+A call that asks it hands no block of its answer.
 
 `stating_tenants` and `stating_priorities` are said of every request the host places, under any plan.
 A pair's request and an encode request state their tenant and their band too, and a `pd-pair` or an `epd` binding matches by them.

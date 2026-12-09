@@ -51,11 +51,11 @@ use crate::{
 ///
 /// [`not_plain`]: super::not_plain
 #[inline(never)]
-pub(super) fn demanding<'a>(
+pub(super) fn demanding<'a, 'l>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
-    list: Option<LentList<'_>>,
-    call: &mut Call,
+    list: Option<LentList<'l>>,
+    call: &mut Call<'l>,
 ) -> Result<Placement<'a>, Unplaced> {
     let first = request.attempt == 0 && request.tried.is_empty();
     let runtime = Demands {
@@ -119,11 +119,11 @@ fn list_meets(engine: Loaded<'static, '_>, list: Option<LentList<'_>>, demands: 
 ///
 /// [`placed_cut`]: crate::engine::in_process::place::placed_cut
 #[inline(never)]
-fn met<'a>(
+fn met<'a, 'l>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
-    list: Option<LentList<'_>>,
-    call: &mut Call,
+    list: Option<LentList<'l>>,
+    call: &mut Call<'l>,
 ) -> Result<Placement<'a>, Unplaced> {
     let undemanding = || PlaceRequest {
         demands: Demands::default(),
@@ -172,11 +172,11 @@ fn met<'a>(
 /// [`Engine::turns_a_set`]: crate::engine::framework::Engine::turns_a_set
 /// [`AppliedSpec::names_key_source`]: super::AppliedSpec::names_key_source
 #[inline(never)]
-fn unmet<'a>(
+fn unmet<'a, 'l>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
-    list: Option<LentList<'_>>,
-    call: &mut Call,
+    list: Option<LentList<'l>>,
+    call: &mut Call<'l>,
 ) -> Result<Placement<'a>, Unplaced> {
     let spec = engine.document.spec.engine();
     if !spec.turns_a_set() || engine.document.spec.names_key_source() {
@@ -211,7 +211,10 @@ fn unmet<'a>(
 /// that one is held ([`hold_ahead`]): the places the demand keeps stand in
 /// the call ([`Call::admitted`]) under the rotation's mark
 /// ([`Call::held_by_rotation`]), and a copy of the request with the demand
-/// cleared is asked. The copy is plain but for the places
+/// cleared is asked. Where one kind of worker alone meets the demand, the
+/// list lends the call that kind's places as it keeps them
+/// ([`PoolRecords::held_to`]): the hold allocates nothing and copies no
+/// place. The copy is plain but for the places
 /// ([`Made::held`]): the engine's short path picks among them, and no
 /// whole decision is made. Where that path names no pick, the copy is
 /// decided among the places: where no worker that meets the demand is
@@ -265,6 +268,7 @@ fn unmet<'a>(
 /// of it.
 ///
 /// [`PoolRecords::meeting`]: crate::engine::records::PoolRecords::meeting
+/// [`PoolRecords::held_to`]: crate::engine::records::PoolRecords::held_to
 /// [`ASKS`]: crate::engine::in_process::call::ASKS
 /// [`taken_by_none`]: crate::engine::in_process::place::taken_by_none
 /// [`hold_ahead`]: crate::engine::in_process::place::hold_ahead
@@ -274,11 +278,11 @@ fn unmet<'a>(
 /// [`not_plain`]: super::not_plain
 /// [`single`]: super::single
 #[inline(never)]
-fn held_to_demand<'a>(
+fn held_to_demand<'a, 'l>(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
-    list: Option<LentList<'_>>,
-    call: &mut Call,
+    list: Option<LentList<'l>>,
+    call: &mut Call<'l>,
 ) -> Result<Placement<'a>, Unplaced> {
     debug_assert!(call.admitted.is_none(), "a call's first ask");
     let Some(lent) = list else {
@@ -307,11 +311,10 @@ fn held_to_demand<'a>(
         return single(engine, request, list, call);
     };
     call.begin(request);
-    let mut places = Vec::with_capacity(lent.workers.len());
-    let failed = records.meeting(request.demands, None, &mut places);
-    if failed.is_none() || places.is_empty() {
+    let (failed, places) = records.held_to(request.demands);
+    let Some(places) = places.filter(|_| failed.is_some()) else {
         return single(engine, request, list, call);
-    }
+    };
     call.admitted = Some(places);
     call.held_by_rotation = true;
     ask::<false, false>(engine, &undemanding, list, call)

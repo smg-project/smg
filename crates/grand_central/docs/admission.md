@@ -1544,6 +1544,15 @@ A full hold and a wait that ran out answer 429 with `Retry-After`, each under a 
 The caller marked the request as one that may wait, so the refusal is a limit and no fault.
 The gateway's own queues answer 503 at a timeout, so this is a decision.
 
+**The scheduler's block.**
+A scheduler may state how its refusal is answered, in a block `refusal`: a `status` from 400 to 599, and `headers` added as written.
+The engine hands the block to the request's host with the refusal of a full queue.
+It hands it with the ticket of a held request too, for the refusal that the wait may end in.
+A scheduler that writes none hands 503 and no header.
+A request that a queue with `can_preempt` puts out reads no block, and neither does one that is shed behind a close.
+The host reads the block with `PlaceRequest::refusal_block`, and says `answering_refusal_blocks` on its catalog.
+The SMG gateway does not say it: its start refuses a spec whose admission that is on writes a block, and its answer stays the 429 above.
+
 **At a shutdown.**
 Main already answers a request that still waits for its handler when the drain gives up: 503, under the code `server_shutting_down`.
 A held request gets that answer too, at the close and with `Retry-After`.

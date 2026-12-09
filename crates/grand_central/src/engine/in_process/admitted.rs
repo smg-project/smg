@@ -787,8 +787,7 @@ pub(super) fn charge(
     }
     let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
     let no_room = limits::judge(list, tenant, body_tokens, now_micros)?;
-    let generation = own.document.spec.generation();
-    Some(limited(no_room, late, facts.seed, generation))
+    Some(limited_at(own, facts, no_room, late, at))
 }
 
 /// The limits' step under a document that states a limit of tokens: what
@@ -942,8 +941,7 @@ pub(super) fn charge_keeping(
             Some(no_room) => no_room,
         },
     };
-    let generation = own.document.spec.generation();
-    Err(limited(no_room, late, facts.seed, generation))
+    Err(limited_at(own, facts, no_room, late, at))
 }
 
 /// The shed of a request that a limit refuses: the reason of
@@ -952,15 +950,7 @@ pub(super) fn charge_keeping(
 /// refused has room, and zero where no retry helps; and the first amount
 /// that had no room. It names no side, and no host may hold the request.
 /// Its trace bears the request's `seed` and the `generation` in force.
-///
-/// A placing call's typed refusal has no field for the amount. So where
-/// the request is a placing call's (`late`), the amount is written in the
-/// cell that request lends too, for its host to read beside that refusal
-/// ([`Made::refused_for`]).
-fn limited(no_room: NoRoom, late: Option<&Made<'_, '_>>, seed: u64, generation: u64) -> Decision {
-    if let Some(made) = late {
-        made.refused_for(no_room.amount);
-    }
+fn limited(no_room: NoRoom, seed: u64, generation: u64) -> Decision {
     Decision::Shed(Shed {
         reason: ShedReason::FlowLimit,
         emptied_by: ADMISSION_LIMIT,
@@ -974,6 +964,28 @@ fn limited(no_room: NoRoom, late: Option<&Made<'_, '_>>, seed: u64, generation: 
             ..Trace::default()
         },
     })
+}
+
+/// [`limited`] for the request of `facts` under the document `own` reads,
+/// whose binding stands at `at` of that document.
+///
+/// A placing call's typed refusal has no field for the amount. So where
+/// the request is a placing call's (`late`), the amount is written in the
+/// cell that request lends too, for its host to read beside that refusal
+/// ([`Made::refused_for`]). The limit's `refusal` block is named there, by
+/// that amount, for the binding at `at`: the place the step found the
+/// admission's limits by, so the block costs no second lookup.
+fn limited_at(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    no_room: NoRoom,
+    late: Option<&Made<'_, '_>>,
+    at: u32,
+) -> Decision {
+    if let Some(made) = late {
+        made.refused_for(own, at, no_room.amount);
+    }
+    limited(no_room, facts.seed, own.document.spec.generation())
 }
 
 /// [`pair`] at an entry that is handed no call's request and issues no

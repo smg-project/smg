@@ -41,6 +41,7 @@ use crate::{
 
 mod digest;
 mod presets;
+mod refusal;
 pub(crate) mod routing_key;
 mod stages;
 mod validate;
@@ -49,6 +50,7 @@ mod view_lists;
 pub use self::{
     digest::Digest,
     presets::{MANUAL_SESSION_HEADER, PRESETS},
+    refusal::RefusalSpec,
     stages::{
         AffinitySource, BestParams, BestWithTemperatureParams, BoundedLoadParams, BucketParams,
         Capacity, ConsistentHashParams, CostMargin, FilterSpec, FilterStage, HasRoomParams,
@@ -1798,6 +1800,12 @@ pub struct AdmissionRateLimit {
     )]
     #[schemars(extend("propertyNames" = { "minLength": 1, "not": { "const": EVERY_OTHER_TENANT } }))]
     pub tenants: BTreeMap<String, TenantRateLimit>,
+    /// How a request over a budget of the limit is answered: the status,
+    /// 429 where none is written, and the headers added to the answer.
+    /// The limits of one admission that state one amount answer alike: a
+    /// refusal is answered by the amount it names.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub refusal: RefusalSpec,
 }
 
 impl AdmissionRateLimit {
@@ -1963,6 +1971,11 @@ pub struct AdmissionScheduler {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("minItems" = 1, "maxItems" = MAX_ADMISSION_QUEUES))]
     pub queues: Vec<AdmissionQueue>,
+    /// How a request is answered that a full queue refuses, or that waited
+    /// its queue's `timeout_ms`: the status, 503 where none is written,
+    /// and the headers added to the answer.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub refusal: RefusalSpec,
 }
 
 impl AdmissionScheduler {

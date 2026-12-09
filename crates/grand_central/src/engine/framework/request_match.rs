@@ -389,8 +389,7 @@ impl ByModel {
             None => band,
         };
         let takes = |(entry, asks): &(&Entry, &RequestMatch)| {
-            entry.binding.matches_as(&entry.glob, facts.model, phase)
-                && asks.holds::<ESTIMATED>(facts, band)
+            entry.takes(facts.model, phase) && asks.holds::<ESTIMATED>(facts, band)
         };
         // Under a document that states no request field the list is empty.
         bindings
@@ -517,7 +516,7 @@ impl ByModel {
 /// whatever it asks of a request.
 fn first(bindings: &[Entry], model: &str, phase: Phase) -> Option<usize> {
     let mut bindings = bindings.iter();
-    bindings.position(|entry| entry.binding.matches_as(&entry.glob, model, phase))
+    bindings.position(|entry| entry.takes(model, phase))
 }
 
 impl Engine {
@@ -678,10 +677,7 @@ impl Engine {
     pub(super) fn entry_of(&self, facts: &RequestFacts<'_>, phase: Phase) -> Option<&Entry> {
         match &self.by_model {
             Some(by_model) => by_model.entry_of(&self.bindings, facts, phase),
-            None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, facts.model, phase))
-            }
+            None => self.walk(facts.model, phase).map(|(_, entry)| entry),
         }
     }
 
@@ -740,10 +736,8 @@ impl Engine {
                 (at.and_then(|at| self.bindings.get(at)), Some(lent))
             }
             None => {
-                let mut bindings = self.bindings.iter();
-                let named =
-                    |entry: &&Entry| entry.binding.matches_as(&entry.glob, facts.model, phase);
-                (bindings.find(named), None)
+                let found = self.walk(facts.model, phase);
+                (found.map(|(_, entry)| entry), None)
             }
         }
     }
@@ -783,7 +777,7 @@ impl Engine {
         }
         let mut takers = Vec::new();
         for ((at, entry), asks) in (0_u32..).zip(&self.bindings).zip(&*table.asked) {
-            if !entry.binding.matches_as(&entry.glob, model, phase) {
+            if !entry.takes(model, phase) {
                 continue;
             }
             let (sizes, bands) = asks.sizes_and_bands()?;
@@ -840,10 +834,7 @@ impl Engine {
                     None => by_model.entry_of(&self.bindings, facts, phase)?,
                 }
             }
-            None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, facts.model, phase))?
-            }
+            None => self.walk(facts.model, phase)?.1,
         };
         let index = profile_index(&entry.binding, phase)?;
         let profile = self.profiles.get(usize::from(index))?;
@@ -900,10 +891,7 @@ impl Engine {
                     None => by_model.entry_of(&self.bindings, facts, phase),
                 }
             }
-            None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, facts.model, phase))
-            }
+            None => self.walk(facts.model, phase).map(|(_, entry)| entry),
         }
     }
 
@@ -963,10 +951,7 @@ impl Engine {
     pub(super) fn first_taker(&self, model: &str, phase: Phase) -> Option<&Entry> {
         match &self.by_model {
             Some(by_model) => by_model.first_taker(&self.bindings, model, phase),
-            None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, model, phase))
-            }
+            None => self.walk(model, phase).map(|(_, entry)| entry),
         }
     }
 
@@ -992,8 +977,8 @@ impl Engine {
         match &self.by_model {
             Some(by_model) => by_model.first_decoder::<CANARYS>(&self.bindings, model),
             None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, model, Phase::Prefill))
+                let found = self.walk(model, Phase::Prefill);
+                found.map(|(_, entry)| entry)
             }
         }
     }
@@ -1073,7 +1058,9 @@ impl Engine {
         self.takers_placed(model, phase).map(|(at, ..)| at)
     }
 
-    /// [`Self::takers`], each with its place.
+    /// [`Self::takers`], each with its place. A document that states no
+    /// request field has no taker, and none of its bindings is asked
+    /// whether it matches: the walk is of an empty list there.
     fn takers_placed<'a, 'm>(
         &'a self,
         model: &'m str,
@@ -1084,12 +1071,13 @@ impl Engine {
     {
         let asked = self.by_model.as_deref();
         let asked = asked.filter(|table| table.asks_requests());
+        let bindings: &[Entry] = if asked.is_some() { &self.bindings } else { &[] };
         // Whether the walk goes on: behind a binding that asks nothing no
         // other takes a request.
-        let mut open = asked.is_some();
-        let named = self.bindings.iter().enumerate();
+        let mut open = true;
+        let named = bindings.iter().enumerate();
         named
-            .filter(move |(_, entry)| entry.binding.matches_as(&entry.glob, model, phase))
+            .filter(move |(_, entry)| entry.takes(model, phase))
             .map(move |(at, entry)| (at, entry, asked.and_then(|table| table.asks(at))))
             .take_while(move |(.., asks)| {
                 let taken = open;

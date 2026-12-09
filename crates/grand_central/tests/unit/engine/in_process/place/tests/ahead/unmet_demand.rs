@@ -21,7 +21,7 @@ use super::{
     met_demand::{kinds, over, stating, stating_facts, HELD},
     *,
 };
-use crate::engine::in_process::place::single::not_plain;
+use crate::engine::{in_process::place::single::not_plain, records::HeldPlaces};
 
 /// The header a case's document lists in its view. No stage reads it: a
 /// request that is made is shown it, and a pick reads no header.
@@ -80,7 +80,7 @@ fn asked(
     Asked {
         landed: answer.map(|placement| place_in(list, &placement)),
         made: shown.every.get() != before,
-        held_to: call.admitted,
+        held_to: call.admitted.map(|places| places.to_vec()),
     }
 }
 
@@ -161,6 +161,118 @@ fn a_demand_a_worker_fails_lands_where_its_decision_landed_it() {
     assert_eq!(places[0], by_turns, "by turns");
 }
 
+/// A first attempt held to the workers that meet its demand takes the turn
+/// its decision takes, request for request, at every size. Over a list at
+/// rest no pass runs for it. Where one kind of worker alone meets the
+/// demand and its workers are more than four, the pick turns their set by
+/// the key their list keeps. Four workers or fewer are folded from the
+/// list's rows, and so are the workers of two kinds that meet the demand.
+/// A whole decision held to the same workers folds the key of the rows it
+/// kept, so the two turn one rotation. While a worker that meets the
+/// demand is not ready the pass picks among the others, as before, and the
+/// two still land alike.
+///
+/// Two engines of the stock rotation's document are each asked the same
+/// run of held requests over fresh lists of 4, 6, 8, 17, 64 and 200
+/// workers: one through the call, one its decision. Every third worker
+/// states another runtime, so 2, 4, 5, 11, 42 and 133 workers meet the
+/// demand. In the second layout the workers state two windows by turns,
+/// so two kinds are on the runtime. The last worker on the runtime is not
+/// ready for a stretch of the run: the list rests, moves and rests again.
+#[test]
+fn a_held_demands_turn_at_rest_is_its_decisions_at_every_size() {
+    let on_runtime = |at: usize| !at.is_multiple_of(3);
+    for size in [4, 6, 8, 17, 64, 200] {
+        for windows in [1, 2] {
+            let stated = |at: usize, facts: &mut FixedFacts| {
+                facts.demands.runtime = if on_runtime(at) { HELD } else { HELD + 1 };
+                facts.demands.window = 4_096 * (at % windows) as u32;
+            };
+            let stretch = size + 2..2 * size;
+            // Each request's place, and whether a pass picked it.
+            let run = |through_call: bool| {
+                let engine = hosted(preset("round_robin"));
+                let (list, members) = stating_facts(size, stated);
+                let lent = members.lent();
+                let held = over(&members, true);
+                let last = (0..size).rev().find(|&at| on_runtime(at));
+                let moved = &list[last.expect("a worker on the runtime")];
+                let ask = |turn: usize| {
+                    let ready = !stretch.contains(&turn);
+                    moved.set_status(if ready {
+                        WorkerStatus::Ready
+                    } else {
+                        WorkerStatus::NotReady
+                    });
+                    let (passed, placement) = passed_by(|| {
+                        if through_call {
+                            engine.place(&held)
+                        } else {
+                            single(engine.loaded(), &held, Some(lent), &mut Call::default())
+                        }
+                    });
+                    let at = place_in(&list, &placement.expect("a placement"));
+                    (at, passed.is_some())
+                };
+                let asked: Vec<(usize, bool)> = (0..3 * size + 7).map(ask).collect();
+                assert_eq!(engine.faults(), 0);
+                asked
+            };
+            let case = format!("{size} workers, {windows} kinds on the runtime");
+            let picked = run(true);
+            let (places, passes): (Vec<usize>, Vec<bool>) = picked.into_iter().unzip();
+            assert!(places.iter().all(|&at| on_runtime(at)), "{case}");
+            let moving: Vec<bool> = (0..places.len())
+                .map(|turn| stretch.contains(&turn))
+                .collect();
+            assert_eq!(passes, moving, "{case}: a pass while the list moves");
+            let (decided, _): (Vec<usize>, Vec<bool>) = run(false).into_iter().unzip();
+            assert_eq!(places, decided, "{case}: through the call, and decided");
+        }
+    }
+}
+
+/// A call held to the workers that meet its request's demand is lent their
+/// places by the list where they are one kind's, and keeps a list of its
+/// own where they are two kinds'. Under the stock rotation, over a list of
+/// four whose first worker states another runtime and whose records stand,
+/// the call of a held request is held to the three others. Where those
+/// state alike they are the list's second kind: two calls hold the very
+/// same places, the list's own. Where they state two windows, each call
+/// holds a list of its own.
+#[test]
+fn a_held_call_is_lent_the_places_of_the_one_kind_that_meets_its_demand() {
+    let engine = hosted(preset("round_robin"));
+    for (windows, lent_them) in [(1, true), (2, false)] {
+        let stated = |at: usize, facts: &mut FixedFacts| {
+            facts.demands.runtime = if at == 0 { HELD + 1 } else { HELD };
+            facts.demands.window = 4_096 * (at % windows) as u32;
+        };
+        let (_list, members) = stating_facts(4, stated);
+        let lent = members.lent();
+        let _ = engine.members_of(lent);
+        let held = over(&members, true);
+        let hold = || {
+            let mut call = Call::default();
+            let answer = not_plain(engine.loaded(), &held, Some(lent), &mut call);
+            assert!(answer.is_ok(), "{windows} kinds on the runtime");
+            assert!(call.held_by_rotation, "{windows} kinds");
+            call.admitted.expect("a call held to places")
+        };
+        let (first, second) = (hold(), hold());
+        assert_eq!(first[..], [1, 2, 3], "{windows} kinds");
+        assert_eq!(second[..], [1, 2, 3], "{windows} kinds");
+        assert_eq!(
+            matches!(first, HeldPlaces::Lent(_)),
+            lent_them,
+            "{windows} kinds"
+        );
+        let same = ptr::eq(&*first, &*second);
+        assert_eq!(same, lent_them, "{windows} kinds: the list's own places");
+    }
+    assert_eq!(engine.faults(), 0);
+}
+
 /// A first attempt whose demand a worker of its list fails is held to the
 /// workers that meet it, once the list's records stand, and one pick among
 /// them answers it: no request is made. Under the stock rotation, over a
@@ -239,7 +351,7 @@ fn a_spec_that_names_a_routing_value_keeps_it() {
     let decided = not_plain(engine.loaded(), &held, Some(lent), &mut call);
     let named = decided.expect("a placement").routing_key;
     assert_eq!(named, Some("request-1"), "decided");
-    assert_eq!(call.admitted, None, "held to no place");
+    assert_eq!(call.admitted.as_deref(), None, "held to no place");
     assert_eq!(engine.faults(), 0);
 }
 
@@ -344,7 +456,7 @@ fn a_demand_no_worker_meets_is_refused_as_it_was() {
         Some(through_call),
         "by a call of the case's"
     );
-    assert_eq!(call.admitted, None, "held to no place");
+    assert_eq!(call.admitted.as_deref(), None, "held to no place");
     let after = word.load(atomic::Ordering::Relaxed);
     assert_eq!(after, before, "no turn of the list");
     assert_eq!(engine.faults(), 0);

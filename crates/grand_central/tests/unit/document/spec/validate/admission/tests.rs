@@ -9,6 +9,7 @@ use super::*;
 use crate::{document::spec::AdmissionMode, stages::registry::StageRegistry};
 
 mod bands;
+mod refusal;
 mod tenants;
 
 /// The least admission as a document writes it: one load limit that counts

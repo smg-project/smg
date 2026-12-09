@@ -547,6 +547,9 @@ admissions:                          # at most 16
             requests_per_minute:     # unset = the limit's amount; an entry states one amount at least
             tokens_per_minute:
             output_tokens_per_minute:
+        refusal:                     # how the limit's refusal is answered
+          status: 429                # 400 to 599
+          headers: {}                # at most 64, each added to the answer as written
     load_limits:                     # at most 4; what the workers can hold
       - pool:                        # single | prefill | decode | encode; default the one side of single
         used:                        # required; the two terms are an example
@@ -571,6 +574,9 @@ admissions:                          # at most 16
           starvation_threshold_ms:   # unset = no ageing
           order: fifo                # fifo | first-fit | best-fit | smallest-first | tenant-fair; each but fifo needs starvation_threshold_ms
           can_preempt: false         # true only over another queue's band
+      refusal:                       # how a full queue's refusal and a wait that ran out are answered
+        status: 503                  # 400 to 599
+        headers: {}                  # at most 64, each added to the answer as written
 ```
 
 | Field | What it holds | Default |
@@ -602,6 +608,7 @@ Requests that state no tenant share one budget of the limit's own amounts.
 | `output_tokens_per_minute` | The budget in output tokens, from 1 to 4294967295. | No budget of its own |
 | `burst_s` | The seconds of each amount that a limit's counter holds, from 1 to 60. | `60` |
 | `tenants` | Amounts for named tenants, by id. Each entry sets one or more of the three amounts above, with the same bounds. | Empty |
+| `refusal` | The answer to a request that the limit refuses: a `status`, and `headers` added as written. | Status 429, no header |
 
 A tenant uses its entry's amounts and takes any missing amounts from the limit.
 The limit's `burst_s` and the admission's `share` apply to every tenant.
@@ -616,6 +623,30 @@ A scheduler holds requests for the admission's load limits:
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required |
 | `size` | The cap: the most requests held in one host over all the queues, from 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
 | `queues` | The queues, from 1 to 4, each for a range of priority bands. | Required |
+| `refusal` | The answer to a request that a full queue refuses or whose wait ran out: a `status`, and `headers` added as written. | Status 503, no header |
+
+A `refusal` block states how its place's refusal is answered, in a rate limit and in a scheduler alike:
+
+```text
+refusal:
+  status: 529
+  headers:
+    x-busy: queue
+```
+
+The engine hands the block to the request's host beside the refusal, and the host answers by it.
+The host lends each placing call a cell that holds none, `PlaceRequest::refusal_block_kept`, and reads the block with `PlaceRequest::refusal_block`.
+It keeps the cell of the call that held a request, for the wait that runs out.
+
+A limit's refusal reads the block of the limit whose amount had no room.
+A request that the scheduler holds reads the scheduler's block with its ticket, for the refusal that its wait may end in.
+A place that writes no block hands its own status and no header.
+A request that another place refuses reads none: a host reads the block behind the refusal that it answers.
+A request that a controller refuses reads none either: a controller says no such word, and refuses a spec that writes a block.
+
+A host that answers by the block says `answering_refusal_blocks` on its catalog: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog).
+Under any other host the validator refuses a block in an admission that a binding names, at the block's path.
+[The field reference](spec-field-reference.md#refusal) lists the block's bounds.
 
 A queue states what the scheduler keeps for a range of bands:
 
@@ -3055,6 +3086,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.rate_limits[N].tenants` | Tenant entries in an admission that is on, under a host that states no tenant. | Amounts by listed tenant id. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
 | `admissions.NAME.rate_limits[N].AMOUNT`, `admissions.NAME.rate_limits[N].tenants.ID.AMOUNT` | An amount that a `share` written as a number brings under 1, in an admission that is on. | A whole number from 1 to 4294967295. |
+| `admissions.NAME.rate_limits[N].refusal` and `admissions.NAME.scheduler.refusal` | A block in an admission that is on, under a host that does not answer by it. | A `status`, `headers`, or both. |
 | `tenants` | An entry with `max_priority`, under a host that states no tenant or no band, or in a build without the `in-process` feature. | See [Tenants](#tenants). |
 | `sessions.<name>.issue_session_id` | `true` on a rule a binding names, in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
 

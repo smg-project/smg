@@ -129,6 +129,45 @@ fn a_partition_emptied_once_more_is_not_retired_by_its_first_stamp() {
     assert!(pool.has_left());
 }
 
+/// The table stamps each emptying of a partition anew. A partition that
+/// listed its worker again and was emptied once more is kept by a later
+/// stamp, so the entry of its first emptying retires nothing: the
+/// partition stays in the table. The entry of the second one retires it.
+#[test]
+fn the_entry_of_a_first_emptying_retires_no_partition_emptied_once_more() {
+    let scorer = scorer(NEVER, 1.5, 5);
+    let row = pool(1);
+    let lists = || {
+        assert_eq!(
+            led_by(&scorer, &prefill("m", 0, SECOND), &row, &[0]),
+            Some(0)
+        );
+    };
+    // The entry that the table kept the partition by, taken out of the
+    // kept ones as the cap takes it ahead of its retirement.
+    let entry = || {
+        let popped = scorer.emptied.lock().kept.pop_front();
+        popped.expect("the table keeps it")
+    };
+    lists();
+    let held = of(&scorer, "m");
+    scorer.on_membership(&Membership::Removed(row[0].id));
+    let first = entry();
+    // It lists its worker again, and is emptied once more.
+    scorer.on_membership(&Membership::Added(row[0].id));
+    lists();
+    scorer.on_membership(&Membership::Removed(row[0].id));
+    // The first entry is retired while the second one stands kept.
+    scorer.retire_emptied(&first);
+    assert!(!held.lock().has_left());
+    assert!(Arc::ptr_eq(&of(&scorer, "m"), &held));
+    let second = entry();
+    assert!(second.stamp > first.stamp, "a later stamp");
+    scorer.retire_emptied(&second);
+    assert!(held.lock().has_left());
+    assert!(scorer.partitions.load().get("m").is_none());
+}
+
 /// The stage's word of a listed worker follows its index: nobody ahead
 /// of a first listing, a worker from that listing on and while one of
 /// them stays, nobody once the last one left, and a worker again at the

@@ -444,7 +444,7 @@ pub(super) fn single<'a>(
         Reached::NoWorker => return Err(MISSED),
         Reached::Place(place) => place,
     };
-    call.admitted = Some(vec![place]);
+    call.admitted = Some(vec![place].into());
     // The call's one decision: behind a worker it cannot send to, no
     // second one is made.
     call.spent.set(ASKS - 1);
@@ -1004,7 +1004,7 @@ impl<'a> Beside<'a> for Three<'_, '_> {
         };
         // The rule's prefills, found ahead of the first ask, as the pair's
         // call finds them.
-        let mut prefills = None;
+        let mut prefills: Option<Vec<u32>> = None;
         let stated = pair.prefill_places;
         hold_to_rule(request, Some(pair.prefill), stated, &mut prefills)?;
         if prefills.is_some() {
@@ -1366,7 +1366,7 @@ fn decode_alone<'a>(
     };
     // The rule's prefills, found ahead of the first ask: the asks behind
     // it find no places again, and two asks are the call's.
-    let mut prefills = None;
+    let mut prefills: Option<Vec<u32>> = None;
     let stated = lists.prefill_places;
     hold_to_rule(request, Some(lists.prefill), stated, &mut prefills)?;
     if prefills.is_some() {

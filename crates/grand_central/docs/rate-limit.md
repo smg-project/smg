@@ -401,6 +401,18 @@ A route reads a limit's refusal and its hint through `Unplaced::refusal`, where 
 The same call names a full hold and a closed admission step.
 The gateway does not retry the spec's 429.
 
+**A limit may state how its refusal is answered**, in a block `refusal`: a `status` from 400 to 599, and `headers` added as written.
+The engine hands the request's host the block of the limit whose amount had no room, beside the refusal.
+The host lends a cell on its request, `PlaceRequest::refusal_block_kept`, and reads the block there: `PlaceRequest::refusal_block`.
+A limit that writes none hands 429 and no header.
+
+A refusal names an amount and no limit, so the limits of one admission that state one amount answer alike.
+An amount that a tenant's entry writes is its limit's too.
+
+That is built in the crate, for a host that says `answering_refusal_blocks` on its catalog.
+The SMG gateway does not say it: its start refuses a spec whose admission that is on writes a block.
+A controller does not say it either, and a call that asks a controller hands no block of that controller's refusal.
+
 **The refusal names the amount that had no room.**
 The first amount with no room wins, in the order `requests`, `tokens`, `output_tokens`.
 The gateway's message carries the word, under the same code.
