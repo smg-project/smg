@@ -822,7 +822,7 @@ Decision 57 gave the block these three parts.
 | A class, by `X-SMG-Priority`. | `priority`: the queue's bands, `min` and `max`, as `match.priority` reads them. The header stays the host's. | No band stands in two queues, and none is left out between two. | Every band |
 | `queue_size` | `size`: the most tickets of the queue's bands in one host. | 1 to 65535, and at most the scheduler's `size` where one is written. | Required |
 | `queue_timeout_secs` | `timeout_ms`: the longest a ticket of those bands waits. | 1 to 3599999. | Required |
-| `reserved_floor`, `reserved_per_slot` | `limit_percent`: the percent of every load limit's ceiling under which a request of the queue's bands passes, but for a starved ticket. | A whole number from 1 to 100. At most the percent of the queue above it. | 100 |
+| `reserved_floor`, `reserved_per_slot` | `limit_percent`: the percent of every load limit's ceiling under which a request of the queue's bands passes, but for a starved ticket. | Above 0, at most 100. At most the percent of the queue above it. | 100 |
 | `starvation_threshold_secs` | `starvation_threshold_ms`: the age at which the queue's first ticket is tried first. | 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `can_preempt` | `can_preempt`: an arrival of the queue's bands that would wait may put one placed request of a lower band out. | Yes or no. Yes only where a held band lies under the queue. | No |
 | `tenant_policies`, and the default class bound | `tenants.ID.max_priority`, in a section at the spec's top: that tenant's highest band. A key is a tenant id, as `match.tenant` reads one. | A band. At most 1,024 ids. `"*"` is every other request. | Unset: no bound |
@@ -831,7 +831,7 @@ Decision 57 gave the block these three parts.
 |---|---|---|---|
 | `priority` | A table from a band to its queue, built where the spec is applied. | One lookup of its queue. | It reads the band on each ask. |
 | `size`, `timeout_ms` | A count of tickets by queue. A ticket states its wait already. | One compare where a ticket is issued. | It keeps one count for the fleet, and the wait runs on the gateway's clock. With no controller each gateway counts alone. |
-| `limit_percent` | One percent for each level, five at the most, fixed where the spec is applied: no entry of the hold. A load limit's crossing is kept by level. | One compare, one multiply and one divide at each load limit, for a band of a queue that states under 100; a band that reads the whole ceiling computes nothing. Without the word, a passing request is tested for nothing. | A band's ceiling is one number for the fleet. With no controller each gateway takes it inside its `share`. |
+| `limit_percent` | One percent for each level, as two whole numbers, five levels at the most, fixed where the spec is applied. A load limit's crossing is kept by level. | One compare, one multiply and one divide at each load limit, for a band of a queue that states under 100; a band that reads the whole ceiling computes nothing. Without the word, a passing request is tested for nothing. | A band's ceiling is one number for the fleet. With no controller each gateway takes it inside its `share`. |
 | `starvation_threshold_ms` | Nothing more: a ticket keeps its arrival. | For each queue that ages: one read of the order and one compare of its first ticket's age, where an order is woken or a request arrives behind a ticket. | It ages a ticket by its own clock, from the ticket's filing. |
 | `max_priority` | A map from a tenant's id to its band. | One lookup by tenant where its band is cut, and one more at each walk of bindings that match by a fact. | It cuts the band of each ask, by one table for the fleet. |
 | `can_preempt` | A list, by band, of the placed requests that have sent no byte, for the bands under a queue with the right. | One listing and one un-listing for a request that may be put out. An arrival that would wait reads the counts, and looks at 32 requests at the most. | It chooses among its leases, and tells the gateway that holds the one it names. |
@@ -841,16 +841,17 @@ Decision 57 gave the block these three parts.
   The scheduler's cap still bounds the tickets of all its queues together.
 
 - **What the engine keeps of a queue.**
-  One queue is the hold itself: the one that states no threshold, is `fifo` and has the cap as its `size`, with the longest wait among such queues.
+  One queue is the hold itself: the one that reads every load limit whole, states no threshold, is `fifo` and has the cap as its `size`, with the longest wait among such queues.
   Every other queue is an entry of the hold, with its own words.
-  A queue's `limit_percent` asks no entry: it is a level of the queue's bands.
 
 - **A scheduler of one queue** with its range, its `size` and its `timeout_ms` alone, under no larger cap, keeps no entry.
 
 - **A queue's own ceiling.**
   A band's ceiling on a load limit is its queue's `limit_percent` of the load limit's ceiling.
-  The percent is a whole number, and the ceiling is multiplied by it ahead of the division by 100.
+  The percent is read as the decimal number that the spec writes.
+  It is kept as two whole numbers in lowest terms: 5.1 is 51 over 1,000.
   So a percent that makes a whole number of a whole ceiling gives exactly that number.
+  That holds while the ceiling times the upper number stays under two to the 53rd.
   A request fits under its band's ceiling, and a load limit is crossed and clears for a band by it.
   No queue states more than the queue above it, so what a queue leaves over its ceiling stays free for the bands above.
   `headroom` stays what every held band leaves free.
