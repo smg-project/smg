@@ -1913,11 +1913,15 @@ impl File {
     /// of a band whose entry says another order joins none.
     ///
     /// A ticket filed under `tenant-fair` counts its wait from no earlier
-    /// than the latest issue of a ticket that joined a line of its order
+    /// than the latest issue of a ticket that joined a line of its band
     /// ahead of it, which the rings keep ([`Order::join_line`]): the
     /// ring's pass asks the band's earliest ticket alone its age
     /// ([`Self::pass`]). Its record is looked up again only where that
-    /// issue is later than its own.
+    /// issue is later than its own. Its own issue is `now`, its filing's.
+    /// A request that a later document lends may bear a later one, which
+    /// its filing raised just ahead of this call
+    /// ([`Self::files_behind`]): the rings are handed that issue, read
+    /// off the record, and keep it as their band's latest.
     ///
     /// Out of line, and beside the filing's pass, not ahead of it: a
     /// filing under any other document calls [`Self::fits_behind`] as if
@@ -1937,7 +1941,16 @@ impl File {
             let held = self.held.get_mut(asked.admission);
             if let Some(order) = held.and_then(|held| held.orders.get_mut(asked.model)) {
                 let key = (Reverse(asked.band), id);
-                if let Some(later) = order.join_line(&key, asked.tenant, now) {
+                // Only a later document's filing raised the issue ahead
+                // of this call: one compare for a request of the document
+                // in force, and no lookup.
+                let issued = if lent == self.under {
+                    now
+                } else {
+                    let filed = self.tickets.get(&id);
+                    filed.map_or(now, |ticket| ticket.issued)
+                };
+                if let Some(later) = order.join_line(&key, asked.tenant, issued) {
                     if let Some(ticket) = self.tickets.get_mut(&id) {
                         ticket.issued = later;
                     }
@@ -1962,6 +1975,15 @@ impl File {
     /// asks no pass. On the room of the document in force alone, as an
     /// order is woken ([`Self::wake`]): `lent` is the number of the
     /// document that lends `room`.
+    ///
+    /// A pass that gave a turn may end at a ticket that this turn left
+    /// first, which holds it back ([`Self::pass`]). The filing then goes
+    /// on as a turn does ([`Self::turns_ahead`]): that ticket goes by its
+    /// arrival, and the pass is asked again behind it. Left to the next
+    /// turn, tickets that fit would wait beside open room until another
+    /// event woke their order. A pass that was held back from its start
+    /// gave no turn, and nothing follows it: the room stands as it stood
+    /// ahead of the filing, and what opened it wakes the order.
     #[cold]
     #[inline(never)]
     fn fits_behind(&mut self, asked: &Asked<'_>, room: &dyn Room, lent: u64, now: Instant) {
@@ -1974,8 +1996,15 @@ impl File {
         let Some(order) = held.orders.get_mut(asked.model) else {
             return;
         };
+        let before = held.waiting;
         let waiting = (&mut *order, &mut held.waiting);
-        Self::chosen(&mut self.tickets, &mut self.turned, waiting, room, now);
+        let asked_all = Self::chosen(&mut self.tickets, &mut self.turned, waiting, room, now);
+        // Held back behind a turn of its own: the count of the waiting
+        // tickets says that the pass gave one.
+        if !asked_all && held.waiting != before {
+            let waiting = (&mut *order, &mut held.waiting);
+            Self::turns_ahead(&mut self.tickets, &mut self.turned, waiting, room, now);
+        }
         room.waits(!order.is_empty());
     }
 
@@ -2023,8 +2052,8 @@ impl File {
     /// its age, that ticket answers for every one behind it
     /// ([`Self::pass`]). A filing under `smallest-first` comes here, and
     /// one under a later document ([`Self::files_behind`]). A filing under
-    /// `tenant-fair` searches nothing: the rings keep the latest issue of
-    /// a ticket in a line ([`Order::join_line`]).
+    /// `tenant-fair` searches nothing: the rings keep each band's latest
+    /// issue of a ticket in a line ([`Order::join_line`]).
     ///
     /// One search and one lookup, and a second lookup where the issue is
     /// raised. A ticket's deadline does not read its issue, and stands.

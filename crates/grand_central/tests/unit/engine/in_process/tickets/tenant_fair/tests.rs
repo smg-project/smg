@@ -3,6 +3,8 @@
 //! file of tickets gives by a ring stand with the file's cases
 //! (tests/unit/engine/in_process/tickets/tenants.rs).
 
+use std::time::Duration;
+
 use super::*;
 
 /// Three tenants' fingerprints, and the one of a request that states none.
@@ -250,4 +252,46 @@ fn rings_that_dropped_every_ticket_take_a_tenant_again() {
     assert!(reached(&rings, LOWER).is_empty());
     rings.file(BAND, 5, B);
     assert_eq!(ring(&rings, BAND), [(B, 5)]);
+}
+
+/// Each band keeps a latest issue of its own. A ticket that joins a line
+/// is raised to the latest issue of its band, and a line of another band
+/// raises nothing.
+#[test]
+fn each_band_keeps_a_latest_issue_of_its_own() {
+    let now = Instant::now();
+    let later = now + Duration::from_millis(2);
+    let mut rings = Rings::default();
+    rings.file(LOWER, 1, A);
+    assert_eq!(rings.issued(LOWER, later), None, "its band's first");
+    rings.file(BAND, 2, A);
+    assert_eq!(rings.issued(BAND, now), None, "another band's line");
+    rings.file(LOWER, 3, B);
+    assert_eq!(rings.issued(LOWER, now), Some(later), "its own band's");
+    assert_eq!(rings.later_than(BAND, now), None);
+    assert_eq!(rings.later_than(LOWER, now), Some(later));
+    assert_eq!(
+        rings.later_than(LOWER, later),
+        None,
+        "no later than its own"
+    );
+}
+
+/// A band whose ring holds no line keeps its latest issue until another
+/// band's first ticket joins, and no longer. So the rings keep one for the
+/// bands that hold a line and for the band that joined last, whatever
+/// bands their tickets came in.
+#[test]
+fn a_band_whose_ring_holds_no_line_keeps_no_latest_issue() {
+    let now = Instant::now();
+    let mut rings = Rings::default();
+    rings.file(BAND, 1, A);
+    rings.issued(BAND, now);
+    for (band, id) in (1..=8).zip(2..) {
+        rings.file(band, id, A);
+        rings.issued(band, now);
+        rings.leave(band, id);
+        assert_eq!(rings.latest.len(), 2, "the one with a line, and the last");
+    }
+    assert!(rings.latest.contains_key(&BAND), "its ring holds a line");
 }

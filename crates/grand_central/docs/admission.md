@@ -1156,6 +1156,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 
 - Behind the turn by arrival of a ticket not filed by size, the pass by size goes again, in the same turn.
   A turn of the pass that leaves such a ticket first ends the pass there, and that ticket goes next.
+  A filing's pass that ends so goes on as a turn does.
 
 - At a filing the order of arrival is searched twice: for a ticket behind the new one, and for the one just ahead, whose record is looked up.
   One insert into the second order follows where none stands behind.
@@ -1200,8 +1201,9 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   A ticket's record keeps no tenant: a ticket of any other order grows by nothing.
 
 - Its cost is one lookup of the tenant's line at a filing, and at a leave by the ticket's number.
-  A filing also reads its band's arrivals once, to see whether a ticket stands behind the new one, and the latest issue of a ticket in a line, which the ring keeps.
+  A filing also reads its band's arrivals once, to see whether a ticket stands behind the new one, and the latest issue of a ticket in a line of its band, which the ring keeps for each band.
   A ticket counts its wait from no earlier than that issue: two requests that file at once may read their clocks the other way round.
+  A line of another band raises no issue.
 
 - A pass first looks up whether the band's earliest ticket stands in a line.
   It looks again behind a turn that took the band's earliest ticket.
@@ -1220,6 +1222,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 - A band's pass goes once a turn, behind the tickets that hold it back.
   A first ticket in no line goes by arrival, and the ring gives its turns again behind it, in the same turn.
   A turn of the ring that leaves such a ticket first ends the pass there, and that ticket goes next.
+  A filing's pass that ends so goes on as a turn does: the ticket goes by arrival under that filing, and the ring gives its turns again.
 
 - **The two ages are independent.**
   The validator accepts each order with or without `starvation_threshold_ms`.

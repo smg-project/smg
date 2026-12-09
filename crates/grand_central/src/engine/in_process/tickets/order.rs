@@ -187,18 +187,21 @@ impl Order {
     /// ticket behind it. It joins none, and the ring gives no turn while
     /// it is the band's earliest.
     ///
-    /// `now` is the ticket's filing, and the answer is the issue that it
-    /// counts its wait from, where that is later: the latest issue of a
-    /// ticket that joined a line of this order ahead of it
-    /// ([`Rings::issued`]). Two requests that file at once read their
+    /// `issued` is the issue that the ticket's filing left it: its
+    /// request's own clock, or the issue that a later document's filing
+    /// raised it to ([`super::File::files_behind`]). The answer is the
+    /// issue that it counts its wait from, where that is later: the
+    /// latest issue of a ticket that joined a line of its band ahead of
+    /// it ([`Rings::issued`]). Two requests that file at once read their
     /// clocks ahead of the file's lock, so the later filing may bear the
     /// earlier instant. A ticket that joins no line is answered the same
     /// way ([`Rings::later_than`]). So a ticket filed under the word
-    /// waited no longer than any ticket in a line that was filed ahead of
-    /// it, and a band's earliest ticket that stands in a line answers for
-    /// its age. The rings keep that one issue: a filing searches the
-    /// arrivals for no ticket ahead of it. A ticket filed under another
-    /// order is raised where a later document lends its request
+    /// waited no longer than any ticket of its band in a line that was
+    /// filed ahead of it, and a band's earliest ticket that stands in a
+    /// line answers for its age. The rings keep that one issue a band: a
+    /// filing searches the arrivals for no ticket ahead of it, and no
+    /// other band's line raises it. A ticket filed under another order
+    /// is raised where a later document lends its request
     /// ([`super::File::files_behind`]), and where a document that says
     /// the word is put in force ([`super::File::issued_again`]).
     ///
@@ -215,12 +218,13 @@ impl Order {
     /// that wait no more as tickets wait, or more, and drop them first
     /// ([`Self::keep_lined`]). The rings then hold fewer than twice the
     /// tickets that wait, behind every filing.
-    pub(super) fn join_line(&mut self, key: &Key, tenant: u64, now: Instant) -> Option<Instant> {
+    pub(super) fn join_line(&mut self, key: &Key, tenant: u64, issued: Instant) -> Option<Instant> {
         debug_assert!(self.arrivals.contains(key), "a ticket that waits no more");
+        let &(Reverse(band), id) = key;
         // Filed ahead of a ticket of its band: it joins no line.
         if (self.arrivals.range(key..).nth(1)).is_some_and(|behind| behind.0 == key.0) {
             let rings = self.tenants.as_deref();
-            return rings.and_then(|rings| rings.later_than(now));
+            return rings.and_then(|rings| rings.later_than(band, issued));
         }
         let most = (2 * self.arrivals.len()).saturating_sub(1);
         let rings = self.tenants.as_deref();
@@ -228,8 +232,8 @@ impl Order {
             self.keep_lined();
         }
         let rings = self.tenants.get_or_insert_default();
-        rings.file(key.0 .0, key.1, tenant);
-        rings.issued(now)
+        rings.file(band, id, tenant);
+        rings.issued(band, issued)
     }
 
     /// Whether the waiting ticket of `key` stands in a tenant's line: one

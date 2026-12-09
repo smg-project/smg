@@ -97,10 +97,13 @@ pub(super) struct Rings {
     tenants: FxHashMap<u64, u64>,
     /// How many times a tenant joined a ring's back.
     joined: u64,
-    /// The latest issue of a ticket that joined a line here. A ticket
-    /// filed under the word behind it counts its wait from no earlier
-    /// ([`Self::issued`]).
-    latest: Option<Instant>,
+    /// The latest issue of a ticket that joined a line, by its band. A
+    /// ticket filed under the word behind it in that band counts its wait
+    /// from no earlier ([`Self::issued`]). A band's own: no pass asks one
+    /// band's ticket for another band's age. A band whose ring holds no
+    /// line goes where another band's first ticket joins
+    /// ([`Self::first_issued`]).
+    latest: BTreeMap<i32, Instant>,
 }
 
 impl Rings {
@@ -118,8 +121,13 @@ impl Rings {
 
     /// Whether the ring of `band` holds a line: one search.
     pub(super) fn holds(&self, band: i32) -> bool {
+        Self::any_of(&self.lines, band)
+    }
+
+    /// Whether `lines` holds a line of the ring of `band`: one search.
+    fn any_of(lines: &BTreeMap<(i32, u64), Line>, band: i32) -> bool {
         let ring = (band, u64::MIN)..=(band, u64::MAX);
-        self.lines.range(ring).next().is_some()
+        lines.range(ring).next().is_some()
     }
 
     /// Whether the ticket of number `id` stands in a line: one lookup.
@@ -128,29 +136,52 @@ impl Rings {
         self.tenants.contains_key(&id)
     }
 
-    /// The latest issue of a ticket that joined a line here, where it is
-    /// later than `now`: what a ticket filed under the word at `now`
-    /// counts its wait from. Two requests that file at once read their
-    /// clocks ahead of the file's lock, so the later filing may bear the
-    /// earlier instant. That issue is an instant that a request filed
-    /// ahead of it read: no later than its own filing.
+    /// The latest issue of a ticket that joined a line of `band`, where
+    /// it is later than `issued`: what a ticket of that band whose filing
+    /// left it the issue `issued` counts its wait from. Two requests that
+    /// file at once read their clocks ahead of the file's lock, so the
+    /// later filing may bear the earlier instant. That issue is an
+    /// instant that a request filed ahead of it in its band read: no
+    /// later than its own filing. A line of another band raises nothing.
     #[inline(always)]
-    pub(super) fn later_than(&self, now: Instant) -> Option<Instant> {
-        self.latest.filter(|&latest| latest > now)
+    pub(super) fn later_than(&self, band: i32, issued: Instant) -> Option<Instant> {
+        let latest = self.latest.get(&band).copied();
+        latest.filter(|&latest| latest > issued)
     }
 
-    /// The issue of a ticket that was filed at `now` and joined a line,
-    /// where it is later than `now` ([`Self::later_than`]). The ticket's
-    /// issue is the latest from here. So the issues of the tickets in
-    /// lines never go back in the order of their filings: one compare and
-    /// one write a filing, and no search of the band's arrivals.
+    /// The issue of a ticket of `band` that joined a line, where it is
+    /// later than `issued`, the issue that its filing left it
+    /// ([`Self::later_than`]). The ticket's issue is its band's latest
+    /// from here. So the issues of a band's tickets in lines never go
+    /// back in the order of their filings: one lookup by the band a
+    /// filing, and no search of the band's arrivals.
     #[inline(always)]
-    pub(super) fn issued(&mut self, now: Instant) -> Option<Instant> {
-        let later = self.later_than(now);
-        if later.is_none() {
-            self.latest = Some(now);
+    pub(super) fn issued(&mut self, band: i32, issued: Instant) -> Option<Instant> {
+        let Some(latest) = self.latest.get_mut(&band) else {
+            self.first_issued(band, issued);
+            return None;
+        };
+        if *latest > issued {
+            return Some(*latest);
         }
-        later
+        *latest = issued;
+        None
+    }
+
+    /// Keeps `issued` as the latest issue of `band`, which had none.
+    /// Every band whose ring holds no line goes first: no ticket of it
+    /// waits in a line, so no filing is raised to its issue. The rings so
+    /// keep a latest issue for the bands that held a line at a band's
+    /// first filing, and for that band: no more of them than lines
+    /// stood, whatever bands the tickets came in.
+    ///
+    /// Out of line: a band's later filings find its issue by one lookup.
+    #[cold]
+    #[inline(never)]
+    fn first_issued(&mut self, band: i32, issued: Instant) {
+        let lines = &self.lines;
+        self.latest.retain(|&of, _| Self::any_of(lines, of));
+        self.latest.insert(band, issued);
     }
 
     /// Only the tickets that `waits` names stay, each by its band and its

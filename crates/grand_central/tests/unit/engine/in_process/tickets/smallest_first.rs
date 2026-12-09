@@ -575,6 +575,26 @@ fn a_turn_of_the_pass_that_leaves_a_ticket_not_filed_by_size_first_ends_it() {
     assert_eq!(stands(&tickets, three), None, "the room is full");
 }
 
+/// A filing's pass by size may end at a ticket not filed by size that its
+/// own turn left first. The filing then goes on as a turn does: that
+/// ticket goes by its arrival, and the band goes by size again behind it.
+/// A ticket filed by size waits ahead of one that is not, and room for
+/// three stands open where a third request files: all three go under that
+/// filing.
+#[test]
+fn a_filings_pass_that_ends_at_a_ticket_not_filed_by_size_goes_on_as_a_turn_does() {
+    let (spec, plain) = (smallest_first(), ordering(&[]));
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let two = filed(&tickets, &spec, &of_size(-100, 1, 2), now);
+    let four = filed(&tickets, &plain, &of_size(-100, 2, 4), now);
+
+    spec.pool().free.set(3);
+    let three = filed(&tickets, &spec, &of_size(-100, 3, 3), now);
+    assert_eq!(stands(&tickets, two), Some(Wait::Now), "the smallest");
+    assert_eq!(stands(&tickets, four), Some(Wait::Now), "by its arrival");
+    assert_eq!(stands(&tickets, three), Some(Wait::Now), "by size again");
+}
+
 /// An older leader's number that comes back with no ticket of its band
 /// behind it is filed by size as any other ticket: none behind it waited
 /// longer, so the band goes by size.
