@@ -1497,6 +1497,7 @@ A number keeps its meaning.
 
 - **A moved count is told at the sweep's next pass**, by a frame with no member where no other frame is due.
   Told at the move, a wave of gateways would wake every session at each `Hello`.
+  That frame goes to a session whose gateway answers pushes, as the reader of the controller's pushes does.
 
 - **A frame that states 0 states no count**, and the count before stands.
   A standby states 0, and so does a leader for one grace period behind its take.

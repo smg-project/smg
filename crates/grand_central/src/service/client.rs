@@ -311,12 +311,13 @@ impl Interceptor for Principal {
 /// dropped or the controller ends the stream. After the welcome its answers
 /// are read by each report, ahead of its queue and while it waits for room
 /// there, and by [`Client::session_end`]. A controller sends its document
-/// behind the welcome and at each change of it, and its count of gateways
-/// where that moved (`ControllerFrame.gateways`). Left unread, those
-/// frames fill the stream's window: the controller waits there, and reads
-/// no report of the session meanwhile. A client that reports nothing reads
-/// none. A [`Link`] reads every frame as it comes: a host that stays holds
-/// one.
+/// behind the welcome and at each change of it. Left unread, those frames
+/// fill the stream's window: the controller waits there, and reads no
+/// report of the session meanwhile. A count of gateways that moved it
+/// tells in a frame of its own to a session that answers pushes alone
+/// (`ControllerFrame.gateways`), and this client answers none. A client
+/// that reports nothing reads no frame. A [`Link`] reads every frame as it
+/// comes: a host that stays holds one.
 #[derive(Debug)]
 struct Session {
     /// The queue toward the controller. Its drop ends the gateway's side of

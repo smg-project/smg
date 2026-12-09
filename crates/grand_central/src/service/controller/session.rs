@@ -88,9 +88,15 @@
 //! that count what a document's `share: auto` leaves to the gateways. A
 //! count that moved is told at the sweep's next pass, in a frame with no
 //! member, where the session's last frame stated another
-//! ([`Answers::alone`]). A session of any version is stated it: a build
-//! that knows no such field reads past it, and reads the term alone of a
-//! frame with no member. Every frame writes the field, 0 where the table
+//! ([`Answers::alone`]). That frame goes to a session whose gateway
+//! answers pushes alone: its `Hello` stated a generation, or its `SpecAck`
+//! came, and that answer is told the count that moved ahead of it. Such a
+//! gateway reads its frames, and its engine is the one that parts by the
+//! count. A client that reads no frame behind its `Welcome` answers no
+//! push, in any build: no frame of a count fills its stream's window. A
+//! session of any version is stated the count: a build that knows no such
+//! field reads past it, and reads the term alone of a frame with no
+//! member. Every frame writes the field, 0 where the table
 //! states no count and on a `NotLeader`: so a gateway reads off its
 //! `Welcome` that this controller states its count, and awaits it.
 //!
@@ -227,6 +233,13 @@ struct Answers {
     /// first: the session states the count anew where a pass of the sweep
     /// left the table at another ([`Self::moved`]).
     told: u32,
+    /// Whether the session's gateway answers pushes: its `Hello` stated
+    /// the generation of a document that its holder took, or a `SpecAck`
+    /// of it came. Such a gateway reads its frames, and its engine parts
+    /// by the count. The count's own frame goes to no other session
+    /// ([`Self::moved`]): a client that reads no frame behind its
+    /// `Welcome` would keep each one in its stream's window.
+    reads: bool,
 }
 
 impl Answers {
@@ -238,6 +251,7 @@ impl Answers {
             seq: 0,
             gateways: Arc::clone(gateways),
             told: 0,
+            reads: false,
         }
     }
 
@@ -249,11 +263,12 @@ impl Answers {
     }
 
     /// The count that the table states, where it is another than the
-    /// session's last frame stated: the count a frame with no member is
-    /// owed for ([`Self::alone`]). One load.
+    /// session's last frame stated and the session's gateway answers
+    /// pushes ([`Self::reads`]): the count a frame with no member is owed
+    /// for ([`Self::alone`]). One load.
     fn moved(&self) -> Option<u32> {
         let gateways = self.gateways.stated();
-        (gateways != self.told).then_some(gateways)
+        (self.reads && gateways != self.told).then_some(gateways)
     }
 
     /// Sends one frame with no member under `term`: its envelope tells
@@ -636,6 +651,10 @@ async fn session(
     // the two is told by the wake.
     let mut counts = shared.gateways.counts();
     let mut counting = true;
+    // A gateway whose holder took a pushed document before states its
+    // generation: it reads its frames, and is told each count that moves
+    // from here. Any other is told them from its first `SpecAck`.
+    answers.reads = hello.generation != 0;
     let (generation, needs, hashing) = applied(shared);
     let welcome = proto::Welcome {
         protocol,
@@ -728,10 +747,11 @@ async fn session(
                     counting = false;
                 } else if let Some(gateways) = answers.moved() {
                     // The count as the sweep's pass left it, where the
-                    // session's last frame stated another: on a session of
-                    // any version, in a frame with no member. A replica
-                    // that leads no more under the session's term states
-                    // none: the session ends as at a step.
+                    // session's last frame stated another and its gateway
+                    // answers pushes: on a session of any version, in a
+                    // frame with no member. A replica that leads no more
+                    // under the session's term states none: the session
+                    // ends as at a step.
                     if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
                         break Some(status);
                     }
@@ -1069,6 +1089,13 @@ async fn judge(
         Some(Frame::Veto(veto)) => vetoed(seat, veto, now),
         Some(Frame::SpecAck(ack)) => {
             acked(subject, seat, ack);
+            // A gateway that answers a push reads its frames: its session
+            // is told the counts from here, and first the one that moved
+            // ahead of this answer. The fence was asked above.
+            answers.reads = true;
+            if let Some(gateways) = answers.moved() {
+                answers.alone(term, gateways).await;
+            }
             None
         }
         Some(Frame::HelloPage(_)) => Some(Status::unimplemented(

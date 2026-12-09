@@ -40,11 +40,33 @@ async fn let_go(bed: &Bed, gone: usize) {
         .expect("the sweep lets the gateway go");
 }
 
+/// The `Hello` of a gateway whose holder took a pushed document before: it
+/// states that document's generation, as a link's does. Its session is
+/// told each count that moves.
+fn reading(name: &str) -> proto::GatewayFrame {
+    let mut said = hello(name);
+    if let Some(Frame::Hello(hello)) = said.frame.as_mut() {
+        hello.generation = 7;
+    }
+    said
+}
+
+/// A gateway's answer to the push of the generation 1: it took it.
+fn took() -> proto::GatewayFrame {
+    let ack = proto::SpecAck {
+        generation: 1,
+        accepted: true,
+        error: String::new(),
+    };
+    frame(0, Some(Frame::SpecAck(ack)))
+}
+
 /// The session of the gateway `name`, welcomed under term 1: its `Welcome`
-/// is the session's first frame, and states `count` gateways.
+/// is the session's first frame, and states `count` gateways. Its `Hello`
+/// states a generation ([`reading`]).
 async fn counted_in(bed: &Bed, name: &'static str, count: u32) -> Opened {
     let mut session = open_as(bed.addr, name).await;
-    session.send(hello(name)).await;
+    session.send(reading(name)).await;
     let answer = session.frame().await;
     assert!(
         matches!(answer.frame, Some(controller_frame::Frame::Welcome(_))),
@@ -154,13 +176,14 @@ async fn a_frame_with_a_member_states_the_count_and_the_pass_behind_it_tells_not
 
 /// A session of the older protocol version is stated the count as any
 /// session is: by its `Welcome`, and by a frame with no member at the pass
-/// that finds the count moved. A build of that age reads past the count,
-/// and reads the term alone of a frame with no member.
+/// that finds the count moved, where its gateway answers pushes. A build
+/// of that age reads past the count, and reads the term alone of a frame
+/// with no member.
 #[tokio::test]
 async fn a_session_of_the_older_version_is_stated_the_count_too() {
     let bed = counting().await;
     let mut session = open(bed.addr).await;
-    let mut offered = hello(GATEWAY);
+    let mut offered = reading(GATEWAY);
     if let Some(Frame::Hello(hello)) = offered.frame.as_mut() {
         (hello.protocol_min, hello.protocol_max) = (PROTOCOL_FLOOR, PROTOCOL_FLOOR);
     }
@@ -193,7 +216,7 @@ async fn a_leader_states_no_count_for_one_grace_period_behind_its_take() {
     let before = Instant::now();
     bed.leads(1);
     let mut session = open(bed.addr).await;
-    session.send(hello(GATEWAY)).await;
+    session.send(reading(GATEWAY)).await;
     let welcome = session.frame().await;
     assert_eq!((welcome.seq, welcome.gateways), (1, Some(0)), "{welcome:?}");
 
@@ -229,4 +252,82 @@ async fn a_pass_under_a_later_term_ends_the_session_and_tells_it_no_count() {
                 .to_owned()
         )
     );
+}
+
+/// A session whose gateway answers no push is told no count that moved:
+/// its `Hello` states no generation and it sends no `SpecAck`, as the
+/// reference client of any build does, which reads no frame behind its
+/// `Welcome`. So no frame of a count fills such a client's window, and its
+/// reports are applied on. A frame with a member states the count to it,
+/// as to any session.
+#[tokio::test]
+async fn a_session_that_answers_no_push_is_told_no_count_and_its_reports_run() {
+    let bed = counting().await;
+    let gateway = told(GATEWAY).gateway();
+    let store = Arc::clone(&bed.store);
+    store.set_term(1);
+    let issued = lease(gateway, 1, Instant::now());
+    store.issue(issued).expect("a lease");
+
+    let mut silent = open_as(bed.addr, GATEWAY).await;
+    silent.send(hello(GATEWAY)).await;
+    let welcome = silent.frame().await;
+    assert_eq!((welcome.seq, welcome.gateways), (1, Some(1)), "{welcome:?}");
+
+    // Two gateways come, a pass behind each: the count moved twice, and a
+    // session whose gateway reads is told so.
+    let mut second = counted_in(&bed, "gateway-b", 2).await;
+    assert_eq!(pass(&bed), 0);
+    let _third = counted_in(&bed, "gateway-c", 3).await;
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(second.frame().await, count_alone(2, 3));
+
+    // The silent session's second frame is the push of a document that
+    // enters: no frame of a count came ahead of it, and it states the
+    // count.
+    applied(&bed, &spec(false));
+    let push = silent.frame().await;
+    assert!(
+        matches!(push.frame, Some(controller_frame::Frame::Spec(_))),
+        "{push:?}"
+    );
+    assert_eq!((push.seq, push.gateways), (2, Some(3)));
+
+    // Its report is applied behind all of that. A second Hello is refused
+    // by name: the report ahead of it was read, and ended no session.
+    let report = frame(1, Some(Frame::Dispatched(a_dispatched(1))));
+    silent.send(report).await;
+    silent.send(hello(GATEWAY)).await;
+    assert_eq!(silent.status().await.0, Code::FailedPrecondition);
+    let state = MemoryStore::get(&store, gateway, LeaseId(1)).map(|record| record.state);
+    assert!(
+        matches!(state, Some(LeaseState::Dispatched { .. })),
+        "{state:?}"
+    );
+}
+
+/// A session whose `Hello` states no generation is told the counts from
+/// its first `SpecAck` on: first the count that moved ahead of that answer,
+/// in a frame with no member, then each later one at its pass.
+#[tokio::test]
+async fn a_session_is_told_the_counts_from_its_first_answer_to_a_push() {
+    let bed = counting().await;
+    let mut first = open_as(bed.addr, GATEWAY).await;
+    first.send(hello(GATEWAY)).await;
+    let welcome = first.frame().await;
+    assert_eq!((welcome.seq, welcome.gateways), (1, Some(1)), "{welcome:?}");
+    applied(&bed, &spec(false));
+    let push = first.frame().await;
+    assert_eq!((push.seq, push.gateways), (2, Some(1)), "{push:?}");
+
+    // A gateway comes ahead of the answer. Its pass tells the first session
+    // nothing, and the answer is told the count.
+    let _second = counted_in(&bed, "gateway-b", 2).await;
+    assert_eq!(pass(&bed), 0);
+    first.send(took()).await;
+    assert_eq!(first.frame().await, count_alone(3, 2));
+
+    let _third = counted_in(&bed, "gateway-c", 3).await;
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(first.frame().await, count_alone(4, 3));
 }

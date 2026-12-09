@@ -528,9 +528,10 @@ message SpecAck {
 
 // A frame states one member of `frame` at the most. One that states none
 // tells its envelope alone: the leading controller sends such a frame where
-// its count of gateways moved and no other frame is due. It is never a
-// session's first frame: the Welcome is. A reader of any build takes it: it
-// reads the frame's term, and nothing of a member that it does not know.
+// its count of gateways moved and no other frame is due, to a session whose
+// gateway answers pushes. It is never a session's first frame: the Welcome
+// is. A reader of any build takes it: it reads the frame's term, and
+// nothing of a member that it does not know.
 message ControllerFrame {
   uint64 seq = 1;
   uint64 term = 2;
@@ -549,7 +550,13 @@ message ControllerFrame {
   // new Hello (Welcome.grace_period_ms). The leader states it on every
   // frame, the Welcome first, on a session of any version. A count that
   // moved is told within a tenth of the grace period, by a frame that
-  // states no member where no other frame is due.
+  // states no member where no other frame is due. That frame goes to a
+  // session whose gateway answers pushes alone: its Hello stated a
+  // generation (Hello.generation), or it sent a SpecAck, and that answer
+  // is told the count that moved ahead of it. Such a gateway reads its
+  // frames, and its engine parts by the count. A client that reads no
+  // frame behind its Welcome answers no push: no frame of a count fills
+  // its stream's window.
   //
   // 0 states no count, and the count stated before stands. A controller
   // states 0 for one grace period behind each take of its lease: its own
