@@ -585,7 +585,10 @@ async fn queued_rl_fanout_rejects_worker_whose_health_status_changed_to_draining
     };
     use bytes::Bytes;
     use openai_protocol::worker::WorkerStatus;
-    use smg_rl::{fanout::run_fanout, proxy::ProxyRequest, RlConfig, RlState};
+    use smg_rl::{
+        fanout::run_fanout_with_selector, proxy::ProxyRequest, selector::Selector, RlConfig,
+        RlState,
+    };
     use tokio::net::TcpListener;
 
     let registry = Arc::new(WorkerRegistry::new());
@@ -594,7 +597,8 @@ async fn queued_rl_fanout_rejects_worker_whose_health_status_changed_to_draining
     ));
     let view = Arc::new(RegistryRlView::new(Arc::clone(&registry), cache));
 
-    // Server B must receive ZERO requests once worker B transitions to Draining.
+    // Server B must receive ZERO requests once worker B transitions to Draining
+    // under a `health=ready` selector.
     let hits_b = Arc::new(AtomicUsize::new(0));
     let hits_b_srv = Arc::clone(&hits_b);
     let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -656,6 +660,7 @@ async fn queued_rl_fanout_rejects_worker_whose_health_status_changed_to_draining
     worker_a.set_status(WorkerStatus::Ready);
     registry.register(worker_a).unwrap();
 
+    let selector = Selector::parse("health=ready").unwrap();
     let mut targets = view.list();
     targets.sort_by_key(|w| w.url != format!("http://{addr_a}"));
     let state = RlState::new(
@@ -675,7 +680,7 @@ async fn queued_rl_fanout_rejects_worker_whose_health_status_changed_to_draining
         forward: vec![],
     };
 
-    let report = run_fanout(&state, targets, &req).await;
+    let report = run_fanout_with_selector(&state, targets, &req, Some(&selector)).await;
     srv_a.abort();
     srv_b.abort();
 
@@ -684,13 +689,136 @@ async fn queued_rl_fanout_rejects_worker_whose_health_status_changed_to_draining
     assert!(
         report.failed[0]
             .message
-            .contains("changed while the control call was queued"),
-        "expected status-change rejection, got {:?}",
+            .contains("no longer matches the fan-out selector"),
+        "expected selector-mismatch rejection, got {:?}",
         report.failed[0]
     );
     assert_eq!(
         hits_b.load(Ordering::SeqCst),
         0,
-        "draining worker must not receive queued RL weight update"
+        "draining worker must not receive queued RL weight update selected on health=ready"
+    );
+}
+
+#[tokio::test]
+async fn queued_rl_fanout_allows_health_transition_when_selector_still_matches() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::{
+        http::{HeaderValue, Method},
+        routing::post,
+        Router,
+    };
+    use bytes::Bytes;
+    use openai_protocol::worker::{RuntimeType, WorkerStatus};
+    use smg_rl::{
+        fanout::run_fanout_with_selector, proxy::ProxyRequest, selector::Selector, RlConfig,
+        RlState,
+    };
+    use tokio::net::TcpListener;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let cache = Arc::new(WorkerHttpClientCache::new(
+        RouterConfig::default().worker_http_client_settings(),
+    ));
+    let view = Arc::new(RegistryRlView::new(Arc::clone(&registry), cache));
+
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let hits_b_srv = Arc::clone(&hits_b);
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let app_b = Router::new().route(
+        "/continue_generation",
+        post(move || {
+            let hits = Arc::clone(&hits_b_srv);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                "ok"
+            }
+        }),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server verifying non-health selector survives NotReady -> Ready transition"
+    )]
+    let srv_b = tokio::spawn(async move {
+        let _ = axum::serve(listener_b, app_b).await;
+    });
+
+    let worker_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(format!("http://{addr_b}"))
+            .runtime_type(RuntimeType::Sglang)
+            .http_client(Arc::new(http_client()))
+            .build(),
+    );
+    worker_b.set_status(WorkerStatus::NotReady);
+    registry.register(Arc::clone(&worker_b)).unwrap();
+
+    // Server A moves worker B from NotReady -> Ready while queued behind
+    // fanout_concurrency = 1; an `engine=sglang` selector still matches.
+    let worker_b_for_a = Arc::clone(&worker_b);
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let app_a = Router::new().route(
+        "/continue_generation",
+        post(move || {
+            let target = Arc::clone(&worker_b_for_a);
+            async move {
+                target.set_status(WorkerStatus::Ready);
+                "ok"
+            }
+        }),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server transitioning queued worker NotReady -> Ready during RL fan-out"
+    )]
+    let srv_a = tokio::spawn(async move {
+        let _ = axum::serve(listener_a, app_a).await;
+    });
+
+    let worker_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(format!("http://{addr_a}"))
+            .runtime_type(RuntimeType::Sglang)
+            .http_client(Arc::new(http_client()))
+            .build(),
+    );
+    worker_a.set_status(WorkerStatus::Ready);
+    registry.register(worker_a).unwrap();
+
+    let selector = Selector::parse("engine=sglang").unwrap();
+    let mut targets = view.list();
+    targets.sort_by_key(|w| w.url != format!("http://{addr_a}"));
+    let state = RlState::new(
+        view,
+        RlConfig {
+            enabled: true,
+            fanout_concurrency: 1,
+            control_timeout_secs: 5,
+        },
+    );
+    let req = ProxyRequest {
+        method: Method::POST,
+        path: "continue_generation".to_string(),
+        query: None,
+        body: Bytes::from_static(b"{}"),
+        content_type: Some(HeaderValue::from_static("application/json")),
+        forward: vec![],
+    };
+
+    let report = run_fanout_with_selector(&state, targets, &req, Some(&selector)).await;
+    srv_a.abort();
+    srv_b.abort();
+
+    assert_eq!(report.succeeded, 2);
+    assert!(
+        report.failed.is_empty(),
+        "engine=sglang fan-out must not fail on NotReady -> Ready: {:?}",
+        report.failed
+    );
+    assert_eq!(
+        hits_b.load(Ordering::SeqCst),
+        1,
+        "continue_generation must reach matching worker B after NotReady -> Ready"
     );
 }

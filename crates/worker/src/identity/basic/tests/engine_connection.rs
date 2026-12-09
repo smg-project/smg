@@ -339,8 +339,8 @@ async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_dur
         "expected STALE_POOL_TLS_POLICY, got {first_err:?}"
     );
     assert!(
-        worker.engine_connection_if_initialized().is_none(),
-        "connection opened under superseded policy must not be cached"
+        worker.engine_connection.load_full().get().is_none(),
+        "connection opened under superseded policy must not be cached in the cell"
     );
     assert_eq!(connector.connects.load(Ordering::SeqCst), 1);
 
@@ -358,4 +358,16 @@ async fn grpc_engine_connection_fails_closed_when_pool_tls_guard_turns_stale_dur
         "expected STALE_POOL_TLS_POLICY, got {second_err:?}"
     );
     assert_eq!(connector.connects.load(Ordering::SeqCst), 1);
+
+    // Restoring plaintext makes `engine_connection_if_initialized()` read the
+    // cell directly; an empty result confirms the revoked connection was
+    // dropped rather than merely hidden behind the stale guard.
+    connector.registry.replace_snapshot(
+        HashMap::new(),
+        HashSet::from([InferencePoolKey::new("ml", "grpc-pool").unwrap()]),
+    );
+    assert!(
+        worker.engine_connection_if_initialized().is_none(),
+        "restoring plaintext must still see an empty connection cell"
+    );
 }
