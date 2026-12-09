@@ -74,9 +74,10 @@
 //!
 //! **Ahead of an estimate.** An estimate costs a naming of the request's
 //! prompt. So the engine first asks the limits that enforce whether an
-//! amount that needs no estimate keeps the request out ([`lacks_ahead`]).
+//! amount that needs no estimate keeps the request out ([`look_ahead`]).
 //! Nothing is charged or counted there, and a request that one of them
-//! keeps out is judged as with no estimate.
+//! keeps out is judged as with no estimate. A limit that awaits its first
+//! count of hosts judges no size: the request takes its estimate.
 
 use std::{
     array,
@@ -115,26 +116,35 @@ const SHARDS: usize = 16;
 /// whole budget fills again.
 const MINUTE_MICROS: f64 = 60_000_000.0;
 
-/// What a bucket among hosts holds, as a multiple of its part of the
-/// amount: one part in 2^40 over it, 4,096 of a float's last steps.
+/// What each number of a budget among hosts holds, as a multiple of the
+/// plain number: one part in 2^40 over it, 4,096 of a float's last steps.
+/// The three numbers that a count moves take it alike: the part of a
+/// minute, the bucket, and the refill of a microsecond
+/// ([`Budget::among`]).
 ///
 /// A count of hosts leaves parts that no float holds: 120 a minute among
 /// 7 hosts under 6 seconds of burst are 12 over 7 a bucket, filled by 2
-/// over 7 a second. Whole asks alone never fill such a bucket to its
-/// brim: a refill does, and the refill's own rounding may read the
-/// counter a last step over the brim at the exact instant it ends.
+/// over 7 a second. A counter meets the brim of such a bucket, and its
+/// own empty mark, behind a refill, and the refill's rounding may read it
+/// a last step short of either at the exact instant the refill ends.
 /// Without the slack, the request that comes one second behind the first
 /// is refused there, and the request ahead of it is told to wait two
-/// seconds. With it, a request has room at the exact instant its refill
-/// ends, and a refusal says the exact seconds.
+/// seconds. So is a request that asks more than its bucket, which has
+/// room on a full counter alone. With the slack a request has room at the
+/// exact instant its refill ends, and a refusal says the exact seconds.
 ///
-/// The slack is wide beside a refill's rounding, a step or two, and
-/// narrow beside all that a limit counts. It holds no whole ask more: a
-/// part is a whole count of sixtieths over the hosts, so the next whole
-/// number stands more than one part in 2^38 of it away, for every amount
-/// that a limit states. And it passes a request no sooner than 2^-40 of
-/// the bucket's seconds ahead of its exact instant: under a
-/// ten-thousandth of the clock's microsecond.
+/// The slack is wide beside one refill's rounding, a step or two, and
+/// narrow beside all that a limit counts. A bucket holds no whole ask
+/// more: its part is a whole count of sixtieths over the hosts, so the
+/// next whole number stands more than one part in 2^38 of it away, for
+/// every amount that a limit states. A request passes sooner than its
+/// exact instant by one part in 2^40 of its wait and its bucket's
+/// seconds: under a tenth of a microsecond for the longest wait that a
+/// hint says. And a host fills one part in 2^40 more than its part.
+///
+/// It covers one refill, and not a counter's whole past. Each look at a
+/// counter stores its refill, under any budget, and many of them between
+/// two charges keep their rounding.
 const SLACK: f64 = 1.0 + 4096.0 * f64::EPSILON;
 
 /// The results a limit counts, as its series names them, in the order of
@@ -218,7 +228,7 @@ impl Size for Parted {
     }
 }
 
-/// A body of so many tokens ahead of its estimate ([`lacks_ahead`]): the
+/// A body of so many tokens ahead of its estimate ([`look_ahead`]): the
 /// amounts that need none are asked as ever, and each input kind is asked
 /// nothing, so it keeps the request out where it is in debt and nowhere
 /// else.
@@ -288,7 +298,8 @@ impl Moved {
 ///
 /// The first three numbers are the ones that a host's share moves. A
 /// limit whose share follows the count of hosts writes them anew behind a
-/// count that moved, under every lock of its counters ([`Limit::turn`]).
+/// count that moved, under every lock of its counters ([`Limit::turn`]),
+/// each with the slack of a budget among hosts ([`SLACK`]).
 /// A judgment reads them under one of those locks, as it reads its
 /// counter: so it reads the numbers of one budget, and takes no lock of
 /// its own for them. Any other limit never writes them.
@@ -297,8 +308,7 @@ struct Amount {
     whole: Moved,
     /// The most a counter holds spent of the amount with room left: the
     /// whole amount, or the part of it that the limit's seconds of burst
-    /// fill ([`Budget::bursting`]). Among hosts it holds that part and
-    /// its slack ([`Budget::among`]).
+    /// fill ([`Budget::bursting`]).
     bucket: Moved,
     a_micro: Moved,
     /// The amount as the limit states it, at a share of one: the most a
@@ -356,28 +366,29 @@ impl Budget {
 
     /// The budget of the same stated amounts in a host that is one of
     /// `hosts` that decide alone, each bucket at `seconds` of its
-    /// amount's rate: each amount over the count itself. So an amount
-    /// that the count divides whole is that whole number, where times a
-    /// rounded part of one it may fall just under it, as 98 times 1 over
-    /// 49 does.
+    /// amount's rate: each amount over the count itself. So the part of
+    /// an amount that the count divides whole is that whole number, where
+    /// times a rounded part of one it may fall just under it, as 98 times
+    /// 1 over 49 does.
     ///
     /// A bucket's part of under sixty seconds is the stated amount times
     /// the seconds, over sixty times the count: two whole products and
-    /// one division. At sixty it is the whole amount. The bucket holds
-    /// its part and the slack of a bucket among hosts ([`SLACK`]): a
-    /// request has room at the exact instant its refill ends, and a
-    /// bucket of a whole count holds that count of requests, and no
-    /// other. An amount that the limit does not state stays infinite.
+    /// one division. At sixty it is the whole part. Each part then takes
+    /// the slack of a budget among hosts ([`SLACK`]), and the refill is
+    /// the minute's part with its slack over a minute: a request has room
+    /// at the exact instant its refill ends, and a bucket of a whole
+    /// count holds that count of requests, and no other. An amount that
+    /// the limit does not state stays infinite.
     fn among(&self, hosts: u32, seconds: u32) -> Self {
         let (hosts, seconds) = (f64::from(hosts), f64::from(seconds));
         Self(self.0.each_ref().map(|amount| {
-            let whole = amount.stated / hosts;
-            let part = if seconds >= MINUTE_SECS {
+            let whole = amount.stated / hosts * SLACK;
+            let bucket = if seconds >= MINUTE_SECS {
                 whole
             } else {
-                amount.stated * seconds / (MINUTE_SECS * hosts)
+                amount.stated * seconds / (MINUTE_SECS * hosts) * SLACK
             };
-            Amount::at(amount.stated, [whole, part * SLACK, whole / MINUTE_MICROS])
+            Amount::at(amount.stated, [whole, bucket, whole / MINUTE_MICROS])
         }))
     }
 
@@ -427,6 +438,25 @@ impl Budget {
             amount.bucket.set(if whole_minute { whole } else { part });
         }
         self
+    }
+
+    /// Whether the budget stands at no count of hosts yet
+    /// ([`Self::awaiting`]): the bucket of an amount that its limit states
+    /// is no number.
+    fn awaits(&self) -> bool {
+        self.0.iter().any(|amount| amount.bucket.get().is_nan())
+    }
+
+    /// What `wait` says of a request ahead of its estimate
+    /// ([`look_ahead`]), asked under the lock that `wait` was read under.
+    /// A budget that awaits its first count keeps the request out whatever
+    /// it asks, and says so.
+    fn looked(&self, wait: Wait) -> Look {
+        match wait {
+            Wait::None => Look::Room,
+            _ if self.awaits() => Look::Awaits,
+            _ => Look::KeptOut,
+        }
     }
 
     /// Which amounts the limit states, in the order of [`AMOUNTS`].
@@ -1016,13 +1046,13 @@ impl<const N: usize> Tenants<N> {
         }
     }
 
-    /// Whether the counter of the tenant of `ask` has no room for the
-    /// request `ask` states, ahead of its estimate ([`Limit::keeps_out`]):
-    /// read under the shard's lock, with nothing counted and nothing
-    /// taken. A tenant the table does not hold has its whole budget and
-    /// takes no place. Where the table is full it is not judged, as a
-    /// limit that enforces passes it uncounted.
-    fn keeps_out(&self, budget: &Budget, ask: Ask<Ahead>) -> bool {
+    /// What the counter of the tenant of `ask` says of the request `ask`
+    /// states, ahead of its estimate ([`Limit::keeps_out`]): read under
+    /// the shard's lock, with nothing counted and nothing taken. A tenant
+    /// the table does not hold has its whole budget and takes no place.
+    /// Where the table is full it is not judged, as a limit that enforces
+    /// passes it uncounted.
+    fn keeps_out(&self, budget: &Budget, ask: Ask<Ahead>) -> Look {
         let mut shard = self.shard(ask.tenant).0.lock();
         let wait = match shard.counters.get_mut(&ask.tenant) {
             Some(counter) => {
@@ -1032,7 +1062,7 @@ impl<const N: usize> Tenants<N> {
             None if self.held.load(Relaxed) >= TENANTS => Wait::None,
             None => Counter::<N>::default().wait(budget, ask.tokens),
         };
-        wait != Wait::None
+        budget.looked(wait)
     }
 
     /// The upkeep's pass at `now`: drops every counter that has filled
@@ -1659,16 +1689,18 @@ impl Limit {
         }
     }
 
-    /// Whether the limit has no room for the request `ask` states, ahead
-    /// of its estimate ([`lacks_ahead`]): an amount that needs no estimate
-    /// lacks, or a kind's budget is in debt. The limit's lock is taken for
-    /// the read alone. Nothing is counted and nothing is taken: the judge
-    /// that follows counts the request, and charges it where it goes on.
+    /// What the limit says of the request `ask` states, ahead of its
+    /// estimate ([`look_ahead`]). It has no room where an amount that
+    /// needs no estimate lacks, or a kind's budget is in debt, and for no
+    /// request while it awaits its first count of hosts. The limit's lock
+    /// is taken for the read alone, and the answer is made under it.
+    /// Nothing is counted and nothing is taken: the judge that follows
+    /// counts the request, and charges it where it goes on.
     ///
     /// A request that states no tenant passes a limit by tenant, and so
     /// does a new tenant past the table's bound, as under its judge
     /// ([`Self::enforce`]).
-    fn keeps_out(&self, ask: Ask<Ahead>) -> bool {
+    fn keeps_out(&self, ask: Ask<Ahead>) -> Look {
         match &self.state().counters {
             Slot::Plain(counters) => self.keeps_out_in(counters, ask),
             Slot::ByKind(counters) => self.keeps_out_in(counters, ask),
@@ -1676,15 +1708,16 @@ impl Limit {
     }
 
     /// [`Self::keeps_out`] in `counters`, the limit's own, of `N` amounts.
-    fn keeps_out_in<const N: usize>(&self, counters: &Counters<N>, ask: Ask<Ahead>) -> bool {
+    fn keeps_out_in<const N: usize>(&self, counters: &Counters<N>, ask: Ask<Ahead>) -> Look {
         match counters {
             Counters::Admission(counter) => {
                 let mut held = counter.lock();
                 let (counter, ..) = &mut *held;
                 counter.refill(&self.budget, ask.now);
-                counter.wait(&self.budget, ask.tokens) != Wait::None
+                self.budget.looked(counter.wait(&self.budget, ask.tokens))
             }
-            Counters::Tenants(tenants) => ask.tenant != 0 && tenants.keeps_out(&self.budget, ask),
+            Counters::Tenants(tenants) if ask.tenant != 0 => tenants.keeps_out(&self.budget, ask),
+            Counters::Tenants(_) => Look::Room,
         }
     }
 
@@ -2079,13 +2112,38 @@ fn marking<S: Size>(
     })
 }
 
-/// Whether a limit of `limits` that enforces has no room at `now` for one
-/// request of `tenant` with `tokens` tokens, ahead of an estimate of its
-/// cached part: an amount that needs no estimate lacks, the requests or
-/// the tokens of every kind together, or a kind's budget is in debt
-/// ([`Ahead`]). Such a request is refused whatever its estimate says. So
-/// its caller takes none, and judges the request as with no estimate
+/// What the limits that enforce say of a request ahead of an estimate of
+/// its cached part ([`look_ahead`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// Each amount that needs no estimate has room, and no kind's budget
+    /// is in debt.
+    Room,
+    /// An amount that needs no estimate lacks, or a kind's budget is in
+    /// debt: the request is refused whatever its estimate says.
+    KeptOut,
+    /// A limit awaits its first count of hosts ([`Limit::following`]): it
+    /// keeps every request out, and has judged no size.
+    Awaits,
+}
+
+/// What the limits of `limits` that enforce say at `now` of one request
+/// of `tenant` with `tokens` tokens, ahead of an estimate of its cached
+/// part: the answer of the first that has no room for it, and
+/// [`Look::Room`] where each has. A limit has no room where an amount
+/// that needs no estimate lacks, the requests or the tokens of every kind
+/// together, or a kind's budget is in debt ([`Ahead`]). Such a request is
+/// refused whatever its estimate says ([`Look::KeptOut`]). So its caller
+/// takes none, and judges the request as with no estimate
 /// ([`judge_marking`]).
+///
+/// A limit that awaits its first count of hosts has room for no request,
+/// which says nothing of the request's size ([`Look::Awaits`]). Judged
+/// with its whole body as uncached, a prompt that a worker holds would be
+/// told that no retry helps wherever that body is over the uncached
+/// amount, though it passes once a count stands. So its caller takes the
+/// estimate. The limit answers under the lock it looked under: a count
+/// that lands behind the look turns nothing of the answer.
 ///
 /// Each limit is read under its own lock, one at a time, with nothing
 /// counted and nothing taken. The judge that follows is the request's one
@@ -2093,14 +2151,15 @@ fn marking<S: Size>(
 /// may still be refused there, where another request took the room between
 /// the two. A limit that does not enforce refuses nothing, and is not
 /// asked.
-pub(crate) fn lacks_ahead(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> bool {
+pub(crate) fn look_ahead(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> Look {
     let ask = Ask {
         tenant,
         tokens: Ahead(f64::from(tokens)),
         now,
     };
-    let mut enforcing = limits.iter().filter(|limit| limit.enforces);
-    enforcing.any(|limit| limit.keeps_out(ask))
+    let enforcing = limits.iter().filter(|limit| limit.enforces);
+    let mut looks = enforcing.map(|limit| limit.keeps_out(ask));
+    looks.find(|look| *look != Look::Room).unwrap_or(Look::Room)
 }
 
 /// Asks each limit of `limits` that enforces, in the list's order,

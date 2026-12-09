@@ -115,10 +115,11 @@ fn until_a_first_count_a_limit_keeps_each_request_out_for_one_second() {
 
 /// A turn states each amount over the count itself, to the bit: each
 /// amount, each bucket under the limit's seconds of burst, and a kind's
-/// budget too. A bucket holds the stated amount times the seconds, over
-/// sixty times the count, and its slack over that. At one host that is
-/// the budget of a limit built at the whole share, with each bucket's
-/// slack.
+/// budget too, each with the slack of a budget among hosts. A bucket's
+/// part is the stated amount times the seconds, over sixty times the
+/// count, and the refill is the minute's part with its slack, over a
+/// minute. At one host they are the numbers of a limit built at the whole
+/// share, with that slack.
 #[test]
 fn a_turn_states_each_amount_over_the_count_itself() {
     let built = || {
@@ -132,7 +133,7 @@ fn a_turn_states_each_amount_over_the_count_itself() {
     for hosts in [2_u32, 3, 7, 1, 64, 5, 1] {
         limit.turn(hosts, 0);
         for amount in &limit.budget.0 {
-            let whole = amount.stated / f64::from(hosts);
+            let whole = amount.stated / f64::from(hosts) * SLACK;
             let numbers = [
                 (amount.whole.get(), whole),
                 (
@@ -146,9 +147,12 @@ fn a_turn_states_each_amount_over_the_count_itself() {
             }
         }
         if hosts == 1 {
-            let slacked = |[whole, bucket, a_micro, stated]: [u64; 4]| {
+            let slacked = |[whole, bucket, _, stated]: [u64; 4]| {
+                let whole = f64::from_bits(whole) * SLACK;
                 let bucket = f64::from_bits(bucket) * SLACK;
-                [whole, bucket.to_bits(), a_micro, stated]
+                let moved = [whole, bucket, whole / MINUTE_MICROS];
+                let [whole, bucket, a_micro] = moved.map(f64::to_bits);
+                [whole, bucket, a_micro, stated]
             };
             let alone = bits(&built().budget).into_iter().map(slacked);
             assert_eq!(bits(&limit.budget), alone.collect::<Vec<_>>());
@@ -156,15 +160,16 @@ fn a_turn_states_each_amount_over_the_count_itself() {
     }
 }
 
-/// An amount that the count divides whole is that whole number. 98
+/// An amount that the count divides whole holds that whole number. 98
 /// requests a minute among 49 hosts are two a host: a full counter takes
 /// two requests in one instant, and no third.
 #[test]
-fn an_amount_that_the_count_divides_whole_is_that_whole_number() {
+fn an_amount_that_the_count_divides_whole_holds_that_whole_number() {
     let limit = Limit::new(RateLimitBy::Admission, Some(98), None, 1.0);
     let limit = limit.enforcing(true).following();
     limit.turn(49, 0);
-    assert_eq!(limit.budget.0[0].whole.get().to_bits(), 2.0_f64.to_bits());
+    let whole = limit.budget.0[0].whole.get();
+    assert_eq!(whole.to_bits(), (2.0 * SLACK).to_bits());
     assert_eq!(hint(&limit, 10, MINUTE), None);
     assert_eq!(hint(&limit, 10, MINUTE), None, "the second of two");
     assert!(hint(&limit, 10, MINUTE).is_some(), "and no third");
@@ -242,6 +247,49 @@ fn a_request_has_room_at_the_exact_instant_its_refill_ends() {
         assert_eq!(hint(&minute, 10, instant), None, "at {instant}");
         assert_eq!(hint(&minute, 10, instant), Some(4), "three and a half");
     }
+}
+
+/// A request that asks more than its bucket has room on a full counter
+/// alone, and at the exact instant its counter has filled again. 60,000
+/// tokens a minute among 7 hosts under 6 seconds of burst are a bucket of
+/// about 857 tokens: a request of 1,000 passes from a full counter, the
+/// next is told seven seconds, and has room at that instant, not a
+/// microsecond sooner. At one host, 100 tokens a minute under 2 seconds
+/// of burst: a request of 5 tokens is paid in three seconds, and the next
+/// is told so.
+#[test]
+fn a_request_over_its_bucket_has_room_at_the_exact_instant_its_counter_is_full() {
+    let among_seven = awaiting(60_000, 6);
+    among_seven.turn(7, 0);
+    let due = MINUTE + 7 * SECOND;
+    assert_eq!(hint(&among_seven, 1_000, MINUTE), None, "a full counter");
+    assert_eq!(hint(&among_seven, 1_000, MINUTE), Some(7), "exactly");
+    assert_eq!(hint(&among_seven, 1_000, due - 1), Some(1), "too soon");
+    assert_eq!(hint(&among_seven, 1_000, due), None, "at its instant");
+
+    let one_host = awaiting(100, 2);
+    one_host.turn(1, 0);
+    let due = MINUTE + 3 * SECOND;
+    assert_eq!(hint(&one_host, 5, MINUTE), None, "a full counter");
+    assert_eq!(hint(&one_host, 5, MINUTE), Some(3), "exactly");
+    assert_eq!(hint(&one_host, 5, due - 1), Some(1), "too soon");
+    assert_eq!(hint(&one_host, 5, due), None, "at its instant");
+}
+
+/// Ahead of an estimate a limit that awaits its first count says so, of
+/// every request and whatever it asks. With a count it says that it has
+/// room, or that an amount keeps the request out.
+#[test]
+fn a_look_ahead_of_an_estimate_says_that_a_limit_awaits_its_count() {
+    let limit = awaiting(60_000, 60);
+    let limits = std::slice::from_ref(&limit);
+    let look = |tokens: u32| look_ahead(limits, NOBODY, tokens, MINUTE);
+    assert_eq!(look(1), Look::Awaits);
+    assert_eq!(look(60_001), Look::Awaits, "whatever it asks");
+    limit.turn(2, 0);
+    assert_eq!(look(30_000), Look::Room);
+    assert_eq!(hint(&limit, 30_000, MINUTE), None);
+    assert_eq!(look(1), Look::KeptOut, "the tokens are spent");
 }
 
 /// The slack of a bucket among hosts holds no whole request more: the

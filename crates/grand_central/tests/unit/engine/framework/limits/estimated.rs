@@ -18,6 +18,13 @@ fn by_kind(plain: (Option<u32>, Option<u32>), kinds: [Option<u32>; 3]) -> Limit 
     limit.with_kinds(kinds, 1.0).enforcing(true)
 }
 
+/// Whether a limit of `limits` that enforces keeps the request out ahead
+/// of its estimate ([`look_ahead`]). No limit of these cases awaits a
+/// count of hosts.
+fn lacks_ahead(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -> bool {
+    look_ahead(limits, tenant, tokens, now) == Look::KeptOut
+}
+
 /// The word of the request of no tenant with `tokens` tokens, `cached` of
 /// them held by the engine's estimate, that `limits` pass at `now`, its
 /// first decision: the request is charged there.
