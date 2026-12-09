@@ -854,6 +854,10 @@ Decision 57 gave the block these three parts.
   A percent that makes a whole number of a ceiling gives exactly that number, at every size.
   Past a product of two to the 53rd the percent is taken in lowest terms, and the division goes first.
   A ceiling with a fraction is right to one step of a double.
+  A use within one part in two to the 40th of a ceiling or of a reopen mark is at it.
+  A rate limit's bucket takes the same slack.
+  So a queue of 60 percent closes at a held 0.186 of a load limit of 0.31.
+  A request that counts as 0.315 fits under 45 percent of 0.7.
   A request fits under its band's ceiling, and a load limit is crossed and clears for a band by it.
   No queue states more than the queue above it, so what a queue leaves over its ceiling stays free for the bands above.
   `headroom` stays what every held band leaves free.

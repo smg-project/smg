@@ -320,7 +320,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
 use super::{
-    limits::{self, Limit},
+    limits::{self, Limit, SLACK},
     Engine, ADMISSIONS, PUTS_OUT,
 };
 use crate::{
@@ -468,7 +468,11 @@ impl Sums {
 /// under a headroom, a queue's own level and the reopen mark; `percent`
 /// is 1 to 100. A result that is whole in true arithmetic is exactly
 /// that whole number, at every size. A result with a fraction is right
-/// to one step of a double. At 100 the value stands as written.
+/// to one step of a double, and the tests of a bound ([`fits`],
+/// [`reaches`] and [`under`]) take a use within one part in two to the
+/// 40th of a bound for at it, the slack that a rate limit's bucket
+/// takes: a bound that a spec's decimals name is met at that decimal.
+/// At 100 the value stands as written.
 ///
 /// The product goes first while it stands under two to the 53rd, as
 /// `value * percent / 100`: a whole product that reads under it is
@@ -492,6 +496,37 @@ pub(crate) fn percent_of(value: f64, percent: u8) -> f64 {
         (shared, rest) = (rest, shared % rest);
     }
     value / f64::from(100 / shared) * f64::from(percent / shared)
+}
+
+/// As far under 1 as [`SLACK`] stands over it: one part in two to the
+/// 40th. A use that stands so near a bound is at it: the three tests of
+/// a bound read the bound through this and through the slack, and every
+/// compare of a use with a ceiling, a level or a mark is one of the
+/// three. A worker bounded at 2.97 so stands at its bound with three
+/// requests weighted 0.99, where their sum reads a step under 2.97. A
+/// bound is above 0; at 0 the three are the plain compares.
+const UNDER_SLACK: f64 = 2.0 - SLACK;
+
+/// Whether `total` is at or under `bound`: a request's fit, and a use
+/// that has fallen to the reopen mark.
+pub(crate) fn fits(total: f64, bound: f64) -> bool {
+    total <= bound * SLACK
+}
+
+/// Whether `used` is at or over `bound`: the crossing of a ceiling or of
+/// a level.
+pub(crate) fn reaches(used: f64, bound: f64) -> bool {
+    used >= bound * UNDER_SLACK
+}
+
+/// Whether `used` is under `bound` and not at it: a worker that stands
+/// under its limit again.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "a worker's own way back under its limit reads it")
+)]
+pub(crate) fn under(used: f64, bound: f64) -> bool {
+    used < bound * UNDER_SLACK
 }
 
 /// One load limit as its document writes it.
@@ -1263,9 +1298,9 @@ impl LoadLimits {
                 for level in 0..entries.levels() {
                     let ceiling = entries.ceiling_of(level, ceiling);
                     over |= if was & crossed_for(level) == 0 {
-                        used >= ceiling
+                        reaches(used, ceiling)
                     } else {
-                        used > rule.reopen * ceiling
+                        !fits(used, rule.reopen * ceiling)
                     };
                     is |= if over { crossed_for(level) } else { 0 };
                 }

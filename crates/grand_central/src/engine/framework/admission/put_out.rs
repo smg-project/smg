@@ -43,7 +43,7 @@ use parking_lot::Mutex;
 
 use super::{
     booked::{Booked, Left, Under},
-    BandEntries, LoadLimitRule, LoadLimits, Part, WAITS,
+    fits, BandEntries, LoadLimitRule, LoadLimits, Part, WAITS,
 };
 
 /// How many locks a list stands under: a listing takes the one of its
@@ -695,13 +695,21 @@ impl LoadLimits {
                 (held, whole, 0.0)
             };
             let ceiling = self.hold.entries.ceiling_of(part.level(), whole);
-            *lack = if asked > whole {
-                held + added - rule.reopen * ceiling
-            } else {
-                let room = ceiling - held;
-                let over_share = added - self.own_bound(room, sent);
-                over_share.max(added + asked - room)
-            };
+            // The booking's own tests go first, each with the slack of a
+            // bound ([`fits`]), and a lack is worked where one fails: a
+            // use that the booking takes for at its bound lacks nothing.
+            if !fits(asked, whole) {
+                let mark = rule.reopen * ceiling;
+                if !fits(held + added, mark) {
+                    *lack = held + added - mark;
+                }
+                continue;
+            }
+            let room = ceiling - held;
+            let bound = self.own_bound(room, sent);
+            if !(fits(added, bound) && fits(held + added + asked, ceiling)) {
+                *lack = (added - bound).max(added + asked - room);
+            }
         }
         lacks
     }

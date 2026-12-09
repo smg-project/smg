@@ -338,6 +338,35 @@ fn a_load_limit_is_crossed_at_its_ceiling_and_clears_at_its_reopen_mark() {
     assert_eq!(judged(2, 3), Some(Judged::Passed), "at its reopen mark");
 }
 
+/// A crossed load limit clears where its use has fallen to its reopen
+/// mark as written. A mark of 29 percent of a load limit of 100 reads a
+/// step under 29: a use of 29 stands at it, within the slack of a bound,
+/// and one more keeps the load limit crossed.
+#[test]
+fn a_crossed_load_limit_clears_at_a_reopen_mark_that_reads_a_step_under() {
+    let rule = LoadLimitRule {
+        reopen: 0.29,
+        ..load_limit(&[(QUEUED, 1.0)], 100.0, None)
+    };
+    assert!(rule.reopen * 100.0 < 29.0, "a step under 29");
+    let room = room(vec![rule], 1);
+    let start = Instant::now();
+    let judged = |queued, second| {
+        let at = start + Duration::from_secs(second);
+        room.admitted
+            .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
+        judge(&room.load_limits, &request(-100))
+    };
+    room.staffed(&room.loads(&[(0, 1)], start), start);
+    assert_eq!(judged(100, 1), Some(Judged::WouldHold), "at its ceiling");
+    assert_eq!(
+        judged(30, 2),
+        Some(Judged::WouldHold),
+        "over its reopen mark"
+    );
+    assert_eq!(judged(29, 3), Some(Judged::Passed), "at its reopen mark");
+}
+
 #[test]
 fn a_send_counts_at_once_and_ends_at_the_report_that_states_it() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
@@ -529,8 +558,10 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
     assert_eq!(stands("self.holds_booked(part, pools, true, true)"), 1);
     assert_eq!(stands("self.holds_booked(part, pools, false, false)"), 1);
     assert_eq!(stands("self.holds_booked(part, pools, true, false)"), 1);
-    assert_eq!(stands("<= rule.reopen * ceiling"), 1, "one reopen compare");
-    assert_eq!(stands("<= self.hold.share * (ceiling - held)"), 1);
+    let at_the_mark = "fits(others, rule.reopen * ceiling)";
+    assert_eq!(stands(at_the_mark), 1, "one reopen compare");
+    let in_the_room = "super::fits(held + with, ceiling)";
+    assert_eq!(stands(in_the_room), 2, "under a share and at the whole one");
     assert_eq!(
         stands("- (1.0 - share) * sent"),
         1,

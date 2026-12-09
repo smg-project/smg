@@ -389,7 +389,9 @@ impl BandEntries {
     /// function of a load limit's percents ([`percent_of`]). A percent
     /// that makes a whole number of a ceiling gives exactly that number:
     /// 29 percent of 100 reads 29. A ceiling with a fraction is right to
-    /// one step of a double.
+    /// one step of a double, and each reader's test takes a use within
+    /// the slack of a bound for at it ([`super::fits`]): a queue of 60
+    /// percent closes at a held 0.186 of a load limit of 0.31.
     #[inline(always)]
     pub(crate) fn ceiling_of(&self, level: usize, ceiling: f64) -> f64 {
         if level == 0 {
@@ -925,7 +927,15 @@ impl LoadLimits {
             if ceiling <= 0.0 {
                 continue;
             }
+            // A use at the ceiling leaves no room, as the judge reads it
+            // ([`super::reaches`]): the difference may read a step over
+            // none there.
             let room = ceiling - used;
+            let room = if super::reaches(used, ceiling) {
+                room.min(0.0)
+            } else {
+                room
+            };
             if room / ceiling < tightest {
                 tightest = room / ceiling;
                 measure = Measure {
@@ -1079,21 +1089,22 @@ impl LoadLimits {
             // the test of an encoders' load limit laid the loop anew, and
             // each load limit of a judged request paid 3 instructions for
             // it, counted with Callgrind.
-            if used >= ceiling {
+            if super::reaches(used, ceiling) {
                 holds &= !self.closes_full(rule, sums, ceiling, part.level());
                 continue;
             }
             // A part is over the whole ceiling by the load limit's own. One
             // over its band's ceiling alone holds nowhere: what lies over
             // that ceiling stays free for the bands above.
-            holds &= if asked > whole {
+            let over_whole = !super::fits(asked, whole);
+            holds &= if over_whole {
                 // The parts that the other requests try.
                 let others = if among {
                     used + tried - asked
                 } else {
                     used + tried
                 };
-                others <= rule.reopen * ceiling
+                super::fits(others, rule.reopen * ceiling)
             } else {
                 // What the host added since the reports, tried, booked
                 // or sent, with the part judged.
@@ -1106,21 +1117,24 @@ impl LoadLimits {
                     // larger than the share holds where the room takes
                     // it, and the host stands above its share by one
                     // part at the most. The room is the ceiling less
-                    // what the workers hold.
+                    // what the workers hold: the second test sets the
+                    // use with the part against the ceiling itself, as
+                    // every test of a bound does ([`super::fits`]).
                     let mine = if among { others - asked } else { others };
                     let room = ceiling - held;
-                    mine <= self.own_bound(room, sent) && with <= room
+                    super::fits(mine, self.own_bound(room, sent))
+                        && super::fits(held + with, ceiling)
                 } else {
                     // The whole share: the first test follows from the
-                    // second, which stands here as it stood. No part is
-                    // judged here under a share below 1: such a hold
-                    // keeps a booking ([`Hold::keeps`]), and its parts
-                    // take the arm above.
+                    // second, which stands alone here. No part is judged
+                    // here under a share below 1: such a hold keeps a
+                    // booking ([`Hold::keeps`]), and its parts take the
+                    // arm above.
                     debug_assert!(
                         self.hold.share >= 1.0,
                         "a hold with a share under 1 keeps a booking"
                     );
-                    with <= self.hold.share * (ceiling - held)
+                    super::fits(held + with, ceiling)
                 }
             };
         }

@@ -47,17 +47,19 @@ fn passes(load_limits: &LoadLimits, band: i32) -> bool {
     load_limits.open_at(level) && load_limits.fits(part, FIRST | DECODES)
 }
 
-/// Whether a band of `level` turns at a load of `whole` on a load limit of
-/// `ceiling`: a part of that many fits and one more does not, and a use of
-/// that many crosses the load limit and one less does not. The two answers
-/// are the booking's and the crossing's, which read the one ceiling from
-/// opposite sides.
+/// Whether the ceiling of a band of `level` on a load limit of `ceiling`
+/// is `whole`, by the plain compares of the number itself: that many
+/// stands at or under it and one more does not, and that many stands at
+/// or over it and one less does not. The booking and the crossing read
+/// the one ceiling from those opposite sides, each with its slack
+/// ([`crate::engine::framework::admission::fits`]): the number that they
+/// read is exact here.
 fn turns_at(entries: &BandEntries, level: usize, ceiling: f64, whole: u32) -> bool {
     let read = entries.ceiling_of(level, ceiling);
-    let fits = |part: f64| part <= read;
+    let holds = |part: f64| part <= read;
     let crossed = |used: f64| used >= read;
     let at = f64::from(whole);
-    fits(at) && !fits(at + 1.0) && crossed(at) && !crossed(at - 1.0)
+    holds(at) && !holds(at + 1.0) && crossed(at) && !crossed(at - 1.0)
 }
 
 /// A load limit is crossed for a band where its use reaches the band's own
@@ -305,23 +307,27 @@ fn a_ceiling_too_large_to_multiply_still_holds_the_hosts_share() {
     }
 }
 
-/// A ceiling with a fraction is right to one step of a double: 70 percent
-/// of a load limit of 1.3 is 0.91. So the band's answers are read a clear
-/// distance from that bound, on both sides. Where the load limit counts
-/// each sent request as 0.9, the band's first request books on an idle
-/// load limit and the second does not. Where each counts as 0.92, none
-/// books: a part over its band's ceiling takes no room over it.
+/// A ceiling with a fraction is right to one step of a double, and a use
+/// within the slack of a bound is at it. 70 percent of a load limit of 1.3
+/// is 0.91. Where the load limit counts each sent request as 0.91, the
+/// band's first request books on an idle load limit, at its ceiling, and
+/// the second does not. Where each counts as 0.92, none books: a part over
+/// its band's ceiling takes no room over it. 45 percent of a load limit of
+/// 0.7 reads a step under 0.315, and a request that counts as 0.315 books
+/// there all the same.
 #[test]
 fn a_whole_percent_of_a_ceiling_with_a_fraction_holds_what_fits_under_it() {
-    let entries = BandEntries::of([entry((-100, -11), 70)]);
-    // What one sent request counts as, and how many of two requests book.
-    for (weight, books) in [(0.9, 1), (0.92, 0)] {
+    // The load limit, the entry's percent, what one sent request counts
+    // as, and how many of two requests book.
+    let rows = [(1.3, 70, 0.91, 1), (1.3, 70, 0.92, 0), (0.7, 45, 0.315, 1)];
+    for (limit, percent, weight, books) in rows {
+        let entries = BandEntries::of([entry((-100, -11), percent)]);
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
         let hold = Hold {
             entries,
             ..COUNT_ONLY
         };
-        let rule = load_limit(&[(CostTerm::SentRequests, weight)], 1.3, Some(&tally));
+        let rule = load_limit(&[(CostTerm::SentRequests, weight)], limit, Some(&tally));
         let room = room_holding(hold, |_| vec![rule], 1);
         let start = Instant::now();
         room.staffed(&room.loads(&[(0, 0)], start), start);
@@ -336,6 +342,87 @@ fn a_whole_percent_of_a_ceiling_with_a_fraction_holds_what_fits_under_it() {
         let booked = (0..2).filter(|_| room.load_limits.book(part, FIRST));
         assert_eq!(booked.count(), books, "a request that counts as {weight}");
     }
+}
+
+/// A queue closes where the load stands at its ceiling as written: 60
+/// percent of a load limit of 0.31 reads a step over 0.186. Where the load
+/// limit counts each queued request as 0.186, one queued request stands
+/// at the ceiling of the entry's bands, within the slack of a bound, and
+/// the load limit is crossed for them. A band over the entry reads the
+/// load limit whole, and passes on.
+#[test]
+fn a_queue_closes_where_the_load_reaches_its_ceiling_as_written() {
+    let hold = Hold {
+        entries: BandEntries::of([entry((-100, -11), 60)]),
+        ..COUNT_ONLY
+    };
+    let rules = |_: &mut Admitted| vec![load_limit(&[(QUEUED, 0.186)], 0.31, None)];
+    let room = room_holding(hold, rules, 1);
+    let start = Instant::now();
+    // A band over the entry, and one of its own.
+    let each = || [-5, -100].map(|band| passes(&room.load_limits, band));
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    assert_eq!(each(), [true; 2], "nothing queued");
+    let at = start + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 1)], at), &room.clock, at);
+    assert_eq!(each(), [true, false], "0.186 queued under 0.186");
+}
+
+/// A use within one part in two to the 40th of a bound is at it, from
+/// either side: it fits, it reaches the bound, and it is not under it. A
+/// use one part in ten to the ninth off a bound is not at it. Three
+/// requests weighted 0.99 read a step under 2.97 and stand at that bound,
+/// and 24 fits the sum of ten bounds of 2.4, which reads a step under 24.
+/// At a bound of 0 the three are the plain compares.
+#[test]
+fn a_use_is_at_a_bound_within_the_slack_and_no_further() {
+    use crate::engine::framework::admission::{fits, reaches, under};
+    let bound = 2_000_000.0;
+    let near = bound * (1.0 - 1e-9);
+    assert!(fits(near, bound) && !reaches(near, bound) && under(near, bound));
+    let over = bound * (1.0 + 1e-9);
+    assert!(!fits(over, bound) && reaches(over, bound) && !under(over, bound));
+
+    let three = 0.99 + 0.99 + 0.99;
+    assert!(three < 2.97, "a step under: {three}");
+    assert!(fits(three, 2.97) && reaches(three, 2.97) && !under(three, 2.97));
+    let ten: f64 = (0..10).map(|_| 2.4).sum();
+    assert!(ten < 24.0, "a step under: {ten}");
+    assert!(fits(24.0, ten) && reaches(24.0, ten) && !under(24.0, ten));
+
+    assert!(fits(0.0, 0.0) && reaches(0.0, 0.0) && !under(0.0, 0.0));
+    assert!(!fits(f64::MIN_POSITIVE, 0.0), "over a bound of 0");
+}
+
+/// Each test of a bound answers as whole numbers do. A bound is the sum of
+/// one worker's limit of two decimal places over a count of workers, and a
+/// use is a count of requests times a weight of two places, so both are
+/// whole in hundredths: 28,800 pairs, 235 of them equal. The use stands
+/// one request under the bound's count, at it and one over it.
+#[test]
+fn every_test_of_a_bound_answers_as_whole_numbers_do() {
+    use crate::engine::framework::admission::{fits, reaches, under};
+    let (mut pairs, mut equal) = (0, 0);
+    for limit in 1..=400_u32 {
+        for workers in [1_u32, 2, 3, 7, 10, 64] {
+            let bound: f64 = (0..workers).map(|_| f64::from(limit) / 100.0).sum();
+            let whole = limit * workers;
+            for weight in [33_u32, 99, 100, 125] {
+                let at = whole / weight;
+                for requests in [at.saturating_sub(1), at, at + 1] {
+                    let used = f64::from(requests) * (f64::from(weight) / 100.0);
+                    let truth = requests * weight;
+                    pairs += 1;
+                    equal += u32::from(truth == whole);
+                    let read = (fits(used, bound), reaches(used, bound), under(used, bound));
+                    let wholes = (truth <= whole, truth >= whole, truth < whole);
+                    assert_eq!(read, wholes, "{truth} against {whole} hundredths");
+                }
+            }
+        }
+    }
+    assert_eq!((pairs, equal), (28_800, 235));
 }
 
 /// The highest entry may state a ceiling of its own too: its bands then
