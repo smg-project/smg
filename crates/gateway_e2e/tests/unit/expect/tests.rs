@@ -1,0 +1,218 @@
+use super::*;
+use crate::cell;
+
+/// An answer with a status, the worker that served it and how long it took.
+fn answer(status: u16, worker: Option<&str>, took_ms: u64) -> Answer {
+    Answer {
+        status,
+        worker: worker.map(str::to_string),
+        took_ms,
+        ..Answer::default()
+    }
+}
+
+/// What a run saw: twenty answers of `burst`, eighteen by `idle` with 200
+/// and two by `busy` with 429 and its envelope.
+fn seen() -> Seen {
+    let mut burst: Vec<Answer> = (0..18).map(|_| answer(200, Some("idle"), 12)).collect();
+    for _ in 0..2 {
+        let mut refused = answer(429, Some("busy"), 3);
+        refused.body = r#"{"error":{"code":"rate_limited","message":"slow down"}}"#.to_string();
+        refused
+            .headers
+            .insert("retry-after".to_string(), "7".to_string());
+        burst.push(refused);
+    }
+    Seen {
+        answers: BTreeMap::from([("burst".to_string(), burst)]),
+        received: BTreeMap::from([("idle".to_string(), 18), ("busy".to_string(), 2)]),
+        metrics: metrics::parse(
+            "smg_worker_requests_total{worker=\"http://w1\"} 18\nsmg_worker_requests_total{worker=\"http://w2\"} 2\n",
+        ),
+    }
+}
+
+/// The findings of `seen()` against the expected answers of a cell file's
+/// `expect` block.
+fn findings(expect: &str) -> Vec<String> {
+    let text = format!(
+        "
+shows: A cell.
+workers: [{{ name: idle }}, {{ name: busy }}]
+script: [{{ send: {{ as: burst, count: 20 }} }}, {{ send: {{ as: other }} }}]
+expect:
+{expect}"
+    );
+    let cell = cell::parse(&text).unwrap_or_else(|error| panic!("{error:#}"));
+    let fill = |text: &str| text.replace("${idle}", "http://w1");
+    check(&cell.expect, &seen(), &fill)
+}
+
+#[test]
+fn expectations_that_hold_give_no_finding() {
+    let held = findings(
+        "
+  - answers:
+      of: burst
+      status: { 200: 18, 429: { min: 1, max: 2 } }
+      worker: { idle: { min: 18 }, busy: 2 }
+      took_ms: { max: 100 }
+  - received: { idle: 18, busy: { max: 2 } }
+  - metric: { name: smg_worker_requests_total, labels: { worker: \"${idle}\" }, is: 18 }
+  - metric: { name: smg_worker_requests_total, min: 20, max: 20 }
+",
+    );
+    assert_eq!(held, Vec::<String>::new());
+}
+
+#[test]
+fn a_status_that_some_answers_do_not_carry_names_how_many_and_the_first() {
+    assert_eq!(
+        findings("  - answers: { of: burst, status: 200 }"),
+        [
+            "`burst`: 2 of 20 answers do not carry status 200; the first is answer 19: status 429 \
+          ({\"error\":{\"code\":\"rate_limited\",\"message\":\"slow down\"}})"
+        ]
+    );
+    assert_eq!(
+        findings("  - answers: { of: burst, status: { 200: 20 } }"),
+        [
+            "`burst`: 18 of 20 answers carry status 200, where the cell expects 20",
+            "`burst`: 2 of 20 answers carry status 429, which the cell expects of none; the first \
+             is answer 19: status 429 ({\"error\":{\"code\":\"rate_limited\",\"message\":\"slow down\"}})",
+        ]
+    );
+    assert_eq!(
+        findings("  - answers: { of: burst, status: { 200: 18, 429: 2, 503: { min: 1 } } }"),
+        ["`burst`: 0 of 20 answers carry status 503, where the cell expects 1 or more"]
+    );
+}
+
+#[test]
+fn a_code_and_a_header_are_held_against_every_answer() {
+    let code = findings("  - answers: { of: burst, code: rate_limited }");
+    assert_eq!(code.len(), 1);
+    assert!(
+        code[0].starts_with(
+            "`burst`: 18 of 20 answers do not carry the code `rate_limited`; the first is answer 1"
+        ),
+        "{code:?}"
+    );
+    for (rule, said) in [
+        ("{ present: true }", "it is present"),
+        ("\"7\"", "it is `7`"),
+        ("{ min: 1, max: 15 }", "it is at least 1, it is at most 15"),
+    ] {
+        let header = findings(&format!(
+            "  - answers: {{ of: burst, headers: {{ Retry-After: {rule} }} }}"
+        ));
+        assert_eq!(header.len(), 1, "{rule}");
+        assert!(
+            header[0].starts_with(&format!(
+                "`burst`: 18 of 20 answers break the rule of the header `retry-after`: {said}; \
+                 the first is answer 1"
+            )),
+            "{header:?}"
+        );
+    }
+    // Absent on the two answers that carry it; a range the value is outside of.
+    let absent =
+        findings("  - answers: { of: burst, headers: { retry-after: { present: false } } }");
+    assert!(
+        absent[0].starts_with("`burst`: 2 of 20 answers"),
+        "{absent:?}"
+    );
+    let outside = findings("  - answers: { of: burst, headers: { retry-after: { max: 5 } } }");
+    assert!(
+        outside[0].starts_with("`burst`: 20 of 20 answers"),
+        "{outside:?}"
+    );
+}
+
+#[test]
+fn a_header_rule_holds_of_a_value_or_of_none() {
+    let rule = |text: &str| -> HeaderRule { serde_yaml::from_str(text).unwrap() };
+    let seven = "7".to_string();
+    let word = "soon".to_string();
+    for (text, of_seven, of_word, of_none) in [
+        ("\"7\"", true, false, false),
+        ("{}", true, true, true),
+        ("{ present: true }", true, true, false),
+        ("{ present: false }", false, false, true),
+        ("{ min: 7 }", true, false, false),
+        ("{ max: 6.5 }", false, false, false),
+        ("{ present: true, min: 1, max: 15 }", true, false, false),
+    ] {
+        let rule = rule(text);
+        assert_eq!(header_holds(&rule, Some(&seven)), of_seven, "{text} of 7");
+        assert_eq!(
+            header_holds(&rule, Some(&word)),
+            of_word,
+            "{text} of a word"
+        );
+        assert_eq!(header_holds(&rule, None), of_none, "{text} of no header");
+    }
+}
+
+#[test]
+fn a_workers_share_of_the_answers_is_named_with_every_workers_share() {
+    assert_eq!(
+        findings("  - answers: { of: burst, worker: { idle: 20 } }"),
+        [
+            "`burst`: `idle` served 18 of the 20 answers, where the cell expects 20 \
+          (by worker: busy 2, idle 18)"
+        ]
+    );
+    assert_eq!(
+        findings("  - answers: { of: burst, one_worker: true }"),
+        ["`burst`: one worker was to serve every answer (by worker: busy 2, idle 18)"]
+    );
+    assert_eq!(
+        findings("  - answers: { of: burst, took_ms: { min: 5 } }"),
+        ["`burst`: 2 of 20 answers did not take 5 or more ms; the first is answer 19: status 429 \
+          ({\"error\":{\"code\":\"rate_limited\",\"message\":\"slow down\"}})"]
+    );
+}
+
+#[test]
+fn a_send_that_did_not_run_and_a_worker_with_no_count_are_findings() {
+    assert_eq!(
+        findings("  - answers: { of: other, status: 200 }"),
+        ["`other`: the send did not run"]
+    );
+    assert_eq!(
+        findings("  - received: { idle: 20, busy: { max: 2 } }"),
+        ["`idle` says it received 18 requests of the gateway, where the cell expects 20"]
+    );
+    let mut seen = seen();
+    seen.received.remove("busy");
+    let cell = cell::parse(
+        "
+shows: A cell.
+workers: [{ name: busy }]
+script: [{ send: { as: burst } }]
+expect: [{ received: { busy: 0 } }]
+",
+    )
+    .unwrap();
+    assert_eq!(
+        check(&cell.expect, &seen, &|text: &str| text.to_string()),
+        ["`busy` gave no count of its requests"]
+    );
+}
+
+#[test]
+fn a_metric_is_held_against_its_value_its_least_and_its_greatest() {
+    assert_eq!(
+        findings("  - metric: { name: smg_worker_requests_total, labels: { worker: \"${idle}\" }, is: 20 }"),
+        ["smg_worker_requests_total{worker=\"http://w1\"} reads 18, where the cell expects 20"]
+    );
+    assert_eq!(
+        findings("  - metric: { name: smg_worker_requests_total, min: 21, max: 19 }"),
+        ["smg_worker_requests_total{} reads 20, where the cell expects at least 21 and at most 19"]
+    );
+    assert_eq!(
+        findings("  - metric: { name: smg_gone_total, labels: { worker: \"${idle}\" }, min: 1 }"),
+        ["the metrics page has no sample of smg_gone_total{worker=\"http://w1\"}"]
+    );
+}

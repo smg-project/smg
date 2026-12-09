@@ -1,0 +1,370 @@
+//! The programs of one cell: its mock workers and the gateway in front of
+//! them.
+//!
+//! Each program is a process of its own on free loopback ports, with its
+//! output in a file of the cell's run folder. The workers start first, then
+//! the gateway with their addresses and the cell's spec. The bed is up once
+//! the gateway reads every worker as healthy, and every program ends when
+//! the bed is stopped or dropped.
+
+use std::{
+    fs::{self, File},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant},
+};
+
+use anyhow::{anyhow, bail, Context, Result};
+use reqwest::Client;
+use serde_json::Value;
+use tokio::{
+    process::{Child, Command},
+    time::sleep,
+};
+
+use crate::{
+    cell::{self, Loaded, SPEC_FILE},
+    http,
+};
+
+/// Every program listens on loopback alone.
+const HOST: &str = "127.0.0.1";
+/// How long a bed may take to come up.
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// The pause between two looks at a program that is coming up.
+const POLL: Duration = Duration::from_millis(50);
+/// How often a bed is started again where a program found its port taken:
+/// a port is free when the harness picks it, and another process can take
+/// it before the program binds it.
+const START_TRIES: u32 = 3;
+/// What a program's log says where its port was taken.
+const PORT_TAKEN: &str = "Address already in use";
+/// The async runtime threads of each program: a cell's traffic is small,
+/// and a runtime thread for every core of a large machine is not.
+const RUNTIME_THREADS: &str = "4";
+/// How often the gateway reads its workers' load reports, in milliseconds:
+/// a cell waits for a report to be read, so the read is frequent.
+const LOAD_READ_MS: &str = "100";
+/// The environment's proxy settings, which no program of a bed reads.
+const PROXIES: [&str; 6] = [
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+];
+
+/// The programs a cell runs.
+#[derive(Debug, Clone)]
+pub struct Programs {
+    /// The gateway.
+    pub gateway: PathBuf,
+    /// The mock worker.
+    pub mock_worker: PathBuf,
+}
+
+/// One mock worker of a bed that is up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worker {
+    /// The cell's name of the worker.
+    pub name: String,
+    /// The address the gateway knows the worker by.
+    pub url: String,
+    /// The mock worker's admin API: its scripts and its own counts.
+    admin: String,
+    /// The worker's name in its own process, which the admin API calls it by.
+    listener: String,
+}
+
+/// What a load report counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Load {
+    /// The requests that run.
+    pub running: u64,
+    /// The requests that wait in the worker's own queue.
+    pub waiting: u64,
+}
+
+/// One program of the bed.
+struct Program {
+    name: String,
+    log: PathBuf,
+    child: Child,
+}
+
+/// The programs of one cell, up.
+pub struct Bed {
+    /// The gateway's address.
+    pub gateway: String,
+    /// The address of the gateway's metrics page.
+    pub metrics: String,
+    /// The workers, in the cell's order.
+    pub workers: Vec<Worker>,
+    programs: Vec<Program>,
+}
+
+impl Bed {
+    /// Starts the cell's programs under `dir`, the cell's run folder, and
+    /// waits until the gateway reads every worker as healthy. A start that
+    /// fails leaves no program behind.
+    pub async fn start(
+        cell: &Loaded,
+        programs: &Programs,
+        dir: &Path,
+        client: &Client,
+    ) -> Result<Self> {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        fs::copy(cell.spec(), dir.join(SPEC_FILE))
+            .with_context(|| format!("copying the spec of {}", cell.name))?;
+        let mut tries = 1;
+        loop {
+            match Self::start_once(&cell.cell, programs, dir, client).await {
+                Ok(bed) => return Ok(bed),
+                Err(error) if tries < START_TRIES && format!("{error:#}").contains(PORT_TAKEN) => {
+                    tries += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// One start. A failure drops the bed, which ends what had started.
+    async fn start_once(
+        cell: &cell::Cell,
+        programs: &Programs,
+        dir: &Path,
+        client: &Client,
+    ) -> Result<Self> {
+        let mut ports = free_ports(2 * cell.workers.len() + 2)?.into_iter();
+        let mut port = || ports.next().ok_or_else(|| anyhow!("too few free ports"));
+        let (gateway_port, metrics_port) = (port()?, port()?);
+        let mut bed = Self {
+            gateway: format!("http://{HOST}:{gateway_port}"),
+            metrics: format!("http://{HOST}:{metrics_port}/metrics"),
+            workers: Vec::new(),
+            programs: Vec::new(),
+        };
+        for worker in &cell.workers {
+            let (worker_port, admin_port) = (port()?, port()?);
+            let mut command = Command::new(&programs.mock_worker);
+            command
+                .args(["--http-base-port", &worker_port.to_string()])
+                .args(["--http-count", "1"])
+                .args(["--admin-port", &admin_port.to_string()])
+                .args(&worker.args);
+            bed.spawn(format!("worker-{}", worker.name), command, dir)?;
+            bed.workers.push(Worker {
+                name: worker.name.clone(),
+                url: format!("http://{HOST}:{worker_port}"),
+                admin: format!("http://{HOST}:{admin_port}"),
+                listener: format!("http:{worker_port}"),
+            });
+        }
+        for worker in bed.workers.clone() {
+            // The admin API answers before the worker's own port does.
+            for url in [
+                format!("{}/admin/health", worker.admin),
+                format!("{}/health", worker.url),
+            ] {
+                bed.until_ready(client, &url, |_| true).await?;
+            }
+        }
+        let mut command = Command::new(&programs.gateway);
+        command
+            .arg("launch")
+            .args(["--host", HOST, "--port", &gateway_port.to_string()])
+            .args(["--prometheus-host", HOST])
+            .args(["--prometheus-port", &metrics_port.to_string()])
+            .args(["--grand-central", "on", "--policy-spec"])
+            .arg(dir.join(SPEC_FILE))
+            .args([
+                "--debug-headers",
+                "--load-monitor-interval-ms",
+                LOAD_READ_MS,
+            ])
+            .arg("--worker-urls")
+            .args(bed.workers.iter().map(|worker| worker.url.as_str()))
+            .args(&cell.gateway.args);
+        bed.spawn("gateway".to_string(), command, dir)?;
+        let expected = bed.workers.len();
+        let workers = format!("{}/workers", bed.gateway);
+        bed.until_ready(client, &workers, |list| healthy_workers(list) == expected)
+            .await?;
+        Ok(bed)
+    }
+
+    /// Starts one program with its output in `<name>.log` of the run folder.
+    fn spawn(&mut self, name: String, mut command: Command, dir: &Path) -> Result<()> {
+        let log = dir.join(format!("{name}.log"));
+        let out = File::create(&log).with_context(|| format!("creating {}", log.display()))?;
+        let err = out.try_clone()?;
+        for proxy in PROXIES {
+            command.env_remove(proxy);
+        }
+        let child = command
+            .env("TOKIO_WORKER_THREADS", RUNTIME_THREADS)
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("starting {name}: {:?}", command.as_std().get_program()))?;
+        self.programs.push(Program { name, log, child });
+        Ok(())
+    }
+
+    /// Waits until `url` answers and `ready` takes the answer. It fails
+    /// when a program has ended, or when the bed's time to come up ran out.
+    async fn until_ready(
+        &mut self,
+        client: &Client,
+        url: &str,
+        ready: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        let deadline = Instant::now() + START_TIMEOUT;
+        loop {
+            if let Ok(answer) = http::get_text(client, url).await {
+                if ready(&answer) {
+                    return Ok(());
+                }
+            }
+            self.all_alive()?;
+            if Instant::now() >= deadline {
+                let logs: Vec<String> = self.programs.iter().map(Program::tail).collect();
+                bail!(
+                    "{url} was not ready within {} s\n{}",
+                    START_TIMEOUT.as_secs(),
+                    logs.join("\n")
+                );
+            }
+            sleep(POLL).await;
+        }
+    }
+
+    /// Fails where a program of the bed has ended, with the end of its log.
+    pub fn all_alive(&mut self) -> Result<()> {
+        for program in &mut self.programs {
+            if let Some(status) = program.child.try_wait()? {
+                bail!("{} ended: {status}\n{}", program.name, program.tail());
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends every program, the gateway first, and waits for each to be gone.
+    pub async fn stop(mut self) {
+        for program in self.programs.iter_mut().rev() {
+            // A program that has ended already is no failure of the stop.
+            let _ = program.child.start_kill();
+        }
+        for program in &mut self.programs {
+            let _ = program.child.wait().await;
+        }
+    }
+
+    /// The worker of that name in the cell.
+    pub fn worker(&self, name: &str) -> Result<&Worker> {
+        self.workers
+            .iter()
+            .find(|worker| worker.name == name)
+            .ok_or_else(|| anyhow!("the bed has no worker `{name}`"))
+    }
+
+    /// The cell's name of the worker the gateway names in an answer's
+    /// routed-worker header.
+    pub fn name_of(&self, routed: &str) -> Option<&str> {
+        let routed = routed.trim_end_matches('/');
+        self.workers
+            .iter()
+            .find(|worker| worker.url == routed)
+            .map(|worker| worker.name.as_str())
+    }
+
+    /// What the gateway last read of a worker's load report, or `None`
+    /// where it has read none yet.
+    pub async fn load_read(&self, client: &Client, worker: &Worker) -> Result<Option<Load>> {
+        let list = http::get_json(client, &format!("{}/workers", self.gateway)).await?;
+        Ok(load_of(&list, &worker.url))
+    }
+
+    /// How many generation requests a worker says it received, whoever sent
+    /// them.
+    pub async fn received(&self, client: &Client, worker: &Worker) -> Result<u64> {
+        let url = format!("{}/admin/ops/all", worker.admin);
+        let ops = http::get_json(client, &url).await?;
+        let count = rows(&ops)
+            .find(|row| row["worker"] == worker.listener.as_str())
+            .and_then(|row| row["requests"].as_u64());
+        count.ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))
+    }
+}
+
+impl Program {
+    /// The end of the program's log, for a failure's text.
+    fn tail(&self) -> String {
+        const LINES: usize = 20;
+        const WIDTH: usize = 300;
+        let text = fs::read_to_string(&self.log).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let tail: Vec<String> = lines
+            .iter()
+            .skip(lines.len().saturating_sub(LINES))
+            .map(|line| line.chars().take(WIDTH).collect())
+            .collect();
+        format!(
+            "-- the end of {} --\n{}",
+            self.log.display(),
+            tail.join("\n")
+        )
+    }
+}
+
+/// `count` loopback ports that are free now, each a different one: every
+/// port is bound while the others are picked.
+fn free_ports(count: usize) -> Result<Vec<u16>> {
+    let listeners = (0..count)
+        .map(|_| TcpListener::bind((HOST, 0)))
+        .collect::<Result<Vec<_>, _>>()
+        .context("binding a free loopback port")?;
+    let mut ports = Vec::with_capacity(count);
+    for listener in &listeners {
+        ports.push(listener.local_addr()?.port());
+    }
+    Ok(ports)
+}
+
+/// The rows of a `{"workers": [...]}` answer, which the gateway's worker
+/// list and the mock worker's admin API both give.
+fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
+    answer["workers"].as_array().into_iter().flatten()
+}
+
+/// How many workers of the gateway's worker list are healthy.
+fn healthy_workers(list: &str) -> usize {
+    serde_json::from_str::<Value>(list).map_or(0, |list| {
+        rows(&list).filter(|row| row["is_healthy"] == true).count()
+    })
+}
+
+/// The load the gateway's worker list states for the worker at `url`: the
+/// sum over the ranks of its last report.
+fn load_of(list: &Value, url: &str) -> Option<Load> {
+    let row = rows(list).find(|row| row["url"] == url)?;
+    let ranks = row["engine_load"]["loads"].as_array()?;
+    let sum = |field: &str| {
+        ranks
+            .iter()
+            .filter_map(|rank| rank[field].as_u64())
+            .sum::<u64>()
+    };
+    Some(Load {
+        running: sum("num_running_reqs"),
+        waiting: sum("num_waiting_reqs"),
+    })
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/bed/tests.rs"]
+pub(crate) mod tests;

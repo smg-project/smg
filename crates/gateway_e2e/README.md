@@ -1,0 +1,187 @@
+# gateway-e2e
+
+End-to-end cells for the policy spec.
+
+A cell starts the real gateway binary in front of mock workers, sends it scripted traffic, and holds every answer against what the cell expects.
+A cell is data: no cell is code.
+It is a folder of two files:
+
+| File | What it holds |
+|---|---|
+| `spec.yaml` | One small policy spec: the smallest that shows the case. |
+| `cell.yaml` | The mock workers, the traffic script and the expected answers. |
+
+The cells stand under [`cells/`](cells), grouped by the part of the spec they show.
+
+The repository's `e2e_test/` suite is another thing: it checks the gateway's API answers against real engines.
+These cells check what a policy spec makes the gateway do: which worker serves a request, what is refused, what waits.
+
+## Run the cells
+
+Build the three programs, then run every cell:
+
+```sh
+cargo build -p smg --bin smg -p mock-worker --bin mock-worker -p gateway-e2e
+./target/debug/gateway-e2e run
+```
+
+```text
+1 cell, 8 at once; the run folder: /tmp/gateway-e2e-1765252800-4242
+ok   plans/single-least-load (1.3 s)
+1 cell: 1 passed, 0 failed
+```
+
+`gateway-e2e` finds `smg` and `mock-worker` beside itself.
+Name another binary with `--gateway-bin` or `--mock-worker-bin`.
+
+| Command | What it does |
+|---|---|
+| `gateway-e2e run` | Runs every cell. |
+| `gateway-e2e run plans/single-least-load` | Runs the cells named. |
+| `gateway-e2e run --jobs 2 --out e2e-out` | Runs two cells at once, and keeps the run folder at `e2e-out`. |
+| `gateway-e2e list` | Lists the cells, each with what it shows. |
+
+The exit code is 0 when every cell passed, 1 when a cell failed, and 2 when the run could not be made.
+
+Each cell gets a gateway and mock workers of its own, on free loopback ports.
+Its run folder holds each program's log, the spec the gateway ran, and `seen.json`: every answer the cell read.
+
+## A failed cell
+
+A cell that fails prints one line for each expectation that did not hold.
+This is a copy of the first cell that expects the wrong worker:
+
+```text
+FAIL plans/single-least-load (1.3 s)
+     - `burst`: `busy` served 0 of the 20 answers, where the cell expects 20 (by worker: idle 20)
+     - `busy` says it received 0 requests of the gateway, where the cell expects 20
+     - `idle` says it received 20 requests of the gateway, where the cell expects 0
+     its logs and what it saw: /tmp/gateway-e2e-1765252800-4242/plans/single-least-load
+1 cell: 0 passed, 1 failed
+```
+
+## Write a cell
+
+Make a folder under `cells/`, with a `spec.yaml` and a `cell.yaml`.
+This is the cell `plans/single-least-load`, shortened:
+
+```yaml
+shows: Under a least-load profile the gateway sends each request to the worker that reports the shorter queue.
+
+workers:
+  - name: idle
+  - name: busy
+    args: [--engine, realistic, --timing, linear, --max-running, "1", --decode-base-ms, "10000"]
+
+script:
+  - send: { as: backlog, to: busy, count: 6, prompt_tokens: 16000, open: true }
+  - until:
+      gateway_reads: { worker: busy, running: 1, waiting: 5 }
+  - send: { as: burst, count: 20 }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { idle: 20 }
+  - received: { idle: 20, busy: 0 }
+  - metric:
+      name: smg_worker_requests_total
+      labels: { worker: "${idle}" }
+      is: 20
+```
+
+A cell file that holds a word the format does not have, or a name that nothing defines, is refused before any program starts.
+
+### The top of the file
+
+| Word | What it is |
+|---|---|
+| `shows` | What the cell shows, in one sentence. |
+| `gateway.args` | Words added to the gateway's command line. |
+| `workers` | The mock workers, each a process of its own that speaks HTTP. |
+| `workers[].name` | The cell's own name of the worker: small letters, digits and dashes. |
+| `workers[].args` | Words added to that mock worker's command line: how the worker behaves. The mock worker's README lists them. |
+| `script` | The traffic, step by step. |
+| `expect` | The expected answers. |
+
+The harness starts the gateway with the cell's spec and the workers' addresses.
+It also asks the gateway to name the worker of each answer in a header, and to read the workers' load reports every 100 ms.
+
+### The steps of `script`
+
+Each step is a map of one key: `send`, `wait` or `until`.
+
+**`send`** sends requests.
+
+| Word | What it is | Unwritten |
+|---|---|---|
+| `as` | The name the expected answers call these requests by. | Required |
+| `to` | A worker's name: the requests go to that worker itself, past the gateway. | The gateway |
+| `count` | How many requests. | `1` |
+| `at_once` | `true`: the requests leave together. | Each leaves when the one before it was answered. |
+| `open` | `true`: the requests stay open, the script goes on at once, and no answer is read. | The script waits for every answer. |
+| `path` | The route. | `/v1/chat/completions` |
+| `headers` | Headers of each request. | None |
+| `prompt_tokens` | The prompt's size in tokens, for the chat the harness writes. | A prompt of one word |
+| `body` | The body of each request. | A short chat for the model `mock-model` |
+
+A send states `body` or `prompt_tokens`, not both.
+
+**`wait`** pauses the script: `wait: { ms: 200 }`.
+
+**`until`** pauses the script until the gateway has read a load report, and fails the cell when that does not come in time.
+
+| Word | What it is | Unwritten |
+|---|---|---|
+| `gateway_reads.worker` | The worker whose load report it is. | Required |
+| `gateway_reads.running` | The requests the report counts as running. | Not asked |
+| `gateway_reads.waiting` | The requests the report counts as waiting in the worker's own queue. | Not asked |
+| `within_ms` | How long the script waits. | `10000` |
+
+### The entries of `expect`
+
+Each entry is a map of one key: `answers`, `received` or `metric`.
+
+**`answers`** holds the answers to one send.
+
+| Word | What must hold |
+|---|---|
+| `of` | The send, by its `as` name. Required. |
+| `status` | One status for every answer, or a map of a status to a count: `{ 200: 5, 429: 3 }`. A status the map leaves out is carried by no answer. |
+| `code` | The code in the body of every answer: `error.code`. |
+| `headers` | A header of every answer: its value in quotes, or a map of `present`, `min` and `max`. |
+| `worker` | How many of the answers each worker served, by the worker's name. |
+| `one_worker` | `true`: one worker served every answer. |
+| `took_ms` | How long each answer took, in milliseconds. |
+
+The worker of an answer is the one the gateway names in the answer's `x-smg-routed-worker-id` header.
+
+**`received`** holds each worker's own count of the requests the gateway sent it: `received: { idle: 20, busy: 0 }`.
+The harness's own requests to a worker are left out of the count.
+
+**`metric`** holds one series of the gateway's metrics page, read when the script has ended.
+
+| Word | What it is |
+|---|---|
+| `name` | The series' name. |
+| `labels` | Labels a sample must carry. The samples that carry them all are added up. |
+| `is`, `min`, `max` | The value itself, the least value, the greatest value. One at least. |
+
+### Counts and placeholders
+
+A count is one number, or a map of `min` and `max`: `20`, `{ min: 18 }`, `{ min: 1, max: 3 }`.
+
+A text may hold a placeholder:
+
+| Placeholder | What fills it | Where |
+|---|---|---|
+| `${n}` | The request's number in its send, from 0. | A send's header values and the texts of its body |
+| `${<worker>}` | The address the gateway knows that worker by. | The same, and a metric's label values |
+
+## What is not here yet
+
+- A worker speaks HTTP. The gRPC wires follow.
+- A cell runs one gateway alone. Gateways under a controller follow.
+- A cell uses one plan: a request that one worker answers alone. Pairs follow.
+- No check yet holds the cells against the spec's schema, word by word.

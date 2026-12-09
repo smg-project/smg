@@ -1,0 +1,221 @@
+//! `gateway-e2e`: runs the end-to-end cells of the policy spec (see the
+//! crate's README and `lib.rs`).
+
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "a command-line tool reports on its standard streams"
+)]
+
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::{self, ExitCode},
+    thread,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use gateway_e2e::{
+    bed::Programs,
+    cell::{self, Loaded},
+    suite::{self, Outcome, Settings},
+};
+use tokio::runtime::Builder;
+
+/// The cells that stand in the crate's own folder.
+const CELLS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/cells");
+/// The exit code of a run in which a cell failed.
+const A_CELL_FAILED: u8 = 1;
+/// The exit code of a run that could not be made: no measurement of the
+/// cells.
+const NO_RUN: u8 = 2;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "gateway-e2e",
+    version,
+    about = "End-to-end cells of the policy spec: the real gateway in front of mock workers"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Run cells, each on a gateway and mock workers of its own
+    Run(RunCmd),
+    /// List the cells, each with what it shows
+    List(CellsArgs),
+}
+
+#[derive(Args, Debug)]
+struct CellsArgs {
+    /// The folder of the cells
+    #[arg(long, default_value = CELLS)]
+    cells: PathBuf,
+}
+
+#[derive(Args, Debug)]
+struct RunCmd {
+    #[command(flatten)]
+    cells: CellsArgs,
+
+    /// The gateway binary (default: `smg` beside this program)
+    #[arg(long)]
+    gateway_bin: Option<PathBuf>,
+
+    /// The mock worker binary (default: `mock-worker` beside this program)
+    #[arg(long)]
+    mock_worker_bin: Option<PathBuf>,
+
+    /// The run folder, for each cell's logs and what it saw (default: a new
+    /// folder under the system's temporary folder)
+    #[arg(long)]
+    out: Option<PathBuf>,
+
+    /// How many cells run at once (default: half the cores, 8 at the most)
+    #[arg(long)]
+    jobs: Option<usize>,
+
+    /// The cells to run, by name (default: every cell)
+    names: Vec<String>,
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("gateway-e2e: {error:#}");
+            ExitCode::from(NO_RUN)
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    match cli.command {
+        Cmd::List(args) => {
+            for cell in load(&args.cells, &[])? {
+                println!("{}: {}", cell.name, cell.cell.shows.trim());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Run(args) => run_cells(args),
+    }
+}
+
+/// The cells of `root`, read and checked: every cell, or the named ones.
+fn load(root: &Path, names: &[String]) -> Result<Vec<Loaded>> {
+    let dirs = cell::find(root)?;
+    let mut cells = Vec::with_capacity(dirs.len());
+    for dir in &dirs {
+        cells.push(cell::load(root, dir)?);
+    }
+    if cells.is_empty() {
+        bail!("no cell under {}", root.display());
+    }
+    if names.is_empty() {
+        return Ok(cells);
+    }
+    for name in names {
+        if !cells.iter().any(|cell| &cell.name == name) {
+            bail!("no cell is named `{name}` under {}", root.display());
+        }
+    }
+    cells.retain(|cell| names.contains(&cell.name));
+    Ok(cells)
+}
+
+fn run_cells(args: RunCmd) -> Result<ExitCode> {
+    let cells = load(&args.cells.cells, &args.names)?;
+    let programs = Programs {
+        gateway: program(args.gateway_bin, "smg")?,
+        mock_worker: program(args.mock_worker_bin, "mock-worker")?,
+    };
+    let out = match args.out {
+        Some(out) => out,
+        None => {
+            let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            env::temp_dir().join(format!("gateway-e2e-{seconds}-{}", process::id()))
+        }
+    };
+    let jobs = args.jobs.unwrap_or_else(|| {
+        let cores = thread::available_parallelism().map_or(1, usize::from);
+        (cores / 2).clamp(1, 8)
+    });
+    println!(
+        "{}, {jobs} at once; the run folder: {}",
+        counted(cells.len()),
+        out.display()
+    );
+    let settings = Settings {
+        programs,
+        out,
+        jobs,
+    };
+    let runtime = Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building the async runtime")?;
+    let outcomes = runtime.block_on(suite::run(cells, settings))?;
+    Ok(report(&outcomes))
+}
+
+/// A program's path: the one named, or the default beside this program.
+/// Either must be a file.
+fn program(named: Option<PathBuf>, default: &str) -> Result<PathBuf> {
+    let path = match named {
+        Some(path) => path,
+        None => env::current_exe()
+            .context("finding this program's own folder")?
+            .with_file_name(default),
+    };
+    if !path.is_file() {
+        bail!(
+            "no program at {} (build it, or name it with its flag)",
+            path.display()
+        );
+    }
+    Ok(path)
+}
+
+/// Prints one line a cell and each finding, then the count, and gives the
+/// run's exit code.
+fn report(outcomes: &[Outcome]) -> ExitCode {
+    for outcome in outcomes {
+        let word = if outcome.passed() { "ok  " } else { "FAIL" };
+        println!(
+            "{word} {} ({:.1} s)",
+            outcome.name,
+            outcome.took.as_secs_f64()
+        );
+        for finding in &outcome.findings {
+            println!("     - {finding}");
+        }
+        if !outcome.passed() {
+            println!("     its logs and what it saw: {}", outcome.dir.display());
+        }
+    }
+    let failed = outcomes.iter().filter(|outcome| !outcome.passed()).count();
+    println!(
+        "{}: {} passed, {failed} failed",
+        counted(outcomes.len()),
+        outcomes.len() - failed
+    );
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(A_CELL_FAILED)
+    }
+}
+
+/// A count of cells, in words.
+fn counted(cells: usize) -> String {
+    if cells == 1 {
+        "1 cell".to_string()
+    } else {
+        format!("{cells} cells")
+    }
+}

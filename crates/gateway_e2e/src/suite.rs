@@ -1,0 +1,132 @@
+//! Every cell of a run: each on a bed of its own, several at once, with one
+//! outcome a cell.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{anyhow, Context, Result};
+use reqwest::Client;
+use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
+
+use crate::{
+    bed::{Bed, Programs},
+    cell::Loaded,
+    expect, http,
+    script::{self, Seen},
+};
+
+/// How long one cell may take, from the start of its bed to its last check.
+const CELL_TIMEOUT: Duration = Duration::from_secs(120);
+/// The file of a cell's run folder that holds what the run saw.
+const SEEN_FILE: &str = "seen.json";
+
+/// What a run needs beside its cells.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// The programs every cell runs.
+    pub programs: Programs,
+    /// The run folder: each cell writes its programs' logs and what it saw
+    /// into a folder of its own name there.
+    pub out: PathBuf,
+    /// How many cells run at once.
+    pub jobs: usize,
+}
+
+/// How one cell ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    /// The cell's name.
+    pub name: String,
+    /// What did not hold. A cell with no finding passed.
+    pub findings: Vec<String>,
+    /// How long the cell took.
+    pub took: Duration,
+    /// The cell's run folder.
+    pub dir: PathBuf,
+}
+
+impl Outcome {
+    /// Whether the cell passed.
+    pub fn passed(&self) -> bool {
+        self.findings.is_empty()
+    }
+}
+
+/// Runs the cells, `settings.jobs` at once. The outcomes stand in the
+/// cells' order.
+pub async fn run(cells: Vec<Loaded>, settings: Settings) -> Result<Vec<Outcome>> {
+    let client = http::client()?;
+    let settings = Arc::new(settings);
+    let slots = Arc::new(Semaphore::new(settings.jobs.max(1)));
+    let mut running = JoinSet::new();
+    for (index, cell) in cells.into_iter().enumerate() {
+        let (client, settings, slots) = (client.clone(), settings.clone(), slots.clone());
+        running.spawn(async move {
+            // The semaphore is never closed, so a slot always comes.
+            let _slot = slots.acquire().await;
+            (index, one(&cell, &settings, &client).await)
+        });
+    }
+    let mut outcomes = Vec::new();
+    while let Some(joined) = running.join_next().await {
+        outcomes.push(joined.context("a cell's task ended on its own")?);
+    }
+    outcomes.sort_by_key(|(index, _)| *index);
+    Ok(outcomes.into_iter().map(|(_, outcome)| outcome).collect())
+}
+
+/// Runs one cell: its bed, its script, its checks. A cell that could not
+/// run to its end (a program that did not come up, a step that failed, the
+/// cell's time ran out) has that as its one finding.
+pub async fn one(cell: &Loaded, settings: &Settings, client: &Client) -> Outcome {
+    let start = Instant::now();
+    let dir = settings.out.join(&cell.name);
+    let findings = match timeout(CELL_TIMEOUT, findings(cell, settings, &dir, client)).await {
+        Ok(Ok(findings)) => findings,
+        Ok(Err(error)) => vec![format!("the cell did not run to its end: {error:#}")],
+        // The cell's programs end with the bed, which the timeout dropped.
+        Err(_) => vec![format!(
+            "the cell did not end within {} s",
+            CELL_TIMEOUT.as_secs()
+        )],
+    };
+    Outcome {
+        name: cell.name.clone(),
+        findings,
+        took: start.elapsed(),
+        dir,
+    }
+}
+
+/// The findings of one cell's run.
+async fn findings(
+    cell: &Loaded,
+    settings: &Settings,
+    dir: &Path,
+    client: &Client,
+) -> Result<Vec<String>> {
+    if dir.exists() {
+        fs::remove_dir_all(dir).with_context(|| format!("emptying {}", dir.display()))?;
+    }
+    let mut bed = Bed::start(cell, &settings.programs, dir, client).await?;
+    let seen = script::run(&cell.cell, &mut bed, client).await;
+    let findings = seen.and_then(|seen| {
+        write_seen(dir, &seen)?;
+        let fill = |text: &str| script::fill(text, None, &bed);
+        Ok(expect::check(&cell.cell.expect, &seen, &fill))
+    });
+    bed.stop().await;
+    findings
+}
+
+/// Writes what the run saw into the cell's run folder, for a reader of a
+/// failed cell.
+fn write_seen(dir: &Path, seen: &Seen) -> Result<()> {
+    let file = dir.join(SEEN_FILE);
+    let text = serde_json::to_string_pretty(seen).map_err(|error| anyhow!(error))?;
+    fs::write(&file, text).with_context(|| format!("writing {}", file.display()))
+}

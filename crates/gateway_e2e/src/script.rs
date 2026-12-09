@@ -1,0 +1,321 @@
+//! The traffic script of a cell, run step by step against its bed, and what
+//! the run saw: every answer, each worker's own count of the requests the
+//! gateway sent it, and the gateway's metrics page once the script has ended.
+
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+use anyhow::{bail, Context, Result};
+use reqwest::{Client, RequestBuilder};
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::{task::JoinSet, time::sleep};
+
+use crate::{
+    bed::{Bed, Load},
+    cell::{Cell, LoadRead, Send, Step, Until, REQUEST_NUMBER},
+    http,
+    metrics::{self, Sample},
+};
+
+/// The route of a send that names none.
+const CHAT: &str = "/v1/chat/completions";
+/// The model every mock worker serves.
+const MODEL: &str = "mock-model";
+/// The header in which the gateway names the worker it sent a request to.
+const ROUTED_WORKER: &str = "x-smg-routed-worker-id";
+/// One token of a prompt the harness writes: a mock HTTP worker counts one
+/// token for each word, and the word with its space is four bytes.
+const PROMPT_TOKEN: &str = "tok ";
+/// How long an answer may take. A request with no answer by then is one
+/// the cell did not expect to wait.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+/// The pause between two looks at a condition the script waits for.
+const POLL: Duration = Duration::from_millis(50);
+
+/// One answer to a request of the harness.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Answer {
+    /// The status, or 0 where no answer came: `body` then says why.
+    pub status: u16,
+    /// The headers, by their names in small letters.
+    pub headers: BTreeMap<String, String>,
+    /// The body.
+    pub body: String,
+    /// The cell's name of the worker that served the request: the worker
+    /// the gateway names in the answer, or the worker a send went to itself.
+    pub worker: Option<String>,
+    /// From the request's start to the end of the answer's body.
+    pub took_ms: u64,
+}
+
+impl Answer {
+    /// The answer of a request that got none.
+    fn none(why: String) -> Self {
+        Self {
+            body: why,
+            ..Self::default()
+        }
+    }
+
+    /// The code in the body: `error.code` of an error's envelope.
+    pub fn code(&self) -> Option<String> {
+        let body: Value = serde_json::from_str(&self.body).ok()?;
+        body["error"]["code"].as_str().map(str::to_string)
+    }
+
+    /// The answer in a few words, for a finding.
+    pub fn in_short(&self) -> String {
+        const WIDTH: usize = 160;
+        let body: String = self.body.chars().take(WIDTH).collect();
+        if self.status == 0 {
+            format!("no answer ({body})")
+        } else {
+            format!("status {} ({body})", self.status)
+        }
+    }
+}
+
+/// What a cell's run saw.
+#[derive(Debug, Default, Serialize)]
+pub struct Seen {
+    /// The answers to each send whose answers are read, by the send's name,
+    /// in the order of its requests.
+    pub answers: BTreeMap<String, Vec<Answer>>,
+    /// How many requests of the gateway each worker says it received, by
+    /// the worker's name. The harness's own requests to a worker are left
+    /// out.
+    pub received: BTreeMap<String, u64>,
+    /// The gateway's metrics page once the script has ended.
+    #[serde(skip)]
+    pub metrics: Vec<Sample>,
+}
+
+/// Runs the cell's script against its bed.
+pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
+    // The requests that stay open, and how many requests of its own the
+    // harness sent each worker.
+    let mut open = JoinSet::new();
+    let mut own: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut seen = Seen::default();
+    for (index, step) in cell.script.iter().enumerate() {
+        let at = || format!("step {} of the script", index + 1);
+        match step {
+            Step::Send(send) => {
+                let requests = requests(send, bed, client).with_context(at)?;
+                if let Some(worker) = &send.to {
+                    *own.entry(worker.as_str()).or_default() += u64::from(send.count);
+                }
+                if send.open {
+                    for request in requests {
+                        // No answer of an open request is read: it ends
+                        // with the cell.
+                        open.spawn(async move { drop(request.send().await) });
+                    }
+                } else {
+                    let mut answers = if send.at_once {
+                        together(requests).await
+                    } else {
+                        in_turn(requests).await
+                    };
+                    for answer in &mut answers {
+                        answer.worker = served_by(answer, send, bed);
+                    }
+                    seen.answers.insert(send.name.clone(), answers);
+                }
+            }
+            Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
+            Step::Until(until) => until_reads(until, bed, client).await.with_context(at)?,
+        }
+        bed.all_alive().with_context(at)?;
+    }
+    for worker in &bed.workers {
+        let all = bed.received(client, worker).await?;
+        let own = own.get(worker.name.as_str()).copied().unwrap_or(0);
+        seen.received
+            .insert(worker.name.clone(), all.saturating_sub(own));
+    }
+    seen.metrics = metrics::parse(&http::get_text(client, &bed.metrics).await?);
+    open.shutdown().await;
+    Ok(seen)
+}
+
+/// The requests of one send, ready to leave.
+fn requests(send: &Send, bed: &Bed, client: &Client) -> Result<Vec<RequestBuilder>> {
+    let target = match &send.to {
+        Some(worker) => bed.worker(worker)?.url.as_str(),
+        None => bed.gateway.as_str(),
+    };
+    let url = format!("{target}{}", send.path.as_deref().unwrap_or(CHAT));
+    let requests = (0..send.count)
+        .map(|number| {
+            let body = match &send.body {
+                Some(body) => filled(body, number, bed),
+                None => chat(send.prompt_tokens),
+            };
+            send.headers.iter().fold(
+                http::with_json(client.post(&url), &body),
+                |request, (name, value)| request.header(name, fill(value, Some(number), bed)),
+            )
+        })
+        .collect();
+    Ok(requests)
+}
+
+/// The chat the harness writes for a send that states no body: a prompt of
+/// `prompt_tokens` tokens, or of one word, and a short answer asked.
+fn chat(prompt_tokens: Option<u32>) -> Value {
+    let prompt = match prompt_tokens {
+        Some(tokens) => PROMPT_TOKEN.repeat(tokens as usize),
+        None => "hello".to_string(),
+    };
+    json!({
+        "model": MODEL,
+        "max_tokens": 4,
+        "messages": [{ "role": "user", "content": prompt }],
+    })
+}
+
+/// `text` with its placeholders filled: `${n}` with the request's number,
+/// where the text is a request's own, and `${<worker>}` with the address
+/// the gateway knows that worker by. A placeholder that names neither stays
+/// as written.
+pub fn fill(text: &str, number: Option<u32>, bed: &Bed) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("${") {
+        let Some((name, behind)) = after.split_once('}') else {
+            break;
+        };
+        out.push_str(before);
+        match (number, bed.worker(name)) {
+            (Some(number), _) if name == REQUEST_NUMBER => out.push_str(&number.to_string()),
+            (_, Ok(worker)) => out.push_str(&worker.url),
+            (_, Err(_)) => out.push_str(&format!("${{{name}}}")),
+        }
+        rest = behind;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A body with the placeholders of its texts filled.
+fn filled(body: &Value, number: u32, bed: &Bed) -> Value {
+    match body {
+        Value::String(text) => Value::String(fill(text, Some(number), bed)),
+        Value::Array(items) => items.iter().map(|item| filled(item, number, bed)).collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(key, item)| (key.clone(), filled(item, number, bed)))
+            .collect(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => body.clone(),
+    }
+}
+
+/// Sends the requests one after another, each when the one before it was
+/// answered.
+async fn in_turn(requests: Vec<RequestBuilder>) -> Vec<Answer> {
+    let mut answers = Vec::with_capacity(requests.len());
+    for request in requests {
+        answers.push(answer(request).await);
+    }
+    answers
+}
+
+/// Sends the requests together. The answers stand in the requests' order.
+async fn together(requests: Vec<RequestBuilder>) -> Vec<Answer> {
+    let mut answers = vec![Answer::none("the request was not sent".to_string()); requests.len()];
+    let mut sent = JoinSet::new();
+    for (index, request) in requests.into_iter().enumerate() {
+        sent.spawn(async move { (index, answer(request).await) });
+    }
+    while let Some(joined) = sent.join_next().await {
+        if let Ok((index, answer)) = joined {
+            if let Some(slot) = answers.get_mut(index) {
+                *slot = answer;
+            }
+        }
+    }
+    answers
+}
+
+/// Sends one request and reads its answer to the end.
+async fn answer(request: RequestBuilder) -> Answer {
+    let start = Instant::now();
+    let read = async {
+        let response = request.timeout(ANSWER_TIMEOUT).send().await?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+                (name.as_str().to_string(), value)
+            })
+            .collect();
+        let body = response.text().await?;
+        Ok::<_, reqwest::Error>((status, headers, body))
+    };
+    let mut answer = match read.await {
+        Ok((status, headers, body)) => Answer {
+            status,
+            headers,
+            body,
+            ..Answer::default()
+        },
+        Err(error) => Answer::none(format!("{:#}", anyhow::Error::from(error))),
+    };
+    answer.took_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    answer
+}
+
+/// The cell's name of the worker that served an answer.
+fn served_by(answer: &Answer, send: &Send, bed: &Bed) -> Option<String> {
+    match &send.to {
+        Some(worker) => Some(worker.clone()),
+        None => answer
+            .headers
+            .get(ROUTED_WORKER)
+            .and_then(|routed| bed.name_of(routed))
+            .map(str::to_string),
+    }
+}
+
+/// Waits until the gateway's last read of a worker's load report is the
+/// one the step names.
+async fn until_reads(until: &Until, bed: &mut Bed, client: &Client) -> Result<()> {
+    let want = &until.gateway_reads;
+    let worker = bed.worker(&want.worker)?.clone();
+    let deadline = Instant::now() + Duration::from_millis(until.within_ms);
+    loop {
+        let read = bed.load_read(client, &worker).await?;
+        if read.is_some_and(|load| holds(want, load)) {
+            return Ok(());
+        }
+        bed.all_alive()?;
+        if Instant::now() >= deadline {
+            let last = read.map_or_else(
+                || "no report".to_string(),
+                |load| format!("{} running and {} waiting", load.running, load.waiting),
+            );
+            bail!(
+                "within {} ms the gateway did not read the report the step names of `{}`: it last read {last}",
+                until.within_ms,
+                want.worker
+            );
+        }
+        sleep(POLL).await;
+    }
+}
+
+/// Whether a load is the one a step waits for.
+fn holds(want: &LoadRead, load: Load) -> bool {
+    want.running.is_none_or(|bound| bound.holds(load.running))
+        && want.waiting.is_none_or(|bound| bound.holds(load.waiting))
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/script/tests.rs"]
+mod tests;

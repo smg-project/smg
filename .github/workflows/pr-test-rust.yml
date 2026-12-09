@@ -1086,6 +1086,7 @@ jobs:
               # that crate's benches, which its test reads from their folder.
               - 'crates/grand_central_perf/**'
               - 'crates/grand_central/benches/**'
+              - 'crates/gateway_e2e/**'
               - 'crates/protocols/**'
               - 'crates/worker/**'
               - 'crates/workflow/**'
@@ -1413,6 +1414,7 @@ jobs:
               ("crates/mock_worker/**",                          NONE),
               ("crates/gateway_perf/**",                         NONE),
               ("crates/grand_central_perf/**",                   NONE),
+              ("crates/gateway_e2e/**",                          NONE),
               # the Gateway API crate: the gateway does not link it yet
               ("crates/gateway_api/**",                          NONE),
               # the Grand Central crate: the gateway links it, and its engine decides

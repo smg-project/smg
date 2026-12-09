@@ -1,0 +1,625 @@
+//! A cell as data: the words of `cell.yaml`.
+//!
+//! A cell's folder holds two files. `spec.yaml` is the policy spec the gateway
+//! runs. `cell.yaml` names the mock workers, the traffic script and the
+//! expected answers. This module reads `cell.yaml` and checks it against
+//! itself, so that a misspelt word or a name that nothing defines is refused
+//! before any program starts.
+//!
+//! A step of the script and an entry of the expected answers are each a map
+//! of one key, the kind, to that kind's own words:
+//!
+//! ```yaml
+//! script:
+//!   - send: { as: backlog, to: busy, count: 4, open: true }
+//!   - send: { as: burst, count: 20 }
+//! expect:
+//!   - answers: { of: burst, status: 200 }
+//! ```
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt, fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{bail, ensure, Context, Result};
+use serde::Deserialize;
+use serde_json::Value;
+
+/// The file of a cell's workers, script and expected answers.
+pub const CELL_FILE: &str = "cell.yaml";
+/// The file of a cell's policy spec.
+pub const SPEC_FILE: &str = "spec.yaml";
+/// The placeholder that stands for a request's number in its send, from 0.
+pub const REQUEST_NUMBER: &str = "n";
+
+/// One cell, as its file states it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cell {
+    /// What the cell shows, in one sentence.
+    pub shows: String,
+    /// The gateway's own settings.
+    #[serde(default)]
+    pub gateway: Gateway,
+    /// The mock workers the gateway is started with, in order.
+    pub workers: Vec<Worker>,
+    /// The traffic, step by step.
+    pub script: Vec<Step>,
+    /// The expected answers.
+    pub expect: Vec<Expectation>,
+}
+
+/// The gateway's own settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gateway {
+    /// Words added to the gateway's command line, behind the harness's own.
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+/// One mock worker: a process of its own that speaks HTTP to the gateway.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Worker {
+    /// The cell's own name of the worker: small letters, digits and dashes.
+    pub name: String,
+    /// Words added to the mock worker's command line, behind the harness's
+    /// own: how this worker behaves.
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+/// One step of the traffic script.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(try_from = "StepFile")]
+pub enum Step {
+    Send(Send),
+    Wait(Wait),
+    Until(Until),
+}
+
+/// A step as the file writes it: a map of exactly one of the kinds.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StepFile {
+    send: Option<Send>,
+    wait: Option<Wait>,
+    until: Option<Until>,
+}
+
+impl TryFrom<StepFile> for Step {
+    type Error = String;
+
+    fn try_from(file: StepFile) -> Result<Self, String> {
+        let StepFile { send, wait, until } = file;
+        let kinds = [
+            send.map(Step::Send),
+            wait.map(Step::Wait),
+            until.map(Step::Until),
+        ];
+        only_one(kinds, "a step is one of `send`, `wait` and `until`")
+    }
+}
+
+/// The one kind a map of kinds holds, or `refusal` where it holds none or
+/// several.
+fn only_one<T, const N: usize>(kinds: [Option<T>; N], refusal: &str) -> Result<T, String> {
+    let mut written = kinds.into_iter().flatten();
+    match (written.next(), written.next()) {
+        (Some(kind), None) => Ok(kind),
+        _ => Err(refusal.to_string()),
+    }
+}
+
+/// Requests of the harness.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Send {
+    /// The name the expected answers call these requests by.
+    #[serde(rename = "as")]
+    pub name: String,
+    /// Where the requests go: unwritten, to the gateway. A worker's name
+    /// sends them to that worker itself, past the gateway.
+    pub to: Option<String>,
+    /// How many requests.
+    #[serde(default = "one")]
+    pub count: u32,
+    /// Whether the requests leave together. Unwritten, each leaves when the
+    /// one before it was answered.
+    #[serde(default)]
+    pub at_once: bool,
+    /// Whether the requests stay open: the script goes on at once, and no
+    /// answer of them is read. They end with the cell.
+    #[serde(default)]
+    pub open: bool,
+    /// The route. Unwritten, the chat route.
+    pub path: Option<String>,
+    /// Headers of each request. A value may hold a placeholder.
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// The size of the prompt, in tokens, of the chat the harness writes
+    /// where the send states no `body`.
+    pub prompt_tokens: Option<u32>,
+    /// The body of each request. Unwritten, a short chat. A text of it may
+    /// hold a placeholder.
+    pub body: Option<Value>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+/// A pause of the script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wait {
+    /// How long, in milliseconds.
+    pub ms: u64,
+}
+
+/// A pause of the script that ends when a condition holds, and fails the
+/// cell when it does not hold in time.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Until {
+    /// What the gateway last read of a worker's load report.
+    pub gateway_reads: LoadRead,
+    /// How long the script waits for it, in milliseconds.
+    #[serde(default = "ten_seconds")]
+    pub within_ms: u64,
+}
+
+fn ten_seconds() -> u64 {
+    10_000
+}
+
+/// What the gateway last read of a worker's load report.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadRead {
+    /// The worker whose report it is.
+    pub worker: String,
+    /// The requests the report counts as running.
+    pub running: Option<Bound>,
+    /// The requests the report counts as waiting in the worker's own queue.
+    pub waiting: Option<Bound>,
+}
+
+/// One entry of the expected answers.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(try_from = "ExpectationFile")]
+pub enum Expectation {
+    Answers(Answers),
+    Received(BTreeMap<String, Bound>),
+    Metric(Metric),
+}
+
+/// An expectation as the file writes it: a map of exactly one of the kinds.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectationFile {
+    answers: Option<Answers>,
+    received: Option<BTreeMap<String, Bound>>,
+    metric: Option<Metric>,
+}
+
+impl TryFrom<ExpectationFile> for Expectation {
+    type Error = String;
+
+    fn try_from(file: ExpectationFile) -> Result<Self, String> {
+        let ExpectationFile {
+            answers,
+            received,
+            metric,
+        } = file;
+        let kinds = [
+            answers.map(Expectation::Answers),
+            received.map(Expectation::Received),
+            metric.map(Expectation::Metric),
+        ];
+        only_one(
+            kinds,
+            "an expectation is one of `answers`, `received` and `metric`",
+        )
+    }
+}
+
+/// What the answers to one send must be.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Answers {
+    /// The send whose answers these are, by its `as` name.
+    pub of: String,
+    /// The status: one number for every answer, or a map of a status to how
+    /// many answers carry it.
+    pub status: Option<Statuses>,
+    /// The code in the body of every answer.
+    pub code: Option<String>,
+    /// Headers of every answer, by name.
+    #[serde(default)]
+    pub headers: BTreeMap<String, HeaderRule>,
+    /// How many of the answers each worker served, by the worker's name.
+    #[serde(default)]
+    pub worker: BTreeMap<String, Bound>,
+    /// Whether one worker served every answer.
+    #[serde(default)]
+    pub one_worker: bool,
+    /// How long each answer took, in milliseconds.
+    pub took_ms: Option<Bound>,
+}
+
+impl Answers {
+    /// Whether the entry states no expectation at all.
+    fn says_nothing(&self) -> bool {
+        self.status.is_none()
+            && self.code.is_none()
+            && self.headers.is_empty()
+            && self.worker.is_empty()
+            && !self.one_worker
+            && self.took_ms.is_none()
+    }
+}
+
+/// What a series of the gateway's metrics page must read when the script
+/// has ended: the sum of the samples that carry every label named.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Metric {
+    /// The series' name.
+    pub name: String,
+    /// Labels a sample must carry. A value may hold a placeholder.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// The value itself.
+    pub is: Option<f64>,
+    /// The least value.
+    pub min: Option<f64>,
+    /// The greatest value.
+    pub max: Option<f64>,
+}
+
+/// A count: one number, or a range of `min` and `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(from = "BoundFile")]
+pub struct Bound {
+    pub min: Option<u64>,
+    pub max: Option<u64>,
+}
+
+impl Bound {
+    /// Exactly `count`.
+    pub fn exactly(count: u64) -> Self {
+        Self {
+            min: Some(count),
+            max: Some(count),
+        }
+    }
+
+    /// Whether `count` is inside the bound.
+    pub fn holds(&self, count: u64) -> bool {
+        self.min.is_none_or(|min| count >= min) && self.max.is_none_or(|max| count <= max)
+    }
+}
+
+impl fmt::Display for Bound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.min, self.max) {
+            (Some(min), Some(max)) if min == max => write!(f, "{min}"),
+            (Some(min), Some(max)) => write!(f, "{min} to {max}"),
+            (Some(min), None) => write!(f, "{min} or more"),
+            (None, Some(max)) => write!(f, "{max} or fewer"),
+            (None, None) => write!(f, "any number"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "a count, or a map of `min` and `max`")]
+enum BoundFile {
+    Exactly(u64),
+    Between(MinMax),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MinMax {
+    min: Option<u64>,
+    max: Option<u64>,
+}
+
+impl From<BoundFile> for Bound {
+    fn from(file: BoundFile) -> Self {
+        match file {
+            BoundFile::Exactly(count) => Self::exactly(count),
+            BoundFile::Between(MinMax { min, max }) => Self { min, max },
+        }
+    }
+}
+
+/// The statuses of a send's answers.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "one status for every answer, or a map of a status to a count"
+)]
+pub enum Statuses {
+    /// Every answer carries this status.
+    Every(u16),
+    /// How many answers carry each status. A status the map leaves out is
+    /// carried by none.
+    Counted(BTreeMap<u16, Bound>),
+}
+
+/// What one header of an answer must be.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a header's value in quotes, or a map of `present`, `min` and `max`"
+)]
+pub enum HeaderRule {
+    /// The header's value, as text.
+    Is(String),
+    /// A looser rule.
+    Loose(LooseHeader),
+}
+
+/// A header that must be present or absent, or whose value is a number
+/// inside a range.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LooseHeader {
+    /// Whether the answer carries the header at all.
+    pub present: Option<bool>,
+    /// The least value, read as a number.
+    pub min: Option<f64>,
+    /// The greatest value, read as a number.
+    pub max: Option<f64>,
+}
+
+/// A cell read from its folder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Loaded {
+    /// The cell's name: its folder's path under the cells folder.
+    pub name: String,
+    /// The folder.
+    pub dir: PathBuf,
+    /// The cell file's words.
+    pub cell: Cell,
+}
+
+impl Loaded {
+    /// The cell's policy spec.
+    pub fn spec(&self) -> PathBuf {
+        self.dir.join(SPEC_FILE)
+    }
+}
+
+/// Reads the cell of `dir`, a folder under `root`, and checks it.
+pub fn load(root: &Path, dir: &Path) -> Result<Loaded> {
+    let name = dir
+        .strip_prefix(root)
+        .unwrap_or(dir)
+        .to_string_lossy()
+        .into_owned();
+    let file = dir.join(CELL_FILE);
+    let text = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+    let cell = parse(&text).with_context(|| format!("the cell file {}", file.display()))?;
+    let loaded = Loaded {
+        name,
+        dir: dir.to_path_buf(),
+        cell,
+    };
+    ensure!(
+        loaded.spec().is_file(),
+        "the cell {} has no {SPEC_FILE}",
+        loaded.name
+    );
+    Ok(loaded)
+}
+
+/// Reads a cell file's text and checks it.
+pub fn parse(text: &str) -> Result<Cell> {
+    let cell: Cell = serde_yaml::from_str(text)?;
+    cell.check()?;
+    Ok(cell)
+}
+
+/// Every cell folder under `root`, in name order: a folder that holds a cell
+/// file, at any depth. A cell folder holds no cell folder.
+pub fn find(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let mut open = vec![root.to_path_buf()];
+    while let Some(dir) = open.pop() {
+        if dir.join(CELL_FILE).is_file() {
+            found.push(dir);
+            continue;
+        }
+        let entries = fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?;
+        for entry in entries {
+            let path = entry?.path();
+            if path.is_dir() {
+                open.push(path);
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The names a text's placeholders hold: each `${name}` of it, in order.
+pub fn placeholders(text: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once("${") {
+        let Some((name, behind)) = after.split_once('}') else {
+            break;
+        };
+        names.push(name);
+        rest = behind;
+    }
+    names
+}
+
+impl Cell {
+    /// The cell held against itself: every name it uses is one it defines.
+    pub fn check(&self) -> Result<()> {
+        ensure!(!self.shows.trim().is_empty(), "`shows` says nothing");
+        ensure!(!self.workers.is_empty(), "`workers` names no worker");
+        let mut workers = BTreeSet::new();
+        for worker in &self.workers {
+            let name = worker.name.as_str();
+            ensure!(
+                is_plain_name(name),
+                "the worker name `{name}` is not small letters, digits and dashes"
+            );
+            ensure!(
+                name != REQUEST_NUMBER,
+                "the worker name `{REQUEST_NUMBER}` is the placeholder of a request's number"
+            );
+            ensure!(workers.insert(name), "two workers are named `{name}`");
+        }
+        let known = |worker: &str| -> Result<()> {
+            ensure!(workers.contains(worker), "no worker is named `{worker}`");
+            Ok(())
+        };
+        // A placeholder names a worker, or a request's number where the text
+        // is a request's own.
+        let filled = |text: &str, of_a_request: bool| -> Result<()> {
+            for name in placeholders(text) {
+                if !(of_a_request && name == REQUEST_NUMBER) {
+                    known(name).with_context(|| format!("the placeholder `${{{name}}}`"))?;
+                }
+            }
+            Ok(())
+        };
+        // The sends whose answers are read, and the ones that stay open.
+        let mut read = BTreeSet::new();
+        let mut open = BTreeSet::new();
+        for (index, step) in self.script.iter().enumerate() {
+            let at = || format!("step {} of the script", index + 1);
+            match step {
+                Step::Send(send) => {
+                    send.check(&known, &filled).with_context(at)?;
+                    let name = send.name.as_str();
+                    ensure!(
+                        !read.contains(name) && !open.contains(name),
+                        "{}: two sends are named `{name}`",
+                        at()
+                    );
+                    if send.open {
+                        open.insert(name);
+                    } else {
+                        read.insert(name);
+                    }
+                }
+                Step::Until(until) => until.gateway_reads.check(&known).with_context(at)?,
+                Step::Wait(_) => {}
+            }
+        }
+        ensure!(!self.expect.is_empty(), "`expect` expects nothing");
+        for (index, expectation) in self.expect.iter().enumerate() {
+            let at = || format!("entry {} of the expected answers", index + 1);
+            match expectation {
+                Expectation::Answers(answers) => {
+                    let of = answers.of.as_str();
+                    ensure!(
+                        !open.contains(of),
+                        "{}: the send `{of}` stays open, and no answer of it is read",
+                        at()
+                    );
+                    ensure!(read.contains(of), "{}: no send is named `{of}`", at());
+                    for worker in answers.worker.keys() {
+                        known(worker).with_context(at)?;
+                    }
+                    if answers.says_nothing() {
+                        bail!("{}: it expects nothing of the answers", at());
+                    }
+                }
+                Expectation::Received(counts) => {
+                    ensure!(!counts.is_empty(), "{}: it names no worker", at());
+                    for worker in counts.keys() {
+                        known(worker).with_context(at)?;
+                    }
+                }
+                Expectation::Metric(metric) => {
+                    ensure!(
+                        metric.is.is_some() || metric.min.is_some() || metric.max.is_some(),
+                        "{}: the metric `{}` has none of `is`, `min` and `max`",
+                        at(),
+                        metric.name
+                    );
+                    for value in metric.labels.values() {
+                        filled(value, false).with_context(at)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Send {
+    /// The send held against the cell's names.
+    fn check(
+        &self,
+        known: &impl Fn(&str) -> Result<()>,
+        filled: &impl Fn(&str, bool) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(self.count >= 1, "a send of no request");
+        if let Some(worker) = &self.to {
+            known(worker)?;
+        }
+        ensure!(
+            self.body.is_none() || self.prompt_tokens.is_none(),
+            "a send states `body` or `prompt_tokens`, not both"
+        );
+        ensure!(
+            self.prompt_tokens != Some(0),
+            "a prompt of no token is no prompt"
+        );
+        for value in self.headers.values() {
+            filled(value, true)?;
+        }
+        if let Some(body) = &self.body {
+            each_text(body, &mut |text| filled(text, true))?;
+        }
+        Ok(())
+    }
+}
+
+impl LoadRead {
+    /// The condition held against the cell's names.
+    fn check(&self, known: &impl Fn(&str) -> Result<()>) -> Result<()> {
+        known(&self.worker)?;
+        ensure!(
+            self.running.is_some() || self.waiting.is_some(),
+            "`gateway_reads` has neither `running` nor `waiting`"
+        );
+        Ok(())
+    }
+}
+
+/// Calls `read` with every text of a JSON value, at any depth.
+pub fn each_text(value: &Value, read: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
+    match value {
+        Value::String(text) => read(text),
+        Value::Array(items) => items.iter().try_for_each(|item| each_text(item, read)),
+        Value::Object(fields) => fields.values().try_for_each(|item| each_text(item, read)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+    }
+}
+
+/// Small letters, digits and dashes, and at least one of them.
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/cell/tests.rs"]
+mod tests;
