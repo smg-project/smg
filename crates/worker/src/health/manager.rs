@@ -47,7 +47,7 @@ use crate::{
         port::{HealthSink, ProbeAnswer},
     },
     identity::{
-        basic::{ConnectionMode, RuntimeType, Worker, WorkerType, WorkerTypeExt},
+        basic::{try_http_client, ConnectionMode, RuntimeType, Worker, WorkerType, WorkerTypeExt},
         endpoint::{grpc_base_url, Endpoint},
         error::WorkerResult,
     },
@@ -81,10 +81,16 @@ const MAX_CONCURRENT_HEALTH_PROBES: usize = 128;
 /// hold every sum a caller's number makes.
 pub const MAX_PROBE_DELAY: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
 
+/// Why a fan-out HTTP request failed before or during transport.
+enum FanOutError {
+    Request(reqwest::Error),
+    Client(String),
+}
+
 /// Result of a fan-out request to a single worker
 struct WorkerResponse {
     url: String,
-    result: Result<reqwest::Response, reqwest::Error>,
+    result: Result<reqwest::Response, FanOutError>,
 }
 
 /// Fan out requests to workers in parallel
@@ -102,20 +108,31 @@ async fn fan_out(
     let futures: Vec<_> = workers
         .iter()
         .map(|worker| {
-            let client = worker.http_client().clone();
+            let client = try_http_client(worker.as_ref())
+                .cloned()
+                .map_err(str::to_owned);
             let url = worker.base_url().to_string();
             let full_url = format!("{}/{endpoint}", worker.http_base_url());
             let api_key = worker.api_key().cloned();
             let method = method.clone();
 
             async move {
+                let client = match client {
+                    Ok(client) => client,
+                    Err(reason) => {
+                        return WorkerResponse {
+                            url,
+                            result: Err(FanOutError::Client(reason)),
+                        };
+                    }
+                };
                 let mut req = client.request(method, &full_url).timeout(REQUEST_TIMEOUT);
                 if let Some(key) = api_key {
                     req = req.bearer_auth(key);
                 }
                 WorkerResponse {
                     url,
-                    result: req.send().await,
+                    result: req.send().await.map_err(FanOutError::Request),
                 }
             }
         })
@@ -668,6 +685,18 @@ impl WorkerJobs for LoopJobs {
         asker: WorkerJobAsker,
     ) -> Result<bool, String> {
         self.queue.add_worker(spec, mode, asker).await
+    }
+
+    async fn add_worker_with_pool_tls_digest(
+        &self,
+        spec: crate::worker::WorkerSpec,
+        mode: crate::jobs::WorkerRegistrationMode,
+        asker: WorkerJobAsker,
+        expected_pool_tls_digest: Option<[u8; 32]>,
+    ) -> Result<bool, String> {
+        self.queue
+            .add_worker_with_pool_tls_digest(spec, mode, asker, expected_pool_tls_digest)
+            .await
     }
 
     fn job_in_flight(&self, url: &str) -> bool {
@@ -2278,13 +2307,23 @@ impl WorkerManager {
                             outcome.insert(address, ScrapeOutcome::Closed(registration));
                         }
                     }
-                    Err(error) => {
+                    Err(FanOutError::Request(error)) => {
                         warn!(
                             worker_url = %address,
                             registration,
                             of,
                             error = ?error.without_url(),
                             "GET /metrics of an HTTP worker failed"
+                        );
+                        outcome.insert(address, ScrapeOutcome::Closed(registration));
+                    }
+                    Err(FanOutError::Client(reason)) => {
+                        warn!(
+                            worker_url = %address,
+                            registration,
+                            of,
+                            %reason,
+                            "GET /metrics of an HTTP worker skipped: worker HTTP client unavailable"
                         );
                         outcome.insert(address, ScrapeOutcome::Closed(registration));
                     }

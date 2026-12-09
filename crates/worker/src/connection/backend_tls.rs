@@ -225,12 +225,60 @@ impl PoolBackendTlsRegistry {
 
     /// Atomically replace the entire policy map with `policies`.
     ///
-    /// Policies are read at worker registration time only: already-registered
-    /// workers retain their [`LazyHttpClient`](crate::connection::http_client::LazyHttpClient)
-    /// until re-registered via discovery upsert when the pool's policy digest
-    /// changes in the discovery spec hash (tracked in #8616).
+    /// Already-registered `https://` `InferencePool` workers carrying a
+    /// [`PoolTlsPolicyGuard`] observe policy rotations and removals immediately
+    /// on subsequent probe, load-read, and admin client lookups so superseded
+    /// TLS roots or client credentials are not reused if replacement fails.
     pub fn replace(&self, policies: HashMap<InferencePoolKey, Arc<BackendTlsPolicyConfig>>) {
         self.policies.store(Arc::new(policies));
+    }
+}
+
+/// Live policy-freshness guard attached to an `https://` `InferencePool`
+/// worker registered from [`PoolBackendTlsRegistry`].
+///
+/// When the pool's active [`BackendTlsPolicyConfig`] rotates to a different
+/// digest or is removed, [`Self::is_current`] returns `false`, invalidating the
+/// stale worker's client until discovery upserts a replacement built against
+/// the current policy.
+#[derive(Clone, Debug)]
+pub struct PoolTlsPolicyGuard {
+    registry: Arc<PoolBackendTlsRegistry>,
+    pool_key: InferencePoolKey,
+    expected_digest: [u8; 32],
+}
+
+impl PoolTlsPolicyGuard {
+    /// Create a guard asserting that `pool_key` in `registry` still resolves to
+    /// `expected_digest`.
+    pub fn new(
+        registry: Arc<PoolBackendTlsRegistry>,
+        pool_key: InferencePoolKey,
+        expected_digest: [u8; 32],
+    ) -> Self {
+        Self {
+            registry,
+            pool_key,
+            expected_digest,
+        }
+    }
+
+    /// Whether `registry` still holds the exact policy digest this worker's TLS
+    /// client was built with.
+    pub fn is_current(&self) -> bool {
+        self.registry
+            .get(&self.pool_key)
+            .is_some_and(|policy| policy.digest() == self.expected_digest)
+    }
+
+    /// The `InferencePool` guarded by this instance.
+    pub fn pool_key(&self) -> &InferencePoolKey {
+        &self.pool_key
+    }
+
+    /// The policy digest this worker's TLS client was built with.
+    pub fn expected_digest(&self) -> [u8; 32] {
+        self.expected_digest
     }
 }
 
@@ -2226,5 +2274,49 @@ mod tests {
         registry.replace(HashMap::from([(pool_a.clone(), Arc::clone(&policy_a_v2))]));
         assert!(Arc::ptr_eq(&registry.get(&pool_a).unwrap(), &policy_a_v2));
         assert!(registry.get(&pool_b).is_none());
+    }
+
+    #[test]
+    fn pool_tls_policy_guard_invalidates_lazy_http_client_on_rotation_and_removal() {
+        use crate::connection::{
+            client_factory::worker_client_builder,
+            http_client::{LazyHttpClient, STALE_POOL_TLS_POLICY},
+        };
+
+        let registry = Arc::new(PoolBackendTlsRegistry::new());
+        let pool_a = InferencePoolKey::new("ml", "pool-a").unwrap();
+        let policy_v1 = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-v1".to_vec()],
+            sni_hostname: Some("pool-a.internal".to_string()),
+            ..BackendTlsPolicyConfig::default()
+        });
+        let policy_v2 = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-v2".to_vec()],
+            sni_hostname: Some("pool-a.internal".to_string()),
+            ..BackendTlsPolicyConfig::default()
+        });
+
+        registry.replace(HashMap::from([(pool_a.clone(), Arc::clone(&policy_v1))]));
+        let guard =
+            PoolTlsPolicyGuard::new(Arc::clone(&registry), pool_a.clone(), policy_v1.digest());
+        let lazy = LazyHttpClient::ready_with_policy_guard(
+            Arc::new(worker_client_builder().build().unwrap()),
+            guard.clone(),
+        );
+
+        assert!(guard.is_current());
+        assert!(lazy.is_policy_current());
+        assert!(lazy.try_client().is_ok());
+
+        // Rotation immediately invalidates the guard and client handle.
+        registry.replace(HashMap::from([(pool_a.clone(), Arc::clone(&policy_v2))]));
+        assert!(!guard.is_current());
+        assert!(!lazy.is_policy_current());
+        assert_eq!(lazy.try_client().unwrap_err(), STALE_POOL_TLS_POLICY);
+
+        // Policy removal keeps it invalidated.
+        registry.replace(HashMap::new());
+        assert!(!guard.is_current());
+        assert_eq!(lazy.try_client().unwrap_err(), STALE_POOL_TLS_POLICY);
     }
 }

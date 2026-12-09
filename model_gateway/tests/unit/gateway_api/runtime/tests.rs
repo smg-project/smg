@@ -423,14 +423,18 @@ fn plan_inference_pools_resolves_tls_client_certs_invalid_and_section_scoped_fai
         .collect();
 
     let expected_merged = base_tls.with_client_certificate(cert_a);
+    let expected_worker_digest = to_worker_tls_policy(&expected_merged).digest();
     assert_eq!(by_name["plain"].transport(), &PoolTransport::Plaintext);
     assert_eq!(
         by_name["tls-ok"].transport(),
         &PoolTransport::Tls {
-            digest: expected_merged.digest,
+            digest: expected_worker_digest,
         }
     );
-    assert_ne!(expected_merged.digest, base_tls.digest);
+    assert_ne!(
+        expected_worker_digest,
+        to_worker_tls_policy(&base_tls).digest()
+    );
     assert_eq!(by_name["tls-err"].transport(), &PoolTransport::Invalid);
     assert_eq!(
         by_name["tls-section-only"].transport(),
@@ -443,7 +447,7 @@ fn plan_inference_pools_resolves_tls_client_certs_invalid_and_section_scoped_fai
     assert_eq!(
         by_name["grpc-tls"].transport(),
         &PoolTransport::Tls {
-            digest: expected_merged.digest,
+            digest: expected_worker_digest,
         }
     );
 
@@ -474,7 +478,14 @@ fn plan_inference_pools_resolves_tls_client_certs_invalid_and_section_scoped_fai
     );
     assert!(broken_policies.is_empty());
 
-    // Without target_gateway, conflicting Gateways fail closed on TLS pools.
+    // Without target_gateway, conflicting healthy Gateways (distinct client
+    // certificates on gw_a vs gw_b, excluding gw_broken via referenced_by) must
+    // fail closed on TLS pools.
+    state
+        .inference_pools
+        .get_mut(&ObjectKey::new("ml", "tls-ok"))
+        .unwrap()
+        .referenced_by = BTreeSet::from([gw_a, gw_b]);
     let (ambiguous_targets, ambiguous_policies) = plan_inference_pools(&state, None);
     let ambiguous_by_name: BTreeMap<String, &InferencePoolTarget> = ambiguous_targets
         .iter()
@@ -609,6 +620,8 @@ async fn runtime_reconciler_populates_pool_backend_tls_before_pool_targets_and_r
 
 #[tokio::test]
 async fn e2e_runtime_snapshot_drives_mtls_inference_pool_projection_registration_and_rotation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use axum::Json;
     use axum_server::tls_rustls::RustlsConfig;
     use k8s_openapi::api::core::v1::{Pod, PodCondition, PodStatus};
@@ -630,6 +643,7 @@ async fn e2e_runtime_snapshot_drives_mtls_inference_pool_projection_registration
     use serde_json::json;
     use smg_service_discovery::project_inference_pool_endpoints;
     use smg_worker::{
+        connection::http_client::STALE_POOL_TLS_POLICY,
         inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
         jobs::{WorkerJobAsker, WorkerRegistrationMode},
         labels::DISCOVERY_PROVIDER_LABEL,
@@ -784,22 +798,50 @@ async fn e2e_runtime_snapshot_drives_mtls_inference_pool_projection_registration
         }));
     let rustls_config = RustlsConfig::from_config(Arc::new(server_tls));
 
-    let mock_worker = Router::new()
-        .route("/health", get(|| async { "ok" }))
-        .route(
-            "/get_server_info",
-            get(|| async { Json(json!({ "model_path": "mtls-pool-model", "version": "0.5" })) }),
-        )
-        .route(
-            "/get_model_info",
-            get(|| async {
-                Json(json!({ "model_path": "mtls-pool-model", "is_generation": true }))
-            }),
-        )
-        .route(
-            "/v1/models",
-            get(|| async { Json(json!({ "data": [{ "id": "mtls-pool-model" }] })) }),
-        );
+    let server_hits = Arc::new(AtomicUsize::new(0));
+    let count_hit = {
+        let server_hits = Arc::clone(&server_hits);
+        move || {
+            server_hits.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    let mock_worker = {
+        let hit_health = count_hit.clone();
+        let hit_server = count_hit.clone();
+        let hit_model = count_hit.clone();
+        let hit_models = count_hit;
+        Router::new()
+            .route(
+                "/health",
+                get(move || {
+                    hit_health();
+                    async { "ok" }
+                }),
+            )
+            .route(
+                "/get_server_info",
+                get(move || {
+                    hit_server();
+                    async { Json(json!({ "model_path": "mtls-pool-model", "version": "0.5" })) }
+                }),
+            )
+            .route(
+                "/get_model_info",
+                get(move || {
+                    hit_model();
+                    async {
+                        Json(json!({ "model_path": "mtls-pool-model", "is_generation": true }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/models",
+                get(move || {
+                    hit_models();
+                    async { Json(json!({ "data": [{ "id": "mtls-pool-model" }] })) }
+                }),
+            )
+    };
     let std_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     std_listener.set_nonblocking(true).unwrap();
     let port = std_listener.local_addr().unwrap().port();
@@ -819,6 +861,12 @@ async fn e2e_runtime_snapshot_drives_mtls_inference_pool_projection_registration
     let good_client_compiled = CompiledTlsCertificate::new(
         good_client_cert.to_pem().unwrap(),
         good_client_key.private_key_to_pem_pkcs8().unwrap(),
+    );
+    let (good_client_v2_cert, good_client_v2_key) =
+        issue_leaf(&client_ca, &client_ca_key, "gw-client-v2", false, None);
+    let good_client_v2_compiled = CompiledTlsCertificate::new(
+        good_client_v2_cert.to_pem().unwrap(),
+        good_client_v2_key.private_key_to_pem_pkcs8().unwrap(),
     );
     let (bad_client_cert, bad_client_key) =
         issue_leaf(&wrong_ca, &wrong_ca_key, "wrong-client", false, None);
@@ -940,59 +988,67 @@ async fn e2e_runtime_snapshot_drives_mtls_inference_pool_projection_registration
     let projected_url = endpoints_v1[0].url();
     assert_eq!(projected_url, format!("https://127.0.0.1:{port}"));
 
-    let register_projected = |ctx: Arc<crate::app_context::AppContext>, url: &str| {
-        let url = url.to_owned();
-        async move {
-            let mut spec = WorkerSpec::new(&url);
-            spec.max_connection_attempts = 1;
-            spec.labels.insert(
-                DISCOVERY_PROVIDER_LABEL.to_owned(),
-                INFERENCE_POOL_DISCOVERY_PROVIDER.to_owned(),
-            );
-            spec.labels
-                .insert(INFERENCE_POOL_LABEL.to_owned(), "ml/vllm-mtls".to_owned());
-            let engine = WorkflowEngine::new();
-            engine
-                .register_workflow(create_worker_registration_workflow(&ctx.router_config))
-                .unwrap();
-            let data = create_worker_workflow_data(
-                spec,
-                WorkerRegistrationMode::Upsert,
-                ctx,
-                WorkerJobAsker::Api,
-            );
-            let id = engine
-                .start_workflow(WorkflowId::new(WORKER_REGISTRATION_WORKFLOW), data)
-                .await
-                .unwrap();
-            let state = engine
-                .wait_for_terminal_state(id, &url, Duration::from_secs(30))
-                .await
-                .unwrap();
-            state.status
-        }
-    };
+    let register_projected =
+        |ctx: Arc<crate::app_context::AppContext>,
+         url: &str,
+         expected_pool_tls_digest: Option<[u8; 32]>| {
+            let url = url.to_owned();
+            async move {
+                let mut spec = WorkerSpec::new(&url);
+                spec.max_connection_attempts = 1;
+                spec.labels.insert(
+                    DISCOVERY_PROVIDER_LABEL.to_owned(),
+                    INFERENCE_POOL_DISCOVERY_PROVIDER.to_owned(),
+                );
+                spec.labels
+                    .insert(INFERENCE_POOL_LABEL.to_owned(), "ml/vllm-mtls".to_owned());
+                let engine = WorkflowEngine::new();
+                engine
+                    .register_workflow(create_worker_registration_workflow(&ctx.router_config))
+                    .unwrap();
+                let mut data = create_worker_workflow_data(
+                    spec,
+                    WorkerRegistrationMode::Upsert,
+                    ctx,
+                    WorkerJobAsker::Discovery,
+                );
+                data.expected_pool_tls_digest = expected_pool_tls_digest;
+                let id = engine
+                    .start_workflow(WorkflowId::new(WORKER_REGISTRATION_WORKFLOW), data)
+                    .await
+                    .unwrap();
+                let state = engine
+                    .wait_for_terminal_state(id, &url, Duration::from_secs(30))
+                    .await
+                    .unwrap();
+                state.status
+            }
+        };
 
-    assert_eq!(
-        register_projected(Arc::clone(&app_ctx), &projected_url).await,
-        WorkflowStatus::Completed
-    );
-    let worker = app_ctx
-        .worker_registry
-        .get_by_url(&projected_url)
-        .expect("mTLS InferencePool worker registered");
-    assert_eq!(worker.status(), WorkerStatus::Ready);
-    worker
-        .check_health_async()
-        .await
-        .expect("mTLS health check over projected https:// worker must succeed");
-
-    // 2. Rotate client cert to untrusted CA -> digest changes, registry updates,
-    //    and re-registration fails closed against the mTLS server.
     let digest_v1 = match targets_v1[0].transport() {
         PoolTransport::Tls { digest } => *digest,
         other => panic!("expected Tls transport, got {other:?}"),
     };
+    assert_eq!(
+        register_projected(Arc::clone(&app_ctx), &projected_url, Some(digest_v1)).await,
+        WorkflowStatus::Completed
+    );
+    let worker_v1 = app_ctx
+        .worker_registry
+        .get_by_url(&projected_url)
+        .expect("mTLS InferencePool worker registered");
+    assert_eq!(worker_v1.status(), WorkerStatus::Ready);
+    worker_v1
+        .check_health_async()
+        .await
+        .expect("mTLS health check over projected https:// worker must succeed");
+
+    // 2. Rotate client cert to untrusted CA against the SAME populated AppContext:
+    //    - Digest changes and PoolBackendTlsRegistry updates atomically.
+    //    - Existing registered v1 worker is IMMEDIATELY invalidated (0 probes hit
+    //      the mock server with superseded v1 credentials).
+    //    - Upsert with the new untrusted cert fails closed.
+    //    - A queued stale-digest registration (ABA race) fails before probing.
     publisher.publish(build_state(Some(bad_client_compiled), None));
     timeout(Duration::from_secs(3), targets_rx.changed())
         .await
@@ -1005,34 +1061,92 @@ async fn e2e_runtime_snapshot_drives_mtls_inference_pool_projection_registration
     };
     assert_ne!(digest_v1, digest_v2);
 
-    let mut fresh_cfg = RouterConfig {
-        worker_startup_timeout_secs: 2,
-        worker_startup_check_interval_secs: 1,
-        ..RouterConfig::default()
-    };
-    fresh_cfg.health_check.timeout_secs = 2;
-    let fresh_ctx = app_context_for_tests(fresh_cfg, Arc::new(WorkerRegistry::new()));
-    fresh_ctx.pool_backend_tls.replace(HashMap::from([(
-        pool_key.clone(),
-        app_ctx.pool_backend_tls(&pool_key).unwrap(),
-    )]));
-    assert_eq!(
-        register_projected(Arc::clone(&fresh_ctx), &projected_url).await,
-        WorkflowStatus::Failed,
-        "rotated untrusted client certificate must fail mTLS registration"
+    let hits_after_v1 = server_hits.load(Ordering::SeqCst);
+    assert!(hits_after_v1 > 0);
+    let stale_err = worker_v1
+        .check_health_async()
+        .await
+        .expect_err("rotated policy must immediately invalidate existing worker TLS client");
+    assert!(
+        stale_err.to_string().contains(STALE_POOL_TLS_POLICY),
+        "unexpected stale health error: {stale_err}"
     );
-    assert!(fresh_ctx
+    assert_eq!(
+        server_hits.load(Ordering::SeqCst),
+        hits_after_v1,
+        "invalidated v1 worker must not send any health probe with superseded credentials"
+    );
+
+    assert_eq!(
+        register_projected(Arc::clone(&app_ctx), &projected_url, Some(digest_v2)).await,
+        WorkflowStatus::Failed,
+        "rotated untrusted client certificate must fail mTLS Upsert against populated registry"
+    );
+    assert_eq!(
+        register_projected(Arc::clone(&app_ctx), &projected_url, Some(digest_v1)).await,
+        WorkflowStatus::Failed,
+        "stale expected_pool_tls_digest must be rejected before probing"
+    );
+    assert_eq!(
+        server_hits.load(Ordering::SeqCst),
+        hits_after_v1,
+        "neither untrusted cert nor stale-digest registration may complete an HTTP probe"
+    );
+
+    // 3. Rotate to a second valid client certificate on the SAME AppContext ->
+    //    Upsert replaces the invalidated worker and health checks resume.
+    publisher.publish(build_state(Some(good_client_v2_compiled), None));
+    timeout(Duration::from_secs(3), targets_rx.changed())
+        .await
+        .expect("timed out waiting for valid rotated mTLS target")
+        .unwrap();
+    let targets_v3 = targets_rx.borrow().clone();
+    let digest_v3 = match targets_v3[0].transport() {
+        PoolTransport::Tls { digest } => *digest,
+        other => panic!("expected Tls transport after valid rotation, got {other:?}"),
+    };
+    assert_ne!(digest_v1, digest_v3);
+    assert_ne!(digest_v2, digest_v3);
+    assert_eq!(
+        register_projected(Arc::clone(&app_ctx), &projected_url, Some(digest_v3)).await,
+        WorkflowStatus::Completed,
+        "valid rotated client certificate must replace invalidated worker via Upsert"
+    );
+    let worker_v3 = app_ctx
         .worker_registry
         .get_by_url(&projected_url)
-        .is_none());
+        .expect("rotated valid mTLS worker registered");
+    worker_v3
+        .check_health_async()
+        .await
+        .expect("health check must succeed with newly rotated client certificate");
+    assert!(
+        server_hits.load(Ordering::SeqCst) > hits_after_v1,
+        "valid rotated worker must reach mTLS server"
+    );
 
-    // 3. Broken BackendTLSPolicy clears pool_backend_tls and projects 0 endpoints.
+    // 4. Broken BackendTLSPolicy clears pool_backend_tls, invalidates worker_v3,
+    //    and projects 0 endpoints.
+    let hits_before_invalid = server_hits.load(Ordering::SeqCst);
     publisher.publish(build_state(None, Some("broken CA")));
     timeout(Duration::from_secs(3), targets_rx.changed())
         .await
         .expect("timed out waiting for invalidated target")
         .unwrap();
     assert!(app_ctx.pool_backend_tls(&pool_key).is_none());
+    let removed_err = worker_v3
+        .check_health_async()
+        .await
+        .expect_err("broken policy must immediately invalidate registered worker client");
+    assert!(
+        removed_err.to_string().contains(STALE_POOL_TLS_POLICY),
+        "unexpected error after policy removal: {removed_err}"
+    );
+    assert_eq!(
+        server_hits.load(Ordering::SeqCst),
+        hits_before_invalid,
+        "invalidated v3 worker must not probe after policy removal"
+    );
     assert!(project_inference_pool_endpoints(
         &targets_rx.borrow(),
         std::slice::from_ref(&ready_pod),

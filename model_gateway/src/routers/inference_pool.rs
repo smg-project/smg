@@ -27,9 +27,9 @@ use {
     smg_worker::{
         connection::{
             backend_tls::{build_client_config, BackendTlsPolicyConfig},
-            http_client::WorkerHttpClientCache,
+            http_client::{WorkerHttpClientCache, STALE_POOL_TLS_POLICY},
         },
-        identity::basic::RuntimeType,
+        identity::basic::{is_tls_policy_current, RuntimeType},
         inference_pool::{
             worker_in_inference_pool, InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER,
         },
@@ -314,6 +314,13 @@ pub(crate) fn outbound<'w>(
     cache: &WorkerHttpClientCache,
 ) -> Result<Outbound<'w>, Response> {
     let Some(scope) = scope else {
+        if !is_tls_policy_current(worker) {
+            warn!(
+                worker = %worker.redacted_url(),
+                "failing closed on stale InferencePool BackendTLSPolicy worker client"
+            );
+            return Err(backend_tls_failed(STALE_POOL_TLS_POLICY));
+        }
         return Ok(Outbound::worker(worker, route));
     };
 
@@ -330,6 +337,14 @@ pub(crate) fn outbound<'w>(
     }
 
     let Some(tls_ctx) = scope.tls() else {
+        if !is_tls_policy_current(worker) {
+            warn!(
+                pool = %scope.key(),
+                worker = %worker.redacted_url(),
+                "failing closed on stale InferencePool BackendTLSPolicy worker client"
+            );
+            return Err(backend_tls_failed(STALE_POOL_TLS_POLICY));
+        }
         return Ok(Outbound::worker(worker, route));
     };
 

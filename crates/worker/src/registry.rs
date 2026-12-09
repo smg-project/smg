@@ -3609,6 +3609,21 @@ impl<G: Generation> WorkerRegistry<G> {
                     );
                     return PublishedSpec::HostLocal;
                 }
+                // `https://` InferencePool workers rely on process-local
+                // `BackendTLSPolicy` material (CA roots, SNI hostname, optional
+                // client certificate) that never travels in `WorkerSpec`.
+                // Importing them without that policy would leave probes using
+                // the default client against the raw Pod IP and block local
+                // InferencePool discovery as a mesh-owned address; skip the
+                // import so each peer's local discovery registers them with
+                // its own policy registry (or fails closed when none exists).
+                if crate::inference_pool::is_https_inference_pool_spec(&spec) {
+                    tracing::debug!(
+                        url = %Endpoint::redacted_str(&state.url),
+                        "Ignoring mesh state for https InferencePool worker (requires process-local BackendTLSPolicy)"
+                    );
+                    return PublishedSpec::HostLocal;
+                }
                 PublishedSpec::Spec(Box::new(spec))
             }
             Err(err) => PublishedSpec::Undecodable(err),

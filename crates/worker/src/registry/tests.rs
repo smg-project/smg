@@ -4992,3 +4992,62 @@ fn an_upsert_behind_a_failed_replacement_starts_over_once_for_each_removal() {
     );
     assert_eq!(registry.len(), 1, "one worker stands at the URL");
 }
+
+#[test]
+fn mesh_import_skips_https_inference_pool_workers_and_keeps_http_or_manual_https() {
+    use crate::{
+        inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
+        labels::DISCOVERY_PROVIDER_LABEL,
+        worker::WorkerSpec,
+    };
+
+    let registry = WorkerRegistry::new();
+
+    // 1. https:// InferencePool worker requires process-local BackendTLSPolicy
+    //    and must be skipped on mesh import so local discovery owns it.
+    let mut https_pool = WorkerSpec::new("https://10.0.0.10:8443");
+    https_pool.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    https_pool
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    registry.on_remote_worker_state(&remote_state(
+        "peer-https-pool",
+        "https://10.0.0.10:8443",
+        true,
+        serde_json::to_vec(&https_pool).unwrap(),
+    ));
+    assert!(
+        registry.get_by_url("https://10.0.0.10:8443").is_none(),
+        "https InferencePool workers must not be imported via mesh without local policy"
+    );
+
+    // 2. Plaintext http:// InferencePool workers still import over mesh.
+    let mut http_pool = WorkerSpec::new("http://10.0.0.11:8000");
+    http_pool.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    http_pool
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    registry.on_remote_worker_state(&remote_state(
+        "peer-http-pool",
+        "http://10.0.0.11:8000",
+        true,
+        serde_json::to_vec(&http_pool).unwrap(),
+    ));
+    assert!(registry.get_by_url("http://10.0.0.11:8000").is_some());
+
+    // 3. Non-InferencePool https:// workers still import over mesh.
+    let manual_https = WorkerSpec::new("https://10.0.0.12:8443");
+    registry.on_remote_worker_state(&remote_state(
+        "peer-manual-https",
+        "https://10.0.0.12:8443",
+        true,
+        serde_json::to_vec(&manual_https).unwrap(),
+    ));
+    assert!(registry.get_by_url("https://10.0.0.12:8443").is_some());
+}

@@ -2024,3 +2024,110 @@ async fn client_cert_identity_forwarded_to_inference_router_and_not_leaked_upstr
         );
     }
 }
+
+#[tokio::test]
+async fn inference_pool_section_scoped_backend_tls_fails_closed_even_with_registered_http_worker() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let inference_router = Router::new().route(
+        "/v1/completions",
+        post(move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, "plaintext-worker-reached")
+            }
+        }),
+    );
+
+    let section_entry = make_rule(
+        "/v1/completions",
+        vec![],
+        vec![WeightedBackend {
+            weight: 1,
+            target: Some(BackendTarget::InferencePool {
+                namespace: "ml".to_owned(),
+                name: "section-pool".to_owned(),
+                app_protocol: AppProtocol::Http,
+                filters: Arc::from([]),
+            }),
+        }],
+        RouteTimeouts::default(),
+        None,
+    );
+    let plain_entry = RouteEntry {
+        rule: Arc::new(CompiledRule {
+            route: ObjectKey::new("default", "plain-pool-route"),
+            route_created: None,
+            rule_index: 0,
+            rule_name: None,
+            filters: vec![],
+            backends: WeightedBackends::new(vec![WeightedBackend {
+                weight: 1,
+                target: Some(BackendTarget::InferencePool {
+                    namespace: "ml".to_owned(),
+                    name: "plain-pool".to_owned(),
+                    app_protocol: AppProtocol::Http,
+                    filters: Arc::from([]),
+                }),
+            }]),
+            timeouts: RouteTimeouts::default(),
+            retry: None,
+        }),
+        match_index: 0,
+        matcher: RequestMatcher {
+            path: PathMatcher::Exact("/v1/completions".to_owned()),
+            headers: vec![],
+            query_params: vec![],
+            method: None,
+        },
+        hostnames: vec!["plain.example.com".to_owned()],
+    };
+
+    let valid_tls = Arc::new(CompiledBackendTls::new(
+        vec![b"ca-pem".to_vec()],
+        false,
+        "backend.ml.svc".to_owned(),
+        vec![],
+        None,
+    ));
+    let mut state = state_with_entries(vec![section_entry, plain_entry]);
+    // Section-scoped policy only on `ml/section-pool`: dispatcher must fail closed (502)
+    // instead of falling back to plaintext against an already-registered HTTP worker.
+    state.backend_tls.insert(
+        BackendTlsTargetKey::inference_pool("ml", "section-pool", Some("8000".to_owned())),
+        Ok(Arc::clone(&valid_tls)),
+    );
+    // Section-scoped policy on a Service sharing the name `ml/plain-pool` must NOT
+    // block the InferencePool `ml/plain-pool`.
+    state.backend_tls.insert(
+        BackendTlsTargetKey::service("ml", "plain-pool", Some("8000".to_owned())),
+        Ok(valid_tls),
+    );
+
+    let dispatcher = build_dispatcher(state, &[], Some(inference_router));
+
+    let blocked_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/completions")
+        .header(HOST, "api.example.com")
+        .body(Body::from("{}"))
+        .unwrap();
+    let blocked_resp = dispatcher.dispatch(8080, blocked_req).await;
+    assert_eq!(blocked_resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "sectionName BackendTLSPolicy on InferencePool must fail closed before forwarding"
+    );
+
+    let allowed_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/completions")
+        .header(HOST, "plain.example.com")
+        .body(Body::from("{}"))
+        .unwrap();
+    let allowed_resp = dispatcher.dispatch(8080, allowed_req).await;
+    assert_eq!(allowed_resp.status(), StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}

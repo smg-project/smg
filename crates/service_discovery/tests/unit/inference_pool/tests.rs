@@ -726,9 +726,19 @@ fn reconcile_inference_pools_upserts_on_tls_rotation_and_removes_on_invalid_or_g
         .values()
         .any(|v| v.contains("1111111111111111")));
 
-    // 2. Rotating TLS digest emits an in-place Upsert (no remove job) and updates spec hash.
-    let before_count = jobs.queued().len();
+    // 2. Rotating TLS digest emits an in-place Upsert (no remove job) carrying
+    //    the expected policy digest and updates spec hash.
+    let initial_jobs = jobs.queued();
+    let before_count = initial_jobs.len();
     assert_eq!(before_count, 1);
+    assert!(matches!(
+        &initial_jobs[0],
+        Queued::Add {
+            mode: WorkerRegistrationMode::CreateOnly,
+            expected_pool_tls_digest: Some(d),
+            ..
+        } if *d == digest_v1
+    ));
     rt.block_on(reconcile_inference_pools(
         slice::from_ref(&pool_v2),
         slice::from_ref(&pod_a),
@@ -741,8 +751,9 @@ fn reconcile_inference_pools_upserts_on_tls_rotation_and_removes_on_invalid_or_g
         &rotated_jobs[0],
         Queued::Add {
             mode: WorkerRegistrationMode::Upsert,
+            expected_pool_tls_digest: Some(d),
             ..
-        }
+        } if *d == digest_v2
     ));
     let w2 = host
         .registry
@@ -794,4 +805,106 @@ fn reconcile_inference_pools_upserts_on_tls_rotation_and_removes_on_invalid_or_g
         host.as_ref(),
     ));
     assert!(host.registry.get_by_url("grpc://10.0.0.1:8000").is_none());
+}
+
+#[test]
+fn inference_pool_http_to_https_transition_uses_create_only_not_upsert() {
+    use smg_worker::jobs::WorkerRegistrationMode;
+
+    use crate::testing::{Queued, TestHost};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (host, jobs) = TestHost::applying();
+    let pod_a = pod("p1", "ml", "10.0.0.1", &[("app", "llama")]);
+    let digest_v1 = [0x33u8; 32];
+
+    // 1. Register discovery-owned plaintext http:// worker first.
+    let pool_plain = target("ml/llama", &[("app", "llama")], &[8000], None);
+    rt.block_on(reconcile_inference_pools(
+        slice::from_ref(&pool_plain),
+        slice::from_ref(&pod_a),
+        host.as_ref(),
+    ));
+    assert!(host.registry.get_by_url("http://10.0.0.1:8000").is_some());
+
+    // 2. Pass 1 of http:// -> https:// transition at the same EndpointKey
+    //    (10.0.0.1:8000): submits https://10.0.0.1:8000 with CreateOnly (NOT
+    //    Upsert), because the exact URL https://10.0.0.1:8000 is not yet owned
+    //    by discovery (so a concurrent manual registration at https:// cannot
+    //    be overwritten at commit time).
+    let before = jobs.queued().len();
+    let pool_tls = target("ml/llama", &[("app", "llama")], &[8000], None)
+        .with_transport(PoolTransport::Tls { digest: digest_v1 });
+    rt.block_on(reconcile_inference_pools(
+        slice::from_ref(&pool_tls),
+        slice::from_ref(&pod_a),
+        host.as_ref(),
+    ));
+    let queued = jobs.queued();
+    let transition_jobs = &queued[before..];
+    assert_eq!(transition_jobs.len(), 1);
+    assert!(
+        matches!(
+            &transition_jobs[0],
+            Queued::Add {
+                spec,
+                mode: WorkerRegistrationMode::CreateOnly,
+                expected_pool_tls_digest: Some(d),
+                ..
+            } if spec.url == "https://10.0.0.1:8000" && *d == digest_v1
+        ),
+        "http:// -> https:// transition must use CreateOnly with expected digest, got {transition_jobs:?}"
+    );
+    assert!(host.registry.get_by_url("https://10.0.0.1:8000").is_some());
+
+    // 3. Pass 2 once https://10.0.0.1:8000 is current removes the stale
+    //    http://10.0.0.1:8000 sibling left behind by the scheme change.
+    let before_cleanup = jobs.queued().len();
+    rt.block_on(reconcile_inference_pools(
+        slice::from_ref(&pool_tls),
+        slice::from_ref(&pod_a),
+        host.as_ref(),
+    ));
+    let queued = jobs.queued();
+    let cleanup_jobs = &queued[before_cleanup..];
+    assert!(
+        cleanup_jobs
+            .iter()
+            .any(|j| matches!(j, Queued::Remove { url, .. } if url == "10.0.0.1:8000")),
+        "expected Remove job for stale http:// sibling, got {cleanup_jobs:?}"
+    );
+    assert!(
+        host.registry.get_by_url("http://10.0.0.1:8000").is_none(),
+        "stale http:// sibling must be removed once https:// is current"
+    );
+    assert!(host.registry.get_by_url("https://10.0.0.1:8000").is_some());
+
+    // 4. Subsequent TLS digest rotation at the SAME exact https:// URL uses Upsert.
+    let before_rotate = jobs.queued().len();
+    let digest_v2 = [0x44u8; 32];
+    let pool_tls_v2 = target("ml/llama", &[("app", "llama")], &[8000], None)
+        .with_transport(PoolTransport::Tls { digest: digest_v2 });
+    rt.block_on(reconcile_inference_pools(
+        slice::from_ref(&pool_tls_v2),
+        slice::from_ref(&pod_a),
+        host.as_ref(),
+    ));
+    let queued = jobs.queued();
+    let rotate_jobs = &queued[before_rotate..];
+    assert_eq!(rotate_jobs.len(), 1);
+    assert!(
+        matches!(
+            &rotate_jobs[0],
+            Queued::Add {
+                spec,
+                mode: WorkerRegistrationMode::Upsert,
+                expected_pool_tls_digest: Some(d),
+                ..
+            } if spec.url == "https://10.0.0.1:8000" && *d == digest_v2
+        ),
+        "in-place TLS rotation at the same https:// URL must use Upsert, got {rotate_jobs:?}"
+    );
 }

@@ -536,11 +536,11 @@ pub(super) async fn reconcile(
     }
 
     #[cfg(any(test, feature = "kubernetes"))]
-    let registered_keys: HashSet<EndpointKey> =
+    let registered_urls: HashSet<String> =
         if kind == DiscoveryKind::InferencePool && !additions.is_empty() {
             registered
                 .iter()
-                .map(|worker| worker.endpoint.key())
+                .map(|worker| worker.endpoint.render())
                 .collect()
         } else {
             HashSet::new()
@@ -552,13 +552,14 @@ pub(super) async fn reconcile(
             worker.endpoint, worker.worker_type, worker.discovery_id
         );
         let spec = build_worker_spec(worker, kind, host);
-        // Brand-new `InferencePool` endpoints register with `CreateOnly` so a
-        // concurrent manual/foreign `POST /workers` that lands after
-        // `drop_foreign_addresses` cannot be overwritten at commit time; updates
-        // and draining reclaims of already-owned endpoints keep `Upsert`.
+        // Brand-new `InferencePool` URLs (including scheme transitions such as
+        // `http://` -> `https://` at a shared `EndpointKey`) register with
+        // `CreateOnly` so a concurrent manual/foreign `POST /workers` at that
+        // exact URL cannot be overwritten at commit time; updates and draining
+        // reclaims at an already-owned exact URL keep `Upsert`.
         #[cfg(any(test, feature = "kubernetes"))]
         let registration_mode = if kind == DiscoveryKind::InferencePool
-            && !registered_keys.contains(&worker.endpoint.key())
+            && !registered_urls.contains(&worker.endpoint.render())
         {
             WorkerRegistrationMode::CreateOnly
         } else {
@@ -571,7 +572,12 @@ pub(super) async fn reconcile(
         // with the check, so a registration that took the URL since (a
         // `POST`'s) keeps it, and the next pass adds what is still missing.
         match jobs
-            .add_worker(spec, registration_mode, WorkerJobAsker::Discovery)
+            .add_worker_with_pool_tls_digest(
+                spec,
+                registration_mode,
+                WorkerJobAsker::Discovery,
+                worker.expected_pool_tls_digest,
+            )
             .await
         {
             Ok(true) => {

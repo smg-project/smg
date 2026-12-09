@@ -6,7 +6,12 @@ use std::{
 };
 
 use async_trait::async_trait;
-use smg_worker::{health::bootstrap_probe, identity::basic::Worker, registry::WorkerId};
+use smg_worker::{
+    connection::http_client::STALE_POOL_TLS_POLICY,
+    health::bootstrap_probe,
+    identity::basic::{is_tls_policy_current, BasicWorker, Worker},
+    registry::WorkerId,
+};
 use tracing::debug;
 use wfaas::{
     StepExecutor, StepId, StepResult, StepStatus, WorkflowContext, WorkflowData, WorkflowError,
@@ -82,7 +87,30 @@ fn check_batch(
     registry: &WorkerRegistry,
     workers: &[Arc<dyn Worker>],
     registration_mode: &WorkerRegistrationMode,
+    expected_pool_tls_digest: Option<[u8; 32]>,
 ) -> WorkflowResult<()> {
+    for worker in workers {
+        if !is_tls_policy_current(worker.as_ref()) {
+            return Err(step_failed(format!(
+                "Worker {} TLS policy changed before registration commit: {STALE_POOL_TLS_POLICY}",
+                worker.redacted_url(),
+            )));
+        }
+        if let Some(expected_digest) = expected_pool_tls_digest {
+            let guard_digest = worker
+                .as_any()
+                .downcast_ref::<BasicWorker>()
+                .and_then(BasicWorker::http_client_policy_guard)
+                .map(|guard| guard.expected_digest());
+            if guard_digest != Some(expected_digest) {
+                return Err(step_failed(format!(
+                    "Worker {} lacks a matching InferencePool BackendTLSPolicy guard before \
+                     registration commit",
+                    worker.redacted_url(),
+                )));
+            }
+        }
+    }
     match registration_mode {
         WorkerRegistrationMode::CreateOnly => {
             let mut batch_urls = HashSet::with_capacity(workers.len());
@@ -178,10 +206,16 @@ fn write_batch(
     app_context: &AppContext,
     workers: &[Arc<dyn Worker>],
     registration_mode: &WorkerRegistrationMode,
+    expected_pool_tls_digest: Option<[u8; 32]>,
     symphony_table: Option<&'static str>,
 ) -> WorkflowResult<()> {
     let registry = &app_context.worker_registry;
-    check_batch(registry, workers, registration_mode)?;
+    check_batch(
+        registry,
+        workers,
+        registration_mode,
+        expected_pool_tls_digest,
+    )?;
 
     let mut worker_ids = Vec::with_capacity(workers.len());
     for worker in workers {
@@ -277,6 +311,7 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
             &app_context,
             workers,
             &registration_mode,
+            context.data.expected_pool_tls_digest(),
             context.data.symphony_table(),
         )?;
 

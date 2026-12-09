@@ -275,7 +275,7 @@ pub fn project_inference_pool_endpoints(
                 continue;
             }
             (PoolTransport::Tls { .. }, ConnectionMode::Grpc) => {
-                warn!(
+                debug!(
                     pool = %target.key,
                     "BackendTLSPolicy on gRPC (kubernetes.io/h2c) InferencePool is not yet \
                      supported; projecting no endpoints (fail-closed)"
@@ -385,13 +385,14 @@ pub(crate) fn inference_pool_workers(
     endpoints
         .into_iter()
         .filter_map(|endpoint| {
-            let transport_tag = match (&endpoint.transport, endpoint.connection_mode) {
-                (PoolTransport::Plaintext, _) => None,
-                (PoolTransport::Tls { digest }, ConnectionMode::Http) => {
-                    Some(transport_digest_tag(digest))
-                }
-                (PoolTransport::Invalid, _) | (PoolTransport::Tls { .. }, _) => return None,
-            };
+            let (transport_tag, expected_pool_tls_digest) =
+                match (&endpoint.transport, endpoint.connection_mode) {
+                    (PoolTransport::Plaintext, _) => (None, None),
+                    (PoolTransport::Tls { digest }, ConnectionMode::Http) => {
+                        (Some(transport_digest_tag(digest)), Some(*digest))
+                    }
+                    (PoolTransport::Invalid, _) | (PoolTransport::Tls { .. }, _) => return None,
+                };
             let url = endpoint.url();
             let Ok(parsed) = Endpoint::parse(&url) else {
                 warn!(
@@ -411,6 +412,7 @@ pub(crate) fn inference_pool_workers(
                 kv_engine_id: None,
                 pairing_protocol: None,
                 transport_tag,
+                expected_pool_tls_digest,
                 // The pool label rides in `compat_labels`, which do not move
                 // the fingerprint. It stays correct only because the pool is
                 // part of `discovery_id`: a backend that changes pools gets a

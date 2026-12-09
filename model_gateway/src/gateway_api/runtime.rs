@@ -40,7 +40,7 @@ use smg_gateway_api::{
         BackendTlsResolution, BackendTlsTargetKey, CompiledBackendTls, CompiledGatewayState,
         CompiledInferencePool, CompilerConfig, SelfEndpointPicker, SMG_CONTROLLER_NAME,
     },
-    crds::{GatewayStatusAddress, INFERENCE_API_GROUP},
+    crds::GatewayStatusAddress,
     matcher::{
         AppProtocol, CompiledListener, ListenerProtocol as RouteListenerProtocol, RouteTable,
     },
@@ -71,8 +71,8 @@ use crate::{
     gateway_api::{
         config::DEFAULT_LEASE_NAME_PREFIX,
         dispatcher::{
-            to_worker_tls_policy, GatewayApiDispatcher, GatewayApiDispatcherConfig, ServicePort,
-            ServicePortStore,
+            has_section_scoped_pool_tls_policy, to_worker_tls_policy, GatewayApiDispatcher,
+            GatewayApiDispatcherConfig, ServicePort, ServicePortStore,
         },
         listeners::{
             normalize_pattern, DynamicSniResolver, ListenerBinding, ListenerError, ListenerManager,
@@ -387,23 +387,13 @@ pub fn snapshot_to_listener_set(
     (config, snapshot_to_listener_bindings(state))
 }
 
-fn has_section_scoped_pool_tls_policy(state: &CompiledGatewayState, pool: &ObjectKey) -> bool {
-    state.backend_tls.keys().any(|key| {
-        key.group == INFERENCE_API_GROUP
-            && key.kind == "InferencePool"
-            && key.namespace == pool.namespace
-            && key.name == pool.name
-            && key.section_name.is_some()
-    })
-}
-
 fn resolve_pool_backend_tls(
     state: &CompiledGatewayState,
     pool_key: &ObjectKey,
     pool: &CompiledInferencePool,
     target_gateway: Option<&ObjectKey>,
 ) -> BackendTlsResolution {
-    if has_section_scoped_pool_tls_policy(state, pool_key) {
+    if has_section_scoped_pool_tls_policy(state, &pool_key.namespace, &pool_key.name) {
         return BackendTlsResolution::Invalid(
             "per-port (sectionName) BackendTLSPolicy on InferencePool is not yet supported"
                 .to_owned(),
@@ -510,11 +500,23 @@ pub fn plan_inference_pools(
         match resolve_pool_backend_tls(state, key, pool, target_gateway) {
             BackendTlsResolution::Plaintext => {}
             BackendTlsResolution::Configured(compiled) => {
-                target = target.with_transport(PoolTransport::Tls {
-                    digest: compiled.digest,
-                });
-                if pool.app_protocol == AppProtocol::Http {
-                    policies.insert(pool_key, Arc::new(to_worker_tls_policy(&compiled)));
+                // Derive the worker policy first so PoolTransport::Tls,
+                // DiscoveredWorker.expected_pool_tls_digest, and
+                // PoolBackendTlsRegistry share one canonical 32-byte digest.
+                let worker_policy = to_worker_tls_policy(&compiled);
+                let digest = worker_policy.digest();
+                target = target.with_transport(PoolTransport::Tls { digest });
+                match pool.app_protocol {
+                    AppProtocol::Http => {
+                        policies.insert(pool_key, Arc::new(worker_policy));
+                    }
+                    AppProtocol::H2c => {
+                        warn!(
+                            pool = %key,
+                            "BackendTLSPolicy on gRPC (kubernetes.io/h2c) InferencePool is not \
+                             yet supported; failing closed with zero endpoints"
+                        );
+                    }
                 }
             }
             BackendTlsResolution::Invalid(reason) => {

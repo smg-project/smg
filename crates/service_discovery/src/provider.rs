@@ -183,6 +183,12 @@ pub(super) struct DiscoveredWorker {
     /// triggers an in-place worker upsert, without placing any policy digest
     /// onto worker labels.
     pub(super) transport_tag: Option<String>,
+    /// Full 32-byte `BackendTlsPolicyConfig` BLAKE3 digest carried out-of-band
+    /// on the registration job (outside `WorkerSpec` and labels) so the
+    /// registration workflow verifies the live `PoolBackendTlsRegistry` matches
+    /// the policy stamped into [`Self::fingerprint`] before probing and before
+    /// committing.
+    pub(super) expected_pool_tls_digest: Option<[u8; 32]>,
     /// Labels a provider writes verbatim on the worker: Kubernetes' Pod name
     /// and UID, kept for compatibility with what it wrote before discovery
     /// became provider-neutral, and an `InferencePool` projection's
@@ -229,6 +235,7 @@ impl DiscoveredWorker {
             kv_engine_id,
             pairing_protocol,
             transport_tag,
+            expected_pool_tls_digest: _, // already hashed via `transport_tag`
         } = self;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"smg-discovered-worker-spec/v1");

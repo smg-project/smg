@@ -23,6 +23,7 @@ pub(crate) use crate::runtime::COLD_PREFILL_TOKENS_PER_SEC;
 pub use crate::worker::ConnectionMode;
 use crate::{
     connection::{
+        backend_tls::PoolTlsPolicyGuard,
         engine::{
             EngineConnection, EngineConnectionCache, EngineConnector, LoadSource, ZmqLink,
             NO_ENGINE_CONNECTOR,
@@ -1051,7 +1052,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 
 /// A worker's HTTP client for an ask that can answer a failure: the client,
 /// or why the host built none for the worker. It is the slot's own ask
-/// ([`LazyHttpClient::try_client`], whose doc says who takes which) for a
+/// (`LazyHttpClient::try_client`, whose doc says who takes which) for a
 /// worker behind its trait, where [`Worker::http_client`] panics.
 ///
 /// The slot is a [`BasicWorker`]'s. The object itself is asked for its
@@ -1062,13 +1063,25 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
 /// Any other implementation is asked by the trait, as before. One that
 /// forwards its accessor to a [`BasicWorker`] whose slot built no client
 /// still panics there.
-pub(crate) fn try_http_client<W: Worker + ?Sized>(worker: &W) -> Result<&reqwest::Client, &str> {
+pub fn try_http_client<W: Worker + ?Sized>(worker: &W) -> Result<&reqwest::Client, &str> {
     let own = (Any::type_id(worker) == TypeId::of::<BasicWorker>())
         .then(|| worker.as_any().downcast_ref::<BasicWorker>())
         .flatten();
     match own {
         Some(basic) => basic.http_client.try_client(),
         None => Ok(worker.http_client()),
+    }
+}
+
+/// Whether `worker`'s attached `InferencePool` TLS policy guard (if any) still
+/// matches the active policy in [`PoolBackendTlsRegistry`](crate::connection::backend_tls::PoolBackendTlsRegistry).
+pub fn is_tls_policy_current<W: Worker + ?Sized>(worker: &W) -> bool {
+    let own = (Any::type_id(worker) == TypeId::of::<BasicWorker>())
+        .then(|| worker.as_any().downcast_ref::<BasicWorker>())
+        .flatten();
+    match own {
+        Some(basic) => basic.http_client.is_policy_current(),
+        None => true,
     }
 }
 
@@ -1635,6 +1648,17 @@ impl BasicWorker {
         }
         self.spawn_zmq_connect_driver(&cell);
         false
+    }
+
+    /// The explicit HTTP request base URL override (e.g. SNI origin), if set.
+    pub fn http_request_base_url(&self) -> Option<&str> {
+        self.http_request_base_url.as_deref()
+    }
+
+    /// Live `InferencePool` TLS policy guard attached to this worker's HTTP
+    /// client, if any.
+    pub fn http_client_policy_guard(&self) -> Option<&PoolTlsPolicyGuard> {
+        self.http_client.policy_guard()
     }
 
     async fn http_health_check(&self) -> WorkerResult<bool> {

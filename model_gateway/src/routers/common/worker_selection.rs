@@ -15,7 +15,7 @@ use smg_external_router::ExternalRouterSpec;
 use smg_worker::{
     health::overload::STAGE_SELECTION,
     identity::{
-        basic::{RuntimeType, Worker},
+        basic::{try_http_client, RuntimeType, Worker},
         endpoint::Endpoint,
     },
 };
@@ -366,8 +366,11 @@ async fn refresh_worker_models(
     worker: &Arc<dyn Worker>,
     auth_header: Option<&HeaderValue>,
 ) -> Result<(), ()> {
+    let Ok(client) = try_http_client(worker.as_ref()) else {
+        return Err(());
+    };
     let url = worker.endpoint_url("/v1/models");
-    let mut backend_req = worker.http_client().get(&url);
+    let mut backend_req = client.get(&url);
 
     // Use caller's auth if provided, otherwise fall back to worker's configured API key.
     // This matches how auth is handled in request routing (e.g. openai/router.rs).

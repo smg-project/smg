@@ -78,6 +78,7 @@ use smg_worker::{
         basic::{ConnectionMode, Worker},
         endpoint::{endpoint_key, Endpoint, EndpointKey},
     },
+    inference_pool::is_https_inference_pool_spec,
     registry::{event::WorkerEvent, RemoteWorkerState, WorkerId, WorkerOrigin},
 };
 use tokio::{sync::broadcast, time::Instant};
@@ -510,13 +511,15 @@ impl WorkerSyncAdapter {
     }
 
     /// Whether this node should export the worker to the cluster. Only
-    /// locally-owned workers are ours to publish, and a `Zmq` worker is
-    /// host-local by construction — its `ipc://` endpoint names a socket on
-    /// this machine only, so a peer that imported it would route to a path
-    /// that resolves to nothing on its own host.
+    /// locally-owned workers are ours to publish. A `Zmq` worker is host-local
+    /// by construction (its `ipc://` endpoint names a socket on this machine
+    /// only), and an `https://` `InferencePool` worker carries process-local
+    /// `BackendTLSPolicy` roots, SNI, and client credentials that mesh state
+    /// does not replicate (each node discovers its own pool endpoints locally).
     fn is_publishable(&self, worker_id: &WorkerId, worker: &Arc<dyn Worker>) -> bool {
         self.worker_registry.origin_of(worker_id) == Some(WorkerOrigin::Local)
             && *worker.connection_mode() != ConnectionMode::Zmq
+            && !is_https_inference_pool_spec(&worker.metadata().spec)
     }
 
     /// Re-read the cluster state: a peer shown `Down` or `Leaving` keeps the

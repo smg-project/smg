@@ -104,6 +104,7 @@ pub enum Queued {
         spec: Box<WorkerSpec>,
         mode: WorkerRegistrationMode,
         asker: WorkerJobAsker,
+        expected_pool_tls_digest: Option<[u8; 32]>,
     },
     Remove {
         url: String,
@@ -199,10 +200,22 @@ impl RecordedJobs {
         }
     }
 
-    fn register(&self, spec: WorkerSpec) {
+    fn register_with_mode(&self, spec: WorkerSpec, mode: &WorkerRegistrationMode) {
         if let Some(registry) = &self.applies_to {
-            registry.register_or_replace(Arc::new(BasicWorkerBuilder::from_spec(spec).build()));
+            let worker = Arc::new(BasicWorkerBuilder::from_spec(spec).build());
+            match mode {
+                WorkerRegistrationMode::CreateOnly => {
+                    let _ = registry.register(worker);
+                }
+                WorkerRegistrationMode::Upsert | WorkerRegistrationMode::ReplaceById { .. } => {
+                    registry.register_or_replace(worker);
+                }
+            }
         }
+    }
+
+    fn register(&self, spec: WorkerSpec) {
+        self.register_with_mode(spec, &WorkerRegistrationMode::Upsert);
     }
 }
 
@@ -240,6 +253,18 @@ impl WorkerJobs for RecordedJobs {
         mode: WorkerRegistrationMode,
         asker: WorkerJobAsker,
     ) -> Result<bool, String> {
+        self.add_worker_with_pool_tls_digest(spec, mode, asker, None)
+            .await
+    }
+
+    async fn add_worker_with_pool_tls_digest(
+        &self,
+        spec: WorkerSpec,
+        mode: WorkerRegistrationMode,
+        asker: WorkerJobAsker,
+        expected_pool_tls_digest: Option<[u8; 32]>,
+    ) -> Result<bool, String> {
+        let mode_for_apply = mode.clone();
         let lands_now = {
             let mut queue = self.queue.lock();
             if queue.held.get(&spec.url) == Some(&Hold::Registration) {
@@ -250,6 +275,7 @@ impl WorkerJobs for RecordedJobs {
                 spec: Box::new(spec.clone()),
                 mode,
                 asker,
+                expected_pool_tls_digest,
             });
             if queue.slow.remove(&spec.url) {
                 queue.held.insert(spec.url.clone(), Hold::Registration);
@@ -260,7 +286,7 @@ impl WorkerJobs for RecordedJobs {
             }
         };
         if lands_now {
-            self.register(spec);
+            self.register_with_mode(spec, &mode_for_apply);
         }
         Ok(true)
     }

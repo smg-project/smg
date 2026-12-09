@@ -563,7 +563,9 @@ impl JobHost for Jobs {
 
     async fn execute(self: &Arc<Self>, job: &WorkerJob, _: &JobRun<'_>) -> Result<String, String> {
         match job {
-            WorkerJob::Add { spec, mode, asker } => {
+            WorkerJob::Add {
+                spec, mode, asker, ..
+            } => {
                 // What a pass asked for the address is answered by this job,
                 // however it ends.
                 let behind_a_return = self.owed.answer(&spec.url);

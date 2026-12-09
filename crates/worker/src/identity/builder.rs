@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{
     connection::{
+        backend_tls::PoolTlsPolicyGuard,
         engine::{
             ConnectorDefault, EngineConnection, EngineConnectionCache, EngineConnector, NoConnector,
         },
@@ -77,6 +78,9 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     default_connector: PhantomData<fn() -> D>,
     /// Pre-built worker-directed HTTP client (if not set, a default is created).
     http_client: Option<Arc<reqwest::Client>>,
+    /// Optional live `InferencePool` TLS policy guard invalidating `http_client`
+    /// on rotation or removal.
+    http_client_policy_guard: Option<PoolTlsPolicyGuard>,
     /// Optional HTTP request base URL override (e.g. SNI origin for IP-pinned
     /// backend TLS clients).
     http_request_base_url: Option<String>,
@@ -124,6 +128,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             engine_connector: None,
             default_connector: PhantomData,
             http_client: None,
+            http_client_policy_guard: None,
             http_request_base_url: None,
             http2: false,
             resilience: None,
@@ -337,6 +342,14 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
+    /// Attach a live [`PoolTlsPolicyGuard`] to the worker's HTTP client so
+    /// probes, load reads, label refreshes, and admin calls fail closed as
+    /// soon as the pool's `BackendTLSPolicy` rotates or is removed.
+    pub fn http_client_policy_guard(mut self, guard: PoolTlsPolicyGuard) -> Self {
+        self.http_client_policy_guard = Some(guard);
+        self
+    }
+
     /// Set a transient HTTP request base URL (e.g. `https://<sni>:<port>` for
     /// a Pod-IP-pinned backend TLS client) used for health, admin, metrics,
     /// and label-refresh HTTP calls without altering [`Worker::base_url`].
@@ -509,9 +522,10 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
                     WorkerStatus::Pending
                 });
 
-        let http_client = Arc::new(match self.http_client {
-            Some(client) => LazyHttpClient::ready(client),
-            None => LazyHttpClient::deferred(),
+        let http_client = Arc::new(match (self.http_client, self.http_client_policy_guard) {
+            (Some(client), Some(guard)) => LazyHttpClient::ready_with_policy_guard(client, guard),
+            (Some(client), None) => LazyHttpClient::ready(client),
+            (None, _) => LazyHttpClient::deferred(),
         });
 
         let resilience = self.resilience.unwrap_or_default();

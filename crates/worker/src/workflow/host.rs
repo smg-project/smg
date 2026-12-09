@@ -11,11 +11,11 @@ use wfaas::{WorkflowError, WorkflowResult};
 
 use crate::{
     connection::{
-        backend_tls::BackendTlsPolicyConfig, engine::EngineConnector,
+        backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        engine::EngineConnector,
         http_client::WorkerHttpClientCache,
     },
-    inference_pool::{InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
-    labels::DISCOVERY_PROVIDER_LABEL,
+    inference_pool::{is_https_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
     registry::{Generation, WorkerRegistry},
     settings::RegistrationSettings,
     worker::WorkerSpec,
@@ -55,17 +55,30 @@ pub trait WorkflowHost: Send + Sync + 'static {
     ///
     /// Scheme (`https://`), discovery-provider, and pool-label gating are
     /// enforced centrally by `registration_client`; hosts only look up `key`.
-    fn pool_backend_tls(&self, _key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
+    fn pool_backend_tls(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
+        self.pool_backend_tls_registry()
+            .and_then(|registry| registry.get(key))
+    }
+
+    /// Process-local [`PoolBackendTlsRegistry`] backing `InferencePool`
+    /// backend TLS policies, when present on the host.
+    ///
+    /// Used to attach a live [`PoolTlsPolicyGuard`] to registered `https://`
+    /// pool workers so policy rotation or removal immediately invalidates
+    /// stale worker clients.
+    fn pool_backend_tls_registry(&self) -> Option<Arc<PoolBackendTlsRegistry>> {
         None
     }
 }
 
-/// Resolved HTTP client and optional SNI-origin dial base URL for a worker
-/// registration and its subsequent health/admin/metrics requests.
+/// Resolved HTTP client, optional SNI-origin dial base URL, and optional live
+/// `InferencePool` TLS policy guard for a worker registration and its
+/// subsequent health/admin/metrics requests.
 #[derive(Debug)]
 pub(crate) struct RegistrationHttpTarget {
     pub(crate) client: Arc<reqwest::Client>,
     pub(crate) request_base_url: Option<String>,
+    pub(crate) policy_guard: Option<PoolTlsPolicyGuard>,
 }
 
 /// Whether `url` starts with `https://`, matched ASCII case-insensitively.
@@ -96,16 +109,11 @@ pub(crate) fn registration_client<H: WorkflowHost>(
     host: &H,
     spec: &WorkerSpec,
     http2: bool,
+    expected_pool_tls_digest: Option<[u8; 32]>,
 ) -> Result<RegistrationHttpTarget, String> {
     let cache = host.worker_client_cache();
-    let is_https = is_https_url(&spec.url);
-    let is_inference_pool = spec
-        .labels
-        .get(DISCOVERY_PROVIDER_LABEL)
-        .map(String::as_str)
-        == Some(INFERENCE_POOL_DISCOVERY_PROVIDER);
 
-    if is_https && is_inference_pool {
+    if is_https_inference_pool_spec(spec) {
         let key = spec
             .labels
             .get(INFERENCE_POOL_LABEL)
@@ -122,12 +130,24 @@ pub(crate) fn registration_client<H: WorkflowHost>(
         let Some(policy) = host.pool_backend_tls(&key) else {
             return Err(format!("no BackendTLSPolicy for InferencePool {key}"));
         };
+        let actual_digest = policy.digest();
+        if let Some(expected) = expected_pool_tls_digest {
+            if actual_digest != expected {
+                return Err(format!(
+                    "BackendTLSPolicy for InferencePool {key} rotated while registration was \
+                     queued; deferring registration for discovery retry"
+                ));
+            }
+        }
+        let policy_guard = host
+            .pool_backend_tls_registry()
+            .map(|registry| PoolTlsPolicyGuard::new(registry, key.clone(), actual_digest));
         let parsed = Url::parse(&spec.url)
             .map_err(|err| format!("invalid https InferencePool worker URL: {err}"))?;
         let port = parsed
             .port_or_known_default()
             .ok_or_else(|| "missing port on https InferencePool worker URL".to_owned())?;
-        return match parsed.host() {
+        let mut target = match parsed.host() {
             Some(Host::Ipv4(ip)) => {
                 build_ip_tls_target(cache, spec, http2, &policy, IpAddr::V4(ip), port, &parsed)
             }
@@ -146,16 +166,20 @@ pub(crate) fn registration_client<H: WorkflowHost>(
                 Ok(RegistrationHttpTarget {
                     client,
                     request_base_url: None,
+                    policy_guard: None,
                 })
             }
             None => Err("missing host on https InferencePool worker URL".to_owned()),
-        };
+        }?;
+        target.policy_guard = policy_guard;
+        return Ok(target);
     }
 
     let client = cache.get(&spec.http_pool, http2)?;
     Ok(RegistrationHttpTarget {
         client,
         request_base_url: None,
+        policy_guard: None,
     })
 }
 
@@ -177,12 +201,14 @@ fn build_ip_tls_target(
         Ok(RegistrationHttpTarget {
             client,
             request_base_url,
+            policy_guard: None,
         })
     } else {
         let client = cache.get_or_build_with_tls(&spec.http_pool, http2, policy)?;
         Ok(RegistrationHttpTarget {
             client,
             request_base_url: None,
+            policy_guard: None,
         })
     }
 }
@@ -351,6 +377,10 @@ pub(crate) mod testing {
 
         fn pool_backend_tls(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
             self.pool_backend_tls.get(key)
+        }
+
+        fn pool_backend_tls_registry(&self) -> Option<Arc<PoolBackendTlsRegistry>> {
+            Some(Arc::clone(&self.pool_backend_tls))
         }
     }
 

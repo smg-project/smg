@@ -86,6 +86,7 @@ async fn a_failed_create_releases_its_reservation_before_answering_its_waiter() 
                 config: Box::new(WorkerSpec::new(url)),
                 registration_mode: WorkerRegistrationMode::CreateOnly,
                 asker: WorkerJobAsker::Api,
+                expected_pool_tls_digest: None,
             },
             Duration::from_secs(5),
         )
@@ -135,6 +136,7 @@ async fn a_failed_registration_reads_failed_with_its_reason_at_its_id() {
                     config: Box::new(WorkerSpec::new(url)),
                     registration_mode: WorkerRegistrationMode::CreateOnly,
                     asker: WorkerJobAsker::Api,
+                    expected_pool_tls_digest: None,
                 },
                 Duration::from_secs(5),
             )
@@ -182,6 +184,7 @@ async fn a_failed_registration_reads_failed_with_its_reason_at_its_id() {
                 config: Box::new(WorkerSpec::new(plain)),
                 registration_mode: WorkerRegistrationMode::CreateOnly,
                 asker: WorkerJobAsker::Api,
+                expected_pool_tls_digest: None,
             },
             Duration::from_secs(5),
         )
@@ -383,6 +386,7 @@ async fn a_run_reads_its_jobs_asker() {
                 config: Box::new(WorkerSpec::new(url)),
                 registration_mode: WorkerRegistrationMode::Upsert,
                 asker: WorkerJobAsker::Discovery,
+                expected_pool_tls_digest: None,
             },
             WorkerJobAsker::Discovery,
         ),
@@ -480,6 +484,7 @@ async fn a_cancelled_registration_cleans_up_for_the_delete_and_a_failed_one_for_
             config: Box::new(WorkerSpec::new(url)),
             registration_mode: WorkerRegistrationMode::CreateOnly,
             asker: WorkerJobAsker::Discovery,
+            expected_pool_tls_digest: None,
         };
         let marks = DashSet::new();
         let finish_write = async {
@@ -636,6 +641,7 @@ async fn a_worker_jobs_result_names_its_worker_masked() {
         asker: WorkerJobAsker::Api,
         config: Box::new(WorkerSpec::new(url)),
         registration_mode: WorkerRegistrationMode::Upsert,
+        expected_pool_tls_digest: None,
     };
     let update: WorkerUpdateRequest =
         serde_json::from_value(serde_json::json!({"labels": {"tier": "a"}})).expect("an update");
@@ -780,6 +786,7 @@ async fn a_registration_registers_one_worker_per_rank_the_engine_names() {
             asker: WorkerJobAsker::Api,
             config: Box::new(WorkerSpec::new(base.as_str())),
             registration_mode: WorkerRegistrationMode::Upsert,
+            expected_pool_tls_digest: None,
         };
 
         let result = execute_job(&job, &context, &marks, None).await;
@@ -1112,6 +1119,7 @@ fn add_worker(base: &str, registration_mode: WorkerRegistrationMode) -> Job {
         asker: WorkerJobAsker::Api,
         config: Box::new(WorkerSpec::new(base)),
         registration_mode,
+        expected_pool_tls_digest: None,
     }
 }
 
@@ -1173,6 +1181,7 @@ async fn a_cancelled_registrations_warning_and_status_name_its_worker_masked() {
         asker: WorkerJobAsker::Api,
         config: Box::new(WorkerSpec::new(url)),
         registration_mode: WorkerRegistrationMode::CreateOnly,
+        expected_pool_tls_digest: None,
     };
     let jobs = [add(&first), add(&second)];
     let marks = DashSet::new();
@@ -2272,6 +2281,7 @@ fn a_put_or_discovery_job_under_a_cancelled_posts_reservation_leaves_its_mark() 
         asker,
         config: Box::new(WorkerSpec::new(url)),
         registration_mode: mode,
+        expected_pool_tls_digest: None,
     };
     for (kind, mode, asker) in [
         (
@@ -2429,6 +2439,7 @@ async fn a_failed_claimed_submission_releases_its_claim() {
         asker: WorkerJobAsker::Api,
         config: Box::new(WorkerSpec::new("http://w:8000")),
         registration_mode: WorkerRegistrationMode::CreateOnly,
+        expected_pool_tls_digest: None,
     };
     assert!(queue.claim_if_idle(&job()));
     assert!(queue.submit_claimed(job()).await.is_err());
@@ -2541,6 +2552,7 @@ async fn an_update_submitted_unless_registering_leaves_a_registrations_entry() {
         asker: WorkerJobAsker::Api,
         config: Box::new(WorkerSpec::new(url)),
         registration_mode: WorkerRegistrationMode::CreateOnly,
+        expected_pool_tls_digest: None,
     };
     assert!(
         queue.claim_if_idle(&registration),
@@ -2632,6 +2644,7 @@ async fn a_claimed_submission_dropped_in_its_slot_wait_leaves_no_entry() {
         asker: WorkerJobAsker::Api,
         config: Box::new(WorkerSpec::new(url)),
         registration_mode: WorkerRegistrationMode::CreateOnly,
+        expected_pool_tls_digest: None,
     };
     assert!(
         queue.claim_if_idle(&registration),
@@ -2732,6 +2745,7 @@ async fn a_registration_cancelled_as_its_registry_step_writes_leaves_no_worker_u
             asker: WorkerJobAsker::Api,
             config: Box::new(spec),
             registration_mode: WorkerRegistrationMode::CreateOnly,
+            expected_pool_tls_digest: None,
         },
         Duration::from_secs(60),
     );
@@ -2905,6 +2919,7 @@ async fn only_a_posts_registration_job_ends_the_run_it_stops_waiting_for() {
             asker,
             config: Box::new(spec),
             registration_mode,
+            expected_pool_tls_digest: None,
         };
 
         let marks = DashSet::new();
@@ -3022,6 +3037,7 @@ async fn a_posts_run_that_completes_after_the_waits_last_read_keeps_its_worker()
         asker: WorkerJobAsker::Api,
         config: Box::new(spec),
         registration_mode: WorkerRegistrationMode::CreateOnly,
+        expected_pool_tls_digest: None,
     };
 
     let marks = DashSet::new();

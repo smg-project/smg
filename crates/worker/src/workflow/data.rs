@@ -15,6 +15,7 @@ use super::{
     removal::WORKER_REMOVAL_WORKFLOW,
 };
 use crate::{
+    connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
     identity::basic::{ConnectionMode, Worker},
     jobs::{WorkerJobAsker, WorkerRegistrationMode},
     model_card::ModelCard,
@@ -160,6 +161,17 @@ pub struct WorkerRegistrationWorkflowData<H: WorkflowHost> {
     /// [`WorkerSpec::url`].
     #[serde(skip, default)]
     pub http_request_base_url: Option<String>,
+    /// Expected `BackendTlsPolicyConfig` BLAKE3 digest for a discovery-queued
+    /// `https://` `InferencePool` registration (kept process-local and outside
+    /// [`WorkerSpec`]). Verified when acquiring the TLS client and before
+    /// committing the worker so a policy rotation/rollback never installs a
+    /// client that disagrees with the recorded discovery fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_pool_tls_digest: Option<[u8; 32]>,
+    /// Live `InferencePool` TLS policy guard captured when the TLS client was
+    /// acquired (transient, never serialized).
+    #[serde(skip, default)]
+    pub pool_tls_policy_guard: Option<PoolTlsPolicyGuard>,
     pub detected_runtime_type: Option<String>,
     /// What the worker's engine reports about itself, as labels. The metadata
     /// read writes it. For a worker whose engine reports nothing ahead of its
@@ -197,6 +209,8 @@ impl<H: WorkflowHost> Clone for WorkerRegistrationWorkflowData<H> {
             http2: self.http2,
             http_client_handle: self.http_client_handle.clone(),
             http_request_base_url: self.http_request_base_url.clone(),
+            expected_pool_tls_digest: self.expected_pool_tls_digest,
+            pool_tls_policy_guard: self.pool_tls_policy_guard.clone(),
             detected_runtime_type: self.detected_runtime_type.clone(),
             discovered_labels: self.discovered_labels.clone(),
             dp_info: self.dp_info.clone(),
@@ -229,6 +243,8 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
             http2: None,
             http_client_handle: None,
             http_request_base_url: None,
+            expected_pool_tls_digest: None,
+            pool_tls_policy_guard: None,
             detected_runtime_type: None,
             discovered_labels: HashMap::new(),
             dp_info: None,
@@ -241,6 +257,50 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
         }
     }
 
+    /// The worker-directed HTTP client, optional SNI-origin dial base URL, and
+    /// optional live `InferencePool` TLS policy guard for the resolved HTTP
+    /// version, re-fetched from the host's cache when a deserialize dropped the
+    /// transient handles.
+    ///
+    /// Fails closed if an attached [`PoolTlsPolicyGuard`]
+    /// has become stale due to a policy rotation or removal mid-workflow.
+    pub fn http_target_with_guard(
+        &self,
+        step_id: &str,
+    ) -> WorkflowResult<(
+        Arc<reqwest::Client>,
+        Option<String>,
+        Option<PoolTlsPolicyGuard>,
+    )> {
+        if let Some(client) = &self.http_client_handle {
+            if let Some(guard) = &self.pool_tls_policy_guard {
+                if !guard.is_current() {
+                    return Err(WorkflowError::StepFailed {
+                        step_id: StepId::new(step_id),
+                        message: STALE_POOL_TLS_POLICY.to_owned(),
+                    });
+                }
+            }
+            return Ok((
+                Arc::clone(client),
+                self.http_request_base_url.clone(),
+                self.pool_tls_policy_guard.clone(),
+            ));
+        }
+        let host = require_host(self.host.as_ref())?;
+        let target = registration_client(
+            host.as_ref(),
+            &self.config,
+            self.http2.unwrap_or(false),
+            self.expected_pool_tls_digest,
+        )
+        .map_err(|message| WorkflowError::StepFailed {
+            step_id: StepId::new(step_id),
+            message,
+        })?;
+        Ok((target.client, target.request_base_url, target.policy_guard))
+    }
+
     /// The worker-directed HTTP client and optional SNI-origin dial base URL
     /// for the resolved HTTP version, re-fetched from the host's cache when a
     /// deserialize dropped the transient handles.
@@ -248,16 +308,8 @@ impl<H: WorkflowHost> WorkerRegistrationWorkflowData<H> {
         &self,
         step_id: &str,
     ) -> WorkflowResult<(Arc<reqwest::Client>, Option<String>)> {
-        if let Some(client) = &self.http_client_handle {
-            return Ok((Arc::clone(client), self.http_request_base_url.clone()));
-        }
-        let host = require_host(self.host.as_ref())?;
-        let target = registration_client(host.as_ref(), &self.config, self.http2.unwrap_or(false))
-            .map_err(|message| WorkflowError::StepFailed {
-                step_id: StepId::new(step_id),
-                message,
-            })?;
-        Ok((target.client, target.request_base_url))
+        self.http_target_with_guard(step_id)
+            .map(|(client, base, _)| (client, base))
     }
 
     /// The worker-directed client for the resolved HTTP version, re-fetched

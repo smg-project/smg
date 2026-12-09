@@ -304,6 +304,7 @@ fn registration(url: &str) -> Job {
         config: Box::new(worker_spec(url)),
         registration_mode: WorkerRegistrationMode::CreateOnly,
         asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
     }
 }
 

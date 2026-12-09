@@ -17,7 +17,10 @@ use super::{
     reach::{http_reachable_with, try_grpc_reachable},
     registration::DETECT_CONNECTION_MODE_STEP,
 };
-use crate::identity::{basic::ConnectionMode, endpoint::Endpoint};
+use crate::{
+    connection::backend_tls::PoolTlsPolicyGuard,
+    identity::{basic::ConnectionMode, endpoint::Endpoint},
+};
 
 /// Detects the connection mode (HTTP or gRPC).
 ///
@@ -47,12 +50,14 @@ impl HttpVersionPolicy {
     }
 }
 
-/// A reachable HTTP worker: the version it answered, the client to keep, and
-/// any SNI-origin dial base URL paired with an IP-pinned TLS client.
+/// A reachable HTTP worker: the version it answered, the client to keep, any
+/// SNI-origin dial base URL paired with an IP-pinned TLS client, and any live
+/// `InferencePool` TLS policy guard.
 struct HttpProbe {
     http2: bool,
     client: Arc<reqwest::Client>,
     request_base_url: Option<String>,
+    policy_guard: Option<PoolTlsPolicyGuard>,
 }
 
 async fn probe_http<H: WorkflowHost>(
@@ -69,20 +74,22 @@ async fn probe_http<H: WorkflowHost>(
     // The worker's key rides on the probe, as on every later request to the
     // worker: an engine whose health route asks for it answers.
     let key = config.api_key.as_deref();
+    let expected_digest = data.expected_pool_tls_digest;
     match policy {
         HttpVersionPolicy::Fixed(http2) => {
-            let target = registration_client(host, config, http2)?;
+            let target = registration_client(host, config, http2, expected_digest)?;
             let probe_url = target.request_base_url.as_deref().unwrap_or(&config.url);
             http_reachable_with(probe_url, timeout, &target.client, key).await?;
             Ok(HttpProbe {
                 http2,
                 client: target.client,
                 request_base_url: target.request_base_url,
+                policy_guard: target.policy_guard,
             })
         }
         HttpVersionPolicy::Negotiate => {
-            let h2 = registration_client(host, config, true)?;
-            let h1 = registration_client(host, config, false)?;
+            let h2 = registration_client(host, config, true, expected_digest)?;
+            let h1 = registration_client(host, config, false, expected_digest)?;
             let h2_url = h2.request_base_url.as_deref().unwrap_or(&config.url);
             let h1_url = h1.request_base_url.as_deref().unwrap_or(&config.url);
             let (h2_result, h1_result) = tokio::join!(
@@ -94,6 +101,7 @@ async fn probe_http<H: WorkflowHost>(
                     http2: true,
                     client: h2.client,
                     request_base_url: h2.request_base_url,
+                    policy_guard: h2.policy_guard,
                 }),
                 (Err(h2_err), Ok(())) => {
                     debug!(
@@ -105,6 +113,7 @@ async fn probe_http<H: WorkflowHost>(
                         http2: false,
                         client: h1.client,
                         request_base_url: h1.request_base_url,
+                        policy_guard: h1.policy_guard,
                     })
                 }
                 (Err(h2_err), Err(h1_err)) => Err(format!("HTTP/2: {h2_err}; HTTP/1.1: {h1_err}")),
@@ -120,6 +129,7 @@ fn record_http<H: WorkflowHost>(
     context.data.http2 = Some(probe.http2);
     context.data.http_client_handle = Some(probe.client);
     context.data.http_request_base_url = probe.request_base_url;
+    context.data.pool_tls_policy_guard = probe.policy_guard;
 }
 
 #[async_trait]

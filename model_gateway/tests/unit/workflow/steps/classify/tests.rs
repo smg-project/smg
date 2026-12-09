@@ -84,3 +84,79 @@ async fn a_redirect_answer_of_the_models_route_names_no_owner() {
         Some("vllm")
     );
 }
+
+#[tokio::test]
+async fn inference_pool_worker_classifies_as_local_without_probing_backend() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    use openai_protocol::worker::WorkerSpec;
+    use smg_worker::{
+        inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
+        jobs::{WorkerJobAsker, WorkerRegistrationMode},
+        labels::DISCOVERY_PROVIDER_LABEL,
+        workflow::WorkerKind,
+    };
+    use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowInstanceId};
+
+    use super::{stated_kind, ClassifyWorkerTypeStep};
+    use crate::{
+        app_context::testing::app_context_for_tests, config::RouterConfig,
+        routers::common::snapshot::WorkerRegistry, workflow::create_worker_workflow_data,
+    };
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let app = Router::new().fallback(move || {
+        let counter = Arc::clone(&counter);
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            StatusCode::OK
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only server verifying ClassifyWorkerTypeStep sends zero probes"
+    )]
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut spec = WorkerSpec::new(format!("https://{addr}"));
+    spec.api_key = Some("should-not-be-sent-on-raw-ip-probe".to_string());
+    spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    spec.labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+
+    assert_eq!(stated_kind(&spec), Some(WorkerKind::Local));
+    assert_eq!(
+        stated_kind(&WorkerSpec::new(format!("https://{addr}"))),
+        None
+    );
+
+    let app_ctx = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
+    let data = create_worker_workflow_data(
+        spec,
+        WorkerRegistrationMode::Upsert,
+        app_ctx,
+        WorkerJobAsker::Discovery,
+    );
+    let mut context = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    let result = ClassifyWorkerTypeStep.execute(&mut context).await.unwrap();
+    server.abort();
+
+    assert!(matches!(result, StepResult::Success));
+    assert_eq!(context.data.worker_kind, Some(WorkerKind::Local));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "ClassifyWorkerTypeStep must never probe a discovery-owned InferencePool worker with the unconfigured client"
+    );
+}

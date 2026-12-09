@@ -333,6 +333,7 @@ async fn a_removal_kept_behind_a_create_runs_when_the_create_leaves_before_its_s
         spec: Box::new(WorkerSpec::new(url)),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
     };
     assert!(queue.claim_if_idle(&add));
     let mut create = Box::pin(queue.submit_claimed(add));
@@ -689,6 +690,7 @@ async fn the_port_states_the_callers_asker_on_the_job() {
         spec: Box::new(WorkerSpec::new(remove_many)),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
     }));
     jobs.remove_workers_at(
         remove_many.to_string(),
@@ -711,6 +713,7 @@ fn worker_jobs_keep_their_status_names_and_address_keys() {
             spec: Box::new(WorkerSpec::new(url)),
             mode: WorkerRegistrationMode::Upsert,
             asker: WorkerJobAsker::Api,
+            expected_pool_tls_digest: None,
         },
         WorkerJob::Update {
             url: url.to_string(),

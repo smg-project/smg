@@ -155,6 +155,7 @@ fn found(url: &str) -> WorkerJob {
         spec: Box::new(WorkerSpec::new(url)),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
     }
 }
 
@@ -819,6 +820,7 @@ async fn an_engine_with_no_info_call_takes_a_changed_spec_and_keeps_its_row_behi
         spec: Box::new(spec),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
     };
     queue
         .submit_and_wait(changed, WAIT)
@@ -913,6 +915,7 @@ async fn a_first_registration_of_an_engine_with_no_model_info_stands_as_it_was_r
         spec: Box::new(spec),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
     };
     queue
         .submit_and_wait(stated, WAIT)
@@ -980,6 +983,7 @@ async fn a_changed_spec_whose_engine_fails_an_info_call_leaves_the_standing_row(
             spec: Box::new(spec),
             mode: WorkerRegistrationMode::Upsert,
             asker: WorkerJobAsker::Discovery,
+            expected_pool_tls_digest: None,
         }
     };
 
@@ -1058,6 +1062,7 @@ async fn a_first_registration_over_http_tells_a_refused_route_from_one_not_offer
             spec: Box::new(spec),
             mode: WorkerRegistrationMode::Upsert,
             asker: WorkerJobAsker::Discovery,
+            expected_pool_tls_digest: None,
         }
     }
 
@@ -1152,6 +1157,7 @@ async fn a_first_registration_whose_engine_hangs_on_a_route_ends_in_the_steps_se
         spec: Box::new(spec),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
     };
     let (store, jobs, queue) = queue(true);
     let written = store.epoch();
