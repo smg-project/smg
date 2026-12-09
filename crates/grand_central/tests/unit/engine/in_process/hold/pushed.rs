@@ -147,7 +147,12 @@ async fn behind_a_spec_that_read_no_report_a_request_is_judged_on_the_last_repor
 #[tokio::test(start_paused = true)]
 async fn a_list_entered_on_the_snapshot_before_reads_the_one_at_hand_at_the_next_upkeep() {
     // Two workers of two requests each: the load limit's ceiling is four.
-    let engine = hosted(&fresh(holding(stock("round_robin"), 1, running_and_sent(), 8)));
+    let engine = hosted(&fresh(holding(
+        stock("round_robin"),
+        1,
+        running_and_sent(),
+        8,
+    )));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     // The snapshot before: no request runs.
