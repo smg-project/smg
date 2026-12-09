@@ -220,6 +220,19 @@ fn a_request_with_no_answer_fails_whatever_the_cell_expects_and_is_named_once() 
     ] {
         assert_eq!(findings_of(&seen, expect), [did_not_come], "{expect}");
     }
+
+    // A send that no entry reads: its lost request fails the cell all the
+    // same, as a send to a worker itself that never left.
+    let mut seen = seen_of(vec![answer(200, Some("idle"), 2)]);
+    let lost = Answer {
+        body: "connection refused".to_string(),
+        ..Answer::default()
+    };
+    seen.answers.insert("other".to_string(), vec![lost]);
+    assert_eq!(
+        findings_of(&seen, "  - answers: { of: burst, status: 200 }"),
+        ["`other`: 1 of 1 answers did not come; the first is answer 1: no answer (connection refused)"]
+    );
 }
 
 #[test]

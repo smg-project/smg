@@ -59,20 +59,58 @@ const PROXIES: [&str; 6] = [
     "ALL_PROXY",
 ];
 
-/// The ports this process has handed to its beds and not taken back. A port
-/// is free when it is picked, and the program it is for binds it a moment
-/// later. Until then the system may offer the same port again, and a bed
-/// that took it would answer in the first one's place.
-static HANDED: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+/// The ports handed to beds and not taken back. A port is free when it is
+/// picked, and the program it is for binds it a moment later. Until then the
+/// system may offer the same port again, and a bed that took it would answer
+/// in the first one's place.
+#[derive(Debug)]
+struct Handed(Mutex<BTreeSet<u16>>);
+
+/// The ports this process has handed to its beds.
+static HANDED: Handed = Handed::new();
+
+impl Handed {
+    const fn new() -> Self {
+        Self(Mutex::new(BTreeSet::new()))
+    }
+
+    /// `count` loopback ports that are free now, each a different one and
+    /// none handed to a bed that still stands. Every port stays bound while
+    /// the others are picked, and so does a port another bed holds, so that
+    /// the system does not offer it twice.
+    fn pick(&'static self, count: usize) -> Result<Ports> {
+        // Declared first, so that a failure gives the ports back once the
+        // lock below is let go.
+        let mut ports = Ports {
+            numbers: Vec::with_capacity(count),
+            from: self,
+        };
+        let mut handed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut listeners = Vec::new();
+        while ports.numbers.len() < count {
+            let listener = TcpListener::bind((HOST, 0)).context("binding a free loopback port")?;
+            let port = listener.local_addr()?.port();
+            if handed.insert(port) {
+                ports.numbers.push(port);
+            }
+            listeners.push(listener);
+        }
+        Ok(ports)
+    }
+}
 
 /// The ports handed to one bed. They go back when the bed is gone.
 #[derive(Debug)]
-struct Ports(Vec<u16>);
+struct Ports {
+    numbers: Vec<u16>,
+    /// Where they were handed, and where they go back.
+    from: &'static Handed,
+}
 
 impl Drop for Ports {
     fn drop(&mut self) {
-        let mut handed = HANDED.lock().unwrap_or_else(PoisonError::into_inner);
-        for port in &self.0 {
+        let mut handed = self.from.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for port in &self.numbers {
             handed.remove(port);
         }
     }
@@ -164,8 +202,8 @@ impl Bed {
         dir: &Path,
         client: &Client,
     ) -> Result<Self> {
-        let ports = free_ports(2 * cell.workers.len() + 2)?;
-        let mut numbers = ports.0.clone().into_iter();
+        let ports = HANDED.pick(2 * cell.workers.len() + 2)?;
+        let mut numbers = ports.numbers.clone().into_iter();
         let mut port = || numbers.next().ok_or_else(|| anyhow!("too few free ports"));
         let (gateway_port, metrics_port) = (port()?, port()?);
         let mut bed = Self {
@@ -392,27 +430,6 @@ pub(crate) fn make_way(path: &Path) -> Result<()> {
         }
         _ => Ok(()),
     }
-}
-
-/// `count` loopback ports that are free now, each a different one and none
-/// handed to another bed of this process. Every port stays bound while the
-/// others are picked, and so does a port another bed holds, so that the
-/// system does not offer it twice.
-fn free_ports(count: usize) -> Result<Ports> {
-    // Declared first, so that a failure gives the ports back once the lock
-    // below is let go.
-    let mut ports = Ports(Vec::with_capacity(count));
-    let mut handed = HANDED.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut listeners = Vec::new();
-    while ports.0.len() < count {
-        let listener = TcpListener::bind((HOST, 0)).context("binding a free loopback port")?;
-        let port = listener.local_addr()?.port();
-        if handed.insert(port) {
-            ports.0.push(port);
-        }
-        listeners.push(listener);
-    }
-    Ok(ports)
 }
 
 /// The rows of a `{"workers": [...]}` answer, which the gateway's worker

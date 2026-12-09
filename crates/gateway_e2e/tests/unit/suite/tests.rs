@@ -17,20 +17,25 @@ expect: [{ answers: { of: one, status: 200 } }]
     cells
 }
 
+/// A run into `out` with stand-in programs that end at once: no worker ever
+/// answers.
+fn stand_ins(out: PathBuf) -> Settings {
+    Settings {
+        programs: Programs {
+            gateway: PathBuf::from("true"),
+            mock_worker: PathBuf::from("true"),
+        },
+        out,
+        jobs: 1,
+    }
+}
+
 #[tokio::test]
 async fn a_cell_whose_bed_does_not_come_up_fails_and_fails_the_run() {
     let root = tempfile::tempdir().unwrap();
     let cells = cells_under(root.path());
     let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
-    // Stand-in programs that end at once: no worker ever answers.
-    let settings = Settings {
-        programs: Programs {
-            gateway: PathBuf::from("true"),
-            mock_worker: PathBuf::from("true"),
-        },
-        out: root.path().join("out"),
-        jobs: 1,
-    };
+    let settings = stand_ins(root.path().join("out"));
     let outcomes = run(vec![only], settings).await.unwrap();
     assert_eq!(outcomes.len(), 1);
     let failed = &outcomes[0];
@@ -95,4 +100,47 @@ fn a_run_folder_that_meets_the_cells_folder_is_refused() {
         fs::read_to_string(spec).unwrap(),
         "apiVersion: smg.policy/v1\n"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let cells = cells_under(root.path());
+    let own = cells.join("plans/only");
+    let only = cell::load(&cells, &own).unwrap();
+    // A run folder that is apart from the cells folder, and in which the
+    // cell's group is a link into the cells: the cell's run folder would be
+    // the cell's own folder.
+    let out = root.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    symlink(cells.join("plans"), out.join("plans")).unwrap();
+    apart(&out, &cells).unwrap();
+    let outcomes = run(vec![only], stand_ins(out)).await.unwrap();
+    let findings = &outcomes[0].findings;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("leads out of the run folder"),
+        "{findings:?}"
+    );
+    // The cell did not run: its spec is whole, and no log stands beside it.
+    assert_eq!(
+        fs::read_to_string(own.join(SPEC_FILE)).unwrap(),
+        "apiVersion: smg.policy/v1\n"
+    );
+    assert!(!own.join("worker-only.log").exists());
+
+    // A run folder that is a link itself is the folder it leads to, and a
+    // cell's run folder lies inside it, whether it stands yet or not.
+    let (real, linked) = (root.path().join("real"), root.path().join("linked"));
+    fs::create_dir_all(&real).unwrap();
+    symlink(&real, &linked).unwrap();
+    inside(&linked.join("plans/only"), &linked).unwrap();
+    inside(
+        &root.path().join("new/plans/only"),
+        &root.path().join("new"),
+    )
+    .unwrap();
 }

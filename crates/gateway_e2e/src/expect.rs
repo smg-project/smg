@@ -20,6 +20,12 @@ const SAME: f64 = 1e-9;
 /// the placeholders of a label's value.
 pub fn check(expected: &[Expectation], seen: &Seen, fill: &dyn Fn(&str) -> String) -> Vec<String> {
     let mut findings = Vec::new();
+    // A request that got no answer fails the cell whether or not an entry
+    // reads its send. It is named once, here: the entries read the answers
+    // that came.
+    for (of, got) in &seen.answers {
+        findings.extend(broken(of, got, "did not come", |answer| !answer.came()));
+    }
     for expectation in expected {
         match expectation {
             Expectation::Answers(want) => match seen.answers.get(&want.of) {
@@ -36,9 +42,8 @@ pub fn check(expected: &[Expectation], seen: &Seen, fill: &dyn Fn(&str) -> Strin
 /// One send's answers against what the cell expects of them.
 fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
     let of = want.of.as_str();
-    // A request that got no answer breaks whatever the cell expects of its
-    // answer, and is named once: the rules below read the answers that came.
-    findings.extend(broken(of, got, "did not come", |answer| !answer.came()));
+    // The rules below read the answers that came: a request that got none
+    // is a finding of its own.
     match &want.status {
         Some(Statuses::Every(status)) => findings.extend(broken(
             of,

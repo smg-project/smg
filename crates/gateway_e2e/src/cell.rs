@@ -24,6 +24,7 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -303,6 +304,14 @@ impl Bound {
     pub fn holds(&self, count: u64) -> bool {
         self.min.is_none_or(|min| count >= min) && self.max.is_none_or(|max| count <= max)
     }
+
+    /// Whether the bound holds of every count: none is under its least, and
+    /// it has no greatest. As a count of answers it expects nothing. Among
+    /// the statuses of a send it still says that the status may be carried,
+    /// and in a step that waits for a report, that a report was read.
+    fn holds_of_all(&self) -> bool {
+        self.min.unwrap_or(0) == 0 && self.max.is_none()
+    }
 }
 
 impl fmt::Display for Bound {
@@ -341,10 +350,6 @@ impl TryFrom<BoundFile> for Bound {
                 min: None,
                 max: None,
             }) => Err("a count with neither `min` nor `max` holds of every number".to_string()),
-            BoundFile::Between(MinMax {
-                min: Some(0),
-                max: None,
-            }) => Err("a count of `min: 0` and no `max` holds of every number".to_string()),
             BoundFile::Between(MinMax { min, max }) => Ok(Self { min, max }),
         }
     }
@@ -532,6 +537,9 @@ impl Cell {
         // The sends whose answers are read, and the ones that stay open.
         let mut read = BTreeSet::new();
         let mut open = BTreeSet::new();
+        // Whether a request of the gateway may still be on its way to a
+        // worker: one of an open send to the gateway.
+        let mut gateway_open = false;
         for (index, step) in self.script.iter().enumerate() {
             let at = || format!("step {} of the script", index + 1);
             match step {
@@ -543,6 +551,16 @@ impl Cell {
                         "{}: two sends are named `{name}`",
                         at()
                     );
+                    // A worker counts its requests in one count. While a
+                    // request of the gateway may arrive, that count cannot
+                    // tell it from one the script sends to the worker
+                    // itself.
+                    ensure!(
+                        send.to.is_none() || !gateway_open,
+                        "{}: a send to a worker itself stands behind an open send to the gateway",
+                        at()
+                    );
+                    gateway_open |= send.open && send.to.is_none();
                     if send.open {
                         open.insert(name);
                     } else {
@@ -565,9 +583,19 @@ impl Cell {
                         at()
                     );
                     ensure!(read.contains(of), "{}: no send is named `{of}`", at());
-                    for worker in answers.worker.keys() {
+                    for (worker, count) in &answers.worker {
                         known(worker).with_context(at)?;
+                        ensure!(
+                            !count.holds_of_all(),
+                            "{}: the count of `{worker}` holds of every number",
+                            at()
+                        );
                     }
+                    ensure!(
+                        !answers.took_ms.is_some_and(|bound| bound.holds_of_all()),
+                        "{}: `took_ms` holds of every time",
+                        at()
+                    );
                     for (name, rule) in &answers.headers {
                         let HeaderRule::Loose(loose) = rule else {
                             continue;
@@ -593,8 +621,13 @@ impl Cell {
                 }
                 Expectation::Received(counts) => {
                     ensure!(!counts.is_empty(), "{}: it names no worker", at());
-                    for worker in counts.keys() {
+                    for (worker, count) in counts {
                         known(worker).with_context(at)?;
+                        ensure!(
+                            !count.holds_of_all(),
+                            "{}: the count of `{worker}` holds of every number",
+                            at()
+                        );
                     }
                 }
                 Expectation::Metric(metric) => {
@@ -650,7 +683,15 @@ impl SendStep {
                 "the path `{path}` does not begin with `/`"
             );
         }
-        for value in self.headers.values() {
+        for (name, value) in &self.headers {
+            // A request with a header that is none would never leave. What
+            // fills a placeholder is an address or a number, so the text
+            // as written tells.
+            ensure!(
+                HeaderName::from_bytes(name.as_bytes()).is_ok()
+                    && HeaderValue::from_bytes(value.as_bytes()).is_ok(),
+                "`{name}` with the value {value:?} is no header a request can carry"
+            );
             filled(value, true)?;
         }
         if let Some(body) = &self.body {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    bed::tests::{bed_of, serving, with_admin},
+    bed::tests::{bed_of, hanging_up, serving, with_admin},
     cell::Bound,
 };
 
@@ -164,22 +164,47 @@ fn a_load_is_held_against_the_bounds_a_step_names() {
 }
 
 #[tokio::test]
-async fn requests_sent_together_are_answered_in_their_own_order_and_a_dead_address_gives_no_answer()
-{
-    // Nothing listens on a port that was just bound and let go.
-    let port = {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.local_addr().unwrap().port()
-    };
+async fn requests_sent_together_are_answered_in_their_own_order_and_one_hung_up_on_has_no_answer() {
+    // A server that ends every connection with no answer.
+    let address = hanging_up();
     let client = http::client().unwrap();
-    let dead = || client.post(format!("http://127.0.0.1:{port}/v1/chat/completions"));
-    let answers = together(vec![dead(), dead(), dead()]).await;
+    let lost = || client.post(format!("{address}/v1/chat/completions"));
+    let answers = together(vec![lost(), lost(), lost()]).await;
     assert_eq!(answers.len(), 3);
     for answer in &answers {
         assert_eq!(answer.status, 0, "{answer:?}");
         assert!(answer.in_short().starts_with("no answer ("), "{answer:?}");
     }
-    assert_eq!(in_turn(vec![dead()]).await.len(), 1);
+    assert_eq!(in_turn(vec![lost()]).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_open_request_that_ended_with_no_answer_fails_the_run() {
+    let client = http::client().unwrap();
+    // A listener that takes a connection and reads nothing: a request to it
+    // stays open.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let silent = format!("http://{}", listener.local_addr().unwrap());
+    let mut open = JoinSet::new();
+    open.spawn(held_open("held".to_string(), 0, client.post(&silent)));
+    none_lost(&mut open).unwrap();
+
+    let lost = open.spawn(held_open(
+        "backlog".to_string(),
+        2,
+        client.post(hanging_up()),
+    ));
+    while !lost.is_finished() {
+        sleep(POLL).await;
+    }
+    let ended = format!("{:#}", none_lost(&mut open).unwrap_err());
+    assert!(
+        ended.starts_with("`backlog`: open request 3 ended with no answer: "),
+        "{ended}"
+    );
+    // The request that is still open is none that ended.
+    none_lost(&mut open).unwrap();
+    open.shutdown().await;
 }
 
 #[tokio::test]
@@ -196,16 +221,6 @@ async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
     // them, so this read is the fifth.
     let busy = bed.worker("busy").unwrap();
     assert_eq!(bed.received(&client, busy).await.unwrap(), 4);
-}
-
-#[test]
-fn a_read_send_to_a_worker_takes_off_only_what_the_worker_counted_of_it() {
-    // Three requests sent and answered: all counted; one refused ahead of
-    // the worker's generation route; a request of the gateway beside them.
-    assert_eq!(counted_of(3, 5, 8), 3);
-    assert_eq!(counted_of(3, 5, 7), 2);
-    assert_eq!(counted_of(3, 5, 9), 3);
-    assert_eq!(counted_of(3, 5, 5), 0);
 }
 
 #[test]

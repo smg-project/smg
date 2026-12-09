@@ -87,6 +87,19 @@ pub fn apart(out: &Path, cells: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Refuses a cell's run folder that lies outside the run folder. A link
+/// that stands on the cell's path there would lead the run to remove and
+/// write its files somewhere else: among the cells, the cell's own spec.
+fn inside(dir: &Path, out: &Path) -> Result<()> {
+    ensure!(
+        whole(dir)?.starts_with(whole(out)?),
+        "its run folder {} leads out of the run folder {}: a link stands on its path",
+        dir.display(),
+        out.display()
+    );
+    Ok(())
+}
+
 /// `path` made absolute, part by part: the links of every part that stands
 /// are followed, and a part that does not stand yet is taken as written,
 /// with a `..` behind it leading back out of it. So the folder a run would
@@ -166,6 +179,7 @@ async fn findings(
     dir: &Path,
     client: &Client,
 ) -> Result<Vec<String>> {
+    inside(dir, &settings.out)?;
     // What an earlier run of the cell saw goes first, so that a run that
     // ends before its checks does not leave the older file as its own.
     bed::make_way(&dir.join(SEEN_FILE))?;

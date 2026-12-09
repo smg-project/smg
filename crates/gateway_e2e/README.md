@@ -48,6 +48,7 @@ Each cell gets a gateway and mock workers of its own, on free loopback ports.
 Its run folder holds each program's log, the spec the gateway ran, and `seen.json`: every answer the cell read.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
 The run folder stands apart from the cells folder: one that is the cells folder, lies inside it or holds it is refused.
+A cell whose own folder there leads out of the run folder, by a link on its path, does not run.
 
 ## A failed cell
 
@@ -130,6 +131,9 @@ Each step is a map of one key: `send`, `wait` or `until`.
 | `body` | The body of each request. | A short chat for the model `mock-model` |
 
 A send states `body` or `prompt_tokens`, not both.
+A send `to` a worker stands ahead of every open send to the gateway.
+A worker counts its requests in one count, which cannot tell a request of the script from a request of the gateway that is still on its way.
+An open request that ends with no answer at all fails the cell.
 
 **`wait`** pauses the script: `wait: { ms: 200 }`.
 
@@ -161,7 +165,7 @@ Each entry is a map of one key: `answers`, `received` or `metric`.
 | `took_ms` | How long each answer took, in milliseconds. |
 
 The worker of an answer is the one the gateway names in the answer's `x-smg-routed-worker-id` header.
-A request that got no answer at all fails the entry, whatever the entry holds.
+A request that got no answer at all fails the cell, whether or not an entry holds its send.
 
 **`received`** holds each worker's own count of the requests the gateway sent it: `received: { idle: 20, busy: 0 }`.
 The requests that the script sent to a worker itself are left out of the count, as far as the worker counted them.
@@ -179,6 +183,8 @@ A worker counts generation requests alone, so an open send `to` a worker on anot
 
 A count is one number, or a map of `min` and `max`: `20`, `{ min: 18 }`, `{ min: 1, max: 3 }`.
 A map names one of the two at least, and so does a header's map of `present`, `min` and `max`: an expectation that holds of every answer is refused.
+So is a count from none up, `{ min: 0 }`, of `worker`, of `received` and of `took_ms`.
+Among the statuses of a send it says that the status may be carried, and in `until` that a report was read.
 
 A text may hold a placeholder:
 

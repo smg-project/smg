@@ -122,8 +122,8 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                     None => None,
                 };
                 if send.open {
-                    for request in requests {
-                        open.spawn(held_open(request));
+                    for (number, request) in requests.into_iter().enumerate() {
+                        open.spawn(held_open(send.name.clone(), number, request));
                     }
                 } else {
                     let mut answers = if send.at_once {
@@ -147,12 +147,15 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                         sent
                     } else {
                         // Every answer is in, so the worker has counted
-                        // what it counts of these requests. One it refused
-                        // ahead of its generation route, as a body over its
-                        // size limit, is none of them: its answer is still
+                        // what it counts of these requests: its count rose
+                        // by them alone, since a cell sends to a worker
+                        // itself only while no request of the gateway is
+                        // on its way. A request the worker refused ahead of
+                        // its generation route, as a body over its size
+                        // limit, is none of them, and its answer is still
                         // read against the cell.
                         let now = bed.received(client, bed.worker(worker)?).await?;
-                        counted_of(sent, before, now)
+                        now.saturating_sub(before)
                     };
                     *own.entry(worker.as_str()).or_default() += of_this_step;
                 }
@@ -169,6 +172,7 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
             .insert(worker.name.clone(), gateways_share(&worker.name, all, own)?);
     }
     seen.metrics = metrics::parse(&http::get_text(client, &bed.metrics).await?);
+    none_lost(&mut open)?;
     open.shutdown().await;
     Ok(seen)
 }
@@ -176,10 +180,25 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
 /// Sends a request that stays open. Its answer is read to the end, so that
 /// a streamed answer is not cut at its first bytes, and each part is let go
 /// before the next is read. The request ends with the cell at the latest.
-async fn held_open(request: RequestBuilder) {
-    if let Ok(mut response) = request.send().await {
-        while let Ok(Some(_)) = response.chunk().await {}
+/// One that ends with no answer is an error that names it.
+async fn held_open(name: String, number: usize, request: RequestBuilder) -> Result<()> {
+    let mut response = request
+        .send()
+        .await
+        .with_context(|| format!("`{name}`: open request {} ended with no answer", number + 1))?;
+    while let Ok(Some(_)) = response.chunk().await {}
+    Ok(())
+}
+
+/// Fails for an open request that has ended with no answer: it did not
+/// stand open, as its cell counts on. A request that is still open, or that
+/// was answered, is none.
+fn none_lost(open: &mut JoinSet<Result<()>>) -> Result<()> {
+    while let Some(ended) = open.try_join_next() {
+        // A task that did not end by itself says nothing of its request.
+        ended.unwrap_or(Ok(()))?;
     }
+    Ok(())
 }
 
 /// Waits until a worker's own count holds the open requests a step sent to
@@ -209,14 +228,6 @@ async fn until_counted(
             COUNT_TIMEOUT.as_secs()
         ),
     }
-}
-
-/// How many of the `sent` requests of a step, all answered, a worker
-/// counted: the rise of its count across the step, and never more than the
-/// step sent. A request of the gateway that reached the worker meanwhile
-/// stays the gateway's.
-fn counted_of(sent: u64, before: u64, now: u64) -> u64 {
-    now.saturating_sub(before).min(sent)
 }
 
 /// The gateway's share of the requests a worker counted: all of them less

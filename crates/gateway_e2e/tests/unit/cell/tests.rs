@@ -325,10 +325,21 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "- received: { idle: {} }",
             "a count with neither `min` nor `max` holds of every number",
         ),
+        // A count of answers from none up holds of every number too.
         (
             "- received: { idle: 20 }",
             "- received: { idle: { min: 0 } }",
-            "a count of `min: 0` and no `max` holds of every number",
+            "the count of `idle` holds of every number",
+        ),
+        (
+            "worker: { idle: { min: 18 } }",
+            "worker: { idle: { min: 0 } }",
+            "the count of `idle` holds of every number",
+        ),
+        (
+            "took_ms: { max: 500 }",
+            "took_ms: { min: 0 }",
+            "`took_ms` holds of every time",
         ),
         (
             "took_ms: { max: 500 }",
@@ -356,6 +367,18 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "path: \"@other.example/v1/completions\"",
             "does not begin with `/`",
         ),
+        // A header that no request can carry, by its name and by its value:
+        // such a request would never leave.
+        (
+            "headers: { x-key: \"key-${n}\" }",
+            "headers: { \"x key\": \"key-${n}\" }",
+            "`x key` with the value \"key-${n}\" is no header a request can carry",
+        ),
+        (
+            "headers: { x-key: \"key-${n}\" }",
+            "headers: { x-key: \"key\\n${n}\" }",
+            "`x-key` with the value \"key\\n${n}\" is no header a request can carry",
+        ),
     ] {
         let refusal = refusal(&edited(from, to));
         assert!(refusal.contains(said), "{to}: {refusal}");
@@ -369,6 +392,45 @@ expect: [{ answers: { of: one } }]
     assert!(refusal(nothing_expected).contains("it expects nothing of the answers"));
     let no_expectation = nothing_expected.replace("[{ answers: { of: one } }]", "[]");
     assert!(refusal(&no_expectation).contains("`expect` expects nothing"));
+
+    // A worker's one count cannot tell a request the script sends it from a
+    // request of the gateway that is still on its way.
+    let behind_an_open_send = "
+shows: A cell.
+workers: [{ name: only }]
+script:
+  - send: { as: held, open: true }
+  - send: { as: direct, to: only }
+expect: [{ received: { only: 1 } }]
+";
+    assert!(refusal(behind_an_open_send).contains(
+        "step 2 of the script: a send to a worker itself stands behind an open send to the gateway"
+    ));
+}
+
+#[test]
+fn a_count_from_none_up_is_read_where_it_says_something() {
+    // Among a send's statuses it says that a status may be carried, and in
+    // a step that waits it says that a report was read.
+    let cell = parse(
+        "
+shows: A cell.
+workers: [{ name: only }]
+script:
+  - until: { gateway_reads: { worker: only, running: { min: 0 } } }
+  - send: { as: mixed, count: 8 }
+expect:
+  - answers: { of: mixed, status: { 200: { min: 0 }, 429: { min: 0 } } }
+",
+    )
+    .unwrap();
+    let Expectation::Answers(answers) = &cell.expect[0] else {
+        panic!("the entry is one of answers");
+    };
+    let Some(Statuses::Counted(statuses)) = &answers.status else {
+        panic!("the statuses are counted");
+    };
+    assert!(statuses[&200].holds(0) && statuses[&429].holds(8));
 }
 
 #[test]

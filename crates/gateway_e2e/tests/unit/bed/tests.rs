@@ -23,16 +23,11 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
             })
             .collect(),
         programs: Vec::new(),
-        _ports: Ports(Vec::new()),
+        _ports: Ports {
+            numbers: Vec::new(),
+            from: &HANDED,
+        },
     }
-}
-
-/// Whether this process has handed the port to a bed that still stands.
-fn handed(port: u16) -> bool {
-    HANDED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains(&port)
 }
 
 /// Gives the bed's worker `name` an admin API at `admin`, which calls the
@@ -67,6 +62,19 @@ pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> Strin
                 body.len()
             );
             let _ = stream.write_all(answer.as_bytes());
+        }
+    });
+    address
+}
+
+/// A server on a loopback port that ends every connection with no answer,
+/// until the test's process ends. Its address is returned.
+pub(crate) fn hanging_up() -> String {
+    let listener = TcpListener::bind((HOST, 0)).unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
         }
     });
     address
@@ -138,32 +146,34 @@ fn a_routed_address_names_its_worker() {
 
 #[test]
 fn free_ports_are_each_a_different_one() {
-    let ports = free_ports(8).unwrap();
-    let different: BTreeSet<u16> = ports.0.iter().copied().collect();
+    let ports = HANDED.pick(8).unwrap();
+    let different: BTreeSet<u16> = ports.numbers.iter().copied().collect();
     assert_eq!(different.len(), 8);
-    assert!(ports.0.iter().all(|port| *port != 0));
+    assert!(ports.numbers.iter().all(|port| *port != 0));
 }
 
 #[test]
 fn a_port_handed_to_a_bed_is_handed_to_no_other_until_that_bed_is_gone() {
+    // A set of this case's own. No other case takes from it or gives back
+    // to it, so it holds what this case's beds were handed and nothing else.
+    static OWN: Handed = Handed::new();
+    let held = |port: &u16| OWN.0.lock().unwrap().contains(port);
+
     // The first bed's ports are bound by nothing here, as before its
     // programs bind them: the second bed still gets none of them.
-    let first = free_ports(8).unwrap();
-    let second = free_ports(8).unwrap();
-    assert!(first.0.iter().all(|port| !second.0.contains(port)));
-    let numbers = first.0.clone();
-    assert!(numbers.iter().all(|port| handed(*port)));
-
-    // The ports go back with the bed. They are bound here meanwhile, as a
-    // bed's programs bind them, so that no other case is offered one.
-    let bound: Vec<TcpListener> = numbers
+    let first = OWN.pick(8).unwrap();
+    let second = OWN.pick(8).unwrap();
+    assert!(first
+        .numbers
         .iter()
-        .map(|port| TcpListener::bind((HOST, *port)).unwrap())
-        .collect();
+        .all(|port| !second.numbers.contains(port)));
+    assert!(first.numbers.iter().all(held));
+
+    // The ports go back with the bed, and the other bed's stay.
+    let numbers = first.numbers.clone();
     drop(first);
-    assert!(numbers.iter().all(|port| !handed(*port)));
-    assert!(second.0.iter().all(|port| handed(*port)));
-    drop(bound);
+    assert!(!numbers.iter().any(held));
+    assert!(second.numbers.iter().all(held));
 }
 
 #[tokio::test]
