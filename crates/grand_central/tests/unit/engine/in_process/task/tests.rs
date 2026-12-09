@@ -368,13 +368,14 @@ async fn an_engine_whose_document_reads_no_report_reads_no_snapshot() {
 
 /// The channel a host handed once serves each document put in force
 /// later. Under a document that reads no report the task keeps the
-/// channel's newest snapshot all the same, and nothing reads it. A
-/// document that reads reports, put in force with no second hand-over,
-/// finds that snapshot at hand: a decision picks by it at once, with no
-/// upkeep between the document and the decision. A publication that the
-/// task has not told yet is read by no decision: the task tells it at its
-/// next step, and the decisions behind that read it. A document that
-/// reads none again leaves the task its snapshot.
+/// channel's newest snapshot all the same, at the hand-over and at each
+/// publication, and nothing reads it. A document that reads reports, put
+/// in force with no second hand-over, finds the last of them at hand: a
+/// decision picks by it at once, with no upkeep between the document and
+/// the decision. A publication that the task has not told yet is read by
+/// no decision: the task tells it at its next step, and the decisions
+/// behind that read it. A document that reads none again leaves the task
+/// its snapshot.
 #[tokio::test(start_paused = true)]
 async fn a_channel_handed_once_serves_each_document_put_in_force_later() {
     let engine = preset("random");
@@ -385,13 +386,18 @@ async fn a_channel_handed_once_serves_each_document_put_in_force_later() {
     let task = running(&engine).await;
     assert!(engine.loads.newest().is_some(), "kept under the first");
 
+    // A publication under the document that reads none: the task takes it
+    // and keeps it, told to nobody.
+    feed.publish(&reports(4, 3));
+    settle().await;
+
     // A publication that the task has not told yet, and then the document.
     feed.publish(&reports(4, 1));
     let applied = engine.apply(stock("least_load", 2));
     applied.expect("a number above the standing one");
     for seed in 0..32 {
         let place = picked(&engine, &asks(seed, &members, None));
-        assert_eq!(place, 2, "seed {seed}: the snapshot the task kept");
+        assert_eq!(place, 3, "seed {seed}: the snapshot the task kept last");
     }
     settle().await;
     for seed in 0..32 {
