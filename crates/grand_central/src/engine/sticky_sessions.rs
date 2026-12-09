@@ -1100,10 +1100,10 @@ pub struct SessionTable {
     /// before their pass is due. `u64::MAX` where no rule sweeps.
     next_pass_micros: AtomicU64,
     /// The sweep interval: the shortest among the rules that the bindings of
-    /// the document in force name, so no rule's interval defers another rule's expiry; `0`
-    /// never sweeps (no rule has had a TTL). A word a document re-sets
-    /// ([`Self::set_times`]), read by the sweep, and by an engine that
-    /// hands its document's times to the table a host keeps
+    /// the document in force name, so no rule's interval defers another
+    /// rule's expiry; `0` never sweeps (no rule has had a TTL). A word a
+    /// document re-sets ([`Self::set_times`]), read by the sweep, and by an
+    /// engine that hands its document's times to the table a host keeps
     /// (`Engine::share_sessions`).
     sweep_micros: AtomicU64,
     /// The workers that left membership while their pins stand

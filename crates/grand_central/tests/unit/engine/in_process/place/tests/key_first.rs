@@ -203,7 +203,7 @@ fn first_of(
 /// alone takes a word of a lease, it keeps no sample, and one pick decides
 /// every single place for a request that states no key. So under the stock
 /// rule on each of the three presets one pick decides, by each assignment,
-/// under the preset `manual`, and where a binding that states the rule
+/// under the preset `manual`, and where a binding that names the rule
 /// stands ahead of one that states none. A sample kept has a decision
 /// asked, and so has a stage that takes a word of a lease beside the
 /// table, and a place that asks more than a pick of a request with no key:
@@ -387,7 +387,7 @@ fn a_request_that_states_a_key_is_its_rules_with_its_key_derived_once() {
     }
 }
 
-/// A request of a binding that states no rule is asked no key: under a
+/// A request of a binding that names no rule is asked no key: under a
 /// document whose rule stands on another binding, a request that carries
 /// the header its own binding names as a routing value's source is picked
 /// with no read of it, and takes no lease. Asked through the call as asked

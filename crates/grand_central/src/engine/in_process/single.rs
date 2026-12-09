@@ -232,7 +232,7 @@ pub(super) enum Ahead {
 /// Under a document that takes no word on a lease the place is the whole
 /// answer. Under one whose session table alone takes a word it is the whole
 /// answer too, on the pick's one read of its worker: the table has no word
-/// for a pick made under a binding that states no rule, or for a request
+/// for a pick made under a binding that names no rule, or for a request
 /// that states no key of its rule, as a whole pass's lease has it
 /// ([`issued`]). Any other pick is noted ([`noted`]).
 pub(super) fn alone(
@@ -1916,7 +1916,7 @@ pub(super) fn shed(
 /// Under a document that takes no word a pick has no lease: no id is
 /// taken, and its guard owes the engine nothing. Nor has a pick the
 /// session table has no word for ([`SessionVerdict::None`]: a request
-/// with no key or under a binding that states no rule, and any other pick
+/// with no key or under a binding that names no rule, and any other pick
 /// the table is told nothing of) under a document whose session table
 /// alone takes one: the table passes such a dispatch by. A stage or a
 /// count of sends that takes a word keeps every pick's lease.
@@ -2054,7 +2054,7 @@ pub(super) fn issued_where_kept(
             decided.decision.pick().is_none_or(|pick| {
                 pick.session_verdict == SessionVerdict::None && !pick.untold()
             }),
-            "no binding states a sessions rule where a count of sends alone takes a lease's word"
+            "no binding names a sessions rule where a count of sends alone takes a lease's word"
         );
         made.dated.keep(now, request.facts.now_micros);
     } else {
@@ -2141,7 +2141,7 @@ fn leased_by<const KEPT: bool>(
 /// three itself at its send
 /// ([`Placement::sent`](crate::tracking::Placement::sent)), by what the
 /// call that placed the request states of it (`place::owing`). Such a
-/// place's binding states no sessions rule, so the pick is the profile's
+/// place's binding names no sessions rule, so the pick is the profile's
 /// own and its session table has no word for it. It names no admission
 /// either: a request of it books nothing a load limit would end, and the
 /// load limits take its send by its worker.
@@ -2196,7 +2196,7 @@ pub(super) fn unleased(decision: Decision, later: bool, whole: &mut Option<(Deci
         decision
             .pick()
             .is_none_or(|pick| { pick.session_verdict == SessionVerdict::None && !pick.untold() }),
-        "no binding states a sessions rule where a count of sends alone takes a lease's word"
+        "no binding names a sessions rule where a count of sends alone takes a lease's word"
     );
     let decided = DecideOutcome {
         decision,

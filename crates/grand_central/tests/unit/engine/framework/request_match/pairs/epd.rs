@@ -312,7 +312,7 @@ fn an_epd_bindings_sessions_rule_stands_beside_a_match_on_the_request() {
     let stock = StageRegistry::builtin();
     let by_binding = StageRegistry::builtin().keying_by_binding();
     let profiles = r#"{"encode":"first","prefill":"second","decode":"third"}"#;
-    // Where both of the model's `epd` bindings state the rule they name one
+    // Where both of the model's `epd` bindings follow the rule they name one
     // key, and the stock catalog takes the document too.
     let both = format!("{{{SIZED},{EPD}{SESSIONS}}},{}", rest(profiles, SESSIONS));
     let alike = ruled(&both);

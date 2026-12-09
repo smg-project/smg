@@ -1354,7 +1354,7 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
 /// as the read by each request does. Where the later of the two states no
 /// rule the stock table refuses the document, and over a catalog that
 /// says its host keys by the binding the read by the model answers none.
-/// Two bindings that state no rule name no key: the stock table takes
+/// Two bindings that follow no rule name no key: the stock table takes
 /// them, and the read answers none, as before.
 #[test]
 fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {

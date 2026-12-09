@@ -1264,7 +1264,7 @@ fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding
             assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         }
     }
-    // Where both of the model's pair bindings state the rule they name one
+    // Where both of the model's pair bindings follow the rule they name one
     // key, and the stock catalog takes the document too.
     let both =
         format!(r#"{{{SIZED},{PAIR},{SESSIONS}}},{{"match":{{"model":"m"}},{PAIR},{SESSIONS}}}"#);
@@ -1279,7 +1279,7 @@ fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding
         let validated = ruled(&single).validate_in(catalog, &[]);
         assert!(validated.is_ok(), "{:?}", validated.err());
     }
-    // Under no match a pair's binding states the rule, as before.
+    // Under no match a pair's binding names the rule, as before.
     let plain = format!(r#"{{"match":{{"model":"m"}},{PAIR},{SESSIONS}}}"#);
     for catalog in [&stock, &by_binding] {
         let validated = ruled(&plain).validate_in(catalog, &[]);
@@ -1287,7 +1287,7 @@ fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding
     }
 }
 
-/// Under a model's pair bindings that state no sessions rule, a decode
+/// Under a model's pair bindings that name no sessions rule, a decode
 /// decided after its prefill answers alike whichever of them its request
 /// takes. The bindings name one decode profile and one word for a pool
 /// the overload veto empties, and the call reads nothing else of its

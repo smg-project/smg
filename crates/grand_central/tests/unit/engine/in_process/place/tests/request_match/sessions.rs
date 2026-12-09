@@ -176,7 +176,7 @@ fn the_bindings_of_a_model_share_a_keys_pin() {
     }
 }
 
-/// A request whose binding states no rule carries no key and moves no
+/// A request whose binding names no rule carries no key and moves no
 /// pin, whichever of the model's bindings states one. Its requests take
 /// the list's turns, and the pinned session keeps its worker behind them.
 #[test]
@@ -203,7 +203,7 @@ fn a_request_whose_binding_states_no_rule_carries_no_key() {
 /// A host that holds a tenant's fingerprint alone states that, as an SMG
 /// gateway does, and the call reads the request's key off the tenant's own
 /// binding all the same: the lookup reads the tenant as the decision does.
-/// Here the tenant's binding states the rule and the last binding none, in
+/// Here the tenant's binding names the rule and the last binding none, in
 /// a host that states a tenant. The tenant's keyed request goes back to
 /// its worker, under its own binding. Another tenant's carries no key,
 /// whatever its header, and takes the list's turns.
@@ -286,7 +286,7 @@ fn a_canary_beside_a_rule_and_a_match_draws_a_session_by_its_key() {
 
 /// A request that names its profile is keyed as any request its binding
 /// takes: the call reads its key off that binding, and the binding's rule
-/// pins it. Here a long prompt's binding states the rule and lets a request
+/// pins it. Here a long prompt's binding names the rule and lets a request
 /// name its profile, in a host that hands the engine a request's name. A
 /// session's requests that name `turns` stay on the worker `turns` first
 /// gave them, where requests of no key that name it take the list's turns.

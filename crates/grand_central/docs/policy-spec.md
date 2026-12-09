@@ -1725,13 +1725,13 @@ A host builds its workers with one default set of thresholds, so a spec's bindin
 ### Sessions
 
 The spec lists its sticky rules by name under `sessions`.
-A rule's name starts with a lowercase letter followed by lowercase letters, digits or underscores, at most 63 bytes in all.
+A rule's name starts with a lowercase letter followed by lowercase letters, digits or underscores, at most 63 bytes in all: `by_talk`, not `by-talk`.
 `bindings[].sessions` names the one rule a binding follows.
 Several bindings can name the same rule.
 [Keep a user on one worker](keep-a-user-on-one-worker.md#a-sessions-rule) shows a whole spec.
 
 The validator checks each rule's shape once and reports a bad field at `sessions.<name>.<field>`.
-A rule that no binding names pins nothing.
+A rule that no binding names is checked too, passes in silence and pins nothing.
 An unlisted name is refused at `bindings[i].sessions` with the reason "a rule the document lists under `sessions`".
 
 The rule pins a key to a worker, and a later request of the key follows that pin where it can.

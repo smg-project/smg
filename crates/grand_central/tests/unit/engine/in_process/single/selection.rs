@@ -353,7 +353,7 @@ fn a_place_picked_under_a_document_that_takes_a_word_is_noted() {
 
 /// Under a document whose session table alone takes a word on a lease,
 /// a plain request of a place one pick decides is answered the place,
-/// as under a document that takes no word: its binding states no rule,
+/// as under a document that takes no word: its binding names no rule,
 /// so the table has no word for its pick. No request is made and no
 /// lease takes an id.
 #[test]

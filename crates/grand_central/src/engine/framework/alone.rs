@@ -1098,7 +1098,7 @@ impl Engine {
 
     /// Whether every request of the document is a single request that a
     /// host which feeds `fed` has decided whole in its own process. Each
-    /// binding plans single requests alone and states no sessions rule,
+    /// binding plans single requests alone and names no sessions rule,
     /// and each place of it is one of two:
     ///
     /// - one pick of its picker decides it ([`Self::not_alone`]), which
@@ -1173,7 +1173,7 @@ impl Engine {
     ///
     /// Nothing stands in the way of a place whose profile's stages ask no
     /// more than one pick of its picker ([`Self::stage_in_the_way`]) under
-    /// a binding that states no sessions rule, no shadow, no canary, and
+    /// a binding that names no sessions rule, no shadow, no canary, and
     /// no label and no fact of the request in its `match`
     /// ([`Self::labels_at`], [`Self::asks_at`]). A profile
     /// whose picker leaves the placement to its binding's sessions rule

@@ -13,10 +13,9 @@
 //! binding's fields as they stand and differs in its profiles alone. The
 //! two specs state every other block alike (`view`, `index`, `signals`,
 //! `sessions`, `admissions`, `plans`, `explain`), and each `plugins` entry
-//! both name:
-//! an audit changes nothing of the live decisions. A `plugins` entry is
-//! the one thing an audit adds beside its profiles, where a copied profile
-//! names it.
+//! both name: an audit changes nothing of the live decisions. A `plugins`
+//! entry is the one thing an audit adds beside its profiles, where a
+//! copied profile names it.
 //!
 //! A profile the audited spec states for itself runs as the shadow of a
 //! binding that names it for its live decisions, and nowhere else. One

@@ -1057,7 +1057,7 @@ fn lacks_in(document: &PolicySpec, catalog: &StageRegistry) -> Option<(String, &
 /// alone: the earlier or the later. Behind a binding that asks
 /// nothing and names the model the two share no request, and the document
 /// stands. A rule on another model's binding is no second key. Two
-/// bindings that state no rule are taken, as before. A catalog that says
+/// bindings that name no rule are taken, as before. A catalog that says
 /// the word takes each of these documents. An id a rule issues is one
 /// source more of its key: under a host that issues ids, two rules of one
 /// header are one key where both issue an id or neither does.

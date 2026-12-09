@@ -280,7 +280,7 @@ fn rotation_under_a_sessions_rule(assignment: Option<Assignment>) -> PolicySpec 
 
 /// A retry that names no session key is decided as [`decide`] decides it
 /// under a sessions rule too, on both roads, the retry's form beside the
-/// plain decision: under a document whose binding states a sessions rule
+/// plain decision: under a document whose binding names a sessions rule
 /// and whose picker is the rotation, with a new key assigned as the preset
 /// says, to the fewest requests, to the fewest keys and by the profile's
 /// stages. The fleets rest, differ worker by worker, and move between two

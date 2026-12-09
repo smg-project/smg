@@ -111,14 +111,13 @@
 //! A key's own rule is not known until a decision reads it. So a restored
 //! pin ends as a key of the shortest idle time among the sessions rules
 //! that the bindings of the document in force name does ([`pins_end`]): at
-//! that rule's first sweep
-//! at or after the end of its idle time, counted from its last request.
-//! That request is dated `idle_ms` before the read of the last page, so a
-//! pin can stand longer by the time its pages took. A key of a longer rule
-//! can be forgotten early. Where no rule states an idle time the pin has
-//! no end, as a read under such a rule leaves it. Under a document whose
-//! bindings name no sessions rule no pin is restored: no decision reads the
-//! table.
+//! that rule's first sweep at or after the end of its idle time, counted
+//! from its last request. That request is dated `idle_ms` before the read
+//! of the last page, so a pin can stand longer by the time its pages took.
+//! A key of a longer rule can be forgotten early. Where no rule states an
+//! idle time the pin has no end, as a read under such a rule leaves it.
+//! Under a document whose bindings name no sessions rule no pin is
+//! restored: no decision reads the table.
 //!
 //! A pin stated at the field's most, 49.7 days, idled that long or longer.
 //! Its age is not known, so it is restored only where no rule states an

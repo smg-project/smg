@@ -22,7 +22,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `signals` | map of name to signal | At most 64; a name is a lower-case letter, then lower-case letters, digits and `_`, 63 bytes at most | Empty | The named report values the spec's stages read. |
 | `plugins` | map of name to plugin | Each a plugin loaded under that name | Empty | The plugins the spec's profiles name. |
 | `profiles` | map of name to profile | 1 to 65535; a name of one character or more | Required | The profiles. |
-| `sessions` | map of name to rule | A name is written as a signal's | Empty | The sticky rules that bindings can name. |
+| `sessions` | map of name to rule | A name is written as a signal's: `by_talk` is taken, and `by-talk` is refused | Empty | The sticky rules that bindings can name. |
 | `admissions` | map of name to admission | At most 16; a name is written as a signal's | Empty | The holds and rate limits that bindings refer to. |
 | `tenants` | map of tenant id to tenant | At most 1,024 ids, each of one character or more; the key `"*"` stands beside them | Empty | What the spec states of each tenant. |
 | `plans` | map | See below | See below | The plans' rules. |

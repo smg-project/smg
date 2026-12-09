@@ -1220,7 +1220,7 @@ enum KeyAnswer {
 /// list found it once. A request of another model than the list's finds
 /// it by the model, as a making does. The short path asks at a place
 /// under a sessions rule and nowhere else ([`super::super::single::alone_by`]):
-/// a request of a binding that states no rule pays no read of a header.
+/// a request of a binding that names no rule pays no read of a header.
 ///
 /// A request that states a key is its rule's. Under a document that names
 /// a place whose rule lets a key's pin be followed

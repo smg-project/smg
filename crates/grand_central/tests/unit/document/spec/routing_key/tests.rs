@@ -1,5 +1,8 @@
 use super::*;
-use crate::document::spec::PolicySpec;
+use crate::{
+    document::{spec::PolicySpec, AppliedSpec},
+    engine::Phase,
+};
 
 /// The sources of the one binding of a document with this `routing_key`
 /// block, under a view that lists `x-smg-routing-key` alone.
@@ -613,4 +616,30 @@ mod issued {
             issues.headers().collect::<Vec<_>>()
         );
     }
+}
+
+/// Bindings that name one sessions rule and write no `routing_key` read
+/// the rule's own headers. An applied spec builds the rule's sources once,
+/// and each such binding holds that one list: a rule of many headers
+/// under many bindings is built as one rule. A binding with a
+/// `routing_key` of its own holds its own list.
+#[test]
+fn the_bindings_of_one_rule_share_the_rules_sources() {
+    let document: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},"profiles":{"p":{"pick":"best"}},
+            "sessions":{"sticky":{"sticky_header":"x-talk"},"keyed":{"ttl_s":600}},
+            "bindings":[{"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
+                        {"match":{"model":"chat/*"},"profile":"p","sessions":"sticky"},
+                        {"match":{"model":"*"},"profile":"p","sessions":"keyed",
+                         "routing_key":{"sources":[{"header":"x-talk"}]}}]}"#,
+    )
+    .expect("a well-formed document");
+    let applied = AppliedSpec::validate(&document).expect("the document validates");
+    let of = |model| {
+        let sources = applied.key_sources_for(model, Phase::Single);
+        sources.expect("the binding's sources")
+    };
+    let (code, chat, rest) = (of("code/a"), of("chat/a"), of("other"));
+    assert!(Arc::ptr_eq(&code.sources, &chat.sources));
+    assert!(!Arc::ptr_eq(&code.sources, &rest.sources));
 }

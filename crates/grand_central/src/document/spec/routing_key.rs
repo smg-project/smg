@@ -32,6 +32,8 @@
 //! [`RequestFacts::ring_positions`]: crate::engine::RequestFacts::ring_positions
 //! [`RequestFacts::session_key`]: crate::engine::RequestFacts::session_key
 
+use std::sync::Arc;
+
 use crate::{
     document::spec::{BindingSpec, PolicySpec, RoutingKeySpec, SessionsSpec, ViewSpec, KEY_BYTES},
     engine::view::{fingerprint, Identity},
@@ -78,7 +80,9 @@ pub(crate) const ISSUED_BYTES: usize = 32;
 /// [`AppliedSpec::key_sources_for`]: crate::document::AppliedSpec::key_sources_for
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeySources {
-    sources: Box<[Source]>,
+    /// The sources in the order they are read. The bindings that read one
+    /// sessions rule's own headers share one list.
+    sources: Arc<[Source]>,
     strip_lineage: bool,
     /// The header of the block's target source, where it names one
     /// ([`Self::target`]): no source of a key.
@@ -323,7 +327,7 @@ impl KeySources {
             kept: KeptName::default(),
             ..under.clone()
         };
-        let mut sources = std::mem::take(&mut self.sources).into_vec();
+        let mut sources = self.sources.to_vec();
         sources.push(issued);
         self.sources = sources.into();
         self
@@ -464,7 +468,7 @@ impl KeySources {
         header: &impl SourceRead<'a>,
         rid: Option<&'a str>,
     ) -> Option<(DerivedKey<'a>, &'a str)> {
-        for source in &self.sources {
+        for source in self.sources.iter() {
             if source.client {
                 continue;
             }
@@ -536,7 +540,7 @@ impl KeySources {
     /// [`Self::session`] is.
     #[inline(always)]
     pub(crate) fn client<'a>(&self, header: &impl SourceRead<'a>) -> Option<&'a str> {
-        for source in &self.sources {
+        for source in self.sources.iter() {
             if !source.client {
                 continue;
             }

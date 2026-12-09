@@ -658,7 +658,7 @@ fn a_keyed_encode_request_is_pinned_under_the_rule_of_the_binding_that_takes_it(
     }
 }
 
-/// An encode request whose binding states no rule carries no key and moves
+/// An encode request whose binding names no rule carries no key and moves
 /// no pin, whichever of the model's `epd` bindings states one. Each side of
 /// its pair takes its list's turns, and the pinned session keeps its pair
 /// behind them.
@@ -981,7 +981,7 @@ fn an_encode_requests_two_calls_read_the_routing_key_of_the_binding_each_request
 
 /// A sessions rule pins the key an `epd` binding reads by its routing key,
 /// at each of an encode request's two calls, as it pins a pair's. Here the
-/// short prompts' binding states a rule that names no header beside its
+/// short prompts' binding names a rule that names no header beside its
 /// key, and the long prompts' binding states none. A session's first short
 /// request is sent on both sides, and pins its key there. Its second one
 /// asks its decode again behind the prefill's send, when the other decode

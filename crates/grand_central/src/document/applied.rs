@@ -217,8 +217,20 @@ impl AppliedSpec {
         digest: Digest,
         (engine, depth, signal_columns): (Engine, HashDepths, Arc<[SignalColumn]>),
     ) -> Self {
-        let sources = |binding| KeySources::of_binding(binding, document);
-        let key_sources: Box<[_]> = document.bindings.iter().map(sources).collect();
+        // A binding with no `routing_key` reads the own headers of the rule it
+        // names, as every such binding of the rule does: the rule's sources
+        // are built once, and those bindings share them.
+        let mut by_rule = BTreeMap::new();
+        let bindings = document.bindings.iter();
+        let key_sources: Box<[_]> = bindings
+            .map(|binding| match (&binding.routing_key, &binding.sessions) {
+                (None, Some(rule)) => by_rule
+                    .entry(rule.as_str())
+                    .or_insert_with(|| KeySources::of_binding(binding, document))
+                    .clone(),
+                _ => KeySources::of_binding(binding, document),
+            })
+            .collect();
         // A prefix's depth is a ring's alone: every other stage that reads
         // the hashes reads them whole. The lookup of what the workers hold
         // reads them for its stage, whatever that stage declares of them.

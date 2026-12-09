@@ -1562,12 +1562,12 @@ fn canary_decode_profile(b: &BindingSpec) -> Option<&str> {
 /// A rule that issues an id names one source more, so two rules of one
 /// header where one alone issues an id name two keys.
 ///
-/// Two bindings are asked only where one of them states a rule. A binding
+/// Two bindings are asked only where one of them names a rule. A binding
 /// beside a match names no other source: its routing key is refused
 /// ([`note_beside_request_match`]). Two that differ are refused by the
 /// later binding's rule, with the place of the earlier one, as a pair's
 /// field that differs is ([`check_pairs_alike`]). The later binding may
-/// state no rule of its own: the path then names where one is owed.
+/// name no rule of its own: the path then names where one is owed.
 /// The bindings of `document` stand place for place with the built ones
 /// `beside` asks.
 fn check_keys_alike(document: &PolicySpec, beside: &BesideAPair<'_>) -> Result<(), SpecError> {

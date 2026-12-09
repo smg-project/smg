@@ -1624,9 +1624,9 @@ const OVERRIDE_INFLIGHT_CAP: u16 = 2;
 /// the pair's two sides and no item. A pair may hold one side under
 /// `consistent_hashing`, which keeps the key's handling to itself. The
 /// binding's rule then names the other side and covers it alone (the
-/// rule's `sides`), under either plan. A
-/// pair with that policy on both sides gets no rule, and one with a
-/// `manual` side beside a side the override places is refused.
+/// rule's `sides`), under either plan. A pair with that policy on both
+/// sides gets no rule, and one with a `manual` side beside a side the
+/// override places is refused.
 fn override_rule(config: &RoutingSettings) -> Result<SessionsSpec, RoutingSettingsError> {
     let sticky = &config.routing_key_override;
     let (ttl_s, sweep_s) = pin_times(

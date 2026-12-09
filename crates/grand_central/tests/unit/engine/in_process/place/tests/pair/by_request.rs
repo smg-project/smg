@@ -557,7 +557,7 @@ const KEY: &str = "s-1";
 
 /// [`sized_pairs`] under `generation`, read by the header `x-talk`, in a
 /// host that keys a request by its own binding. With a `cap`, the short
-/// prompts' binding states a sessions rule by that header, which lets a
+/// prompts' binding names a sessions rule by that header, which lets a
 /// worker hold `cap` requests of a key. The long prompts' binding states no
 /// rule under either.
 fn talks(cap: Option<u16>, generation: u64) -> AppliedSpec {
@@ -646,7 +646,7 @@ fn counts(decode: &Arc<dyn Worker>) -> (usize, usize) {
 /// the request under that key from the call on. Here the session's first
 /// request runs on the first decode, counted under the key, and a long
 /// request of the same header is counted there under no key: the long
-/// prompts' binding states no rule. Its decode call states a short prompt,
+/// prompts' binding names no rule. Its decode call states a short prompt,
 /// so the short prompts' rule answers under the header's key.
 ///
 /// Under a cap of one the key's pin stands at its cap, by the session's
