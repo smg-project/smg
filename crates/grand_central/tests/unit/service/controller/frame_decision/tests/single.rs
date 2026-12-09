@@ -1080,7 +1080,14 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
     // `ring` says. Its first binding takes a model's requests by the
     // estimate's `range`, with `rest` beside its profile. `behind` is the
     // binding behind it, or nothing. Its view lists the header of a key.
+    // The rule `sticky` is written where `rest` names it: a view that
+    // names the key's sources takes no rule that spells a header itself.
     let shaped = |ring: &str, range: &str, key: &str, rest: &str, behind: &str| {
+        let rules = if rest.is_empty() {
+            ""
+        } else {
+            r#""sessions": { "sticky": { "sticky_header": "x-session" } },"#
+        };
         let text = format!(
             r#"{{
               "apiVersion": "smg.policy/v1",
@@ -1089,7 +1096,7 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
                 "cold": {{ "filter": ["healthy"], {ring} "pick": "best" }},
                 "warm": {{ "filter": ["healthy"], "pick": "best" }}
               }},
-              "sessions": {{ "sticky": {{ "sticky_header": "x-session" }} }},
+              {rules}
               "bindings": [
                 {{ "match": {{ "model": "m", "uncached_tokens": {range} }},
                   "profile": "cold"{rest} }}
