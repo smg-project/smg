@@ -284,14 +284,27 @@ impl Decode {
     /// stands chosen ([`Held::stands_chosen`]). A side that a call issued
     /// or a dispatch booked stays, and `called` is let go. The side that
     /// takes the place keeps the mark of the wait that the pair's host
-    /// took ([`Held::waits_as`]): the pair is one request.
+    /// took ([`Held::replaced_by`]): the pair is one request.
     #[inline]
     pub(super) fn called(&mut self, called: Held) {
         if self.side.stands_chosen() {
-            let wait = self.side.wait.take();
-            self.side = called;
-            self.side.wait = wait;
+            self.side.replaced_by(called);
         }
+    }
+
+    /// The pair's host takes the wait for its request being put out, as
+    /// its decode side bears it ([`Held::waits_as`]): `prefill` is the
+    /// mark that the pair's prefill bears, where the link holds that side.
+    #[inline]
+    pub(super) fn waits_as(&mut self, prefill: Option<Arc<Mark>>) -> Arc<Mark> {
+        self.side.waits_as(prefill)
+    }
+
+    /// The mark of the wait that the pair's host took, where the side
+    /// bears one ([`Held::wait`]).
+    #[inline]
+    pub(super) fn wait(&self) -> Option<Arc<Mark>> {
+        self.side.wait()
     }
 
     /// The pair's prefill left: whether the decode stays behind it. A side
@@ -460,11 +473,19 @@ impl Held {
     /// its host takes one wait for it: the side bears `prefill`, the mark
     /// its prefill bears, and a mark of its own where the prefill left the
     /// link.
-    pub(super) fn waits_as(&mut self, prefill: Option<Arc<Mark>>) -> Arc<Mark> {
+    fn waits_as(&mut self, prefill: Option<Arc<Mark>>) -> Arc<Mark> {
         match prefill {
             Some(mark) => Arc::clone(self.wait.insert(mark)),
             None => self.waits(),
         }
+    }
+
+    /// `called` takes the side's place ([`Decode::called`]) and bears the
+    /// mark of the wait that the side bore, where its host took one.
+    fn replaced_by(&mut self, called: Self) {
+        let wait = self.wait.take();
+        *self = called;
+        self.wait = wait;
     }
 
     /// The mark of the wait that the side's host took, where it took one.
