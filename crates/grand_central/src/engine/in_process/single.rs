@@ -94,14 +94,19 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
 
-use super::{keys, made::Made, overlap, Loaded, PoolMembers};
+use super::{
+    keys,
+    made::Made,
+    overlap::{self, Keeps, Lending, Room},
+    Loaded, PoolMembers,
+};
 use crate::{
     document::AppliedSpec,
     engine::{
         decision::{Decision, Shed, ShedReason, Trace, NO_STAGE, SUBSET_HINT, WIRES},
         decision_engine::{AlonePick, DecideOutcome, Leased, Plain, Request, RequestMaker},
         demands::UnmetDemand,
-        framework::{AloneAsks, Engine, RowTest},
+        framework::{undecided, AloneAsks, Engine, RowTest},
         lease_events,
         records::{self, PoolRecords},
         sticky_sessions::SessionVerdict,
@@ -1058,6 +1063,7 @@ where
 /// document takes the issue too and the document keeps no sample, nothing
 /// reads the best rows of its trace, and the run reads none
 /// ([`records::Live::unread`]).
+#[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "a made request, its list, its maker and the request its call made, the loads, the instant and the whole decision"
@@ -1071,6 +1077,52 @@ pub(super) fn decide(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     whole: impl WholeDecision,
+) -> Decision {
+    decide_lent(own, request, members, maker, late, loads, now, whole, None)
+}
+
+/// What the pass that places a made single request lends its plain road
+/// ([`decide_lent`]): the room its caller keeps for the answer, and the
+/// place of the pass's word that the decision stands in that room.
+///
+/// The room goes on to the lookup that names a request's holders, beside
+/// the pass's test of a row ([`Lending`]), and a lent tree's walk writes
+/// its decision there. The word is written behind that lookup, in line in
+/// the pass, from what the lookup's caller reads of its own frame
+/// ([`looked_up`]). So the place of the word is handed to no call, and the
+/// pass tests it as a value it holds.
+pub(super) struct Lent<'a> {
+    /// The room of the request's answer.
+    pub(super) room: &'a mut Room,
+    /// Whether the decision stands in the room, written `true` where a
+    /// lent tree's walk wrote it there.
+    pub(super) kept: &'a mut bool,
+}
+
+/// [`decide`] for the pass that places a made single request, which lends
+/// the plain road its caller's room (`lent`, [`Lent`]). The room goes on
+/// to the lookup that names a request's holders where that lookup is
+/// handed a decision still to make ([`looked_up`]), and to nothing else.
+/// A decision made inside a lent tree's walk is written into that room,
+/// the pass's word says so, and the value answered here then states none
+/// ([`overlap::decide_hashed_lent`]). Every other decision is answered as
+/// its value: a decline, a shed, a pin's answer, a retry's and the whole
+/// pass's pick. A caller that lends nothing is [`decide`], which is this
+/// function behind no call.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a made request, its list, its maker and the request its call made, the loads, the instant, the whole decision and what the pass lends"
+)]
+pub(super) fn decide_lent(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'_>,
+    members: &PoolMembers,
+    maker: &(impl RequestMaker + ?Sized),
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    whole: impl WholeDecision,
+    lent: Option<Lent<'_>>,
 ) -> Decision {
     let spec = &own.document.spec;
     let cx = request.constraints;
@@ -1153,7 +1205,7 @@ pub(super) fn decide(
         || !(records.has_ranks() || (turns_retries(&whole) && turned()))
     {
         by_facts::<false, _>(
-            own, members, records, &live, facts, cx, maker, late, now, whole,
+            own, members, records, &live, facts, cx, maker, late, now, whole, lent,
         )
     } else {
         retried(
@@ -1203,11 +1255,13 @@ pub(super) fn decide(
 /// placement map, and which target of its pick the request's caller sends
 /// to. `now` is the decision's instant, the one its records are of: the
 /// lookup reads and writes a lent placement map by it, and no clock is
-/// read again.
+/// read again. `lent` goes on to that lookup on the two roads that hand it
+/// a decision still to make ([`looked_up`], [`decide_lent`]): a pin handed
+/// through it is lent nothing.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "a decision's inputs, the request's maker, the request its call made, the decision's instant and the whole decision"
+    reason = "a decision's inputs, the request's maker, the request its call made, the decision's instant, the whole decision and what the pass lends"
 )]
 fn by_facts<const RETRY: bool, W: WholeDecision>(
     own: Loaded<'_, '_>,
@@ -1220,6 +1274,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
     late: Option<&Made<'_, '_>>,
     now: Instant,
     mut whole: W,
+    lent: Option<Lent<'_>>,
 ) -> Decision {
     let spec = &own.document.spec;
     let (engine, workers) = (spec.engine(), members.workers());
@@ -1357,6 +1412,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
                         whole.decide_keyed(engine, records, workers, live, facts, cx, entry)
                     }
                 },
+                lent,
             )
         }
         None => {
@@ -1396,6 +1452,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
                         whole.decide(engine, records, workers, live, facts, cx)
                     }
                 },
+                lent,
             )
         }
     }
@@ -1416,7 +1473,7 @@ impl<W: WholeDecision, const RETRY: bool> overlap::Again for (W, Road<RETRY>) {
 }
 
 /// [`by_facts`]'s decision through the lookup that names a request's holders
-/// ([`overlap::decide_hashed`]): `decide` makes the decision over the facts
+/// ([`overlap::decide_hashed_lent`]): `decide` makes the decision over the facts
 /// that the lookup hands it. `named` is the form's two words of the naming:
 /// the rows a request is named its holders from ([`WholeDecision::rows`]),
 /// and whether the request's own profile is asked where profiles read rows
@@ -1427,6 +1484,13 @@ impl<W: WholeDecision, const RETRY: bool> overlap::Again for (W, Road<RETRY>) {
 /// In line at both arms of [`by_facts`] that ask it, which differ by the
 /// decision they hand, by that word of it and by nothing else: each arm
 /// runs what the one call ran there.
+///
+/// `lent` is what the request's pass lends ([`Lent`]). Its room rides to
+/// the lookup beside the test, in the one value the lookup takes by
+/// reference ([`Lending`]): no call below takes it as an argument. Behind
+/// the lookup that value says whether a walk took the room
+/// ([`Keeps::took`]), and the pass's word is written from it here, in
+/// line: the place of that word goes into no call.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -1444,10 +1508,41 @@ fn looked_up<A: overlap::Again>(
     now: Instant,
     (rows, by_request): (u16, bool),
     decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
+    lent: Option<Lent<'_>>,
 ) -> Decision {
     let spec = &own.document.spec;
     let (engine, workers) = (spec.engine(), members.workers());
-    overlap::decide_hashed::<A>(
+    let (room, kept) = match lent {
+        Some(Lent { room, kept }) => (Some(room), Some(kept)),
+        None => (None, None),
+    };
+    // The test the whole pass asks of a row, for the holders a naming
+    // names: asked of each holder's record as a read of one worker
+    // writes it, up to the first that every filter keeps. A lent
+    // placement map asks it of each head (`head`), and a naming that
+    // fills its cap asks it of the holders named, but where the
+    // decision's own draw asked its filters about them
+    // ([`overlap::Again`]). A head stands by a
+    // holder every filter keeps. Where none of its named holders is
+    // one, the head's word is said out of line (`refused`). The test
+    // is made anew for each ask: one more lookup of the request's
+    // binding. The form says, as a constant, whether the request's own
+    // profile is asked where profiles read rows of their own.
+    let hand = Lending::new(
+        |facts, holders, head| {
+            let test = engine.keeps_for(by_request, facts.model, facts.phase, facts, cx)?;
+            let read = |place: u32| records.read(workers, live, place);
+            let keeps = |at: u32| read(at).is_some_and(|row| test.keeps(&row));
+            let first = holders.iter().position(|holder| keeps(holder.row));
+            if first.is_some() || !head {
+                return Some(first);
+            }
+            let stands = refused(&test, holders, cx.places, records, workers, live);
+            stands.map(|kept| kept.then_some(0))
+        },
+        room,
+    );
+    let decision = overlap::decide_hashed_lent::<A>(
         &own.affinity,
         members.affinity().of_rows(rows, spec),
         spec,
@@ -1459,32 +1554,16 @@ fn looked_up<A: overlap::Again>(
         || maker.text_key(),
         |target| maker.sends_to(target),
         || late?.hashed_whole(spec),
-        // The test the whole pass asks of a row, for the holders a naming
-        // names: asked of each holder's record as a read of one worker
-        // writes it, up to the first that every filter keeps. A lent
-        // placement map asks it of each head (`head`), and a naming that
-        // fills its cap asks it of the holders named, but where the
-        // decision's own draw asked its filters about them
-        // ([`overlap::Again`]). A head stands by a
-        // holder every filter keeps. Where none of its named holders is
-        // one, the head's word is said out of line (`refused`). The test
-        // is made anew for each ask: one more lookup of the request's
-        // binding. The form says, as a constant, whether the request's own
-        // profile is asked where profiles read rows of their own.
-        &|facts, holders, head| {
-            let test = engine.keeps_for(by_request, facts.model, facts.phase, facts, cx)?;
-            let read = |place: u32| records.read(workers, live, place);
-            let keeps = |at: u32| read(at).is_some_and(|row| test.keeps(&row));
-            let first = holders.iter().position(|holder| keeps(holder.row));
-            if first.is_some() || !head {
-                return Some(first);
-            }
-            let stands = refused(&test, holders, cx.places, records, workers, live);
-            stands.map(|kept| kept.then_some(0))
-        },
+        &hand,
         || now,
         decide,
-    )
+    );
+    // A walk that took the room wrote its decision there, and the value
+    // above states none: the pass's word says so.
+    if let Some(kept) = kept {
+        *kept = hand.took();
+    }
+    decision
 }
 
 /// The holder test's word on a head none of whose named `holders` passes
@@ -1641,6 +1720,8 @@ fn retried(
         late,
         now,
         whole,
+        // A retry is lent no room: its decision is answered as a value.
+        None,
     );
     facts.now_micros = widened.now_micros;
     if let Some(tried) = tried {
@@ -1896,6 +1977,90 @@ pub(super) fn issued_into(
     decided.lease = leased(own, &decided.decision, request, now);
 }
 
+/// A made single request's decision written into `whole`, the room the
+/// caller of its pass keeps, beside `later`, with no lease and no later
+/// decode's session: the pass issues it where it stands
+/// ([`issued_where_kept`]). It is written there once, and what this
+/// answers is the place it stands in.
+#[inline(always)]
+pub(super) fn kept_in(
+    decision: Decision,
+    later: bool,
+    whole: &mut Room,
+) -> &mut (DecideOutcome, bool) {
+    let decided = DecideOutcome {
+        decision,
+        lease: None,
+        decode_session: Session::NONE,
+    };
+    whole.insert((decided, later))
+}
+
+/// The decision a lent tree's walk wrote into `whole` ([`Lent`]), with
+/// `later` stated beside it: the walk states no later decode, and the pass
+/// states it here ahead of the issue ([`issued_where_kept`]).
+///
+/// The walk's one write takes the room ([`Keeps::keep`]), so the pass's
+/// word that the room was taken stands beside a decision. The room is read
+/// here as the option it is: an empty one is answered the answer of a room
+/// no road wrote ([`unwritten`]), and a debug build stops there.
+#[inline(always)]
+pub(super) fn kept_by_walk(later: bool, whole: &mut Room) -> &mut (DecideOutcome, bool) {
+    debug_assert!(whole.is_some(), "the word of a room that holds no decision");
+    let kept = whole.get_or_insert_with(unwritten);
+    kept.1 = later;
+    kept
+}
+
+/// The answer of a room no road wrote, with no later decode: it states no
+/// decision ([`undecided`]) and reads as a shed. Cold and out of line: no
+/// road asks it ([`kept_by_walk`]).
+#[cold]
+#[inline(never)]
+fn unwritten() -> (DecideOutcome, bool) {
+    let decided = DecideOutcome {
+        decision: undecided(),
+        lease: None,
+        decode_session: Session::NONE,
+    };
+    (decided, false)
+}
+
+/// The issue of a made single request's decision where it stands in its
+/// keeper's room (`kept`), for the pass that places the request
+/// ([`Loaded::placed_or`]). The pass wrote it there as the value its road
+/// answered ([`kept_in`]), or a lent tree's walk did ([`Lent`],
+/// [`kept_by_walk`]): both are issued by this one body, and its lease is
+/// issued over the decision where it stands ([`leased`]), so a stage that
+/// takes the issue is handed it there.
+///
+/// The decision of a request the engine's own call made (`late`) goes
+/// into a placement and nowhere else. Under a document where a count of
+/// sends is all that takes a word of a lease it is issued none
+/// ([`unleased`]): the request keeps the decision's instant with the count
+/// its facts state of it, which its placement's send reads.
+#[inline(always)]
+pub(super) fn issued_where_kept(
+    own: Loaded<'_, '_>,
+    request: &Request<'_>,
+    now: Instant,
+    late: Option<&Made<'_, '_>>,
+    kept: &mut (DecideOutcome, bool),
+) {
+    let (decided, _) = kept;
+    if let Some(made) = late.filter(|_| own.document.owes_sends_alone) {
+        debug_assert!(
+            decided.decision.pick().is_none_or(|pick| {
+                pick.session_verdict == SessionVerdict::None && !pick.untold()
+            }),
+            "no binding states a sessions rule where a count of sends alone takes a lease's word"
+        );
+        made.dated.keep(now, request.facts.now_micros);
+    } else {
+        decided.lease = leased(own, &decided.decision, request, now);
+    }
+}
+
 /// The lease `decision`'s pick is issued, due a dispatch's time behind
 /// `now`, and `None` for a decision that is issued none ([`issued`]). The
 /// stages that take the issue hear of it here.
@@ -2009,12 +2174,13 @@ pub(super) fn issued_bare(
 
 /// A decision written into `whole` beside `later` with no lease, where the
 /// placement it goes into owes its send: the one over a request's bare
-/// facts ([`issued_bare`]), beside the load limits of an admission too, and
-/// the one over the single request the engine's own call made
-/// ([`Loaded::placed_or`]), under a document where a count of sends is all
-/// that takes a word of a lease ([`InForce::owes_sends_alone`]). A limit's
-/// shed ahead of a charged pick is written here under any document
-/// (`place::charged_made`): a shed is issued no lease. A request made
+/// facts ([`issued_bare`]), beside the load limits of an admission too. The
+/// one over the single request the engine's own call made is written by
+/// its pass and issued no lease in the same way ([`issued_where_kept`]),
+/// under a document where a count of sends is all that takes a word of a
+/// lease ([`InForce::owes_sends_alone`]). A limit's shed ahead of a charged
+/// pick is written here under any document (`place::charged_made`): a shed
+/// is issued no lease. A request made
 /// states in its facts the instant and the size its placement states at its
 /// send, which its lease would carry. The decision states what the worker
 /// holds, which a lease's dispatch reads of it: the placement keeps that

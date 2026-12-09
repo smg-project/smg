@@ -2792,8 +2792,17 @@ impl Loaded<'_, '_> {
                     // The engine's own value of the list, asked of its
                     // cell.
                     let members = own.members_of(lent);
-                    let decided =
-                        own.decide_made(maker, None, asker, &mut request, members, now, &mut said);
+                    // This entry answers a value: it lends no room.
+                    let decided = own.decide_made(
+                        maker,
+                        None,
+                        asker,
+                        &mut request,
+                        members,
+                        now,
+                        &mut said,
+                        None,
+                    );
                     Ok(decided)
                 }
                 // A pair is decided at its prefill, over its host's two
@@ -3125,10 +3134,19 @@ impl Loaded<'_, '_> {
     /// and the hold of an admission read on that call's road and no other
     /// decision does ([`Self::decide_without_lease_beside`]). A host's own
     /// call hands a value of no size for it ([`NoAsker`]), and so no word.
+    ///
+    /// `lent` is what the pass that places the request lends
+    /// ([`Self::placed_or`], [`single::Lent`]): the room of the request's
+    /// answer, and the place of the pass's own word of it. Both go down
+    /// the plain road to the lookup that names a request's holders. A
+    /// decision made inside a lent tree's walk is written into the room,
+    /// and the word says so: the value answered then states none. Every
+    /// other decision is answered as its value, and an entry that answers
+    /// values lends nothing.
     #[inline]
     #[expect(
         clippy::too_many_arguments,
-        reason = "a made request, its list, its maker and the request its call made, its asker, the instant and the shadow's word"
+        reason = "a made request, its list, its maker and the request its call made, its asker, the instant, the shadow's word and what its caller lends"
     )]
     fn decide_made<'a, 'k>(
         self,
@@ -3139,6 +3157,7 @@ impl Loaded<'_, '_> {
         members: &'a PoolMembers,
         now: Instant,
         said: &mut Option<Beside>,
+        lent: Option<single::Lent<'_>>,
     ) -> super::decision::Decision {
         let read = self.loads_read(maker);
         let loads = read.snapshot();
@@ -3154,7 +3173,9 @@ impl Loaded<'_, '_> {
             return signals::decide(self, request, members, maker, late, asker, loads, now, said);
         }
         let unstepped = single::Unstepped;
-        self.decide_with_loads(request, members, maker, late, loads, now, said, unstepped)
+        self.decide_with_loads_lent(
+            request, members, maker, late, loads, now, said, unstepped, lent,
+        )
     }
 
     /// States the place `at` as the calling thread's word over the facts
@@ -3198,7 +3219,7 @@ impl Loaded<'_, '_> {
     /// ([`single::Stepped`]): the form stated here runs behind it. Every
     /// caller but the hold's states none, and its copy of this function is
     /// the code it was.
-    #[inline]
+    #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
         reason = "a made request, its list, its maker and the request its call made, the loads, the instant, the shadow's word and the road's word of a step"
@@ -3213,6 +3234,34 @@ impl Loaded<'_, '_> {
         now: Instant,
         said: &mut Option<Beside>,
         stepped: S,
+    ) -> super::decision::Decision {
+        self.decide_with_loads_lent(
+            request, members, maker, late, loads, now, said, stepped, None,
+        )
+    }
+
+    /// [`Self::decide_with_loads`] for a caller that lends the room of the
+    /// request's answer and the place of its own word of it (`lent`,
+    /// [`Self::decide_made`]). Both go on to the plain road, the binding's
+    /// own profile with no canary and no shadow ([`single::decide_lent`]),
+    /// and to no other. A caller that lends nothing is
+    /// [`Self::decide_with_loads`], which is this function behind no call.
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a made request, its list, its maker and the request its call made, the loads, the instant, the shadow's word, the road's word of a step and what its caller lends"
+    )]
+    fn decide_with_loads_lent<S: single::Stepped>(
+        self,
+        request: &mut Request<'_>,
+        members: &PoolMembers,
+        maker: &(impl RequestMaker + ?Sized),
+        late: Option<&Made<'_, '_>>,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+        said: &mut Option<Beside>,
+        stepped: S,
+        lent: Option<single::Lent<'_>>,
     ) -> super::decision::Decision {
         // Under a document that names a shadow or a canary the list's word
         // says whether this binding does. So it says which model's requests
@@ -3249,7 +3298,9 @@ impl Loaded<'_, '_> {
                 Second::Shadow(None) | Second::Canary(_, None) => {}
             }
         }
-        single::decide(
+        // The plain road alone is lent the room and the place of the word:
+        // each road above has answered its value by here.
+        single::decide_lent(
             self,
             request,
             members,
@@ -3258,6 +3309,7 @@ impl Loaded<'_, '_> {
             loads,
             now,
             stepped.whole(single::WithoutShadow),
+            lent,
         )
     }
 
@@ -3505,8 +3557,9 @@ impl Loaded<'_, '_> {
     /// call's walk reads that worker no second time.
     ///
     /// A single request that call made holds no lease
-    /// ([`single::unleased`]) under a document where a count of sends is
-    /// all that takes a word of a lease: its placement owes its send.
+    /// ([`single::issued_where_kept`]) under a document where a count of
+    /// sends is all that takes a word of a lease: its placement owes its
+    /// send.
     ///
     /// A made single request that a limit of tokens charged keeps its
     /// lease, whatever the document hears of one: the end of that lease
@@ -3745,22 +3798,49 @@ impl Loaded<'_, '_> {
                 // making is lent what that lookup answered: the word is
                 // stated over the facts made, and ends behind the decision.
                 let lending = lent_at.map(|at| self.lend_made(at, &request));
-                let decision =
-                    self.decide_made(maker, late, NoAsker, &mut request, members, now, &mut said);
+                // The caller's room is lent down the plain road, with the
+                // place of this pass's own word of it: a decision made
+                // inside a lent tree's walk is written into the room, and
+                // the word says so. The word is written in line behind the
+                // lookup that walk runs in, so its place goes into no call
+                // and the pass tests it as a value it holds.
+                let mut in_room = false;
+                let decision = self.decide_made(
+                    maker,
+                    late,
+                    NoAsker,
+                    &mut request,
+                    members,
+                    now,
+                    &mut said,
+                    Some(single::Lent {
+                        room: &mut *whole,
+                        kept: &mut in_room,
+                    }),
+                );
                 drop(lending);
                 // What the decision left beside itself is settled behind
                 // the lease's issue: what a shadow said is counted there,
                 // and a request that a limit of tokens charged keeps its
                 // lease.
                 if let Some(said) = said {
+                    debug_assert!(
+                        !in_room,
+                        "a road that leaves a word beside its decision is lent no room"
+                    );
                     let decided = with_shadow::issued(self, decision, &request, now, said);
                     *whole = Some((decided, later));
                     sample::whole(self, maker, &request, now, whole.as_ref(), Some(said));
                     return Ok(None);
                 }
-                // Issued where it stands, and written into its caller's
-                // room once: as this arm's value the decision was copied
-                // out of the arm, into its outcome and into that room.
+                // A decision that left nothing is written into its caller's
+                // room once and issued where it stands: as this arm's
+                // value the decision was copied out of the arm, into its
+                // outcome and into that room. One made inside a lent
+                // tree's walk stands in that room already: the value its
+                // road handed back is not read, and the pass states the
+                // later decode beside it, which the walk does not. The two
+                // are issued by one body.
                 //
                 // The decision of a request the engine's own call made
                 // (`late`) goes into a placement and nowhere else, as the
@@ -3774,12 +3854,12 @@ impl Loaded<'_, '_> {
                 // The request made keeps the decision's instant with the
                 // count its facts state of it, the two a lease would carry
                 // ([`made::Dated`]): the placement's send reads them there.
-                if let Some(made) = late.filter(|_| self.document.owes_sends_alone) {
-                    made.dated.keep(now, request.facts.now_micros);
-                    single::unleased(decision, later, whole);
+                let kept = if in_room {
+                    single::kept_by_walk(later, whole)
                 } else {
-                    single::issued_into(self, decision, &request, now, later, whole);
-                }
+                    single::kept_in(decision, later, whole)
+                };
+                single::issued_where_kept(self, &request, now, late, kept);
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
                 return Ok(None);
             }

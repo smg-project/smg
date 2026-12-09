@@ -139,13 +139,13 @@ use crate::{
     engine::{
         affinity_feed::Feed,
         decision::{Decision, Overlap, Target},
-        decision_engine::{TextKey, TokenKey},
+        decision_engine::{DecideOutcome, TextKey, TokenKey},
         framework::{undecided, NamedBy},
         lease_events,
         prompt_hashes::PromptHashes,
         view::{
             blocks_within, units_within, AffinityFacts, AffinityHolder, AffinityRows, Cap,
-            HashKind, Phase, RequestFacts, TreeMatch, WorkerId,
+            HashKind, Phase, RequestFacts, Session, TreeMatch, WorkerId,
         },
         warm_up::WarmUpState,
     },
@@ -3925,6 +3925,165 @@ pub fn decide<'p>(
     )
 }
 
+/// The place the keeper of a single request's answer holds for it: empty
+/// until a whole decision is written, then the answer beside whether the
+/// request stated the later decode.
+pub(super) type Room = Option<(DecideOutcome, bool)>;
+
+/// Writes `decision` into `room` as an answer with no lease and no later
+/// decode, and answers the decision where it stands: its maker states it
+/// there. For a lent tree's walk, whose decision the pass's hand keeps in
+/// the room its request's keeper lends ([`Keeps::keep`]). Held as a value,
+/// that decision was copied out of the walk's own place and again into the
+/// room, 30 instructions each, counted with Callgrind.
+fn written_into(room: &mut Room, decision: Decision) -> &mut Decision {
+    let answer = DecideOutcome {
+        decision,
+        lease: None,
+        decode_session: Session::NONE,
+    };
+    &mut room.insert((answer, false)).0.decision
+}
+
+/// What the lookup that names a request's holders is handed of the
+/// decision's own pass ([`decide_hashed_lent`], `kept`): the test the pass
+/// asks of a row, and the room the keeper of the request's answer lends.
+///
+/// A test handed alone is one, and lends nothing: the lookup of such a
+/// caller holds no code of a room. The pass that places a made single
+/// request hands its test beside the room it lends ([`Lending`]). So the
+/// room rides in a value the lookup is handed by reference already, and no
+/// call on the way to a lent tree's walk takes an argument for it. `'r` is
+/// the time the room is lent for.
+pub(super) trait Keeps<'r> {
+    /// The test's own type: the lookup hands it on as it was handed it.
+    type Test: Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>;
+
+    /// The test the pass asks of a row.
+    fn test(&self) -> &Self::Test;
+
+    /// Keeps the decision a lent tree's walk makes (`make`), and answers
+    /// it where it stands: in the room the keeper of the request's answer
+    /// lends, which this write takes, or in the walk's own place (`own`)
+    /// where no room is lent. The room is taken by this write and by
+    /// nothing else, so a room taken holds a decision.
+    fn keep<'d>(
+        &self,
+        own: &'d mut Option<Decision>,
+        make: impl FnOnce() -> Decision,
+    ) -> &'d mut Decision
+    where
+        'r: 'd;
+
+    /// Whether a walk took the room: its decision then stands there, and
+    /// the value the lookup answers states none.
+    fn took(&self) -> bool;
+}
+
+impl<'r, T> Keeps<'r> for T
+where
+    T: Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
+{
+    type Test = Self;
+
+    #[inline(always)]
+    fn test(&self) -> &Self {
+        self
+    }
+
+    // The walk's own place takes the decision as its maker returns it,
+    // as where no caller lent a room.
+    #[inline(always)]
+    fn keep<'d>(
+        &self,
+        own: &'d mut Option<Decision>,
+        make: impl FnOnce() -> Decision,
+    ) -> &'d mut Decision
+    where
+        'r: 'd,
+    {
+        own.insert(make())
+    }
+
+    #[inline(always)]
+    fn took(&self) -> bool {
+        false
+    }
+}
+
+/// A pass's test of a row beside the room the keeper of its request's
+/// answer lends ([`Keeps`]). The room is taken once, by the lent tree's
+/// walk that writes its decision there, and this says so behind the lookup
+/// ([`Keeps::took`]). A decision made on any other road leaves the room
+/// here, and is answered as its value.
+///
+/// The word of a room taken stands here, in the caller's own frame, and
+/// the caller reads it once behind the lookup: the lookup is handed no
+/// place of the caller's to write it through.
+pub(super) struct Lending<'a, T> {
+    /// The test the pass asks of a row.
+    test: T,
+    /// The room lent, until a walk takes it.
+    room: Cell<Option<&'a mut Room>>,
+    /// Whether a walk took the room.
+    took: Cell<bool>,
+}
+
+impl<'a, T> Lending<'a, T>
+where
+    T: Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
+{
+    /// `test` beside `room`, which is nothing for a caller that lends
+    /// nothing.
+    #[inline(always)]
+    pub(super) fn new(test: T, room: Option<&'a mut Room>) -> Self {
+        Self {
+            test,
+            room: Cell::new(room),
+            took: Cell::new(false),
+        }
+    }
+}
+
+impl<'a, T> Keeps<'a> for Lending<'a, T>
+where
+    T: Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
+{
+    type Test = T;
+
+    #[inline(always)]
+    fn test(&self) -> &T {
+        &self.test
+    }
+
+    // The decision is made first, and the room is asked for behind it: a
+    // maker that panics leaves the room where it was. The word of a room
+    // taken is written behind the decision, so it says a room that holds
+    // one.
+    #[inline(always)]
+    fn keep<'d>(
+        &self,
+        own: &'d mut Option<Decision>,
+        make: impl FnOnce() -> Decision,
+    ) -> &'d mut Decision
+    where
+        'a: 'd,
+    {
+        let made = make();
+        let Some(room) = self.room.take() else {
+            return own.insert(made);
+        };
+        let kept = written_into(room, made);
+        self.took.set(true);
+        kept
+    }
+
+    #[inline(always)]
+    fn took(&self) -> bool {
+        self.took.get()
+    }
+}
+
 /// What a caller of the lookup that names a request's holders says of the
 /// decision it hands ([`decide_hashed`]): whether that decision may be
 /// asked again.
@@ -4005,8 +4164,14 @@ impl Again for Never {
 /// ([`Table::decide_in_map`]), and by no other: the map's holders live and
 /// are written by that instant.
 ///
+/// The test handed here lends nothing, and every decision is answered as
+/// its value. The pass that lends the room of its request's answer asks
+/// the same lookup with that room beside its test
+/// ([`decide_hashed_lent`]): this entry is that one behind no call.
+///
 /// [`Made::hashed_whole`]: super::made::Made::hashed_whole
 /// [`Engine::keeps_for`]: crate::engine::Engine::keeps_for
+#[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "what `decide` takes, the prompt's hashes where the request's making left them out, the pass's test of a holder, and the decision's instant"
@@ -4024,6 +4189,36 @@ pub(super) fn decide_hashed<'p, 'h, A: Again>(
     sends_to: impl Fn(&Target) -> bool,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
+    now: impl FnOnce() -> Instant,
+    decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
+) -> Decision {
+    decide_hashed_lent::<A>(
+        affinity, pool, spec, workers, ids, facts, places, token_key, text_key, sends_to, hashed,
+        kept, now, decide,
+    )
+}
+
+/// [`decide_hashed`] for a caller that hands, beside its test, the room the
+/// keeper of the request's answer lends (`kept`, [`Keeps`], [`Lending`]).
+/// A lent tree's walk writes its decision into that room and `kept` says
+/// so behind this call ([`Keeps::took`]): the value answered here then
+/// states no decision ([`Table::decide_in_tree`]), and its caller reads
+/// the room. Every other decision is answered as its value, and a caller
+/// whose test lends nothing is answered every one so.
+#[expect(clippy::too_many_arguments, reason = "what `decide_hashed` takes")]
+pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
+    affinity: &Affinity,
+    pool: &PoolAffinity,
+    spec: &AppliedSpec,
+    workers: &[Arc<dyn Worker>],
+    ids: &[WorkerId],
+    facts: &mut RequestFacts<'_>,
+    places: Option<&[u32]>,
+    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    text_key: impl FnOnce() -> Option<TextKey<'p>>,
+    sends_to: impl Fn(&Target) -> bool,
+    hashed: impl FnOnce() -> Option<&'h PromptHashes>,
+    kept: &impl Keeps<'r>,
     now: impl FnOnce() -> Instant,
     mut decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
 ) -> Decision {
@@ -5076,11 +5271,17 @@ impl Table {
     /// tree's, where a match under one block names nobody, as the record
     /// keys nothing of such a prompt. Each ask of a call carries what its
     /// first carried, so it is decided by the table that stands at it.
+    ///
+    /// What `kept` hands beside the test, the room the request's keeper
+    /// lends ([`Keeps`]), goes on to the walk of a lent tree that names
+    /// rows ([`Self::decide_in_tree`]) and to no other road: each other
+    /// road takes the test alone, and a column's roads take nothing of
+    /// `kept`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the list, the request's facts and its places, the buffers, its entry in each tree and the target its caller takes, its hashes where its making left them out, the pass's test of a holder, the decision's instant, and the decision"
     )]
-    fn decide<'p, 'h, A: Again>(
+    fn decide<'p, 'h, 'r, A: Again>(
         &self,
         workers: &[Arc<dyn Worker>],
         facts: &mut RequestFacts<'_>,
@@ -5092,7 +5293,7 @@ impl Table {
         ),
         sends_to: impl Fn(&Target) -> bool,
         hashed: impl FnOnce() -> Option<&'h PromptHashes>,
-        kept: &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
+        kept: &impl Keeps<'r>,
         now: impl FnOnce() -> Instant,
         mut decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
     ) -> Decision {
@@ -5131,7 +5332,15 @@ impl Table {
             let facts = &*facts;
             let decide = |facts: &mut RequestFacts<'_>| decide(facts, false);
             return self.decide_in_map(
-                lent, kept, now, sends_to, workers, facts, places, buffers, decide,
+                lent,
+                kept.test(),
+                now,
+                sends_to,
+                workers,
+                facts,
+                places,
+                buffers,
+                decide,
             );
         }
         // The entry is asked for where the host lends the place a tree,
@@ -5227,7 +5436,8 @@ impl Table {
             // holder of the naming, or a road asked no filter about one.
             if let Some(tested) = decision.asks_again() {
                 let mut capped = |facts: &mut RequestFacts<'_>| decide(facts, true);
-                decision = self.asked_again(tested, facts, places, buffers, kept, &mut capped);
+                let test = kept.test();
+                decision = self.asked_again(tested, facts, places, buffers, test, &mut capped);
             } else {
                 self.state_named(&mut decision, named, facts);
             }
@@ -5237,7 +5447,7 @@ impl Table {
             // facts: its caller hands the plain one, and neither that
             // decision nor this road holds a test of the word.
             if full {
-                self.name_kept(facts, places, buffers, kept, false);
+                self.name_kept(facts, places, buffers, kept.test(), false);
             }
             let named = self.named_rows(buffers);
             decision = decide(
@@ -5470,12 +5680,20 @@ impl Table {
     /// one that may be asked again (`A`, [`Again`]), whose own draw asks
     /// the test first where the table leaves it that
     /// ([`Self::sent_drawn`]).
-    fn decide_in_tree<'w, A: Again>(
+    ///
+    /// Where the request's keeper lends its room, which `kept` hands
+    /// beside the test ([`Keeps`], [`Lending`]), the decision made inside
+    /// the walk is written into that room and stated there, and `kept`
+    /// says the room was taken: the value answered here then states no
+    /// decision ([`undecided`]), and nobody reads it. A caller that lends
+    /// nothing is answered the decision as a value, and so is every caller
+    /// for a request whose tree asked for no worker.
+    fn decide_in_tree<'w, 'r, A: Again>(
         &self,
         (walk, sends_to, kept): (
             impl FnOnce(&mut Over<'_, 'w>),
             impl Fn(&Target) -> bool,
-            &impl Fn(&RequestFacts<'_>, &[AffinityHolder], bool) -> Option<Option<usize>>,
+            &impl Keeps<'r>,
         ),
         workers: &'w [Arc<dyn Worker>],
         facts: &RequestFacts<'_>,
@@ -5483,6 +5701,8 @@ impl Table {
         buffers: &mut Buffers,
         mut decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
     ) -> Decision {
+        // The pass's hand, for the room it lends, and its test of a row.
+        let (hand, kept) = (kept, kept.test());
         // The decision is handed back as its maker returns it, and stated
         // where its caller keeps it. Stated here, in a place of this
         // closure's own, it was copied once more on its way to that room:
@@ -5520,10 +5740,18 @@ impl Table {
         let mut decided = None;
         walk(&mut |holders, tree, blocks| {
             let tree = Some(tree);
-            let decision = decided.insert(decide_over(buffers, holders, tree, blocks));
+            // The pass's hand keeps the decision: in the keeper's room
+            // where one is lent, which the write takes, and in a place of
+            // this function's own where none is.
+            let decision = hand.keep(&mut decided, || decide_over(buffers, holders, tree, blocks));
             self.state_named(decision, self.named_with(buffers, tree), facts);
             sent_address(workers, decision, &sends_to)
         });
+        if hand.took() {
+            // The decision stands in the keeper's room, and the pass's
+            // hand says so: the value answered here states none.
+            return undecided();
+        }
         // The tree asks for the worker once, so the decision was made
         // there. Were it not asked, the request is decided here, with no
         // holder named and nothing written: its pick states a miss.

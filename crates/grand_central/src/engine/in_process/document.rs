@@ -144,8 +144,8 @@ pub(in crate::engine) struct InForce {
     /// the document, which keeps no sample
     /// ([`Engine::owes_sends_alone`](crate::engine::Engine::owes_sends_alone)),
     /// read once, here. A single request the engine's own call made is
-    /// then issued no lease ([`super::single::unleased`]): its placement
-    /// owes its send, which each count takes as it takes a lease's
+    /// then issued no lease ([`super::single::issued_where_kept`]): its
+    /// placement owes its send, which each count takes as it takes a lease's
     /// dispatch ([`Placement::sent`](crate::tracking::Placement::sent)).
     /// So is a request decided with none made, under the wider word
     /// beside this one ([`FirstAsk::owes_sends_unadmitted`]).
