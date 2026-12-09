@@ -28,7 +28,9 @@ use tokio::{
     sync::{mpsc, watch},
 };
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::{server::NamedService, transport::Server, Request, Response, Status};
+use tonic::{
+    server::NamedService, service::InterceptorLayer, transport::Server, Request, Response, Status,
+};
 use tonic_health::pb::{
     health_check_response::ServingStatus,
     health_server::{Health, HealthServer},
@@ -38,7 +40,7 @@ use tonic_health::pb::{
 use crate::{
     admin_ops::{AdminOps, Media, ProfileOptions},
     bootstrap::{accept_and_close, bind, handed, serve_encode_bootstrap, EncodeRooms},
-    config::{Config, Role, SchedulerWire},
+    config::{ApiKey, Config, Role, SchedulerWire},
     drain::{Counted, InFlight, WorkerInFlight},
     engine::{self, Engine, KvEventStream, LoadsLike, NewRequest},
     kv_zmq,
@@ -179,6 +181,27 @@ pub async fn serve_with_listeners_until(
     serve_on(cfg, listener, Some(bootstrap), shutdown).await;
 }
 
+/// The check every call of a worker's server passes, as an engine that asks
+/// for its API key checks it: with `key`, a call whose `authorization` is not
+/// `Bearer KEY` is refused `UNAUTHENTICATED`, in words that name no key;
+/// with none, every call passes.
+fn asks_for_key(
+    key: Option<&ApiKey>,
+) -> impl FnMut(Request<()>) -> Result<Request<()>, Status> + Clone {
+    let asked = key.map(|key| format!("Bearer {}", key.0));
+    move |request: Request<()>| {
+        let Some(asked) = &asked else {
+            return Ok(request);
+        };
+        let sent = request.metadata().get("authorization");
+        if sent.is_some_and(|sent| sent.as_bytes() == asked.as_bytes()) {
+            Ok(request)
+        } else {
+            Err(Status::unauthenticated("this worker asks for its API key"))
+        }
+    }
+}
+
 /// The worker behind both listener forms. `bootstrap` is the bootstrap
 /// listener its caller bound; with `None` the worker binds the port its
 /// configuration numbers, where it numbers one.
@@ -255,6 +278,7 @@ async fn serve_on(
             .map(|kv| kv_zmq::serve(rank.engine.clone(), kv))
     });
     let max_message_bytes = cfg.grpc_max_message_bytes;
+    let key_check = asks_for_key(cfg.grpc_api_key.as_ref());
     // The stop reaches the service's streams that have no end of their own
     // (a KV-event subscription) before the server's graceful shutdown
     // begins, which waits for every open stream.
@@ -323,7 +347,8 @@ async fn serve_on(
         let mut builder = Server::builder()
             .initial_stream_window_size(Some(16 * 1024 * 1024))
             .initial_connection_window_size(Some(64 * 1024 * 1024))
-            .max_frame_size(Some(1024 * 1024));
+            .max_frame_size(Some(1024 * 1024))
+            .layer(InterceptorLayer::new(key_check));
         let routes = match wire {
             // An encode worker on this wire mounts the engine's encoder service
             // beside the scheduler's, as the servicer does: the gateway's encode
@@ -3054,6 +3079,82 @@ mod tests {
             status.message()
         );
         assert!(fetch.next().await.is_none());
+    }
+
+    /// A worker that asks for its API key serves a call that carries it as
+    /// `authorization: Bearer KEY`, on the scheduler's service and on the
+    /// standard health service alike, and refuses one with no key or another
+    /// key `UNAUTHENTICATED`, in words that name no key.
+    #[tokio::test]
+    async fn a_worker_that_asks_for_its_key_serves_only_the_calls_that_carry_it() {
+        const KEY: &str = "made-up-key";
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let cfg = Config {
+            grpc_api_key: Some(ApiKey(KEY.to_owned())),
+            ..Config::default()
+        };
+        assert!(
+            !format!("{cfg:?}").contains(KEY),
+            "the config prints the key"
+        );
+        let (_stop, stopped) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the worker serves for the test's length and ends with its runtime"
+        )]
+        tokio::spawn(serve_with_listener_until(
+            Arc::new(cfg),
+            listener,
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .expect("endpoint")
+            .connect()
+            .await
+            .expect("connect");
+        let carrying = |sent: Option<&str>| {
+            let mut request = Request::new(ts::HealthCheckRequest::default());
+            if let Some(sent) = sent {
+                let value = sent.parse().expect("a header value");
+                request.metadata_mut().insert("authorization", value);
+            }
+            request
+        };
+        let mut scheduler = TokenSpeedSchedulerClient::new(channel.clone());
+        let served = scheduler
+            .health_check(carrying(Some("Bearer made-up-key")))
+            .await;
+        assert!(
+            served
+                .expect("the keyed call is served")
+                .into_inner()
+                .healthy
+        );
+        for sent in [None, Some("Bearer another-key"), Some("made-up-key")] {
+            let refused = scheduler
+                .health_check(carrying(sent))
+                .await
+                .expect_err("a call without the key is refused");
+            assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+            assert!(!refused.message().contains(KEY), "{refused:?}");
+        }
+        let mut health = HealthClient::new(channel);
+        let bare = HealthCheckRequest {
+            service: String::new(),
+        };
+        let refused = health.check(bare.clone()).await.expect_err("refused");
+        assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+        let mut keyed = Request::new(bare);
+        let value = "Bearer made-up-key".parse().expect("a header value");
+        keyed.metadata_mut().insert("authorization", value);
+        let answer = health
+            .check(keyed)
+            .await
+            .expect("the keyed check is served");
+        assert_eq!(answer.into_inner().status(), ServingStatus::Serving);
     }
 
     /// A watch has no end of its own, so the worker's stop ends it: the
