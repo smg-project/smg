@@ -677,10 +677,7 @@ impl Engine {
     pub(super) fn entry_of(&self, facts: &RequestFacts<'_>, phase: Phase) -> Option<&Entry> {
         match &self.by_model {
             Some(by_model) => by_model.entry_of(&self.bindings, facts, phase),
-            None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.takes(facts.model, phase))
-            }
+            None => self.walk(facts.model, phase).map(|(_, entry)| entry),
         }
     }
 
@@ -739,9 +736,8 @@ impl Engine {
                 (at.and_then(|at| self.bindings.get(at)), Some(lent))
             }
             None => {
-                let mut bindings = self.bindings.iter();
-                let named = |entry: &&Entry| entry.takes(facts.model, phase);
-                (bindings.find(named), None)
+                let found = self.walk(facts.model, phase);
+                (found.map(|(_, entry)| entry), None)
             }
         }
     }
@@ -838,10 +834,7 @@ impl Engine {
                     None => by_model.entry_of(&self.bindings, facts, phase)?,
                 }
             }
-            None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.takes(facts.model, phase))?
-            }
+            None => self.walk(facts.model, phase)?.1,
         };
         let index = profile_index(&entry.binding, phase)?;
         let profile = self.profiles.get(usize::from(index))?;
@@ -898,10 +891,7 @@ impl Engine {
                     None => by_model.entry_of(&self.bindings, facts, phase),
                 }
             }
-            None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.takes(facts.model, phase))
-            }
+            None => self.walk(facts.model, phase).map(|(_, entry)| entry),
         }
     }
 
@@ -961,10 +951,7 @@ impl Engine {
     pub(super) fn first_taker(&self, model: &str, phase: Phase) -> Option<&Entry> {
         match &self.by_model {
             Some(by_model) => by_model.first_taker(&self.bindings, model, phase),
-            None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.takes(model, phase))
-            }
+            None => self.walk(model, phase).map(|(_, entry)| entry),
         }
     }
 
@@ -990,8 +977,8 @@ impl Engine {
         match &self.by_model {
             Some(by_model) => by_model.first_decoder::<CANARYS>(&self.bindings, model),
             None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.takes(model, Phase::Prefill))
+                let found = self.walk(model, Phase::Prefill);
+                found.map(|(_, entry)| entry)
             }
         }
     }

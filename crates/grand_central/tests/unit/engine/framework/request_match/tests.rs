@@ -887,6 +887,38 @@ fn a_document_that_states_a_request_field_still_takes_its_bindings() {
     assert_eq!(tabled.binding_position("d", Phase::Single), Some(3));
 }
 
+/// One test stands ahead of a walk. A document's first binding of every
+/// model takes each request of a phase that its plan has a profile for,
+/// and no binding is passed for it. A phase that its plan has none for
+/// is walked, and so is a document whose first binding names an id.
+#[test]
+fn a_first_binding_of_every_model_takes_its_requests_with_no_walk() {
+    let phases = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
+    let every = engine_of(r#"{"match":{"model":"*"},"profile":"third"}"#);
+    assert_eq!(every.every_model, 0b1111);
+    for phase in phases {
+        assert_eq!(every.binding_position("any", phase), Some(0));
+        assert_eq!(every.profile_for("any", phase).map(|(at, _)| at), Some(2));
+    }
+
+    let named = engine_of(
+        r#"{"match":{"model":"a"},"profile":"second"},
+           {"match":{"model":"*"},"profile":"third"}"#,
+    );
+    assert_eq!(named.every_model, 0);
+    assert_eq!(named.binding_position("a", Phase::Single), Some(0));
+    assert_eq!(named.binding_position("z", Phase::Single), Some(1));
+
+    let paired = engine_of(
+        r#"{"match":{"model":"*"},"plan":"pd-pair",
+            "profile":{"prefill":"first","decode":"third"}},
+           {"match":{"model":"*"},"profile":"second"}"#,
+    );
+    assert_eq!(paired.every_model, 0b0110);
+    let places = phases.map(|phase| paired.binding_position("any", phase));
+    assert_eq!(places, [Some(1), Some(0), Some(0), Some(1)]);
+}
+
 /// What this build lacks beside a binding that matches by a fact of the
 /// request is refused by its own path, on whichever binding states it. A
 /// profile that reads a hash ring has its own cases ([`rings`]). Each of the

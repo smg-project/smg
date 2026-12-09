@@ -7571,6 +7571,14 @@ pub struct Engine {
     /// engine's lookup of a request's binding then reads it
     /// ([`Self::entry`], [`Self::binding_position`], a shadow's run).
     by_model: Option<Box<ByModel>>,
+    /// The phases at which the document's first binding takes every
+    /// request, whatever its model: its pattern is `*`, and its plan has a
+    /// profile for the phase ([`Entry::covers`]), a bit each by the
+    /// phase's slot. Zero where the first binding names a model, and under
+    /// a document of no binding. A walk tests this byte first
+    /// ([`Self::walk`]): where the phase's bit stands, no binding is
+    /// passed and no model's text is read.
+    every_model: u8,
     /// A shadow's placing assignment beside each binding, in the same
     /// order. Empty when no binding names a shadow.
     shadow_placing: Box<[Option<Assignment>]>,
@@ -9911,6 +9919,9 @@ impl Engine {
             })
             .collect::<Vec<Entry>>();
         let by_model = ByModel::of(&bindings);
+        let of_every_model = |first: &&Entry| matches!(first.glob, Glob::Any);
+        let first = bindings.first().filter(of_every_model);
+        let every_model = first.map_or(0, |first| first.covered);
         #[cfg(feature = "in-process")]
         let shadow_rings = bindings.iter().any(|entry| {
             let shadow = entry.binding.single_shadow().map(usize::from);
@@ -9923,6 +9934,7 @@ impl Engine {
             profiles: profiles.into_iter().map(Arc::new).collect(),
             bindings,
             by_model,
+            every_model,
             shadow_placing: shadow_placing.into_boxed_slice(),
             shadow_rows: shadow_rows.into_boxed_slice(),
             shadow_sides: shadow_sides.into_boxed_slice(),
@@ -12012,10 +12024,7 @@ impl Engine {
     fn entry(&self, model: &str, phase: Phase) -> Option<&Entry> {
         match &self.by_model {
             Some(by_model) => by_model.entry(&self.bindings, model, phase),
-            None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.takes(model, phase))
-            }
+            None => self.walk(model, phase).map(|(_, entry)| entry),
         }
     }
 
@@ -12031,16 +12040,35 @@ impl Engine {
     }
 
     /// The place of the first binding that matches a request of `model`
-    /// at `phase`, by a walk of the bindings in the document's order.
-    ///
-    /// A plain loop, read inside each caller: the model and the phase stay
-    /// in registers there. A walk that stands apart as a function of its
-    /// own is handed its state through its caller's memory at each lookup.
+    /// at `phase`, by a walk of the bindings in the document's order
+    /// ([`Self::walk`]).
     #[inline(always)]
     fn walked(&self, model: &str, phase: Phase) -> Option<usize> {
+        self.walk(model, phase).map(|(at, _)| at)
+    }
+
+    /// The first binding that matches a request of `model` at `phase`,
+    /// with its place, under a document that the engine walks: none of its
+    /// bindings asks a fact of the request.
+    ///
+    /// One test stands ahead of the walk. Where the document's first
+    /// binding is of every model and its plan has a profile for the phase
+    /// ([`Self::every_model`]), that binding is the answer: no binding is
+    /// passed and no model's text is read.
+    ///
+    /// The walk is a plain loop, read inside each caller: the model and
+    /// the phase stay in registers there. A walk that stands apart as a
+    /// function of its own costs a spec of several bindings a call at
+    /// each lookup, and one that is handed its state through its caller's
+    /// memory costs more.
+    #[inline(always)]
+    fn walk(&self, model: &str, phase: Phase) -> Option<(usize, &Entry)> {
+        if self.every_model & (1 << slot(phase)) != 0 {
+            return self.bindings.first().map(|first| (0, first));
+        }
         for (at, entry) in self.bindings.iter().enumerate() {
             if entry.takes(model, phase) {
-                return Some(at);
+                return Some((at, entry));
             }
         }
         None
