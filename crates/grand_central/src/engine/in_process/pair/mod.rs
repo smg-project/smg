@@ -2876,7 +2876,7 @@ fn decide_with<'p, 'h>(
     // pays their two words.
     let (prefill, decode) = (sides.0.affinity(), sides.1.affinity());
     let kind = request.facts.hash_kind;
-    if overlap::sides_may_walk(&own.document.spec, kind, prefill, decode) {
+    if overlap::PoolAffinity::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         lists.decide_sides::<true>(
             own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said,
             unread, stepped, room,
