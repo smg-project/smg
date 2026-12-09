@@ -110,6 +110,7 @@ profiles:                          # required; 1 to 65535 profiles
           limits: []               # its own limits, each written as a load limit is, with no reopen_at_percent;
                                    # [] = the admission's; the two built in (load.queued at 8, KV usage at 800 thousandths)
                                    # apply where it writes no limit on a load;
+                                   # a worker's registration sets those two numbers first, then the gateway's two threshold flags;
                                    # a session's request reads the two built in and the admission's caps on candidate.in_flight
           refuse_when_all_overloaded: false   # where every worker is overloaded: true = refuse; false = send anyway;
                                    # a worker at an admission's cap alone is full, not overloaded: a request waits for it
@@ -128,14 +129,13 @@ profiles:                          # required; 1 to 65535 profiles
 # 7. sessions: the sticky rules, each under a name
 # ====================================================================================================
 sessions:                          # a map of name to rule; a binding names one
-  sticky:                          # example name
-    sticky_header:                 # the header whose value is the session key; required where view.routing_key is not written
-    headers: []                    # the headers looked up in order for the key; [] = only the sticky header
+  sticky:                          # example name; a rule names no key: its key is the spec's view.routing_key
     ttl_s: 14400                   # how long an idle key stays pinned, in seconds
     sweep_s: 120                   # the seconds between sweeps of idle keys
     assignment: delegate           # delegate | random | min_load | min_group: how a new key finds its worker
     inflight_cap: 2                # requests of one key in flight on its worker before the next goes through the stages again
-    issue_session_id: false        # whether a request that carries no key is given one
+    issue_session_id: false        # whether a request that carries no key is given one;
+                                   # the id comes back under the first header of view.routing_key that accepts its 32 bytes
     recovery: original             # original | latest: which of a key's two pins wins
     rule_placed: told              # told | untold: whether the stages count a request that the sticky rule placed by itself
     sides:                         # the sides of a pair that the rule covers, such as [prefill]: prefill, decode or both; unset = both
@@ -150,13 +150,14 @@ admissions:                        # at most 16
                                    # a gateway counts the gateway pods that its --router-selector finds, itself among them;
                                    # a gateway that states no count is one gateway alone
 
-    # ----- rate limits: each a tenant's own budget for a minute -----
+    # ----- rate limits: each a tenant's own budget for a minute, or one budget for all tenants -----
     rate_limits:                   # at most 4; default []; a limit that is written is enforced;
                                    # the requests of no tenant share one budget, of the limit's own amounts
       - requests_per_minute:       # unset = no budget; a limit states one amount at least
         tokens_per_minute:         # tokens of every kind together: the prompt is charged at the decision, the answer at its end
         output_tokens_per_minute:  # tokens of the answer
         burst_s: 60                # 1 to 60; how many seconds of each amount a tenant may spend at once
+        shared: false              # true = one budget for all tenants; such a limit writes no tenants
         tenants:                   # amounts of their own for named tenants; default {}
           team-a:                  # example; a tenant's id, listed under the top-level tenants; "*" is no entry here
             requests_per_minute: 300   # example; any of the three amounts; an amount left out is the limit's own
@@ -167,14 +168,13 @@ admissions:                        # at most 16
 
     # ----- load limits: how much one worker may carry, by role -----
     load_limits:                   # a map by role: single | prefill | decode | encode; at most 4 limits over all roles
-                                   # one limit at least names a metric that moves at a send: a sent. name, or candidate.in_flight
+                                   # each role that writes limits names a metric that moves at a send: a sent. name, or candidate.in_flight
       prefill:                     # the role whose workers the limits below measure
         - limit: 200000            # required; the most for one worker: a number above 0, signal.<name>, or load.max_running,
                                    # the worker's own running window (a worker that states none is not bound)
           metrics:                 # required; what is measured: each metric times its multiplier, added up
             - name: load.waiting_uncached_tokens   # required; one name of the list below
-              multiplier: 1        # what one unit of the metric counts; not 0, and above 0 on a metric that moves
-                                   # at a send: a sent. name, or candidate.in_flight
+              multiplier: 1        # what one unit of the metric counts; above 0
             - name: sent.tokens    # a second metric: what the gateway sent since the worker's last report
           reopen_at_percent: 100   # a worker that reached the limit is overloaded until its load falls to this percent of it;
                                    # at 100, the default, it has capacity again as soon as its load is under the limit
@@ -209,7 +209,7 @@ admissions:                        # at most 16
                                    # first-fit and best-fit go as fifo where no load limit names a request. metric
           can_preempt: false       # true: its request that would wait may evict a request of a lower queue
           preemptible:             # never | before_first_byte | always: how far an eviction reaches into the queue's own requests;
-                                   # its default is an open point
+                                   # unwritten: never
 
 # ====================================================================================================
 # 9. tenants
@@ -462,12 +462,13 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | On main | In the target spec | What changed |
 |---|---|---|
 | `bindings[].routing_key` | `view.routing_key` | Moved: the spec states one routing key, for every binding. |
+| A sticky rule's `sticky_header` and `headers` | Removed | The spec's `view.routing_key` is the one way to name a rule's key. |
 | No key: the gateway's four classes, by the header `x-smg-priority` | `view.priority`, with `header`, `values` and `default` | New: a spec may state a header and values of its own. |
 | The filter `not-overloaded` | Removed | `has-capacity` asks the question, and its two numbers stay built in: `load.queued` at 8, and KV usage at 800 thousandths. |
 | The filter `has-room`, with `used`, `capacity_per_worker` and `headroom` | Removed | `has-capacity` writes `limits` of its own. |
 | The filter `has-capacity`, with no setting | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |
 | `admissions.<name>.share`, `auto` by default: the whole in a gateway, which states no count of gateways | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
-| `rate_limits[].by` | Removed | Every limit is each tenant's own budget. The requests of no tenant share one budget. |
+| `rate_limits[].by` | `rate_limits[].shared` | Every limit is each tenant's own budget, unless it writes `shared: true`: one budget for all tenants. |
 | `rate_limits[].uncached_tokens_per_minute` and `rate_limits[].cached_tokens_per_minute` | Removed | The amounts of requests, of tokens and of output tokens stay. |
 | No key | `rate_limits[].tenants` | New: amounts of their own for named tenants. |
 | `rate_limits[].mode` and `scheduler.mode` | Removed | What is written is enforced. |
@@ -477,7 +478,7 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | A load limit, added up over its pool's workers | A load limit, tested on each worker by itself | A worker that reaches any of its limits is overloaded. A spec with two limits can hold requests that it never held. |
 | `load_limits[].used`, a map of value name to multiplier | `metrics`, a list of metrics, each a `name` and a `multiplier` | The multiplier has a name, and it is 1 where none is written. |
 | No `candidate.` name and no `request.` name in a load limit | `candidate.in_flight`, `request.prompt_tokens` and `request.max_output_tokens` | New names of a metric. |
-| An admission's load limits name at least one `sent.` name | They name at least one `sent.` name or `candidate.in_flight` | An admission of caps on `candidate.in_flight` alone stands. Its multiplier is above 0, as a `sent.` name's is. |
+| An admission's load limits name at least one `sent.` name | Each role's limits name at least one `sent.` name or `candidate.in_flight` | An admission of caps on `candidate.in_flight` alone stands. Every multiplier is above 0. |
 | `load_limits[].capacity_per_worker` | `limit` | Renamed. It also takes `load.max_running`, the worker's own running window. |
 | `load_limits[].headroom`, from 0 to under 1 | `headroom_percent`, from 0 to under 100 | A percent in the place of a share. |
 | `load_limits[].reopen`, `0.9` by default | `reopen_at_percent`, `100` by default | A percent in the place of a share. A written 90 keeps main's rest. |
@@ -496,18 +497,3 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | `bindings[].canary.profile` and `bindings[].canary.profiles` | `bindings[].canary.profile` | One key, as the binding's. |
 | `bindings[].admission: { enabled: false }` | Removed | The key takes an admission's name alone. |
 | `bindings[].overload`, with its four fields | Removed | Its one live choice is `refuse_when_all_overloaded`, on the filter. |
-
-## Open points
-
-The file above shows these keys as the target design has them so far.
-[The target design](design-target-spec.md#open-questions) says what is open in each.
-
-- `canary`: how it splits traffic, where one request falls under one admission.
-- `match.uncached_tokens`: whether a binding still matches by the estimate.
-- A sticky rule's `sticky_header` and `headers`, beside `view.routing_key`.
-- The gateway's two threshold flags and a worker's registered thresholds, beside the two limits built into `has-capacity`.
-- The default of `queues[].preemptible`.
-- `rate_limits`: what caps the amounts that all tenants send together.
-- `load_limits`: whether each role's limits must name a metric that moves at a send.
-- `share: auto`: what a gateway does while the count of gateways changes.
-- `has-capacity` under caps alone and a queue: who makes a request wait where one worker is full and the other overloaded.
