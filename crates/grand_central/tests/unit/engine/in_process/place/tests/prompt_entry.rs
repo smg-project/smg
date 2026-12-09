@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::{
-    document::spec::{BindingAdmission, RulePlaced, WarmupSliceParams},
+    document::spec::{RulePlaced, WarmupSliceParams},
     engine::{
         decision::{LimitAmount, Overlap, OverlapSource},
         decision_engine::{TextKey, TokenKey},
@@ -349,7 +349,7 @@ fn limiting(limit: Value) -> (&'static InProcess, Arc<TokenTree>) {
     let written = json!({ "rate_limits": [limit] });
     let admission = serde_json::from_value(written).expect("a rate limit");
     document.admissions.insert("batch".into(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".into()));
+    document.bindings[0].admission = Some("batch".to_owned());
     let applied = AppliedSpec::validate(&document).expect("the document validates");
     let (engine, tree) = lending(applied);
     (hosted(engine), tree)

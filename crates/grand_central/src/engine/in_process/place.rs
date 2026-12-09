@@ -1059,7 +1059,7 @@ fn worker_picked<'l>(
 /// the place, and it is read again here for the profile.
 ///
 /// `Some` is the pass's answer: the request's pick, with none made, or no
-/// place behind the shed of a limit in `enforce`, which is written into
+/// place behind the shed of a limit, which is written into
 /// `whole` and takes no turn of the list. The charge is the step's own,
 /// under its own rules ([`admitted::charge`](super::admitted::charge)).
 ///

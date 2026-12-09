@@ -42,15 +42,14 @@
 //!
 //! **Across a pushed document.** A limit's counters and its counts are
 //! one value, which the limit at the same place of the next document
-//! takes over ([`Limit::succeed`]). Where the next document turns the
-//! output's budget of the limit on or off, its counters keep another
-//! count of numbers: the limit takes a copy, in which each tenant keeps
-//! what it has spent of the requests and of the tokens. The amounts are
-//! the next document's at once: a
-//! counter holds what was spent, never what is left. The engine settles
-//! the counters at the push ([`Limit::settle`]): the standing document's
-//! amounts pay each counter the time it idled ahead of the push, and the
-//! next document's pay the time behind it.
+//! takes over where its counters keep as many numbers
+//! ([`Limit::succeed`]). A limit whose output budget the next document
+//! turns on or off starts full there. The
+//! amounts are the next document's at once: a counter holds what was
+//! spent, never what is left. The engine settles the counters at the
+//! push ([`Limit::settle`]): the standing document's amounts pay each
+//! counter the time it idled ahead of the push, and the next document's
+//! pay the time behind it.
 //!
 //! **At a lease's end.** A limit of tokens trues up a request that it
 //! charged ([`true_up`]). At a good end that states its counts, the
@@ -467,12 +466,7 @@ impl<const N: usize> Counter<N> {
     /// is spent.
     fn filled(&mut self, budget: &Budget, now: u64) -> bool {
         self.refill(budget, now);
-        !self.spends()
-    }
-
-    /// Whether the counter has something spent of an amount, as it stands.
-    fn spends(&self) -> bool {
-        self.spent.iter().any(|spent| *spent > 0.0)
+        self.spent.iter().all(|spent| *spent <= 0.0)
     }
 
     /// Trues the counter up at `now` by what a request's good end states,
@@ -501,16 +495,6 @@ impl<const N: usize> Counter<N> {
         let parts = end.deltas();
         let kept = N.saturating_sub(1);
         parts.iter().take(kept).any(|part| *part > 0.0)
-    }
-
-    /// This counter as one of `M` numbers ([`Counters::kept`]): what it
-    /// has spent of each amount that both keep, and nothing of an amount
-    /// that it gains. The last refill stands.
-    fn kept<const M: usize>(&self) -> Counter<M> {
-        Counter {
-            spent: array::from_fn(|at| self.spent.get(at).copied().unwrap_or(0.0)),
-            refilled_at: self.refilled_at,
-        }
     }
 }
 
@@ -917,40 +901,6 @@ struct Counters<const N: usize> {
 }
 
 impl<const N: usize> Counters<N> {
-    /// A copy of these counters with `M` numbers each, made where a
-    /// document turns the output's budget of a limit on or off
-    /// ([`State::reshaped`]). Each counter keeps what it has spent of the
-    /// requests and of the tokens. A budget of the output that comes
-    /// starts full. A counter with nothing spent of the amounts that the
-    /// copy keeps takes no place in it: one whose only debt was the
-    /// output's, where that budget goes.
-    ///
-    /// The counts start from zero, as those of a limit at a new place do.
-    /// The standing document decides requests until the swap, so a count
-    /// copied here could stand under the one that a scrape read last, and
-    /// a row that goes down reads as a reset from another number.
-    ///
-    /// One shard's lock at a time, as the upkeep's pass holds them. A
-    /// request that the standing document still charges behind a shard's
-    /// copy is not in the copy.
-    fn kept<const M: usize>(&self) -> Counters<M> {
-        let next = Counters::<M>::default();
-        let spending = |(tenant, counter): (&u64, &Counter<N>)| {
-            let kept = counter.kept::<M>();
-            kept.spends().then_some((*tenant, kept))
-        };
-        let mut held = 0;
-        for (from, to) in self.tenants.shards.iter().zip(&next.tenants.shards) {
-            let from = from.0.lock();
-            let mut to = to.0.lock();
-            to.counters = from.counters.iter().filter_map(spending).collect();
-            held += to.counters.len();
-        }
-        next.tenants.held.store(held, Relaxed);
-        next.shared.0.lock().0 = self.shared.0.lock().0.kept();
-        next
-    }
-
     /// Runs `turn` under every lock of these counters, and returns what it
     /// returns: each shard's of the tenants' table, taken in the shards'
     /// order, and then the one lock of the requests that state no tenant,
@@ -993,16 +943,6 @@ impl State {
             Self::WithOutput(Counters::default())
         } else {
             Self::Plain(Counters::default())
-        }
-    }
-
-    /// A copy of this state in the other form ([`Counters::kept`]): what a
-    /// limit takes over where it states the output's budget and the limit
-    /// before it stated none, or the other way round.
-    fn reshaped(&self) -> Self {
-        match self {
-            Self::Plain(counters) => Self::WithOutput(counters.kept()),
-            Self::WithOutput(counters) => Self::Plain(counters.kept()),
         }
     }
 }
@@ -1240,32 +1180,26 @@ impl Limit {
     }
 
     /// Takes over what `standing` has counted, the limit at this one's
-    /// place under the document before: its counters and its counts. Where
-    /// the counters of both keep as many numbers the two share that state,
-    /// so a request decided under either document is charged in one
-    /// counter. Where one of the two states the output's budget and the
-    /// other does not, this limit takes a copy in its own form
-    /// ([`State::reshaped`]): each tenant keeps what it has spent of the
-    /// requests and of the tokens, the output's budget starts full, and
-    /// the limit's counts start from zero. A request that `standing` still
-    /// charges behind the copy is not in it.
+    /// place under the document before, where the counters of both keep
+    /// as many numbers: its counters and its counts. The two then share
+    /// that state, so a request decided under either document is charged
+    /// in one counter. A limit that states the output's budget where
+    /// `standing` states none keeps its own state, and starts full. So
+    /// does one that states it no more: its counters keep other numbers
+    /// than the standing one's ([`State`]).
     ///
     /// Called ahead of this limit's first charge: a limit that has been
     /// charged keeps the state it made.
     ///
     /// A counter is refilled where it is charged, by the amounts of the
     /// limit that charges it. So the engine settles `standing` at the
-    /// push ([`Self::settle`]), ahead of this call: the time a counter
-    /// idled ahead of it is paid by the amounts of `standing`, this
-    /// limit's amounts pay the time behind it alone, and a copy holds each
-    /// counter as it was settled.
+    /// push ([`Self::settle`]): the time a counter idled ahead of it is
+    /// paid by the amounts of `standing`, and this limit's amounts pay
+    /// the time behind it alone.
     pub(crate) fn succeed(&self, standing: &Self) {
-        // A limit that was charged already keeps its own state: a state
-        // that is set twice stays the first.
         if self.with_output == standing.with_output {
+            // A limit that was charged already keeps its own: nothing to do.
             let _ = self.state.set(Arc::clone(standing.state()));
-        } else if let Some(counted) = standing.state.get() {
-            let _ = self.state.set(Arc::new(counted.reshaped()));
         }
     }
 
@@ -1411,14 +1345,11 @@ impl Limit {
     /// The upkeep's pass calls it, so the table holds the tenants whose
     /// budget is not full again and no others. The engine calls it too on
     /// a standing document's limit where the next document is applied,
-    /// right ahead of the limit's take-over ([`Self::succeed`]) and behind
-    /// the last word that the apply tells a stage. A request still charged
-    /// under this limit behind that call is paid by these amounts as ever.
+    /// ahead of the swap ([`Self::succeed`]). A request still charged
+    /// under this limit behind the call is paid by these amounts as ever.
     /// A counter that nobody charges between the call and the swap is paid
-    /// that stretch by the next amounts. The stretch is the engine's own
-    /// work: the take-over of the document's limits, with a copy of the
-    /// counters where a limit's output budget comes or goes, and the
-    /// second take-over of the counts of sends under a load limit.
+    /// that stretch by the next amounts: the length of the engine's own
+    /// pass over its limits, at the most.
     pub(crate) fn settle(&self, now: u64) {
         match self.state.get().map(|state| &**state) {
             Some(State::Plain(counters)) => self.settle_in(counters, now),

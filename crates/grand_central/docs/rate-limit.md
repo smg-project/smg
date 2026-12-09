@@ -155,7 +155,7 @@ Every tenant uses the limit's `burst_s` and the admission's `share`.
 
 | Path under `admissions.NAME.rate_limits[N]` | The validator's reason |
 |---|---|
-| `tenants` | For an unlisted id or `*`, “the id of a tenant that the document's `tenants` lists, and not `*`”. |
+| `tenants` | For an unlisted id or `*`, the tenant “is not in tenants”, as for a binding's. |
 | `tenants.ID` | For an empty entry, “one amount at least: `requests_per_minute`, `tokens_per_minute` or `output_tokens_per_minute`”. |
 | `tenants.ID.AMOUNT` | For zero, “a whole number from 1 to 4294967295”. |
 | `AMOUNT` or `tenants.ID.AMOUNT` | In an admission that is on, the validator refuses “a rate limit's amount that times `share` is under 1”. |
@@ -346,10 +346,6 @@ A top-level entry with `max_priority` needs the engine over worker lists and a h
   Requests that state no tenant keep the spending in their shared budget too.
   A limit inserted at an occupied place takes that place's spending.
 
-- **The push settles each counter first**, by the amounts it was spent under.
-  So the standing amounts pay the time a counter idled ahead of the push, and the new amounts pay the time behind it.
-  The engine settles behind the last word it tells a stage of the new spec, so a stage's time over that word is paid by the standing amounts too.
-
 - **A changed `burst_s` applies at once**, as a changed amount does.
   A counter that spent more than a shorter bucket holds is then in debt, until the refill has paid.
 
@@ -358,12 +354,10 @@ A top-level entry with `max_priority` needs the engine over worker lists and a h
   A limit at a new list place or under a new admission name starts full.
   A name that comes back starts full too.
 
-- **A limit that gains or loses its output budget.**
-  The engine copies what each tenant and the shared counter have spent of requests and tokens.
-  A counter with nothing spent of those takes no place in the copy.
-  A request still charged under the standing spec after its counter is copied stays out of the copy.
-  A new output budget starts full.
-  The limit's series rows start from zero there, as a new limit's do, and a scrape reads that as a counter reset.
+- **A limit that gains its first output budget, or loses its last.**
+  It starts with full counters, and its series count from zero.
+  That holds for the limit's own `output_tokens_per_minute` and for a named tenant's.
+  A limit that states an output budget keeps one number more for each counter, and no counter crosses between the two.
 
 ## One decision's order
 

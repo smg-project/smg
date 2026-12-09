@@ -1002,7 +1002,7 @@ impl<'a> PairLists<'a> {
     /// ([`hold::pair_inside`]). The pair is sized by its prefills' column,
     /// as the placing call sizes it ([`decided_sizing`]): the two entries
     /// count one pair alike. The limits charge it first, and the shed of a
-    /// pair that a limit in `enforce` refuses is its answer.
+    /// pair that a limit refuses is its answer.
     ///
     /// This entry issues no lease whose word would end a booking, and
     /// keeps none ([`admitted::unleased`]). Under `count-only` the step is

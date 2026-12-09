@@ -2347,6 +2347,21 @@ impl Admitted {
         self.hosts.load(Relaxed)
     }
 
+    /// Settles the counters of every limit at `now`, each by its limit's
+    /// own amounts ([`Limit::settle`]). The engine calls it on the
+    /// standing document's admissions where it applies the next document,
+    /// as its last step ahead of the swap: the next document's limits
+    /// take these counters over ([`Self::succeed`]), and their amounts
+    /// pay the time behind `now` alone.
+    pub(crate) fn settle(&self, clock: &DecisionClock, now: Instant) {
+        let now_micros = clock.micros(now);
+        for limited in &self.limited {
+            for limit in &limited.limits {
+                limit.settle(now_micros);
+            }
+        }
+    }
+
     /// Restates the workers: each whose report is new in `loads`, and
     /// every worker where `whole`. A whole pass settles membership first:
     /// a pool is the workers of its lists that stand.
@@ -2675,11 +2690,15 @@ impl Admitted {
     /// count, and no read of it goes down. Called ahead of this engine's
     /// first decision: its load limits take the cells at their making.
     ///
-    /// The limits go on apart, behind the last word that the engine's
-    /// apply tells a stage ([`Self::succeed_limits`]). The admissions' own
-    /// counts of sends go on apart too, at the engine's own call
-    /// ([`Self::succeed_untold`]): they go on behind an engine that holds
-    /// no admission too.
+    /// A limit goes on from the limit at its place in the list of the
+    /// admission of its name, where the counters of both keep as many
+    /// numbers ([`Limit::succeed`]): what a tenant spent under the
+    /// standing document is spent under this one, as the standing limits
+    /// settled it at the push ([`Self::settle`]).
+    ///
+    /// The admissions' own counts of sends go on apart, at the
+    /// engine's own call ([`Self::succeed_untold`]): they go on behind
+    /// an engine that holds no admission too.
     pub(crate) fn succeed(&self, standing: &Self) {
         for own in &self.admissions {
             let mut stood = standing.admissions.iter();
@@ -2687,6 +2706,15 @@ impl Admitted {
                 continue;
             };
             own.counts.store(stood.counts.load_full());
+        }
+        for own in &self.limited {
+            let mut stood = standing.limited.iter();
+            let Some(stood) = stood.find(|stood| stood.name == own.name) else {
+                continue;
+            };
+            for (own, stood) in own.limits.iter().zip(stood.limits.iter()) {
+                own.succeed(stood);
+            }
         }
         // The workers the standing pools took go on too, as the counts of
         // sends do: a pushed document that names the same pools enters
@@ -2698,45 +2726,6 @@ impl Admitted {
         if !stood.is_empty() {
             let _kept = self.kept.lock();
             self.relist(FxHashSet::clone(&stood));
-        }
-    }
-
-    /// Settles the counters of every limit at `now`, the engine's clock in
-    /// microseconds, each by its limit's own amounts ([`Limit::settle`]).
-    /// The engine calls it on the standing document's admissions where it
-    /// applies the next document, right ahead of the limits' take-over
-    /// ([`Self::succeed_limits`]): the standing amounts pay the time a
-    /// counter idled under them, the next document's amounts pay the time
-    /// behind `now` alone, and a limit that takes a copy of its counters
-    /// takes them settled.
-    pub(crate) fn settle(&self, now: u64) {
-        for limited in &self.limited {
-            for limit in &limited.limits {
-                limit.settle(now);
-            }
-        }
-    }
-
-    /// The limits' part of a take-over. A limit goes on from the limit at
-    /// its place in the list of the admission of its name
-    /// ([`Limit::succeed`]): what a tenant spent under the standing
-    /// document is spent under this one.
-    ///
-    /// The engine's apply calls it behind the last word it tells a stage,
-    /// with the standing limits settled right ahead ([`Self::settle`]): the
-    /// time a stage takes over a word is paid by the standing amounts. No
-    /// other call takes a limit over: the counters are dated on that
-    /// engine's clock, which the engines' own take-over reads nothing of
-    /// (`Engine::succeed`).
-    pub(crate) fn succeed_limits(&self, standing: &Self) {
-        for own in &self.limited {
-            let mut stood = standing.limited.iter();
-            let Some(stood) = stood.find(|stood| stood.name == own.name) else {
-                continue;
-            };
-            for (own, stood) in own.limits.iter().zip(stood.limits.iter()) {
-                own.succeed(stood);
-            }
         }
     }
 

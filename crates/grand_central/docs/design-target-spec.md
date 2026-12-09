@@ -904,7 +904,7 @@ The interfaces that a gateway or a plugin builds on stay.
 | A role with two load limits | A limit holds requests once the role's workers reach it together. A limit that few workers reach holds nothing. | Each worker is judged under each of its limits, and one that reaches either is overloaded. A spec can hold requests that it never held. |
 | Load limits and a scheduler | Each needs the other. | Load limits may stand with no scheduler. |
 | Shares of a load limit | Numbers from 0 to 1: `reopen`, 0.9 by default, and `headroom`. | Percents: `reopen_at_percent`, 100 by default, and `headroom_percent`. A written 90 keeps main's rest. |
-| The switch `mode` | A scheduler and a rate limit only count until `mode: enforce` is written. | The key goes: what is written is enforced. |
+| The switch `mode` | A scheduler only counts until `mode: enforce` is written. A rate limit has no such key: it is enforced. | The key goes: what is written is enforced. |
 | A queue's priority | A range of priorities, and no gap between two queues. | One value. The queue holds every number under it, down to the next queue. |
 | The most queues | 4. | 8. |
 | Inside a queue | The higher priority first, then the queue's order. | The priority number plays no part: the queue's order decides. |
@@ -913,8 +913,6 @@ The interfaces that a gateway or a plugin builds on stay.
 | Eviction | A request can be evicted until its answer's first data frame. It is refused with 503, or its stream ends where the head has already left. | It is put back in its queue. `preemptible` says how far an eviction reaches. |
 | A request's priority | The gateway's four classes, by the header `x-smg-priority`. | A table under `view`, with a header and values of the spec's own, and a tenant's `priority`. |
 | A tenant that writes no `max_priority` | Its requests have no cap. | Its cap is that of the entry `"*"`, and the table's `default` where `"*"` writes none. |
-| A rate limit | `by` names whose budget it is, and a limit states up to five amounts. | Each tenant's own budget, with up to three amounts. A named tenant may have amounts of its own. |
-| A request of no tenant, at a rate limit | It passes a limit by tenant uncounted. | It counts under one budget that such requests share. |
 | A refusal's status | Fixed: 429 for a rate limit and for a queue, 503 for overload. | A block `refusal` at each place. A queue's default is 503. |
 | Several gateways with no controller | `share` is `auto` by default, and a gateway states no count of gateways: under `auto` each takes the whole. | Under `share: auto` a gateway takes one part in as many as there are gateways. |
 | Refusing where every worker is overloaded | A binding's `overload.shed_when_all_vetoed`. | `refuse_when_all_overloaded`, on the filter. |
@@ -950,7 +948,7 @@ This page decides none of these.
 
 6. **A whole admission's budget.**
    Every rate limit is a tenant's own, so no limit caps what all tenants send together.
-   Main's `by: admission` did that.
+   A limit's `by: admission` did that, until the key went.
    It also bounded a caller that arrives under many tenant ids, and the tenants past the 65,536 that one limit counts.
 
 7. **The send rule, for each role.**

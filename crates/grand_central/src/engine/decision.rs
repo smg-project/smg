@@ -1427,8 +1427,8 @@ pub const ADMISSION_CLOSED: &str = "admission-closed";
 
 /// The name a request is shed under ([`ShedReason::FlowLimit`]) where a
 /// limit of its admission refuses it: an admission states its limits in
-/// the list `rate_limits`, and one in `enforce` refuses a request its budget
-/// has no room for. A caller that reads the name answers that the request
+/// the list `rate_limits`, and each refuses a request its budget has no
+/// room for. A caller that reads the name answers that the request
 /// is over a rate limit, with the retry hint. A hint of zero says that no
 /// retry helps ([`Shed::retry_after_secs`]). A request is judged at its
 /// first ask alone: an ask that states a later attempt passes unjudged.

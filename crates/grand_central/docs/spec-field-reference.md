@@ -251,7 +251,7 @@ Where the host states no tenant, a limit without tenant entries counts every req
 | An unknown key in a limit or a tenant entry, including `by`, `mode`, `uncached_tokens_per_minute` or `cached_tokens_per_minute` | “unknown field” and the key |
 | A limit or tenant entry with no amount | “one amount at least: `requests_per_minute`, `tokens_per_minute` or `output_tokens_per_minute`” |
 | An amount of zero in either | “a whole number from 1 to 4294967295” |
-| The limit's `tenants`, for an unlisted id or `*` | “the id of a tenant that the document's `tenants` lists, and not `*`” |
+| The limit's `tenants`, for an unlisted id or `*` | The tenant “is not in tenants”, as for a binding's |
 | The amount's own path in an admission that is on, checking each limit's amounts before its tenants' | “a rate limit's amount that times `share` is under 1” |
 | A limit's `tenants` with an entry in an admission that is on, under a host that states no tenant | “a rate limit's amounts for a tenant, under a host that states no tenant” |
 

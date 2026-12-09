@@ -798,7 +798,7 @@ A queue states what the scheduler keeps for a range of bands:
   For zero, the refusal asks for “a whole number from 1 to 4294967295” at the amount's path.
 
 - An unlisted id or `*` is refused at the limit's `tenants`.
-  The refusal asks for “the id of a tenant that the document's `tenants` lists, and not `*`”.
+  The refusal says that the tenant “is not in tenants”, as it says of a binding's.
 
 - A binding names an admission of the section: `admission: NAME`.
 
@@ -976,11 +976,11 @@ tenants:
 ```
 
 - List every id that a binding names in `match.tenant` or `canary.tenants`, or that a rate limit names under its `tenants`, under its own key.
-  It is found as `match.tenant` finds one: by its fingerprint, and byte for byte where the request states its text.
   An empty id is refused.
   The section lists 1,024 ids at most.
 
-- A rate limit finds the amounts of a tenant that it names by the fingerprint alone.
+- An id is found as `match.tenant` finds one: by its fingerprint, and byte for byte where the request states its text.
+  A rate limit finds the amounts of a tenant that it names by the fingerprint alone.
 
 - `max_priority` is a band: a signed 32-bit integer.
   A request that states a higher band is decided in that band, and one that states a lower band keeps its own.
@@ -991,7 +991,7 @@ tenants:
   With no such key, the section bounds only the tenants it names.
 
 - The section stands with an admission or with none.
-  Every host accepts a list of ids with empty entries.
+  Every host accepts ids with empty entries.
   An entry that sets `max_priority` needs a host that states each request's tenant and its band.
   Any other host refuses that bound at `tenants`, and so does a build without the `in-process` feature.
 

@@ -301,8 +301,7 @@ Under a controller, the controller pushes a changed spec, and no gateway restart
 A push keeps the spending and counts at the same place under the same admission name.
 The new amounts apply at once, including a tenant's own amounts.
 
-When the limit gains its first output budget or loses its last, each tenant keeps what it has spent of requests and tokens.
-A new output budget starts full.
+When the limit gains its first output budget or loses its last, every budget of the limit starts full.
 The limit's rows start from zero there, as a new limit's do, and a scrape reads that as a counter reset.
 A new admission name or a list place with no earlier limit starts full.
 

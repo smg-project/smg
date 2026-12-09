@@ -314,8 +314,8 @@ impl EncodeLists<'_> {
     /// bindings name none is asked nothing, by the word of its prefills'
     /// list (`decision::asks_its_admission`). No call says here that it
     /// decides again, so each call is charged and judged once. A request
-    /// that a limit in `enforce` refuses is answered with the limits'
-    /// shed, and `placed` is left empty.
+    /// that a limit refuses is answered with the limits' shed, and
+    /// `placed` is left empty.
     ///
     /// Under a document that states a tenant's highest band (`tenants`)
     /// the call cuts the band in the request's facts to it, ahead of that
@@ -381,7 +381,7 @@ impl EncodeLists<'_> {
     /// ([`asked_sizing`]). The request is sized by its prefills' column, as
     /// the placing call sizes it ([`decided`]): the two entries count one
     /// request alike. The limits charge it first, and the shed of a request
-    /// that a limit in `enforce` refuses is its answer.
+    /// that a limit refuses is its answer.
     ///
     /// This entry issues no lease whose word would end a booking, and keeps
     /// none, as a pair's lists do ([`PairLists::decide`]). Under

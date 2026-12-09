@@ -59,23 +59,23 @@ fn a_limit_states_amounts_of_its_own_for_a_listed_tenant() {
     assert_eq!(serde_json::to_value(held).expect("JSON"), plain);
 }
 
-/// An entry is refused at its own path: under the id `*`, under an id that
-/// the document's `tenants` does not list, with no amount, and with an
-/// amount of zero. The largest amount is taken. An id written twice is
-/// refused where the document is read.
+/// An entry under the id `*`, or under an id that the document's `tenants`
+/// does not list, is refused as a binding's unlisted tenant is. An entry
+/// with no amount, or with an amount of zero, is refused at its own path.
+/// The largest amount is taken. An id written twice is refused where the
+/// document is read.
 #[test]
 fn an_entry_is_held_to_a_listed_id_and_to_an_amount_from_one() {
     let entry = |id: &str, own: Value| {
         limited(json!({ "requests_per_minute": 60, "tenants": { id: own } }))
     };
     let one = json!({ "requests_per_minute": 1 });
-    let path = "admissions.held.rate_limits[0].tenants";
     for id in ["*", "silver", ""] {
-        let refused = entry(id, one.clone());
-        assert_eq!(refused_field(&refused), bad(path, id), "{id:?}");
-        let said = refusal(&refused).to_string();
-        let held_to = "the id of a tenant that the document's `tenants` lists, and not `*`";
-        assert!(said.contains(held_to), "{said}");
+        let unlisted = SpecError::TenantNotListed {
+            path: "admissions.held.rate_limits[0].tenants".to_owned(),
+            name: id.to_owned(),
+        };
+        assert_eq!(refusal(&entry(id, one.clone())), unlisted, "{id:?}");
     }
     let told = bad("admissions.held.rate_limits[0].tenants.gold", "no amount");
     assert_eq!(refused_field(&entry("gold", json!({}))), told);

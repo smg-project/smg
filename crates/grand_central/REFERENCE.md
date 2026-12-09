@@ -183,7 +183,7 @@ A host that states no tenant runs a limit without tenant entries and counts ever
 - At a limit or tenant entry with no amount, the refusal asks for “one amount at least: `requests_per_minute`, `tokens_per_minute` or `output_tokens_per_minute`”.
 - At an amount of zero, it asks for “a whole number from 1 to 4294967295”.
 - An unlisted id or `*` is refused at `admissions.NAME.rate_limits[N].tenants`.
-  The refusal asks for “the id of a tenant that the document's `tenants` lists, and not `*`”.
+  The refusal says that the tenant “is not in tenants”, as it says of a binding's.
 
 | Series | What it counts |
 |---|---|

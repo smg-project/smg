@@ -679,14 +679,15 @@ fn a_limit_of_output_tokens_counts_the_answers_and_names_its_refusal() {
     assert_eq!(rows.count(), 1, "{page}");
     assert!(!page.contains(r#"amount="requests""#), "{page}");
     assert!(!page.contains(r#"amount="tokens""#), "{page}");
-    // Three limit families, the shed and the two spec families.
+    // Three limit families, the shed, the count of hosts and the two spec
+    // families.
     let shed = r#"smg_policy_sheds_total{reason="flow-limit",name="admission-limit"} 1"#;
     assert_eq!(
         page.lines().filter(|line| *line == shed).count(),
         1,
         "{page}"
     );
-    assert_eq!(page.matches("# TYPE ").count(), 6, "{page}");
+    assert_eq!(page.matches("# TYPE ").count(), 7, "{page}");
 }
 
 /// A limit of total tokens alone has no row for output tokens.
@@ -710,6 +711,6 @@ fn a_limit_without_an_output_budget_tells_no_output_tokens() {
         !page.contains("smg_policy_admission_rate_limit_tokens_total"),
         "{page}"
     );
-    // The limit's two, and the spec's two behind them.
-    assert_eq!(page.matches("# TYPE ").count(), 4, "{page}");
+    // The limit's two, the count of hosts, and the spec's two behind them.
+    assert_eq!(page.matches("# TYPE ").count(), 5, "{page}");
 }

@@ -2764,8 +2764,8 @@ impl Loaded<'_, '_> {
     /// and of the pair's decision, under a document that turns an
     /// admission on ([`Self::pair_asked_first`]). The judge charges the
     /// pair's limits, so a pair the hold's step answers is charged as one
-    /// that passes it. A pair that a limit in `enforce` refuses is
-    /// answered its shed, ahead of that step.
+    /// that passes it. A pair that a limit refuses is answered its shed,
+    /// ahead of that step.
     ///
     /// Under a document that states a limit of tokens, a pair that a
     /// stated asker's host decides leaves the word of its charge with the
@@ -2940,9 +2940,9 @@ impl Loaded<'_, '_> {
     /// # Errors
     ///
     /// The answer that stands in the place of the pair's decision: the
-    /// shed of a pair that a limit in `enforce` refuses, which is neither
-    /// held nor decided, and the hold's ticket or refusal. A pair that the
-    /// hold answers was charged as one that passes it.
+    /// shed of a pair that a limit refuses, which is neither held nor
+    /// decided, and the hold's ticket or refusal. A pair that the hold
+    /// answers was charged as one that passes it.
     ///
     /// Out of line and cold: a pair under a document that turns no
     /// admission on pays one test of the document's byte for it.

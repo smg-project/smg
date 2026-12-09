@@ -40,7 +40,7 @@ fn of_requests(requests: u32, seconds: u32) -> Limit {
 /// The retry hint of the limit's refusal of one request of `tokens` tokens
 /// of `tenant` at `now`, and `None` where the request is charged.
 fn hint_of(limit: &Limit, tenant: u64, tokens: u32, now: u64) -> Option<u16> {
-    let refused = judge(std::slice::from_ref(limit), tenant, tokens, now);
+    let refused = judge(slice::from_ref(limit), tenant, tokens, now);
     refused.map(|no_room| no_room.retry_after_secs)
 }
 
@@ -86,7 +86,7 @@ fn until_a_first_count_a_limit_keeps_each_request_out_for_one_second() {
     // A refusal names the first amount that its limit states, in the
     // order a refusal names them: the requests ahead of the tokens, and
     // the tokens where the limit states no requests.
-    let refusal = |limit: &Limit| judge(std::slice::from_ref(limit), NOBODY, 10, MINUTE);
+    let refusal = |limit: &Limit| judge(slice::from_ref(limit), NOBODY, 10, MINUTE);
     let one_second = |amount| {
         Some(NoRoom {
             retry_after_secs: 1,

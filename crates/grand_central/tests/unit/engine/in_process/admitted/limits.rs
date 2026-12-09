@@ -9,9 +9,8 @@
 //! (tests/unit/engine/framework/admission).
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::BTreeSet,
-    rc::Rc,
     sync::{atomic::Ordering, Arc},
     thread,
     time::{Duration, Instant},
@@ -32,21 +31,15 @@ use super::{admitting, counted, pool, side, stock, Open};
 use crate::{
     document::spec::{Admission, AppliedSpec, FilterSpec, PolicySpec},
     engine::{
-        decision::Targets,
-        framework::{AloneAsks, InTheWay, Picker, Place, TieBand, ADMISSIONS},
+        framework::{AloneAsks, InTheWay, Place, ADMISSIONS},
         in_process::{
-            document::SingleFirst,
-            lists::PublishedList,
-            membership::tests::{handed, registry},
-            task::tests::MODEL,
-            InProcess, WorkerLists,
+            document::SingleFirst, lists::PublishedList, task::tests::MODEL, InProcess, WorkerLists,
         },
-        view::{Candidate, Phase, RequestFacts},
+        view::Phase,
         PairAdmission, PairLists, PartnerClasses, PlaceRequest, Prompt, Unplaced,
     },
-    policies::random::Random,
-    stages::{registry::StageRegistry, Lifecycle},
-    tracking::lease::{Membership, Side},
+    stages::registry::StageRegistry,
+    tracking::lease::Side,
 };
 
 mod amount;
@@ -503,9 +496,11 @@ fn a_rate_limit_counts_a_request_of_every_band_and_the_load_limits_judge_their_o
     );
 }
 
-/// A limit at the same place keeps its counts and uses the new amount.
-/// One that gains an output budget keeps what was spent, and its counts
-/// start from zero. A document with no admission charges nothing.
+/// A limit goes on under a later document by its admission's name and its
+/// place in the list: what was spent is spent, the counts go on, and the
+/// later document's amount applies at once. A place that gains an output
+/// budget starts full, at zero. A document that names no admission
+/// charges nothing.
 #[test]
 fn a_limit_goes_on_under_a_later_document_at_the_same_place() {
     let requests = |amount: u32| json!([{ "requests_per_minute": amount }]);
@@ -542,10 +537,10 @@ fn a_limit_goes_on_under_a_later_document_at_the_same_place() {
     assert_eq!(
         limits_of(engine),
         [([0; 3], 0)],
-        "the counts start from zero beside the output budget"
+        "an output budget that comes starts anew"
     );
-    assert!(place().is_err(), "the five stay spent");
-    assert_eq!(limits_of(engine), [([0, 1, 0], 0)]);
+    assert_eq!(place(), Ok(()));
+    assert_eq!(limits_of(engine), [([1, 0, 0], 0)]);
 
     let mut none = stock("round_robin");
     none.generation = 4;
@@ -562,25 +557,15 @@ fn a_limit_goes_on_under_a_later_document_at_the_same_place() {
 /// was spent under, where the push settles it. Here three requests are
 /// spent of an amount that fills ten again in a microsecond, and a
 /// document of one request a minute is pushed two milliseconds behind
-/// them. Both the shared counter and a named tenant's counter fill
-/// before the new amount takes effect. So they do where the pushed
-/// document gives the limit a budget of output tokens: the limit copies
-/// its counters as the push settled them, and its counts start from zero.
+/// them. The counter is full again under the pushed document, the shared
+/// one and a tenant's, and the limit holds no counter for the tenant until
+/// its next request. Paid by the pushed amount, the two milliseconds would
+/// give nothing back, and the next request would be refused.
 #[test]
 fn a_pushed_amount_pays_no_time_its_counter_idled_ahead_of_the_push() {
-    let plain = json!({ "requests_per_minute": 1 });
-    let with_output = json!({ "requests_per_minute": 1, "output_tokens_per_minute": 10 });
-    // The requests that the limit counted ahead of the push go on in its
-    // count where its counters stay as they are.
-    let cases = [
-        (None, &plain, 3),
-        (Some("a"), &plain, 3),
-        (None, &with_output, 0),
-        (Some("a"), &with_output, 0),
-    ];
-    for (tenant, pushed, counted) in cases {
-        let wide = json!([{ "requests_per_minute": 600_000_000 }]);
-        let engine = hosted(&limiting(stock("round_robin"), 1, wide));
+    for tenant in [None, Some("a")] {
+        let limits = |amount: u32| json!([{ "requests_per_minute": amount }]);
+        let engine = hosted(&limiting(stock("round_robin"), 1, limits(600_000_000)));
         let list = pool(2);
         let members = PublishedList::new(Arc::clone(&list));
         let place = || {
@@ -594,137 +579,25 @@ fn a_pushed_amount_pays_no_time_its_counter_idled_ahead_of_the_push() {
         let held = usize::from(tenant.is_some());
         assert_eq!(limits_of(engine), [([3, 0, 0], held)], "{tenant:?}");
         thread::sleep(Duration::from_millis(2));
-        let narrower = applied(&limiting(stock("round_robin"), 2, json!([pushed])));
+        let narrower = applied(&limiting(stock("round_robin"), 2, limits(1)));
         engine
             .apply(narrower)
             .expect("a number above the standing one");
         assert_eq!(
             limits_of(engine),
-            [([counted, 0, 0], 0)],
-            "{tenant:?} under {pushed}: the counter is full"
+            [([3, 0, 0], 0)],
+            "{tenant:?}: the counts go on, and a counter that filled again is dropped"
         );
         assert_eq!(place(), Ok(()));
         assert_eq!(
             limits_of(engine),
-            [([counted + 1, 0, 0], held)],
-            "{tenant:?} under {pushed}: the standing amount paid the two milliseconds"
+            [([4, 0, 0], held)],
+            "{tenant:?}: the standing amount paid the two milliseconds"
         );
         assert!(place().is_err());
         assert_eq!(
             limits_of(engine),
-            [([counted + 1, 1, 0], held)],
-            "{tenant:?} under {pushed}: one request a minute behind the push"
-        );
-    }
-}
-
-/// How long [`SpendsAtTheList`] waits at the word of the workers that
-/// stand, behind its step.
-const LIST_WORD: Duration = Duration::from_millis(20);
-
-thread_local! {
-    /// What [`SpendsAtTheList`] runs at the word of the workers that
-    /// stand, ahead of its wait: a case's step, on the thread that applies.
-    static AT_THE_LIST: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
-}
-
-/// A picker of a host's own build, the stock random pick. At the word of
-/// the workers that stand it runs the case's step ([`AT_THE_LIST`]) and
-/// then waits [`LIST_WORD`].
-#[derive(Debug)]
-struct SpendsAtTheList;
-
-impl Lifecycle for SpendsAtTheList {
-    fn on_membership(&self, change: &Membership<'_>) {
-        if matches!(change, Membership::Snapshot(_)) {
-            AT_THE_LIST.with(|step| {
-                if let Some(step) = &*step.borrow() {
-                    step();
-                }
-            });
-            thread::sleep(LIST_WORD);
-        }
-    }
-}
-
-impl Picker for SpendsAtTheList {
-    fn name(&self) -> &'static str {
-        "spends-at-the-list"
-    }
-
-    fn pick(
-        &self,
-        facts: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        scores: &[f32],
-        band: TieBand,
-        out: &mut Targets,
-    ) {
-        Random.pick(facts, candidates, kept, scores, band, out);
-    }
-}
-
-/// A push settles its limits behind the last word it tells a stage: the
-/// time a stage takes over a word is paid by the standing amounts. Here
-/// the pushed document, of one request a minute, builds a picker that
-/// spends three requests under the standing document at the word of the
-/// workers that stand, and then waits twenty milliseconds. The standing
-/// amount fills three again in ten. The first request under the pushed
-/// document finds its counter full.
-#[test]
-fn a_push_settles_its_limits_behind_its_last_word_to_a_stage() {
-    for tenant in [None, Some("a")] {
-        let standing = json!([{ "requests_per_minute": 18_000 }]);
-        let engine = hosted(&limiting(stock("round_robin"), 1, standing));
-        engine.set_registry(handed(&registry(2)));
-        let members: &'static PublishedList = Box::leak(Box::new(PublishedList::new(pool(2))));
-        let place = move || {
-            let request = asked(tenant, 0, WorkerLists::Single(members.lent()));
-            engine.place(&request).map(drop)
-        };
-
-        let mut catalog = StageRegistry::builtin()
-            .stating_tenants()
-            .stating_priorities();
-        let make = || -> Box<dyn Picker> { Box::new(SpendsAtTheList) };
-        catalog
-            .picker("spends-at-the-list", make)
-            .expect("a free name");
-        let pushed = json!([{ "requests_per_minute": 1 }]);
-        let mut narrower = limiting(stock("round_robin"), 2, pushed);
-        for profile in narrower.profiles.values_mut() {
-            profile.pick = "spends-at-the-list".into();
-        }
-        let narrower = AppliedSpec::validate_in(&narrower, &catalog, &[]);
-        let narrower = narrower.expect("the stages hold the picker");
-
-        // The stage's word holds a panic of its step, so the step counts
-        // what it spent and the case reads the count behind the push.
-        let spent = Rc::new(Cell::new(0));
-        let counted = Rc::clone(&spent);
-        let spend = move || {
-            for _ in 0..3 {
-                counted.set(counted.get() + u32::from(place().is_ok()));
-            }
-        };
-        AT_THE_LIST.with(|step| *step.borrow_mut() = Some(Box::new(spend)));
-        engine
-            .apply(narrower)
-            .expect("a number above the standing one");
-        AT_THE_LIST.with(|step| *step.borrow_mut() = None);
-        assert_eq!(
-            spent.get(),
-            3,
-            "{tenant:?}: three were spent under the standing document"
-        );
-        assert_eq!(
-            place(),
-            Ok(()),
-            "{tenant:?}: the standing amount paid the stage's word"
-        );
-        assert!(
-            place().is_err(),
+            [([4, 1, 0], held)],
             "{tenant:?}: one request a minute behind the push"
         );
     }
@@ -1266,7 +1139,11 @@ fn a_page_shows_what_each_limit_counted() {
     // The shed's head of two lines and its row, the count's head of two
     // lines and its row, then the spec's two heads of two lines, its
     // gauge's row and its two counts.
-    assert_eq!(page.lines().count(), 2 * 2 + 2 * 3 + 2 + 3 + 3 + 7, "{page}");
+    assert_eq!(
+        page.lines().count(),
+        2 * 2 + 2 * 3 + 2 + 3 + 3 + 7,
+        "{page}"
+    );
 }
 
 /// A ready worker at `place` of a case's list whose registration carries

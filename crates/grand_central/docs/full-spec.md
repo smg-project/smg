@@ -457,10 +457,7 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | The filter `has-room`, with `used`, `capacity_per_worker` and `headroom` | Removed | `has-capacity` writes `limits` of its own. |
 | The filter `has-capacity`, with no setting | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |
 | `admissions.<name>.share`, `auto` by default: the whole in a gateway, which states no count of gateways | `share`, `auto` by default | Under `auto` a gateway takes one part in as many as there are gateways. A number still states the part. |
-| `rate_limits[].by` | Removed | Every limit is each tenant's own budget. The requests of no tenant share one budget. |
-| `rate_limits[].uncached_tokens_per_minute` and `rate_limits[].cached_tokens_per_minute` | Removed | The amounts of requests, of tokens and of output tokens stay. |
-| No key | `rate_limits[].tenants` | New: amounts of their own for named tenants. |
-| `rate_limits[].mode` and `scheduler.mode` | Removed | What is written is enforced. |
+| `scheduler.mode` | Removed | What is written is enforced. |
 | No key: the status of a refusal is fixed | `refusal`, with `status` and `headers`, in a rate limit, in the scheduler and in `has-capacity` | New. A queue's refusal is 503 by default, where main answers 429. |
 | `load_limits`, a list | `load_limits`, a map by role | A role's limits stand under the role's name. |
 | `load_limits[].pool` | The map's key: `single`, `prefill`, `decode` or `encode` | The word `pool` goes. |

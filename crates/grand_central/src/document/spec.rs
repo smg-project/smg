@@ -2854,8 +2854,8 @@ pub enum SpecError {
     HeaderNotAllowed { path: String, name: String },
     #[error("{path}: label {name:?} is not in view.labels")]
     LabelNotListed { path: String, name: String },
-    /// A tenant that a binding's `match` or its canary names, and that the
-    /// document's `tenants` does not list.
+    /// A tenant that a binding's `match`, its canary or a rate limit names,
+    /// and that the document's `tenants` does not list.
     #[error("{path}: tenant {name:?} is not in tenants")]
     TenantNotListed { path: String, name: String },
     #[error("{path}: {name:?} appears twice")]

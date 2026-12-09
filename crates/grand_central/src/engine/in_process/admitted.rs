@@ -1123,7 +1123,7 @@ fn judged<'m, const N: usize>(
 }
 
 /// The limits' half of [`judged`]: the shed of a request that a rate limit
-/// in `enforce` refuses, and `None` for one that goes on. A pair's judge at
+/// refuses, and `None` for one that goes on. A pair's judge at
 /// the entry that leases it asks it by itself ([`pair`]): a pair that is
 /// judged inside its decision is charged there and not judged. So does
 /// the lists' own decision of such a pair ([`PairLists::decide_over`]).

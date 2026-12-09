@@ -98,9 +98,11 @@ fn every_limit_asks_for_the_tenant_and_a_limit_of_tokens_asks_for_the_size() {
     assert_eq!(asked(sized), ((false, true), (true, false)));
 }
 
-/// A limit goes on at its admission's name and place in the list. One that
-/// gains an output budget keeps what was spent of its requests. A new
-/// place or a new admission starts full.
+/// A limit goes on at its admission's name and place in the list: what
+/// was spent under the standing document is spent under the next, against
+/// the next one's amount, and the counts go on. A place that gains an
+/// output budget starts full, and so does a limit past the standing list
+/// and an admission of a new name.
 #[test]
 fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
     let mut standing = Admitted::new(1, u64::MAX);
@@ -118,7 +120,7 @@ fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
     ];
     next.limit("budget", kept, [0]);
     next.limit("other", vec![requests(3)], [1]);
-    next.succeed_limits(&standing);
+    next.succeed(&standing);
     assert_eq!(
         counted(&next, "budget"),
         [(3, 1, 0), (0, 0, 0), (0, 0, 0)],
@@ -132,8 +134,8 @@ fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
     );
     assert_eq!(
         limits[1].passes(4, 0),
-        0,
-        "the three stay spent beside an output budget"
+        3,
+        "an output budget that comes: a full budget"
     );
     assert_eq!(limits[2].passes(4, 0), 3, "a new place: a full budget");
     assert_eq!(next.limits_of(1)[0].passes(4, 0), 3, "a new name");
@@ -146,12 +148,12 @@ fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
     assert_eq!(counted(&next, "budget")[0], (5, 4, 0));
 }
 
-/// The engines' own take-over reads no clock, and a limit's counters are
-/// dated on the clock of the engine that charges them. So that call
-/// leaves the limits alone: under an engine made anew a limit starts
-/// full. The apply's own step carries them (`Admitted::succeed_limits`).
+/// The engines' own take-over carries a limit's counters
+/// (`Engine::succeed`): a host with a store of its own keeps what was
+/// spent where it swaps engines, as the apply of an engine in its host's
+/// process does.
 #[test]
-fn the_engines_own_take_over_leaves_a_limit_its_counters() {
+fn the_engines_own_take_over_carries_a_limits_counters() {
     let limited = |amount: u32| {
         let preset = PolicySpec::preset("round_robin").expect("a built-in preset");
         let mut engine = preset.validate().expect("the preset validates");
@@ -168,7 +170,7 @@ fn the_engines_own_take_over_leaves_a_limit_its_counters() {
     assert_eq!(limit_of(&standing), 3, "three of four find room");
     let next = limited(5);
     next.succeed(&standing);
-    assert_eq!(limit_of(&next), 4, "the next engine's limit starts full");
+    assert_eq!(limit_of(&next), 2, "three of the new five were spent");
 }
 
 /// The upkeep's pass drops each tenant's counter once it has

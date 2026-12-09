@@ -390,7 +390,7 @@ fn a_pair_that_took_the_last_unit_is_placed_when_its_prefill_has_room() {
 /// that were spent, two more pass, and the next is shed.
 #[test]
 fn a_budget_under_auto_follows_the_count_of_hosts_at_the_upkeeps_pass() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 4, "mode": "enforce" }]);
+    let limits = json!([{ "requests_per_minute": 4 }]);
     let document = limiting(stock("round_robin"), 1, limits);
     let left_out = document.admissions.values();
     assert!(left_out
@@ -443,7 +443,7 @@ fn a_budget_under_auto_follows_the_count_of_hosts_at_the_upkeeps_pass() {
     assert!(shed(place()), "the whole four, with two spent");
     // Four passed. Five were refused: two that met no count in force, and
     // three that met a budget spent.
-    assert_eq!(limits_of(engine), [([4, 5, 0, 0, 0], 1)]);
+    assert_eq!(limits_of(engine), [([4, 5, 0], 1)]);
 }
 
 /// A document put in force under `share: auto` takes the standing
@@ -454,7 +454,7 @@ fn a_budget_under_auto_follows_the_count_of_hosts_at_the_upkeeps_pass() {
 #[test]
 fn a_later_document_under_auto_keeps_what_the_standing_one_spent() {
     let following = |number: u64| {
-        let limits = json!([{ "by": "admission", "requests_per_minute": 4, "mode": "enforce" }]);
+        let limits = json!([{ "requests_per_minute": 4 }]);
         let document = limiting(stock("round_robin"), number, limits);
         let catalog = StageRegistry::builtin()
             .stating_tenants()

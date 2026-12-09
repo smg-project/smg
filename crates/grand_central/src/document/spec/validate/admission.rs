@@ -156,11 +156,6 @@ const LIMIT_BURST: &str = "a whole number of seconds from 1 to 60";
 const NO_AMOUNT: &str =
     "one amount at least: `requests_per_minute`, `tokens_per_minute` or `output_tokens_per_minute`";
 
-/// What the id of a tenant's entry under a limit is held to: the
-/// document's `tenants` lists it by that id. The key `*` names no tenant:
-/// every tenant that the limit does not name has the limit's own amounts.
-const LISTED_TENANT: &str = "the id of a tenant that the document's `tenants` lists, and not `*`";
-
 /// The one word two bindings of one plan state apart: each names another
 /// admission. Two names would keep two orders over one pool.
 const SECOND_ADMISSION: &str = "a second admission among a model's bindings of one plan";
@@ -443,7 +438,11 @@ fn written<T: fmt::Display>(range: &Bounds<T>) -> String {
 /// An admission's limits under `at`: four at the most, each with an amount,
 /// each amount a whole number from 1, and its seconds of burst from 1 to
 /// 60. A tenant's entry under a limit states an amount too, each a whole
-/// number from 1, under the id of a tenant that `spec` lists.
+/// number from 1, under the id of a tenant that `spec` lists. An id that it
+/// does not list is refused as a binding's is
+/// ([`SpecError::TenantNotListed`]). So is the key `*`, which names no
+/// tenant: every tenant that the limit does not name has the limit's own
+/// amounts.
 fn check_limits(
     limits: &[AdmissionRateLimit],
     spec: &PolicySpec,
@@ -461,10 +460,12 @@ fn check_limits(
             return Err(at.bad(AdmissionRateLimit::BURST_SECONDS, seconds, LIMIT_BURST));
         }
         for (id, own) in &limit.tenants {
+            let entries = at.sub("tenants");
             if id == EVERY_OTHER_TENANT || !spec.tenants.contains_key(id) {
-                return Err(at.bad("tenants", id, LISTED_TENANT));
+                let (path, name) = (entries.0, id.clone());
+                return Err(SpecError::TenantNotListed { path, name });
             }
-            check_amounts(own.amounts(), &at.sub("tenants").sub(id))?;
+            check_amounts(own.amounts(), &entries.sub(id))?;
         }
     }
     Ok(())

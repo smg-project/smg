@@ -326,8 +326,8 @@ fn declined_ahead(
 /// asks any other as an entry with no lease behind it does
 /// ([`admitted::leased`](super::super::admitted::leased)). Its decision then
 /// declines it under the binding's name
-/// ([`BINDING`](crate::engine::decision::BINDING)). A limit in `enforce`
-/// with no room answers it the limits' shed ahead of that decline.
+/// ([`BINDING`](crate::engine::decision::BINDING)). A limit with no room
+/// answers it the limits' shed ahead of that decline.
 ///
 /// A request that goes on is asked over the lists of its own road. One
 /// with an item is asked over its three lists. One with no item needs no
@@ -348,7 +348,7 @@ fn declined_ahead(
 ///
 /// The limits come first
 /// ([`admitted::charge`](super::super::admitted::charge)). The answer is the shed
-/// of a request that a limit in `enforce` refuses, and its judge is not
+/// of a request that a limit refuses, and its judge is not
 /// asked. Under a document that states a limit of tokens, the entry that
 /// issues a lease asks the limits ahead of this ask, by the step that
 /// keeps the word of the charge ([`charged_keeping`]), and this ask asks
@@ -801,8 +801,8 @@ fn sized_over<'m>(
 ///
 /// # Errors
 ///
-/// The shed of a request that a limit in `enforce` refuses: its judge is
-/// not asked, and its entry answers the shed in the place of its decision.
+/// The shed of a request that a limit refuses: its judge is not asked,
+/// and its entry answers the shed in the place of its decision.
 #[cold]
 #[inline(never)]
 #[expect(
@@ -856,8 +856,8 @@ fn charged_keeping(
 ///
 /// # Errors
 ///
-/// The shed of a request that a limit in `enforce` refuses: its judge is
-/// not asked, and its entry answers the shed in the place of its decision.
+/// The shed of a request that a limit refuses: its judge is not asked,
+/// and its entry answers the shed in the place of its decision.
 #[cold]
 #[inline(never)]
 #[expect(
@@ -957,7 +957,7 @@ pub(super) fn decided_unfiled<'p>(
 /// under the pair's lease, and the good end of the pair's decode trues the
 /// limits up by it. A decision that picks no pair leaves no word.
 ///
-/// A request that a limit in `enforce` refuses is answered its shed, and
+/// A request that a limit refuses is answered its shed, and
 /// one that the hold's step answers its ticket or its refusal: no encoder
 /// is placed for either. The second was charged, and keeps its charge. Its
 /// ticket's turn takes the word made again.
