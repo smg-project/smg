@@ -239,7 +239,7 @@ The rules:
 
 - **One test: each worker by itself.**
   A worker is overloaded when its load reaches a limit.
-  It stays overloaded until its load falls to `reopen_at_percent` of the limit.
+  It stays overloaded until its load has fallen to `reopen_at_percent` of the limit and stands under the limit.
 
 - **Two readers of that one test.**
   The filter `has-capacity` passes over an overloaded worker.
@@ -252,6 +252,19 @@ The rules:
 - **No scheduler is needed.**
   Load limits may stand in an admission with no scheduler, and then `has-capacity` alone reads them.
 
+**A second limit starts to count.**
+Take four decode workers under two limits: 4 requests in a worker's own queue, and a KV usage of 800.
+Two workers hold 4 requests each in their queues, at a KV usage of 500.
+The other two hold 1 request each, at a KV usage of 900.
+
+Main adds each limit up over the role.
+That makes 10 queued requests against 16, and a KV usage of 2,800 against 3,200.
+Neither sum is reached, so main holds no request.
+
+In the target design each of the four is overloaded: two by their queues, and two by their caches.
+A request whose priority has a queue now waits, where main would send it at once.
+So a spec with a second limit can hold requests that it never held: read that limit again before the spec moves to this test.
+
 A load limit has these keys:
 
 | Key | Meaning | Bounds | Default |
@@ -259,7 +272,7 @@ A load limit has these keys:
 | `limit` | The most for one worker. | A number above 0, `signal.<name>` or `load.max_running`. | Required |
 | `metrics` | What is measured against the limit. | At least one metric. | Required |
 | `metrics[].name` | One value of a worker, or of the request. | One name of the table below. | Required |
-| `metrics[].multiplier` | What one unit of that value counts. | A number that is not 0, and above 0 on a `sent.` metric. | `1` |
+| `metrics[].multiplier` | What one unit of that value counts. | A number that is not 0, and above 0 on a metric that moves at a send: a `sent.` metric or `candidate.in_flight`. | `1` |
 | `reopen_at_percent` | A worker that reached the limit is overloaded until its load falls to this percent of it. | Above 0, at most 100. | `90` |
 | `headroom_percent` | The percent of the limit that is kept free. | 0 to under 100. | `0` |
 
@@ -275,6 +288,10 @@ Two small examples for the two percents:
 
 - Both together.
   The percent to reopen is taken of what the headroom leaves: 90 percent of 180,000 is 162,000.
+
+- `reopen_at_percent: 100`.
+  There is one mark then: a worker is overloaded exactly while its load is at or over the limit.
+  It has capacity again as soon as its load is under the limit.
 
 A metric's `name` is one of these:
 
@@ -358,7 +375,7 @@ The built-in limit on KV usage reads the active part where a worker's report spl
 The scheduler never reads a filter's limits: it always reads the load limits of its own admission.
 
 A limit of the filter's own keeps no memory of a worker.
-So it takes `headroom_percent` and no `reopen_at_percent`: a worker is overloaded only while its load is at the limit.
+So it takes `headroom_percent` and no `reopen_at_percent`: a worker is overloaded only while its load is at or over the limit.
 
 So a spec with no admission can still bound its workers: its filter writes limits of its own.
 A spec can also write two numbers on purpose.
@@ -491,6 +508,11 @@ A pair waits while every worker of one of its roles is overloaded.
 That is the question that `has-capacity` asks: one test, each worker by itself.
 
 A scheduler that is written holds requests: no key switches it to counting alone.
+
+**How many go at once.**
+When a worker has capacity again, one waiting request goes for each worker that has capacity.
+The next goes when that one has been placed.
+So the waiting requests do not all go at the moment one worker has capacity.
 
 **Who goes first.**
 The queue of the higher priority goes first.
@@ -684,8 +706,11 @@ The rules:
 
 - Bindings are read in order, and the first that matches decides.
 
-- A request passes over a binding whose plan cannot serve it.
-  So a pair's binding can stand first: a request that one worker answers alone falls to the next binding.
+- A single request, one that asks for the role `single`, passes over a binding whose plan is `pd-pair` or `epd`.
+  It falls to the next binding that matches.
+
+- A spec writes its bindings of the plans `pd-pair` and `epd` first, and the spec check refuses the other order.
+  A pair's request passes over no binding: where the first that matches is of the plan `single`, it is refused with 501, as on main.
 
 - One request falls under one binding, and so under one admission.
 
@@ -823,6 +848,7 @@ The interfaces that a gateway or a plugin builds on stay.
 | Where the numbers stand | The gateway's flags or a worker's registration, a rule of `has-room`, and a load limit. | Load limits. Today's two defaults stay built in for a spec that writes none. |
 | A load limit's form | A map `used` of value name to multiplier, against `capacity_per_worker`, for a `pool`. | A `limit` and a list `metrics`, each a `name` and a `multiplier`, written by role. |
 | A load limit's test | The scheduler adds a pool's workers up, and a filter judges one worker. | One test: each worker by itself. The scheduler holds a request while every worker is overloaded. |
+| A role with two load limits | A limit holds requests once the role's workers reach it together. A limit that few workers reach holds nothing. | Each worker is judged under each of its limits, and one that reaches either is overloaded. A spec can hold requests that it never held. |
 | Load limits and a scheduler | Each needs the other. | Load limits may stand with no scheduler. |
 | Shares of a load limit | Numbers from 0 to 1: `reopen: 0.9` and `headroom`. | Percents: `reopen_at_percent: 90` and `headroom_percent`. |
 | The switch `mode` | A scheduler and a rate limit only count until `mode: enforce` is written. | The key goes: what is written is enforced. |
@@ -844,7 +870,7 @@ The interfaces that a gateway or a plugin builds on stay.
 | A decode worker's free places | Each decode worker states its own number, and a request takes one place for each sub-request. | A load limit on `candidate.in_flight`, against the worker's own number by `load.max_running`. A request counts once. |
 | The metric that an admission's load limits must name | A `sent.` name. | A `sent.` name, or `candidate.in_flight`. |
 | A binding | It holds settings: `overload`, `routing_key`, `sessions`, `match.phase` and `match.labels`. It names its profile by two keys. | Who and what: `match`, and the names of things defined elsewhere. One key names the profile. |
-| A request that its first matching binding's plan cannot serve | It is refused with 501. | It passes over that binding, and the next that matches decides. |
+| A single request, where the first binding that matches is of `pd-pair` or `epd` | It is refused with 501. | It passes over that binding, and the next that matches decides. A spec writes those bindings first, and the spec check refuses the other order. |
 | The routing key | Each binding states its own. | The spec states one, under `view`. |
 | A sticky rule | A block inside a binding. | A named rule of the top-level block `sessions`. |
 | A tenant that a binding names | It needs no entry. | It is listed under `tenants`. |
