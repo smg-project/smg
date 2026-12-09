@@ -558,20 +558,16 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
     assert_eq!(stands("self.holds_booked(part, pools, true, true)"), 1);
     assert_eq!(stands("self.holds_booked(part, pools, false, false)"), 1);
     assert_eq!(stands("self.holds_booked(part, pools, true, false)"), 1);
-    let reopen = "super::fits(used + tried, mark)";
+    let reopen = "super::fits(used + rest, rule.reopen * ceiling, below)";
     assert_eq!(stands(reopen), 1, "one reopen compare");
-    let fit = "super::fits(above + with, top)";
+    let fit = "super::fits(above + with, ceiling, below)";
     assert_eq!(stands(fit), 1, "one fit of a room");
     assert_eq!(
-        stands("- (1.0 - share) * sent"),
+        stands("+ (1.0 - share) * sent"),
         1,
         "one bound under a share"
     );
-    assert_eq!(
-        stands("self.own_bound(room, sent)"),
-        2,
-        "the booking and the look"
-    );
+    assert_eq!(stands("self.own_sides("), 2, "the booking and the look");
 }
 
 /// A look judges a part beside every part that stands booked, and writes
@@ -647,58 +643,71 @@ fn a_part_that_fits_is_held_where_no_size_is_exact() {
     };
     assert!(room.load_limits.book(of(40_963), FIRST), "a quiet pool");
     let told = room.first().0;
-    assert!(!super::fits(told + 0.2, 0.3), "one sum reads a step over");
+    assert_eq!(told, 0.100_000_000_000_363_8, "one sum reads steps over");
     assert!(room.load_limits.candidate(of(2), FIRST), "the part fits");
     assert!(room.load_limits.book(of(2), FIRST), "and its booking");
     assert!(!room.load_limits.candidate(of(1), FIRST), "at its ceiling");
 }
 
-/// A use at its ceiling is read on two sides where its parts cancel. Under
-/// a limit of 0.1, 40,961 requests in the queue at -0.1 stand against
-/// 40,962 booked tokens at 0.1: the use is 0.1, at the ceiling. As one sum
-/// the two read 0.0999999999994543, a step under it. On two sides the
-/// booked tokens stand against the ceiling with the queue's part. So the
-/// judge closes the gate at the next part, and a restate's pass crosses
-/// the load limit.
+/// A load limit in no use stays open where two sizes cancel. Under a
+/// limit of 1, 1,073,741,824 requests in the queue at -2,048 stand against
+/// as many booked tokens at 2,048: two to the 41st on each side, and the
+/// use is 0. The slack is the ceiling's own, and the queue's part stands
+/// beside the ceiling as it is. So the judge passes a part that adds
+/// nothing, and a restate's pass leaves the load limit open. A slack of
+/// the two sizes together was 2 there, the ceiling's whole and more, and
+/// read that use as at the ceiling.
 #[test]
-fn a_use_at_its_ceiling_is_read_on_two_sides_where_its_parts_cancel() {
+fn a_load_limit_in_no_use_stays_open_where_two_sizes_cancel() {
+    const MANY: u32 = 1 << 30;
     let of = |tokens| Part {
         tokens,
         uncached: 0,
     };
     let pool = || {
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-        let terms = [(QUEUED, -0.1), (CostTerm::SentTokens, 0.1)];
-        let room = room(vec![load_limit(&terms, 0.1, Some(&tally))], 1);
+        let terms = [(QUEUED, -2048.0), (CostTerm::SentTokens, 2048.0)];
+        let room = room(vec![load_limit(&terms, 1.0, Some(&tally))], 1);
         let start = Instant::now();
-        room.staffed(&room.loads(&[(0, 40_961)], start), start);
-        assert!(room.load_limits.book(of(40_962), FIRST), "a quiet pool");
-        assert!(room.first().0 < 0.1, "one sum reads a step under");
+        let queued = i32::try_from(MANY).expect("under two to the 31st");
+        room.staffed(&room.loads(&[(0, queued)], start), start);
+        assert!(room.load_limits.book(of(MANY), FIRST), "a quiet pool");
+        assert_eq!(room.first().0, 0.0, "the two sizes cancel");
         assert!(room.load_limits.open(), "no judge and no pass ran");
-        (room, start)
+        (room, start, queued)
     };
-    let (judged, _) = pool();
-    assert!(
-        !judged.load_limits.candidate(of(1), FIRST),
-        "at its ceiling"
-    );
-    assert!(!judged.load_limits.open(), "the judge closes the gate");
+    let (judged, _, _) = pool();
+    assert!(judged.load_limits.candidate(of(0), FIRST), "in no use");
+    assert!(judged.load_limits.open(), "the judge leaves the gate open");
 
-    let (restated, start) = pool();
+    let (restated, start, queued) = pool();
     let at = start + Duration::from_secs(1);
-    let loads = restated.loads(&[(0, 40_961)], at);
+    let loads = restated.loads(&[(0, queued)], at);
     restated.admitted.reported(&loads, &restated.clock, at);
-    assert!(!restated.load_limits.open(), "the pass crosses it");
+    assert!(restated.load_limits.open(), "the pass leaves it open");
 }
 
-/// A part over the whole ceiling is judged with its own size on the mark's
-/// side. Under a limit of 0.2 that reopens at half of it, one booked token
-/// at 0.1 stands at the mark. A part of 40,960 tokens stands among the
-/// tried ones at its booking: 4096.1 on either side. Taken out of that sum
-/// again, the others read 0.1000000000003638, a step over their mark. At a
-/// mark of 0.49 of the ceiling, 0.098, the one token is over it.
+/// A part over the whole ceiling is judged beside what the other requests
+/// try, with its own size on no side. It stands among the tried ones at
+/// its booking, and leaves their counts ahead of the load limit's terms.
+///
+/// Under a limit of 0.2 that reopens at half of it, one booked token at
+/// 0.1 stands at the mark, and a part of 40,960 tokens books. Taken out
+/// of the tried sum as a size, the others read 0.1000000000003638, a step
+/// over their mark. At a mark of 0.49 of the ceiling, 0.098, the one
+/// token is over it.
+///
+/// Under a limit of 1 that reopens at half of it, three requests in the
+/// queue at 0.25 are over the mark. A part of a thousand million tokens
+/// at 1,000 a token asks a million million, and waits as its look does.
+/// With that size on both sides the slack of the mark's side passed the
+/// 0.75. At two in the queue the part books.
 #[test]
-fn a_part_over_the_whole_ceiling_is_judged_with_its_size_on_the_marks_side() {
+fn a_part_over_the_whole_ceiling_is_judged_beside_what_others_try() {
+    let of = |tokens| Part {
+        tokens,
+        uncached: 0,
+    };
     for (reopen, holds) in [(0.5, true), (0.49, false)] {
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
         let rule = LoadLimitRule {
@@ -708,13 +717,21 @@ fn a_part_over_the_whole_ceiling_is_judged_with_its_size_on_the_marks_side() {
         let room = room(vec![rule], 1);
         let start = Instant::now();
         room.staffed(&room.loads(&[(0, 0)], start), start);
-        let of = |tokens| Part {
-            tokens,
-            uncached: 0,
-        };
         assert!(room.load_limits.book(of(1), FIRST), "{reopen}: one token");
         let booked = room.load_limits.book(of(40_960), FIRST);
         assert_eq!(booked, holds, "{reopen}: the others at 0.1");
+    }
+    for (queued, holds) in [(3, false), (2, true)] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let terms = [(QUEUED, 0.25), (CostTerm::SentTokens, 1000.0)];
+        let room = room(vec![load_limit(&terms, 1.0, Some(&tally))], 1);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, queued)], start), start);
+        let large = of(1_000_000_000);
+        let looked = room.load_limits.candidate(large, FIRST);
+        assert_eq!(looked, holds, "{queued} in the queue: the look");
+        let booked = room.load_limits.book(large, FIRST);
+        assert_eq!(booked, holds, "{queued} in the queue: the booking");
     }
 }
 

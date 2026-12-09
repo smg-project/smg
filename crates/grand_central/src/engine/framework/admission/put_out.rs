@@ -657,41 +657,58 @@ impl List {
 /// What an arrival lacks on one load limit ([`LoadLimits::lacks`]): the
 /// tests of the booking's rule that it may fail there, each kept as its
 /// two sides and read through a test of a bound. Behind a request's end
-/// the load limit must stand under its ceiling ([`under`]), since the
-/// booking closes at it, and the part must fit ([`fits`]): under the
-/// ceiling of its band, or at the reopen mark for a part over the whole
-/// ceiling. No side subtracts. A part that an end frees stands with the
-/// bound, and so does what the workers hold where a load term of a
-/// negative weight took it under 0: a difference would meet a sum that
-/// reads a step off its decimal, and two sizes that cancel. The share's
-/// test is an amount: its bound can be zero or under it, where no test of
-/// a bound serves.
+/// the load limit must stand under its ceiling ([`under`]), since
+/// the booking closes at it, and the part must fit ([`fits`]):
+/// under the ceiling of its band, or at the reopen mark for a part over
+/// the whole ceiling. Under a share the host's other parts must stand
+/// inside it too ([`LoadLimits::own_sides`]). No side subtracts. A part
+/// that an end frees stands beside each bound, and so does what the
+/// workers hold where a load term of a negative weight took it under 0:
+/// a difference would meet a sum that reads a step off its decimal, and
+/// two sizes that cancel. The slack stays each bound's own, whatever
+/// stands beside it: a request of any size that ends is read as gone.
 #[derive(Clone, Copy, Debug)]
 struct Lack {
-    /// What the host's other parts stand over the share's bound
-    /// ([`LoadLimits::own_bound`]): nothing lacks by it at zero or less.
-    over_share: f64,
+    /// This host's side of the share's test: what it added, with its part
+    /// of what the workers hold ([`LoadLimits::own_sides`]).
+    mine: f64,
+    /// What that side must fit under: the share's bound. No share bounds
+    /// a part over the whole ceiling.
+    share: f64,
+    /// What stands beside the share's bound: the share's part of what the
+    /// workers hold under 0.
+    beside: f64,
+    /// What one freed part adds beside the share's bound: 1, or the count
+    /// of hosts where the share follows it.
+    each: f64,
     /// The load limit's use: what this host added, with what the workers
     /// hold where that is above 0.
     used: f64,
-    /// The ceiling of the part's band, with what the workers hold under 0.
+    /// The ceiling of the part's band.
     ceiling: f64,
     /// The sum that must fit: the use with the part, or the use alone
     /// for a part over the whole ceiling.
     total: f64,
-    /// What that sum must fit under: the ceiling as above, or the reopen
-    /// mark with what the workers hold under 0.
+    /// What that sum must fit under: the ceiling of the part's band, or
+    /// the reopen mark.
     bound: f64,
+    /// The size of what the workers hold under 0: it stands beside the
+    /// ceiling and beside the bound.
+    below: f64,
 }
 
 impl Lack {
     /// A load limit that sizes no request lacks nothing.
     const NONE: Self = Self {
-        over_share: f64::NEG_INFINITY,
+        mine: 0.0,
+        share: f64::INFINITY,
+        beside: 0.0,
+        each: 1.0,
         used: 0.0,
         ceiling: f64::INFINITY,
         total: 0.0,
         bound: f64::INFINITY,
+        below: 0.0,
     };
 
     /// Whether the arrival lacks room on the load limit: its tests fail
@@ -703,9 +720,10 @@ impl Lack {
     /// Whether the end of a request that adds `freed` to the load limit
     /// leaves the arrival its room.
     fn ends_with(self, freed: f64) -> bool {
-        freed >= self.over_share
-            && under(self.used, self.ceiling + freed)
-            && fits(self.total, self.bound + freed)
+        let beside = self.below + freed;
+        fits(self.mine, self.share, self.beside + self.each * freed)
+            && under(self.used, self.ceiling, beside)
+            && fits(self.total, self.bound, beside)
     }
 }
 
@@ -726,8 +744,8 @@ impl LoadLimits {
     /// limit, under the ceiling of the part's band ([`Lack`]): the load
     /// limit's use with the part against that ceiling, read as the
     /// booking's own rule reads them ([`Self::book`]). A host that keeps
-    /// to a share lacks by the booking's two tests: what its other parts
-    /// stand over the share's bound ([`Self::own_bound`]), and what the
+    /// to a share lacks by the booking's two tests: its other parts
+    /// against its share ([`Self::own_sides`]), and what the
     /// room lacks for the part beside them. A request put out serves
     /// where both tests pass behind its end. At the whole share the first
     /// follows from the second. A part over a load limit's whole ceiling
@@ -753,26 +771,31 @@ impl LoadLimits {
             };
             let ceiling = self.hold.entries.ceiling_of(part.level(), whole);
             // What the workers hold, by its sign: at or above 0 it stands
-            // with the use, and under 0 its size with each bound.
+            // with the use, and under 0 its size beside each bound.
             let (above, below) = by_sign(held);
             let used = above + added;
-            let top = ceiling + below;
-            *lack = if fits(asked, whole) {
-                let room = ceiling - held;
+            *lack = if fits(asked, whole, 0.0) {
+                let (mine, share, beside, each) =
+                    self.own_sides(added, (above, below), sent, ceiling);
                 Lack {
-                    over_share: added - self.own_bound(room, sent),
+                    mine,
+                    share,
+                    beside,
+                    each,
                     used,
-                    ceiling: top,
+                    ceiling,
                     total: used + asked,
-                    bound: top,
+                    bound: ceiling,
+                    below,
                 }
             } else {
                 Lack {
-                    over_share: f64::NEG_INFINITY,
                     used,
-                    ceiling: top,
+                    ceiling,
                     total: used,
-                    bound: rule.reopen * ceiling + below,
+                    bound: rule.reopen * ceiling,
+                    below,
+                    ..Lack::NONE
                 }
             };
         }

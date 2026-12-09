@@ -593,3 +593,65 @@ fn an_arrival_asks_a_victim_by_the_larger_of_the_bookings_two_lacks() {
     assert_eq!(list.held(), (2, 0));
     assert_eq!(out(100), None, "nobody is listed more");
 }
+
+/// Parts that fill the share to its decimal stand inside it. One worker
+/// is bounded at 0.6, at 0.1 a token, and its host keeps half of the room:
+/// a share of 0.3. Three booked tokens read 0.30000000000000004, a step
+/// over that decimal. The share's test is a test of a bound, so the three
+/// stand inside the share, and a fourth part holds: a host stands above
+/// its share by one part. Beside four the fifth waits, though the room
+/// takes it.
+#[test]
+fn parts_that_fill_the_share_to_its_decimal_stand_inside_it() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let hold = Hold {
+        enforce: true,
+        share: 0.5,
+        ..COUNT_ONLY
+    };
+    let rule = load_limit(&[(CostTerm::SentTokens, 0.1)], 0.6, Some(&tally));
+    let room = room_holding(hold, |_| vec![rule], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let load_limits = &room.load_limits;
+    for part in 1..=3 {
+        assert!(load_limits.book(sized(1), FIRST), "inside it: {part}");
+    }
+    assert_eq!(both(load_limits, sized(1)), [true; 2], "one part above it");
+    assert!(load_limits.book(sized(1), FIRST), "the fourth");
+    assert_eq!(both(load_limits, sized(1)), [false; 2], "the fifth waits");
+}
+
+/// An arrival puts out a request of any size whose end empties the load
+/// limit. One worker is bounded at 1, and a part of 1,073,741,824 tokens
+/// at 2,048 a token adds two to the 41st: over the whole ceiling, so it
+/// books on the empty load limit. An arrival of that size lacks the whole
+/// use. The end of the listed request frees it all, and the slack is the
+/// ceiling's own: the use stands under the 1 beside what the end frees.
+/// A slack of the two sizes together was 2 there, the ceiling's whole and
+/// more, and passed that request over.
+#[test]
+fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_ceiling() {
+    let start = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    // Two entries, the higher first: its bands may put a request out.
+    let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
+        bands,
+        ..BandTerms::default()
+    });
+    let hold = Hold {
+        enforce: true,
+        entries: BandEntries::of(entries).putting_out([true, false]),
+        ..COUNT_ONLY
+    };
+    let rule = load_limit(&[(CostTerm::SentTokens, 2048.0)], 1.0, Some(&tally));
+    let room = room_holding(hold, |_| vec![rule], 1);
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let large = sized(1 << 30);
+    assert!(room.load_limits.book(large, FIRST), "an empty load limit");
+    let list = room.load_limits.put_out_list().expect("a right is stated");
+    assert!(list.list(large, FIRST, -50).is_some(), "listed");
+    let out = room.load_limits.put_out(large, FIRST, 0);
+    assert_eq!(out, Some(-50), "its end empties the load limit");
+    assert_eq!(list.held(), (1, 0));
+}

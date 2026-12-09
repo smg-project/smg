@@ -506,35 +506,37 @@ pub(crate) fn percent_of(value: f64, percent: u8) -> f64 {
 /// requests weighted 0.99, where their sum reads a step under 2.97. A
 /// bound is above 0; at 0 the three are the plain compares.
 ///
-/// A test of a bound never subtracts: what lowers the use goes to the
-/// bound's side, so that each side is a sum and the slack is taken of the
-/// size that was added. So a part that a request's end frees stands with
-/// the bound, and so does what the workers hold under 0 ([`by_sign`]).
+/// A test of a bound never subtracts: what lowers the use stands beside
+/// the bound, so that each side is a sum. So a part that a request's end
+/// frees stands there, and so does what the workers hold under 0
+/// ([`by_sign`]). The slack is the bound's own: a size beside it takes
+/// none. A slack of that size would grow with it, and a size two to the
+/// 40th times a ceiling would pass a use over that ceiling's whole.
 const UNDER_SLACK: f64 = 2.0 - SLACK;
 
-/// Whether `total` is at or under `bound`: a request's fit, and a use
-/// that has fallen to the reopen mark.
-pub(crate) fn fits(total: f64, bound: f64) -> bool {
-    total <= bound * SLACK
+/// Whether `total` is at or under `bound`, with `beside` on the bound's
+/// side: a request's fit, and a use that has fallen to the reopen mark.
+pub(crate) fn fits(total: f64, bound: f64, beside: f64) -> bool {
+    total <= bound * SLACK + beside
 }
 
-/// Whether `used` is at or over `bound`: the crossing of a ceiling or of
-/// a level.
-pub(crate) fn reaches(used: f64, bound: f64) -> bool {
-    used >= bound * UNDER_SLACK
+/// Whether `used` is at or over `bound`, with `beside` on the bound's
+/// side: the crossing of a ceiling or of a level.
+pub(crate) fn reaches(used: f64, bound: f64, beside: f64) -> bool {
+    used >= bound * UNDER_SLACK + beside
 }
 
-/// Whether `used` is under `bound` and not at it: a worker that stands
-/// under its limit again.
-pub(crate) fn under(used: f64, bound: f64) -> bool {
-    used < bound * UNDER_SLACK
+/// Whether `used` is under `bound` and not at it, with `beside` on the
+/// bound's side: a worker that stands under its limit again.
+pub(crate) fn under(used: f64, bound: f64, beside: f64) -> bool {
+    used < bound * UNDER_SLACK + beside
 }
 
 /// What a load limit's workers hold, as the two sides of a test of a
 /// bound take it: at or above 0 it stands with the use, and under 0 its
-/// size stands with the bound. A load term of a negative weight takes it
-/// under 0. One sum of it and of what this host added would cancel two
-/// sizes there, and keep their rounding against the bound alone.
+/// size stands beside the bound. A load term of a negative weight takes
+/// it under 0. One sum of it and of what this host added would cancel
+/// two sizes there, and keep their rounding against the bound alone.
 #[inline(always)]
 pub(crate) fn by_sign(held: f64) -> (f64, f64) {
     if held < 0.0 {
@@ -1052,8 +1054,8 @@ pub(crate) struct LoadLimits {
     /// number. Where the hold follows the count of hosts
     /// ([`Hold::FOLLOWS`]) the word is that count itself, as the engine
     /// stated it last ([`Admitted::turn`]), and zero until it states one.
-    /// A judgment under a share reads it, and divides by a count
-    /// ([`Self::own_bound`]).
+    /// A judgment under a share reads it: under a count it takes this
+    /// host's side that many times ([`Self::own_sides`]).
     share: AtomicU64,
     /// The admission's name in its document: a ticket stays with it.
     name: Box<str>,
@@ -1327,14 +1329,14 @@ impl LoadLimits {
                 let mut over = false;
                 for level in 0..entries.levels() {
                     let ceiling = entries.ceiling_of(level, ceiling);
-                    let top = ceiling + below;
                     over |= if was & crossed_for(level) == 0 {
-                        reaches(used, top)
+                        reaches(used, ceiling, below)
                     } else {
                         // The way back takes two tests: at or under the
                         // mark, and under the ceiling.
-                        let mark = rule.reopen * ceiling + below;
-                        let back = fits(used, mark) && under(used, top);
+                        let mark = rule.reopen * ceiling;
+                        let at_mark = fits(used, mark, below);
+                        let back = at_mark && under(used, ceiling, below);
                         !back
                     };
                     is |= if over { crossed_for(level) } else { 0 };
@@ -2413,8 +2415,9 @@ impl Admitted {
     /// States the amounts of the admissions that follow the count of
     /// hosts anew, for the hosts that decide alone as `stated` reads
     /// them, this one among them: each such admission's part is 1 over
-    /// that count, and each amount is divided by the count itself
-    /// ([`Limit::turn`], [`LoadLimits::own_bound`]). A count the amounts
+    /// that count. A limit's amount is divided by the count itself
+    /// ([`Limit::turn`]), and a load limit's test takes this host's side
+    /// that many times ([`LoadLimits::own_sides`]). A count the amounts
     /// stand at already changes nothing,
     /// and neither does a document none of whose admissions follows.
     /// Zero says that no count is stated, and changes nothing either:

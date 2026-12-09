@@ -374,25 +374,31 @@ fn a_queue_closes_where_the_load_reaches_its_ceiling_as_written() {
 /// use one part in ten to the ninth off a bound is not at it. Three
 /// requests weighted 0.99 read a step under 2.97 and stand at that bound,
 /// and 24 fits the sum of ten bounds of 2.4, which reads a step under 24.
-/// At a bound of 0 the three are the plain compares.
+/// At a bound of 0 the three are the plain compares. A size beside a bound
+/// takes no slack: with two to the 41st on each side, a bound of 1 stays
+/// whole.
 #[test]
 fn a_use_is_at_a_bound_within_the_slack_and_no_further() {
     use crate::engine::framework::admission::{fits, reaches, under};
     let bound = 2_000_000.0;
     let near = bound * (1.0 - 1e-9);
-    assert!(fits(near, bound) && !reaches(near, bound) && under(near, bound));
+    assert!(fits(near, bound, 0.0) && !reaches(near, bound, 0.0) && under(near, bound, 0.0));
     let over = bound * (1.0 + 1e-9);
-    assert!(!fits(over, bound) && reaches(over, bound) && !under(over, bound));
+    assert!(!fits(over, bound, 0.0) && reaches(over, bound, 0.0) && !under(over, bound, 0.0));
 
     let three = 0.99 + 0.99 + 0.99;
     assert!(three < 2.97, "a step under: {three}");
-    assert!(fits(three, 2.97) && reaches(three, 2.97) && !under(three, 2.97));
+    assert!(fits(three, 2.97, 0.0) && reaches(three, 2.97, 0.0) && !under(three, 2.97, 0.0));
     let ten: f64 = (0..10).map(|_| 2.4).sum();
     assert!(ten < 24.0, "a step under: {ten}");
-    assert!(fits(24.0, ten) && reaches(24.0, ten) && !under(24.0, ten));
+    assert!(fits(24.0, ten, 0.0) && reaches(24.0, ten, 0.0) && !under(24.0, ten, 0.0));
 
-    assert!(fits(0.0, 0.0) && reaches(0.0, 0.0) && !under(0.0, 0.0));
-    assert!(!fits(f64::MIN_POSITIVE, 0.0), "over a bound of 0");
+    assert!(fits(0.0, 0.0, 0.0) && reaches(0.0, 0.0, 0.0) && !under(0.0, 0.0, 0.0));
+    assert!(!fits(f64::MIN_POSITIVE, 0.0, 0.0), "over a bound of 0");
+
+    let large = 2.0_f64.powi(41);
+    assert!(!reaches(large, 1.0, large) && under(large, 1.0, large));
+    assert!(fits(large + 1.0, 1.0, large) && !fits(large + 2.0, 1.0, large));
 }
 
 /// Each test of a bound answers as whole numbers do. A bound is the sum of
@@ -415,7 +421,11 @@ fn every_test_of_a_bound_answers_as_whole_numbers_do() {
                     let truth = requests * weight;
                     pairs += 1;
                     equal += u32::from(truth == whole);
-                    let read = (fits(used, bound), reaches(used, bound), under(used, bound));
+                    let read = (
+                        fits(used, bound, 0.0),
+                        reaches(used, bound, 0.0),
+                        under(used, bound, 0.0),
+                    );
                     let wholes = (truth <= whole, truth >= whole, truth < whole);
                     assert_eq!(read, wholes, "{truth} against {whole} hundredths");
                 }
