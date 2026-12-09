@@ -99,11 +99,11 @@ pub(super) fn hold_to_rule(
 /// request takes its list's turn, as one with no rule does, and the rule
 /// is asked of its pick. A rule that refuses a worker and takes another
 /// has its places kept in a list of their own, sized once for the list
-/// less the worker refused and filled as the rule answers. `rotation`
-/// says whether the request is held by the crate's own rotation, and by
-/// no other picker's word or a scorer's
-/// ([`Engine::turns_for`](crate::engine::framework::Engine::turns_for)):
-/// the call is marked with it ([`Call::held_by_rotation`]). A list of no
+/// less the worker refused and filled as the rule answers. `rotation` is
+/// the answer of [`turns_for`](crate::engine::Engine::turns_for) or
+/// [`turns_by`](crate::engine::Engine::turns_by): whether the crate's own
+/// rotation holds the request, and no other picker's word or a scorer's.
+/// The call is marked with it ([`Call::held_by_rotation`]). A list of no
 /// worker has none to refuse: its request goes on to a decision.
 ///
 /// # Errors

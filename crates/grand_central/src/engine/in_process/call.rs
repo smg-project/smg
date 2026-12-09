@@ -237,10 +237,10 @@ pub(super) struct Call {
     /// [`target`]: super::place::target
     /// [`Constraints::target_worker`]: crate::engine::view::Constraints::target_worker
     pub(super) named_decode: Option<u32>,
-    /// The instant of the call's first ask, or of the hold ahead of it
-    /// ([`Call::begin`]), for a request that states a budget: the budget
-    /// is counted from it ([`Call::left`]). `None` for a request that
-    /// states no budget: no clock is read for its budget.
+    /// The instant of the call's first ask, or of a hold or an estimate
+    /// ahead of it ([`Call::begin`]), for a request that states a budget:
+    /// the budget is counted from it ([`Call::left`]). `None` for a
+    /// request that states no budget: no clock is read for its budget.
     pub(super) began: Option<Instant>,
 }
 
