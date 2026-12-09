@@ -130,6 +130,75 @@ impl BandTerms {
     }
 }
 
+/// A queue's percent of a ceiling (`limit_percent`), as two whole numbers:
+/// `numerator` over `divisor` of the ceiling. A float keeps few decimal
+/// numbers exactly, and neither 0.29 nor 5.1 is one of them. So the
+/// percent is read as the decimal number that the spec wrote, and scaled
+/// to whole numbers once, where the entries are built: 29 is 29 over 100,
+/// and 5.1 is 51 over 1,000. A whole ceiling times a whole number is
+/// exact up to two to the 53rd, and the division rounds once. So a
+/// percent that gives a whole number of a ceiling gives exactly that
+/// number: 5.1 percent of 100,000 reads 5,100, and a part of 5,100 fits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Percent {
+    numerator: f64,
+    divisor: f64,
+}
+
+impl Percent {
+    /// The whole of a ceiling.
+    const WHOLE: Self = Self {
+        numerator: AdmissionQueue::WHOLE_LIMIT,
+        divisor: AdmissionQueue::WHOLE_LIMIT,
+    };
+
+    /// Where the whole numbers that a float keeps exactly end: two to the
+    /// count of its digits, the 53rd.
+    const EXACT: f64 = 2.0 / f64::EPSILON;
+
+    /// The largest ceiling that is multiplied ahead of the division: its
+    /// product with any numerator is finite.
+    const MULTIPLIED: f64 = f64::MAX / Self::EXACT;
+
+    /// `percent` as the decimal number of the fewest places that reads as
+    /// that float: the number that the spec wrote. The places end where
+    /// the divisor would pass [`Self::EXACT`]. A float that no such number
+    /// gives stands over 100 as it is, and its ceilings round twice.
+    fn of(percent: f64) -> Self {
+        let whole = AdmissionQueue::WHOLE_LIMIT;
+        let scales = core::iter::successors(Some(1.0), |scale| Some(scale * 10.0));
+        let mut scaled = scales
+            .take_while(|scale| scale * whole <= Self::EXACT)
+            .map(|scale| ((percent * scale).round(), scale));
+        // The division rounds once: its quotient is the float nearest to
+        // the decimal number, which is what a spec's number reads as.
+        let decimal =
+            scaled.find(|(numerator, scale)| (numerator / scale).to_bits() == percent.to_bits());
+        decimal.map_or(
+            Self {
+                numerator: percent,
+                divisor: whole,
+            },
+            |(numerator, scale)| Self {
+                numerator,
+                divisor: scale * whole,
+            },
+        )
+    }
+
+    /// This percent of `ceiling`. The multiplication goes first, so the
+    /// division is the one rounding. A ceiling whose product would read
+    /// infinite is divided first: an infinite ceiling holds nobody.
+    #[inline(always)]
+    fn of_ceiling(self, ceiling: f64) -> f64 {
+        if ceiling <= Self::MULTIPLIED {
+            ceiling * self.numerator / self.divisor
+        } else {
+            ceiling / self.divisor * self.numerator
+        }
+    }
+}
+
 /// The entries an admission's queues give, in the document's order. A band
 /// that no entry names reads the hold's own words.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -152,10 +221,9 @@ pub(crate) struct BandEntries {
     lowered: u8,
     /// The percent of a load limit's ceiling that a band of each level may
     /// fill: the whole at the highest level, and at each level under it
-    /// the percent that the entry at its top states. Kept as the queue
-    /// wrote it: a ceiling is multiplied by it ahead of the division
+    /// the percent that the entry at its top states
     /// ([`Self::ceiling_of`]).
-    percents: [f64; Self::LEVELS],
+    percents: [Percent; Self::LEVELS],
     /// What the entries' orders (a queue's `order`) ask of a turn and of
     /// a filing, four bits: [`Self::CHOOSES`] where an entry says an
     /// order other than `fifo`, [`Self::EVERY_TURN`] where such an order
@@ -220,7 +288,7 @@ impl BandEntries {
         aged: [u8::MAX; Self::MOST],
         level_tops: [0; Self::MOST],
         lowered: 0,
-        percents: [AdmissionQueue::WHOLE_LIMIT; Self::LEVELS],
+        percents: [Percent::WHOLE; Self::LEVELS],
         chosen: 0,
         rights: 0,
         banded: false,
@@ -285,7 +353,7 @@ impl BandEntries {
                 (*top, lowest) = (entry.bands.1, entry.limit_percent);
                 entries.lowered += 1;
             }
-            *percent = lowest;
+            *percent = Percent::of(lowest);
         }
         entries.banded = entries.lowered != 0;
         entries.apart = entries.chosen != 0;
@@ -337,20 +405,15 @@ impl BandEntries {
     /// states (`limit_percent`). Every reader of a band's ceiling takes it
     /// here: the judge, a ticket's issue and turn, a crossing and its
     /// clearing. The highest level reads the load limit's own ceiling, and
-    /// multiplies nothing.
-    ///
-    /// The ceiling is multiplied by the percent ahead of the division, so
-    /// a percent that gives a whole number of the ceiling gives exactly
-    /// that number: 29 percent of 100 reads 29. The percent divided first
-    /// reads a hair under 0.29, and a part of 29 would not fit.
+    /// computes nothing.
     #[inline(always)]
     pub(crate) fn ceiling_of(&self, level: usize, ceiling: f64) -> f64 {
         if level == 0 {
             return ceiling;
         }
-        self.percents.get(level).map_or(ceiling, |percent| {
-            ceiling * percent / AdmissionQueue::WHOLE_LIMIT
-        })
+        self.percents
+            .get(level)
+            .map_or(ceiling, |percent| percent.of_ceiling(ceiling))
     }
 
     /// How many levels there are: the whole ceiling's, which a starved
