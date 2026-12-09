@@ -548,19 +548,22 @@ fn the_key_is_made_once_a_channel_and_marked_sensitive() {
     assert!(bare.shared.authorization.is_none());
 }
 
-/// A key that is no valid header value is refused before any dial, in words
-/// that hold no part of it.
+/// A key that is no valid header value (a line break, a space or tab at its
+/// end, nothing at all) is refused before any dial, in words that hold no
+/// part of it.
 #[tokio::test]
 async fn a_key_that_is_no_header_value_is_refused_in_words_that_hold_none_of_it() {
-    let dial = EngineDial::default().with_api_key("made-up\nkey");
-    let Err(refused) =
-        connect_channel_with("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT, &dial).await
-    else {
-        panic!("a key with a line break was taken");
-    };
-    let text = format!("{refused} {refused:?}");
-    assert!(!text.contains("made-up"), "{text}");
-    assert!(text.contains("API key"), "{text}");
+    for key in ["made-up\nkey", "made-up-key ", "made-up-key\t", ""] {
+        let dial = EngineDial::default().with_api_key(key);
+        let refused =
+            connect_channel_with("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT, &dial).await;
+        let Err(refused) = refused else {
+            panic!("a key that is no header value was taken");
+        };
+        let text = format!("{refused} {refused:?}");
+        assert!(!text.contains("made-up"), "{text}");
+        assert!(text.contains("API key"), "{text}");
+    }
 }
 
 /// A request body that fails on its first frame (an encoder refusing a

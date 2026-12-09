@@ -277,7 +277,9 @@ pub trait EngineConnector: fmt::Debug + Send + Sync {
     ///
     /// The default connects as [`Self::connect_grpc`] does and sends no
     /// key, so a host's own connector that does not answer this call dials
-    /// as before.
+    /// as before: an engine it reaches today, which asks for no key, is not
+    /// refused for a key the connector cannot send. A connector that wraps
+    /// another forwards this call by hand.
     async fn connect_grpc_with(
         &self,
         base_url: &str,
