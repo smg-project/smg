@@ -1477,7 +1477,7 @@ A number keeps its meaning.
 - A count that moves and moves back while one pass settles its limits can stand stale until the next upkeep: a second at the most.
 
 - **Until a first count, a host's part is nothing.**
-  A load limit then passes one request where the room holds it, and the rest wait in the hold.
+  A load limit then has room for one request at a time, where the room holds it.
   `InProcess::awaits_hosts` tells a host that it waits, for its readiness.
 
 - **A count that is late errs by one part.**

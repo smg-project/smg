@@ -81,7 +81,7 @@ No flag is new.
 | 38 | A count-only limit that had no room names its amount to the request's host: a cell lent on the request, and a field of the wire's decision. | Yes. |
 | 39 | One word in a limit: `burst_s`, the seconds of each amount that its counter holds. | Yes: 1 to 60, and 60 where left out. Seconds serve every amount and follow `share`; a burst stated as a count would suit one amount alone. |
 | 40 | A request that asks more than its counter's bucket and no more than the amount that the limit states: room on a full counter, and a debt for the rest. | Yes. One that asks more than the stated amount is still refused, with the hint zero. |
-| 41 | `share: auto`, the default: a host's budget is one part of the amount, of as many as the hosts that it counts, or the whole where it states no count. | Yes. Until a first count a limit has room for no request, and its refusal carries a hint of one second. |
+| 41 | `share: auto`, the default: a host's budget is one part of the amount, of as many as the hosts that it counts, or the whole where it states no count. | Yes. Until a first count a limit has room for no request: where it refuses one, the hint is one second. |
 
 ## Room and budget
 
@@ -583,8 +583,8 @@ Set so, each can still pass one request of up to the limit's amount on a full co
 
 **Under `share: auto`**, the default, a host's budget is one part of the amount, of as many as the hosts it states.
 A changed count sets each budget anew at the engine's upkeep, and a counter keeps what it spent.
-A larger part gives room at once; a smaller one can leave a counter over its bucket, which refuses until the refill has paid.
-Until a first count, a limit has room for no request: its refusal carries a hint of one second, and names its first amount.
+A larger part gives room at once; under a smaller one a counter over its bucket has no room until the refill has paid.
+Until a first count, a limit has room for no request under its first amount: where it refuses one, the hint is one second.
 A request that asks more than the limit states keeps the hint zero.
 
 A host that states no count is one host alone, and its budget is the whole amount.
