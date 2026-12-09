@@ -1,7 +1,7 @@
-//! The order inside a band, in the file of tickets: under an entry of
-//! `bands` that says `first-fit`, the earliest ticket of the order's first
-//! band that fits takes its turn where the first one does not. Nobody
-//! passes a starved ticket, and bands stay strict among themselves.
+//! The order inside a queue, in the file of tickets. Under `first-fit`,
+//! the earliest ticket that fits in the highest waiting queue takes its
+//! turn where the first one does not. Nobody passes a starved ticket,
+//! and queues stay strict among themselves.
 //!
 //! Where an entry says an order other than `fifo`, each filing takes one
 //! look at its own part ([`File::fits_behind`]). A case that counts the
@@ -439,6 +439,24 @@ fn no_lower_band_goes_where_no_ticket_of_the_first_band_fits() {
     assert_eq!(spec.pool().looks.get(), 0);
 }
 
+/// A pass reads the tickets of its queue whatever bands their requests
+/// state: a request's number picks its queue and plays no part inside it.
+/// Here one entry holds ten bands. The first request states the highest
+/// of them and does not fit. The second states the lowest and fits, so
+/// its ticket takes the turn.
+#[test]
+fn a_pass_reads_its_queues_tickets_of_every_band() {
+    let spec = fitting(&[((-100, -91), true)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&large(-91, 1), spec.pool(), &spec, now));
+    let small = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, small), Some(Wait::Now), "it fits");
+    assert_eq!(stands(&tickets, first), None, "the queue's first waits on");
+}
+
 /// The pass is the band's where the order stops, whichever band stood
 /// first as the turn began. The tickets of a higher band go first, each
 /// while it fits, and the pass then reads the band whose first ticket does
@@ -670,14 +688,14 @@ fn a_pushed_spec_changes_the_order_and_puts_no_ticket_out() {
 
     let fifo = fitting(&[((-100, -100), false)]).later();
     fifo.pool().free.set(1);
-    tickets.applied(&fifo, now);
+    tickets.pushing().applied(&fifo, now);
     assert_eq!(stands(&tickets, small), None, "`fifo`: it waits");
     assert_eq!(stands(&tickets, first), None);
     assert_eq!(tickets.waiting(), [(Arc::from(ADMISSION), 2)]);
 
     let fits = fitting(&[((-100, -100), true)]).later().later();
     fits.pool().free.set(1);
-    tickets.applied(&fits, now);
+    tickets.pushing().applied(&fits, now);
     assert_eq!(stands(&tickets, small), Some(Wait::Now), "the later word");
     assert_eq!(stands(&tickets, first), None);
 }

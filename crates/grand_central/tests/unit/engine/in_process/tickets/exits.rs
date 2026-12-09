@@ -31,7 +31,7 @@ fn a_pushed_document_takes_the_tickets_it_turned_out_of_their_order() {
         ..Pool::with_room(0)
     };
     let after = Spec::default().later().with(ADMISSION, MODEL, later);
-    tickets.applied(&after, now);
+    tickets.pushing().applied(&after, now);
     assert_eq!(stands(&tickets, unheld), Some(Wait::Now), "held no more");
     assert_eq!(stands(&tickets, kept), None, "its band is still held");
     assert_eq!(waits(&tickets), (vec![(-10, kept)], 1));

@@ -482,8 +482,6 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | `load_limits[].headroom`, from 0 to under 1 | `headroom_percent`, from 0 to under 100 | A percent in the place of a share. |
 | `load_limits[].reopen`, `0.9` by default | `reopen_at_percent`, `100` by default | A percent in the place of a share. A written 90 keeps main's rest. |
 | `scheduler`, required with a load limit | `scheduler`, written only where requests wait | Load limits may stand with no scheduler. |
-| `scheduler.queues`, 1 to 4 | `scheduler.queues`, 1 to 8 | More queues. |
-| `queues[].priority`, a range of `min` and `max` | `queues[].priority`, one value | A queue holds its priority and every number under it, down to the next queue. |
 | `queues[].reserved_share`, on the queue that gains | `queues[].limit_percent`, on the queue that is limited | A queue states its own ceiling, as a percent of each load limit. |
 | `queues[].starvation_threshold_ms`, which every order but `fifo` needs | `queues[].starvation_threshold_ms`, optional on every queue | One job: the queue's first request goes ahead of higher priorities. |
 | No key | `queues[].preemptible` | New: how far an eviction reaches into a queue's requests. An evicted request is put back in its queue. `never` where it is not written: main's reach is `before_first_byte`. |

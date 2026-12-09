@@ -16,7 +16,8 @@ use crate::{
 
 /// A document of generation 1 whose `bindings` name the admission `batch`:
 /// on under `count-only` with the one load limit `load_limit`, and holding
-/// band 0 alone. It is validated over the catalog a controller serves.
+/// band 0 and every band under it. It is validated over the catalog a
+/// controller serves.
 pub(crate) fn admitting(load_limit: &str, bindings: &str) -> AppliedSpec {
     let document = format!(
         r#"{{
@@ -29,7 +30,7 @@ pub(crate) fn admitting(load_limit: &str, bindings: &str) -> AppliedSpec {
                 "scheduler": {{
                   "retry_after_s": {{ "min": 1, "max": 2 }},
                   "queues": [{{
-                    "priority": {{ "min": 0, "max": 0 }}, "size": 8, "timeout_ms": 60000
+                    "priority": 0, "size": 8, "timeout_ms": 60000
                   }}]
                 }}
               }} }},

@@ -498,10 +498,13 @@ No gateway case proves that path yet: [What works where](what-works-where.md) ha
 Under `enforce` the engine holds a request of a held band that finds no room.
 A load limit is crossed, its part does not fit, or a ticket of its model waits ahead.
 The engine does so in a host that says it holds requests, as an SMG gateway whose priority scheduler is off does, and any other host refuses `enforce`.
-A request that is held waits on a ticket for its queue's `timeout_ms` at most: the higher band goes first, then the earlier arrival.
+
+A held request waits on a ticket for its queue's `timeout_ms` at most.
+The queue with the higher priority goes first, then the earlier arrival under `fifo`, the default.
 At the scheduler's cap of tickets the next request is shed under `admission`.
 
-Each entry of `scheduler.queues` is a queue for a range of bands, with a `size` and a `timeout_ms` of its own: its cap and its longest wait.
+A request's priority picks its queue in `scheduler.queues` and plays no part in the order within it.
+Each queue's `size` and `timeout_ms` set its cap and longest wait.
 A queue at its `size` sheds the same way, while the other queues still take tickets.
 A queue's `reserved_share` keeps that share of every load limit free of the bands under the queue.
 Such a band is held at its own ceiling, while a request of the queue's bands is still placed.
@@ -510,10 +513,10 @@ A queue may state `starvation_threshold_ms` too: once its bands' first ticket ha
 No reserve holds such a ticket back: it is tried against each load limit's whole ceiling.
 
 A queue that ages may also state `order`.
-Under `first-fit` the earliest ticket of a band that fits goes where the band's first one does not.
-Under `best-fit` the ticket that fills the tightest load limit best goes, at every turn of the band.
-Under `smallest-first` the smallest ticket of a band that fits goes first.
-Under `tenant-fair` a band's tenants take turns, each with its earliest ticket.
+Under `first-fit` the earliest ticket in the queue that fits goes where the queue's first one does not.
+Under `best-fit` the ticket that fills the tightest load limit best goes, at every turn of the queue.
+Under `smallest-first` the smallest ticket in the queue that fits goes first.
+Under `tenant-fair` a queue's tenants take turns, each with its earliest ticket.
 
 A queue may say `can_preempt: true`.
 A request of its bands that would wait then puts one placed request of a lower band out, before that request's first data frame.
@@ -572,10 +575,8 @@ admissions:                          # at most 16
         min:
         max:
       size:                          # the cap over all queues; default the sum of the queues' sizes
-      queues:                        # required; 1 to 4
-        - priority:                  # the queue's bands; default every band
-            min:
-            max:
+      queues:                        # required; 1 to 8
+        - priority:                  # one whole number; default every priority, in a queue that stands alone
           size:                      # required; the most tickets of the queue's bands
           timeout_ms:                # required; the longest that a ticket of the queue waits
           reserved_share: 0          # the share of every ceiling that the bands under the queue leave free
@@ -626,7 +627,7 @@ A scheduler holds requests for the admission's load limits:
 | `mode` | `count-only` judges and counts. `enforce` also holds. | `count-only` |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required |
 | `size` | The cap: the most requests held in one host over all the queues, from 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
-| `queues` | The queues, from 1 to 4, each for a range of priority bands. | Required |
+| `queues` | From 1 to 8 queues in any list order. The queue with the higher priority goes first. | Required |
 | `refusal` | The answer to a request that a full queue refuses or whose wait ran out: a `status`, and `headers` added as written. | Status 429, no header |
 
 A `refusal` block states how its place's refusal is answered, in a rate limit and in a scheduler alike:
@@ -652,11 +653,11 @@ A host that answers by the block says `answering_refusal_blocks` on its catalog:
 Under any other host the validator refuses a block in an admission that a binding names, at the block's path.
 [The field reference](spec-field-reference.md#refusal) lists the block's bounds.
 
-A queue states what the scheduler keeps for a range of bands:
+A queue states what the scheduler keeps for the priorities it holds:
 
 | Field | What it holds | Default |
 |---|---|---|
-| `priority` | The queue's bands, from `min` to `max`. Write one bound or both. | Every band |
+| `priority` | The queue's priority, a signed 32-bit integer. The reader refuses a range here. | Every priority, in a lone queue only |
 | `size` | The most tickets of those bands in one host, from 1 to 65535, and at most a written cap. | Required |
 | `timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | Required |
 | `reserved_share` | The share of every load limit that bands under the queue leave free, but for a starved ticket: 0 to under 1. Above 0 only over another queue's band. | `0` |
@@ -692,14 +693,16 @@ A queue states what the scheduler keeps for a range of bands:
 - Seven words of the old admission layout are refused at their paths, with a message naming the new field.
   [The field reference](spec-field-reference.md#the-seven-words-of-the-old-layout) lists them and an eighth outside an admission, the `capacity` of a `has-room` rule.
 
-- A bound that a queue's `priority` leaves out is open, and a queue that states no `priority` takes every band.
+- A queue holds its own priority and every number between it and the next lower queue's priority.
+  The lowest queue holds every number below its own, and no queue holds a number above the highest queue's priority.
   A request whose band no queue takes is never held.
 
-- A spec that holds the bands under 0 alone, as an admission of the old layout did by default, writes `priority: { max: -1 }` on its queue.
+- To hold only the bands under 0, as the old layout did by default, write `priority: -1` on the queue.
   A queue with no `priority` holds band 0 and every band above it too.
 
-- No band stands in two queues, and the queues' ranges leave no band between them.
-  A scheduler lists four queues at the most.
+- No two queues of a scheduler may state the same priority.
+  A queue that states none takes every priority and must be its scheduler's only queue.
+  A scheduler lists eight queues at the most.
 
 - The scheduler's cap bounds the tickets of every queue together.
   It is the scheduler's `size`, or the sum of the queues' sizes where it writes none.
@@ -741,10 +744,10 @@ A queue states what the scheduler keeps for a range of bands:
 - A queue that states no threshold does not age.
   A threshold stands under its queue's `timeout_ms`, since a ticket ends at that wait.
 
-- Under `order: first-fit` a band's turn reads on where its first ticket does not fit.
-  It reads the band's first 32 tickets at the most, and each one that fits takes its turn.
+- Under `order: first-fit` a queue's turn reads on where its first ticket does not fit.
+  It reads the queue's first 32 tickets at the most, and each one that fits takes its turn.
 
-- Under `order: best-fit` every turn of a band reads its first 32 tickets again.
+- Under `order: best-fit` every turn of a queue reads its first 32 tickets again.
   Of those that fit, the one whose part leaves the least room on the tightest load limit goes.
   A tie goes to the earliest.
 
@@ -753,20 +756,20 @@ A queue states what the scheduler keeps for a range of bands:
 
 - Where no load limit can be the tightest, the tickets that fit tie, and the earliest goes, as under `first-fit`.
 
-- Under `order: smallest-first` the smallest ticket of the band that fits takes the turn, and a tie goes to the earliest.
-  A turn reads the band's 32 smallest tickets, and each one that fits takes its turn.
+- Under `order: smallest-first` the smallest ticket in the queue that fits takes the turn, and a tie goes to the earliest.
+  A turn reads the queue's 32 smallest tickets, and each one that fits takes its turn.
   Where one went, the turn reads the 32 smallest that then wait.
 
 - A ticket's size is its tokens left to prefill where a load limit of the admission reads them, and else its prompt's tokens.
   So a long prompt that a worker holds already goes ahead of a shorter one that no worker holds.
 
-- Under `smallest-first`, where none of the band's 32 smallest tickets fits, its earliest ticket takes its turn if it fits, as under every order.
+- Under `smallest-first`, where none of the queue's 32 smallest tickets fits, its earliest ticket takes its turn if it fits, as under every order.
   So a ticket outside those 32 can go, as where one load limit reads the tokens left to prefill and another the prompt's tokens.
 
 - Behind a controller's change of leader, a ticket that the new leader files ahead of a waiting one is not ordered by size.
-  While it is the band's earliest, the band goes by arrival.
+  While it is the queue's earliest, the queue goes by arrival.
 
-- Under `order: tenant-fair` a band's tenants take turns in a ring, each with its earliest ticket.
+- Under `order: tenant-fair` a queue's tenants take turns in a ring, each with its earliest ticket.
   The next tenant whose earliest ticket fits takes one turn and goes to the ring's back.
   A tenant whose earliest ticket does not fit keeps its place.
 
@@ -777,19 +780,19 @@ A queue states what the scheduler keeps for a range of bands:
 - A pass goes down the ring once: it ends at the ring's end, or once 32 tenants gave no turn.
   A tenant that took a turn stands at the ring's back, where the pass comes to it again.
 
-- Behind a pass the band's earliest ticket is tried, as a band's first ticket is under every order: it takes its turn if it fits.
+- Behind a pass the queue's earliest ticket takes its turn if it fits, as under every order.
   So a ticket that the pass did not look at can go.
 
 - Such a ticket is one whose tenant stands behind 32 tenants that gave no turn, or one that stands in no line.
 
 - A ticket stands in no line where it was filed while the queue said another order, or ahead of a waiting one behind a controller's change of leader.
-  While such a ticket is the band's earliest, the ring gives no turn.
+  While such a ticket is the queue's earliest, the ring gives no turn.
 
-- No ticket passes one that waited the queue's `starvation_threshold_ms`: past that age the band is `fifo` again.
+- No ticket passes one that waited the queue's `starvation_threshold_ms`, so past that age the queue is `fifo` again.
   So a queue that says `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` states a threshold, and the validator refuses one that states none.
 
-- Bands stay strict among themselves: no lower band goes where no ticket of the first band fits.
-  A request that arrives takes a ticket behind the waiting ones of its band, and the order may then choose it.
+- Except for a starved ticket, no lower queue goes where no ticket of the highest waiting queue fits.
+  A request that arrives takes a ticket behind the waiting ones in its queue, and the order may then choose it.
 
 - `can_preempt` acts under `enforce` alone, and only on a request whose host waits for that word.
   A request that was put out is refused with a retry hint of one second.
@@ -901,7 +904,7 @@ admissions:
     scheduler:
       retry_after_s: { min: 10, max: 30 }
       queues:
-        - priority: { max: -1 }
+        - priority: -1
           size: 500
           timeout_ms: 60000
 bindings:
@@ -934,7 +937,7 @@ admissions:
     scheduler:
       retry_after_s: { min: 10, max: 30 }
       queues:
-        - priority: { max: -1 }
+        - priority: -1
           size: 500
           timeout_ms: 60000
 bindings:
@@ -988,7 +991,7 @@ A controller's own load limits are the first part of its sixth.
 
 `tenants` lists tenant ids and may state each tenant's highest priority band.
 The engine cuts the band that a request states to its tenant's `max_priority`, ahead of every match.
-So a binding's `match.priority`, an admission's range, its counts and a plugin all read the cut band.
+So a binding's `match.priority`, an admission's queues, its counts and a plugin all read the cut band.
 
 ```text
 tenants:

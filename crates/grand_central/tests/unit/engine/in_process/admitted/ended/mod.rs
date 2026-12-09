@@ -153,7 +153,7 @@ fn holding(mut document: PolicySpec, load_limits: Value) -> &'static InProcess {
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 1, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 1, "timeout_ms": 1000 }],
         },
     });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");

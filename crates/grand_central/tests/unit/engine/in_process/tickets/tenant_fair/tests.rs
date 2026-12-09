@@ -251,3 +251,26 @@ fn rings_that_dropped_every_ticket_take_a_tenant_again() {
     rings.file(BAND, 5, B);
     assert_eq!(ring(&rings, BAND), [(B, 5)]);
 }
+
+/// A tenant that stands in two rings takes the lower of its two places
+/// where a later document moves its tickets into one ring, whichever of
+/// them moves first. Two tenants stand in two rings, the first tenant
+/// ahead in each. The tickets move in the order that would put the second
+/// tenant ahead by its first ticket to move: the first tenant's ticket of
+/// the later place, then the second tenant's of the earlier one. The ring
+/// they meet in reads the first tenant first, each with both its tickets.
+#[test]
+fn rings_that_meet_give_each_tenant_the_lower_of_its_places() {
+    const JOINED: i32 = 100;
+    let mut rings = Rings::default();
+    for (band, id, tenant) in [(BAND, 1, A), (BAND, 2, B), (LOWER, 3, A), (LOWER, 4, B)] {
+        rings.file(band, id, tenant);
+    }
+    for (from, id) in [(LOWER, 3), (BAND, 2), (BAND, 1), (LOWER, 4)] {
+        rings.moved(from, id, JOINED);
+    }
+    assert_eq!(ring(&rings, JOINED), [(A, 1), (B, 2)]);
+    let held = [A, B].map(|tenant| held_by(&rings, JOINED, tenant));
+    assert_eq!(held, [2, 2]);
+    assert!(ring(&rings, BAND).is_empty() && ring(&rings, LOWER).is_empty());
+}

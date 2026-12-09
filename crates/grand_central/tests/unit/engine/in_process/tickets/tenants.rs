@@ -647,7 +647,7 @@ fn an_order_keeps_rings_from_the_first_ticket_that_joins_a_line() {
     assert_eq!(ring(&tickets), Some(vec![theirs]));
     tickets.give_up(theirs, &spec, now);
     assert_eq!(ring(&tickets), Some(vec![]), "behind their last ticket");
-    tickets.applied(&spec, now);
+    tickets.pushing().applied(&spec, now);
     assert_eq!(ring(&tickets), None, "the pushed document drops them");
     assert_eq!(stands(&tickets, plain), None, "the other ticket waits on");
 }
@@ -808,15 +808,190 @@ fn a_pushed_document_drops_rings_in_which_no_ticket_waits() {
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, first), Some(Wait::Now));
     assert_eq!(ring(&tickets), Some(vec![first]), "its line keeps it");
-    tickets.applied(&spec, now);
+    tickets.pushing().applied(&spec, now);
     assert_eq!(ring(&tickets), Some(vec![second]), "the one that waits");
     assert_eq!(lined(&tickets), Some(1));
 
     spec.pool().unlisted.set(true);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, second), Some(Wait::Now));
-    tickets.applied(&spec, now);
+    tickets.pushing().applied(&spec, now);
     assert_eq!(ring(&tickets), None, "no ticket waits in a line");
+}
+
+/// A pushed document that gives a `tenant-fair` queue another priority
+/// files its waiting tickets under that queue, each in its tenant's line
+/// still: the ring gives the turns on. Here one tenant's ticket is too
+/// large for the room and stands first, and another tenant's fits. Behind
+/// the push the second tenant takes the turn, as it would ahead of it.
+#[test]
+fn a_pushed_document_that_moves_a_queue_keeps_its_tickets_in_their_lines() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let [blocked, fits] = filed(&tickets, &spec, now, [large(1, A), of_tenant(2, B)]);
+    // The later document's queue states a higher priority and holds the
+    // tickets' band still: each ticket moves under that priority.
+    let moved = ordered(&[((BAND, BAND + 10), QueueOrder::TenantFair)]).later();
+    tickets.pushing().applied(&moved, now);
+    assert_eq!(lined(&tickets), Some(2), "each in its tenant's line");
+    let turned = next_turn(&tickets, &moved, &[blocked, fits], now);
+    assert_eq!(turned, Some(fits), "the ring passes the large ticket");
+}
+
+/// The tenants keep the order of their turns across such a push: each
+/// moves with its place in the ring. Two tenants wait with two tickets
+/// each, and the first takes a turn, so the next turn is the second
+/// one's. A pushed document then gives the queue another priority. Behind
+/// it the second tenant takes that turn, and the two take turns on.
+#[test]
+fn a_pushed_document_that_moves_a_queue_keeps_the_order_of_its_tenants_turns() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let asked = [
+        of_tenant(1, A),
+        of_tenant(2, B),
+        of_tenant(3, A),
+        of_tenant(4, B),
+    ];
+    let [a1, b1, a2, b2] = filed(&tickets, &spec, now, asked);
+    let went = next_turn(&tickets, &spec, &[a1, b1, a2, b2], now);
+    assert_eq!(went, Some(a1), "the first tenant's turn");
+    let moved = ordered(&[((BAND, BAND + 10), QueueOrder::TenantFair)]).later();
+    tickets.pushing().applied(&moved, now);
+    let mut waiting = vec![b1, a2, b2];
+    let mut turns = Vec::new();
+    while let Some(id) = next_turn(&tickets, &moved, &waiting, now) {
+        waiting.retain(|waits| *waits != id);
+        turns.push(id);
+    }
+    assert_eq!(turns, [b1, a2, b2]);
+}
+
+/// Two `tenant-fair` queues that a pushed document joins in one keep no
+/// ticket in a line ahead of one that waited longer. A new leader files
+/// an older leader's ticket under its own number and counts its age from
+/// that filing. Alone in its queue it stands in its tenant's line. The
+/// pushed document joins that queue with one whose tickets waited longer:
+/// the older number stands first among them, and leaves its line. The
+/// ring then gives no turn while it is the queue's earliest ticket. Here
+/// it does not fit, the second ticket is starved, and the third one,
+/// which fits, waits.
+#[test]
+fn a_pushed_document_that_joins_two_queues_lines_no_ticket_ahead_of_a_longer_wait() {
+    const UPPER: i32 = BAND + 50;
+    let (older, term) = (2 << LeaseId::MINTED_UNDER, 3 << LeaseId::MINTED_UNDER);
+    let entries = [
+        ((UPPER, UPPER), QueueOrder::TenantFair),
+        ((BAND, BAND), QueueOrder::TenantFair),
+    ];
+    let (tickets, spec, now) = (Tickets::default(), ordered(&entries), Instant::now());
+    let under = |asked: Asked<'static>| Asked {
+        minted_under: term,
+        ..asked
+    };
+    let arrivals = [under(large(1, A)), under(of_tenant(2, B))];
+    let [second, third] = filed(&tickets, &spec, now, arrivals);
+    // The upper queue holds no other ticket: the older number joins its
+    // tenant's line there.
+    let kept = Asked {
+        ticket: Some(older | 9),
+        band: UPPER,
+        ..under(large(3, A))
+    };
+    let first = file_one(&tickets, &spec, now + AGE, kept);
+    assert_eq!(first, older | 9, "under its own number");
+    assert_eq!(lined(&tickets), Some(3), "each in a line of its queue");
+
+    // The later document holds the bands of both queues in one.
+    let joined = ordered(&[((BAND, UPPER), QueueOrder::TenantFair)]).later();
+    tickets.pushing().applied(&joined, now + AGE);
+    assert_eq!(lined(&tickets), Some(2), "the older number left its line");
+
+    joined.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, joined.pool(), now + AGE);
+    let waits = [first, second, third].map(|id| stands(&tickets, id));
+    assert_eq!(waits, [None; 3], "the second is starved: nobody passes it");
+}
+
+/// A ticket that stands in no line and moves at such a push is held to
+/// the same rule: the order holds its lines to their waits behind that
+/// move too. Here the lower queue says `fifo`, so its ticket stands in no
+/// line. The upper queue holds the older number, in its tenant's line, and
+/// behind it another tenant's ticket, which fits. The pushed document
+/// joins the two in one `tenant-fair` queue: the older number stands
+/// first, ahead of the lower queue's ticket, which waited longer, and
+/// leaves its line. The ring gives no turn past that starved ticket.
+#[test]
+fn a_pushed_document_that_moves_a_ticket_of_no_line_lines_no_ticket_ahead_of_a_longer_wait() {
+    const UPPER: i32 = BAND + 50;
+    let (older, term) = (2 << LeaseId::MINTED_UNDER, 3 << LeaseId::MINTED_UNDER);
+    let entries = [
+        ((UPPER, UPPER), QueueOrder::TenantFair),
+        ((BAND, BAND), QueueOrder::Fifo),
+    ];
+    let (tickets, spec, now) = (Tickets::default(), ordered(&entries), Instant::now());
+    let under = |asked: Asked<'static>| Asked {
+        minted_under: term,
+        ..asked
+    };
+    let [starved] = filed(&tickets, &spec, now, [under(large(1, A))]);
+    assert_eq!(lined(&tickets), None, "a `fifo` queue keeps no line");
+    let upper = |asked: Asked<'static>| Asked {
+        band: UPPER,
+        ..under(asked)
+    };
+    let kept = Asked {
+        ticket: Some(older | 9),
+        ..upper(large(2, A))
+    };
+    let first = file_one(&tickets, &spec, now + AGE, kept);
+    assert_eq!(first, older | 9, "under its own number");
+    let fits = file_one(&tickets, &spec, now + AGE, upper(of_tenant(3, B)));
+    assert_eq!(lined(&tickets), Some(2), "the upper queue's two");
+
+    let joined = ordered(&[((BAND, UPPER), QueueOrder::TenantFair)]).later();
+    tickets.pushing().applied(&joined, now + AGE);
+    assert_eq!(lined(&tickets), Some(1), "the older number left its line");
+
+    joined.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, joined.pool(), now + AGE);
+    let waits = [first, starved, fits].map(|id| stands(&tickets, id));
+    assert_eq!(waits, [None; 3], "nobody passes the starved ticket");
+}
+
+/// Where two `tenant-fair` queues meet in a third, a tenant that stands in
+/// both takes the earlier of its two places, whichever of its tickets the
+/// push moves first ([`Rings::moved`]). Two tenants wait in both queues,
+/// and the first one is next in each. Behind the push the first tenant
+/// takes the next turn, and the two take turns on.
+#[test]
+fn a_pushed_document_that_joins_two_queues_gives_a_tenant_the_earlier_of_its_places() {
+    const UPPER: i32 = BAND + 50;
+    let entries = [
+        ((UPPER, UPPER), QueueOrder::TenantFair),
+        ((BAND, BAND), QueueOrder::TenantFair),
+    ];
+    let (tickets, spec, now) = (Tickets::default(), ordered(&entries), Instant::now());
+    let upper = |asked: Asked<'static>| Asked {
+        band: UPPER,
+        ..asked
+    };
+    let asked = [
+        of_tenant(1, A),
+        of_tenant(2, B),
+        upper(of_tenant(3, A)),
+        upper(of_tenant(4, B)),
+    ];
+    let [a1, b1, a2, b2] = filed(&tickets, &spec, now, asked);
+    // The later document's one queue states a priority over both: every
+    // ticket moves, in the order of the file's map.
+    let joined = ordered(&[((BAND, UPPER + 10), QueueOrder::TenantFair)]).later();
+    tickets.pushing().applied(&joined, now);
+    let mut waiting = vec![a1, b1, a2, b2];
+    let mut turns = Vec::new();
+    while let Some(id) = next_turn(&tickets, &joined, &waiting, now) {
+        waiting.retain(|waits| *waits != id);
+        turns.push(id);
+    }
+    assert_eq!(turns, [a1, b1, a2, b2]);
 }
 
 /// Under a controller the ring is the fleet's: one tenant's requests

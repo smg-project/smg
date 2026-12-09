@@ -101,11 +101,17 @@ const SCHEDULER_WITH_NO_LOAD_LIMIT: &str =
     "left out: a scheduler holds requests for a load limit, and the admission states none";
 
 /// What a scheduler's list of queues is held to.
-const QUEUES_LISTED: &str = "a list of 1 to 4 queues: this build holds four at the most";
+const QUEUES_LISTED: &str = "a list of 1 to 8 queues: this build holds eight at the most";
 
-/// What the ranges of a scheduler's queues are held to: from the lowest
-/// queue to the highest they make one range.
-const NO_GAP: &str = "queues whose ranges leave no band between them";
+/// What a queue's priority is held to: no earlier queue of the scheduler
+/// states the same value. Two queues of one priority would both be the
+/// queue of that number.
+const SHARED_PRIORITY: &str = "a priority that no earlier queue states";
+
+/// What a queue that states no priority is held to: it takes every
+/// priority, so no other queue stands beside it.
+const NO_PRIORITY_BESIDE_A_QUEUE: &str =
+    "a priority: a queue that states none takes every priority, and is its scheduler's one queue";
 
 /// What a scheduler that writes no cap is held to: its queues' sizes sum
 /// to a cap that one host keeps.
@@ -119,11 +125,11 @@ const OLD_WORDS: [(&str, &str); 6] = [
     ("mode", "left out: the word is written `scheduler.mode`"),
     (
         "priority",
-        "left out: each queue states its own range, `scheduler.queues[N].priority`",
+        "left out: each queue states its own priority, `scheduler.queues[N].priority`",
     ),
     (
         "queue_size",
-        "left out: a queue under `scheduler.queues` states its `size` and holds the bands of its `priority`, every band where it states none; an admission of the old layout that wrote no `priority` held the bands under 0, and its queue writes `priority: { max: -1 }`; the cap over all queues is `scheduler.size`",
+        "left out: a queue under `scheduler.queues` states its `size` and holds its `priority` and every number under it, every priority where it states none; an admission of the old layout that wrote no `priority` held the bands under 0, and its queue writes `priority: -1`; the cap over all queues is `scheduler.size`",
     ),
     (
         "queue_timeout_ms",
@@ -532,44 +538,57 @@ fn check_hold(
     check_queues(scheduler, &at)
 }
 
-/// The bands of a queue, both inclusive: every band where it states no
-/// `priority`.
-pub(super) fn bands_of(queue: &AdmissionQueue) -> (i32, i32) {
-    let range = queue.priority.as_ref();
-    let least = range.and_then(|range| range.min).unwrap_or(i32::MIN);
-    (least, range.and_then(|range| range.max).unwrap_or(i32::MAX))
+/// The bands that `queue` holds among `queues`, both inclusive: the one
+/// statement of the rule by which a number finds its queue. A queue holds
+/// its own priority and every number under it, down to the next queue: a
+/// number that is no queue's own goes to the queue above it. So the lowest
+/// queue holds every number under its own, and a queue that states no
+/// `priority` holds every band.
+pub(super) fn bands_of(queues: &[AdmissionQueue], queue: &AdmissionQueue) -> (i32, i32) {
+    let Some(own) = queue.priority else {
+        return (i32::MIN, i32::MAX);
+    };
+    // The next queue: the highest priority under the queue's own.
+    let stated = queues.iter().filter_map(|other| other.priority);
+    let next = stated.filter(|&other| other < own).max();
+    (next.map_or(i32::MIN, |next| next.saturating_add(1)), own)
 }
 
-/// The queues of a scheduler, under `at`: from one to four, each a range
-/// of bands, with no band in two of them and none between two of them,
-/// each of a queue's words in its range, and an order that the queue may
-/// state ([`refused_order`]). A queue states its size and its longest
-/// wait: neither has a default. A written cap bounds each queue's size,
-/// and where none is written the sizes sum to one that a host keeps. The
-/// queues' reserves sum under 1, and a queue reserves only where another
-/// queue's band lies under it. It takes the right to put a request out
-/// there alone too ([`CAN_PREEMPT`]).
+/// The queues of a scheduler, under `at`: from one to eight, each of one
+/// priority that no other queue states, or one queue alone that states
+/// none, each of a queue's words in its range, and an order that the queue
+/// may state ([`refused_order`]). The queues' bands follow from their
+/// priorities ([`bands_of`]): no band stands in two queues, and none
+/// between two. A queue states its size and its longest wait: neither has
+/// a default. A written cap bounds each queue's size, and where none is
+/// written the sizes sum to one that a host keeps. The queues' reserves
+/// sum under 1, and a queue reserves only where another queue's band lies
+/// under it. It takes the right to put a request out there alone too
+/// ([`CAN_PREEMPT`]).
 fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError> {
-    let listed = scheduler.queues.len();
+    let queues = &scheduler.queues;
+    let listed = queues.len();
     if listed == 0 || listed > MAX_ADMISSION_QUEUES {
         return Err(at.bad("queues", entries(listed), QUEUES_LISTED));
     }
     // The lowest band that a queue holds: no held band lies under it.
-    let lowest = scheduler.queues.iter().map(|queue| bands_of(queue).0);
+    let lowest = queues.iter().map(|queue| bands_of(queues, queue).0);
     let lowest = lowest.min().unwrap_or(i32::MIN);
-    for (index, queue) in scheduler.queues.iter().enumerate() {
+    for (index, queue) in queues.iter().enumerate() {
         let at = At::new(format!("{}.queues[{index}]", at.0));
-        if let Some(range) = &queue.priority {
-            check_bounds(range, &at.sub("priority"))?;
+        match queue.priority {
+            Some(own) => {
+                let mut earlier = queues.iter().take(index);
+                if earlier.any(|other| other.priority == Some(own)) {
+                    return Err(at.bad("priority", own, SHARED_PRIORITY));
+                }
+            }
+            None if listed > 1 => {
+                return Err(at.bad("priority", UNSET, NO_PRIORITY_BESIDE_A_QUEUE));
+            }
+            None => {}
         }
-        let (least, most) = bands_of(queue);
-        let mut earlier = scheduler.queues.iter().take(index).map(bands_of);
-        if earlier.any(|(min, max)| least <= max && min <= most) {
-            let reason = "a range that shares no band with an earlier queue";
-            let range = queue.priority.as_ref();
-            let range = range.map_or_else(|| "every band".to_owned(), written);
-            return Err(at.bad("priority", range, reason));
-        }
+        let (least, _) = bands_of(queues, queue);
         // A queue's size and its longest wait have no default: each is an
         // operator's promise, and one left out is refused by its path.
         match (queue.size, scheduler.size) {
@@ -616,20 +635,6 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
             return Err(at.bad("order", written, reason));
         }
     }
-    // From the lowest queue to the highest the ranges make one range: the
-    // engine holds one range of bands, and a band between two queues would
-    // read no queue's words.
-    let mut ranges: Vec<_> = scheduler.queues.iter().map(bands_of).enumerate().collect();
-    ranges.sort_unstable_by_key(|&(_, (least, _))| least);
-    for pair in ranges.windows(2) {
-        let [(under, (_, most)), (over, (least, _))] = *pair else {
-            continue;
-        };
-        if most.checked_add(1).is_some_and(|next| next < least) {
-            let gap = format!("a gap between queues[{under}] and queues[{over}]");
-            return Err(at.bad("queues", gap, NO_GAP));
-        }
-    }
     // Where no cap is written, the cap is the sum of the queues' sizes:
     // a host keeps it in the cap's own kind of number.
     if scheduler.size.is_none() && scheduler.cap() > u32::from(u16::MAX) {
@@ -638,9 +643,9 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
     // The lowest band keeps a part of every load limit: the reserves
     // together stay under the whole of it. They are summed as the hold sums
     // them, the highest queue first, so the part it keeps is above zero.
-    let shares = scheduler.queues.iter();
+    let shares = queues.iter();
     let mut shares: Vec<_> = shares
-        .map(|queue| (bands_of(queue).0, queue.reserved_share))
+        .map(|queue| (bands_of(queues, queue).0, queue.reserved_share))
         .collect();
     shares.sort_unstable_by_key(|&(least, _)| core::cmp::Reverse(least));
     let reserved: f64 = shares.iter().map(|&(_, share)| share).sum();

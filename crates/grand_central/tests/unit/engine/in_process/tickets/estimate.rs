@@ -109,7 +109,7 @@ fn a_ticket_a_pushed_spec_holds_no_more_keeps_its_count_to_its_end() {
     let (tickets, _, id, now) = one_ticket();
     let after = Spec::default().with("nightly", MODEL, Pool::with_room(0));
     let applied = now + Duration::from_secs(2);
-    tickets.applied(&after, applied);
+    tickets.pushing().applied(&after, applied);
     assert_eq!(stands(&tickets, id), Some(Wait::Now));
     assert_eq!(kept(&tickets, id), Some(9));
     tickets.sweep(&after, applied + DISPATCH_TTL);

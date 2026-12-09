@@ -712,7 +712,7 @@ The scheduler's own keys:
 |---|---|---|
 | `retry_after_s` | The range of a refusal's retry hint, in seconds: `min` and `max`. | Required |
 | `size` | The most requests held over all queues. | The sum of the queues' sizes |
-| `queues` | The queues: 1 to 8, where main takes 1 to 4. | Required |
+| `queues` | The queues: 1 to 8. | Required |
 | `refusal` | The status and the headers of a queue's refusal: [The refusal](#the-refusal). | Status 429 |
 
 The keys of one queue:
@@ -1096,9 +1096,6 @@ The interfaces that a gateway or a plugin builds on stay.
 | Load limits and a scheduler | Each needs the other. | Load limits may stand with no scheduler. |
 | Shares of a load limit | Numbers from 0 to 1: `reopen`, 0.9 by default, and `headroom`. | Percents: `reopen_at_percent`, 100 by default, and `headroom_percent`. A written 90 keeps main's rest. |
 | The switch `mode` | A scheduler and a rate limit only count until `mode: enforce` is written. | The key goes: what is written is enforced. |
-| A queue's priority | A range of priorities, and no gap between two queues. | One value. The queue holds every number under it, down to the next queue. |
-| The most queues | 4. | 8. |
-| Inside a queue | The higher priority first, then the queue's order. | The priority number plays no part: the queue's order decides. |
 | Room for a higher queue | `reserved_share`, written on the queue that gains. | `limit_percent`, written on the queue that is limited. |
 | `starvation_threshold_ms` | Two jobs: it lets a queue's first request go ahead, and every order but `fifo` needs it. | One job, the first. Half of `timeout_ms` bounds the passing inside a queue. |
 | Eviction | A request can be evicted until its answer's first data frame. It is refused with 503, or its stream ends where the head has already left. | It is put back in its queue. `preemptible` says how far an eviction reaches. |

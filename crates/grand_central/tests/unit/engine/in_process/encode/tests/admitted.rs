@@ -115,7 +115,7 @@ fn applied(
         "rate_limits": [{ "by": "admission", "requests_per_minute": requests, "mode": "enforce" }],
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
     });
     let mut admission: Admission =

@@ -742,7 +742,7 @@ fn a_later_engine_goes_on_from_the_counts_of_a_name_that_stands() {
 }
 
 /// An admission's tickets as a scrape reads them. Each end is counted
-/// under the ticket's band, and its wait in the first bucket whose bound
+/// under the request's band, and its wait in the first bucket whose bound
 /// it does not pass: a wait at a bound is under it, and one past the last
 /// bound is behind them all. A band the range can hold is told at zero. A
 /// band it cannot hold is told once a ticket of it was counted, so the

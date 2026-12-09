@@ -7717,7 +7717,7 @@ mod tests {
                 "scheduler": {
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{
-                        "priority": { "min": 0, "max": 0 },
+                        "priority": 0,
                         "size": 8,
                         "timeout_ms": 60000,
                     }],

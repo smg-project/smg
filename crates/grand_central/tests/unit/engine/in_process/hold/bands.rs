@@ -25,9 +25,9 @@ fn a_band_reads_its_entrys_longest_wait_and_cap() {
     // Two workers of one send each: the load limit's ceiling is two.
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let queues = json!([
-        { "priority": { "max": -101 }, "size": 3, "timeout_ms": 1000 },
-        { "priority": { "min": -100, "max": -100 }, "size": 1, "timeout_ms": 250 },
-        { "priority": { "min": -99, "max": -1 }, "size": 3, "timeout_ms": 1000 },
+        { "priority": -101, "size": 3, "timeout_ms": 1000 },
+        { "priority": -100, "size": 1, "timeout_ms": 250 },
+        { "priority": -1, "size": 3, "timeout_ms": 1000 },
     ]);
     let document = queued(holding(stock("round_robin"), 1, load_limits, 3), queues);
     let engine = hosted(&document);
@@ -84,6 +84,139 @@ fn a_band_reads_its_entrys_longest_wait_and_cap() {
     drop(fitted);
 }
 
+/// A later document's store and its push to the file of tickets stand
+/// under one hold of the file's lock: no request files under the later
+/// document's queues ahead of the push that moves the standing tickets
+/// under them. Here a queue of one ticket holds a ticket, and the later
+/// document gives that queue another priority. A request of the queue
+/// that arrives behind the store, while the call that puts the document
+/// in force still runs, waits for the push. It finds the standing ticket
+/// in its queue then, and is shed at the queue's size.
+///
+/// The two requests that fill the load limit are sent: the later
+/// document's load limits count their sends, so the load limit stands
+/// full under it too, and the standing ticket waits through the push.
+#[test]
+fn a_request_behind_the_store_of_a_later_document_waits_for_its_push() {
+    // Two workers of one send each: the load limit's ceiling is two.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let of = |number: u64, own: i32| {
+        let queues = json!([
+            { "priority": -200, "size": 3, "timeout_ms": 1000 },
+            { "priority": own, "size": 1, "timeout_ms": 250 },
+        ]);
+        let document = holding(stock("round_robin"), number, load_limits.clone(), 3);
+        queued(document, queues)
+    };
+    let engine = hosted(&of(1, -1));
+    let members: &'static PublishedList = Box::leak(Box::new(PublishedList::new(pool(2))));
+    let place = move || {
+        let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let mut sent: Vec<_> = (0..2).map(|_| place().expect("room")).collect();
+    for placed in &mut sent {
+        placed.sent(Side::Single);
+    }
+    let standing = place().map(drop);
+    assert!(matches!(standing, Err(Unplaced::Held(_))), "{standing:?}");
+
+    let refused = asked_behind_the_store(engine, &of(2, -50), move || place().map(drop));
+    assert!(
+        matches!(
+            refused,
+            Err(Unplaced::Shed {
+                reason: ShedReason::FlowLimit,
+                emptied_by: ADMISSION,
+                ..
+            })
+        ),
+        "the queue holds its one ticket: {refused:?}"
+    );
+    assert_eq!(counted(engine, AdmissionResult::BandFull), 1);
+    drop(sent);
+}
+
+/// A request that arrives behind a later document's store passes no
+/// ticket that waits. That document's load limits book nothing at its
+/// store, so the request would fit there, and a request that fits a room
+/// which hears of no waiting ticket takes no lock. The engine tells the
+/// later document's rooms that tickets wait ahead of its store: the
+/// request goes the file's road and waits for the push, which gives the
+/// standing ticket its turn first. Here that turn takes the one place, and
+/// the request takes a ticket behind it.
+#[test]
+fn a_request_behind_the_store_of_a_later_document_passes_no_waiting_ticket() {
+    // One worker of one send: the load limit's ceiling is one.
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let of = |number: u64, own: i32| {
+        let queues = json!([{ "priority": own, "size": 3, "timeout_ms": 1000 }]);
+        let document = holding(stock("round_robin"), number, load_limits.clone(), 3);
+        queued(document, queues)
+    };
+    let engine = hosted(&of(1, -1));
+    let members: &'static PublishedList = Box::leak(Box::new(PublishedList::new(pool(1))));
+    let place = move |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    // Booked on the standing document's load limits and not sent: the
+    // later document's count nothing of it.
+    let first = place(None).expect("room");
+    let waits = place(None).map(drop);
+    let Err(Unplaced::Held(standing)) = waits else {
+        panic!("the load limit is full: {waits:?}");
+    };
+
+    let behind = asked_behind_the_store(engine, &of(2, -50), move || place(None).map(drop));
+    assert!(
+        matches!(behind, Err(Unplaced::Held(_))),
+        "the place went to the ticket that waited: {behind:?}"
+    );
+    let turned = place(Some(standing)).expect("its turn came at the push");
+    drop((first, turned));
+}
+
+/// Puts `later` in force on `engine`, and answers what `ask` answered: a
+/// request that a second thread places behind the document's store, while
+/// the call that puts the document in force still runs. The request must
+/// wait for that call's push at the file's lock, which that call holds.
+/// The thread says so where its request comes to the lock, and the step
+/// behind the store waits for that word: a request that is answered with
+/// no lock taken ends its thread with the word unsaid, and the case
+/// fails. The thread is joined behind the call.
+fn asked_behind_the_store(
+    engine: &'static InProcess,
+    later: &PolicySpec,
+    ask: impl FnOnce() -> Result<(), Unplaced> + Send + 'static,
+) -> Result<(), Unplaced> {
+    use std::{cell::Cell, rc::Rc, sync::mpsc, thread};
+
+    use crate::engine::in_process::{
+        document::tests::behind_the_store, tickets::tests::at_the_file,
+    };
+
+    let asked = Rc::new(Cell::new(None));
+    let asks = Rc::clone(&asked);
+    let (reaches, reached) = mpsc::channel();
+    behind_the_store(move || {
+        let asking = thread::spawn(move || {
+            at_the_file(move || reaches.send(()).expect("the case waits for the word"));
+            ask()
+        });
+        // The word's sender ends with the thread: no word then.
+        let at_the_lock = reached.recv_timeout(Duration::from_secs(30));
+        assert!(at_the_lock.is_ok(), "the request comes to the file's lock");
+        assert!(!asking.is_finished(), "the request waits for the push");
+        asks.set(Some(asking));
+    });
+    engine
+        .apply(validated(later))
+        .expect("a number above the standing");
+    let asking = asked.take().expect("the step ran behind the store");
+    asking.join().expect("the thread's call")
+}
+
 /// The count of a queue's own size is told where a scheduler's queues
 /// split its bands, a count of zero too, in each band they hold. A
 /// document whose one queue holds every band tells no row of it: the
@@ -111,9 +244,9 @@ fn the_count_of_an_entrys_own_cap_is_told_where_an_entry_is_listed() {
     let enforce = AdmissionMode::Enforce;
     assert!(told(enforce, None).is_empty(), "one queue, no row");
     let queues = json!([
-        { "priority": { "max": -101 }, "size": 3, "timeout_ms": 1000 },
-        { "priority": { "min": -100, "max": -100 }, "size": 1, "timeout_ms": 250 },
-        { "priority": { "min": -99, "max": -1 }, "size": 3, "timeout_ms": 1000 },
+        { "priority": -101, "size": 3, "timeout_ms": 1000 },
+        { "priority": -100, "size": 1, "timeout_ms": 250 },
+        { "priority": -1, "size": 3, "timeout_ms": 1000 },
     ]);
     let counting = told(AdmissionMode::CountOnly, Some(queues.clone()));
     assert!(counting.is_empty(), "no row under count-only: {counting:?}");
@@ -130,9 +263,9 @@ fn reserving(document: PolicySpec) -> PolicySpec {
     let scheduler = batch.scheduler.as_ref().expect("a scheduler");
     let (size, wait) = (scheduler.queues[0].size, scheduler.queues[0].timeout_ms);
     let queues = json!([
-        { "priority": { "max": -11 }, "size": size, "timeout_ms": wait },
+        { "priority": -11, "size": size, "timeout_ms": wait },
         {
-            "priority": { "min": -10, "max": -1 },
+            "priority": -1,
             "size": size,
             "timeout_ms": wait,
             "reserved_share": 0.5,
@@ -211,16 +344,16 @@ async fn a_starved_ticket_takes_the_room_a_reserve_keeps_from_its_band() {
     // read half a send. The band -100 ages at a tenth of a second.
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let queues = json!([
-        { "priority": { "max": -101 }, "size": 3, "timeout_ms": 1000 },
+        { "priority": -101, "size": 3, "timeout_ms": 1000 },
         {
-            "priority": { "min": -100, "max": -100 },
+            "priority": -100,
             "size": 3,
             "timeout_ms": 1000,
             "starvation_threshold_ms": 100,
         },
-        { "priority": { "min": -99, "max": -11 }, "size": 3, "timeout_ms": 1000 },
+        { "priority": -11, "size": 3, "timeout_ms": 1000 },
         {
-            "priority": { "min": -10, "max": -1 },
+            "priority": -1,
             "size": 3,
             "timeout_ms": 1000,
             "reserved_share": 0.75,

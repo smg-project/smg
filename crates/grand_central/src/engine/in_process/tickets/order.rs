@@ -21,7 +21,9 @@ use super::{smallest_first::BySize, tenant_fair::Rings, Asked, Room, Stands, Tic
 use crate::engine::framework::admission::Part;
 
 /// A waiting ticket's place in its model's order: its band, the higher
-/// first, then its number.
+/// first, then its number. The band is its queue's own priority, and not
+/// the number its request stated: the tickets of one queue stand by their
+/// numbers alone.
 pub(super) type Key = (Reverse<i32>, u64);
 
 /// The most tickets of one band that one pass reads: an order's reach.
@@ -69,8 +71,10 @@ impl Starved {
 /// A ticket joins at its filing ([`Self::join`]). It leaves at its turn,
 /// or where it leaves the file ([`Self::leave`], [`Self::leave_first`]).
 /// A pushed document and the file's close take out every ticket that
-/// waits no more ([`Self::keep_waiting`]). There is no other way in or
-/// out. Each one is handed the request or the ticket's record. All but
+/// waits no more ([`Self::keep_waiting`]). A pushed document that gives a
+/// ticket's request another queue takes the ticket out and puts it in
+/// again under that queue's band ([`Self::refiled`]). There is no other
+/// way in or out. Each one is handed the request or the ticket's record. All but
 /// [`Self::leave_first`] come through [`Self::joined`] or [`Self::left`]:
 /// an order that keeps data of its own beside the arrivals turns it in
 /// those two. Data that must stand in step with the arrivals turns in
@@ -147,10 +151,11 @@ impl Order {
     }
 
     /// Every way into the order comes here: the ticket of `key` joined,
-    /// and `asked` is the request that filed it.
+    /// and `asked` is the request that filed it. The key's band is its
+    /// queue's own priority, at or over the number the request states.
     #[inline(always)]
     fn joined(key: &Key, asked: &Asked<'_>) {
-        debug_assert_eq!(key.0, Reverse(asked.band), "another band's request");
+        debug_assert!(key.0 .0 >= asked.band, "a queue under its request");
     }
 
     /// Every way out of the order comes here: the ticket of `key` left,
@@ -323,7 +328,9 @@ impl Order {
     /// the tickets that wait still ([`Self::keep_lined`]), and rings that
     /// then hold none go: the order keeps rings again from its next
     /// ticket that joins a line. So does an order by size that holds
-    /// none.
+    /// none. Where the pushed document moved a ticket to another queue,
+    /// one that stands in a line or in none, each line is held to its
+    /// tickets' waits ([`Self::lined_by_wait`]).
     pub(super) fn keep_waiting(&mut self, tickets: &FxHashMap<u64, Ticket>) -> usize {
         let before = self.arrivals.len();
         let mut by_size = self.by_size.as_deref_mut();
@@ -340,8 +347,68 @@ impl Order {
         });
         self.by_size.take_if(|by_size| by_size.is_empty());
         self.keep_lined();
+        if self.tenants.as_deref_mut().is_some_and(Rings::met) {
+            self.lined_by_wait(tickets);
+        }
         self.tenants.take_if(|rings| rings.is_empty());
         before - self.arrivals.len()
+    }
+
+    /// A ticket that stands ahead of one of its band that waited longer
+    /// leaves its line, as a ticket that is filed so joins none
+    /// ([`Self::join_line`]): the ring's pass asks the band's earliest
+    /// ticket alone its age. Two queues that a pushed document joins in
+    /// one may bring such a ticket. A number that an older leader minted
+    /// stands ahead of this leader's own, and its wait runs from its
+    /// filing here: in its own queue it stood in a line where no ticket
+    /// stood behind it, and the other queue's tickets now do. One walk of
+    /// the arrivals, from each band's last ticket to its first, with the
+    /// earliest issue behind.
+    fn lined_by_wait(&mut self, tickets: &FxHashMap<u64, Ticket>) {
+        let Some(rings) = self.tenants.as_deref_mut() else {
+            return;
+        };
+        let mut behind: Option<(Reverse<i32>, Instant)> = None;
+        for key in self.arrivals.iter().rev() {
+            let Some(ticket) = tickets.get(&key.1) else {
+                continue;
+            };
+            let earliest = behind.filter(|(band, _)| *band == key.0).map(|(_, at)| at);
+            if earliest.is_some_and(|at| at < ticket.issued) {
+                rings.leave(key.0 .0, key.1);
+            }
+            let at = earliest.map_or(ticket.issued, |at| at.min(ticket.issued));
+            behind = Some((key.0, at));
+        }
+    }
+
+    /// The waiting ticket of `key`, whose record is `ticket`, stands under
+    /// `band` from here on: a later document gives its request's number
+    /// another queue ([`super::Tickets::applied`]). It keeps its number,
+    /// so it stands in that queue by its arrival. It leaves the order by
+    /// size, as a ticket that leaves the order does: the pushed document's
+    /// pass files the tickets by size again behind this
+    /// ([`Self::sized_again`]). A ticket that stands in its tenant's line
+    /// stands in that tenant's line of the queue it moves to, where its
+    /// number stands, and its tenant keeps its place among the ring's
+    /// turns ([`Rings::moved`]): the ring of that queue gives the next turn
+    /// to the tenant that was owed it. The same pass then takes out of its
+    /// line a ticket that stands ahead of one that waited longer
+    /// ([`Self::keep_waiting`]). One that stood in no line stands in none,
+    /// and goes by its arrival. A key that the order holds no more moves
+    /// nothing.
+    pub(super) fn refiled(&mut self, key: &Key, ticket: &Ticket, band: i32) {
+        if !self.arrivals.remove(key) {
+            return;
+        }
+        Self::left(key, Some(ticket));
+        if let Some(by_size) = self.by_size.as_deref_mut() {
+            by_size.taken_out(key.0, key.1, Some(ticket));
+        }
+        if let Some(rings) = self.tenants.as_deref_mut() {
+            rings.moved(key.0 .0, key.1, band);
+        }
+        self.arrivals.insert((Reverse(band), key.1));
     }
 
     /// The ticket of `key`, whose part is `part`, is filed by its size

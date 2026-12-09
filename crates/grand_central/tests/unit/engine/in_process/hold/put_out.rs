@@ -34,10 +34,9 @@ use crate::{
 pub(super) fn putting_out(document: PolicySpec) -> PolicySpec {
     let scheduler = document.admissions["batch"].scheduler.as_ref();
     let size = scheduler.expect("a scheduler").queues[0].size;
-    let right = json!({ "min": -10, "max": -1 });
     let queues = json!([
-        { "priority": right, "size": size, "timeout_ms": 1000, "can_preempt": true },
-        { "priority": { "max": -11 }, "size": size, "timeout_ms": 1000 },
+        { "priority": -1, "size": size, "timeout_ms": 1000, "can_preempt": true },
+        { "priority": -11, "size": size, "timeout_ms": 1000 },
     ]);
     queued(document, queues)
 }
@@ -211,8 +210,8 @@ fn a_pair_of_named_bands_is_told_at_zero() {
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let document = holding(stock("round_robin"), 1, load_limits, 4);
     let queues = json!([
-        { "priority": { "min": 0, "max": 0 }, "size": 4, "timeout_ms": 1000, "can_preempt": true },
-        { "priority": { "max": -1 }, "size": 4, "timeout_ms": 1000 },
+        { "priority": 0, "size": 4, "timeout_ms": 1000, "can_preempt": true },
+        { "priority": -1, "size": 4, "timeout_ms": 1000 },
     ]);
     let engine = hosted(&queued(document, queues));
     let in_force = engine.in_force();
@@ -1445,7 +1444,7 @@ fn a_report_the_upkeep_and_a_victims_end_at_once_all_end() {
 
 /// A room that no ticket takes at the end of the request put out is owed
 /// to its order, once: the upkeep's pass offers it again, over the load
-/// limit that still stands crossed. A larger request of a higher band
+/// limit that still stands crossed. A larger request of a higher queue
 /// stands first here, and the room that left does not hold its part. Each
 /// pass owes the room on until a second request ends: the pass behind that
 /// end gives the first ticket its turn, and the ticket behind it waits on.
@@ -1458,7 +1457,15 @@ async fn a_room_that_no_ticket_takes_at_the_end_is_owed_to_the_upkeep() {
         { "used": { "sent.tokens": 1 }, "capacity_per_worker": 50, "reopen": 0.25 },
     ]);
     let document = holding(stock("round_robin"), 1, load_limits, 4);
-    let engine = hosted(&putting_out(document));
+    // Three queues: the bands from -4 to -1, under them the bands from -10
+    // to -5, which may put a placed request of a lower band out, and every
+    // band under those.
+    let queues = json!([
+        { "priority": -1, "size": 4, "timeout_ms": 1000 },
+        { "priority": -5, "size": 4, "timeout_ms": 1000, "can_preempt": true },
+        { "priority": -11, "size": 4, "timeout_ms": 1000 },
+    ]);
+    let engine = hosted(&queued(document, queues));
     let members = PublishedList::new(pool(2));
     let ids = [7_u32; 60];
     // A request of `tokens` tokens: through the call that takes a host's
@@ -1499,8 +1506,8 @@ async fn a_room_that_no_ticket_takes_at_the_end_is_owed_to_the_upkeep() {
         put_out(&wait).is_some(),
         "the one listed request serves the arrival"
     );
-    // A larger request of a higher band stands first from here on. The
-    // list holds no request more, so it puts nobody out.
+    // A larger request of the queue over that one stands first from here
+    // on. Its queue states no right, so it puts nobody out.
     let large = held_back(place(-1, 60, None, false).0);
     assert_eq!(counted_out(engine), Some(1));
 

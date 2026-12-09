@@ -31,6 +31,7 @@ mod leader_terms;
 mod order;
 mod pass;
 mod put_out;
+mod queues;
 mod smallest_first;
 mod tenants;
 mod ticket_ends;
@@ -87,12 +88,37 @@ fn wake(tickets: &Tickets, admission: &str, model: &str, room: &dyn Room, now: I
     file.wake(admission, model, room, ages, lent, now);
 }
 
+thread_local! {
+    /// What a case runs where a request of this thread comes to the file's
+    /// lock, once: its word that the request stands there, while another
+    /// thread holds that lock.
+    static AT_THE_FILE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// Runs the case's step, where one is set, and takes it away.
+///
+/// [`Tickets::admit`] calls it under the test gate, ahead of the file's
+/// lock. A case learns by this call alone that a request went the file's
+/// road and stands at the lock: a request that waits there says nothing
+/// else until it is answered.
+pub(super) fn run_at_the_file() {
+    if let Some(step) = AT_THE_FILE.with(RefCell::take) {
+        step();
+    }
+}
+
+/// Runs `step` where the next request that this thread asks comes to the
+/// file's lock, once. A thread that ends with the step not run drops it.
+pub(in crate::engine::in_process) fn at_the_file(step: impl FnOnce() + 'static) {
+    AT_THE_FILE.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
 /// The rooms the cases made so far: the next one's number.
 static ROOMS: AtomicU64 = AtomicU64::new(0);
 
 /// A room a case writes: one load limit that counts requests, with `free` of
 /// them left, held for the bands from `floor` up to -1. It keeps the ends
-/// that were counted on it, in their order: each ticket's band, its end
+/// counted on it, in order, with each request's band, its ticket's end
 /// and its wait.
 #[derive(Debug)]
 struct Pool {
@@ -254,6 +280,11 @@ impl Room for Pool {
         self.terms
     }
 
+    /// The room's queues are its table's, which a case tells of no whole
+    /// list: each entry that a case states is one, of its range's last
+    /// band, and every other band is a plain queue of its own. So a case's
+    /// tickets of two bands that no entry names stand in two queues, the
+    /// higher band's first.
     fn entries(&self) -> &BandEntries {
         &self.entries
     }
@@ -286,7 +317,7 @@ fn ended(pool: &Pool) -> Vec<(i32, TicketEnd, Duration)> {
 }
 
 /// The ends a document counted under a name, for tickets it holds no
-/// more: each one's admission, its band, its end and its wait.
+/// more, each with its admission, its request's band, its end and its wait.
 type ByName = Vec<(String, i32, TicketEnd, Duration)>;
 
 /// A document a case writes: its rooms by admission and model, its
@@ -919,7 +950,7 @@ fn a_pushed_spec_keeps_a_ticket_by_its_admissions_name() {
             ..Pool::with_room(0)
         },
     );
-    tickets.applied(&after, now);
+    tickets.pushing().applied(&after, now);
     assert_eq!(stands(&tickets, kept), None, "its band is still held");
     assert_eq!(stands(&tickets, unheld), Some(Wait::Now));
     assert_eq!(stands(&tickets, left), Some(Wait::Now));
@@ -964,7 +995,7 @@ fn a_turns_booking_is_its_own_documents() {
     assert_eq!(before.pool().booked.get(), 2, "two turns, booked there");
 
     let after = Spec::of(0).later();
-    tickets.applied(&after, now);
+    tickets.pushing().applied(&after, now);
     let again = Asked {
         ticket: Some(taken),
         ..asked(-100, 1)
@@ -1161,7 +1192,7 @@ fn a_turned_ticket_is_not_held_again_under_another_admission() {
     let after = Spec::default()
         .later()
         .with(next, MODEL, Pool::with_room(0));
-    tickets.applied(&after, now);
+    tickets.pushing().applied(&after, now);
     assert_eq!(stands(&tickets, ticket), Some(Wait::Now));
     let again = Asked {
         admission: next,

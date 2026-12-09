@@ -77,7 +77,8 @@ pub(crate) const ENCODERS: u8 = 1 << LoadLimits::ENCODERS;
 /// nothing more gives none.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct BandTerms {
-    /// The entry's bands, both inclusive.
+    /// The entry's bands, both inclusive: every number under the queue's
+    /// own priority, down to the next queue, and that priority last.
     pub(crate) bands: (i32, i32),
     /// The longest a ticket of those bands waits, in milliseconds
     /// (the queue's `timeout_ms`).
@@ -88,8 +89,10 @@ pub(crate) struct BandTerms {
     pub(crate) starvation_threshold_ms: u32,
     /// The most tickets of those bands in one host (the queue's `size`).
     pub(crate) queue_size: u16,
-    /// The order in which the tickets of one of those bands take their
-    /// turns (the queue's `order`): `fifo` where the queue states none.
+    /// The order in which the queue's tickets take their turns (the
+    /// queue's `order`): `fifo` where the queue states none. The tickets
+    /// of all those bands stand in the one order: a request's number picks
+    /// its queue alone ([`BandEntries::queue_of`]).
     pub(crate) queue_order: QueueOrder,
     /// The share of every load limit that the bands under the entry leave
     /// free (`reserved_share`).
@@ -153,6 +156,18 @@ pub(crate) struct BandEntries {
     /// right ([`Self::files_apart`]): one byte, so the filing of a ticket
     /// reads no second word where neither stands.
     apart: bool,
+    /// How many queues the scheduler lists ([`Self::queue_of`]): those
+    /// that give an entry, and those that give none.
+    queues: u8,
+    /// Each of those queues' own priority, the highest first. A queue that
+    /// states none takes every band, and stands here at the highest band.
+    tops: [i32; Self::MOST],
+    /// Whether the table is one plain queue's ([`Self::plain`]): one byte,
+    /// so the filing of a ticket reads no second word of its queue there.
+    plain: bool,
+    /// Whether the table was told of a scheduler's whole list
+    /// ([`Self::over`]): its queues are then every queue there is.
+    told: bool,
 }
 
 impl Default for BandEntries {
@@ -164,7 +179,7 @@ impl Default for BandEntries {
 impl BandEntries {
     /// The most entries an admission's queues give: the shape's check holds
     /// a document to as many queues.
-    pub(crate) const MOST: usize = 4;
+    pub(crate) const MOST: usize = 8;
 
     /// The levels a band may stand at: one for each count of entries that
     /// reserve a share over it, from none to all of them.
@@ -207,9 +222,16 @@ impl BandEntries {
         rights: 0,
         banded: false,
         apart: false,
+        queues: 0,
+        tops: [i32::MAX; Self::MOST],
+        plain: false,
+        told: false,
     };
 
-    /// The entries of `listed`, in their order: the first four stand.
+    /// The entries of `listed`, in their order: the first eight stand. The
+    /// queues that give them are the table's queues, until it is told of
+    /// the scheduler's whole list ([`Self::over`]). Until then a band that
+    /// no entry names is a queue of its own ([`Self::queue_of`]).
     pub(crate) fn of(listed: impl IntoIterator<Item = BandTerms>) -> Self {
         let mut entries = Self::NONE;
         for (kept, entry) in entries.entries.iter_mut().zip(listed) {
@@ -268,7 +290,77 @@ impl BandEntries {
         }
         entries.banded = entries.reserving != 0;
         entries.apart = entries.chosen != 0;
-        entries
+        let own = table.map(|entry| entry.bands.1);
+        entries.topped(own.into_iter().take(usize::from(entries.listed)))
+    }
+
+    /// These entries under a scheduler whose queues' own priorities are
+    /// `tops`: every queue of it, one that gives no entry too. A queue that
+    /// states no priority is told as the highest band. The first eight
+    /// stand, the highest first. The table then knows the scheduler's whole
+    /// list: a number finds its queue among these priorities
+    /// ([`Self::queue_of`]).
+    pub(crate) fn over(self, tops: impl IntoIterator<Item = i32>) -> Self {
+        let mut told = self.topped(tops);
+        told.told = true;
+        told.plain = told.queues == 1 && told.listed == 0;
+        told
+    }
+
+    /// The table with `tops` for its queues' own priorities, the highest
+    /// first: the first eight stand. It says nothing of a whole list.
+    fn topped(mut self, tops: impl IntoIterator<Item = i32>) -> Self {
+        (self.queues, self.tops) = (0, [i32::MAX; Self::MOST]);
+        (self.plain, self.told) = (false, false);
+        for (kept, top) in self.tops.iter_mut().zip(tops) {
+            *kept = top;
+            self.queues += 1;
+        }
+        if let Some(stated) = self.tops.get_mut(..usize::from(self.queues)) {
+            stated.sort_unstable_by_key(|&top| core::cmp::Reverse(top));
+        }
+        self
+    }
+
+    /// The own priority of the queue that takes `band`: the lowest queue
+    /// whose priority stands at or over the band. A queue holds its own
+    /// priority and every number under it, down to the next queue. The
+    /// file of tickets keeps a ticket under this value: a request's number
+    /// picks its queue and plays no part behind that. A band over the
+    /// highest queue is held by none, and reads the highest band.
+    ///
+    /// A table that was told of no whole list ([`Self::over`]) knows the
+    /// queues of its entries and no other. There the band of an entry is
+    /// its queue's, by the entry's last band, and any other band is a
+    /// queue of its own.
+    // Out of line: the filing of a ticket asks it for a number that no
+    // entry names, and keeps none of this walk in its own body.
+    #[inline(never)]
+    pub(crate) fn queue_of(&self, band: i32) -> i32 {
+        if !self.told {
+            return self.of_band(band).map_or(band, |own| own.bands.1);
+        }
+        let tops = self.tops.iter().take(usize::from(self.queues));
+        let over = tops.take_while(|&&top| top >= band);
+        over.last().copied().unwrap_or(i32::MAX)
+    }
+
+    /// Whether the table is one plain queue's: it was told of a
+    /// scheduler's whole list ([`Self::over`]), that list is one queue,
+    /// and the queue gives no entry. A ticket of such a table reads no
+    /// entry and no list of queues: it is filed under the queue's own
+    /// priority ([`Self::only`]). The filing of a ticket reads this byte
+    /// where it read whether the table holds an entry, so a document of
+    /// one plain queue pays no test for the queues it does not list.
+    pub(crate) const fn plain(&self) -> bool {
+        self.plain
+    }
+
+    /// The own priority of the table's highest queue. Under a plain table
+    /// ([`Self::plain`]) that is its one queue: the band every ticket of
+    /// it is filed under.
+    pub(crate) const fn only(&self) -> i32 {
+        self.tops[0]
     }
 
     /// Whether an entry reserves a share of the load limits. Where none
@@ -403,6 +495,9 @@ impl BandEntries {
     /// at which one of them is starved, in milliseconds: the words of the
     /// entry that names the band. A band that no entry names is `fifo`,
     /// and reads no age.
+    // In line, as the entry's read is ([`Self::of_band`]): out of line a
+    // pass paid 11 instructions for each call, counted with Callgrind.
+    #[inline(always)]
     pub(crate) fn order_of(&self, band: i32) -> (QueueOrder, u32) {
         self.of_band(band).map_or((QueueOrder::Fifo, 0), |entry| {
             (entry.queue_order, entry.starvation_threshold_ms)
@@ -474,6 +569,10 @@ impl BandEntries {
     /// What the entry that names `band` says: `None` for a band that no
     /// entry names. No band stands in two entries, so the first that
     /// names it is the one.
+    // In line at each caller: over a table of eight entries it went out of
+    // line, where a read of one entry ran 18 instructions, counted with
+    // Callgrind.
+    #[inline(always)]
     pub(crate) fn of_band(&self, band: i32) -> Option<&BandTerms> {
         let mut listed = self.entries.iter().take(usize::from(self.listed));
         listed.find(|entry| entry.names(band))

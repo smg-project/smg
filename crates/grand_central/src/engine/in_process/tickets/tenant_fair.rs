@@ -96,6 +96,10 @@ pub(super) struct Rings {
     tenants: FxHashMap<u64, u64>,
     /// How many times a tenant joined a ring's back.
     joined: u64,
+    /// Whether a later document moved a ticket to another queue since the
+    /// order last asked ([`Self::met`]): one that stands in a line, or one
+    /// that stands in none.
+    met: bool,
 }
 
 impl Rings {
@@ -138,6 +142,12 @@ impl Rings {
             self.joined += 1;
             self.joined
         });
+        self.stand(band, place, id, tenant);
+    }
+
+    /// Ticket `id` of `tenant` stands in the line at `place` of the ring
+    /// of `band`: its tenant's line there, or a new one.
+    fn stand(&mut self, band: i32, place: u64, id: u64, tenant: u64) {
         match self.lines.entry((band, place)) {
             btree_map::Entry::Occupied(line) => line.into_mut().file(id),
             btree_map::Entry::Vacant(free) => {
@@ -171,6 +181,67 @@ impl Rings {
             line.remove();
             place.remove();
         }
+    }
+
+    /// Ticket `id` moves from the ring of `from` to the ring of `to`: a
+    /// later document gives its request's number another queue
+    /// ([`Order::refiled`]). It stands in its tenant's line there, where
+    /// its number stands. A tenant that held no ticket of that queue joins
+    /// its ring at the place it holds in the ring it leaves, and not at
+    /// the back: a place is the count at which its tenant last joined a
+    /// ring's back, and one count serves every ring. A tenant that stands
+    /// in both rings takes the lower of its two places ([`Self::lower`]).
+    /// So the tenants of a ring keep the order of their turns in the ring
+    /// they move to, and where two rings meet, the tenant that went
+    /// longest with no turn goes first, in whatever order the tickets
+    /// move. Its tenant keeps its place in the ring it leaves with a
+    /// ticket left there.
+    ///
+    /// A ticket that stands in no line moves into none: one lookup. The
+    /// order is told of its move all the same ([`Self::met`]): it may come
+    /// to stand behind a ticket that stands in a line and waited less.
+    pub(super) fn moved(&mut self, from: i32, id: u64, to: i32) {
+        self.met = true;
+        let Some(&tenant) = self.tenants.get(&id) else {
+            return;
+        };
+        let Some(&stood) = self.places.get(&(from, tenant)) else {
+            return;
+        };
+        self.leave(from, id);
+        self.tenants.insert(id, tenant);
+        let place = self.lower(to, tenant, stood);
+        self.stand(to, place, id, tenant);
+    }
+
+    /// The place of `tenant` in the ring of `band`, where a ticket of it
+    /// comes from a ring in which it held the place `stood`: that place,
+    /// or the one it holds in the ring already, whichever is lower. Its
+    /// line of the ring moves to the lower place with it. A place is one
+    /// tenant's in every ring, so no other tenant's line stands there.
+    fn lower(&mut self, band: i32, tenant: u64, stood: u64) -> u64 {
+        match self.places.entry((band, tenant)) {
+            hash_map::Entry::Vacant(free) => *free.insert(stood),
+            hash_map::Entry::Occupied(mut held) => {
+                let at = *held.get();
+                if at <= stood {
+                    return at;
+                }
+                held.insert(stood);
+                if let Some(line) = self.lines.remove(&(band, at)) {
+                    self.lines.insert((band, stood), line);
+                }
+                stood
+            }
+        }
+    }
+
+    /// Whether a later document moved a ticket to another queue since the
+    /// last call ([`Self::moved`]), one that stands in a line or in none:
+    /// the order then holds each ring's lines to its tickets' waits
+    /// ([`Order::keep_waiting`]).
+    pub(super) fn met(&mut self) -> bool {
+        std::mem::take(&mut self.met)
     }
 
     /// Sends the line at `place` of the ring of `band` to the ring's back:

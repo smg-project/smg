@@ -21,14 +21,20 @@ const BAND: i32 = -100;
 /// tickets. Its one entry names the cases' band, ages at half a second and
 /// says `best-fit`.
 fn packing() -> Spec {
-    packing_over(BAND)
+    packing_queues(&[(BAND, BAND)])
 }
 
 /// [`packing`] whose entry names every band from `lowest` to the cases'
-/// band: each of them goes by `best-fit`.
+/// band. Requests from all those bands share one `best-fit` queue.
 fn packing_over(lowest: i32) -> Spec {
-    let entry = BandTerms {
-        bands: (lowest, BAND),
+    packing_queues(&[(lowest, BAND)])
+}
+
+/// [`packing`] with an entry for each range of `ranges`: each is a queue
+/// of its own that ages at half a second and says `best-fit`.
+fn packing_queues(ranges: &[(i32, i32)]) -> Spec {
+    let entry = |&bands: &(i32, i32)| BandTerms {
+        bands,
         queue_timeout_ms: 10_000,
         starvation_threshold_ms: 500,
         queue_size: 64,
@@ -37,7 +43,7 @@ fn packing_over(lowest: i32) -> Spec {
     };
     let pool = Pool {
         by_tokens: Cell::new(true),
-        entries: BandEntries::of([entry]),
+        entries: BandEntries::of(ranges.iter().map(entry)),
         terms: Terms {
             queue_size: 64,
             ..TERMS
@@ -228,16 +234,18 @@ fn a_turn_reads_the_first_32_tickets_of_the_band_and_no_more() {
     assert_eq!(spec.pool().booked.get(), 16);
 }
 
-/// A fill ends at the band's last ticket. Here the band holds 32 tickets,
-/// so the first fill reads them all and reaches no further. The turn that
-/// booked frees a place, and the next fill finds a lower band's ticket
-/// behind the band's last one: it is not read in, though it would fill
-/// the room that is left. The band's own tickets take the turns.
+/// A fill ends at its queue's last ticket. Here the queue holds 32
+/// tickets, so the first fill reads them all and reaches no further. The
+/// turn that booked frees a place, and the next fill finds a lower queue's
+/// ticket behind the queue's last one: it is not read in, though it would
+/// fill the room that is left. The queue's own tickets take the turns.
 #[test]
-fn a_later_fill_ends_at_the_bands_last_ticket() {
-    let spec = packing_over(BAND - 100);
+fn a_later_fill_ends_at_the_queues_last_ticket() {
+    let spec = packing();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let all = filed(&tickets, &spec, now, [8; 32]);
+    // A band that no entry names stands in a queue of its own, under the
+    // cases' queue.
     let lower = Asked {
         part: Part {
             tokens: 16,
@@ -250,11 +258,46 @@ fn a_later_fill_ends_at_the_bands_last_ticket() {
     spec.pool().free.set(24);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     for id in &all[..3] {
-        assert_eq!(stands(&tickets, *id), Some(Wait::Now), "its band's turn");
+        assert_eq!(stands(&tickets, *id), Some(Wait::Now), "its queue's turn");
     }
     assert_eq!(stands(&tickets, all[3]), None, "the room is full");
-    assert_eq!(stands(&tickets, lower), None, "no pass of its band ran");
+    assert_eq!(
+        stands(&tickets, lower),
+        None,
+        "its queue's turn has not come"
+    );
     assert_eq!(spec.pool().booked.get(), 24);
+}
+
+/// One fill reads the tickets of its queue whatever bands their requests
+/// state: a request's number picks its queue and plays no part inside it.
+/// Here one queue holds bands -200 to -100. The first two requests state
+/// -100. The third states -200 and fills the room, so its ticket takes
+/// the turn while the first two wait.
+#[test]
+fn a_fill_reads_its_queues_tickets_of_every_band() {
+    let spec = packing_over(BAND - 100);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let [first, second] = filed(&tickets, &spec, now, [8, 8]);
+    let lowest = Asked {
+        part: Part {
+            tokens: 16,
+            uncached: 0,
+        },
+        ..asked(BAND - 100, 40)
+    };
+    let lowest = held(tickets.admit(&lowest, spec.pool(), &spec, now));
+
+    spec.pool().free.set(16);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(
+        stands(&tickets, lowest),
+        Some(Wait::Now),
+        "it fills the room"
+    );
+    assert_eq!(stands(&tickets, first), None, "the queue's earliest waits");
+    assert_eq!(stands(&tickets, second), None);
+    assert_eq!(spec.pool().booked.get(), 16);
 }
 
 /// Nobody passes a starved ticket. At its threshold the band's earliest
@@ -410,14 +453,14 @@ fn no_lower_band_goes_where_no_ticket_of_the_first_band_fits() {
     assert_eq!(stands(&tickets, lower), None, "and nobody passes its band");
 }
 
-/// A lower band takes its turns by its own order behind the turns of the
-/// band over it. Here the upper band's one ticket loses the booking of its
-/// pass, and takes its turn by arrival behind that pass. The lower band's
-/// pass then gives the turn to the ticket that fills the room. Its two
-/// earlier tickets wait: by arrival they would have gone ahead of it.
+/// A lower queue takes its turns by its own order behind the turns of the
+/// queue over it. Here the upper queue's one ticket loses the booking of
+/// its pass, and takes its turn by arrival behind that pass. The lower
+/// queue's pass then gives the turn to the ticket that fills the room. Its
+/// two earlier tickets wait: by arrival they would have gone ahead of it.
 #[test]
-fn behind_a_turn_by_arrival_the_next_band_goes_by_its_own_order() {
-    let spec = packing_over(BAND - 100);
+fn behind_a_turn_by_arrival_the_next_queue_goes_by_its_own_order() {
+    let spec = packing_queues(&[(BAND, BAND), (BAND - 100, BAND - 100)]);
     let (tickets, now) = (Tickets::default(), Instant::now());
     let [upper] = filed(&tickets, &spec, now, [64]);
     let mut seed = 8;

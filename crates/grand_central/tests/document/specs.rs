@@ -27,10 +27,11 @@ const DIGESTS: &[(&str, &str)] = &[
         "sha256:88d55c45bbc072a2103dbb0c56b6aa5971caa125015fbe1b582afd5b1442d5e7",
     ),
     // One model's pair binding and its single binding, beside two
-    // admissions that no binding names: both are off.
+    // admissions that no binding names: both are off. Each one's queue
+    // states one priority value.
     (
         "pair-and-single-admissions.yaml",
-        "sha256:4da71c0cdfd827004e9a451ffac332d72b318f8999a24f0cd6bae0810f1006a8",
+        "sha256:f020c55e0d66fac5da48701b7fc93789fed6cc28a79fb30f1ef05b293581f652",
     ),
 ];
 
