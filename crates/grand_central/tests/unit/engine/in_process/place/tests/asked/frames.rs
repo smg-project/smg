@@ -729,7 +729,7 @@ fn each_frame_states_its_own_bindings_key<K: PartialEq + fmt::Debug>(keys: &[[Op
 }
 
 /// Each of a pair's two frames states the key of the binding that takes
-/// its request, under a document whose pair bindings state a sessions rule
+/// its request, under a document whose pair bindings name a sessions rule
 /// each beside a match by a prompt's size. A long prompt's key is the
 /// value of `x-talk`, and a short prompt's the value of `x-chat`. The
 /// pair's first frame states the key of its own binding's header, and the
@@ -792,7 +792,7 @@ async fn a_pairs_two_frames_state_the_key_of_the_binding_that_takes_each_request
 }
 
 /// Each of an encode request's two frames states the key of the binding
-/// that takes its request too, under `epd` bindings that state a sessions
+/// that takes its request too, under `epd` bindings that name a sessions
 /// rule each beside a match by a prompt's size. The request's first frame
 /// states the key of its own binding's header, and the controller's
 /// placement names that key. The frame of its decode call states the key

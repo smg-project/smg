@@ -21,8 +21,8 @@ use crate::engine::sticky_sessions::SessionTable;
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
-        AdmissionRateLimit, BindingSpec, DecodePick, Digest, HashDepth, HashDepths, Needs,
-        OverloadSwitch, Pairing, PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
+        AdmissionRateLimit, DecodePick, Digest, HashDepth, HashDepths, Needs, OverloadSwitch,
+        Pairing, PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
     },
     engine::{
         framework::Engine,

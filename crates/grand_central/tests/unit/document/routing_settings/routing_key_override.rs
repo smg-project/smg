@@ -648,7 +648,6 @@ fn a_mixed_pairs_view_lists_no_client_header_where_no_single_rule_stands_behind_
     ] {
         let document = settings.policy_document().expect("the pair's document");
         assert_eq!(document.bindings.len(), bindings);
-        let paired = &document.bindings[0];
         let rule = document.rule(0).expect("the pair's rule");
         assert_eq!(rule.sides, Some(vec!["decode".to_owned()]));
         let rules = document.bindings.iter().filter(|b| b.sessions.is_some());

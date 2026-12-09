@@ -5,7 +5,7 @@
 //! `default` another.
 //!
 //! The cases of the module `under_controller` state a typed request's
-//! headers to a served controller. Under a spec whose two bindings state a
+//! headers to a served controller. Under a spec whose two bindings name a
 //! sessions rule each, the controller places a chat by the key of the binding
 //! that takes it. Under a spec that binds the bands over `default` alone,
 //! it places a chat in such a band, and a chat of another band is bound to
@@ -428,7 +428,7 @@ mod under_controller {
         })
     }
 
-    /// Under a controller whose spec states a sessions rule on each of two
+    /// Under a controller whose spec names a sessions rule on each of two
     /// `single` bindings, beside a match on a header of the request, the
     /// controller places a chat of the regular route by the key of the
     /// chat's own binding. The gateway's ask states that key, read under

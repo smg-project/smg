@@ -396,10 +396,7 @@ fn a_request_that_states_a_key_is_its_rules_with_its_key_derived_once() {
 fn a_request_of_a_binding_with_no_rule_pays_no_read_of_a_header() {
     let plain = PolicySpec::preset("round_robin").expect("a built-in preset");
     let mut document = ruled_ahead(plain);
-    let rule = document.bindings[0]
-        .sessions
-        .as_mut()
-        .expect("the stock rule");
+    let rule = document.rule_mut(0).expect("the stock rule");
     rule.sticky_header.clear();
     let source = KeySourceSpec {
         header: Some(MANUAL_SESSION_HEADER.to_owned()),

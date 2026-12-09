@@ -14,7 +14,7 @@
 //! controller decodes a request by its own binding's profile, or by the
 //! profile the request names.
 //!
-//! Under a spec whose bindings state a sessions rule each, beside a match on
+//! Under a spec whose bindings name a sessions rule each, beside a match on
 //! the request, the controller places a request by the key of its own
 //! binding, which the gateway's ask states: the decode of an encode request
 //! and of a pair of the pair mode, and a single request's worker.
@@ -1032,7 +1032,7 @@ async fn a_controller_decodes_an_encode_request_by_its_bindings_profile_or_the_o
     served.stopped().await;
 }
 
-/// A spec whose two bindings of `plan` state a sessions rule each, told
+/// A spec whose two bindings of `plan` name a sessions rule each, told
 /// apart by the prompt's size. A prompt of 1024 token ids or more is keyed
 /// by the header `x-talk`, and every other request by `x-chat`. Each
 /// binding places by `ring`, which reads the hash ring by the request's
@@ -1054,9 +1054,8 @@ fn keyed_by_size(plan: &str) -> PolicySpec {
     let binding = |size: &str, rule: &str| {
         format!(r#"{{"match":{{"model":"*"{size}}},{sides},"sessions":"{rule}"}}"#)
     };
-    let rule = |header: &str| {
-        format!(r#"{{"sticky_header":"{header}","inflight_cap":65535{pinned}}}"#)
-    };
+    let rule =
+        |header: &str| format!(r#"{{"sticky_header":"{header}","inflight_cap":65535{pinned}}}"#);
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"headers":["x-talk","x-chat"]}},
@@ -1084,7 +1083,7 @@ fn stating(kept: &'static str, varied: &'static str, n: usize) -> HeaderMap {
     stated
 }
 
-/// Under a controller whose spec states a sessions rule on each of two `epd`
+/// Under a controller whose spec names a sessions rule on each of two `epd`
 /// bindings, beside a match on the prompt's size, the controller decodes
 /// an encode request by the key of the request's own binding. The
 /// gateway's ask states that key, read under the binding's own header: the
@@ -1188,7 +1187,7 @@ async fn the_controller_places_keyed(
     })
 }
 
-/// Under a controller whose spec states a sessions rule on each of two
+/// Under a controller whose spec names a sessions rule on each of two
 /// bindings, beside a match on the prompt's size, the controller places a
 /// request by the key of the request's own binding, in a stage of `mode`:
 /// a pair's decode in the pair mode, and a single request's worker. The

@@ -1,5 +1,5 @@
 //! The cases of the binding a pair's request takes on the pair route, in a
-//! gateway alone. Under a supplied document whose bindings state a sessions
+//! gateway alone. Under a supplied document whose bindings name a sessions
 //! rule each, beside a match on the request, a pair is decoded by the key of
 //! its own binding. Under a spec whose two bindings the estimate of a
 //! prompt's uncached tokens tells apart, a generate request of token ids,
@@ -103,7 +103,7 @@ async fn decode_under(router: &PDRouter, stated: &HeaderMap) -> String {
     decode.url().to_owned()
 }
 
-/// Under a supplied spec whose two `pd-pair` bindings state a sessions rule
+/// Under a supplied spec whose two `pd-pair` bindings name a sessions rule
 /// each, beside a match on a header of the request, the engine decodes a
 /// pair of the pair route by the key of the pair's own binding. The
 /// gateway's own start takes the spec. Every pair carries a value under

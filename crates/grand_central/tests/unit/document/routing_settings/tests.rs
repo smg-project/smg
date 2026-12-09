@@ -339,7 +339,6 @@ fn the_sides_of_a_spec_share_one_list_of_key_sources() {
     ] {
         let document = pair(prefill, decode).policy_document();
         let document = document.expect("a document of the two sides");
-        let binding = &document.bindings[0];
         let rule = document.rule(0).expect("the manual policy's rule");
         assert_eq!(rule.sides, Some(vec![side.to_string()]), "{side}");
         assert!(rule.sticky_header.is_empty() && rule.headers.is_empty());
