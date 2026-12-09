@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     io::{Read, Write},
     thread,
 };
@@ -24,7 +23,16 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
             })
             .collect(),
         programs: Vec::new(),
+        _ports: Ports(Vec::new()),
     }
+}
+
+/// Whether this process has handed the port to a bed that still stands.
+fn handed(port: u16) -> bool {
+    HANDED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&port)
 }
 
 /// Gives the bed's worker `name` an admin API at `admin`, which calls the
@@ -83,10 +91,21 @@ fn worker_list() -> Value {
 }
 
 #[test]
-fn the_healthy_workers_of_the_gateways_list_are_counted() {
-    assert_eq!(healthy_workers(&worker_list().to_string()), 1);
-    assert_eq!(healthy_workers("{}"), 0);
-    assert_eq!(healthy_workers("not JSON"), 0);
+fn a_gateways_list_is_ready_when_it_names_every_worker_of_the_bed_as_healthy() {
+    let list = worker_list().to_string();
+    let urls =
+        |urls: &[&str]| -> Vec<String> { urls.iter().map(|url| (*url).to_string()).collect() };
+    assert!(all_healthy(&list, &urls(&["http://127.0.0.1:7001"])));
+    // A worker the list names as not healthy.
+    assert!(!all_healthy(
+        &list,
+        &urls(&["http://127.0.0.1:7001", "http://127.0.0.1:7002"])
+    ));
+    // A worker the list does not name: the list of another bed's gateway,
+    // which answers on a port this bed's gateway could not bind.
+    assert!(!all_healthy(&list, &urls(&["http://127.0.0.1:7003"])));
+    assert!(!all_healthy("{}", &urls(&["http://127.0.0.1:7001"])));
+    assert!(!all_healthy("not JSON", &urls(&["http://127.0.0.1:7001"])));
 }
 
 #[test]
@@ -120,9 +139,31 @@ fn a_routed_address_names_its_worker() {
 #[test]
 fn free_ports_are_each_a_different_one() {
     let ports = free_ports(8).unwrap();
-    let different: BTreeSet<u16> = ports.iter().copied().collect();
+    let different: BTreeSet<u16> = ports.0.iter().copied().collect();
     assert_eq!(different.len(), 8);
-    assert!(ports.iter().all(|port| *port != 0));
+    assert!(ports.0.iter().all(|port| *port != 0));
+}
+
+#[test]
+fn a_port_handed_to_a_bed_is_handed_to_no_other_until_that_bed_is_gone() {
+    // The first bed's ports are bound by nothing here, as before its
+    // programs bind them: the second bed still gets none of them.
+    let first = free_ports(8).unwrap();
+    let second = free_ports(8).unwrap();
+    assert!(first.0.iter().all(|port| !second.0.contains(port)));
+    let numbers = first.0.clone();
+    assert!(numbers.iter().all(|port| handed(*port)));
+
+    // The ports go back with the bed. They are bound here meanwhile, as a
+    // bed's programs bind them, so that no other case is offered one.
+    let bound: Vec<TcpListener> = numbers
+        .iter()
+        .map(|port| TcpListener::bind((HOST, *port)).unwrap())
+        .collect();
+    drop(first);
+    assert!(numbers.iter().all(|port| !handed(*port)));
+    assert!(second.0.iter().all(|port| handed(*port)));
+    drop(bound);
 }
 
 #[tokio::test]
@@ -152,6 +193,35 @@ async fn a_program_that_ended_is_named_with_the_end_of_its_log() {
     bed.all_alive().unwrap();
     assert!(dir.path().join("worker-a.log").is_file());
     bed.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_writes_through_no_link_that_its_run_folder_holds() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let (dir, kept) = (root.path().join("run"), root.path().join("kept.txt"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&kept, "kept").unwrap();
+    // An earlier run folder whose log is a link to a file outside it.
+    let log = dir.join("gateway.log");
+    symlink(&kept, &log).unwrap();
+    let mut bed = bed_of(&[]);
+    bed.spawn("gateway".to_string(), Command::new("true"), &dir)
+        .unwrap();
+    bed.programs[0].child.wait().await.unwrap();
+    // The log is a file of the run's own, and the linked file is whole.
+    assert!(log.is_file() && !log.is_symlink());
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
+
+    // Making way removes a link and not what it leads to, and takes a path
+    // where nothing stands.
+    symlink(&kept, dir.join("spec.yaml")).unwrap();
+    make_way(&dir.join("spec.yaml")).unwrap();
+    assert!(!dir.join("spec.yaml").exists());
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
+    make_way(&dir.join("spec.yaml")).unwrap();
 }
 
 #[tokio::test]

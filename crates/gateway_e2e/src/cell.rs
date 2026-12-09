@@ -341,6 +341,10 @@ impl TryFrom<BoundFile> for Bound {
                 min: None,
                 max: None,
             }) => Err("a count with neither `min` nor `max` holds of every number".to_string()),
+            BoundFile::Between(MinMax {
+                min: Some(0),
+                max: None,
+            }) => Err("a count of `min: 0` and no `max` holds of every number".to_string()),
             BoundFile::Between(MinMax { min, max }) => Ok(Self { min, max }),
         }
     }

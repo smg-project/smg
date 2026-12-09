@@ -3,8 +3,7 @@
 
 use std::{
     fs,
-    io::ErrorKind,
-    path::{self, Path, PathBuf},
+    path::{self, Component, Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -14,7 +13,7 @@ use reqwest::Client;
 use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 
 use crate::{
-    bed::{Bed, Programs},
+    bed::{self, Bed, Programs},
     cell::Loaded,
     expect, http,
     script::{self, Seen},
@@ -88,26 +87,28 @@ pub fn apart(out: &Path, cells: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `path` made absolute, with the links of the part that exists followed.
-/// A run folder need not exist yet: the part that does not stays as written.
+/// `path` made absolute, part by part: the links of every part that stands
+/// are followed, and a part that does not stand yet is taken as written,
+/// with a `..` behind it leading back out of it. So the folder a run would
+/// write to is the folder this names, whether it stands yet or not.
 fn whole(path: &Path) -> Result<PathBuf> {
     let absolute = path::absolute(path).with_context(|| format!("reading {}", path.display()))?;
-    let mut missing = Vec::new();
-    let mut existing = absolute.as_path();
-    loop {
-        if let Ok(real) = existing.canonicalize() {
-            let whole = missing
-                .iter()
-                .rev()
-                .fold(real, |whole, part| whole.join(part));
-            return Ok(whole);
+    let mut whole = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::CurDir => continue,
+            // The parent of a folder that does not stand is the path that
+            // led to it. A folder that stands names its parent itself.
+            Component::ParentDir if !whole.exists() => {
+                whole.pop();
+            }
+            _ => whole.push(part),
         }
-        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
-            return Ok(absolute.clone());
-        };
-        missing.push(name);
-        existing = parent;
+        if let Ok(real) = whole.canonicalize() {
+            whole = real;
+        }
     }
+    Ok(whole)
 }
 
 /// Runs the cells, `settings.jobs` at once. The outcomes stand in the
@@ -165,7 +166,9 @@ async fn findings(
     dir: &Path,
     client: &Client,
 ) -> Result<Vec<String>> {
-    forget_seen(dir)?;
+    // What an earlier run of the cell saw goes first, so that a run that
+    // ends before its checks does not leave the older file as its own.
+    bed::make_way(&dir.join(SEEN_FILE))?;
     let mut bed = Bed::start(cell, &settings.programs, dir, client).await?;
     let seen = script::run(&cell.cell, &mut bed, client).await;
     let findings = seen.and_then(|seen| {
@@ -175,18 +178,6 @@ async fn findings(
     });
     bed.stop().await;
     findings
-}
-
-/// Removes what an earlier run of the cell saw, so that a run that ends
-/// before its checks does not leave the older file standing as its own.
-fn forget_seen(dir: &Path) -> Result<()> {
-    let file = dir.join(SEEN_FILE);
-    match fs::remove_file(&file) {
-        Err(error) if error.kind() != ErrorKind::NotFound => {
-            Err(error).with_context(|| format!("removing {}", file.display()))
-        }
-        _ => Ok(()),
-    }
 }
 
 /// Writes what the run saw into the cell's run folder, for a reader of a

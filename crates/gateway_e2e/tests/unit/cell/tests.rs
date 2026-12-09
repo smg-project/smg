@@ -326,6 +326,11 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "a count with neither `min` nor `max` holds of every number",
         ),
         (
+            "- received: { idle: 20 }",
+            "- received: { idle: { min: 0 } }",
+            "a count of `min: 0` and no `max` holds of every number",
+        ),
+        (
             "took_ms: { max: 500 }",
             "took_ms: {}",
             "a count with neither `min` nor `max` holds of every number",

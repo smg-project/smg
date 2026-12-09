@@ -120,7 +120,7 @@ Each step is a map of one key: `send`, `wait` or `until`.
 | Word | What it is | Unwritten |
 |---|---|---|
 | `as` | The name the expected answers call these requests by. | Required |
-| `to` | A worker's name: the requests go to that worker itself, past the gateway. The script goes on once the worker has counted them. | The gateway |
+| `to` | A worker's name: the requests go to that worker itself, past the gateway. Open ones are waited for until the worker has counted them. | The gateway |
 | `count` | How many requests. | `1` |
 | `at_once` | `true`: the requests leave together. | Each leaves when the one before it was answered. |
 | `open` | `true`: the requests stay open, the script goes on at once, and no answer is read. | The script waits for every answer. |
@@ -164,8 +164,8 @@ The worker of an answer is the one the gateway names in the answer's `x-smg-rout
 A request that got no answer at all fails the entry, whatever the entry holds.
 
 **`received`** holds each worker's own count of the requests the gateway sent it: `received: { idle: 20, busy: 0 }`.
-The requests that the script sent to a worker itself are left out of the count.
-A worker counts generation requests alone, so a send `to` a worker on another route fails its step.
+The requests that the script sent to a worker itself are left out of the count, as far as the worker counted them.
+A worker counts generation requests alone, so an open send `to` a worker on another route fails its step.
 
 **`metric`** holds one series of the gateway's metrics page, read when the script has ended.
 

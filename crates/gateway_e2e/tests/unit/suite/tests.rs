@@ -66,6 +66,7 @@ fn a_run_folder_that_meets_the_cells_folder_is_refused() {
     // Apart: a folder beside the cells folder, whether it stands yet or not.
     apart(&root.path().join("out"), &cells).unwrap();
     apart(&root.path().join("not/yet/there"), &cells).unwrap();
+    apart(&root.path().join("not-there/../out"), &cells).unwrap();
 
     // The cells folder itself, by two spellings: a cell's run folder would
     // be the cell's own, and its spec would be copied onto itself. A folder
@@ -74,6 +75,10 @@ fn a_run_folder_that_meets_the_cells_folder_is_refused() {
     for out in [
         cells.clone(),
         cells.join("plans/.."),
+        // A path through a folder that does not stand yet, back into the
+        // cells folder: the run would make that folder on its way.
+        root.path().join("not-there/../cells"),
+        root.path().join("not-there/deeper/../../cells/plans"),
         cells.join("plans"),
         cells.join("not/yet/there"),
         root.path().to_path_buf(),

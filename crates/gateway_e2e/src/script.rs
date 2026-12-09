@@ -138,10 +138,23 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                 }
                 if let (Some(worker), Some(before)) = (&send.to, counted) {
                     let sent = u64::from(send.count);
-                    until_counted(bed, client, worker, before + sent, sent)
-                        .await
-                        .with_context(at)?;
-                    *own.entry(worker.as_str()).or_default() += sent;
+                    let of_this_step = if send.open {
+                        // The requests are on their way: each is counted
+                        // when it arrives.
+                        until_counted(bed, client, worker, before + sent, sent)
+                            .await
+                            .with_context(at)?;
+                        sent
+                    } else {
+                        // Every answer is in, so the worker has counted
+                        // what it counts of these requests. One it refused
+                        // ahead of its generation route, as a body over its
+                        // size limit, is none of them: its answer is still
+                        // read against the cell.
+                        let now = bed.received(client, bed.worker(worker)?).await?;
+                        counted_of(sent, before, now)
+                    };
+                    *own.entry(worker.as_str()).or_default() += of_this_step;
                 }
             }
             Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
@@ -160,18 +173,18 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
     Ok(seen)
 }
 
-/// Sends a request that stays open. Its answer is read to the end and
-/// dropped, so that a streamed answer is not cut at its first bytes; the
-/// request ends with the cell at the latest.
+/// Sends a request that stays open. Its answer is read to the end, so that
+/// a streamed answer is not cut at its first bytes, and each part is let go
+/// before the next is read. The request ends with the cell at the latest.
 async fn held_open(request: RequestBuilder) {
-    if let Ok(response) = request.send().await {
-        drop(response.bytes().await);
+    if let Ok(mut response) = request.send().await {
+        while let Ok(Some(_)) = response.chunk().await {}
     }
 }
 
-/// Waits until a worker's own count holds the requests a step sent to it
-/// itself. The script takes these requests off the worker's count at its
-/// end, so each must stand in it first: a worker counts a generation
+/// Waits until a worker's own count holds the open requests a step sent to
+/// it itself. The script takes these requests off the worker's count at
+/// its end, so each must stand in it first: a worker counts a generation
 /// request when it arrives, and a request on another route never.
 async fn until_counted(
     bed: &mut Bed,
@@ -196,6 +209,14 @@ async fn until_counted(
             COUNT_TIMEOUT.as_secs()
         ),
     }
+}
+
+/// How many of the `sent` requests of a step, all answered, a worker
+/// counted: the rise of its count across the step, and never more than the
+/// step sent. A request of the gateway that reached the worker meanwhile
+/// stays the gateway's.
+fn counted_of(sent: u64, before: u64, now: u64) -> u64 {
+    now.saturating_sub(before).min(sent)
 }
 
 /// The gateway's share of the requests a worker counted: all of them less

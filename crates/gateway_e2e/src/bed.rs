@@ -8,10 +8,13 @@
 //! the bed is stopped or dropped.
 
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
+    io::ErrorKind,
     net::TcpListener,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -55,6 +58,25 @@ const PROXIES: [&str; 6] = [
     "HTTPS_PROXY",
     "ALL_PROXY",
 ];
+
+/// The ports this process has handed to its beds and not taken back. A port
+/// is free when it is picked, and the program it is for binds it a moment
+/// later. Until then the system may offer the same port again, and a bed
+/// that took it would answer in the first one's place.
+static HANDED: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+
+/// The ports handed to one bed. They go back when the bed is gone.
+#[derive(Debug)]
+struct Ports(Vec<u16>);
+
+impl Drop for Ports {
+    fn drop(&mut self) {
+        let mut handed = HANDED.lock().unwrap_or_else(PoisonError::into_inner);
+        for port in &self.0 {
+            handed.remove(port);
+        }
+    }
+}
 
 /// The programs a cell runs.
 #[derive(Debug, Clone)]
@@ -103,6 +125,9 @@ pub struct Bed {
     /// The workers, in the cell's order.
     pub workers: Vec<Worker>,
     programs: Vec<Program>,
+    /// The bed's ports. Nothing reads them: they are held here so that they
+    /// go back when the bed is gone.
+    _ports: Ports,
 }
 
 impl Bed {
@@ -116,7 +141,9 @@ impl Bed {
         client: &Client,
     ) -> Result<Self> {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        fs::copy(cell.spec(), dir.join(SPEC_FILE))
+        let spec = dir.join(SPEC_FILE);
+        make_way(&spec)?;
+        fs::copy(cell.spec(), &spec)
             .with_context(|| format!("copying the spec of {}", cell.name))?;
         let mut tries = 1;
         loop {
@@ -137,14 +164,16 @@ impl Bed {
         dir: &Path,
         client: &Client,
     ) -> Result<Self> {
-        let mut ports = free_ports(2 * cell.workers.len() + 2)?.into_iter();
-        let mut port = || ports.next().ok_or_else(|| anyhow!("too few free ports"));
+        let ports = free_ports(2 * cell.workers.len() + 2)?;
+        let mut numbers = ports.0.clone().into_iter();
+        let mut port = || numbers.next().ok_or_else(|| anyhow!("too few free ports"));
         let (gateway_port, metrics_port) = (port()?, port()?);
         let mut bed = Self {
             gateway: format!("http://{HOST}:{gateway_port}"),
             metrics: format!("http://{HOST}:{metrics_port}/metrics"),
             workers: Vec::new(),
             programs: Vec::new(),
+            _ports: ports,
         };
         for worker in &cell.workers {
             let (worker_port, admin_port) = (port()?, port()?);
@@ -188,17 +217,29 @@ impl Bed {
             .args(bed.workers.iter().map(|worker| worker.url.as_str()))
             .args(&cell.gateway.args);
         bed.spawn("gateway".to_string(), command, dir)?;
-        let expected = bed.workers.len();
+        // The list is this bed's own gateway's when it names this bed's
+        // workers: another process on the gateway's port would name others.
+        let urls: Vec<String> = bed
+            .workers
+            .iter()
+            .map(|worker| worker.url.clone())
+            .collect();
         let workers = format!("{}/workers", bed.gateway);
-        bed.until_ready(client, &workers, |list| healthy_workers(list) == expected)
+        bed.until_ready(client, &workers, |list| all_healthy(list, &urls))
             .await?;
+        // An answer can come from another process that holds a port of this
+        // bed: the bed is up only with every program of its own alive on
+        // the ports it was given.
+        bed.all_alive()?;
+        bed.on_their_ports()?;
         Ok(bed)
     }
 
     /// Starts one program with its output in `<name>.log` of the run folder.
     fn spawn(&mut self, name: String, mut command: Command, dir: &Path) -> Result<()> {
         let log = dir.join(format!("{name}.log"));
-        let out = File::create(&log).with_context(|| format!("creating {}", log.display()))?;
+        make_way(&log)?;
+        let out = File::create_new(&log).with_context(|| format!("creating {}", log.display()))?;
         let err = out.try_clone()?;
         for proxy in PROXIES {
             command.env_remove(proxy);
@@ -233,13 +274,7 @@ impl Bed {
             self.all_alive()?;
             // A program can live on without a port it could not bind. The
             // bed is then started again at once, as for one that ended.
-            if let Some(program) = self.programs.iter().find(|program| program.port_taken()) {
-                bail!(
-                    "{} found a port taken ({PORT_TAKEN})\n{}",
-                    program.name,
-                    program.tail()
-                );
-            }
+            self.on_their_ports()?;
             if Instant::now() >= deadline {
                 let logs: Vec<String> = self.programs.iter().map(Program::tail).collect();
                 bail!(
@@ -249,6 +284,18 @@ impl Bed {
                 );
             }
             sleep(POLL).await;
+        }
+    }
+
+    /// Fails where a program's log says that a port it was given was taken.
+    fn on_their_ports(&self) -> Result<()> {
+        match self.programs.iter().find(|program| program.port_taken()) {
+            Some(program) => bail!(
+                "{} found a port taken ({PORT_TAKEN})\n{}",
+                program.name,
+                program.tail()
+            ),
+            None => Ok(()),
         }
     }
 
@@ -335,16 +382,35 @@ impl Program {
     }
 }
 
-/// `count` loopback ports that are free now, each a different one: every
-/// port is bound while the others are picked.
-fn free_ports(count: usize) -> Result<Vec<u16>> {
-    let listeners = (0..count)
-        .map(|_| TcpListener::bind((HOST, 0)))
-        .collect::<Result<Vec<_>, _>>()
-        .context("binding a free loopback port")?;
-    let mut ports = Vec::with_capacity(count);
-    for listener in &listeners {
-        ports.push(listener.local_addr()?.port());
+/// Removes the file an earlier run left at `path`, so that this run writes
+/// a file of its own there. A link that stands there is removed and not
+/// followed: a run writes into its run folder alone.
+pub(crate) fn make_way(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `count` loopback ports that are free now, each a different one and none
+/// handed to another bed of this process. Every port stays bound while the
+/// others are picked, and so does a port another bed holds, so that the
+/// system does not offer it twice.
+fn free_ports(count: usize) -> Result<Ports> {
+    // Declared first, so that a failure gives the ports back once the lock
+    // below is let go.
+    let mut ports = Ports(Vec::with_capacity(count));
+    let mut handed = HANDED.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut listeners = Vec::new();
+    while ports.0.len() < count {
+        let listener = TcpListener::bind((HOST, 0)).context("binding a free loopback port")?;
+        let port = listener.local_addr()?.port();
+        if handed.insert(port) {
+            ports.0.push(port);
+        }
+        listeners.push(listener);
     }
     Ok(ports)
 }
@@ -355,10 +421,13 @@ fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
     answer["workers"].as_array().into_iter().flatten()
 }
 
-/// How many workers of the gateway's worker list are healthy.
-fn healthy_workers(list: &str) -> usize {
-    serde_json::from_str::<Value>(list).map_or(0, |list| {
-        rows(&list).filter(|row| row["is_healthy"] == true).count()
+/// Whether the gateway's worker list names every one of `urls` as a healthy
+/// worker.
+fn all_healthy(list: &str, urls: &[String]) -> bool {
+    serde_json::from_str::<Value>(list).is_ok_and(|list| {
+        urls.iter().all(|url| {
+            rows(&list).any(|row| row["url"] == url.as_str() && row["is_healthy"] == true)
+        })
     })
 }
 

@@ -199,6 +199,16 @@ async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
 }
 
 #[test]
+fn a_read_send_to_a_worker_takes_off_only_what_the_worker_counted_of_it() {
+    // Three requests sent and answered: all counted; one refused ahead of
+    // the worker's generation route; a request of the gateway beside them.
+    assert_eq!(counted_of(3, 5, 8), 3);
+    assert_eq!(counted_of(3, 5, 7), 2);
+    assert_eq!(counted_of(3, 5, 9), 3);
+    assert_eq!(counted_of(3, 5, 5), 0);
+}
+
+#[test]
 fn the_gateways_share_of_a_workers_count_leaves_out_the_scripts_own_requests() {
     assert_eq!(gateways_share("busy", 26, 6).unwrap(), 20);
     assert_eq!(gateways_share("busy", 6, 6).unwrap(), 0);
