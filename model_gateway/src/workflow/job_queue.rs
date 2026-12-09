@@ -31,14 +31,14 @@ use crate::{
     config::{RouterConfig, RoutingMode},
     routers::common::snapshot::WorkerRegistry,
     workflow::{
-        create_mcp_workflow_data, create_tokenizer_workflow_data,
-        create_wasm_registration_workflow_data, create_wasm_removal_workflow_data,
-        create_worker_removal_workflow, create_worker_removal_workflow_data,
-        create_worker_update_workflow, create_worker_update_workflow_data,
-        create_worker_workflow_data, note_tokenizer_load_outcome, note_tokenizer_removed,
-        registered_entries, registered_in, McpServerConfigRequest, TokenizerConfigRequest,
-        TokenizerRemovalRequest, WasmModuleConfigRequest, WasmModuleRemovalRequest,
-        WorkerRegistrationMode, WorkflowEngines,
+        create_mcp_registration_workflow, create_mcp_workflow_data, create_tokenizer_workflow_data,
+        create_wasm_module_registration_workflow, create_wasm_registration_workflow_data,
+        create_wasm_removal_workflow_data, create_worker_removal_workflow,
+        create_worker_removal_workflow_data, create_worker_update_workflow,
+        create_worker_update_workflow_data, create_worker_workflow_data,
+        note_tokenizer_load_outcome, note_tokenizer_removed, registered_entries, registered_in,
+        McpServerConfigRequest, TokenizerConfigRequest, TokenizerRemovalRequest,
+        WasmModuleConfigRequest, WasmModuleRemovalRequest, WorkerRegistrationMode, WorkflowEngines,
     },
 };
 
@@ -490,6 +490,20 @@ fn update_wait() -> Duration {
     run_bound(&create_worker_update_workflow())
 }
 
+/// How long a WASM module registration job waits for its run. A job that
+/// gave up earlier would report a failure while its run went on to
+/// register the module.
+fn wasm_registration_wait() -> Duration {
+    run_bound(&create_wasm_module_registration_workflow())
+}
+
+/// How long an MCP server registration job waits for its run. A job that
+/// gave up earlier would report a failure while its run went on to
+/// register the server.
+fn mcp_registration_wait() -> Duration {
+    run_bound(&create_mcp_registration_workflow())
+}
+
 /// The longest a run of `workflow` spends in its steps: each step's bound
 /// times its attempts, added up. A step counts at least once: the engine
 /// runs it once even under a policy of no attempts. The backoff between
@@ -828,7 +842,7 @@ impl JobHost for AppContext {
                     "WASM module registration",
                     &config.descriptor.name,
                     workflow_data,
-                    Duration::from_secs(300), // 5 minutes
+                    wasm_registration_wait(),
                 )
                 .await
             }
@@ -1000,7 +1014,7 @@ impl JobHost for AppContext {
                     "MCP registration",
                     &config.name,
                     workflow_data,
-                    Duration::from_secs(7200 + 30), // 2hr + margin
+                    mcp_registration_wait(),
                 )
                 .await
             }

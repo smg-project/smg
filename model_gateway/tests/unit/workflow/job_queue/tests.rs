@@ -3515,6 +3515,21 @@ fn an_update_job_waits_for_the_bound_of_every_step() {
     assert_eq!(update_wait(), Duration::from_secs(50));
 }
 
+/// A WASM module registration waits for three attempts of each of its six
+/// steps: the descriptor check, the hash, the duplicate check, the load of
+/// the bytes, the component check and the registration, 165 seconds a round.
+#[test]
+fn a_wasm_module_job_waits_for_the_bound_of_every_step() {
+    assert_eq!(wasm_registration_wait(), Duration::from_secs(3 * 165));
+}
+
+/// An MCP server registration waits for the 100 attempts of two hours of its
+/// connection and the three of one second of its validation.
+#[test]
+fn an_mcp_server_job_waits_for_the_bound_of_every_step() {
+    assert_eq!(mcp_registration_wait(), Duration::from_secs(100 * 7200 + 3));
+}
+
 /// A step that may run twice counts twice, so the wait holds through a
 /// retry of the policy cleanup.
 #[test]
