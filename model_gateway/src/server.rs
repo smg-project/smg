@@ -2881,6 +2881,11 @@ async fn startup_with_inner(
     // of construction path — a bypassed empty/duplicate tenant key would
     // otherwise silently reach `AuthConfig`.
     config.router_config.validate()?;
+    // Validate file-backed worker CA source digests before initializing
+    // process-global logging/Prometheus recorders or binding any listeners.
+    if config.secrets_auto_reload {
+        WorkerTlsReloader::validate_router_config(&config.router_config)?;
+    }
     // A gateway under a controller follows the controller's worker list, and
     // nothing else writes its registry. The discovery's runtime settings and
     // the mesh, which shares each gateway's workers with its peers, stand

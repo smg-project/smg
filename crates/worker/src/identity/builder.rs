@@ -170,13 +170,14 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             builder
                 .http_request_base_url
                 .clone_from(&previous.http_request_base_url);
-            // Preserve the live slot (including cache-backed TLS hot-reload and
-            // any attached `InferencePool` policy guard) without forcing a
-            // deferred never-HTTP slot.
+            // Preserve the live slot (including cache-backed TLS hot-reload)
+            // without forcing a deferred never-HTTP slot, and preserve any
+            // attached `InferencePool` policy guard independently so replacing
+            // the client via `.http_client(...)` on the carried builder still
+            // carries the guard into the rebuilt worker.
+            builder.http_client_policy_guard = previous.http_client_policy_guard().cloned();
             if previous.http_client.is_initialized() {
                 builder = builder.http_client_slot(Arc::clone(&previous.http_client));
-            } else {
-                builder.http_client_policy_guard = previous.http_client_policy_guard().cloned();
             }
         } else if let Some(client) = worker.http_client_handle_if_initialized() {
             // Non-BasicWorker implementations adopt an already-initialized
@@ -772,6 +773,53 @@ mod tests {
             .http_client(Arc::new(http_client()))
             .build();
         assert!(!worker.http_client.cell_is_empty());
+    }
+
+    #[test]
+    fn carrying_preserves_pool_tls_policy_guard_when_http_client_is_replaced() {
+        use crate::{
+            connection::{
+                backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+                http_client::STALE_POOL_TLS_POLICY,
+            },
+            identity::basic::{is_tls_policy_current, try_http_client},
+            inference_pool::InferencePoolKey,
+        };
+
+        let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+        let pool = InferencePoolKey::new("ml", "llama").unwrap();
+        let policy = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-v1".to_vec()],
+            sni_hostname: Some("llama.ml.svc".to_string()),
+            ..BackendTlsPolicyConfig::default()
+        });
+        tls_registry.replace(HashMap::from([(pool.clone(), Arc::clone(&policy))]));
+        let guard = PoolTlsPolicyGuard::new(Arc::clone(&tls_registry), pool, policy.digest());
+
+        let original: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("https://10.0.0.1:8443")
+                .http_client(Arc::new(http_client()))
+                .http_client_policy_guard(guard)
+                .build(),
+        );
+        let replacement = Arc::new(http_client());
+        let rebuilt = BasicWorkerBuilder::carrying(&original)
+            .http_client(Arc::clone(&replacement))
+            .build();
+
+        assert!(Arc::ptr_eq(&rebuilt.http_client(), &replacement));
+        assert!(rebuilt.http_client_policy_guard().is_some());
+        assert!(is_tls_policy_current(&rebuilt));
+        assert!(try_http_client(&rebuilt).is_ok());
+
+        // Revoking the pool's BackendTLSPolicy must invalidate the rebuilt
+        // worker's replacement client immediately.
+        tls_registry.replace(HashMap::new());
+        assert!(!is_tls_policy_current(&rebuilt));
+        assert_eq!(
+            try_http_client(&rebuilt).unwrap_err(),
+            STALE_POOL_TLS_POLICY
+        );
     }
 
     #[test]

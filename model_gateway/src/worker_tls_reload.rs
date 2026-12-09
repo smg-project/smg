@@ -144,6 +144,17 @@ impl WorkerTlsReloader {
         })
     }
 
+    /// Validate that every file-backed [`crate::config::WorkerTlsCaSource`]
+    /// recorded in `config.worker_tls_source_paths` still matches an entry in
+    /// `config.ca_certificates` by `loaded_digest`.
+    ///
+    /// Called early during server startup (before global observability
+    /// singletons or listeners are initialized) so a mismatched CA digest fails
+    /// cleanly and can be corrected before retrying startup.
+    pub fn validate_router_config(config: &RouterConfig) -> Result<(), String> {
+        extract_programmatic_ca_certificates(config).map(|_| ())
+    }
+
     /// Build a reloader from `config`, preserving any non-file-backed
     /// in-memory `client_identity` or `ca_certificates` alongside the
     /// configured file paths, and optionally reloading `followed_cache`'s CA

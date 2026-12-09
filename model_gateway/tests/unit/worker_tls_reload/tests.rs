@@ -2012,11 +2012,19 @@ fn reloader_rejects_unmatched_ca_source_digest_naming_source_path() {
     fs::write(&ca_path, &ca2).expect("rotate ca file to ca2");
     config.ca_certificates[0] = fs::read(&ca_path).expect("re-read rotated ca2");
 
+    let validate_err = WorkerTlsReloader::validate_router_config(&config)
+        .expect_err("unmatched CA source digest must fail early config validation");
+    assert!(
+        validate_err.contains(&ca_path_str),
+        "validation error must name the mismatched CA source path ({ca_path_str}), got: {validate_err}"
+    );
+
     let cache = Arc::new(WorkerHttpClientCache::new(
         config.worker_http_client_settings(),
     ));
     let err = WorkerTlsReloader::from_router_config(&config, cache, None)
-        .expect_err("unmatched CA source digest must fail reloader setup");
+        .err()
+        .expect("unmatched CA source digest must fail reloader setup");
     assert!(
         err.contains(&ca_path_str),
         "error must name the mismatched CA source path ({ca_path_str}), got: {err}"

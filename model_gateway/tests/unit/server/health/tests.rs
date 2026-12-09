@@ -1803,3 +1803,54 @@ async fn startup_with_bind_failure_releases_metrics_and_probe_ports_for_immediat
 
     drop(occupied_data);
 }
+
+#[tokio::test]
+async fn startup_with_rejects_unmatched_ca_source_digest_before_prometheus_init() {
+    use smg_test_harness::test_certs::TestCertificates;
+
+    use crate::{
+        config::RouterConfigBuilder,
+        observability::metrics::PrometheusConfig,
+        server::{startup_with_metrics_handle, Extensions, ServerConfig},
+    };
+
+    let certs1 = TestCertificates::generate().expect("certs1");
+    let certs2 = TestCertificates::generate().expect("certs2");
+    let ca1 = std::fs::read(&certs1.ca_cert_path).expect("ca1");
+    let ca2 = std::fs::read(&certs2.ca_cert_path).expect("ca2");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ca_path = dir.path().join("early-validate-ca.crt");
+    let ca_path_str = ca_path.to_str().expect("utf8").to_string();
+    std::fs::write(&ca_path, &ca1).expect("write ca1");
+
+    let mut router_config = RouterConfigBuilder::default()
+        .add_ca_certificates(vec![ca_path_str.clone()])
+        .build()
+        .expect("build RouterConfig");
+    router_config.ca_certificates[0] = ca2;
+
+    // Leave `prebuilt_metrics_handle` as `None` while enabling
+    // `prometheus_config`: if CA digest validation ran after Prometheus
+    // recorder installation, a second call would panic in `set_global_recorder`.
+    let make_config = || ServerConfig {
+        secrets_auto_reload: true,
+        prometheus_config: Some(PrometheusConfig {
+            host: "127.0.0.1".to_string(),
+            port: 29001,
+            duration_buckets: None,
+        }),
+        ..ServerConfig::minimal(router_config.clone())
+    };
+
+    for attempt in 0..2 {
+        let err = startup_with_metrics_handle(make_config(), Extensions::new(), None)
+            .await
+            .expect_err("unmatched CA source digest must fail startup");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&ca_path_str),
+            "attempt {attempt} must name mismatched CA source path ({ca_path_str}), got: {msg}"
+        );
+    }
+}
