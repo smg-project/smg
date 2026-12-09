@@ -127,15 +127,18 @@ pub(super) struct Rings {
     /// ticket left most lately: no line stands there for a turn to keep
     /// ([`Self::back`]).
     emptied: Option<(i32, u64, u64)>,
-    /// The turns of a ring that took a tenant's last ticket there, by
-    /// band and tenant: the count at each ([`Self::keep_turn`]). No line
-    /// of that ring says so any more, and the tenant may wait in another
-    /// ring that a later document joins with it ([`Self::met`]). Rings
-    /// of one band keep none.
+    /// A tenant's last turn of a ring that no line of the ring says any
+    /// more, by band and tenant: the count at it. A turn that took the
+    /// tenant's last ticket there is kept ([`Self::keep_turn`]), and so
+    /// is the turn of a line that its last ticket left since, as where
+    /// its host gave the ticket up ([`Self::keep_place`]). The tenant may
+    /// wait in another ring that a later document joins with it
+    /// ([`Self::met`]). Rings of one band keep none.
     left: FxHashMap<(i32, u64), u64>,
     /// How many such turns the rings keep before they drop those of the
     /// tenants that wait in no ring: twice what the last drop left, and
-    /// 16.
+    /// one for each place and each moving ticket that it read
+    /// ([`Self::kept`]).
     most: usize,
     /// The band of the rings' first line.
     only: Option<i32>,
@@ -290,6 +293,10 @@ impl Rings {
     /// not where its ticket's turn came starved, its host gave the ticket
     /// up, or the ticket waited its longest. A ticket that stands in no
     /// line leaves none: one lookup.
+    ///
+    /// A line that goes with its last ticket takes no turn off its
+    /// tenant's record: rings that held lines of a second band keep the
+    /// turn that sent it to its place ([`Self::keep_place`]).
     pub(super) fn leave(&mut self, band: i32, id: u64) {
         let Some(tenant) = self.tenants.remove(&id) else {
             return;
@@ -301,8 +308,33 @@ impl Rings {
             return;
         };
         if !line.get_mut().leave(id) {
-            line.remove();
-            self.emptied = Some((band, place.remove(), tenant));
+            let since = line.remove().since;
+            let at = place.remove();
+            self.emptied = Some((band, at, tenant));
+            if self.spread {
+                self.keep_place(band, at, tenant, since);
+            }
+        }
+    }
+
+    /// The line of `tenant` at `place` of the ring of `band` went with
+    /// its last ticket, and its tenant waited there since the count
+    /// `since`. Where a turn of the ring sent the line to that place, the
+    /// rings keep the count at that turn, as they keep a turn that took a
+    /// tenant's last ticket ([`Self::keep_turn`]): the tenant may wait in
+    /// another ring, and a ticket that its host gave up, or one that
+    /// waited its longest, undoes no turn. A place over the line's own
+    /// count is a turn's, and so is the turn that a ring's last line took
+    /// where it stood ([`Self::stayed`]).
+    ///
+    /// Out of line: only rings that held lines of two bands come here.
+    #[cold]
+    #[inline(never)]
+    fn keep_place(&mut self, band: i32, place: u64, tenant: u64, since: u64) {
+        let stayed = self.stayed.filter(|&(of, at, _)| (of, at) == (band, place));
+        let turn = stayed.map(|(.., count)| count);
+        if let Some(count) = turn.or_else(|| (place > since).then_some(place)) {
+            self.kept(band, tenant, count);
         }
     }
 
@@ -322,6 +354,10 @@ impl Rings {
     /// A ticket that stands in no line moves into none: one lookup. The
     /// order is told of its move all the same ([`Self::met`]): it may come
     /// to stand behind a ticket that stands in a line and waited less.
+    ///
+    /// The ticket is noted as moving ahead of its leave: its tenant may
+    /// hold no place until it stands again, and waits all the same where
+    /// that leave drops kept turns ([`Self::kept`]).
     pub(super) fn moved(&mut self, from: i32, id: u64, to: i32) {
         self.met = true;
         self.settle();
@@ -334,9 +370,9 @@ impl Rings {
         let Some(since) = self.lines.get(&(from, stood)).map(|line| line.since) else {
             return;
         };
+        self.moving.push((to, id, tenant, stood, since));
         self.leave(from, id);
         self.tenants.insert(id, tenant);
-        self.moving.push((to, id, tenant, stood, since));
         if !self.between.contains(&(from, to)) {
             self.between.push((from, to));
         }
@@ -394,25 +430,28 @@ impl Rings {
     /// stands ([`Self::meets`]). Every one of them left its ring ahead
     /// of that, so a line meets the lines of the ring it comes to alone.
     ///
-    /// A turn that took a tenant's last ticket of a ring counts where
-    /// that ring meets another ([`Self::keep_turn`]). It goes with the
-    /// ring's tickets to each queue they moved to, and the tenant's line
-    /// of such a queue stands behind it ([`Self::behind`]). A ring that
-    /// every line left keeps none.
-    pub(super) fn met(&mut self) -> bool {
+    /// A turn that the rings keep of a tenant counts where its ring meets
+    /// another ([`Self::left`]). It goes with its queue: to the queue
+    /// that the document in force gives its queue's own priority, as
+    /// `queue_of` says, and to each queue that a ticket of its ring moved
+    /// to. So the turn of a ring that holds no ticket any more is kept
+    /// too, and the queue that the rings meet in decides nothing: its
+    /// own priority or a new one. The tenant's line of such a queue then
+    /// stands behind that turn ([`Self::behind`]). The kept turns move
+    /// all at once, as the tickets do.
+    pub(super) fn met(&mut self, queue_of: &dyn Fn(i32) -> i32) -> bool {
         let between = std::mem::take(&mut self.between);
-        let mut turns = Vec::new();
         if !self.left.is_empty() {
-            for &(from, to) in &between {
-                let left = self.left.iter().filter(|(of, _)| of.0 == from);
-                turns.extend(left.map(|(of, count)| (to, of.1, *count)));
-            }
-            for &(from, _) in &between {
-                let ring = (from, 0)..=(from, u64::MAX);
-                if self.lines.range(ring).next().is_none() {
-                    self.left.retain(|of, _| of.0 != from);
+            let mut carried = FxHashMap::default();
+            for (&(of, tenant), &count) in &self.left {
+                let moved = between.iter().filter(|(from, _)| *from == of);
+                let moved = moved.map(|&(_, to)| to);
+                for to in std::iter::once(queue_of(of)).chain(moved) {
+                    let last = carried.entry((to, tenant)).or_insert(count);
+                    *last = (*last).max(count);
                 }
             }
+            self.left = carried;
         }
         for (to, id, tenant, stood, since) in std::mem::take(&mut self.moving) {
             let (place, since) = self.meets(to, tenant, stood, since);
@@ -421,17 +460,14 @@ impl Rings {
         // A place may stand again where a line emptied: the note of that
         // line goes.
         self.emptied = None;
-        for (to, tenant, count) in turns {
-            let kept = self.left.entry((to, tenant)).or_insert(count);
-            *kept = (*kept).max(count);
-        }
         if !self.left.is_empty() {
-            for &(_, to) in &between {
-                let left = self.left.iter().filter(|(of, _)| of.0 == to);
-                let turns: Vec<_> = left.map(|(of, count)| (of.1, *count)).collect();
-                for (tenant, count) in turns {
-                    self.behind(to, tenant, count);
-                }
+            // A last line that took a turn where it stood takes that
+            // turn's place first: a kept turn sends it on from there.
+            self.settle();
+            let turns = self.left.iter();
+            let turns: Vec<_> = turns.map(|(of, count)| (of.0, of.1, *count)).collect();
+            for (band, tenant, count) in turns {
+                self.behind(band, tenant, count);
             }
         }
         std::mem::take(&mut self.met)
@@ -515,20 +551,35 @@ impl Rings {
     /// waits, the tenant stands behind that turn ([`Self::met`]): so no
     /// tenant gains a turn by the ring that it left.
     ///
-    /// Past [`Self::most`] kept turns the rings drop those of every
-    /// tenant that waits in no ring: its next ticket joins a ring's back,
-    /// behind any turn it took.
-    ///
     /// Out of line: only rings that held lines of two bands come here.
     #[cold]
     #[inline(never)]
     fn keep_turn(&mut self, band: i32, tenant: u64) {
         self.joined += 1;
-        self.left.insert((band, tenant), self.joined);
+        self.kept(band, tenant, self.joined);
+    }
+
+    /// Keeps `count`, the count at a turn of `tenant` in the ring of
+    /// `band`, as the tenant's last turn there: a later count that the
+    /// rings keep of the two stands.
+    ///
+    /// Past [`Self::most`] kept turns the rings drop those of every
+    /// tenant that waits in no ring: its next ticket joins a ring's back,
+    /// behind any turn it took. A tenant waits where it holds a place, and
+    /// where a later document moves a ticket of it ([`Self::moving`]). A
+    /// drop reads every such place and ticket. So the next drop waits for
+    /// as many kept turns again as this one read of them, beside twice
+    /// what it left: however many tenants wait, a kept turn pays for a
+    /// fixed part of one drop.
+    fn kept(&mut self, band: i32, tenant: u64, count: u64) {
+        let last = self.left.entry((band, tenant)).or_insert(count);
+        *last = (*last).max(count);
         if self.left.len() > self.most {
-            let waits: FxHashSet<u64> = self.places.keys().map(|of| of.1).collect();
+            let lined = self.places.keys().map(|of| of.1);
+            let moving = self.moving.iter().map(|moves| moves.2);
+            let waits: FxHashSet<u64> = lined.chain(moving).collect();
             self.left.retain(|of, _| waits.contains(&of.1));
-            self.most = 2 * self.left.len() + 16;
+            self.most = 2 * self.left.len() + self.places.len() + self.moving.len();
         }
     }
 

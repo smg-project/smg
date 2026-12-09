@@ -282,7 +282,7 @@ fn rings_that_meet_give_a_tenant_that_took_no_turn_the_earlier_of_its_places() {
         for (from, id) in moves {
             rings.moved(from, id, JOINED);
         }
-        assert!(rings.met(), "a ticket moved");
+        assert!(rings.met(&|band| band), "a ticket moved");
         assert_eq!(ring(&rings, JOINED), [(A, 1), (B, 2), (C, 3)], "{moves:?}");
         assert_eq!(held_by(&rings, JOINED, A), 2);
         assert!(ring(&rings, BAND).is_empty() && ring(&rings, LOWER).is_empty());
@@ -312,7 +312,7 @@ fn a_tenant_that_joins_a_second_ring_keeps_the_turn_it_is_owed() {
         for (from, id) in moves {
             rings.moved(from, id, JOINED);
         }
-        assert!(rings.met(), "a ticket moved");
+        assert!(rings.met(&|band| band), "a ticket moved");
         assert_eq!(ring(&rings, JOINED), [(A, 3), (B, 2)], "{moves:?}");
     }
 }
@@ -342,7 +342,7 @@ fn rings_that_meet_keep_a_tenant_behind_its_last_turn_of_either() {
         for (from, id) in moves {
             rings.moved(from, id, JOINED);
         }
-        assert!(rings.met(), "a ticket moved");
+        assert!(rings.met(&|band| band), "a ticket moved");
         ring(&rings, JOINED)
     };
     let orders = [
@@ -394,7 +394,7 @@ fn a_last_line_that_took_a_turn_stands_by_that_turn_where_rings_meet() {
         for (from, id) in [(LOWER, 4), (BAND, 2), (LOWER, 3)] {
             rings.moved(from, id, JOINED);
         }
-        assert!(rings.met(), "a ticket moved");
+        assert!(rings.met(&|band| band), "a ticket moved");
         ring(&rings, JOINED)
     };
     assert_eq!(met(false), [(B, 3), (A, 2)], "the tenant that took no turn");
@@ -427,7 +427,7 @@ fn a_turn_that_took_a_tenants_last_ticket_counts_where_its_ring_meets_another() 
         for (from, id) in waits.into_iter().filter(|&(from, _)| from != to) {
             rings.moved(from, id, to);
         }
-        assert!(rings.met(), "a ticket moved");
+        assert!(rings.met(&|band| band), "a ticket moved");
         let tenants = ring(&rings, to).into_iter().map(|(tenant, _)| tenant);
         tenants.collect::<Vec<_>>()
     };
@@ -439,7 +439,8 @@ fn a_turn_that_took_a_tenants_last_ticket_counts_where_its_ring_meets_another() 
 
 /// The rings keep such a turn while its tenant waits in another ring,
 /// and drop the turns of the tenants that wait in none: no more of them
-/// stand kept than twice what the last drop left, and 16.
+/// stand kept than twice what the last drop left, and one for each place
+/// that a tenant held at it. One tenant waits here, with one kept turn.
 #[test]
 fn the_rings_keep_a_last_tickets_turn_of_a_tenant_that_waits_elsewhere() {
     let mut rings = Rings::default();
@@ -449,9 +450,172 @@ fn the_rings_keep_a_last_tickets_turn_of_a_tenant_that_waits_elsewhere() {
     for id in 100..160 {
         file(&mut rings, BAND, id, id);
         assert!(!turn(&mut rings, BAND, id, id), "no line is left to go");
+        assert!(rings.left.len() <= 3, "{} turns kept", rings.left.len());
     }
     assert!(rings.left.contains_key(&(BAND, A)), "it waits below");
-    assert!(rings.left.len() <= 18, "{} turns kept", rings.left.len());
+}
+
+/// A drop of the kept turns reads every place that a tenant holds, so
+/// the next one waits for as many kept turns again. A hundred tenants
+/// wait in the lower ring. In the upper ring tenants of one ticket each
+/// take their turns, and wait nowhere else. The first turn's drop reads
+/// the hundred places and keeps nothing. The next hundred turns drop
+/// nothing, and the turn behind them drops them all.
+#[test]
+fn the_rings_drop_kept_turns_once_for_as_many_as_wait() {
+    let mut rings = Rings::default();
+    for id in 0..100 {
+        file(&mut rings, LOWER, id, 1000 + id);
+    }
+    let mut served = 200;
+    let mut serve = |rings: &mut Rings| {
+        served += 1;
+        file(rings, BAND, served, served);
+        assert!(!turn(rings, BAND, served, served), "no line is left to go");
+    };
+    serve(&mut rings);
+    assert!(rings.left.is_empty(), "its tenant waits nowhere");
+    assert_eq!(rings.most, 100, "a turn for each place that the drop read");
+    for _ in 0..100 {
+        serve(&mut rings);
+    }
+    assert_eq!(rings.left.len(), 100, "no drop since");
+    serve(&mut rings);
+    assert!(rings.left.is_empty(), "one drop took them all");
+}
+
+/// A tenant whose ticket a later document moves waits still, though it
+/// holds no place until that ticket stands again: a drop of the kept
+/// turns at the move keeps its turns. The first tenant took a turn of
+/// the lower ring ahead of the second tenant's join, and then the one
+/// turn of each of four upper rings. A document joins every queue, and
+/// moves the first tenant's lower ticket first: the turn of that line is
+/// the kept turn that brings the drop. The second tenant stands first
+/// where the rings meet.
+#[test]
+fn a_drop_of_kept_turns_keeps_those_of_a_tenant_whose_ticket_moves() {
+    let mut rings = Rings::default();
+    file(&mut rings, LOWER, 1, A);
+    file(&mut rings, LOWER, 2, A);
+    assert!(turn(&mut rings, LOWER, 1, A), "its line goes back");
+    file(&mut rings, LOWER, 3, B);
+    for (id, upper) in [(4, 10), (5, 20), (6, 30), (7, 40)] {
+        file(&mut rings, upper, id, A);
+        assert!(!turn(&mut rings, upper, id, A), "no line is left to go");
+    }
+    assert_eq!((rings.left.len(), rings.most), (4, 4), "the next one drops");
+    rings.moved(LOWER, 2, JOINED);
+    assert_eq!(rings.left.len(), 5, "the drop kept them all");
+    rings.moved(LOWER, 3, JOINED);
+    assert!(rings.met(&|_| JOINED), "a ticket moved");
+    assert_eq!(ring(&rings, JOINED), [(B, 3), (A, 2)]);
+}
+
+/// A line that goes with a ticket that its host gave up takes no turn
+/// off its tenant's record. Both tenants wait in the lower ring, the
+/// second tenant ahead, and with two tickets each in the upper ring,
+/// where the second tenant takes a turn and then the first. The first
+/// tenant's host gives its other upper ticket up, and the tenant files
+/// there again. Where the rings meet, the second tenant stands first, as
+/// it did in both rings: the first tenant took the later turn. In a
+/// third queue, in the upper one or in the lower one.
+#[test]
+fn a_line_that_a_given_up_ticket_empties_keeps_its_turn_where_rings_meet() {
+    for to in [JOINED, BAND, LOWER] {
+        let mut rings = Rings::default();
+        for (id, tenant) in [(1, B), (2, A)] {
+            file(&mut rings, LOWER, id, tenant);
+        }
+        for (id, tenant) in [(3, B), (4, B), (5, A), (6, A)] {
+            file(&mut rings, BAND, id, tenant);
+        }
+        assert!(turn(&mut rings, BAND, 3, B), "its line goes back");
+        assert!(turn(&mut rings, BAND, 5, A), "its line goes back");
+        rings.leave(BAND, 6);
+        assert!(ring(&rings, BAND).iter().all(|&(tenant, _)| tenant == B));
+        file(&mut rings, BAND, 7, A);
+        let waits = [(LOWER, 1), (LOWER, 2), (BAND, 4), (BAND, 7)];
+        for (from, id) in waits.into_iter().filter(|&(from, _)| from != to) {
+            rings.moved(from, id, to);
+        }
+        assert!(rings.met(&|band| band), "a ticket moved");
+        let tenants = ring(&rings, to).into_iter().map(|(tenant, _)| tenant);
+        assert_eq!(tenants.collect::<Vec<_>>(), [B, A], "into {to}");
+    }
+}
+
+/// So does the turn that a ring's last line took where it stood, which
+/// its place does not say. The first tenant waits ahead of the second in
+/// the lower ring and holds the upper ring's one line, whose turn leaves
+/// it in place. Its host gives the line's other ticket up. Where the
+/// rings meet, in the upper queue or in a third one, the second tenant
+/// stands first.
+#[test]
+fn a_last_line_that_a_given_up_ticket_empties_keeps_the_turn_it_took_in_place() {
+    for to in [BAND, JOINED] {
+        let mut rings = Rings::default();
+        for (id, tenant) in [(1, A), (2, B)] {
+            file(&mut rings, LOWER, id, tenant);
+        }
+        file(&mut rings, BAND, 3, A);
+        file(&mut rings, BAND, 4, A);
+        let place = rings.places[&(BAND, A)];
+        rings.leave(BAND, 3);
+        assert!(rings.back(BAND, place, true), "the pass reads on at it");
+        assert_eq!(rings.places[&(BAND, A)], place, "it keeps its place");
+        rings.leave(BAND, 4);
+        for id in [1, 2] {
+            rings.moved(LOWER, id, to);
+        }
+        assert!(rings.met(&|_| to), "a ticket moved");
+        assert_eq!(ring(&rings, to), [(B, 2), (A, 1)], "into {to}");
+    }
+}
+
+/// The turn that the rings keep of a ring that holds no ticket any more
+/// goes to the queue that the document in force gives that ring's
+/// priority. Both tenants wait in the lower ring, the first tenant ahead,
+/// and a turn of the upper ring takes the first tenant's only ticket
+/// there. A later document joins the two queues: under the upper queue's
+/// priority, where the lower ring's tickets move alone, or under a third
+/// one. Behind either the second tenant stands first.
+#[test]
+fn the_kept_turn_of_a_ring_that_emptied_goes_to_the_queue_of_its_priority() {
+    for to in [BAND, JOINED] {
+        let mut rings = Rings::default();
+        for (band, id, tenant) in [(LOWER, 1, A), (LOWER, 2, B), (BAND, 3, A)] {
+            file(&mut rings, band, id, tenant);
+        }
+        assert!(!turn(&mut rings, BAND, 3, A), "no line is left to go");
+        for id in [1, 2] {
+            rings.moved(LOWER, id, to);
+        }
+        assert!(rings.met(&|_| to), "a ticket moved");
+        assert_eq!(ring(&rings, to), [(B, 2), (A, 1)], "into {to}");
+    }
+}
+
+/// A kept turn sends a ring's last line on from the place of the turn
+/// that the line took where it stood, and not from the place it kept.
+/// The first tenant's turn of a third queue took its only ticket there,
+/// the second tenant joined the lower ring behind that, and then the
+/// first tenant's line, the upper ring's last one, took a turn in place.
+/// A document gives the third queue's priority the upper queue, and a
+/// later one moves the lower ring's ticket there: the second tenant
+/// stands first.
+#[test]
+fn a_kept_turn_sends_a_last_line_on_from_the_place_of_its_turn() {
+    let mut rings = rings_of(&[(1, A), (2, A)]);
+    file(&mut rings, JOINED, 3, A);
+    assert!(!turn(&mut rings, JOINED, 3, A), "no line is left to go");
+    file(&mut rings, LOWER, 4, B);
+    let place = rings.places[&(BAND, A)];
+    rings.leave(BAND, 1);
+    assert!(rings.back(BAND, place, true), "the pass reads on at it");
+    assert!(!rings.met(&|_| BAND), "no ticket moved");
+    rings.moved(LOWER, 4, BAND);
+    assert!(rings.met(&|_| BAND), "a ticket moved");
+    assert_eq!(ring(&rings, BAND), [(B, 4), (A, 2)]);
 }
 
 /// Two rings whose tickets pass through one queue do not meet there. A
@@ -486,7 +650,7 @@ fn rings_whose_tickets_pass_through_one_queue_do_not_meet() {
         for (from, id, to) in moves {
             rings.moved(from, id, to);
         }
-        assert!(rings.met(), "a ticket moved");
+        assert!(rings.met(&|band| band), "a ticket moved");
         assert_eq!(ring(&rings, JOINED), [(A, 1), (B, 2)], "{moves:?}");
         assert_eq!(ring(&rings, BAND), [(C, 5), (A, 4)], "{moves:?}");
         assert!(ring(&rings, LOWER).is_empty());

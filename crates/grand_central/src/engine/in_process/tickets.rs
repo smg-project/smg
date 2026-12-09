@@ -2646,7 +2646,7 @@ impl Tickets {
         for held in file.held.values_mut() {
             held.waiting = 0;
             for order in held.orders.values_mut() {
-                order.keep_waiting(tickets);
+                order.keep_waiting(tickets, &|band| band);
             }
         }
         first.then_some(ended)
@@ -2722,9 +2722,22 @@ impl Tickets {
             }
         }
         let tickets = &file.tickets;
-        for held in file.held.values_mut() {
-            for order in held.orders.values_mut() {
-                let left = u32::try_from(order.keep_waiting(tickets)).unwrap_or(u32::MAX);
+        for (admission, held) in &mut file.held {
+            for (model, order) in &mut held.orders {
+                // The queues of the document in force, as the room of the
+                // order's first ticket that waits still states them: the
+                // entries are its admission's, whatever the room. The
+                // rings' kept turns go with their queues by them. An order
+                // of which no ticket waits moves no queue.
+                let mut records = order.range(..).filter_map(|(_, id)| tickets.get(id));
+                let first = records.find(|ticket| ticket.stands == Stands::Waiting);
+                let room = first.and_then(|first| rooms.room(admission, model, first.pools));
+                let queue_of = |band: i32| match &room {
+                    Some(room) => room.entries().queue_of(band),
+                    None => band,
+                };
+                let left = order.keep_waiting(tickets, &queue_of);
+                let left = u32::try_from(left).unwrap_or(u32::MAX);
                 held.waiting = held.waiting.saturating_sub(left);
             }
         }

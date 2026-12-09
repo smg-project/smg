@@ -339,7 +339,16 @@ impl Order {
     /// none. Where the pushed document moved a ticket to another queue,
     /// one that stands in a line or in none, each line is held to its
     /// tickets' waits ([`Self::lined_by_wait`]).
-    pub(super) fn keep_waiting(&mut self, tickets: &FxHashMap<u64, Ticket>) -> usize {
+    ///
+    /// `queue_of` says the queue that the document in force gives a
+    /// priority, by its queue's own priority: the rings' kept turns go
+    /// with their queues by it ([`Rings::met`]). The file's close moves no
+    /// queue, and says each priority itself.
+    pub(super) fn keep_waiting(
+        &mut self,
+        tickets: &FxHashMap<u64, Ticket>,
+        queue_of: &dyn Fn(i32) -> i32,
+    ) -> usize {
         let before = self.arrivals.len();
         let mut by_size = self.by_size.as_deref_mut();
         self.arrivals.retain(|key| {
@@ -355,7 +364,8 @@ impl Order {
         });
         self.by_size.take_if(|by_size| by_size.is_empty());
         self.keep_lined();
-        if self.tenants.as_deref_mut().is_some_and(Rings::met) {
+        let rings = self.tenants.as_deref_mut();
+        if rings.is_some_and(|rings| rings.met(queue_of)) {
             self.lined_by_wait(tickets);
         }
         self.tenants.take_if(|rings| rings.is_empty());
