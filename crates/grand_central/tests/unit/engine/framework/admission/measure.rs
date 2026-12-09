@@ -13,7 +13,7 @@ fn of(tokens: u32) -> Part {
 }
 
 /// A room of one worker under `hold`, with the load limits of `limits` in
-/// their order: each a term and what the worker holds of it at the most.
+/// their order: each a metric and what the worker holds of it at the most.
 /// Its list was asked, so each load limit counts the worker, whose report
 /// states a queue of three.
 fn limited(hold: Hold, limits: &'static [(CostTerm, f64)]) -> Room {
@@ -167,7 +167,7 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
         "another pool"
     );
 
-    // A load limit of two terms: two for the request, half a token.
+    // A load limit of two metrics: two for the request, half a token.
     let both = Measure {
         room: 100.0,
         request: 2.0,
@@ -216,7 +216,7 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
     assert_eq!(Measure::NONE.left_by(of(800), FIRST), Some(0.0));
 }
 
-/// A load term of a negative weight lifts a load limit's room over its
+/// A load metric with a negative multiplier lifts a load limit's room over its
 /// ceiling. A part over the whole ceiling leaves none on such a measure
 /// too: two such tickets tie, and the earliest goes. The look takes each
 /// of them, by the judgment's own rule for a part over the ceiling.

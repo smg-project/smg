@@ -79,7 +79,7 @@ async fn gateway() -> Gateway {
         "generation": 1,
         "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
         "admissions": { "batch": {
-            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
+            "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
             "scheduler": {
                 "mode": "enforce",
                 "retry_after_s": { "min": 3, "max": 3 },

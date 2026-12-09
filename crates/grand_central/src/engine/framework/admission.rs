@@ -320,7 +320,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
 use super::{
-    limits::{self, Limit},
+    limits::{self, Limit, SLACK},
     Engine, ADMISSIONS, PUTS_OUT,
 };
 use crate::{
@@ -463,6 +463,67 @@ impl Sums {
     }
 }
 
+/// `percent` of `value`, for a load limit's two percents: the rest
+/// under a headroom and the reopen mark; `percent`
+/// is 1 to 100. A result that is whole in true arithmetic is exactly
+/// that whole number, at every size. A result with a fraction is right
+/// to one step of a double, and the tests of a bound ([`fits`],
+/// [`reaches`] and [`under`]) take a use within one part in two to the
+/// 40th of a bound for at it, the slack that a rate limit's bucket
+/// takes: a bound that a spec's decimals name is met at that decimal.
+/// At 100 the value stands as written.
+///
+/// The product goes first while it stands under two to the 53rd, as
+/// `value * percent / 100`: a whole product that reads under it is
+/// exact, and one that reads at it can be a larger one rounded down.
+/// Past that the percent is taken in lowest terms, 50 as 1 of 2, and
+/// the division goes first: where the result is whole the divisor
+/// divides the value, so that division is exact.
+pub(crate) fn percent_of(value: f64, percent: u8) -> f64 {
+    // Two to the 53rd: every whole number under it is a double.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    if percent == 100 {
+        return value;
+    }
+    let product = value * f64::from(percent);
+    if product < EXACT {
+        return product / 100.0;
+    }
+    // The largest number that divides both 100 and the percent.
+    let (mut shared, mut rest) = (100, percent);
+    while rest != 0 {
+        (shared, rest) = (rest, shared % rest);
+    }
+    value / f64::from(100 / shared) * f64::from(percent / shared)
+}
+
+/// As far under 1 as [`SLACK`] stands over it: one part in two to the
+/// 40th. A use that stands so near a bound is at it: the three tests of
+/// a bound read the bound through this and through the slack, and every
+/// compare of a use with a ceiling, a level or a mark is one of the
+/// three. A worker bounded at 2.97 so stands at its bound with three
+/// requests weighted 0.99, where their sum reads a step under 2.97. A
+/// bound is above 0; at 0 the three are the plain compares.
+const UNDER_SLACK: f64 = 2.0 - SLACK;
+
+/// Whether `total` is at or under `bound`: a request's fit, and a use
+/// that has fallen to the reopen mark.
+pub(crate) fn fits(total: f64, bound: f64) -> bool {
+    total <= bound * SLACK
+}
+
+/// Whether `used` is at or over `bound`: the crossing of a ceiling or of
+/// a level.
+pub(crate) fn reaches(used: f64, bound: f64) -> bool {
+    used >= bound * UNDER_SLACK
+}
+
+/// Whether `used` is under `bound` and not at it: a worker that stands
+/// under its limit again.
+pub(crate) fn under(used: f64, bound: f64) -> bool {
+    used < bound * UNDER_SLACK
+}
+
 /// One load limit as its document writes it.
 #[derive(Debug)]
 pub(crate) struct LoadLimitRule {
@@ -472,15 +533,20 @@ pub(crate) struct LoadLimitRule {
     /// no count takes an encoder's send, so its sum names no `sent.` term,
     /// no request books on it, and it reads what its workers report.
     pub(crate) pool: usize,
-    /// The coefficients of `used`, as `has-room` holds them.
+    /// The multipliers of the load limit's metrics, kept as `has-room`
+    /// keeps its coefficients.
     pub(crate) terms: Coefficients,
     /// Whether a term reads a load report. Such a load limit counts a worker
     /// under a fresh report alone.
     pub(crate) loads: bool,
-    /// One worker's capacity less the headroom.
+    /// One worker's ceiling under a limit that is a number: the limit at
+    /// the percent that the headroom leaves of it ([`Self::rest`]).
     pub(crate) bound: f64,
-    /// The share of the ceiling at which a crossed load limit clears.
-    pub(crate) reopen: f64,
+    /// The percent of a limit that the headroom leaves: 100 less the
+    /// headroom.
+    pub(crate) rest: u8,
+    /// The percent of a ceiling at which a crossed load limit clears.
+    pub(crate) reopen: u8,
     /// The side's count of sends, where a term reads it.
     pub(crate) sent: Option<Arc<DispatchCredit>>,
     /// The admission's own count of the side's sends that count does not
@@ -502,12 +568,14 @@ pub(crate) struct LoadLimitRule {
     /// ([`Self::untold`]): no profile's stage named what such a send's
     /// worker holds.
     pub(crate) left: Option<Arc<DispatchCredit>>,
-    /// The signals the sum names, each with its coefficient, as the rule
-    /// of `has-room` holds them. Such a load limit counts a worker under a
-    /// fresh value of each alone.
+    /// The signals the sum names, each with its coefficient, in the order
+    /// of their names, as the rule of `has-room` holds them: the sum adds
+    /// them in that order. Such a load limit counts a worker under a fresh
+    /// value of each alone.
     pub(crate) signals: Box<[SignalTerm]>,
-    /// The capacity's signal, where the load limit names one. `bound` is then
-    /// one less the headroom, and a worker's value scales it.
+    /// The capacity's signal, where the load limit names one. A worker's
+    /// ceiling is then its own value at the percent that the headroom
+    /// leaves ([`Self::rest`]), worked at each read.
     pub(crate) capacity: Option<SignalColumn>,
 }
 
@@ -618,18 +686,18 @@ impl LoadLimitRule {
         Some((used, self.bound, sends))
     }
 
-    /// [`Self::part`] of a load limit that names a signal, in its sum or as its
-    /// capacity: `used` closed by the signals' terms, the worker's bound,
+    /// [`Self::part`] of a load limit that names a signal, among its metrics or
+    /// as its limit: `used` closed by the signals' terms, the worker's bound,
     /// and the host's own sends in `used`, which no signal moves. `None`
     /// where a signal the load limit names holds no fresh value
     /// among `cells`. Fresh is the signal's own maximum age, counted from
     /// the value's own sample: the view's age reaches a report's fields
     /// alone, as in `has-room`. Under a signal's capacity the bound is
-    /// worked a worker: one less the headroom, times the worker's
-    /// capacity. A capacity that reads zero or less states none, so that
-    /// worker is not counted either: `has-room` says of such a row that
-    /// it has no room, and its work is not what the pool's other workers
-    /// wait for.
+    /// worked a worker: the worker's capacity at the percent that the
+    /// headroom leaves. A capacity that reads zero or less states none, so
+    /// that worker is not counted either: `has-room` says of such a row
+    /// that it has no room, and its work is not what the pool's other
+    /// workers wait for.
     fn by_signals(
         &self,
         (mut used, sends): (f64, f64),
@@ -647,7 +715,7 @@ impl LoadLimitRule {
             return Some((used, self.bound, sends));
         };
         let capacity = signal.among(cells, signal.oldest(&facts))?;
-        (capacity > 0.0).then_some((used, self.bound * capacity, sends))
+        (capacity > 0.0).then_some((used, percent_of(capacity, self.rest), sends))
     }
 
     /// Whether the load limit counts a worker by its report alone
@@ -1186,7 +1254,10 @@ impl LoadLimits {
 
     /// Sets the latch by the load limits as they stand: a load limit is
     /// crossed while it counts no worker, from the moment its use reaches
-    /// its ceiling, and until its use is at or under its reopen mark. A
+    /// its ceiling, and until its use is at or under its reopen mark and
+    /// under its ceiling: at a mark of 100 percent a use at the ceiling
+    /// stays crossed. Each compare is a test of a bound ([`reaches`],
+    /// [`fits`], [`under`]). A
     /// load limit of the encoders is not crossed by the first of those
     /// while its pool holds no list with a worker
     /// ([`Self::encoders_absent`]). Its flag clears there, so it opens at
@@ -1230,9 +1301,13 @@ impl LoadLimits {
                 for level in 0..entries.levels() {
                     let ceiling = entries.ceiling_of(level, ceiling);
                     over |= if was & crossed_for(level) == 0 {
-                        used >= ceiling
+                        reaches(used, ceiling)
                     } else {
-                        used > rule.reopen * ceiling
+                        // The way back takes two tests: at or under the
+                        // mark, and under the ceiling.
+                        let back =
+                            fits(used, percent_of(ceiling, rule.reopen)) && under(used, ceiling);
+                        !back
                     };
                     is |= if over { crossed_for(level) } else { 0 };
                 }
@@ -3236,13 +3311,15 @@ pub struct AdmissionLoadLimitUse<'a> {
     /// The admission's name in its document.
     pub admission: &'a str,
     pub model: &'a str,
-    /// The load limit's place in the admission's list, from zero.
+    /// The load limit's place among the admission's load limits, from
+    /// zero: the roles in the order `single`, `prefill`, `decode`, `encode`,
+    /// and each role's load limits as its list writes them.
     pub load_limit: usize,
     /// What the load limit's workers hold. At `ceiling` the load limit is
     /// crossed. A load limit of the encoders whose pool holds no list with
     /// a worker reads zero of zero, and closes nothing.
     pub used: f64,
-    /// What they can hold: each one's capacity less the headroom.
+    /// What they can hold: each one's limit less the headroom.
     pub ceiling: f64,
     /// The workers the load limit counts. Zero says its reports are stale, or
     /// that the encoders' pool holds no list with a worker.

@@ -98,10 +98,10 @@ fn request<'a>(
 #[test]
 fn an_encode_request_books_its_part_as_its_pair_does() {
     // Two prefills of two sends each, and two decodes of four.
-    let lines = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let lines = json!({
+        "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let engine = holding(by_turns(), lines);
     let three = Three::of([2, 2, 1], |_, _| false);
     let said: Said<'_> = (&[PLAIN; 1], &[1; 2]);
@@ -164,8 +164,7 @@ fn an_encode_request_books_its_part_as_its_pair_does() {
 #[tokio::test]
 async fn a_held_encode_request_is_placed_at_its_tickets_turn() {
     // One prefill of one send.
-    let lines =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let lines = json!({ "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = holding(by_turns(), lines);
     let three = Three::of([1, 1, 1], |_, _| false);
     let said: Said<'_> = (&[PLAIN; 1], &[1; 1]);
@@ -209,8 +208,7 @@ async fn a_held_encode_request_is_placed_at_its_tickets_turn() {
 /// send they read its part.
 #[test]
 fn a_request_given_up_at_an_encoder_books_no_part_at_its_later_ask() {
-    let lines =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }]);
+    let lines = json!({ "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = holding(keeping(), lines);
     let three = Three::of([1, 1, 2], |_, _| false);
     // The first encoder holds fewer requests, and its breaker is open.
@@ -251,8 +249,7 @@ fn a_request_given_up_at_an_encoder_books_no_part_at_its_later_ask() {
 /// its request in the host.
 #[test]
 fn a_booking_stands_until_its_send_or_until_its_host_lets_the_request_go() {
-    let lines =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }]);
+    let lines = json!({ "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = holding(by_turns(), lines);
     let three = Three::of([1, 1, 1], |_, _| false);
     let said: Said<'_> = (&[PLAIN; 1], &[1; 1]);
@@ -272,21 +269,21 @@ fn a_booking_stands_until_its_send_or_until_its_host_lets_the_request_go() {
 }
 
 /// Two load limits under a view that reads a report for fifteen seconds: the
-/// prefills' counts sends against a capacity no case reaches, and the
+/// prefills' counts sends against a limit no case reaches, and the
 /// encoders' reads the requests that wait at each encoder, four an
 /// encoder.
 fn gated_by_encoders() -> &'static InProcess {
-    let lines = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let lines = json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+    });
     let mut document = by_turns();
     document.view.max_report_age_ms = Some(15_000);
     holding(document, lines)
 }
 
-/// A model with no encoder at all, under an admission one of whose load limits
-/// reads the encoders' pool. That load limit counts nobody, and closes nothing:
+/// A model with no encoder at all, under an admission with a load limit
+/// of the `encode` role. That load limit counts nobody, and closes nothing:
 /// no request is held by it. A request with no item is judged by its
 /// pair's load limits alone, and books its part. A request with an item passes
 /// the hold too. Its decision then sheds it, as it does under no
@@ -339,10 +336,10 @@ fn a_model_with_no_encoder_holds_no_request_by_its_encoders_line() {
 #[tokio::test(start_paused = true)]
 async fn an_empty_pool_of_the_encoders_gives_no_ticket_its_turn() {
     // One prefill of one send, and the encoders' load limit.
-    let lines = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let lines = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+    });
     let mut document = by_turns();
     document.view.max_report_age_ms = Some(15_000);
     let engine = holding(document, lines);
@@ -395,10 +392,10 @@ async fn a_ticket_with_an_item_whose_encoders_left_waits_for_its_pairs_line() {
     // The prefills' load limit reads their reports beside this host's
     // sends: one waits where one fits. The encoders' load limit reads their
     // reports.
-    let lines = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1, "load.queued": 1 }, "capacity_per_worker": 1 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
-    ]);
+    let lines = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }, { "name": "load.queued" }] }],
+        "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+    });
     let mut document = by_turns();
     document.view.max_report_age_ms = Some(15_000);
     let engine = holding(document, lines);
@@ -523,8 +520,7 @@ async fn a_crossed_line_of_the_encoders_holds_a_request_with_an_item_and_one_wit
 #[test]
 fn no_hold_takes_a_request_with_an_item_of_another_plans_binding() {
     // One prefill of one send.
-    let lines =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let lines = json!({ "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let pair = PolicySpec::pair_presets("round_robin", "round_robin").expect("the presets");
     let engine = holding(pair, lines);
     let three = Three::of([1, 1, 1], |_, _| false);

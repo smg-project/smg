@@ -14,22 +14,26 @@ type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 /// [`full_at_two`] under a load limit that reopens at a quarter of its
 /// ceiling: it stands crossed while one of the two requests is out.
 fn crossed_at_two(right: bool) -> AppliedSpec {
-    full_at_two(right, serde_json::json!(0.25))
+    full_at_two(right, serde_json::json!(25))
 }
 
 /// The `round_robin` preset as generation 1 with an admission that holds
-/// every band under zero, under one load limit of one send a worker with
-/// the reopen mark `reopen`. With `right`, a queue of its scheduler gives
+/// every band under zero. Its load limit of one send a worker reopens at
+/// `reopen` percent of its ceiling. With `right`, a scheduler queue gives
 /// the bands from -10 to -1 the right to put a placed request of a lower
 /// band out. Over two workers two requests fill the load limit.
 fn full_at_two(right: bool, reopen: serde_json::Value) -> AppliedSpec {
     let document = PolicySpec::preset("round_robin").expect("a preset of this build");
     let load_limit = serde_json::json!({
-        "used": { "sent.requests": 1 },
-        "capacity_per_worker": 1,
-        "reopen": reopen,
+        "limit": 1,
+        "metrics": [{ "name": "sent.requests" }],
+        "reopen_at_percent": reopen,
     });
-    granting(document, serde_json::json!([load_limit]), right)
+    granting(
+        document,
+        serde_json::json!({ "single": [load_limit] }),
+        right,
+    )
 }
 
 /// `document` as generation 1, whose first binding names an admission that
@@ -268,7 +272,7 @@ fn a_named_lease_that_ends_behind_its_first_byte_leaves_no_room_owed() {
 #[test]
 fn a_lease_that_nobody_named_leaves_the_list_at_its_end() {
     // The load limit reopens under its ceiling, as by default.
-    let bed = bed_of(full_at_two(true, serde_json::json!(0.9)));
+    let bed = bed_of(full_at_two(true, serde_json::json!(90)));
     let store = &bed.0;
     let hand = open(store, GATEWAY);
     let session = session_of(store, GATEWAY);

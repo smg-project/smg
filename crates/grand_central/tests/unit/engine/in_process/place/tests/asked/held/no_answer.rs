@@ -14,7 +14,7 @@ use crate::{
 
 /// The load limits of one that reads a load report beside its sends.
 fn reading() -> serde_json::Value {
-    json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 64 }])
+    json!({ "single": [{ "limit": 64, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] })
 }
 
 /// The document of [`admitting`] under `mode`, whose admission states
@@ -168,17 +168,16 @@ async fn placed_under_a_signal(by_signal: serde_json::Value) {
 /// under no such load limit.
 #[tokio::test(start_paused = true)]
 async fn an_ask_no_later_one_mends_is_placed_under_a_load_limit_that_names_a_signal() {
-    let in_sum =
-        json!([{ "used": { "sent.requests": 1, "signal.held": 1 }, "capacity_per_worker": 100 }]);
+    let in_sum = json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }, { "name": "signal.held" }] }] });
     placed_under_a_signal(in_sum).await;
 }
 
-/// So does a load limit whose capacity is a signal, under a sum of sends
+/// So does a load limit that takes its limit from a signal and sums sends
 /// alone: its ceiling is its workers' values, and the host hears none.
 #[tokio::test(start_paused = true)]
 async fn an_ask_no_later_one_mends_is_placed_under_a_load_limit_whose_capacity_is_a_signal() {
     let as_capacity =
-        json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": "signal.held" }]);
+        json!({ "single": [{ "limit": "signal.held", "metrics": [{ "name": "sent.requests" }] }] });
     placed_under_a_signal(as_capacity).await;
 }
 
@@ -208,7 +207,7 @@ async fn a_first_ask_of_bindings_in_part_is_judged_by_a_load_limit_of_sends() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     // Two workers of one send each: the load limit's ceiling is two.
-    let sends = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let sends = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let host = Host::of(holds(in_part(limited("enforce", sends))), 2, &peer);
     let request = host.request();
     let first = host.engine.place(&request).expect("room");
@@ -233,10 +232,9 @@ async fn a_first_ask_of_bindings_in_part_is_judged_by_a_load_limit_of_sends() {
 async fn an_ask_no_later_one_mends_is_placed_under_one_load_limit_of_each_kind() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let of_each = json!([
-        { "used": { "sent.requests": 1 }, "capacity_per_worker": 64 },
-        { "used": { "load.queued": 1 }, "capacity_per_worker": 64 }
-    ]);
+    let of_each = json!({
+        "single": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }, { "limit": 64, "metrics": [{ "name": "load.queued" }] }],
+    });
     let document = charging(limited("enforce", of_each));
     let host = Host::of(holds(document), 2, &peer);
     let request = host.request();
@@ -260,7 +258,7 @@ async fn an_ask_with_no_answer_at_its_turn_leaves_the_engines_own_ticket_to_the_
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     // Two workers of one send each: the load limit's ceiling is two.
-    let sends = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let sends = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let host = Host::of(holds(in_part(limited("enforce", sends))), 2, &peer);
     let request = host.request();
     let first = host.engine.place(&request).expect("room");
@@ -277,8 +275,7 @@ async fn an_ask_with_no_answer_at_its_turn_leaves_the_engines_own_ticket_to_the_
 
     // A spec whose load limit reads a report beside its sends is put in
     // force behind that turn.
-    let by_report =
-        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let by_report = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut next = in_part(limited("enforce", by_report));
     next.generation = 2;
     let catalog = StageRegistry::builtin()
@@ -469,8 +466,7 @@ async fn a_spec_put_in_force_under_a_controller_tells_no_load_limit_that_reads_a
     let first = unasked(&host, &request).await;
     drop(first.expect("the host's own engine places it"));
 
-    let by_report =
-        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 32 }]);
+    let by_report = json!({ "single": [{ "limit": 32, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut next = limited("enforce", by_report);
     next.generation = 2;
     let catalog = StageRegistry::builtin()
@@ -520,7 +516,7 @@ async fn a_load_limit_of_sends_keeps_its_rows_and_its_judgment_under_a_controlle
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     // Two workers of one send each: the load limit's ceiling is two.
-    let sends = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let sends = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let host = Host::of(holds(limited("enforce", sends)), 2, &peer);
     let request = host.request();
     let first = unasked(&host, &request).await;
@@ -557,8 +553,7 @@ async fn a_request_placed_behind_the_store_of_a_spec_takes_no_ticket_under_a_con
     let first = unasked(host, &request).await;
     drop(first.expect("the host's own engine places it"));
 
-    let by_report =
-        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 32 }]);
+    let by_report = json!({ "single": [{ "limit": 32, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut next = limited("enforce", by_report);
     next.generation = 2;
     let catalog = StageRegistry::builtin()

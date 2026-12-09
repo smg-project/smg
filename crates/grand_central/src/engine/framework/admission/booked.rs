@@ -58,7 +58,7 @@ use super::put_out::OfLease;
 use super::{
     crossed_for,
     limits::{self, Charged},
-    Admitted, Engine, LoadLimitRule, LoadLimits, Part, Sums, POOLS, UNLISTED, WAITS,
+    percent_of, Admitted, Engine, LoadLimitRule, LoadLimits, Part, Sums, POOLS, UNLISTED, WAITS,
 };
 use crate::{
     document::spec::QueueOrder,
@@ -841,7 +841,14 @@ impl LoadLimits {
             if ceiling <= 0.0 {
                 continue;
             }
+            // The test goes first: a use at its ceiling leaves no room,
+            // whatever the difference reads.
             let room = ceiling - used;
+            let room = if super::reaches(used, ceiling) {
+                room.min(0.0)
+            } else {
+                room
+            };
             if room / ceiling < tightest {
                 tightest = room / ceiling;
                 measure = Measure {
@@ -995,40 +1002,38 @@ impl LoadLimits {
             // the test of an encoders' load limit laid the loop anew, and
             // each load limit of a judged request paid 3 instructions for
             // it, counted with Callgrind.
-            if used >= ceiling {
+            if super::reaches(used, ceiling) {
                 holds &= !self.closes_full(rule, sums, ceiling, part.level());
                 continue;
             }
             // A part is over the whole ceiling by the load limit's own. One
             // over its band's ceiling alone holds nowhere: the reserves over
             // its band stay free.
-            holds &= if asked > whole {
-                // The parts that the other requests try.
-                let others = if among {
-                    used + tried - asked
-                } else {
-                    used + tried
-                };
-                others <= rule.reopen * ceiling
-            } else {
+            holds &= if super::fits(asked, whole) {
                 // What the host added since the reports, tried, booked
                 // or sent, with the part judged.
                 let others = added + tried;
                 let with = if among { others } else { others + asked };
+                // The room holds the part: the use with it is tested
+                // against the ceiling, and no room that a difference
+                // leaves.
+                let roomy = super::fits(held + with, ceiling);
                 if shared {
                     // Two tests. The host's parts beside the one judged
                     // stand inside its share ([`Self::own_bound`]), and
                     // the room holds the part beside them. So a part
                     // larger than the share holds where the room takes
                     // it, and the host stands above its share by one
-                    // part at the most. The room is the ceiling less
+                    // part at the most. The share's bound can be zero
+                    // or under it, where no test of a bound serves: it
+                    // is compared as it stands, over the ceiling less
                     // what the workers hold.
                     let mine = if among { others - asked } else { others };
                     let room = ceiling - held;
-                    mine <= self.own_bound(room, sent) && with <= room
+                    mine <= self.own_bound(room, sent) && roomy
                 } else {
                     // The whole share: the first test follows from the
-                    // second, which stands here as it stood. No part is
+                    // second, which stands here alone. No part is
                     // judged here under a share below 1: such a hold
                     // keeps a booking ([`Hold::keeps`]), and its parts
                     // take the arm above.
@@ -1036,8 +1041,16 @@ impl LoadLimits {
                         self.hold.share >= 1.0,
                         "a hold with a share under 1 keeps a booking"
                     );
-                    with <= self.hold.share * (ceiling - held)
+                    roomy
                 }
+            } else {
+                // The parts that the other requests try.
+                let others = if among {
+                    used + tried - asked
+                } else {
+                    used + tried
+                };
+                super::fits(others, percent_of(ceiling, rule.reopen))
             };
         }
         holds
@@ -1117,7 +1130,9 @@ impl Measure {
 
     /// What a sum of the judgment may be off by, as a share of the load
     /// limit's whole ceiling and the part: far over what its few additions
-    /// round by, and far under any part.
+    /// round by, and far under any part. It stands over the slack of the
+    /// judgment's own tests ([`super::fits`]) too, so no part that the
+    /// look holds is told away here.
     const ROUNDING: f64 = 1e-9;
 
     /// Whether the measure load limit stands at its band's ceiling, or

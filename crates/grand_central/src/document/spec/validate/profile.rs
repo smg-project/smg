@@ -790,9 +790,9 @@ fn filter_of(
 /// One worker's capacity as the field `field` under `at` writes it: a
 /// finite number above zero, or a signal the document declares, with its
 /// column. Under a signal the number is that of a capacity of one: a
-/// row's value scales it. The rule of `has-room` and an admission's load
-/// limit each write the field `capacity_per_worker`: the two hold one
-/// value alike.
+/// row's value scales it. The rule of `has-room` writes it as
+/// `capacity_per_worker` and an admission's load limit as `limit`: the two
+/// hold one value alike.
 pub(super) fn capacity_of(
     capacity: &Capacity,
     signals: &[SignalColumn],

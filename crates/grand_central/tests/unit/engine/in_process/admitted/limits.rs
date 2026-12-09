@@ -480,7 +480,8 @@ fn a_pair_that_waits_for_a_prefills_room_is_charged_once() {
 /// of a held band reads one charge and one judgement behind its two asks.
 #[test]
 fn a_single_request_asked_again_is_neither_charged_nor_judged_again() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
     for admission in document.admissions.values_mut() {
@@ -509,7 +510,8 @@ fn a_single_request_asked_again_is_neither_charged_nor_judged_again() {
 /// and one of a held band is charged first and judged then.
 #[test]
 fn a_rate_limit_counts_a_request_of_every_band_and_the_load_limits_judge_their_own() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     let limits = json!([{ "by": "admission", "requests_per_minute": 2 }]);
     for admission in document.admissions.values_mut() {
@@ -656,7 +658,8 @@ fn a_pushed_amount_pays_no_time_its_counter_idled_ahead_of_the_push() {
 fn a_document_says_whether_an_admission_that_is_on_states_a_limit() {
     let charges = |document: &PolicySpec| hosted(document).in_force().charges;
     let limits = json!([{ "by": "admission", "requests_per_minute": 3 }]);
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let limited = limiting(stock("round_robin"), 1, limits.clone());
     assert!(charges(&limited), "limits alone");
     let load_limited = admitting(stock("round_robin"), 1, load_limits);
@@ -705,7 +708,8 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     assert_eq!(document.spec.engine().asks_of_callers(), (true, false));
     // A load limit beside the rate limit: the admission judges, and no pick
     // decides.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let mut both = admitting(stock("round_robin"), 1, load_limits);
     for admission in both.admissions.values_mut() {
         admission.rate_limits =
@@ -949,7 +953,8 @@ fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_
 /// states a load limit over sends, with a binding of the model `plain` ahead of
 /// it under the admission `capped`, of rate limits alone.
 fn capped_beside_a_load_limit() -> PolicySpec {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let load_limited = admitting(stock("round_robin"), 1, load_limits);
     let mut document = super::beside_a_plain_model(load_limited);
     let capped = json!({

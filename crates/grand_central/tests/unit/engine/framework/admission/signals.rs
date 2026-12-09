@@ -1,5 +1,5 @@
 //! The cases of a load limit that names a signal, in its sum or as its
-//! capacity: where a worker's named values come from, which workers such
+//! limit: where a worker's named values come from, which workers such
 //! a load limit counts, and when a value ends.
 
 use smg_worker::worker::NamedValue;
@@ -23,20 +23,23 @@ fn columns() -> [SignalColumn; 3] {
     ]
 }
 
-/// A load limit of the plan's one pool over `terms` and the signal `held` at
-/// the coefficient `held`, where one is given. Each worker holds `bound`,
-/// times what it states as `room` where `scaled`.
+/// A load limit of the plan's one role over `terms` and the signal `held` at
+/// the multiplier `held`, where one is given. Each worker holds `bound`,
+/// or, where `of_room` names a percent, that percent of what it states
+/// as `room`: `bound` is then what the spec's build keeps, the percent
+/// of one.
 fn reading(
     terms: &[(CostTerm, f64)],
     held: Option<f64>,
     bound: f64,
-    scaled: bool,
+    of_room: Option<u8>,
 ) -> LoadLimitRule {
     let [_, held_column, room_column] = columns();
     let held = held.map(|coefficient| (held_column, coefficient));
     LoadLimitRule {
         signals: held.into_iter().collect(),
-        capacity: scaled.then_some(room_column),
+        capacity: of_room.map(|_| room_column),
+        rest: of_room.unwrap_or(100),
         ..load_limit(terms, bound, None)
     }
 }
@@ -81,19 +84,19 @@ fn told(room: &Room) -> Vec<(f64, f64, u32)> {
     load_limits
 }
 
-/// A load limit sums a signal's term by its coefficient beside the fields of a
-/// report. A load limit whose capacity is a signal holds for each worker what
+/// A load limit sums a signal metric times its multiplier beside the fields of
+/// a report. With a signal as its limit, it holds for each worker what
 /// that worker states, less the headroom. A report restates its own
 /// worker's part in both. A load limit that its workers' values cross clears at
 /// its reopen mark by the values that land, as any load limit does.
 #[test]
 fn a_load_limit_sums_a_signals_term_and_scales_its_bound_by_a_signals_capacity() {
-    // The sum alone, the capacity alone under a headroom of a quarter, and
+    // The sum alone, the limit alone with 25 percent headroom, and
     // both in one load limit.
     let rules = vec![
-        reading(&[(QUEUED, 1.0)], Some(0.5), 100.0, false),
-        reading(&[(QUEUED, 1.0)], None, 0.75, true),
-        reading(&[(QUEUED, 1.0)], Some(0.5), 0.75, true),
+        reading(&[(QUEUED, 1.0)], Some(0.5), 100.0, None),
+        reading(&[(QUEUED, 1.0)], None, 0.75, Some(75)),
+        reading(&[(QUEUED, 1.0)], Some(0.5), 0.75, Some(75)),
     ];
     let room = naming(rules, 2);
     let start = Instant::now();
@@ -145,7 +148,7 @@ fn a_load_limit_sums_a_signals_term_and_scales_its_bound_by_a_signals_capacity()
 fn a_load_limit_that_names_a_signal_counts_a_worker_under_a_fresh_value_alone() {
     let rules = vec![
         load_limit(&[(QUEUED, 1.0)], 10.0, None),
-        reading(&[(QUEUED, 1.0)], Some(1.0), 100.0, false),
+        reading(&[(QUEUED, 1.0)], Some(1.0), 100.0, None),
     ];
     let room = naming(rules, 3);
     let start = Instant::now();
@@ -191,13 +194,13 @@ fn a_load_limit_that_names_a_signal_counts_a_worker_under_a_fresh_value_alone() 
     );
 }
 
-/// A load limit whose capacity is a signal, over two workers of which the
-/// second states `none` as its `room`: a value that states no capacity.
+/// A load limit with a signal as its limit, over two workers of which the
+/// second states `none` as its `room`: a value that gives no positive limit.
 /// That worker is in neither sum, as `has-room` gives such a row no room.
 /// Once the first worker states the same, the load limit counts nobody and
 /// has no room.
 fn counts_no_worker_whose_capacity_reads(none: f64) {
-    let room = naming(vec![reading(&[(QUEUED, 1.0)], None, 0.5, true)], 2);
+    let room = naming(vec![reading(&[(QUEUED, 1.0)], None, 0.5, Some(50))], 2);
     let start = Instant::now();
     let first = [
         (0, vec![stated("room", 8.0)]),
@@ -207,7 +210,7 @@ fn counts_no_worker_whose_capacity_reads(none: f64) {
     assert_eq!(
         told(&room),
         [(1.0, 4.0, 1)],
-        "{none}: the worker that states a capacity"
+        "{none}: the worker that states a positive limit"
     );
     assert_eq!(
         judge(&room.load_limits, &request(-100)),
@@ -219,7 +222,7 @@ fn counts_no_worker_whose_capacity_reads(none: f64) {
     assert_eq!(
         told(&room),
         [(0.0, 0.0, 0)],
-        "{none}: nobody states a capacity"
+        "{none}: nobody states a positive limit"
     );
     assert_eq!(
         judge(&room.load_limits, &request(-100)),
@@ -258,7 +261,7 @@ fn an_engine_whose_load_limits_name_no_signal_makes_no_cell() {
     };
     let plain = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 1);
     assert_eq!(cells(&plain), (vec![0], vec![(1.0, 4.0, 1)]));
-    let named = naming(vec![reading(&[], Some(1.0), 4.0, false)], 1);
+    let named = naming(vec![reading(&[], Some(1.0), 4.0, None)], 1);
     assert_eq!(cells(&named), (vec![columns().len()], vec![(30.0, 4.0, 1)]));
 }
 
@@ -268,7 +271,7 @@ fn an_engine_whose_load_limits_name_no_signal_makes_no_cell() {
 /// report on, and reads no value that the object that left stated.
 #[test]
 fn a_worker_registered_again_at_its_address_begins_with_no_value() {
-    let room = naming(vec![reading(&[], Some(1.0), 100.0, false)], 1);
+    let room = naming(vec![reading(&[], Some(1.0), 100.0, None)], 1);
     let start = Instant::now();
     let loads = stating(&room, &[(0, vec![stated("held", 30.0)])], start);
     room.staffed(&loads, start);

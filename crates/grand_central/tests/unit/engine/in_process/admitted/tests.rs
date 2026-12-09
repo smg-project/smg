@@ -122,7 +122,7 @@ fn load_limits_of(engine: &InProcess) -> Vec<(f64, f64, u32)> {
         assert_eq!(
             load_limit.load_limit,
             load_limits.len(),
-            "the load limits in the document's order"
+            "the load limits in role order, then in each role's list order"
         );
         load_limits.push((load_limit.used, load_limit.ceiling, load_limit.workers));
     });
@@ -149,7 +149,8 @@ fn request(priority: i32, attempt: u8, lists: WorkerLists<'_>) -> PlaceRequest<'
 #[test]
 fn a_request_of_a_held_band_is_judged_counted_and_placed_at_once() {
     // Two workers of two sends each: the load limit's ceiling is four.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&admitting(stock("round_robin"), 1, load_limits));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -231,17 +232,17 @@ fn side(name: &str, worker_type: WorkerType, count: usize) -> Arc<[Arc<dyn Worke
     (0..count).map(ready).collect()
 }
 
-/// A pair is judged once, ahead of its two sides, over the pool of each:
+/// A pair is judged once, ahead of its two sides, over both roles:
 /// its prefills' load limit reads the prefills and its decodes' load limit
 /// the decodes, and each side's send is in its own side's load limit. A
 /// load limit that is at its ceiling makes the answer for the pair.
 #[test]
 fn a_pair_is_judged_once_over_the_pool_of_each_side() {
     // Two prefills of one send each, and two decodes of two.
-    let load_limits = json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 },
-    ]);
+    let load_limits = json!({
+        "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&admitting(presets, 1, load_limits));
     let prefills = side("prefill", WorkerType::Prefill, 2);
@@ -307,7 +308,7 @@ fn paired<'a>(published: &'a [PublishedList; 2], classes: &'a PartnerClasses) ->
 #[test]
 fn a_pair_under_an_admission_is_judged_once_and_keeps_its_draws() {
     let load_limits =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+        json!({ "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let presets = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
     let draws = |document: &PolicySpec| applied(document).engine().pairs_drawn();
     assert!(draws(&presets), "a pair that picks of two draws");
@@ -339,7 +340,7 @@ fn a_pair_under_an_admission_is_judged_once_and_keeps_its_draws() {
 #[test]
 fn a_pair_of_a_band_not_held_enters_its_lists_in_the_load_limits() {
     let load_limits =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+        json!({ "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&admitting(presets, 1, load_limits));
     let prefills = side("prefill", WorkerType::Prefill, 2);
@@ -393,7 +394,7 @@ impl LendsLists for Hands<'_> {
 #[test]
 fn a_pair_decided_with_no_lease_is_judged_at_each_first_decision() {
     let load_limits =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+        json!({ "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&admitting(presets, 1, load_limits));
     let prefills = side("prefill", WorkerType::Prefill, 2);
@@ -435,7 +436,7 @@ fn a_pair_decided_with_no_lease_is_judged_at_each_first_decision() {
 #[test]
 fn a_pair_handed_made_is_judged_in_its_band_as_cut_to_its_tenants_highest() {
     let load_limits =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+        json!({ "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = admitting(presets, 1, load_limits);
     let highest = TenantSpec {
@@ -487,7 +488,7 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
     // Two prefills of two sends each: this host's half of that room is two,
     // and it places one part more.
     let load_limits =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+        json!({ "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = admitting(presets, 1, load_limits);
     let admission = document.admissions.get_mut("batch");
@@ -573,7 +574,7 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
 #[test]
 fn a_pair_declined_for_its_wires_is_not_judged() {
     let load_limits =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+        json!({ "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&admitting(presets, 1, load_limits));
     let prefills = side("prefill", WorkerType::Prefill, 2);
@@ -632,8 +633,7 @@ fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
 /// holds.
 #[tokio::test(start_paused = true)]
 async fn the_load_limits_follow_the_snapshots_and_the_upkeep_of_the_engines_task() {
-    let load_limits =
-        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 10 }]);
+    let load_limits = json!({ "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     document.view.max_report_age_ms = Some(15_000);
     let engine = hosted(&document);
@@ -695,7 +695,8 @@ async fn the_load_limits_follow_the_snapshots_and_the_upkeep_of_the_engines_task
 /// send states it.
 #[tokio::test(start_paused = true)]
 async fn a_send_its_sessions_rule_keeps_from_the_profile_is_in_its_admissions_load_limit() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 10 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
@@ -758,7 +759,8 @@ async fn a_send_its_sessions_rule_keeps_from_the_profile_is_in_its_admissions_lo
 /// its send behind the apply too.
 #[tokio::test(start_paused = true)]
 async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
-    let load_limits = || json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 10 }]);
+    let load_limits =
+        || json!({ "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = admitting(stock("round_robin"), 1, load_limits());
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
@@ -841,7 +843,8 @@ async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
 /// document starts at zero.
 #[test]
 fn a_count_goes_on_under_a_later_document_that_keeps_its_name() {
-    let load_limits = || json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        || json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&admitting(stock("round_robin"), 1, load_limits()));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -885,7 +888,8 @@ fn a_count_goes_on_under_a_later_document_that_keeps_its_name() {
 /// as it was: one pick.
 #[test]
 fn a_place_under_an_admission_that_is_on_is_not_one_pick() {
-    let load_limits = || json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        || json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let place = |document: &PolicySpec| {
         let engine = hosted(document);
         match engine.spec().place_for(MODEL, Phase::Single) {
@@ -906,7 +910,8 @@ fn a_place_under_an_admission_that_is_on_is_not_one_pick() {
 /// and its request is judged and counted once.
 #[test]
 fn a_call_that_decides_again_judges_its_request_once() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = stock("round_robin");
     let profile = document.profiles.get_mut("round_robin");
     let filters = &mut profile.expect("the preset's profile").filter;
@@ -984,7 +989,8 @@ impl Picker for PlacesWithin {
 /// too, at whichever ask it stands inside.
 #[test]
 fn a_request_a_stage_places_inside_another_calls_later_ask_is_judged() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = stock("round_robin");
     let healthy = FilterSpec::Name("healthy".to_owned());
     for profile in document.profiles.values_mut() {
@@ -1033,7 +1039,7 @@ fn a_request_a_stage_places_inside_another_calls_later_ask_is_judged() {
 #[test]
 fn a_pairs_call_that_decides_again_judges_its_pair_once() {
     let load_limits =
-        json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+        json!({ "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let mut presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     for profile in presets.profiles.values_mut() {
         let filters = &mut profile.filter;
@@ -1070,7 +1076,8 @@ fn a_pairs_call_that_decides_again_judges_its_pair_once() {
 /// the call's first ask all the same.
 #[test]
 fn a_request_that_names_its_worker_is_judged_once() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = stock("round_robin");
     let keyed = KeySourceSpec {
         header: Some("x-session".to_owned()),
@@ -1112,7 +1119,8 @@ fn a_send_that_no_lease_states_is_in_the_load_limits_of_the_document_in_force() 
     };
     // Placed under no admission: the placement owes its send alone.
     let mut early = place();
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let on = applied(&admitting(stock("power_of_two"), 2, load_limits));
     engine.apply(on).expect("a number above the standing one");
     // A request of the held band is judged: its list staffs the load limits.
@@ -1162,7 +1170,8 @@ fn beside_a_plain_model(mut document: PolicySpec) -> PolicySpec {
 /// requests are placed ahead of every lease.
 #[test]
 fn a_place_beside_another_bindings_admission_owes_its_send_once_a_pool_names_its_list() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let document = beside_a_plain_model(admitting(stock("round_robin"), 1, load_limits));
     let engine = hosted(&document);
     let words = engine.loaded().document;
@@ -1237,7 +1246,8 @@ fn a_place_beside_another_bindings_admission_owes_its_send_once_a_pool_names_its
 /// placed ahead of the pool's first request owe theirs.
 #[test]
 fn a_decision_over_bare_facts_beside_another_bindings_admission_holds_no_lease() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let document = beside_a_plain_model(admitting(stock("power_of_two"), 1, load_limits));
     let engine = hosted(&document);
     let words = engine.loaded().document;
@@ -1294,11 +1304,12 @@ fn a_decision_over_bare_facts_beside_another_bindings_admission_holds_no_lease()
 /// `number`, an admission whose one load limit counts sends at its first
 /// binding, and a binding of the model `plain` that names none.
 fn beside_a_load_limit_of_sends(number: u64) -> PolicySpec {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     beside_a_plain_model(admitting(stock("round_robin"), number, load_limits))
 }
 
-/// A pushed document that names the same pools lists nobody anew: the
+/// A pushed document that names the same roles lists nobody anew: the
 /// workers the standing pools' lists named go on with the counts of sends.
 /// A plain request placed behind the push, ahead of every request of the
 /// admission's model under the new document, owes its send, and the load limit
@@ -1373,8 +1384,7 @@ fn a_pool_between_two_lists_of_its_host_keeps_its_workers_owing() {
 /// load limit reads what each worker was sent and what its report says
 /// waits at it, under an age limit of reports that no case reaches.
 fn beside_a_load_limit_of_reports() -> PolicySpec {
-    let load_limits =
-        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 10 }]);
+    let load_limits = json!({ "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut document = beside_a_plain_model(admitting(stock("round_robin"), 1, load_limits));
     document.view.max_report_age_ms = Some(15_000);
     document
@@ -1516,7 +1526,8 @@ fn a_stage_that_a_pushed_document_brings_reads_no_send_that_owed_none() {
     judged_over(engine, &members);
     assert!(plain_sent(engine, &members), "a pool names its workers");
     // The pushed document draws two rows by what each was sent.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let pushed = beside_a_plain_model(admitting(stock("power_of_two"), 2, load_limits));
     let pushed = engine.apply(applied(&pushed));
     pushed.expect("a number above the standing one");
@@ -1587,7 +1598,8 @@ fn a_spec_whose_counts_serve_its_load_limits_alone_writes_no_time_limit_of_a_sen
 #[test]
 fn a_place_beside_another_bindings_admission_is_asked_ahead_of_its_maker() {
     use crate::engine::{decision::ShedReason, in_process::document::SingleFirst, Unplaced};
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let alone = admitting(stock("round_robin"), 1, load_limits);
     let first = hosted(&alone).in_force().single_first;
     assert_eq!(first, SingleFirst::Decision, "no place one pick decides");
@@ -1671,7 +1683,8 @@ fn a_pick_inside_a_decision_owes_its_send_once_a_pool_names_its_list() {
 #[test]
 fn a_list_whose_word_names_no_pick_is_asked_a_decision_by_that_words_model_alone() {
     use crate::engine::in_process::document::SingleFirst;
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let document = beside_a_plain_model(admitting(stock("round_robin"), 1, load_limits));
     let engine = hosted(&document);
     assert_eq!(engine.in_force().single_first, SingleFirst::Owing);
@@ -1721,7 +1734,8 @@ fn a_list_whose_word_names_no_pick_is_asked_a_decision_by_that_words_model_alone
 #[test]
 fn a_rule_that_refuses_a_pick_beside_an_admission_is_answered_by_a_leased_decision() {
     use crate::engine::records::worker_id;
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
     let document = beside_a_plain_model(admitting(stock("random"), 1, load_limits));
     let engine = hosted(&document);
     assert!(engine.loaded().document.first_ask.owes_sends_unadmitted);
@@ -1769,7 +1783,7 @@ fn a_send_owed_under_no_lease_is_in_a_load_limit_of_the_tokens_left_to_prefill()
     use crate::engine::Prompt;
     // Two workers of 4,096 tokens each: the load limit's ceiling is 8,192.
     let load_limits =
-        json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 4096 }]);
+        json!({ "single": [{ "limit": 4096, "metrics": [{ "name": "sent.uncached_tokens" }] }] });
     let document = beside_a_plain_model(admitting(stock("round_robin"), 1, load_limits));
     let engine = hosted(&document);
     let words = engine.loaded().document;
@@ -1830,7 +1844,7 @@ fn owed_behind_a_leased_send_of_text(
     };
     // Two workers of 8,192 tokens each: the load limit's ceiling is 16,384.
     let load_limits =
-        json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 8192 }]);
+        json!({ "single": [{ "limit": 8192, "metrics": [{ "name": "sent.uncached_tokens" }] }] });
     let document = beside_a_plain_model(admitting(stock("cache_aware"), 1, load_limits));
     let (engine, _tree) = lending_text(applied(&document));
     let engine: &'static InProcess = Box::leak(Box::new(engine));

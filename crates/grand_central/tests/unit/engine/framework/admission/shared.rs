@@ -91,8 +91,8 @@ fn a_restate_states_the_hosts_own_sends_beside_what_its_workers_hold() {
     );
 }
 
-/// The third word holds every `sent.` term of the use: a send's request
-/// and its tokens, each by its coefficient, and the send of a pick that
+/// The third word holds every `sent.` metric of the use: a send's request
+/// and its tokens, each by its multiplier, and the send of a pick that
 /// a sessions rule keeps from the profile, which the admissions' own
 /// count takes. One request and 300 tokens of the side's count, one
 /// request and 100 tokens of the admissions' own: 2 and half of 400.
@@ -123,7 +123,7 @@ fn the_third_word_holds_each_sent_term_and_the_admissions_own_count() {
     assert_eq!(
         room.load_limits.sums[0].whole_and_sent(),
         (202.0, 1000.0, 202.0),
-        "each term of both counts is the host's own"
+        "each metric of both counts is the host's own"
     );
 }
 
@@ -273,7 +273,7 @@ fn of_a_thousand(share: f64, reports: i32, start: Instant) -> (Room, Arc<Dispatc
         ..COUNT_ONLY
     };
     let rule = LoadLimitRule {
-        reopen: 0.9,
+        reopen: 90,
         ..load_limit(&terms, 1000.0, Some(&tally))
     };
     let room = room_holding(hold, |_| vec![rule], 1);
@@ -425,7 +425,7 @@ fn a_part_larger_than_the_share_holds_under_its_bands_own_ceiling() {
             ..COUNT_ONLY
         };
         let rule = LoadLimitRule {
-            reopen: 0.9,
+            reopen: 90,
             ..load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally))
         };
         let room = room_holding(hold, |_| vec![rule], 1);
@@ -574,7 +574,7 @@ fn an_arrival_asks_a_victim_by_the_larger_of_the_bookings_two_lacks() {
     };
     let terms = [(QUEUED, 1.0), (CostTerm::SentTokens, 1.0)];
     let rule = LoadLimitRule {
-        reopen: 0.9,
+        reopen: 90,
         ..load_limit(&terms, 1000.0, Some(&tally))
     };
     let room = room_holding(hold, |_| vec![rule], 1);

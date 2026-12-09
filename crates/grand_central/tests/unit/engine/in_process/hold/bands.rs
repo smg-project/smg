@@ -23,7 +23,8 @@ use crate::engine::{
 #[test]
 fn a_band_reads_its_entrys_longest_wait_and_cap() {
     // Two workers of one send each: the load limit's ceiling is two.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let queues = json!([
         { "priority": { "max": -101 }, "size": 3, "timeout_ms": 1000 },
         { "priority": { "min": -100, "max": -100 }, "size": 1, "timeout_ms": 250 },
@@ -92,7 +93,8 @@ fn a_band_reads_its_entrys_longest_wait_and_cap() {
 #[test]
 fn the_count_of_an_entrys_own_cap_is_told_where_an_entry_is_listed() {
     let told = |mode: AdmissionMode, queues: Option<Value>| {
-        let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+        let load_limits =
+            json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
         let mut document = holding(stock("round_robin"), 1, load_limits, 3);
         if let Some(queues) = queues {
             document = queued(document, queues);
@@ -163,7 +165,8 @@ fn counted_in(engine: &InProcess, band: Option<i32>, result: AdmissionResult) ->
 async fn a_band_under_a_reserve_waits_while_the_reserve_takes_the_band_over_it() {
     // Two workers of two sends each: the load limit's ceiling is four, and
     // the bands under the queue read two of it.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&reserving(holding(stock("round_robin"), 1, load_limits, 3)));
     let members = PublishedList::new(pool(2));
     let place = |priority: i32, ticket: Option<Ticket>| {
@@ -209,7 +212,8 @@ async fn a_starved_ticket_takes_the_room_a_reserve_keeps_from_its_band() {
     // One worker of two sends: the load limit's ceiling is two. The bands
     // from -10 to -1 reserve three quarters of it, so the bands under them
     // read half a send. The band -100 ages at a tenth of a second.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let queues = json!([
         { "priority": { "max": -101 }, "size": 3, "timeout_ms": 1000 },
         {
@@ -283,7 +287,9 @@ fn a_rooms_look_says_what_its_booking_says_over_each_kind_of_load_limit() {
     // the bands under a reserve read 1,000 of it. A first request of the
     // band -5 has the model's list asked, and books 600.
     let answer = |term: &str, reserves: bool, part: Part, band: i32, look: bool| {
-        let load_limits = json!([{ "used": { term: 1 }, "capacity_per_worker": 1000 }]);
+        let load_limits = json!({
+            "single": [{ "limit": 1000, "metrics": [{ "name": term }] }],
+        });
         let mut document = holding(stock("round_robin"), 1, load_limits, 3);
         if reserves {
             document = reserving(document);
@@ -370,7 +376,8 @@ fn a_rooms_look_says_what_its_booking_says_over_each_kind_of_load_limit() {
 fn a_reserve_under_count_only_counts_what_it_would_hold_and_places_it() {
     // Two workers of two sends each: the load limit's ceiling is four, and
     // the bands under the queue read two of it.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = log_hosted(&reserving(logging(
         stock("round_robin"),
         1,
@@ -407,7 +414,8 @@ fn a_reserve_under_count_only_counts_what_it_would_hold_and_places_it() {
 fn a_request_over_its_bands_ceiling_alone_waits_on_an_idle_pool() {
     // One worker of one send: the load limit's ceiling is one, and the
     // bands under the queue read half of it, less than one request.
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&reserving(holding(stock("round_robin"), 1, load_limits, 3)));
     let members = PublishedList::new(pool(1));
     let place = |priority: i32| {
@@ -427,7 +435,8 @@ fn a_request_over_its_bands_ceiling_alone_waits_on_an_idle_pool() {
 /// its band's ceiling holds less than its part, on an idle pool too.
 #[test]
 fn a_request_over_its_bands_ceiling_alone_is_counted_would_hold() {
-    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = log_hosted(&reserving(logging(
         stock("round_robin"),
         1,
@@ -457,11 +466,13 @@ async fn a_load_limit_clears_for_a_band_at_the_reopen_mark_of_its_own_ceiling() 
     // Four workers of two sends each: the load limit's ceiling is eight,
     // and it reopens at four. The bands under the queue read four of it,
     // and reopen at two.
-    let load_limits = json!([{
-        "used": { "sent.requests": 1 },
-        "capacity_per_worker": 2,
-        "reopen": 0.5,
-    }]);
+    let load_limits = json!({
+        "single": [{
+            "limit": 2,
+            "metrics": [{ "name": "sent.requests" }],
+            "reopen_at_percent": 50,
+        }],
+    });
     let engine = hosted(&reserving(holding(stock("round_robin"), 1, load_limits, 8)));
     let members = PublishedList::new(pool(4));
     let place = |priority: i32, ticket: Option<Ticket>| {
@@ -504,4 +515,156 @@ async fn a_load_limit_clears_for_a_band_at_the_reopen_mark_of_its_own_ceiling() 
     assert_eq!(engine.turn(lower).await, Turn::Now);
     let lower = place(-100, Some(lower)).expect("its turn came");
     drop((upper, lower, low));
+}
+
+/// A percent is a whole number, and a whole ceiling and a whole mark stand
+/// exactly. A limit less its headroom takes its whole ceiling of requests,
+/// and the next one waits: 63 of 90 behind 30 percent, where the share 0.7
+/// times 90 stands a step under 63, and 400 of 625 behind 36 percent. A
+/// crossed load limit clears at its whole mark and stays crossed one request
+/// over it: 29 of 100, 63 of 90 and 29 of 50, where the shares 0.29, 0.7
+/// and 0.58 each stand a step under. A load limit that writes no headroom
+/// keeps its whole limit: each row of a mark fills it.
+#[tokio::test]
+async fn a_whole_ceiling_and_a_whole_mark_stand_exactly() {
+    // One worker under the one percent that the case writes.
+    let hosting = |limit: u16, field: &str, percent: u8| {
+        let mut load_limit = json!({ "limit": limit, "metrics": [{ "name": "sent.requests" }] });
+        load_limit[field] = json!(percent);
+        let load_limits = json!({ "single": [load_limit] });
+        hosted(&holding(stock("round_robin"), 1, load_limits, 8))
+    };
+    let members = PublishedList::new(pool(1));
+    let place = |engine: &'static InProcess, ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+
+    for (limit, percent, ceiling) in [(90_u16, 30_u8, 63_u16), (625, 36, 400)] {
+        let engine = hosting(limit, "headroom_percent", percent);
+        let placed: Vec<_> = (0..ceiling)
+            .map(|_| place(engine, None).expect("under the ceiling"))
+            .collect();
+        assert_eq!(held(engine).0, [f64::from(ceiling)], "{percent}");
+        let over = place(engine, None).map(|_| ());
+        assert!(
+            matches!(over, Err(Unplaced::Held(_))),
+            "{percent}: the ceiling is {ceiling}: {over:?}"
+        );
+        drop(placed);
+    }
+
+    for (limit, percent, mark) in [(100_u16, 29_u8, 29_u16), (90, 70, 63), (50, 58, 29)] {
+        let engine = hosting(limit, "reopen_at_percent", percent);
+        let mut placed: Vec<_> = (0..limit)
+            .map(|_| place(engine, None).expect("under the ceiling"))
+            .collect();
+        let ticket = match place(engine, None).map(|_| ()) {
+            Err(Unplaced::Held(ticket)) => ticket,
+            other => panic!("the load limit is full: {other:?}"),
+        };
+        // The use behind the upkeep's pass, which gives a ticket that fits
+        // its turn.
+        let swept = || {
+            engine.sweep(Instant::now());
+            held(engine).0
+        };
+        let over = f64::from(mark + 1);
+        placed.truncate(usize::from(mark + 1));
+        assert_eq!(swept(), [over], "{percent}: crossed over the mark");
+        placed.truncate(usize::from(mark));
+        assert_eq!(swept(), [over], "{percent}: the ticket's turn books");
+        assert_eq!(engine.turn(ticket).await, Turn::Now);
+        let turned = place(engine, Some(ticket)).expect("its turn came");
+        drop((turned, placed));
+    }
+}
+
+/// A full load limit is crossed at its whole ceiling, and waits for its
+/// reopen mark. A limit of 100 less 15 percent is 85: the worker takes 85
+/// requests, and the next one waits. It still waits while requests end,
+/// down to 77 in flight, and takes its turn at 76: the mark is 90 percent
+/// of 85, which is 76.5. A ceiling a step over 85 is never reached: the
+/// load limit would not cross, and the first end would place the request
+/// that waits.
+#[tokio::test]
+async fn a_full_load_limit_is_crossed_at_its_whole_ceiling() {
+    let load_limits = json!({
+        "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }], "headroom_percent": 15 }],
+    });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+    let members = PublishedList::new(pool(1));
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let mut placed: Vec<_> = (0..85)
+        .map(|_| place(None).expect("under the ceiling of 85"))
+        .collect();
+    assert_eq!(held(engine).0, [85.0]);
+    let ticket = match place(None).map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("the load limit is full: {other:?}"),
+    };
+    // The use behind the upkeep's pass, which gives a ticket that fits its
+    // turn, once `left` requests are still in flight.
+    let mut swept = |left: u16| {
+        placed.truncate(usize::from(left));
+        engine.sweep(Instant::now());
+        held(engine).0
+    };
+    for left in [84_u16, 80, 77] {
+        assert_eq!(swept(left), [f64::from(left)], "crossed over its mark");
+    }
+    assert_eq!(swept(76), [77.0], "the ticket's turn books at the mark");
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let turned = place(Some(ticket)).expect("its turn came");
+    drop((turned, placed));
+}
+
+/// Request 24 passes and request 25 waits. Ten workers under a limit of 3
+/// and a headroom of 20 percent hold 2.4 each, and 24 together: the sum of
+/// the ten bounds reads 23.999999999999996, a step under 24. A use within
+/// one part in two to the 40th of a ceiling is at it, so the pool takes
+/// its 24 requests, is full there, and holds the next.
+#[test]
+fn request_24_passes_and_request_25_waits() {
+    let load_limits = json!({
+        "single": [{ "limit": 3, "metrics": [{ "name": "sent.requests" }], "headroom_percent": 20 }],
+    });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+    let members = PublishedList::new(pool(10));
+    let place = || {
+        let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let placed: Vec<_> = (0..24)
+        .map(|_| place().expect("under the ceiling of 24"))
+        .collect();
+    assert_eq!(held(engine).0, [24.0]);
+    let over = place().map(|_| ());
+    assert!(
+        matches!(over, Err(Unplaced::Held(_))),
+        "the ceiling is 24: {over:?}"
+    );
+    drop(placed);
+}
+
+/// A headroom of 0 computes nothing: a limit stands as its spec writes it.
+/// A limit of 0.007 keeps its own bits as the worker's ceiling, where 0.007
+/// times 100 over 100 is another number.
+#[test]
+fn a_limit_under_no_headroom_stands_as_written() {
+    let load_limits = json!({
+        "single": [{ "limit": 0.007, "metrics": [{ "name": "sent.requests", "multiplier": 0.001 }] }],
+    });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+    let members = PublishedList::new(pool(1));
+    // The first ask enters the worker in the load limit.
+    let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
+    let placed = engine.place(&request).expect("under the ceiling");
+    let mut ceilings = Vec::new();
+    engine.admission_load_limits(|load_limit| ceilings.push(load_limit.ceiling.to_bits()));
+    assert_eq!(ceilings, [0.007_f64.to_bits()]);
+    drop(placed);
 }

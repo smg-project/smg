@@ -84,7 +84,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `headroom` | number | 0 to under 1 | `0` | The share of the capacity kept free. |
 
 A rule that writes the old word `capacity` is refused at that word, and the refusal names `capacity_per_worker`.
-The old word stays known for one release, as [an admission's old words](#the-seven-words-of-the-old-layout) do.
+The old word stays known for one release, as [an admission's old words](#the-six-words-of-the-old-layout) do.
 
 The value names of `used` are these, or `signal.<name>`:
 
@@ -169,7 +169,7 @@ The `least-cost` weight is at most 1e15.
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `load_limits` | list of load limits | At most 4; only with a `scheduler` | `[]` | What the workers can hold: the limits that the scheduler holds requests for. |
+| `load_limits` | map from role to list of load limits | At least one per listed role, at most 4 in all. A nonempty map requires a `scheduler` | Unset | The limits that the scheduler holds requests for. Each key is a role (`single`, `prefill`, `decode` or `encode`) of the plan of every binding that names the admission. |
 | `scheduler` | map | See below; only with a load limit | Unset; required with a load limit | The queues that hold requests while a load limit is full. |
 | `share` | number or `auto` | Above 0, at most 1; `auto` is one part of as many as the host counts, and the whole in a host that states no count | `auto` | The part of a load limit's room and a rate limit's budget one host may use. |
 | `rate_limits` | list of rate limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
@@ -178,18 +178,19 @@ An admission that a binding names is on.
 One that no binding names is checked for its shape and does nothing.
 A load limit and a scheduler come together: a spec that writes one without the other is refused.
 
-### `admissions.<name>.load_limits[]`
+### `admissions.<name>.load_limits.<role>[]`
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `pool` | string | A side of the plan of each binding that names the admission | The one side of `single` | The side whose pool the load limit reads. |
-| `used` | map of value name to coefficient | At least one; no coefficient of 0 | Required | The pool's used amount, summed as `has-room` sums it. A `sent.` term leaves out each send whose request ended, where its host tells that end and no `sent_ttl_ms` is set. |
-| `capacity_per_worker` | number, or `signal.<name>` | A number above 0 | Required | One worker's capacity, in the units of `used`. |
-| `headroom` | number | 0 to under 1 | `0` | The share of the capacity kept free. |
-| `reopen` | number | Above 0, at most 1 | `0.9` | The share of the ceiling at which a crossed load limit clears. |
+| `limit` | number, or `signal.<name>` | A number above 0 | Required | The most for one worker, in the units of `metrics`. |
+| `metrics` | list of metrics | At least one | Required | What is measured against the limit. A `sent.` metric leaves out each send whose request ended, where its host tells that end and no `sent_ttl_ms` is set. |
+| `metrics[].name` | string | A `load.` or `sent.` name, or `signal.<name>`. No `request.` or `candidate.` name. No name twice in one load limit | Required | The worker value this metric reads. |
+| `metrics[].multiplier` | number | From -1e15 to 1e15 except 0. Above 0 on a `sent.` metric | `1` | What one unit of the value counts. |
+| `headroom_percent` | number | A whole number, 0 to 99 | `0` | The percent of the limit kept free. |
+| `reopen_at_percent` | number | A whole number, 1 to 100 | `90` | The percent of the ceiling at which a crossed load limit clears. |
 
-One value name of `used` is a load limit's own: `sent.uncached_tokens`, on the `single` side, in a host's own process and in the standalone service.
-A load limit of the `prefill` or `decode` side takes it too in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
+One name in `metrics` is a load limit's own: `sent.uncached_tokens`, for the `single` role, in a host's own process and in the standalone service.
+A load limit of the `prefill` or `decode` role takes it too in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
 Every other load limit refuses it.
 
 ### `admissions.<name>.scheduler`
@@ -230,11 +231,11 @@ A queue that states its `size` and `timeout_ms` alone reserves nothing, does not
 | `burst_s` | integer | 1 to 60 | `60` | The seconds of each amount that a limit's counter holds: what bounds a burst. |
 | `mode` | string | `count-only` or `enforce` | `count-only` | Whether the limit refuses, or only judges and counts. |
 
-### The seven words of the old layout
+### The six words of the old layout
 
 A spec that writes one of these words is refused at the word's path, and the refusal names its new place.
 The words stay known for one release.
-An eighth old word stands outside an admission: the `capacity` of a `has-room` rule, refused the same way and written `capacity_per_worker`.
+A seventh old word stands outside an admission: the `capacity` of a `has-room` rule, refused the same way and written `capacity_per_worker`.
 
 An admission of the old layout that wrote no `priority` held the bands under 0: its queue writes `priority: { max: -1 }`.
 The refusal of `queue_size` says so, and `queue_timeout_ms` moves into that same queue.
@@ -249,7 +250,6 @@ The reader refuses `enabled` on an admission as an unknown field.
 | `admissions.<name>.queue_timeout_ms` | null | A value is refused | A queue's `timeout_ms`, in the queue that takes the `size`. |
 | `admissions.<name>.retry_after_s` | null | A value is refused | `scheduler.retry_after_s` |
 | `admissions.<name>.bands` | null | A value is refused | `scheduler.queues`: an entry's `queue_size`, `queue_timeout_ms` and `queue_order` are a queue's `size`, `timeout_ms` and `order`. |
-| `admissions.<name>.load_limits[].capacity` | null | A value is refused | `capacity_per_worker` |
 
 ## `tenants.<id>`
 

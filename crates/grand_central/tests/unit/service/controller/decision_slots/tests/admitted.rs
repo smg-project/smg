@@ -15,9 +15,9 @@ use crate::{
 };
 
 /// A document of generation 1 whose `bindings` name the admission `batch`:
-/// on under `count-only` with the one load limit `load_limit`, and holding
+/// on under `count-only` with `load_limit` under `role`, and holding
 /// band 0 alone. It is validated over the catalog a controller serves.
-pub(crate) fn admitting(load_limit: &str, bindings: &str) -> AppliedSpec {
+pub(crate) fn admitting(role: &str, load_limit: &str, bindings: &str) -> AppliedSpec {
     let document = format!(
         r#"{{
               "apiVersion": "smg.policy/v1",
@@ -25,7 +25,7 @@ pub(crate) fn admitting(load_limit: &str, bindings: &str) -> AppliedSpec {
               "view": {{ "max_report_age_ms": 60000 }},
               "profiles": {{ "p": {{ "pick": "random" }} }},
               "admissions": {{ "batch": {{
-                "load_limits": [{load_limit}],
+                "load_limits": {{ "{role}": [{load_limit}] }},
                 "scheduler": {{
                   "retry_after_s": {{ "min": 1, "max": 2 }},
                   "queues": [{{
@@ -85,8 +85,12 @@ fn counted(bed: &Bed) -> u32 {
 #[tokio::test]
 async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
     let load_limit =
-        r#"{ "used": { "load.running": 1, "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
-    let spec = admitting(load_limit, r#"{ "profile": "p", "admission": "batch" }"#);
+        r#"{ "limit": 4, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] }"#;
+    let spec = admitting(
+        "single",
+        load_limit,
+        r#"{ "profile": "p", "admission": "batch" }"#,
+    );
     let mut bed = bed(Some(spec), true, (2, 8), []);
     let (stop, stopped) = watch::channel(false);
     let mut task = JoinSet::new();
@@ -123,16 +127,20 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
 
 /// A pair's frame is judged at its prefill, by the engine's own pair
 /// decision, which a controller's decider runs. The load limit reads the sends
-/// to the prefills alone: it counts the pool's worker with no report, and
+/// to the prefills alone. It counts the role's worker with no report, and
 /// the pair passes and is placed.
 #[tokio::test]
 async fn a_pair_of_a_held_band_is_judged_at_a_controllers_decider() {
-    let load_limit =
-        r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
+    let load_limit = r#"{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }"#;
     let bindings = r#"{ "plan": "pd-pair",
                         "profile": { "prefill": "p", "decode": "p" }, "admission": "batch" },
                       { "profile": "p" }"#;
-    let mut bed = bed(Some(admitting(load_limit, bindings)), true, (2, 8), []);
+    let mut bed = bed(
+        Some(admitting("prefill", load_limit, bindings)),
+        true,
+        (2, 8),
+        [],
+    );
     let answer = bed.ask(phased(frame(1, 101), proto::Phase::Prefill)).await;
     assert!(matches!(outcome(&answer), Outcome::Pick(_)), "{answer:?}");
     assert_eq!(judged(&bed), [1, 0]);

@@ -27,8 +27,11 @@ profiles:
 admissions:
   batch:
     load_limits:
-      - used: { load.queued: 1, sent.requests: 1 }
-        capacity_per_worker: 4
+      single:
+        - limit: 4
+          metrics:
+            - name: load.queued
+            - name: sent.requests
     scheduler:
       mode: enforce
       retry_after_s: { min: 10, max: 30 }

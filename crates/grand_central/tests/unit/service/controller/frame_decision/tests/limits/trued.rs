@@ -337,7 +337,7 @@ fn a_retry_is_given_nothing_back_and_its_end_takes_beyond_its_size() {
 /// states the rate limit of [`sixty`].
 fn holding(generation: u64) -> PolicySpec {
     let admission = json!({
-        "load_limits": [{ "used": { "sent.requests": 1.0 }, "capacity_per_worker": 1.0 }],
+        "load_limits": { "single": [{ "limit": 1.0, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },

@@ -542,14 +542,16 @@ admissions:                          # at most 16
         output_tokens_per_minute:
         burst_s: 60                  # 1 to 60; the seconds of each amount that a counter holds
         mode: count-only             # count-only | enforce
-    load_limits:                     # at most 4; what the workers can hold
-      - pool:                        # single | prefill | decode | encode; default the one side of single
-        used:                        # required; the two terms are an example
-          load.queued: 1
-          sent.requests: 1
-        capacity_per_worker: 4       # required; an example: one worker's capacity, or signal.<name>
-        headroom: 0                  # 0 to under 1
-        reopen: 0.9                  # above 0, at most 1
+    load_limits:                     # at most 4 over all roles; what the workers can hold
+      single:                        # single | prefill | decode | encode
+        - limit: 4                   # required; an example: the most for one worker, or signal.<name>
+          metrics:                   # required; the two metrics are an example
+            - name: load.queued
+              multiplier: 1          # not 0, and above 0 on a sent. name
+            - name: sent.requests
+              multiplier: 1
+          headroom_percent: 0        # a whole number, 0 to 99
+          reopen_at_percent: 90      # a whole number, 1 to 100
     scheduler:                       # required with a load limit, and written only with one
       mode: count-only               # count-only | enforce
       retry_after_s:                 # required; the range of a refusal's retry hint, in seconds
@@ -570,21 +572,23 @@ admissions:                          # at most 16
 
 | Field | What it holds | Default |
 |---|---|---|
-| `load_limits` | The load limits, at most 4. With none, the admission holds no request and writes no `scheduler`. | None |
+| `load_limits` | The load limits by role, at most 4 over all roles. With none, the admission holds no request and writes no `scheduler`. | None |
 | `scheduler` | The queues that hold requests for the load limits: its `mode`, its `retry_after_s`, its `size` and its `queues`. | Required with a load limit |
 | `share` | A host's part of each load limit's room and each budget: above 0 to 1, or `auto`. Under 1, or where `auto` follows a count, a `count-only` pass stays booked. | `auto` |
 | `rate_limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
-A load limit's `sent.` terms leave out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms` ([The load limits](admission.md#the-load-limits)).
+A load limit's `sent.` metrics leave out each send whose request ended, where its host tells that end and its profile sets no `sent_ttl_ms` ([The load limits](admission.md#the-load-limits)).
+`load_limits` is a map from a role to a list of one load limit or more: `single`, `prefill`, `decode` or `encode`.
 A load limit reads one pool as the filter `has-room` reads one worker:
 
 | Field | What it holds | Default |
 |---|---|---|
-| `pool` | The side whose pool the load limit reads: `single`, `prefill`, `decode` or `encode`. | The one side of `single` |
-| `used` | Named values of the pool's workers, each with its coefficient. | Required |
-| `capacity_per_worker` | One worker's capacity: a number above zero, or `signal.<name>`. | Required |
-| `headroom` | The share of the capacity kept free, from 0 to under 1. | `0` |
-| `reopen` | The share of the ceiling at which a crossed load limit clears: above 0, at most 1. | `0.9` |
+| `limit` | The most for one worker, in the units of `metrics`. A number above zero, or `signal.<name>`. | Required |
+| `metrics` | A list of one or more metrics measured against the limit. | Required |
+| `metrics[].name` | A `load.` or `sent.` name, or `signal.<name>`. No `request.` or `candidate.` name, and no name twice in one load limit. | Required |
+| `metrics[].multiplier` | What one unit of the value counts. From -1e15 to 1e15 except 0, and above 0 on a `sent.` metric. | `1` |
+| `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. | `0` |
+| `reopen_at_percent` | The percent of the ceiling at which a crossed load limit clears: a whole number from 1 to 100. | `90` |
 
 A limit is a budget for a minute:
 
@@ -620,24 +624,24 @@ A queue states what the scheduler keeps for a range of bands:
 | `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` in a queue that ages. | `fifo` |
 | `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower band out, before its first data frame. `true` only over another queue's band. | `false` |
 
-- `used` names no value of a request or of a candidate.
-  No coefficient is zero, and none is under zero on a `sent.` term.
+- `metrics` names no value of a request or of a candidate.
+  No multiplier is zero, and none is under zero on a `sent.` metric.
 
-- A load limit of the `single` side takes one name more, `sent.uncached_tokens`.
+- A load limit of the `single` role takes one name more, `sent.uncached_tokens`.
   A send counts there at the tokens its worker still has to compute, and a held request at its estimate of that.
 
-- A load limit of the `prefill` or `decode` side takes the name in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
-  On the `decode` side it reads whole tokens: a decode worker prefills nothing.
+- A load limit of the `prefill` or `decode` role takes the name in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
+  In the `decode` role it reads whole tokens: a decode worker prefills nothing.
   Any other refuses the name: [A request's size](admission.md#a-requests-size) has the rule.
 
 - A spec whose load limit reads that name at a depth of 256 blocks or fewer gets one warning at its start, as a match by the estimate does.
 
-- Where an admission has load limits, one at least names a `sent.` term.
+- Where an admission has load limits, one at least names a `sent.` metric.
 
 - A load limit that reads a `load.` name needs `view.max_report_age_ms`.
   One that reads a signal needs that signal's `max_age_ms`.
 
-- A load limit whose `capacity_per_worker` is a signal counts no worker whose value reads zero or less, as `has-room` gives such a worker no room.
+- A load limit whose `limit` is a signal counts no worker whose value reads zero or less, as `has-room` gives such a worker no room.
 
 - An admission states `load_limits`, `rate_limits` or both.
   One that is on with neither is refused.
@@ -645,8 +649,8 @@ A queue states what the scheduler keeps for a range of bands:
 - A load limit and a scheduler come together.
   A spec that writes one without the other is refused.
 
-- Seven words of the old admission layout are refused at their paths, with a message naming the new field.
-  [The field reference](spec-field-reference.md#the-seven-words-of-the-old-layout) lists them and an eighth outside an admission, the `capacity` of a `has-room` rule.
+- Six words of the old admission layout are refused at their paths, with a message naming the new field.
+  [The field reference](spec-field-reference.md#the-six-words-of-the-old-layout) lists them and a seventh outside an admission, the `capacity` of a `has-room` rule.
 
 - A bound that a queue's `priority` leaves out is open, and a queue that states no `priority` takes every band.
   A request whose band no queue takes is never held.
@@ -705,7 +709,8 @@ A queue states what the scheduler keeps for a range of bands:
   A tie goes to the earliest.
 
 - The tightest load limit is the one whose room is the smallest share of its band's ceiling.
-  Only a load limit that names a `sent.` term can be it, and a tie goes to the first listed.
+  Only a load limit that names a `sent.` metric can be it.
+  A tie goes to the first by role (`single`, `prefill`, `decode`, `encode`), then by place in that role's list.
 
 - Where no load limit can be the tightest, the tickets that fit tie, and the earliest goes, as under `first-fit`.
 
@@ -754,7 +759,7 @@ A queue states what the scheduler keeps for a range of bands:
 - An arrival puts one request out, and only where its ticket stands first in its order.
   The room is not kept for it: the end of the request put out hands the room to the first waiting ticket.
 
-- Under a load limit that reads a `load.` term that room can come late: the worker's last report can still state the request put out.
+- Under a load limit that reads a `load.` metric that room can come late: the worker's last report can still state the request put out.
   The room then goes on behind that worker's next report.
 
 - So a queue that says `can_preempt` beside such a load limit states a `timeout_ms` over its host's report interval and a second.
@@ -768,11 +773,11 @@ A queue states what the scheduler keeps for a range of bands:
 - An arrival that lacks room on a load limit whose sends count under a profile's `sent_ttl_ms` puts nobody out.
   No send's end frees room there.
 
-- Under load limits of `sent.` terms alone, a request put out whose send a report already let go frees no room at its end.
+- Under load limits of `sent.` metrics alone, a request put out whose send a report already let go frees no room at its end.
   It was put out for nothing, and the arrival waits on.
 
-- Under a load limit with no `sent.` term a request put out frees nothing at once: room comes at its worker's next report at the earliest.
-  A `sent.` term beside the `load.` term lets the room of a request sent behind the last report come at once.
+- Under a load limit with no `sent.` metric a request put out frees nothing at once: room comes at its worker's next report at the earliest.
+  A `sent.` metric beside the `load.` metric lets the room of a request sent behind the last report come at once.
 
 - A request put out whose worker the load limit counts no more frees no room.
 
@@ -785,9 +790,9 @@ A queue states what the scheduler keeps for a range of bands:
 
 - A binding names an admission of the section: `admission: NAME`.
 
-- Each load limit reads a side of that binding's plan, and a pair's load limit names its side.
+- Each role listed under `load_limits` belongs to that binding's plan.
 
-- A load limit of the `encode` side reads what the encoders of an `epd` binding report, and names no `sent.` term.
+- A load limit of the `encode` role reads what the encoders of an `epd` binding report, and names no `sent.` metric.
 
 - Such a load limit only gates: no request adds a part to it.
 
@@ -803,7 +808,7 @@ A queue states what the scheduler keeps for a range of bands:
   Its requests with no item are judged by their pair's load limits alone.
   One with an item passes, and its decision finds it no encoder.
 
-- Where the bindings that name it list `labels`, a load limit counts the workers of its side that carry the labels.
+- Where the bindings that name it list `labels`, a load limit counts the workers of its role that carry the labels.
   No report or send of another worker moves it.
 
 - The bindings of one plan that take one model's requests name one admission among them.
@@ -829,7 +834,7 @@ An admission that is on is refused as not in this build in these cases:
 
 - A limit's `mode: enforce`, where an amount times a `share` written as a number is under 1.
 
-- A load limit of the `encode` pool whose `used` names a `sent.` term.
+- A load limit of the `encode` role that names a `sent.` metric.
   No count takes an encoder's send.
 
 - Two bindings that name it whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`, where it has a load limit.
@@ -852,8 +857,11 @@ profiles:
 admissions:
   batch:
     load_limits:
-      - used: { load.queued: 1, sent.requests: 1 }
-        capacity_per_worker: 4
+      single:
+        - limit: 4
+          metrics:
+            - name: load.queued
+            - name: sent.requests
     scheduler:
       retry_after_s: { min: 10, max: 30 }
       queues:
@@ -885,8 +893,11 @@ profiles:
 admissions:
   batch:
     load_limits:
-      - used: { load.queued: 1, sent.requests: 1 }
-        capacity_per_worker: 4
+      single:
+        - limit: 4
+          metrics:
+            - name: load.queued
+            - name: sent.requests
     scheduler:
       retry_after_s: { min: 10, max: 30 }
       queues:

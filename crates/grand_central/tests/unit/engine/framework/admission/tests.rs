@@ -19,8 +19,8 @@ use smg_worker::{
 };
 
 use super::{
-    AdmissionCount, AdmissionResult, Admitted, BandEntries, Hold, Judged, LoadLimitRule,
-    LoadLimits, Part, Sums, TicketEnd, DECODES, ENDS, FIRST,
+    percent_of, AdmissionCount, AdmissionResult, Admitted, BandEntries, Hold, Judged,
+    LoadLimitRule, LoadLimits, Part, Sums, TicketEnd, DECODES, ENDS, FIRST,
 };
 use crate::{
     engine::{
@@ -83,7 +83,7 @@ impl Admitted {
     }
 }
 
-/// A load limit of the plan's one pool over `terms`, each worker holding
+/// A load limit of the plan's one role over `terms`, each worker holding
 /// `capacity`.
 fn load_limit(
     terms: &[(CostTerm, f64)],
@@ -95,7 +95,8 @@ fn load_limit(
         terms: Coefficients::of(terms),
         loads: terms.iter().any(|(term, _)| term.reads_load()),
         bound: capacity,
-        reopen: 0.5,
+        rest: 100,
+        reopen: 50,
         sent: sent.cloned(),
         untold: None,
         uncached: 0.0,
@@ -304,7 +305,7 @@ fn a_load_limit_sums_its_pool_and_a_report_restates_its_own_workers_part() {
     assert_eq!(
         room.first(),
         (3.0, 8.0, 2),
-        "the pool's sum, and two capacities"
+        "the pool's sum, and two workers' limits"
     );
     // The second worker's report is the one it was told: its part stands
     // though the snapshot states another depth under the same sample.
@@ -336,6 +337,132 @@ fn a_load_limit_is_crossed_at_its_ceiling_and_clears_at_its_reopen_mark() {
         "over its reopen mark"
     );
     assert_eq!(judged(2, 3), Some(Judged::Passed), "at its reopen mark");
+}
+
+/// The way back takes two tests: a crossed load limit clears where its use
+/// is at or under its reopen mark and under its ceiling. Under a mark of 29
+/// percent a limit of 100 stays crossed at 30 and clears at 29, at the
+/// mark. At 100 percent the mark is the ceiling: the load limit stays
+/// crossed at 100, through another report of it, and clears at 99.
+#[test]
+fn a_crossed_load_limit_is_back_at_its_mark_and_under_its_ceiling() {
+    for (reopen, stays, back) in [(29_u8, 30, 29), (100, 100, 99)] {
+        let rule = LoadLimitRule {
+            reopen,
+            ..load_limit(&[(QUEUED, 1.0)], 100.0, None)
+        };
+        let room = room(vec![rule], 1);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, 1)], start), start);
+        let mut second = 0;
+        let mut open_at = |queued: i32| {
+            second += 1;
+            let at = start + Duration::from_secs(second);
+            room.admitted
+                .reported(&room.loads(&[(0, queued)], at), &room.clock, at);
+            room.load_limits.open()
+        };
+        assert!(!open_at(100), "{reopen}: crossed at its ceiling");
+        assert!(!open_at(stays), "{reopen}: crossed at {stays}");
+        assert!(!open_at(stays), "{reopen}: and at its next report");
+        assert!(open_at(back), "{reopen}: back at {back}");
+    }
+}
+
+/// A percent of a value. At 100 the value stands as written: a limit of
+/// 0.007 keeps its own bits, where 0.007 times 100 over 100 is another
+/// number. Under 100 a result that is whole in true arithmetic is read as
+/// that number: 29 percent of 100 is 29, where the share 0.29 times 100
+/// stands a step under it. So is one past two to the 53rd, where a product
+/// rounds: 99 percent of 400,000,000,000,100, and half of 5e293. Half of
+/// 1e307 is finite.
+#[test]
+fn a_percent_of_a_value_reads_a_whole_true_number_exactly() {
+    let limit = 0.007_f64;
+    assert_eq!(percent_of(limit, 100).to_bits(), limit.to_bits());
+    for (value, percent, result) in [
+        (100.0, 85, 85.0),
+        (625.0, 64, 400.0),
+        (4.0, 25, 1.0),
+        (100.0, 29, 29.0),
+        (90.0, 70, 63.0),
+        (50.0, 58, 29.0),
+        (85.0, 90, 76.5),
+        (400_000_000_000_100.0, 99, 396_000_000_000_099.0),
+        (5e293, 50, 2.5e293),
+        (1e307, 50, 5e306),
+    ] {
+        assert_eq!(percent_of(value, percent), result, "{percent} of {value}");
+    }
+}
+
+/// The three tests of a bound take a use within one part in two to the
+/// 40th of a bound for at it. Ten bounds of 2.4 add up to a step under 24,
+/// and three requests weighted 0.99 to a step under 2.97; 60 percent of
+/// 0.31 reads a step over 0.186. Each use fits its bound, reaches it and
+/// is not under it. A use one part in ten to the ninth under a bound is
+/// not at it: it does not reach the bound, and is under it. So is one as
+/// far over it: it does not fit. At a bound of 0 the three are the plain
+/// compares.
+#[test]
+fn a_use_within_the_slack_of_a_bound_is_at_it() {
+    let pool = (0..10).fold(0.0, |sum, _| sum + percent_of(3.0, 80));
+    let weighted = 3.0 * 0.99;
+    let ceiling = percent_of(3.0, 99);
+    let level = percent_of(0.31, 60);
+    assert!(pool < 24.0 && weighted < ceiling && level > 0.186);
+    for (used, bound) in [(24.0, pool), (weighted, ceiling), (0.186, level)] {
+        assert!(super::fits(used, bound), "{used} fits {bound}");
+        assert!(super::reaches(used, bound), "{used} reaches {bound}");
+        assert!(!super::under(used, bound), "{used} is at {bound}");
+    }
+    let bound = 2_000_000.0;
+    let near = bound * (1.0 - 1e-9);
+    assert!(super::fits(near, bound) && super::under(near, bound));
+    assert!(!super::reaches(near, bound), "{near} is not at {bound}");
+    let over = bound * (1.0 + 1e-9);
+    assert!(super::reaches(over, bound) && !super::under(over, bound));
+    assert!(!super::fits(over, bound), "{over} is not at {bound}");
+    assert!(super::fits(0.0, 0.0) && super::reaches(0.0, 0.0));
+    assert!(!super::under(0.0, 0.0) && !super::fits(f64::MIN_POSITIVE, 0.0));
+}
+
+/// Each of the three tests reads a pool's sum and a weighted use as whole
+/// numbers do. One worker's bound is a limit in hundredths at the rest
+/// that a headroom leaves, and a pool's ceiling adds it once a worker,
+/// for 1 to 512 workers. A use is a count of requests times a weight of
+/// two places, at the ceiling and one request to either side. In
+/// ten-thousandths both are whole numbers, and each test says of the two
+/// doubles what the plain compare says of those.
+#[test]
+fn the_tests_of_a_bound_read_sums_and_weighted_uses_as_whole_numbers_do() {
+    for limit in 1..=400_u32 {
+        for rest in 1..=100_u8 {
+            let bound = percent_of(f64::from(limit) / 100.0, rest);
+            for workers in [1_u32, 2, 3, 7, 10, 64, 512] {
+                let ceiling = (0..workers).fold(0.0, |sum, _| sum + bound);
+                let truth = limit * u32::from(rest) * workers;
+                for weight in [1_u32, 7, 25, 62, 99, 100, 150, 240] {
+                    let unit = weight * 100;
+                    let at = truth / unit;
+                    for count in at.saturating_sub(1)..=at + 1 {
+                        let used = f64::from(count) * (f64::from(weight) / 100.0);
+                        let whole = count * unit;
+                        let told = (
+                            super::fits(used, ceiling),
+                            super::reaches(used, ceiling),
+                            super::under(used, ceiling),
+                        );
+                        assert_eq!(
+                            told,
+                            (whole <= truth, whole >= truth, whole < truth),
+                            "{count} at {weight} on {workers} workers, {rest} of {limit}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -529,8 +656,12 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
     assert_eq!(stands("self.holds_booked(part, pools, true, true)"), 1);
     assert_eq!(stands("self.holds_booked(part, pools, false, false)"), 1);
     assert_eq!(stands("self.holds_booked(part, pools, true, false)"), 1);
-    assert_eq!(stands("<= rule.reopen * ceiling"), 1, "one reopen compare");
-    assert_eq!(stands("<= self.hold.share * (ceiling - held)"), 1);
+    assert_eq!(
+        stands("super::fits(others, percent_of(ceiling, rule.reopen))"),
+        1,
+        "one reopen compare"
+    );
+    assert_eq!(stands("super::fits(held + with, ceiling)"), 1);
     assert_eq!(
         stands("- (1.0 - share) * sent"),
         1,
@@ -638,7 +769,7 @@ fn ranked(url: &str, rank: Option<usize>, ranks: Option<usize>) -> Arc<dyn Worke
 
 /// A worker object is known by its address and its first rank, as a count
 /// of sends names its rows. Two objects of one address, a rank each, are
-/// two members of a pool: each brings its capacity, and a send to either
+/// two members of a pool: each brings its limit, and a send to either
 /// rank stays counted behind a restate. An object that stands for several
 /// ranks is one member, whichever of its ranks a send names.
 #[test]
@@ -1079,7 +1210,7 @@ fn a_judgment_inside_a_removal_reads_the_sums_that_stood() {
     );
 }
 
-/// A worker that leaves its pool takes its part and its capacity out of the
+/// A worker that leaves its pool takes its part and its limit out of the
 /// sums first, and its sends since its last restate out of the pool's sum
 /// behind them. A request judged between the two reads those sends still,
 /// under the ceiling that counts the worker no more. The other order would
@@ -1379,7 +1510,7 @@ fn a_request_that_finds_a_load_limit_at_its_ceiling_does_not_fit_it() {
         judge(&room.load_limits, &request(-100)),
         Some(Judged::Passed)
     );
-    // The worker's part reaches its capacity, as its restate writes it,
+    // The worker's part reaches its limit, as its restate writes it,
     // and no pass has set the latch yet.
     room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), Some((4.0, 4.0, 0.0)));
     assert_eq!(
@@ -1463,7 +1594,7 @@ fn a_request_that_finds_a_load_limit_at_its_ceiling_books_nothing() {
     let part = Part::of(&request(-100));
     assert!(room.load_limits.book(part, FIRST), "under its ceiling");
     room.load_limits.unbook(part, FIRST);
-    // The worker's part reaches its capacity, as its restate writes it,
+    // The worker's part reaches its limit, as its restate writes it,
     // and no pass has set the latch yet.
     room.load_limits.sums[0].restated(&mut Some((1.0, 4.0, 0.0)), Some((4.0, 4.0, 0.0)));
     assert_eq!(

@@ -9,8 +9,7 @@ None of it is built, so this page still states the step as main has it.
 |---|---|
 | [The class](#the-class) | A queue names one priority value, and it holds every number under it, down to the next queue. Here a queue names a range of bands. |
 | The same section, on who states the band | One table under `view` says how a request's priority is read, and a tenant may state a priority of its own. |
-| [The load limits](#the-load-limits) | A load limit is a limit for one worker and a list of metrics, written by role. The filter `has-capacity` reads a load limit too. |
-| [The values and the pool](#the-values-and-the-pool) | The words `pool`, `used`, `capacity_per_worker`, `headroom` and `reopen` go or are renamed. |
+| [The load limits](#the-load-limits) | The filter `has-capacity` reads a load limit too. |
 | [The sums and the workers that count](#the-sums-and-the-workers-that-count) | One test, each worker by itself: the scheduler holds a request only while every worker of its role is overloaded. Here a load limit is summed over a pool's workers. |
 | [What a load limit is not](#what-a-load-limit-is-not) | "No threshold in a spec" ends. The two overload thresholds become two limits built into `has-capacity`, and a spec may write others. |
 | [A scheduler by band](#a-scheduler-by-band) | A scheduler has up to eight queues, each of one priority value. A queue's `limit_percent` replaces `reserved_share`, and `starvation_threshold_ms` keeps one job. |
@@ -53,12 +52,12 @@ The plugin contract said a band is 0 without the gateway's priority scheduler: a
 [The order inside a band](#the-order-inside-a-band) adds one word more, a queue's `order`, and one criterion of fit for every order.
 [The road for the gateway's flags](#the-road-for-the-gateways-flags) proposes how a spec takes over the gateway's own admission.
 
-[A request's size](#a-requests-size) proposes a term by which a load limit sizes a request at the tokens its worker must compute.
+[A request's size](#a-requests-size) proposes a metric by which a load limit sizes a request at the tokens its worker must compute.
 [One fact, three readers](#one-fact-three-readers) makes that estimate a fact of the request, which a match can read.
 [Two labelled pools](#two-labelled-pools) notes what a spec states of two pools today, and [A word for lines](#a-word-for-lines) says why a spec writes `load_limits` and `rate_limits`.
 
-Built: both words, the fact, its match, a `single` load limit's term, a band's own queue, reserve and ageing, and a tenant's highest band, as far as [Build order](#build-order) says.
-Built too: that term on a `pd-pair` binding's two load limits, in a host's own process.
+Built: both words, the fact, its match, a `single` load limit's metric, a band's own queue, reserve and ageing, and a tenant's highest band, as far as [Build order](#build-order) says.
+Built too: that metric on a `pd-pair` binding's two load limits, in a host's own process.
 Built too: a queue's word `order`, with its orders `fifo`, `first-fit`, `best-fit`, `smallest-first` and `tenant-fair`.
 Built too: the block `scheduler`, which states the hold's words beside `rate_limits` and `load_limits`.
 No build has the rest, and this page removes, renames and changes no flag.
@@ -112,7 +111,7 @@ flowchart TD
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and the worker's overload state. `has-room` judges one worker. A controller's regime frame sums a model's workers for autoscalers. | The reports' feed in a host that does not spawn the engine's task. |
 | The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. A load limit's `sent.requests` and `sent.tokens` read it, each send at its whole prompt. | Nothing more. |
-| A send at the prompt left to prefill | A load limit reads `sent.uncached_tokens` in a host's own process, on the `single`, `prefill` and `decode` sides, and at a controller on the `single` side: [A request's size](#a-requests-size). | That term on the `prefill` and `decode` sides at a controller; a gateway's case of it on those sides, and under a controller. |
+| A send at the prompt left to prefill | A load limit reads `sent.uncached_tokens` in a host's own process, in the `single`, `prefill` and `decode` roles, and at a controller in the `single` role: [A request's size](#a-requests-size). | That metric in the `prefill` and `decode` roles at a controller; a gateway's case of it in those roles, and under a controller. |
 | Count-only | A `shadow` profile decides beside the live one and is only counted. `count-only` judges and counts a request and holds none. A gateway and the standalone service show the counts. | Nothing more. |
 | The gateway's own holds | The priority scheduler, the prefill admission and the request queue. Each gateway runs its own. [The SMG gateway](#the-smg-gateway) keeps the rule for which one holds under the engine. | Nothing more. |
 
@@ -150,10 +149,10 @@ A binding that takes one class by a header can name an admission that its neighb
 
 ## A request's size
 
-**One new term, by which a load limit sizes a request at the tokens that its worker must compute.**
-Built: the term on a load limit of the `single` side, in a host's own process and at a controller, as far as [Build order](#build-order) says.
-Built too: the term on a load limit of the `prefill` or `decode` side, for a pair and for an encode request, in a host's own process.
-Proposed and not built: those two sides at a controller.
+**One new metric, by which a load limit sizes a request at the tokens that its worker must compute.**
+Built: the metric on a load limit of the `single` role, in a host's own process and at a controller, as far as [Build order](#build-order) says.
+Built too: the metric on a load limit of the `prefill` or `decode` role, for a pair and for an encode request, in a host's own process.
+Proposed and not built: those two roles at a controller.
 A prompt has two parts, and an answer is a third number.
 
 | Kind | What it is | Ahead of the answer, an estimate | At the request's end, a count |
@@ -172,17 +171,17 @@ A prompt has two parts, and an answer is a third number.
 
 **A load limit of `sent.requests` or `sent.tokens` is whole at both ends.**
 The step sizes a request's part at one request and its whole prompt.
-Those two terms count each send at its whole prompt too, under any profile.
+Those two metrics count each send at its whole prompt too, under any profile.
 So a turn of 95,000 cached tokens and 5,000 new ones weighs 100,000 on such a load limit, held or sent.
 
 A profile whose `prefix-affinity` says `spill.uncached_credit: true` keeps a second count of the same sends.
 There a send to a holder counts the prompt left to prefill, and that profile's stages read it.
 
-**A term of a load limit, `sent.uncached_tokens`.**
-A load limit of the `single` side reads it, in a host's own process and at a controller: [Build order](#build-order), pieces 12 and 13.
-A load limit of the `prefill` or `decode` side reads it in a host's own process, where bindings of the plans `pd-pair` and `epd` alone name its admission.
-An admission that a `single` binding names too keeps the rule of the `single` side.
-Those two sides at a controller are still to come: every other load limit refuses the name, a load limit of the encoders among them.
+**A metric of a load limit, `sent.uncached_tokens`.**
+A load limit of the `single` role reads it, in a host's own process and at a controller: [Build order](#build-order), pieces 12 and 13.
+A load limit of the `prefill` or `decode` role reads it in a host's own process, where bindings of the plans `pd-pair` and `epd` alone name its admission.
+An admission that a `single` binding names too keeps the rule of the `single` role.
+Those two roles at a controller are still to come: every other load limit refuses the name, a load limit of the encoders among them.
 
 - A load limit that reads it counts a send at its tokens less what the picked worker holds.
   That is the credit's own rule, with its two bounds: never under the floor, never over the whole prompt.
@@ -198,21 +197,21 @@ Those two sides at a controller are still to come: every other load limit refuse
   A profile's own credit counts such a send whole: [`prefix-affinity`](stages.md#prefix-affinity).
 
 - A part's rule, that a request adds to a load limit what its send adds, holds whole on `sent.tokens`.
-  On the new term it holds where the pick is the deepest holder.
+  On the new metric it holds where the pick is the deepest holder.
   Where the pick holds less, the send counts more than the booking: [A send against its booking](#the-load-limits).
 
 - A load limit that reads `sent.tokens` stays whole at both ends.
   No spec that main takes changes.
 
-- The term is a load limit's alone: a stage's rule that writes it is refused, by the name as written.
+- The metric is a load limit's alone: a stage's rule that writes it is refused, by the name as written.
   A profile reads the prompt left to prefill under `sent.tokens` where it writes the credit.
   So it is the one name of a load limit that `has-room` does not take.
 
-- The engine keeps the term's count apart, under the count's three settings, the floor among them.
+- The engine keeps the metric's count apart, under the count's three settings, the floor among them.
   A profile that credits keeps a count of its own: the two differ on a request of text, so no load limit reads a profile's.
 
 - A profile that names no holders states no holding.
-  Its sends count whole on either term, and its requests are sized whole.
+  Its sends count whole on either metric, and its requests are sized whole.
 
 **Within the read depth, the estimate is a lower bound of the work at the pick.**
 The deepest holder need not be the pick: a load scorer, the spill rule or the KV gate can choose another worker.
@@ -222,9 +221,9 @@ The request's end is counted by its worker's own numbers, which [a limit](rate-l
 
 **Where the estimate is taken, and how deep it reads.**
 Built, for a match: the model's index of cache events alone, in a host's own process and, on a `single` binding, at a controller.
-Built, for a load limit of the `single` side there: each road of a host's own process, below.
+Built, for a load limit of the `single` role there: each road of a host's own process, below.
 Built, for a pair's load limit in a host's own process: the three roads that hand a pair its prefills' column, below.
-Built, for a load limit of the `single` side at a controller: the controller's own index of cache events, as far as [Build order](#build-order) says.
+Built, for a load limit of the `single` role at a controller: the controller's own index of cache events, as far as [Build order](#build-order) says.
 
 No match takes an estimate from a tree or from the record of sent prefixes.
 
@@ -291,13 +290,13 @@ A held request is sized by the rows that its decision is named, on whichever roa
 
 - A request that its decision declines ahead of its rows: a wire it does not state, or a demand that no worker meets.
 
-- A ticket that a load limit of another term issued, where a later spec's load limit reads this term at its turn.
+- A ticket that a load limit of another metric issued, where a later spec's load limit reads this metric at its turn.
 
 **When it is taken.**
 A decision charges its limits first.
 On a load limit of `sent.requests` or `sent.tokens` it judges its load limits next, and names the request's holders behind them.
 
-- On a load limit that reads the new term, a held band's request takes its step inside that naming.
+- On a load limit that reads the new metric, a held band's request takes its step inside that naming.
   The step stands where the decision is handed its named rows, ahead of every stage.
 
 - The binding is known there, so the naming is its profile's own: by that profile's words, among the workers of the binding.
@@ -340,20 +339,20 @@ On a load limit of `sent.requests` or `sent.tokens` it judges its load limits ne
   Its decode sizes whole, in the first call and in a later one.
 
 - So a pair books its estimate on the prefills' load limit and its whole prompt on the decodes'.
-  A load limit of the `decode` side that names the term reads whole tokens, as under `sent.tokens`.
+  A load limit of the `decode` role that names the metric reads whole tokens, as under `sent.tokens`.
 
 **Two roads to the size were weighed.**
 
 | Road | What it needs | Verdict |
 |---|---|---|
-| (a) A new term of a load limit, `sent.uncached_tokens`, beside `sent.tokens`. | One new word. No spec that main takes changes. | Recommended. |
+| (a) A new metric of a load limit, `sent.uncached_tokens`, beside `sent.tokens`. | One new word. No spec that main takes changes. | Recommended. |
 | (b) A load limit's `sent.tokens` follows its profile's credit. | No new word. A marked break for specs that main takes, and a load limit's meaning hangs on a word of a profile. | Not recommended. |
 
 **What is new**, each row the maintainer's to grant:
 
 | # | What is new | Recommended |
 |---|---|---|
-| 1 | A term of a load limit, `sent.uncached_tokens`: a send counts at the prompt left to prefill. A stage's rule refuses the term. | Yes: decision 46. |
+| 1 | A metric of a load limit, `sent.uncached_tokens`: a send counts at the prompt left to prefill. A stage's rule refuses the metric. | Yes: decision 46. |
 | 2 | A request's part on such a load limit: one request and its estimated uncached tokens. | Yes: decision 47. |
 | 3 | The place of a binding's naming of holders: ahead of the load limits, for a held band's request on such a load limit. | Yes: decision 48. |
 | 4 | A fact of the request that the engine takes itself: its estimated uncached tokens. No rule of a profile reads it. | Yes: decision 50. |
@@ -367,8 +366,8 @@ On a load limit of `sent.requests` or `sent.tokens` it judges its load limits ne
 
 **A load limit compares a sum over one pool's workers with that pool's ceiling.**
 It is the rule of the filter [`has-room`](route-by-load.md#keep-workers-from-overfilling), read over a pool in the place of one worker.
-An admission lists one to four load limits.
-Each names a pool, a sum of named values (`used`) and one worker's capacity (`capacity_per_worker`).
+An admission lists one to four load limits, by role.
+Each states a sum of named values (`metrics`) and the most for one worker (`limit`).
 
 ### The values and the pool
 
@@ -386,8 +385,8 @@ Each names a pool, a sum of named values (`used`) and one worker's capacity (`ca
 ### Encode requests and the encoders' pool
 
 - **Under `epd`.**
-  A load limit names `prefill` or `decode` and reads that pool, as a pair's does.
-  A load limit may name `encode` too, and reads the encoders' pool.
+  A load limit listed under `prefill` or `decode` reads that role's workers, as a pair's does.
+  A load limit listed under `encode` reads the encoders' pool.
   An admission holds requests there as under a pair's plan, in a host's own process and in the standalone service.
 
 - **An encode request.**
@@ -410,8 +409,8 @@ Each names a pool, a sum of named values (`used`) and one worker's capacity (`ca
   So its part stands on no load limit until its prefill's send.
 
 - **The encoders' load limit.**
-  A load limit of the `encode` side reads what the encoders report, and only gates.
-  Its sum names no `sent.` term, and no request books a part on it.
+  A load limit of the `encode` role reads what the encoders report, and only gates.
+  Its sum names no `sent.` metric, and no request books a part on it.
   Every request of the held bands reads it, with an item or with none.
 
 - **Who staffs it.**
@@ -429,13 +428,13 @@ Each names a pool, a sum of named values (`used`) and one worker's capacity (`ca
 ### The sums and the workers that count
 
 - **The sums.**
-  A load limit's *use* is `used` summed over the pool's workers.
-  Its *ceiling* is `(1 - headroom) * capacity_per_worker`, summed the same way.
+  A load limit's *use* is each metric's value times its multiplier, summed over the metrics and the role's workers.
+  Its *ceiling* is `(1 - headroom_percent / 100) * limit`, summed over the same workers.
 
 - **A signal in a load limit.**
-  A `signal.<name>` term reads each worker's value, which lands with its report.
+  A `signal.<name>` metric reads each worker's value, which lands with its report.
   It is fresh by its signal's own `max_age_ms`, not by the view's.
-  As a `capacity_per_worker`, a worker's own value takes the number's place.
+  When `limit` names a signal, each worker's own value takes the number's place.
   At zero or less, that worker is left out.
 
 - **Which workers.**
@@ -451,7 +450,7 @@ Each names a pool, a sum of named values (`used`) and one worker's capacity (`ca
 ### How a send counts and leaves
 
 - **The engine's own sends.**
-  A `sent.` term reads that side's tally of sends: what this host sent a worker that no report states yet.
+  A `sent.` metric reads that side's tally of sends: what this host sent a worker that no report states yet.
   The tally takes every send a profile hears of, whichever profile decided it, but one.
   So a load limit counts a request from its send on.
 
@@ -542,19 +541,19 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
 ### A request's part, fitting and a booking
 
 - **A request's part.**
-  A request adds to a load limit what its send adds to the load limit's `sent.` terms: one request, and its prompt's tokens.
-  [A request's size](#a-requests-size) proposes a term on which both are the prompt left to prefill.
+  A request adds to a load limit what its send adds to the load limit's `sent.` metrics: one request, and its prompt's tokens.
+  [A request's size](#a-requests-size) proposes a metric on which both are the prompt left to prefill.
 
 - **Fitting.**
   A request *fits* a load limit that stands under its ceiling and stays at or under it with that part.
-  A part over the whole ceiling fits a load limit at or under its `reopen` mark, and under its ceiling.
+  A part over the whole ceiling fits a load limit at or under its `reopen_at_percent` mark, and under its ceiling.
 
 - **Fitting under a `share`.**
   With `share` under 1 a gateway's part is `share` of what the workers' reports leave of the ceiling.
   A request fits where its gateway's other requests that no report states yet stand inside that part, and the room holds the request beside them.
 
 - So a request that asks more than that part still fits where the pool is quiet, and a gateway can stand over its part by one request.
-  A part that the whole ceiling cannot hold fits as before, by the `reopen` mark alone.
+  A part that the whole ceiling cannot hold fits as before, by the `reopen_at_percent` mark alone.
 
 - **Several load limits.**
   A request fits where it fits every load limit of its admission, each by its own size.
@@ -567,7 +566,7 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   On a pair's decode load limit it ends at the decode's send.
 
 - **A send against its booking**, as built on a `single` load limit.
-  On a load limit that reads the new term a send counts at its tokens less what its worker holds.
+  On a load limit that reads the new metric a send counts at its tokens less what its worker holds.
   So it can count more than the part that was booked, and never more than the whole prompt.
 
 - **A decode call that sends to nobody.**
@@ -579,8 +578,8 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   A decode call that sends to nobody books no part again there.
 
 - **A load limit that only gates.**
-  A load limit with no `sent.` term, as one on KV usage, opens and closes and sizes nothing.
-  An admission needs at least one load limit with a `sent.` term.
+  A load limit with no `sent.` metric, as one on KV usage, opens and closes and sizes nothing.
+  An admission needs at least one load limit with a `sent.` metric.
 
 ### How the gate closes and opens
 
@@ -590,10 +589,10 @@ Too short a time lets a burst through an open gate, and too long a time wastes r
 The tally counts a send until a report sampled at or after it states the work.
 `sent_ttl_ms` stays a far bound.
 
-**A load limit of `sent.` terms alone bounds what is sent between two reports, not the work in flight.**
+**A load limit of `sent.` metrics alone bounds what is sent between two reports, not the work in flight.**
 A report ends the count of the sends before it, and such a load limit reads nothing of what the report states.
 So a request that runs on past its worker's report is counted no more.
-To bound the work in flight, a load limit reads a `load.` term beside its `sent.` term.
+To bound the work in flight, a load limit reads a `load.` metric beside its `sent.` metric.
 
 **Stale or missing reports close the gate, for the held bands alone.**
 A worker with no fresh value leaves both sums.
@@ -603,7 +602,10 @@ No other request reads a load limit.
 
 **A lower mark opens the gate again.**
 A load limit is *crossed* from the moment its use reaches its ceiling.
-It clears when its use is at or under its `reopen` mark: `reopen` times the ceiling.
+It clears when its use is at or under `reopen_at_percent` percent of the ceiling, and under the ceiling.
+So at `reopen_at_percent: 100` it stays crossed at its ceiling, and clears under it.
+A use within one part in two to the 40th of a ceiling or a mark is at it: sums of decimals round, and a bound that a spec's decimals name is met at that decimal.
+So a worker bounded at 2.97 stands at its bound with three requests weighted 0.99, whose sum reads a step under 2.97.
 An empty pool's crossing ends with its first counted worker instead: the load limit is then read against its ceiling.
 No ticket gets a turn under a crossed load limit, but for one that takes the room of a request put out.
 
@@ -849,18 +851,18 @@ Decision 57 gave the block these three parts.
 - **Reserved room.**
   A band's ceiling on a load limit is the load limit's ceiling, less the `reserved_share` of every queue above it.
   A request fits under its band's ceiling, and a load limit is crossed and clears for a band by it.
-  `headroom` stays what every held band leaves free.
+  `headroom_percent` sets the percent of the limit every held band leaves free.
 
 - **A band's level** is the count of queues that reserve a share and lie above it.
   A queue that reserves nothing makes no level, and a band above every reserve reads the load limit's own ceiling.
 
 - **A crossing is kept by level.**
-  A load limit that is crossed for a band is crossed for every band under it, and each level clears at `reopen` of its own ceiling.
+  A load limit that is crossed for a band is crossed for every band under it, and each level clears at `reopen_at_percent` percent of its own ceiling.
   Under `count-only` a request at its band's ceiling is placed and counted `would-hold`.
 
 - **A part between two ceilings takes no reserved room, unless starved.**
   Over its band's ceiling and at or under the load limit's, it fits no load limit by its band's ceiling.
-  A part over the whole ceiling still fits a quiet load limit, at or under its band's `reopen` mark.
+  A part over the whole ceiling still fits a quiet load limit, at or under its band's `reopen_at_percent` mark.
 
 - **A reserve is kept whole.**
   The priority scheduler holds back only a reserve's unused part: it counts each class's slots and can preempt.
@@ -921,14 +923,14 @@ Decision 57 gave the block these three parts.
 - The room goes on once, whatever its host does with the wait.
   One ticket takes a turn by it, and the crossing stays until its mark.
 
-- **Under load limits of `sent.` terms alone** the room waits for no report.
+- **Under load limits of `sent.` metrics alone** the room waits for no report.
   It goes on in the call that ends the victim's placement, or sooner where a report let the victim's send go.
   That end restates the victim's own workers first, so the sums read the victim no more.
 
-- **Under a load limit that reads a `load.` term** a victim that its worker's last report states frees no room at its end.
+- **Under a load limit that reads a `load.` metric** a victim that its worker's last report states frees no room at its end.
   The room is owed until the upkeep's pass behind that worker's next report.
 
-- Where the load limit names a `sent.` term too, a victim sent behind its worker's last report hands its room on in the call.
+- Where the load limit names a `sent.` metric too, a victim sent behind its worker's last report hands its room on in the call.
 
 - **So that room can come late**: one report interval and a second at the most.
   A ticket of a shorter `timeout_ms` gives up first, though it put a request out.
@@ -956,10 +958,10 @@ Decision 57 gave the block these three parts.
   Where it gives up before the room went on, the next arrival that stands first looks too, and can put a second request out.
 
 - **A request can be put out for nothing.**
-  Under load limits of `sent.` terms alone, a request whose send a report already let go frees no room at its end.
+  Under load limits of `sent.` metrics alone, a request whose send a report already let go frees no room at its end.
   The arrival that put it out waits on.
 
-- **Under a load limit with no `sent.` term** a request put out frees nothing at once.
+- **Under a load limit with no `sent.` metric** a request put out frees nothing at once.
   Room comes at its worker's next report at the earliest, and none where the report in force did not yet state the request.
 
 - A request put out whose worker the load limit counts no more frees no room.
@@ -1082,7 +1084,8 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 - Behind a pass the band's earliest ticket is tried, as a band's first ticket is under every order: it takes its turn if it fits.
 
 - The measure load limit is the tightest load limit at that turn: the one whose room is the smallest share of its band's ceiling.
-  Only a load limit that sizes a request can be the measure, and a tie goes to the first listed.
+  Only a load limit that sizes a request can be the measure.
+  A tie goes to the first by role (`single`, `prefill`, `decode`, `encode`), then by place in that role's list.
   It is read once a turn.
 
 - On that load limit it computes the room less the ticket's part.
@@ -1221,10 +1224,10 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 
 **The estimate is one fact of the request, and a load limit, a match and a rate limit read it by one rule.**
 Built: the fact, the match that reads it and a `single` load limit's reading, as far as [Build order](#build-order) says.
-Built too: the reading of the two sides' load limits, for a pair and for an encode request, in a host's own process.
+Built too: the reading of a `prefill` or `decode` load limit, for a pair and for an encode request, in a host's own process.
 
 A rate limit's reading is built for a single request in a host's own process: [the rate limit](rate-limit.md#build-order) says how far.
-Proposed and not built: those two sides' reading at a controller, and a rate limit's for a pair, an encode request and a controller's ask.
+Proposed and not built: those two roles' reading at a controller, and a rate limit's for a pair, an encode request and a controller's ask.
 
 The fact is the request's estimated uncached tokens: its prompt's tokens, less the deepest prefix that the host's record says a worker holds.
 Each reader takes it over the workers that it can send to.
@@ -1232,7 +1235,7 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 
 | Reader | The workers it reads over | What it does with the fact |
 |---|---|---|
-| A load limit | Its binding's: the naming that the binding's profile makes. | It sizes a held request's part, on the term `sent.uncached_tokens`. |
+| A load limit | Its binding's: the naming that the binding's profile makes. | It sizes a held request's part, on the metric `sent.uncached_tokens`. |
 | A match, by `match.uncached_tokens` | The model's, and for a pair or an encode request its prefills alone: a match stands ahead of its binding. | It chooses the binding: a range from `min` to `max`, as `match.prompt_tokens` is. |
 | A limit | Its binding's, as a load limit's. | Where a limit counts tokens by kind, it charges its cached and its uncached budget by the fact, at the first decision. |
 
@@ -1253,7 +1256,7 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 
 | The spec writes | A request pays |
 |---|---|
-| Neither the match nor a load limit that reads the new term | In the crate's bench a single request 4 instructions at the most, a pair 10, an encode request 15, or 23 under a lent ring. [Cost](#cost) names the causes. |
+| Neither the match nor a load limit that reads the new metric | In the crate's bench a single request 4 instructions at the most, a pair 10, an encode request 15, or 23 under a lent ring. [Cost](#cost) names the causes. |
 | Neither, under a profile that credits | 10.0 instructions more a decision, at 8 workers and at 64, on top of the row above: each send tests for a request of text. |
 | Neither, for a pair under an admission beside a limit that states tokens | 16 instructions more a decision at 8 workers and 17 at 64. Every other pair under an admission reads 16 to 54 fewer. |
 | Neither, for an encode request under no admission | 2 instructions more a decision, on top of the first row, by the placing call and by the engine's own entry. |
@@ -1262,12 +1265,12 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | The match, under a profile that reads no holders | The hashes too: about 12,430 instructions at 8 workers and about 14,680 at 64. |
 | The match on a pair, under profiles that read no holders | The hashes and a lookup where no index names a holder: 5,482 instructions for a prompt of 1,024 tokens, at 8 workers and at 64. |
 | The match, under the record of sent prefixes or a tree that the host lends | Proposed. One probe or one read-only descent more. A tree's walk is not counted yet: between 4,000 and 10,000. |
-| The load limit's new term alone | A held band's request: its binding's naming, earlier, and 365 to 1,111 instructions more than on a load limit of `sent.tokens`. A request that is not held takes no estimate. |
-| The load limit's new term, at each send | On top of the row above: 18.0 instructions a decision, and 372.9 to 389.5 under a profile that credits, where a send is written to two counts. |
-| The load limit's new term, since a limit reads the same naming | 8.9 to 63.1 instructions more a held band's request, on top of the term's rows above, with no rate limit written too. |
-| The load limit's new term, for a pinned key's request of a held band | Its pin by its one worker's record, behind its naming and its step: 1,091 instructions more at 8 workers and 1,093 at 64. |
-| The load limit's new term on a pair's two load limits | A held pair: 927 to 1,913 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
-| The load limit's new term on an encode request's two load limits | A held encode request: 875 to 2,352 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
+| The load limit's new metric alone | A held band's request: its binding's naming, earlier, and 365 to 1,111 instructions more than on a load limit of `sent.tokens`. A request that is not held takes no estimate. |
+| The load limit's new metric, at each send | On top of the row above: 18.0 instructions a decision, and 372.9 to 389.5 under a profile that credits, where a send is written to two counts. |
+| The load limit's new metric, since a limit reads the same naming | 8.9 to 63.1 instructions more a held band's request, on top of the metric's rows above, with no rate limit written too. |
+| The load limit's new metric, for a pinned key's request of a held band | Its pin by its one worker's record, behind its naming and its step: 1,091 instructions more at 8 workers and 1,093 at 64. |
+| The load limit's new metric on a pair's two load limits | A held pair: 927 to 1,913 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
+| The load limit's new metric on an encode request's two load limits | A held encode request: 875 to 2,352 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
 
 The two rows of a match on the index's road are counted: cells of the crate's bench, by the placing call with one caller.
 By function, the lookup reads 2,757 instructions at 8 workers and 5,026 at 64, and the prompt's hashes 7,349.
@@ -1284,7 +1287,7 @@ A prompt's block hashes cost about five instructions a token, so a naming grows 
 
 Recommended: the match first.
 It needs the labelled pools that main has, and nothing of an admission.
-The load limit's term follows with its part by the same estimate, and `first-fit` where the build order has it.
+The load limit's metric follows with its part by the same estimate, and `first-fit` where the build order has it.
 Both then come under a controller, whose frame already carries the prompt's tokens and its block hashes.
 
 ## Two labelled pools
@@ -1411,7 +1414,7 @@ For those bands that changes the design's decision 6, which lets a gateway decid
 - An ask that cannot leave, now or later, ends its ticket: the gateway gives it up, and its own engine decides.
   A first ask that cannot leave takes no ticket, and that engine decides it too.
 
-- **That engine judges such a request by its own load limits where they read nothing but `sent.` terms**, as a gateway alone does, by `share`.
+- **That engine judges such a request by its own load limits where they read nothing but `sent.` metrics**, as a gateway alone does, by `share`.
   Where one of them reads a `load.` name or a signal, it holds the request under none: no load report reaches that gateway.
 
 - So it is for a request that the gateway's own engine places with no ask, as the pair router's token count.
@@ -1632,7 +1635,7 @@ A flag passes three steps, each in a release of its own:
 ## Where a rate limit fits
 
 A rate limit in a spec has [a page of its own](rate-limit.md).
-[Room and budget](rate-limit.md#room-and-budget) sets it beside a load limit, and [The spec](rate-limit.md#the-spec) says how one admission states both lists and when two admissions may limit one model.
+[Room and budget](rate-limit.md#room-and-budget) sets it beside a load limit, and [The spec](rate-limit.md#the-spec) says how one admission states both kinds of limit and when two admissions may limit one model.
 The gateway's own rate limiter stays: [The SMG gateway](#the-smg-gateway) says how it meets the hold today.
 
 ## What an operator sees
@@ -1742,7 +1745,7 @@ Log lines come at an edge, and none at a request:
 | A queue states no `priority`. | It holds every band, band 0 and each unmarked request too. A queue that writes `{ max: -1 }` holds the sheddable bands alone. |
 | Work that nobody marked floods the pool. | Not answered by a queue of the bands under 0: a request with no band is in band 0. A queue whose range takes band 0 holds it. |
 | A load limit is set too low or too high. | Count-only comes first. `load_limit_use_ratio` shows where the pool stands against the load limit. |
-| One request is larger than a load limit's whole ceiling. | It fits under the ceiling, at or under the `reopen` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait. |
+| One request is larger than a load limit's whole ceiling. | It fits under the ceiling, at or under the `reopen_at_percent` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait. |
 | One request is larger than its band's ceiling under a reserve, and no larger than the load limit's. | Under `enforce` it waits at its band's head, with those behind it, for a larger pool, its entry's threshold or its ticket's end. Under `count-only` it counts as `would-hold`. |
 | A request waits twice: for its turn, then for a prefill slot. | Each wait has its own bound. A load limit that closes before the slots fill keeps the second wait short. |
 | A long request that was just placed still runs when pressure rises. | By design, once it has sent a byte of its answer. Before that a queue's `can_preempt` may put it out, where its host takes the wait. |
@@ -1753,7 +1756,7 @@ Log lines come at an edge, and none at a request:
 | A push states a load limit anew, under settings that no tally of the spec before has. | It can start with no send too, where the push leaves no tally with no time limit behind. Until those sends end, an `enforce` load limit admits beside them. |
 | A push changes a load limit's delay beside a tally that keeps the old one and that no load limit reads. | The load limit's tally goes on with its sends. Each profile that reads the other tally is built anew, though nothing of it changed: its stages lose what they hold. |
 | A push raises a load limit's `sent_report_delay_ms`. | No tally keeps the sends the old delay let go, in place or as a copy. The load limit reads low by them until they end or a later report. |
-| A push changes the floor or the delay under a load limit of `sent.uncached_tokens`, with no time limit. | The term starts with no send. Until those sends end, an `enforce` load limit admits beside them. |
+| A push changes the floor or the delay under a load limit of `sent.uncached_tokens`, with no time limit. | The metric starts with no send. Until those sends end, an `enforce` load limit admits beside them. |
 | A proxy ahead of the gateway ends an idle request. | It ends a held one too: no byte moves while a ticket waits. Keep each queue's `timeout_ms` under that proxy's idle time. |
 | The estimate reads low: the pick holds less than the deepest holder. | The send counts by what the picked worker holds. A burst can pass by the difference, the whole prompts at most. |
 | A warm long turn lies past the read depth. | It reads as nearly whole. A load limit holds it longer than it must, and a match sends it to the pool for cold work. Raise `view.max_block_hashes`. |
@@ -1848,7 +1851,7 @@ Log lines come at an edge, and none at a request:
   The upkeep takes stale workers out, once a second.
 
 - **The tally.**
-  A load limit with a `sent.` term makes its side's profiles keep the tally.
+  A load limit with a `sent.` metric makes its side's profiles keep the tally.
   Under `least-load` it exists already.
   Elsewhere every send of such a profile writes one entry more.
 
@@ -1973,28 +1976,28 @@ Log lines come at an edge, and none at a request:
   Served, no function of the crate reads 3 or more for a stream, and a pair's entry reads 3 more.
 
 - **A request's size, as built on a `single` load limit.**
-  A held band's request takes its binding's naming of holders ahead of the load limits, where one reads the new term.
+  A held band's request takes its binding's naming of holders ahead of the load limits, where one reads the new metric.
   [One fact, three readers](#one-fact-three-readers) counts that cost.
 
 - **A send counted at the prompt left to prefill tests for a request of text.**
-  Under a load limit of the term, the `cache_aware` preset over an index that names holders pays 18.0 instructions more a decision, at 8 workers and at 64.
+  Under a load limit of the metric, the `cache_aware` preset over an index that names holders pays 18.0 instructions more a decision, at 8 workers and at 64.
 
-- **A spec with no such load limit pays nothing for the term by count, except under a profile that credits.**
+- **A spec with no such load limit pays nothing for the metric by count, except under a profile that credits.**
   There that preset pays 10.0 instructions more, at 8 workers and at 64, by the same test.
   With neither it reads level, and so do main's six cells.
 
-- **The term's count stands apart from a profile's credit**, so under both a send is written to two counts: 372.9 instructions more at 8 workers and 389.5 at 64.
+- **The metric's count stands apart from a profile's credit**, so under both a send is written to two counts: 372.9 instructions more at 8 workers and 389.5 at 64.
   `spill.uncached_credit` is off by default.
   No cell sends a text to a holder.
 
 - **A pair's two load limits, as built.**
-  Under `enforce` a held pair pays 927 to 1,913 instructions more a decision on load limits of the term than on load limits of `sent.tokens`, by the placing call.
+  Under `enforce` a held pair pays 927 to 1,913 instructions more a decision on load limits of the metric than on load limits of `sent.tokens`, by the placing call.
 
 - **That price by the pair's profile.**
   `pair_round_robin` reads no holders and books its whole prompt: 927 to 940.
   `pair_cache_aware` and `pair_cache_aware_trees` are handed their prefills' column: 1,231 to 1,913.
 
-- **A pair of a spec without the term pays nothing for it by count**: under an admission it reads 16 to 54 fewer.
+- **A pair of a spec without the metric pays nothing for it by count**: under an admission it reads 16 to 54 fewer.
   With no admission a pair moves by 18 at the most, a single request under an admission by 6, and main's six cells by 3.
 
 - **The exception is a pair beside a limit that states tokens**: 16 instructions more at 8 workers and 17 at 64.
@@ -2002,21 +2005,21 @@ Log lines come at an edge, and none at a request:
 - **Those counts are one reading a side, on one lock file, and older than ageing**, which turned the tickets and bookings that their cells run.
 
 - **An encode request's two load limits, as built.**
-  Under `enforce` a held encode request pays 875 to 2,352 instructions more a decision on load limits of the term than on load limits of `sent.tokens`, by the placing call.
+  Under `enforce` a held encode request pays 875 to 2,352 instructions more a decision on load limits of the metric than on load limits of `sent.tokens`, by the placing call.
 
 - **That price by the encode request's profile.**
   `encode_round_robin` and `encode_least_load` read 875 to 923, and `encode_cache_aware` 1,743 at 8 workers and 2,352 at 64.
 
-- **An encode request under no admission pays 2 instructions more a decision for the term on its two sides**, in every cell.
+- **An encode request under no admission pays 2 instructions more a decision for the metric on its two sides**, in every cell.
   The placing call pays them in its own function, and the engine's own entry in its caller.
 
 - **An encode request that no admission holds pays more beside a binding that names one**: 12 instructions a decision by the placing call, 7 by the engine's own entry.
   That is 0.02 to 0.08 percent of its cell.
 
 - **The placing call pays those 12 in two places**: 3 in its ask, and 9 moves in its own function.
-  Beside an `epd` binding whose admission reads the term and whose prefill profile reads holders, the ask pays 15 more.
+  Beside an `epd` binding whose admission reads the metric and whose prefill profile reads holders, the ask pays 15 more.
 
-- **Under its own binding's admission, in a spec without the term, an encode request pays more too**: 4 instructions by the placing call, 9 by the engine's own entry.
+- **Under its own binding's admission, in a spec without the metric, an encode request pays more too**: 4 instructions by the placing call, 9 by the engine's own entry.
 
 - **A match by the estimate, as built.**
   A spec that states the field builds every request whole, hashes its prompt and looks its deepest holder up, once a call.
@@ -2203,7 +2206,7 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
    The contract's sentence "0 without a scheduler" then changes: it now says 0 where the host states none.
 
 9. How a load limit avoids flapping.
-   Recommended: the `reopen` mark, and no window.
+   Recommended: the `reopen_at_percent` mark, and no window.
 
 10. The order of release.
     Recommended: strict among bands, bounded by the longest wait.
@@ -2215,7 +2218,7 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
 12. An admission's fields: `load_limits` and `share`, and the hold's words `mode`, `priority`, `timeout_ms`, `size` and `retry_after_s`, which decision 57 placed under `scheduler` and its queues.
     Recommended: as [The spec](#the-spec) lists them.
 
-13. Each default: `mode: count-only`, `headroom: 0`, `reopen: 0.9` and `share: auto`.
+13. Each default: `mode: count-only`, `headroom_percent: 0`, `reopen_at_percent: 90` and `share: auto`.
     Recommended: these.
     The longest wait, a queue's size and the retry range have none: they are an operator's promises.
     Since decision 57 a queue's range has none either: a queue that states no `priority` takes every band.
@@ -2320,16 +2323,16 @@ Each row's last cell is its recommendation.
 
 Decisions 46 to 56 are the size's, the fit's and the word's.
 
-46. A new term of a load limit, `sent.uncached_tokens`: a send counts at the prompt left to prefill, by the credit's rule and its two bounds.
+46. A new metric of a load limit, `sent.uncached_tokens`: a send counts at the prompt left to prefill, by the credit's rule and its two bounds.
     Recommended: yes.
     `sent.tokens` stays whole, and no spec that main takes changes.
     The other road, a `sent.tokens` that follows its profile's credit, is a marked break.
 
-    A stage's rule refuses the term: it is a load limit's alone, the one name of a load limit that `has-room` does not take.
-    A profile reads the prompt left to prefill under `sent.tokens` where it writes the credit, so the term there would be a second name for one count.
-    The other road takes the term in a stage's rule too, as that second name.
+    A stage's rule refuses the metric: it is a load limit's alone, the one name of a load limit that `has-room` does not take.
+    A profile reads the prompt left to prefill under `sent.tokens` where it writes the credit, so the metric there would be a second name for one count.
+    The other road takes the metric in a stage's rule too, as that second name.
 
-47. A request's part on a load limit that reads the term: one request and its estimated uncached tokens.
+47. A request's part on a load limit that reads the metric: one request and its estimated uncached tokens.
     Recommended: yes.
     A request then adds to a load limit what its send adds, where the pick is the deepest holder.
     A send to a worker that holds less counts more than its booking.
@@ -2475,18 +2478,18 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
     It stands beside `override: allowed` too: for a request that names its profile, the lookup of its binding takes the call's one estimate, and the placing states that count.
     A controller takes it on a `single` binding alone, by piece 13.
 
-12. **A load limit's new term**, with a request's part by the estimate and its bench cells.
+12. **A load limit's new metric**, with a request's part by the estimate and its bench cells.
     A held band's request takes its step inside its binding's naming.
     `first-fit` then reads that size, where piece 9 has it.
 
-    Built so far, in a host's own process: the term on a load limit of the `single` side, and of both sides of a pair or an encode request.
+    Built so far, in a host's own process: the metric on a load limit of the `single` role, and of both roles of a pair or an encode request.
     The WARN of a read depth of 256 hashes or fewer is said for such a load limit too, the decodes' apart: it reads no estimate.
     The two sides' cases are the crate's own, but for four gateway cases on a pair's prefill side.
     Built too: an encode request's statement in a band that its admission does not hold, and under no admission: its prefill's send counts what that worker leaves.
 
 13. **Both under a controller**, whose frame already carries the prompt's tokens and its block hashes.
 
-    Built so far: the term on a load limit of the `single` side, with a request's part at its estimate by the controller's own index of cache events.
+    Built so far: the metric on a load limit of the `single` role, with a request's part at its estimate by the controller's own index of cache events.
     The cases are the controller's own, over frames that hash tokens, and one of the gateway's: a generation over gRPC, under `count-only`.
 
     Built too: the match on a `single` binding, by the same index over the controller's own list.
@@ -2514,8 +2517,8 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 
 15. **The three blocks**: one piece, a marked break of the spec's format, and no word of the wire.
 
-    Built: the block `scheduler` with `mode`, `retry_after_s`, the cap `size` and the list `queues`, a load limit's `capacity_per_worker`, and an admission that is on where a binding names it.
-    A spec that writes one of the seven old words is refused for one release, in a text that names its new place.
+    Built: the block `scheduler` with `mode`, `retry_after_s`, the cap `size` and the list `queues`, the `limit` for one worker, and an admission that is on where a binding names it.
+    A spec that writes one of the six old words is refused for one release, in a text that names its new place.
     No series, no label and no name of the engine turned.
 
     Built behind it, by a piece of its own: the rule of `has-room` writes `capacity_per_worker`, and refuses `capacity` for one release in a text that names the new word.

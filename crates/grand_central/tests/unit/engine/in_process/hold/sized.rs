@@ -1,7 +1,7 @@
 //! The cases of an admission's load limit that reads the tokens left to
 //! prefill (`sent.uncached_tokens`), in a host's own process. A send counts
 //! on such a load limit at its prompt's tokens less what its worker holds
-//! of them, never under the floor of the count that the term reads. A held
+//! of them, never under the floor of the count that the metric reads. A held
 //! request books its estimate of that number: its prompt's tokens less what
 //! the deepest holder its decision is named holds. A request of text alone
 //! is sized by its text's bytes, four a token, at both ends. The step is
@@ -53,14 +53,14 @@ mod order;
 const PROMPT: u32 = 4_096;
 
 /// What a send counts on the load limit where its worker holds its prompt
-/// whole: the floor of the count that the term reads, the mean prefill that
+/// whole: the floor of the count that the metric reads, the mean prefill that
 /// the profile's load stage states by default.
 const FLOOR: f64 = 1_024.0;
 
 /// One load limit of the tokens left to prefill over two workers of 6,144 each:
 /// its ceiling is three whole prompts.
 fn load_limits() -> Value {
-    json!([{ "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 6144 }])
+    json!({ "single": [{ "limit": 6144, "metrics": [{ "name": "sent.uncached_tokens" }] }] })
 }
 
 /// A prompt of [`PROMPT`] tokens from `first` on: two that start 4,096
@@ -1063,7 +1063,8 @@ fn a_send_of_text_alone_counts_what_its_holder_leaves() {
 #[tokio::test]
 async fn a_ticket_of_a_load_limit_of_whole_tokens_books_its_whole_prompt_under_the_term() {
     // Two workers of 6,144 tokens each: the limit is three whole prompts.
-    let whole_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 6144 }]);
+    let whole_tokens =
+        json!({ "single": [{ "limit": 6144, "metrics": [{ "name": "sent.tokens" }] }] });
     let engine = hosted(&holding(stock("round_robin"), 1, whole_tokens, 8));
     let members = PublishedList::new(pool(2));
     let tokens = prompt(0);
@@ -1143,7 +1144,8 @@ fn a_spec_whose_load_limit_reads_the_term_is_warned_of_its_read_depth() {
     deep.view.max_block_hashes = 257;
     let said = logged(|| _ = hosted(&deep));
     assert_eq!(warned(&said), 0, "a deeper view: {said}");
-    let whole_tokens = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 6144 }]);
+    let whole_tokens =
+        json!({ "single": [{ "limit": 6144, "metrics": [{ "name": "sent.tokens" }] }] });
     let plain = holding(stock("round_robin"), 1, whole_tokens, 8);
     let said = logged(|| _ = hosted(&plain));
     assert_eq!(warned(&said), 0, "a load limit of whole tokens: {said}");
@@ -1176,7 +1178,7 @@ fn a_match_by_the_estimate_stands_beside_a_load_limit_of_the_term() {
           "cold":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
           "warm":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
         "admissions":{"batch":{
-          "load_limits":[{"used":{"sent.uncached_tokens":1},"capacity_per_worker":6144}],
+          "load_limits":{"single":[{"limit":6144,"metrics":[{"name":"sent.uncached_tokens"}]}]},
           "scheduler":{"retry_after_s":{"min":1,"max":2},
             "queues":[{"priority":{"max":-1},"size":8,"timeout_ms":1000}]}}},
         "bindings":[
@@ -1773,10 +1775,10 @@ fn pairing<'a>(
 /// ceiling is three whole prompts over two workers of 6,144 each, and the
 /// decodes' is out of reach.
 fn pair_load_limits() -> Value {
-    json!([
-        { "pool": "prefill", "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 6144 },
-        { "pool": "decode", "used": { "sent.uncached_tokens": 1 }, "capacity_per_worker": 1_000_000 },
-    ])
+    json!({
+        "prefill": [{ "limit": 6144, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+        "decode": [{ "limit": 1_000_000, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+    })
 }
 
 /// The pair preset of these cases: `cache_aware` on the prefills, whose

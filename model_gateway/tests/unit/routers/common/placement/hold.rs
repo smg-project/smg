@@ -75,7 +75,7 @@ const POOL: RoutingPool = RoutingPool::GrpcPipelineRegular;
 
 /// A spec that holds. The admission `batch` holds every band up to zero
 /// behind one load limit of one send a worker: a pair's load limit reads
-/// its prefill pool. So it holds a request that states no band too, as a
+/// its prefill workers. So it holds a request that states no band too, as a
 /// route's case sends one. It keeps one ticket, waits `wait_ms` at the
 /// longest and hints three seconds. A case under a controller's address
 /// runs this spec too.
@@ -90,25 +90,25 @@ pub(crate) fn holding_spec(wait_ms: u32, pair: bool) -> PolicySpec {
 pub(crate) fn holding_spec_by(by_report: bool, wait_ms: u32, pair: bool) -> PolicySpec {
     let (pool, plan) = if pair {
         (
-            r#""pool":"prefill","#,
+            "prefill",
             r#""plan":"pd-pair","profile":{"prefill":"p","decode":"p"}"#,
         )
     } else {
-        ("", r#""profile":"p""#)
+        ("single", r#""profile":"p""#)
     };
     let (view, used) = if by_report {
         (
             r#""view":{"max_report_age_ms":15000},"#,
-            r#""load.queued":1,"sent.requests":1"#,
+            r#"{"name":"load.queued"},{"name":"sent.requests"}"#,
         )
     } else {
-        ("", r#""sent.requests":1"#)
+        ("", r#"{"name":"sent.requests"}"#)
     };
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,{view}
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "admissions":{{"batch":{{
-                "load_limits":[{{{pool}"used":{{{used}}},"capacity_per_worker":1}}],
+                "load_limits":{{"{pool}":[{{"limit":1,"metrics":[{used}]}}]}},
                 "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":{{"max":0}},"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},{plan},"admission":"batch"}}]}}"#
@@ -821,7 +821,8 @@ fn ordered_spec(order: &str) -> PolicySpec {
         "order": order,
     });
     let mut text = serde_json::to_value(banded_spec(words)).expect("the spec's text");
-    let sized = serde_json::json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 10 }]);
+    let sized =
+        serde_json::json!({ "single": [{ "limit": 10, "metrics": [{ "name": "sent.tokens" }] }] });
     text["admissions"]["batch"]["load_limits"] = sized;
     serde_json::from_value(text).expect("a spec whose load limit reads tokens")
 }
@@ -1098,7 +1099,9 @@ fn later_spec() -> PolicySpec {
     let mut document = holding_spec(60_000, true);
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let batch = document.admissions.get_mut("batch");
-    batch.expect("the spec's admission").load_limits[0].pool = Some("decode".to_owned());
+    let limits = &mut batch.expect("the spec's admission").load_limits;
+    let listed = limits.remove("prefill").expect("the prefill role");
+    limits.insert("decode".to_owned(), listed);
     document
 }
 
@@ -1170,7 +1173,7 @@ fn logging_at_a_share(registry: &Arc<WorkerRegistry>) -> PolicyRegistry {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
         "admissions":{"batch":{"share":0.5,
-            "load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":4}],
+            "load_limits":{"single":[{"limit":4,"metrics":[{"name":"sent.requests"}]}]},
             "scheduler":{"retry_after_s":{"min":10,"max":30},
                 "queues":[{"priority":{"max":-1},"size":500,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#;
@@ -1232,7 +1235,7 @@ fn keeping_spec() -> PolicySpec {
         "sessions":{"sticky":{"sticky_header":"x-talk","inflight_cap":65535,
                               "rule_placed":"untold"}},
         "admissions":{"batch":{
-            "load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":1}],
+            "load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
             "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
                 "queues":[{"priority":{"max":0},"size":1,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch",

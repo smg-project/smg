@@ -277,10 +277,12 @@ async fn sized_on(router: &Router, capacity: u32, holders: bool) {
         (written, "p")
     };
     written["admissions"] = json!({ "batch": {
-        "load_limits": [{
-            "used": { "sent.uncached_tokens": 1 },
-            "capacity_per_worker": capacity,
-        }],
+        "load_limits": {
+            "single": [{
+                "limit": capacity,
+                "metrics": [{ "name": "sent.uncached_tokens" }],
+            }],
+        },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 3, "max": 3 },
@@ -369,8 +371,8 @@ impl Chats {
 /// third. With every answer read to its end the load limit reads no token.
 ///
 /// The wait for the held chat at its worker is the case's proof. An
-/// engine whose load limits take no such term refuses the case's spec, and the
-/// case ends at its start there.
+/// engine whose load limits take no such metric refuses the case's spec,
+/// and the case ends at its start there.
 ///
 /// Under a profile that names holders ([`Chats::held`]) the second chat's
 /// pass is a proof too. Its whole prompt beside the first one's stands

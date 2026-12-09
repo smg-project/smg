@@ -492,7 +492,12 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
 fn an_admissions_key_is_unknown(key: &str) {
     let refusal_of = |key: &str| {
         let document = format!(
-            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    load_limits:\n    - used: {{sent.requests: 1}}\n      capacity_per_worker: 4\n    scheduler:\n      retry_after_s: {{min: 10, max: 30}}\n      queues:\n      - priority: {{max: -1}}\n        size: 500\n        timeout_ms: 60000\n    {key}: 1\n"
+            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\
+             \n  batch:\n    load_limits:\n      single:\n      - limit: 4\
+             \n        metrics: [{{name: sent.requests}}]\n    scheduler:\
+             \n      retry_after_s: {{min: 10, max: 30}}\n      queues:\
+             \n      - priority: {{max: -1}}\n        size: 500\n        timeout_ms: 60000\
+             \n    {key}: 1\n"
         );
         refusal(Format::Yaml, document.as_bytes())
     };

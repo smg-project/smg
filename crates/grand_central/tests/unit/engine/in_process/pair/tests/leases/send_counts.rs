@@ -107,10 +107,10 @@ fn a_count_of_sends_takes_a_side_by_the_sides_own_word() {
 fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
-    let lines = serde_json::json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 8 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 8 },
-    ]);
+    let lines = serde_json::json!({
+        "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let written = serde_json::json!({
         "load_limits": lines,
         "scheduler": {

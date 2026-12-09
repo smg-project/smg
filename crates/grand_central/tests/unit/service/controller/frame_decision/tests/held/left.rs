@@ -45,7 +45,7 @@ fn sizing(capacity: u32) -> AppliedSpec {
     limited_by("sent.uncached_tokens", false, capacity)
 }
 
-/// [`sizing`]'s document, whose one load limit reads the term `used`, and
+/// [`sizing`]'s document, whose one load limit reads the metric `used`, and
 /// whose profile credits a send to a holder with the tokens left where
 /// `credit` (`spill.uncached_credit`).
 fn limited_by(used: &str, credit: bool, capacity: u32) -> AppliedSpec {
@@ -64,7 +64,9 @@ fn limited_by(used: &str, credit: bool, capacity: u32) -> AppliedSpec {
         }}"#
     );
     let document: PolicySpec = serde_json::from_str(&document).expect("a document of this build");
-    let load_limits = serde_json::json!([{ "used": { used: 1 }, "capacity_per_worker": capacity }]);
+    let load_limits = serde_json::json!({
+        "single": [{ "limit": capacity, "metrics": [{ "name": used }] }]
+    });
     let served = Controller::served_catalog(StageRegistry::builtin());
     holding_with(document, load_limits, served)
 }

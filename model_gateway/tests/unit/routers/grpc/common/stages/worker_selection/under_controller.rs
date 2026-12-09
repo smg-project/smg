@@ -1346,8 +1346,12 @@ fn judging_each_request() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"p":{"filter":["healthy","not-tried"],"pick":"passthrough"}},
         "admissions":{"batch":{
-            "load_limits":[{"pool":"prefill","used":{"sent.requests":1},
-                "capacity_per_worker":64}],
+            "load_limits":{
+                "prefill":[{
+                    "limit":64,
+                    "metrics":[{"name":"sent.requests"}]
+                }]
+            },
             "scheduler":{"retry_after_s":{"min":3,"max":3},
                 "queues":[{"priority":{"max":0},"size":8,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"plan":"epd",
@@ -2530,8 +2534,12 @@ fn keeping_decode_spec(wait_ms: u32) -> PolicySpec {
             "sessions":{{"sticky":{{"sticky_header":"{SESSION_HEADER}","inflight_cap":65535,
                                     "rule_placed":"untold","sides":["decode"]}}}},
             "admissions":{{"batch":{{
-                "load_limits":[{{"pool":"decode","used":{{"sent.requests":1}},
-                    "capacity_per_worker":1}}],
+                "load_limits":{{
+                    "decode":[{{
+                        "limit":1,
+                        "metrics":[{{"name":"sent.requests"}}]
+                    }}]
+                }},
                 "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":{{"max":0}},"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",

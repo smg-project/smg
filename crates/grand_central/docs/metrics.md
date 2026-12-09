@@ -581,8 +581,11 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - `admission` is the admission's name.
   `band` is `200`, `100`, `0`, `-100` or `other`.
-  `load_limit` is the load limit's place in the admission's list, from 0, and `rate_limit` is the rate limit's place in its list.
+  `rate_limit` is the rate limit's place in its list, from 0.
   No label names a tenant.
+
+- `load_limit` is the load limit's place among the admission's load limits, from 0.
+  The roles count in the order `single`, `prefill`, `decode`, `encode`, and each role's list as written.
 
 - A band has its rows while a queue of the admission takes it.
   Its ticket rows stay behind that where one of its tickets ended.

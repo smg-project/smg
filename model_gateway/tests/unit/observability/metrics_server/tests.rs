@@ -242,7 +242,7 @@ async fn a_scrape_shows_the_admission_series_of_the_engine_it_was_started_with()
     let config = RouterConfig::default();
     let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
     let admission = json!({
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }],
+        "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],

@@ -806,8 +806,8 @@ pub struct HasRoomParams {
     /// What one worker can hold, in the units of `used`: a number above
     /// zero, or a signal the document declares, written `signal.<name>`. A
     /// worker whose capacity reads zero or less has no room. A rule that
-    /// leaves the word out is refused. An admission's load limit states
-    /// its capacity by the same word.
+    /// leaves the word out is refused. An admission's load limit writes
+    /// the same two forms in its `limit`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Capacity")]
     pub capacity_per_worker: Option<Capacity>,
