@@ -415,7 +415,7 @@ fn a_part_larger_than_the_share_holds_under_its_bands_own_ceiling() {
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
         let entry = BandTerms {
             bands: (-100, -11),
-            limit_percent: 80.0,
+            limit_percent: 80,
             ..BandTerms::default()
         };
         let hold = Hold {

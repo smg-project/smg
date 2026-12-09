@@ -17,7 +17,7 @@ fn entry(bands: (i32, i32), cap: u16, wait_ms: u32) -> BandTerms {
         starvation_threshold_ms: 0,
         queue_size: cap,
         queue_order: QueueOrder::Fifo,
-        limit_percent: 100.0,
+        limit_percent: 100,
     }
 }
 
@@ -314,15 +314,15 @@ fn an_entrys_cap_counts_its_bands_over_every_model() {
 /// entries stands with the entry over it.
 #[test]
 fn a_bands_level_counts_the_lower_ceilings_at_or_over_it() {
-    let stating = |bands: (i32, i32), percent: f64| BandTerms {
+    let stating = |bands: (i32, i32), percent: u8| BandTerms {
         limit_percent: percent,
         ..entry(bands, 3, 10_000)
     };
     let entries = BandEntries::of([
-        stating((0, 0), 62.5),
-        stating((100, 100), 100.0),
-        stating((10, 20), 75.0),
-        stating((1, 9), 75.0),
+        stating((0, 0), 50),
+        stating((100, 100), 100),
+        stating((10, 20), 75),
+        stating((1, 9), 75),
     ]);
     assert!(entries.lowers());
     // Over the top entry, inside it and down to the next entry: the whole.
@@ -338,16 +338,22 @@ fn a_bands_level_counts_the_lower_ceilings_at_or_over_it() {
     assert_eq!(entries.level_of(0), 2);
     assert_eq!(entries.level_of(-1), 2);
     assert_eq!(entries.level_of(i32::MIN), 2);
-    assert_eq!(entries.ceiling_of(0, 80.0).to_bits(), 80.0_f64.to_bits());
-    assert_eq!(entries.ceiling_of(1, 80.0).to_bits(), 60.0_f64.to_bits());
-    assert_eq!(entries.ceiling_of(2, 80.0).to_bits(), 50.0_f64.to_bits());
+    // Of a load limit of 80 the three levels hold 80, 60 and 40: a part of
+    // that many fits, and one more does not.
+    let holds = |entries: &BandEntries, level: usize, most: f64| {
+        let read = entries.ceiling_of(level, 80.0);
+        most <= read && most + 1.0 > read
+    };
+    for (level, most) in [(0, 80.0), (1, 60.0), (2, 40.0)] {
+        assert!(holds(&entries, level, most), "level {level}");
+    }
 
     // Entries that state the whole ceiling, and no entry: every band reads
     // the load limit's own ceiling.
     let plain = BandEntries::of([entry((0, 0), 3, 10_000)]);
     assert!(!plain.lowers());
     assert_eq!(plain.level_of(-5), 0);
-    assert_eq!(plain.ceiling_of(0, 80.0).to_bits(), 80.0_f64.to_bits());
+    assert!(holds(&plain, 0, 80.0));
     assert!(!BandEntries::NONE.lowers());
     assert_eq!(BandEntries::NONE.level_of(0), 0);
 }
@@ -360,7 +366,7 @@ fn a_bands_level_counts_the_lower_ceilings_at_or_over_it() {
 #[test]
 fn a_lower_band_waits_at_its_own_ceiling_while_a_higher_band_takes_the_room_over_it() {
     let half = BandTerms {
-        limit_percent: 50.0,
+        limit_percent: 50,
         ..entry((-100, -11), 3, 10_000)
     };
     let pool = Pool {

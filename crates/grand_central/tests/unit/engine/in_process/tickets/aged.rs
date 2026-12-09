@@ -19,7 +19,7 @@ fn entry(bands: (i32, i32), starves_ms: u32) -> BandTerms {
         starvation_threshold_ms: starves_ms,
         queue_size: 3,
         queue_order: QueueOrder::Fifo,
-        limit_percent: 100.0,
+        limit_percent: 100,
     }
 }
 
@@ -84,13 +84,13 @@ fn a_starved_ticket_takes_the_next_room_ahead_of_a_higher_band() {
 /// room, and the starved ticket takes the fourth.
 #[test]
 fn a_starved_ticket_reads_the_whole_room_over_every_entrys_own_ceiling() {
-    let stating = |bands: (i32, i32), starves_ms: u32, percent: f64| BandTerms {
+    let stating = |bands: (i32, i32), starves_ms: u32, percent: u8| BandTerms {
         limit_percent: percent,
         ..entry(bands, starves_ms)
     };
     let entries = [
-        stating((-100, -11), 500, 50.0),
-        stating((-10, i32::MAX), 0, 75.0),
+        stating((-100, -11), 500, 50),
+        stating((-10, i32::MAX), 0, 75),
     ];
     let pool = Pool {
         entries: BandEntries::of(entries),
