@@ -475,7 +475,7 @@ pub fn finished(
 /// cell carries a warning.
 pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>) -> Result<i32> {
     let (base, head) = (&settings.base.table, &settings.head.table);
-    let mut cells = head.selected(&settings.cells)?;
+    let named = head.selected(&settings.cells)?;
     let sizes = if settings.sizes.is_empty() {
         head.sizes.clone()
     } else {
@@ -484,14 +484,29 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
     if !distinct(&sizes) {
         bail!("a pool size stands twice in {sizes:?}");
     }
-    // A whole run reads the cells that the head's table dropped, on the base alone:
-    // their ids are then missing on the head, and the gate fails a gated id that is.
-    let dropped = |cell: &&Cell| settings.cells.is_empty() && head.cell(&cell.name).is_none();
-    let mut gone: Vec<&Cell> = base.cells.iter().filter(dropped).collect();
+    // A cell that is read brings the cell it is read beside, by either side's table,
+    // and that cell brings its own. So a control that the head's table dropped from a
+    // cell it keeps is read on the base still, with what that control is read beside:
+    // a run of named cells leaves no figure beside a control without its rows.
+    let mut wanted: BTreeSet<&str> = named.iter().map(|cell| cell.name.as_str()).collect();
+    let mut walk: Vec<&str> = wanted.iter().copied().collect();
+    while let Some(name) = walk.pop() {
+        for table in [head, base] {
+            let control = table.cell(name).and_then(|cell| cell.control.as_deref());
+            walk.extend(control.filter(|&control| wanted.insert(control)));
+        }
+    }
+    let read = |cell: &&Cell| wanted.contains(cell.name.as_str());
+    let cells: Vec<&Cell> = head.cells.iter().filter(read).collect();
+    // The cells that the head's table dropped are read on the base alone: their ids are
+    // then missing on the head, and the gate fails a gated id that is. A whole run
+    // reads each of them, and a run of named cells the ones its cells are read beside.
+    let whole = settings.cells.is_empty();
+    let dropped = |cell: &&Cell| head.cell(&cell.name).is_none() && (whole || read(cell));
+    let gone: Vec<&Cell> = base.cells.iter().filter(dropped).collect();
     // A control that the head's table dropped from a cell it keeps is read on the base
     // still: the cell's figures beside it are then missing on the head, and the gate
-    // fails a gated id that is. A run of named cells reads that control's cell too: by
-    // the head's table where it names the cell, on the base alone where it does not.
+    // fails a gated id that is.
     let lost: BTreeMap<&str, &str> = cells
         .iter()
         .copied()
@@ -501,16 +516,6 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
             Some((cell.name.as_str(), own))
         })
         .collect();
-    for &control in lost.values() {
-        let read = |cell: &&Cell| cell.name == control;
-        if cells.iter().any(read) || gone.iter().any(read) {
-            continue;
-        }
-        match head.cell(control) {
-            Some(cell) => cells.push(cell),
-            None => gone.extend(base.cell(control)),
-        }
-    }
     for cell in &cells {
         if !settings.head.holds(&cell.program) {
             bail!(

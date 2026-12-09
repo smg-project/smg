@@ -238,3 +238,68 @@ fn every_switch_of_a_line_is_one_its_bench_program_reads() {
         }
     }
 }
+
+/// The bench's mix of a turn's number into its seed, letter for letter.
+fn mix(mut value: u64) -> u64 {
+    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^ (value >> 31)
+}
+
+/// The `sessions` cell against a base whose bench is from before the untimed request of
+/// every session. On such a bench a caller's turn states the key of its seed among
+/// 4,096, the list's untimed first requests state the keys of its first 4,096 turns, and
+/// its first 256 turns are untimed too: 2,611 keys are met ahead of the counted
+/// requests, and the last key at the 37,894th of them. The cell's own two lengths stand
+/// over that request, so the requests between them all come back on such a base, as
+/// they do on the head: the two sides' differences count one workload. A run that is
+/// asked shorter lengths leaves the cell's own.
+#[test]
+fn the_sessions_cell_runs_past_the_last_first_request_of_an_older_bench() {
+    const SESSIONS: usize = 4_096;
+    const CALLER_WARM: u64 = 256;
+    // This replay is of the bench as its source stands: its mix, its sessions, the
+    // seed of a caller's turn, and the untimed turns of the list and of a caller.
+    let benches = Path::new(env!("CARGO_MANIFEST_DIR")).join("../grand_central/benches");
+    let mut source = String::new();
+    sources(&benches, "in_process", false, &mut source);
+    let letters = [
+        "value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);",
+        "value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);",
+        "value ^ (value >> 31)",
+        "(0..4_096).map(one).collect()",
+        "(seed % sessions.len() as u64) as usize",
+        "let seed = |turn: u64| mix(caller << 40 | turn);",
+        "for turn in 0..(run.workers as u64 * 8).max(4_096) {",
+        "const CALLER_WARM: u64 = 256;",
+        "for at in CALLER_WARM..CALLER_WARM + decisions {",
+    ];
+    for letters in letters {
+        assert!(source.contains(letters), "the bench has no `{letters}`");
+    }
+    // The first caller's turn `at` takes the seed `mix(at)`, and so did the list's
+    // untimed request `at`: the keys are met in the order of the turns.
+    let mut met = vec![false; SESSIONS];
+    let (mut left, mut turns, mut ahead) = (SESSIONS, 0_u64, 0);
+    while left > 0 {
+        if turns == SESSIONS as u64 {
+            ahead = SESSIONS - left;
+        }
+        let key = (mix(turns) % SESSIONS as u64) as usize;
+        left -= usize::from(!std::mem::replace(&mut met[key], true));
+        turns += 1;
+    }
+    let last_first = turns - CALLER_WARM;
+    assert_eq!((ahead, last_first), (2_611, 37_894));
+
+    let table = Table::builtin().unwrap();
+    let sessions = table.cell("sessions").unwrap();
+    assert!(sessions.args.contains("--callers 1 ") && !sessions.args.contains("--new-keys"));
+    // At the table's sizes the list's untimed requests are those 4,096: eight a worker
+    // is no more.
+    assert!(table.sizes.iter().all(|&workers| workers * 8 <= 4_096));
+    for asked in [None, Some([100, 200])] {
+        let shorter = table.counts_of(sessions, asked)[0];
+        assert!(shorter >= last_first, "{shorter} of {asked:?}");
+    }
+}

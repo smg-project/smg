@@ -13,15 +13,16 @@
 //! bench's page builds.
 //!
 //! A build is whole or it is not there. Its programs, its table and its commit go into
-//! a folder of their own under the side's, and the side's `current` names that folder
-//! only when all of it stands. A run reads the build that `current` named when the run
-//! opened the side, for all of its life: a later build writes no file of it, and
-//! removes it only when no run holds it.
+//! a folder of their own among the side's builds (`.builds/<number>`), and the side's
+//! `current.build` names that folder only when all of it stands. A run reads the build
+//! that was named when the run opened the side, for all of its life: a later build
+//! writes no file of it, and removes it only when no run holds it. A later build
+//! removes no folder but a build's own, known by the file the harness writes into it.
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::ErrorKind,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
@@ -36,12 +37,20 @@ use crate::table::{self, Table};
 pub const COMMIT_FILE: &str = "commit";
 
 /// The file of a side's folder that names its build: the folder, under the side's, of
-/// the last build that ended whole.
-const CURRENT: &str = "current";
+/// the last build that ended whole. Each name the harness keeps beside programs holds
+/// a dot, which no program's name in a table does: no program stands under one.
+const CURRENT: &str = "current.build";
 
-/// The file of a build's folder whose lock says that the build is read: a run shares it
-/// for its life, and a later build removes no folder whose lock is held.
-const HELD: &str = "held";
+/// The name that file is written under in a build's folder, ahead of its rename.
+const NEXT: &str = "current.next";
+
+/// The folder of a side's folder that holds its builds, each in a folder of its own.
+const BUILDS: &str = ".builds";
+
+/// The file of a build's folder that says the folder is the harness's own, written as
+/// the folder is made. Its lock says that the build is read: a run shares it for its
+/// life, and a later build removes no folder whose lock is held.
+const HELD: &str = "held.lock";
 
 /// The file of a side's folder whose lock one build at a time holds.
 const BUILD_LOCK: &str = "build.lock";
@@ -107,9 +116,28 @@ impl Side {
     }
 }
 
+/// The lock of a build's folder, shared: none where the folder holds no such file, or
+/// where a later build holds the lock alone, to remove the folder.
+fn shared(build: &Path) -> Option<Arc<File>> {
+    let path = build.join(HELD);
+    locked(File::open(&path).ok()?, &path)
+}
+
+/// `held`, as it was opened at `path`, under its lock, shared: none where a later build
+/// holds the lock alone, and none where the file stands at the path no more. A build
+/// that was removed between the open and the lock leaves a file that no folder holds:
+/// its lock keeps no build.
+fn locked(held: File, path: &Path) -> Option<Arc<File>> {
+    held.try_lock_shared().ok()?;
+    let (ours, stands) = (held.metadata().ok()?, fs::metadata(path).ok()?);
+    (ours.dev() == stands.dev() && ours.ino() == stands.ino()).then(|| Arc::new(held))
+}
+
 /// The build that a side's folder names ([`CURRENT`]), with the build's lock shared: no
 /// later build removes that folder while the lock is held. A folder that names no
-/// build is its own, as one filled by hand is.
+/// build is its own, as one filled by hand is. A build's own folder, given by its
+/// path, is held as a named build is, and is a side only once it stands whole: its
+/// commit is the last file a build writes ahead of the side's name.
 ///
 /// A build is taken only where the folder still names it once its lock is shared: one
 /// that a later build replaced meanwhile is let go, and the name is read again. A
@@ -118,14 +146,23 @@ fn pinned(dir: &Path) -> Result<(PathBuf, Option<Arc<File>>)> {
     let named = || fs::read_to_string(dir.join(CURRENT)).ok();
     for _ in 0..2 {
         let Some(name) = named() else {
-            return Ok((dir.to_path_buf(), None));
+            if !dir.join(HELD).exists() {
+                return Ok((dir.to_path_buf(), None));
+            }
+            let Some(held) = shared(dir) else {
+                break;
+            };
+            if !dir.join(COMMIT_FILE).exists() {
+                bail!("the build at {} is not whole", dir.display());
+            }
+            return Ok((dir.to_path_buf(), Some(held)));
         };
         let build = dir.join(name.trim());
-        let Ok(held) = File::open(build.join(HELD)) else {
-            continue;
-        };
-        if held.try_lock_shared().is_ok() && named().as_deref() == Some(name.as_str()) {
-            return Ok((build, Some(Arc::new(held))));
+        match shared(&build) {
+            Some(held) if named().as_deref() == Some(name.as_str()) => {
+                return Ok((build, Some(held)));
+            }
+            _ => {}
         }
     }
     bail!(
@@ -213,13 +250,21 @@ pub fn build_side(tree: &Path, target: Option<&Path>, out: &Path, commit: &str) 
     Ok(())
 }
 
-/// A new folder for a build under a side's: the first number that no folder has.
+/// A new folder for a build among a side's builds ([`BUILDS`]): the first number that
+/// no folder there has. The file that says it is the harness's own goes in as it is
+/// made ([`HELD`]): a later build removes no folder without one.
 fn staged(out: &Path) -> Result<PathBuf> {
+    let builds = out.join(BUILDS);
+    fs::create_dir_all(&builds).with_context(|| format!("creating {}", builds.display()))?;
     let mut number = 0u32;
     loop {
-        let stage = out.join(format!("build-{number}"));
+        let stage = builds.join(number.to_string());
         match fs::create_dir(&stage) {
-            Ok(()) => return Ok(stage),
+            Ok(()) => {
+                let held = stage.join(HELD);
+                File::create(&held).with_context(|| format!("creating {}", held.display()))?;
+                return Ok(stage);
+            }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => number += 1,
             Err(err) => return Err(err).with_context(|| format!("creating {}", stage.display())),
         }
@@ -275,39 +320,42 @@ fn programs_into(tree: &Path, target: Option<&Path>, table: &Table, stage: &Path
     Ok(())
 }
 
-/// Says that a build stands whole: its table, its commit and its lock's file go in
-/// beside its programs, and then the side's folder names it, by one rename. A run that
-/// opens the side reads the build before this one or this one, never a part of each.
+/// Says that a build stands whole: its table and its commit go in beside its programs,
+/// and then the side's folder names it, by one rename. A run that opens the side reads
+/// the build before this one or this one, never a part of each. No file written here
+/// stands under a program's name: each holds a dot, or is the commit's, which a table
+/// refuses as a program's.
 fn publish(out: &Path, stage: &Path, text: &str, commit: &str) -> Result<()> {
     fs::write(stage.join(table::FILE), text)?;
     fs::write(stage.join(COMMIT_FILE), format!("{commit}\n"))?;
-    File::create(stage.join(HELD))?;
     let name = stage.strip_prefix(out).unwrap_or(stage);
-    let next = stage.join(CURRENT);
+    let next = stage.join(NEXT);
     fs::write(&next, format!("{}\n", name.display()))?;
     let current = out.join(CURRENT);
     fs::rename(&next, &current).with_context(|| format!("naming {}", current.display()))
 }
 
-/// Removes the builds of a side's folder but `keep`, each where nothing holds it: a run
-/// that still reads a build shares its lock, and the build stays for it. What a build
-/// that ended early left has no lock's file, and goes too.
+/// Removes the builds of a side's folder but `keep`, each where nothing holds it. A
+/// folder is a build's only where it stands among the side's builds and holds the
+/// harness's own file ([`HELD`]): no other folder is touched, whatever its name. A run
+/// that still reads a build shares that file's lock, and the build stays for it. What
+/// a build that ended early left holds the file too, and goes.
 fn superseded(out: &Path, keep: &Path) {
-    let Ok(entries) = fs::read_dir(out) else {
+    let Ok(entries) = fs::read_dir(out.join(BUILDS)) else {
         return;
     };
     for entry in entries.flatten() {
         let build = entry.path();
-        let numbered = entry.file_name().to_string_lossy().starts_with("build-");
-        if !numbered || !build.is_dir() || build == keep {
+        if build == keep {
             continue;
         }
+        let Ok(held) = OpenOptions::new().write(true).open(build.join(HELD)) else {
+            continue;
+        };
         // The lock is held alone while the folder goes: no run opens a build that leaves.
-        let held = OpenOptions::new().write(true).open(build.join(HELD)).ok();
-        if held.as_ref().is_some_and(|held| held.try_lock().is_err()) {
-            continue;
+        if held.try_lock().is_ok() {
+            let _ = fs::remove_dir_all(&build);
         }
-        let _ = fs::remove_dir_all(&build);
     }
 }
 
@@ -365,11 +413,10 @@ pub fn lock(path: &Path, busy: &str) -> Result<File> {
     }
 }
 
-/// Where a base's worktree stands: beside the checkout, under no folder of it. Cargo
-/// started in a worktree under the checkout reads the checkout's `.cargo/config.toml`
-/// too, and a flag the head adds there would build both sides.
-fn beside_checkout(repo: &Path) -> Result<PathBuf> {
-    let top = PathBuf::from(git(repo, &["rev-parse", "--show-toplevel"])?);
+/// Where a base's worktree stands: beside the checkout's top folder `top`, under no
+/// folder of it. Cargo started in a worktree under the checkout reads the checkout's
+/// `.cargo/config.toml` too, and a flag the head adds there would build both sides.
+fn beside_checkout(top: &Path) -> Result<PathBuf> {
     let Some(name) = top.file_name() else {
         bail!(
             "{} has no folder beside it for the base's worktree",
@@ -383,9 +430,13 @@ fn beside_checkout(repo: &Path) -> Result<PathBuf> {
 
 /// `base`: the side of a revision, built in a detached worktree of it.
 pub fn build_base(repo: &Path, rev: &str, out: &Path, target: Option<&Path>) -> Result<()> {
-    let home = repo.join("target").join("grand-central-perf");
+    // The checkout's top folder says where the worktree stands and where its lock is,
+    // whatever folder of the checkout `repo` names: every `base` of one checkout meets
+    // the others at that lock, and none removes a worktree that another builds in.
+    let top = PathBuf::from(git(repo, &["rev-parse", "--show-toplevel"])?);
+    let home = top.join("target").join("grand-central-perf");
     let target = target.map_or_else(|| home.join("base-target"), Path::to_path_buf);
-    let src = beside_checkout(repo)?;
+    let src = beside_checkout(&top)?;
     let commit = git(
         repo,
         &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],

@@ -149,20 +149,28 @@ fn a_side_is_built_from_a_checkout_and_a_base_from_a_worktree_of_a_revision() {
     let error = build_base(&repo, "no-such-revision", &base, Some(&target)).unwrap_err();
     assert!(format!("{error:#}").contains("git rev-parse"), "{error:#}");
 
-    // A second `base` is refused while a first holds the checkout's one worktree place.
+    // A second `base` is refused while a first holds the checkout's one worktree place,
+    // from whatever folder of the checkout it is run: the lock is the checkout's, as
+    // the place is, so no `base` removes the worktree that another builds in.
     let place = repo.join("target/grand-central-perf/base.lock");
     let _held = lock(&place, "the case holds the place").unwrap();
-    let error = build_base(&repo, "HEAD", &base, Some(&target)).unwrap_err();
-    assert!(
-        format!("{error:#}").contains("another `base` builds"),
-        "{error:#}"
-    );
+    for from in [repo.clone(), repo.join("benches")] {
+        let error = build_base(&from, "HEAD", &base, Some(&target)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("another `base` builds"),
+            "{error:#}"
+        );
+    }
 }
 
 /// A build is whole or it is not there, and a side that is open keeps its build. A
 /// build that fails behind its first program leaves the side as it was. A build that
 /// ends whole is what a later open reads, while a side opened before it runs its own
-/// program still. A build that no open side holds goes with the next build.
+/// program still: one opened by the side's folder, and one opened by the build's own.
+/// A build that no open side holds goes with the next build, and no other folder does:
+/// not one named as a build might be, nor one among the builds that the harness did
+/// not make. A program bears any name a table takes: no file of the harness's stands
+/// under one.
 #[test]
 fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
     let dir = tempfile::tempdir().unwrap();
@@ -172,31 +180,60 @@ fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
     let target = dir.path().join("target");
     let build = |label: &str| build_side(&repo, Some(&target), &out, label);
     let open = || Side::open("pr", &out).unwrap();
-    let says = |side: &Side| {
-        let said = Command::new(side.program("engine")).output().unwrap();
+    let says = |side: &Side, program: &str| {
+        let said = Command::new(side.program(program)).output().unwrap();
         String::from_utf8_lossy(&said.stdout).into_owned()
     };
     let builds = || {
-        let folders = fs::read_dir(&out).unwrap().flatten();
+        let folders = fs::read_dir(out.join(BUILDS)).unwrap().flatten();
         folders
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("build-"))
+            .filter(|entry| entry.path().join(HELD).exists())
             .count()
     };
+    // Two folders that are not the harness's stand in the side's folder.
+    let others = [out.join("build-logs"), out.join(BUILDS).join("kept")];
+    for other in &others {
+        fs::create_dir_all(other).unwrap();
+        fs::write(other.join("a file"), "kept\n").unwrap();
+    }
+    // What a build that ended early left: a build's folder with no commit. It is no
+    // side to open, and it goes with the next whole build.
+    let left = out.join(BUILDS).join("left");
+    fs::create_dir(&left).unwrap();
+    fs::write(left.join(HELD), "").unwrap();
+    let error = Side::open("pr", &left).unwrap_err();
+    assert!(format!("{error:#}").contains("is not whole"), "{error:#}");
+    // Two programs more, named as files of a build's folder were.
+    let table_file = repo.join(table::IN_TREE);
+    let alike = ["held", "current"].map(|name| {
+        format!(
+            "\n[program.{name}]\npackage = \"small\"\nbench = \"engine\"\ncounted = \"decisions\"\n"
+        )
+    });
+    let named = fs::read_to_string(&table_file).unwrap() + &alike.concat();
+    fs::write(&table_file, &named).unwrap();
 
     build("first").unwrap();
+    assert!(!left.exists() && builds() == 1);
     let first = open();
-    assert_eq!(says(&first), "cell=small decisions=7\n");
+    for program in ["engine", "held", "current"] {
+        assert_eq!(
+            says(&first, program),
+            "cell=small decisions=7\n",
+            "{program}"
+        );
+    }
+    // The build's own folder, given by its path, is that build, and is held too.
+    let direct = Side::open("pr", &first.dir).unwrap();
+    assert_eq!((direct.commit.as_str(), &direct.dir), ("first", &first.dir));
 
-    // The tree moves on: its bench says another line, its table other sizes, and a
-    // second program of the table has no bench. The first program builds, the second
-    // fails, and the side is the first build still: its commit, its table, its program.
+    // The tree moves on: its bench says another line, its table other sizes, and one
+    // more program of the table has no bench. The programs ahead of it build, it fails,
+    // and the side is the first build still: its commit, its table, its program.
     let bench = repo.join("benches/engine.rs");
     let moved = fs::read_to_string(&bench).unwrap().replace("=7", "=8");
     fs::write(&bench, moved).unwrap();
-    let table_file = repo.join(table::IN_TREE);
-    let resized = fs::read_to_string(&table_file)
-        .unwrap()
-        .replace("[4]", "[8]");
+    let resized = named.replace("[4]", "[8]");
     let absent =
         "\n[program.zz]\npackage = \"small\"\nbench = \"absent\"\ncounted = \"decisions\"\n";
     fs::write(&table_file, format!("{resized}{absent}")).unwrap();
@@ -208,7 +245,7 @@ fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
     let still = open();
     assert_eq!(still.commit, "first");
     assert_eq!(still.table.sizes, [4]);
-    assert_eq!(says(&still), "cell=small decisions=7\n");
+    assert_eq!(says(&still, "engine"), "cell=small decisions=7\n");
     assert_eq!(builds(), 1);
 
     // A whole build is what a later open reads. The sides opened before it run their
@@ -218,13 +255,44 @@ fn a_side_names_a_build_once_it_is_whole_and_an_open_side_keeps_its_own() {
     let third = open();
     assert_eq!(third.commit, "third");
     assert_eq!(third.table.sizes, [8]);
-    assert_eq!(says(&third), "cell=small decisions=8\n");
+    assert_eq!(says(&third, "engine"), "cell=small decisions=8\n");
     assert_eq!(first.commit, "first");
-    assert_eq!(says(&first), "cell=small decisions=7\n");
+    assert_eq!(says(&first, "engine"), "cell=small decisions=7\n");
     assert_eq!(builds(), 2);
 
-    // A build that no open side holds goes with the next build.
+    // A build that no open side holds goes with the next build. The first is held by
+    // the side of its own folder still, and stays.
     drop((first, still, third));
     build("fourth").unwrap();
-    assert_eq!((open().commit.as_str(), builds()), ("fourth", 1));
+    assert_eq!((open().commit.as_str(), builds()), ("fourth", 2));
+    assert_eq!(says(&direct, "held"), "cell=small decisions=7\n");
+    drop(direct);
+    build("fifth").unwrap();
+    assert_eq!((open().commit.as_str(), builds()), ("fifth", 1));
+    // No folder but a build's own went.
+    for other in &others {
+        assert_eq!(fs::read_to_string(other.join("a file")).unwrap(), "kept\n");
+    }
+}
+
+/// A build's lock keeps the build only while its file stands at its path. A file that
+/// was opened ahead of the build's removal and locked behind it holds nothing: neither
+/// where no file stands there now, nor where a later build's does.
+#[test]
+fn a_lock_on_a_file_that_left_its_folder_keeps_no_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(HELD);
+    let made = || fs::write(&path, "").unwrap();
+    let opened = || File::open(&path).unwrap();
+    made();
+    assert!(locked(opened(), &path).is_some());
+    let early = opened();
+    fs::remove_file(&path).unwrap();
+    assert!(locked(early, &path).is_none(), "no file stands there");
+    made();
+    let early = opened();
+    fs::remove_file(&path).unwrap();
+    made();
+    assert!(locked(early, &path).is_none(), "another file stands there");
+    assert!(locked(opened(), &path).is_some());
 }

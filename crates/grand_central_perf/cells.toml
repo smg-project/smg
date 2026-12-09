@@ -131,11 +131,17 @@ part = "An eviction: a request of the band below fills the load limit, an arriva
 program = "in_process"
 args = "--cell power_of_two --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0 --admission enforced-turn --put-out 4"
 
+# Both lengths stand over 37,894 counted requests. A bench from before the untimed
+# request of every session met its 4,096th key at that request, so on such a base too
+# the requests between the two lengths all come back, as they do at any length on a
+# bench that states each session untimed: the differences of both sides count one
+# workload. Such a base's time holds its 1,485 first requests still.
 [[cell]]
 name = "sessions"
 part = "A session that comes back: a keyed request of one of 4,096 sessions under a binding's `sessions` rule, placed by its pin."
 program = "in_process"
 args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0"
+counts = [40000, 80000]
 
 [[cell]]
 name = "sessions-first"

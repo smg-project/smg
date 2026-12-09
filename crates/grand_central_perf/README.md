@@ -23,8 +23,12 @@ cargo run --release -p grand-central-perf -- run
 
 The base's worktree stands at `<checkout>.grand-central-perf-base` while it builds, and goes with the build.
 Cargo reads the configuration of every folder above the one it starts in, so under the checkout the head's `.cargo/config.toml` would build the base too.
-Each build goes into a folder of its own under the side's, and the side names it once every program of it stands.
-A run keeps the build it opened, whatever is built meanwhile, and a later build removes the ones that no run holds.
+A checkout builds one base at a time, from whatever folder of it `base` is run.
+
+Each build goes into a folder of its own under the side's `.builds`, and the side's `current.build` names it once every program of it stands.
+A run keeps the build it opened, whatever is built meanwhile: it may name the side's folder or a build's own.
+A later build removes the builds that no run holds, and no other folder: a build's folder holds the harness's `held.lock`.
+Every file the harness keeps beside programs has a dot in its name, or is `commit`: a table gives no program such a name.
 
 A run writes `cells.json`, `results.json`, `numbers.md`, `gate.md` and `bars.md` under `target/grand-central-perf/<stamp>/`.
 It holds the folder by `run.lock` while it runs: a second run that names the folder stops.
@@ -36,7 +40,7 @@ Useful switches of `run`:
 
 | Switch | What it does |
 |---|---|
-| `--cells plain,turn-fifo` | Runs these cells, and the cell each is read beside on either side. |
+| `--cells plain,turn-fifo` | Runs these cells, the cell each is read beside on either side, and what that cell is read beside in turn. |
 | `--sizes 8,512` | Runs these pool sizes. |
 | `--repeats 5` | Interleaved repeats a side. The default is the gate file's `repeats`, 3. |
 | `--counts 2000,6000` | Two run lengths in the place of the table's. A cell that states its own keeps them. |
@@ -87,6 +91,12 @@ A base from before the table runs by the harness's own.
 A cell is the same cell on both sides by its name, and both sides run it by the head's two run lengths.
 The Numbers and the gate's page name each cell whose line or program differs on the two sides: the change of such a cell is its run's as well as the code's.
 A whole run reads a cell that the head's table dropped on the base alone, and the gate fails its gated ids as missing.
+
+A cell counts one workload on both sides only where the untimed part of its bench leaves both in one state.
+`sessions` states its own two lengths, 40,000 and 80,000, for that.
+The bench states every session once untimed. A bench from before that met its last session at its 37,894th counted request.
+Between the two lengths every request comes back on either bench, so the differences count one workload on both sides.
+Such a base's time still holds 1,485 first requests among the long run's 80,000: the time is reported, and judged by nothing.
 
 A unit test holds every switch of a line to an arm of the bench's reader, so a retired switch fails the crate's tests until its line is edited.
 The test holds a switch's name alone: its value, and whether the line runs, a run alone shows.

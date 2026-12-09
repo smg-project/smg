@@ -468,3 +468,48 @@ fn a_control_that_the_head_drops_is_read_on_the_base_and_its_gate_fails() {
         }
     }
 }
+
+/// A run of named cells reads what each of its cells is read beside, by either side's
+/// table, and what that control is read beside in turn. So a control that the head's
+/// table dropped comes with its own control: its figures beside that one stand on both
+/// sides, and the bar that reads one of them finds it.
+#[test]
+fn a_dropped_control_comes_with_its_own_control_into_a_run_of_named_cells() {
+    const DROPPED: &str = "gated/4/allocation_calls_added_per_decision";
+    let both = [
+        cell("plain", "", ""),
+        cell("admitted", "", "control = \"plain\""),
+    ]
+    .concat();
+    let old = format!("{both}{}", cell("gated", "", "control = \"admitted\""));
+    let new = format!("{both}{}", cell("gated", "", ""));
+    let dir = tempfile::tempdir().unwrap();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &old, &program);
+    let head = side("pr", &dir.path().join("head"), &new, &program);
+    let out = dir.path().join("out");
+    let asked = Settings {
+        cells: vec!["gated".to_string()],
+        repeats: 1,
+        ..settings(&out, base, head)
+    };
+    run_cells(&asked, None, None).unwrap();
+    let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
+    let results: Results = serde_json::from_str(&read(RESULTS_FILE)).unwrap();
+    for (side, runs) in [("base", &results.base.runs), ("pr", &results.pr.runs)] {
+        // The control beside its own control: its calls and its time, on each side.
+        for metric in ["allocation_calls", "ns"] {
+            let id = format!("admitted/4/{metric}_added_per_decision");
+            assert_eq!(runs[0].get(&id), Some(&0.0), "{side} {id}");
+        }
+        // The named cell beside the control that the head's table dropped: the base's.
+        assert_eq!(runs[0].contains_key(DROPPED), side == "base", "{side}");
+    }
+    // The harness's own bar on the control's time reads a figure, and is kept.
+    let bars = read("bars.md");
+    let row = bars
+        .lines()
+        .find(|line| line.starts_with("| admitted/4/ns_added_per_decision |"));
+    assert!(row.is_some_and(|row| row.ends_with("| within |")), "{bars}");
+    assert!(bars.contains("### Speed bar: PASS"), "{bars}");
+}
