@@ -1660,9 +1660,17 @@ impl InProcess {
         // step ahead of the swap: its amounts pay the time a counter
         // idled under it, and the next document's amounts pay the time
         // behind this instant alone.
+        //
+        // One instant serves the settle and the follow behind it. A limit
+        // of this document that follows the count of hosts settles the
+        // counters that it took over once more where it turns, by amounts
+        // of its own that are nothing yet: at the settle's own instant
+        // that pays nothing and drops nothing, and at a later one it
+        // would drop the refill of the time between the two.
+        let turned = Instant::now();
         if standing.charges {
             if let Some(admitted) = standing.spec.engine().admitted() {
-                admitted.settle(&self.clock, Instant::now());
+                admitted.settle(&self.clock, turned);
             }
         }
         // The count of hosts is the engine's, and no document's: the
@@ -1671,7 +1679,7 @@ impl InProcess {
         // and the standing limits' settle: a limit of this document writes
         // its budget under the locks of the counters that it took over,
         // which the amounts that stood have paid to this instant.
-        self.follow_hosts(&next, Instant::now());
+        self.follow_hosts(&next, turned);
         let (number, words) = (next.applied, next.words());
         // A standing document that holds requests issues no decode side
         // in line, and one that states a limit of tokens tells no lease
