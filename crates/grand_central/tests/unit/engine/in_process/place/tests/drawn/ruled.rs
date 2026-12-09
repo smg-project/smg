@@ -27,8 +27,9 @@ fn place_of(list: &[Arc<dyn Worker>], placement: &Placement<'_>) -> usize {
 /// deviations of `share`, the count its worker takes of them on average.
 /// The deviation of such a count is the root of
 /// `share * (requests - share) / requests`. No draw of these cases is
-/// seeded, so a count crosses a closer bound by chance: a fair draw stands
-/// outside six deviations twice in a thousand million counts.
+/// seeded, so a count crosses a closer bound by chance: in the normal
+/// limit a fair draw stands outside six deviations twice in a thousand
+/// million counts.
 fn within_six_deviations(count: u32, share: u32, requests: u32) -> bool {
     let apart = u64::from(count.abs_diff(share));
     let (share, requests) = (u64::from(share), u64::from(requests));
@@ -173,11 +174,11 @@ fn the_place_drawn_under_a_rule_is_the_draws_pick_with_the_refused_workers_exclu
 /// standard deviations of the even share of 500, which is 132 requests
 /// there. The chi-square of the 32 counts against that share stays under
 /// 102, at 31 degrees of freedom: the first whole number a fair draw
-/// crosses more rarely than one count stands six deviations off. The
-/// requests no draw answers are decided among the same workers by the
-/// whole decision, and are counted with the rest: about one in fifty,
-/// whose draws ran their bound out, and the next request behind two such
-/// draws in a row.
+/// crosses more rarely than one count stands six deviations off in the
+/// normal limit. The requests no draw answers are decided among the same
+/// workers by the whole decision, and are counted with the rest: about
+/// one in fifty, whose draws ran their bound out, and the next request
+/// behind two such draws in a row.
 #[test]
 fn a_draw_among_a_rules_workers_places_each_of_them_evenly() {
     const REQUESTS: u32 = 16_000;
@@ -311,7 +312,9 @@ fn a_draw_among_a_rules_workers_passes_a_worker_that_does_not_stand() {
         worker_id(worker) != first
     };
     // The requests whose rule was asked of the list: one whose draw ran
-    // its bound out, and the request behind it.
+    // its bound out, and the request behind it. Each asks the rule of
+    // every worker of the list.
+    let size = u32::try_from(list.len()).expect("a list of 32 workers");
     let mut listed = 0_u32;
     for turn in 0..256 {
         asked.set(0);
@@ -322,18 +325,23 @@ fn a_draw_among_a_rules_workers_passes_a_worker_that_does_not_stand() {
         let placement = engine.place(&request).expect("a placement");
         let at = place_of(&list, &placement);
         assert!(![0, 3, 5].contains(&at), "turn {turn}: worker {at}");
-        listed += u32::from(asked.get() > 2 + DRAW_BOUND);
+        let calls = asked.get();
+        assert!(
+            calls <= 2 + DRAW_BOUND || calls >= size,
+            "turn {turn}: asked {calls} times"
+        );
+        listed += u32::from(calls >= size);
     }
     assert!(listed <= 2, "{listed} requests were asked of the list");
 }
 
 /// Under sixteen workers a ruled request is asked its rule of the list
-/// ahead of its decision, as before: a refused row ends a draw there, so
-/// no draw is made among a rule's workers. Over a longer list a request
-/// that is not plain is asked so too, here a retry. And one whose rule
-/// takes a single worker of 64 is placed on it: its draws run their bound
-/// out, the rule is asked of the list, and the decision among the rule's
-/// workers answers.
+/// ahead of its decision: a refused row ends a draw there, so no draw is
+/// made among a rule's workers. Over a longer list a request that is not
+/// plain is asked so too, here a retry. And one whose rule takes a single
+/// worker of 64 is placed on it: its draws run their bound out, the rule
+/// is asked of the list, and the decision among the rule's workers
+/// answers.
 #[test]
 fn a_ruled_request_no_draw_answers_is_asked_its_rule_of_the_list() {
     let engine = hosted(engine_of(&stock()));
