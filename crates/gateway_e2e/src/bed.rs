@@ -195,6 +195,33 @@ impl Bed {
         }
     }
 
+    /// The command of the gateway `program` for a cell and this bed's
+    /// workers, on a port and a metrics port: the harness's own words, then
+    /// the cell's. The gateway of a cell that leaves requests to it open
+    /// gets one attempt a request: each request then reaches one worker,
+    /// once, and the wait for the workers' count is exact. The limit stands
+    /// among the harness's own words, ahead of the cell's: none of those can
+    /// take it for a value. Every other cell's gateway retries as the cell's
+    /// own words say.
+    fn launch(&self, program: &Path, cell: &cell::Cell, dir: &Path, ports: (u16, u16)) -> Command {
+        let one_attempt = cell.opens_to_gateway().then_some([ATTEMPTS, "1"]);
+        let mut command = Command::new(program);
+        command
+            .arg("launch")
+            .args(["--host", HOST, "--port", &ports.0.to_string()])
+            .args(["--prometheus-host", HOST])
+            .args(["--prometheus-port", &ports.1.to_string()])
+            .args(["--grand-central", "on", "--policy-spec"])
+            .arg(dir.join(SPEC_FILE))
+            .arg("--debug-headers")
+            .args(["--load-monitor-interval-ms", LOAD_READ_MS])
+            .args(one_attempt.into_iter().flatten())
+            .arg("--worker-urls")
+            .args(self.workers.iter().map(|worker| worker.url.as_str()))
+            .args(&cell.gateway.args);
+        command
+    }
+
     /// One start. A failure drops the bed, which ends what had started.
     async fn start_once(
         cell: &cell::Cell,
@@ -238,30 +265,7 @@ impl Bed {
                 bed.until_ready(client, &url, |_| true).await?;
             }
         }
-        // The gateway of a cell that leaves requests to it open gets one
-        // attempt a request: each request then reaches one worker, once,
-        // and the wait for the workers' count is exact. The limit stands
-        // among the harness's own words, ahead of the cell's: none of those
-        // can take it for a value. Every other cell's gateway retries as
-        // the cell's own words say.
-        let one_attempt = cell.opens_to_gateway().then_some([ATTEMPTS, "1"]);
-        let mut command = Command::new(&programs.gateway);
-        command
-            .arg("launch")
-            .args(["--host", HOST, "--port", &gateway_port.to_string()])
-            .args(["--prometheus-host", HOST])
-            .args(["--prometheus-port", &metrics_port.to_string()])
-            .args(["--grand-central", "on", "--policy-spec"])
-            .arg(dir.join(SPEC_FILE))
-            .args([
-                "--debug-headers",
-                "--load-monitor-interval-ms",
-                LOAD_READ_MS,
-            ])
-            .args(one_attempt.into_iter().flatten())
-            .arg("--worker-urls")
-            .args(bed.workers.iter().map(|worker| worker.url.as_str()))
-            .args(&cell.gateway.args);
+        let command = bed.launch(&programs.gateway, cell, dir, (gateway_port, metrics_port));
         bed.spawn("gateway".to_string(), command, dir)?;
         // The list is this bed's own gateway's when it names this bed's
         // workers: another process on the gateway's port would name others.

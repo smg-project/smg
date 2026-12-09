@@ -147,6 +147,54 @@ fn a_routed_address_names_its_worker() {
 }
 
 #[test]
+fn a_gateways_command_holds_one_attempt_where_its_cell_leaves_requests_to_it_open() {
+    let bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
+    // The words of the gateway's command behind the harness's fixed ones,
+    // for a cell of these steps ahead of a read send, and of these words.
+    let words = |steps: &str, args: &str| -> Vec<String> {
+        let text = format!(
+            "
+shows: A cell.
+gateway: {{ args: [{args}] }}
+workers: [{{ name: only }}]
+script: [{steps}{{ send: {{ as: read }} }}]
+expect: [{{ answers: {{ of: read, status: 200 }} }}]
+"
+        );
+        let cell = cell::parse(&text).unwrap();
+        let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
+        let words: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+        let fixed = words.iter().position(|word| word == LOAD_READ_MS).unwrap();
+        words[fixed + 1..].to_vec()
+    };
+    let workers = &["--worker-urls", "http://127.0.0.1:7001"][..];
+    let log = &["--log-level", "debug"][..];
+    // An open send to the gateway: the limit stands ahead of the workers'
+    // addresses and of the cell's own words.
+    assert_eq!(
+        words("{ send: { as: held, open: true } }, ", "--log-level, debug"),
+        [&["--retry-max-retries", "1"][..], workers, log].concat()
+    );
+    // A cell that reads every answer keeps the limit it names, and one
+    // whose open requests go to a worker itself is given none.
+    assert_eq!(
+        words("", "--retry-max-retries, \"3\""),
+        [workers, &["--retry-max-retries", "3"][..]].concat()
+    );
+    assert_eq!(
+        words(
+            "{ send: { as: held, to: only, open: true } }, ",
+            "--log-level, debug"
+        ),
+        [workers, log].concat()
+    );
+}
+
+#[test]
 fn free_ports_are_each_a_different_one() {
     let ports = HANDED.pick(8).unwrap();
     let different: BTreeSet<u16> = ports.numbers.iter().copied().collect();
