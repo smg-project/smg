@@ -2028,7 +2028,9 @@ With the `follower` feature, a host can keep a copy of the controller's worker r
   Another worker's next life starts so, and one behind a drain.
 
 - A watcher's snapshot starts every row that it lays and tells `Pending` so too, under another id or under its own.
-  A row that stands as the snapshot tells it is not laid: its status follows, and its probe counts stand.
+  A drain's mark on the object that stood does not pass on to it, and no status follows the replacement.
+
+- A row that stands as the snapshot tells it is not laid: its status follows, and its probe counts stand.
 
 - Use `Watcher::open_on(&link)` to take the snapshot and the changes that follow it over the link's channel.
 

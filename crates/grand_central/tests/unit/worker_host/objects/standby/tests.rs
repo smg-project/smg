@@ -1445,6 +1445,58 @@ fn a_snapshot_that_lays_a_row_pending_counts_its_probes_anew() {
     }
 }
 
+/// A row that a watcher's snapshot lays again under its own id, at a later
+/// revision, and tells pending leaves a drain's mark behind, as one laid
+/// under another id does. The mark stood for the life before: its
+/// controller told it, or a removal wrote it on the object. The admission
+/// anew clears it in the replacement itself. So the registry tells that
+/// one event, and no status behind it.
+#[test]
+fn a_snapshot_that_lays_its_own_row_pending_over_a_drain_tells_one_replacement() {
+    // Whether the drain that stands is the status the row was told in, or
+    // a mark a removal wrote on its object.
+    for told_drain in [true, false] {
+        let (told, watching) = (Replica::new(), Replica::new());
+        told.upsert(facts(1, "gold"));
+        let (store, objects) = (&watching.store, &watching.objects);
+        let mut cut = told.objects.checkpoint(&told.store);
+        for row in &mut cut.rows {
+            row.status = if told_drain {
+                WorkerStatus::Draining
+            } else {
+                WorkerStatus::Ready
+            };
+        }
+        assert!(objects.watch_from(store, cut));
+        let registry = objects.registry();
+        let standing = registry.get_by_url(A).expect("an object");
+        if !told_drain {
+            standing.set_status(ObjectStatus::Draining);
+        }
+        assert_eq!(standing.status(), ObjectStatus::Draining, "a drain stands");
+        let mut events = registry.subscribe_events();
+        let mut cut = told.objects.checkpoint(&told.store);
+        for row in &mut cut.rows {
+            row.revision += 1;
+            row.status = WorkerStatus::Pending;
+        }
+        assert!(objects.watch_from(store, cut));
+        let mut order = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            order.push(match event {
+                WorkerEvent::Registered { .. } => "registered",
+                WorkerEvent::Removed { .. } => "removed",
+                WorkerEvent::Replaced { .. } => "replaced",
+                WorkerEvent::StatusChanged { .. } => "status",
+            });
+        }
+        assert_eq!(order, ["replaced"], "a told drain: {told_drain}");
+        let laid = registry.get_by_url(A).expect("an object");
+        assert!(!Arc::ptr_eq(&standing, &laid), "another object");
+        assert_eq!(laid.status(), ObjectStatus::Pending, "the status told");
+    }
+}
+
 /// A told next life is laid as a snapshot of new ids lays its row: in the
 /// place of the object that stands at its address. A gateway counts a
 /// request on that object, by a guard, and its leader tells the worker's

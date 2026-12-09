@@ -186,11 +186,13 @@ enum OldLife {
     /// address by a guard, whatever id its controller gives the row.
     HandsOn,
     /// [`Self::HandsOn`], and the registry admits the row's object anew in
-    /// that same write: its probes are counted anew and it reads pending,
-    /// unless a drain marks it. A next life that starts pending is laid so
-    /// ([`Objects::put`]), at a write and at an event. So is every row
-    /// that a watcher's snapshot lays and that reads pending as built,
-    /// under another id or under its own ([`Objects::lay`]).
+    /// that same write: its probes are counted anew and it reads pending.
+    /// A drain's mark stands through it on one object alone: one that
+    /// another writer left under the URL ([`Objects::put_beside`]). A
+    /// next life that starts pending is laid so ([`Objects::put`]), at a
+    /// write and at an event. So is every row that a watcher's snapshot
+    /// lays and that reads pending as built, under another id or under
+    /// its own ([`Objects::lay`]).
     HandsOnAnew,
 }
 
@@ -1659,9 +1661,11 @@ impl<G: Generation> Objects<G> {
     /// ([`OldLife::HandsOn`]). So each such row that reads pending as built
     /// is admitted anew ([`Self::put`]): another worker's next life, and
     /// a row laid again under its own id, whose revision or facts moved.
-    /// A cut trusts no held id ([`Self::reconcile`]). A told change in
-    /// place keeps its counts, and a restore's lay ends the standing
-    /// object first.
+    /// A cut trusts no held id ([`Self::reconcile`]). Either reads pending
+    /// in its replacement: a drain's mark on the object it is laid over
+    /// is cleared there ([`Self::put_beside`]). A told change in place
+    /// keeps its counts, and a restore's lay ends the standing object
+    /// first.
     fn lay(&self, row: &WorkerRow, old: OldLife) {
         self.put(row, self.build(row), old);
     }
@@ -1908,6 +1912,10 @@ impl<G: Generation> Objects<G> {
     /// entry for, and the registry's write lays `object` in its place.
     /// That write is the one a registration of the URL makes: a removal's
     /// drain of the old row's object does not take the new row's with it.
+    /// A row admitted anew over its own object is written so too, at a
+    /// watcher's snapshot ([`Self::lay`]): a drain's mark on that object
+    /// is cleared in the replacement. An object that another writer left
+    /// under the URL keeps its mark through the write.
     /// A row that tells `Draining` itself is written as every other put
     /// is: the mark stands. `object` takes the standing status with the
     /// running state, so a status the row tells anew is told behind the
@@ -1995,14 +2003,18 @@ impl<G: Generation> Objects<G> {
             };
             entries.replace(row.id, Some((id.clone(), first)))
         };
-        // A drain's mark the row does not tell is cleared: it is a
-        // removal's, pinned to the object laid over. A row its controller
-        // tells draining keeps the shared status as it stands, so no
-        // status is told of it. A next life admitted anew is registered as
-        // another worker: the registry counts its probes anew and lays
-        // pending under the lock of its replacement.
+        // A drain's mark the row does not tell is cleared where another
+        // row's object hands on: it is a removal's, pinned to the object
+        // laid over. A row admitted anew over its own object leaves the
+        // mark behind too: it stood for the life before, told or written
+        // by a removal, and the row is laid as another worker. A row its
+        // controller tells draining keeps the shared status as it stands,
+        // so no status is told of it. A next life admitted anew is
+        // registered as another worker: the registry counts its probes
+        // anew and lays pending under the lock of its replacement.
         let told_draining = object.status() == ObjectStatus::Draining;
-        let clear_drain = handed.is_some() && !told_draining;
+        let anew_over_own = old == OldLife::HandsOnAnew && standing.is_some();
+        let clear_drain = (handed.is_some() || anew_over_own) && !told_draining;
         let laid_over = Arc::clone(&object);
         if old == OldLife::HandsOnAnew {
             self.registry
