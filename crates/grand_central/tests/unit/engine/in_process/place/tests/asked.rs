@@ -44,6 +44,7 @@ mod ends;
 mod frames;
 mod held_lists;
 mod pairs;
+mod placed_by_host;
 mod profiles;
 mod put_out;
 mod vetoes;
