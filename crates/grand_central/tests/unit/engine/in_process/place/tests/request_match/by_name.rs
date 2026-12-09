@@ -14,6 +14,17 @@ use super::{
 /// The word of a binding that lets a request name its profile.
 const ALLOWED: &str = r#","override":"allowed""#;
 
+/// The stages of `cold` and of `turns` in the document of most cases
+/// here: a scorer by load, and a rotation.
+const STOCK: [&str; 2] = [
+    r#""filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best""#,
+    r#""filter":["healthy"],"pick":"round-robin""#,
+];
+
+/// The stages of the plain hash ring: the one profile under which a
+/// request reads the target header.
+const RING: &str = r#""filter":["healthy"],"score":["consistent-hash"],"pick":"best""#;
+
 /// Requests of 512 estimated uncached tokens or more under `cold`, every
 /// other request under `warm`, each binding with the words `cold` and
 /// `warm` add to it, and `turns`, a profile no binding names. The view
@@ -21,13 +32,23 @@ const ALLOWED: &str = r#","override":"allowed""#;
 /// sample. The engine is that of a host of the placing calls that hands a
 /// request's name, over an index of cache events its host hands.
 fn named_by_estimate(cold: &str, warm: &str, key: &str) -> (&'static InProcess, Arc<ChainIndex>) {
+    named_over(STOCK, [cold, warm], key)
+}
+
+/// [`named_by_estimate`] over a document whose profiles `cold` and `turns`
+/// hold the stages `first` and `named` write.
+fn named_over(
+    [first, named]: [&str; 2],
+    [cold, warm]: [&str; 2],
+    key: &str,
+) -> (&'static InProcess, Arc<ChainIndex>) {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,"explain":{{"sample":1}},
         "view":{{"headers":["x-tier"]{key}}},
         "profiles":{{
-          "cold":{{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"}},
+          "cold":{{{first}}},
           "warm":{{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
-          "turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+          "turns":{{{named}}}}},
         "bindings":[
           {{"match":{{"model":"*","uncached_tokens":{{"min":512}}}},"profile":"cold"{cold}}},
           {{"match":{{"model":"*"}},"profile":"warm"{warm}}}]}}"#
@@ -154,16 +175,19 @@ impl HeaderRead for StoresAtItsSecondNumber<'_> {
 
 /// One estimate stands for a named request's call under a document that
 /// names a target source too. Here the view names one, and the request
-/// carries no number. The lookup of the binding whose word counts reads
-/// the target header once and takes the estimate. A worker's events store
-/// the prompt at the second read of that header, ahead of the placing. The
-/// lookup found the first binding, and the request is decided by the
-/// profile it names under that binding: the placing states the lookup's
-/// count. A placing that took an estimate of its own would read the prompt
-/// as held and decide under the locked binding, as the next call does.
+/// carries no number. A request reads the target header under the plain
+/// hash ring alone, so the first binding's profile and the profile the
+/// request names are that ring. The lookup of the binding whose word
+/// counts reads the target header once and takes the estimate. A worker's
+/// events store the prompt at the second read of that header, ahead of
+/// the placing. The lookup found the first binding, and the request is
+/// decided by the profile it names under that binding: the placing states
+/// the lookup's count. A placing that took an estimate of its own would
+/// read the prompt as held and decide under the locked binding, as the
+/// next call does.
 #[test]
 fn one_estimate_stands_for_a_named_requests_call_beside_a_target_source() {
-    let (engine, index) = named_by_estimate(ALLOWED, "", NUMBERED);
+    let (engine, index) = named_over([RING; 2], [ALLOWED, ""], NUMBERED);
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let other: Vec<u32> = (50_000..50_160).collect();

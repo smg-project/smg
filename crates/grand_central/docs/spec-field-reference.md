@@ -56,7 +56,7 @@ The validator checks the block once and reports an entry's errors under `view.ro
 | `sources[].rid` | boolean | | `false` | `true` reads the request's own id. |
 | `sources[].max_bytes` | integer | 1 to 8192 | `128` | The longest value the source accepts, in bytes. |
 | `sources[].client` | boolean | | `false` | The header tells one client from another, not one session. |
-| `sources[].target` | boolean | | `false` | The header picks one worker by its number among the workers that can serve the request, and gives no key. The number holds a request only where its profile scores by `consistent-hash` with no `prefix_tokens`. |
+| `sources[].target` | boolean | | `false` | The header picks one worker by number, among those that can serve the request, and gives no key. Only a profile that scores by `consistent-hash` with no `prefix_tokens` reads it. |
 | `strip_lineage` | boolean | | `false` | Whether to cut the turn and retry suffixes off a key, so that `conv_t2_r1` is keyed as `conv`. |
 
 ## `index.<pattern>`

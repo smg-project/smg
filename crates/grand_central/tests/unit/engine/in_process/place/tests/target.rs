@@ -299,9 +299,10 @@ fn the_number_counts_among_the_workers_the_routes_rule_takes() {
 /// no key names no worker: the profile's pick stands. Under the stock
 /// rotation with the target source in its view, a number in the list,
 /// one past it, a text that is no number and no header at all take the
-/// list's turns together, and none is shed. The header is read once a
-/// call. Under a route's rule the turns run among the workers the rule
-/// takes: it is asked of the list and of the pick, as for any request.
+/// list's turns together, and none is shed. No call reads the header:
+/// the profile is asked first. Under a route's rule the turns run among
+/// the workers the rule takes: it is asked of the list and of the pick,
+/// as for any request.
 #[test]
 fn requests_with_the_target_header_take_the_lists_turns() {
     let engine = naming("round_robin");
@@ -337,7 +338,7 @@ fn requests_with_the_target_header_take_the_lists_turns() {
                 assert_eq!(at, next, "{fields:?}");
             }
             next = Some((at + 1) % places.len());
-            assert_eq!(headers.reads.get(), 1, "{fields:?}");
+            assert_eq!(headers.reads.get(), 0, "{fields:?}");
             if ruled {
                 let mut calls: Vec<_> = (0..list.len()).map(id).collect();
                 calls.push(placed.id());
