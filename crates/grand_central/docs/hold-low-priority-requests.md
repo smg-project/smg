@@ -619,6 +619,7 @@ That holds on a gateway with no controller, for a request whose queue says `befo
 
 Under `always` an event stream that is put out inside an event sends the rest of that event first, whatever its size.
 It waits for that rest with no bound in time: until its worker ends the event, ends its stream or fails.
+It reads an event's end at a blank line of LF or of CRLF line ends: a stream that ends its events another way runs to its own end.
 
 Some requests differ where the gateway reaches its workers over gRPC.
 For example, a `/v1/responses` request sent with `background: true` and without `stream: true` is answered `queued` before it can be held, unless `--max-background-responses` is 0.

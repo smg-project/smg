@@ -244,15 +244,25 @@ impl RelaySource {
         error_event(self.route, &message, types, cut.code)
     }
 
-    /// [`Self::error_event`] written on its own frame behind `sent_tail`
-    /// ([`on_its_own_frame`]). The regular relay and the disaggregated
-    /// router's decode relay end a cut SSE body with it.
+    /// [`Self::error_event`] written on its own frame: when `sent_tail` (the
+    /// last bytes relayed, kept by [`note_sent`]) does not stand on a frame
+    /// boundary, a blank line opens one first, so a cut inside a frame
+    /// leaves the partial line as it is and the event parses on its own.
+    /// The regular relay and the disaggregated router's decode relay end a
+    /// cut SSE body with it.
     pub(crate) fn error_event_on_its_own_frame(
         &self,
         cut: &UpstreamCut,
         sent_tail: &[u8],
     ) -> Bytes {
-        on_its_own_frame(self.error_event(cut), sent_tail)
+        let event = self.error_event(cut);
+        if on_frame_boundary(sent_tail) {
+            return event;
+        }
+        let mut framed = Vec::with_capacity(event.len() + 2);
+        framed.extend_from_slice(b"\n\n");
+        framed.extend_from_slice(&event);
+        Bytes::from(framed)
     }
 }
 
@@ -297,20 +307,6 @@ pub(crate) const RESPONSES_ROUTE: &str = "/v1/responses";
 pub(crate) fn responses_error_event(code: &str, message: &str) -> Bytes {
     let event = json!({"type": "error", "code": code, "message": message, "param": null});
     Bytes::from(format!("event: error\ndata: {event}\n\n"))
-}
-
-/// `event` written on its own frame: when `sent_tail` (the last bytes sent,
-/// kept by [`note_sent`]) does not stand on a frame boundary, a blank line
-/// opens one first, so an end inside a frame leaves the partial line as it
-/// is and the event parses on its own.
-pub(crate) fn on_its_own_frame(event: Bytes, sent_tail: &[u8]) -> Bytes {
-    if on_frame_boundary(sent_tail) {
-        return event;
-    }
-    let mut framed = Vec::with_capacity(event.len() + 2);
-    framed.extend_from_slice(b"\n\n");
-    framed.extend_from_slice(&event);
-    Bytes::from(framed)
 }
 
 /// Whether a relayed SSE body stands on a frame boundary after `tail`, the

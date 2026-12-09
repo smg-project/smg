@@ -1028,19 +1028,14 @@ async fn under_a_controllers_address_a_stream_is_not_put_out_behind_its_head() {
 
 /// The event that ends a Messages stream whose request was put out is the
 /// API's own `error` event, typed as that API types a 503, with no
-/// `[DONE]`. Behind bytes that end inside a frame, a blank line opens a
-/// frame of its own first. The edge's body wrapper asks for the event with
+/// `[DONE]`. The edge's body wrapper asks for the event with
 /// the error that the stream's body ended with: a put-out is found behind
 /// an error that wraps it, and no event is made for a stream that is no
 /// event stream or for another failure.
 #[test]
 fn the_event_of_a_messages_stream_put_out_is_the_apis_error_event() {
-    let cut = |sent: &[u8]| {
-        let mut tail = SentTail::default();
-        note_sent(&mut tail, sent);
-        axum::Error::new(PutOut(Some(tail)))
-    };
-    let event = put_out_event("/v1/messages", &cut(b"\n\n")).expect("the event");
+    let cut = || axum::Error::new(PutOut(true));
+    let event = put_out_event("/v1/messages", &cut()).expect("the event");
     let text = std::str::from_utf8(&event).expect("an event's text");
     let told = text.strip_prefix("event: error\ndata: ");
     let told = told.expect("the API's error event");
@@ -1048,17 +1043,14 @@ fn the_event_of_a_messages_stream_put_out_is_the_apis_error_event() {
     let told: serde_json::Value = serde_json::from_str(told).expect("the event's data");
     assert_eq!(told["type"], "error");
     assert_eq!(told["error"]["type"], "overloaded_error");
-    let inside = put_out_event("/v1/messages", &cut(b"\"con")).expect("the event");
-    assert_eq!(&inside[..2], b"\n\n", "a blank line opens the frame");
-    assert_eq!(inside[2..], event[..]);
-    let wrapped = axum::Error::new(cut(b"\n\n"));
+    let wrapped = axum::Error::new(cut());
     let found = put_out_event("/v1/messages", &wrapped);
     assert_eq!(
         found,
         Some(event),
         "a put-out is found behind an error that wraps it"
     );
-    let other = axum::Error::new(PutOut(None));
+    let other = axum::Error::new(PutOut(false));
     let none = put_out_event("/v1/messages", &other);
     assert_eq!(none, None, "a stream that is no event stream is cut");
     let failure = axum::Error::new("a failure of the worker's stream");
@@ -1070,9 +1062,7 @@ fn the_event_of_a_messages_stream_put_out_is_the_apis_error_event() {
 /// `[DONE]` follows it, which that protocol does not have.
 #[test]
 fn the_event_of_a_responses_stream_put_out_is_the_apis_typed_error_event() {
-    let mut tail = SentTail::default();
-    note_sent(&mut tail, b"\n\n");
-    let cut = axum::Error::new(PutOut(Some(tail)));
+    let cut = axum::Error::new(PutOut(true));
     let event = put_out_event("/v1/responses", &cut).expect("the event");
     let text = std::str::from_utf8(&event).expect("an event's text");
     let told = text.strip_prefix("event: error\ndata: ");

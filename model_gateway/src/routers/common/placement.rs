@@ -95,8 +95,8 @@ use crate::{
         },
         error,
         http::stream_failure::{
-            error_event, frame_end, note_sent, on_frame_boundary, on_its_own_frame,
-            responses_error_event, SentTail, RESPONSES_ROUTE,
+            error_event, frame_end, note_sent, on_frame_boundary, responses_error_event, SentTail,
+            RESPONSES_ROUTE,
         },
     },
 };
@@ -2195,27 +2195,27 @@ pub(crate) fn preempted(retry_after: Option<NonZeroU16>) -> Response {
 
 /// How the body of a stream ends whose request was put out behind its first
 /// frame, which a queue's `preemptible: always` allows: the body's error
-/// ([`Evictable`]). Of an event stream it keeps the last bytes sent: the
+/// ([`Evictable`]). It says whether the stream is an event stream: the
 /// edge's body wrapper, which knows the route, ends such a stream with
 /// [`put_out_event`]. A stream of another type is cut by the error, so that
 /// a part of a document is never taken for the whole.
 #[derive(Debug, thiserror::Error)]
 #[error("a queue of the policy spec put the request out")]
-struct PutOut(Option<SentTail>);
+struct PutOut(bool);
 
 /// The event that ends an event stream of `route` whose body ended with
 /// `cut`, where a [`PutOut`] stands behind `cut`: the error event of the
-/// route's API, typed there as a 503 is, on its own frame behind the last
-/// bytes sent. `None` for any other error, and for a stream of another type.
+/// route's API, typed there as a 503 is, behind the end of an event. `None`
+/// for any other error, and for a stream of another type.
 pub(crate) fn put_out_event(route: &str, cut: &axum::Error) -> Option<Bytes> {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(cut);
-    let tail = loop {
+    loop {
         let inner = source?;
-        if let Some(PutOut(tail)) = inner.downcast_ref() {
-            break tail.as_ref()?;
+        if let Some(PutOut(true)) = inner.downcast_ref() {
+            break;
         }
         source = inner.source();
-    };
+    }
     let overloaded = StatusCode::SERVICE_UNAVAILABLE;
     let types = (
         messages_error_type(overloaded),
@@ -2226,7 +2226,7 @@ pub(crate) fn put_out_event(route: &str, cut: &axum::Error) -> Option<Bytes> {
     } else {
         error_event(route, PREEMPTED, types, Some(PREEMPTED_CODE))
     };
-    Some(on_its_own_frame(event, tail.as_slice()))
+    Some(event)
 }
 
 /// The answer for a request Grand Central refused by a typed word of its
@@ -2619,7 +2619,7 @@ impl Evictable {
         let inside = |tail: &SentTail| !on_frame_boundary(tail.as_slice());
         let Some(tail) = self.events.filter(inside) else {
             (self.wait, self.rest) = (None, Body::empty());
-            return Poll::Ready(Some(Err(PutOut(self.events.take()).into())));
+            return Poll::Ready(Some(Err(PutOut(self.events.is_some()).into())));
         };
         let frame = std::task::ready!(Pin::new(&mut self.rest).poll_frame(cx));
         let whole = |data: Bytes| {
