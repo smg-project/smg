@@ -23,6 +23,18 @@ fn place_of(list: &[Arc<dyn Worker>], placement: &Placement<'_>) -> usize {
     list.iter().position(taken).expect("a worker of the list")
 }
 
+/// Whether `count` of `requests` fair draws stands within six standard
+/// deviations of `share`, the count its worker takes of them on average.
+/// The deviation of such a count is the root of
+/// `share * (requests - share) / requests`. No draw of these cases is
+/// seeded, so a count crosses a closer bound by chance: a fair draw stands
+/// outside six deviations twice in a thousand million counts.
+fn within_six_deviations(count: u32, share: u32, requests: u32) -> bool {
+    let apart = u64::from(count.abs_diff(share));
+    let (share, requests) = (u64::from(share), u64::from(requests));
+    apart * apart * requests <= 36 * share * (requests - share)
+}
+
 /// Over sixteen workers and over 64, a plain request's rule is asked of
 /// the workers its two draws land on, and of no other: of two workers
 /// where it takes every worker, and of one more for each draw that lands
@@ -157,9 +169,11 @@ fn the_place_drawn_under_a_rule_is_the_draws_pick_with_the_refused_workers_exclu
 /// The draw among a rule's workers keeps the picker's rule: every worker
 /// the rule takes keeps its share, and none it refuses is placed. Over
 /// 16,000 requests under a rule that takes every second worker of 64,
-/// with no request sent, each of its 32 workers is placed within a
-/// quarter of the even share of 500, and the chi-square of the 32 counts
-/// against that share stays under 80, at 31 degrees of freedom. The
+/// with no request sent, each of its 32 workers is placed within six
+/// standard deviations of the even share of 500, which is 132 requests
+/// there. The chi-square of the 32 counts against that share stays under
+/// 102, at 31 degrees of freedom: the first whole number a fair draw
+/// crosses more rarely than one count stands six deviations off. The
 /// requests no draw answers are decided among the same workers by the
 /// whole decision, and are counted with the rest: about one in fifty,
 /// whose draws ran their bound out, and the next request behind two such
@@ -197,13 +211,15 @@ fn a_draw_among_a_rules_workers_places_each_of_them_evenly() {
         if at % 2 == 1 {
             assert_eq!(count, 0, "worker {at}, which the rule refuses");
         } else {
-            let near = even * 3 / 4..=even * 5 / 4;
-            assert!(near.contains(&count), "worker {at}: {count} of {REQUESTS}");
+            assert!(
+                within_six_deviations(count, even, REQUESTS),
+                "worker {at}: {count} of {REQUESTS}"
+            );
             let apart = f64::from(count) - f64::from(even);
             chi_square += apart * apart / f64::from(even);
         }
     }
-    assert!(chi_square < 80.0, "a chi-square of {chi_square:.1}");
+    assert!(chi_square < 102.0, "a chi-square of {chi_square:.1}");
     // Four draws a request where one row in two is refused, and the list
     // of 64 for one request in fifty: far under a call a worker.
     let calls = asked.get();
@@ -215,16 +231,21 @@ fn a_draw_among_a_rules_workers_places_each_of_them_evenly() {
 /// with fewer requests in flight. Under a rule that takes eight workers
 /// of 32, with none to seven requests in flight on them, the worker with
 /// `i` in flight is the lighter of `7 - i` of the 28 pairs. So it takes
-/// that share of the requests: over 28,000 of them each of the eight is
-/// placed within a tenth of its share, the heaviest never, and no worker
-/// the rule refuses, idle as each is. The requests no draw answers are
-/// decided among the same workers by the whole decision, by the same
-/// rule, and are counted with the rest: the ones whose draws ran their
-/// bound out, about three draws in ten, and the ones the list is asked
-/// whole for behind them.
+/// that share of the requests: over 224,000 of them each of the eight is
+/// placed within six standard deviations of its share, the heaviest
+/// never, and no worker the rule refuses, idle as each is. That bound is
+/// 1,229 requests about the largest share of 56,000 and 526 about the
+/// smallest of 8,000. The count of requests follows from the smallest
+/// share: at 8,000 requests a pair a tenth of it is nine deviations of
+/// its count. So six deviations hold every share inside a tenth, and a
+/// share a tenth wrong crosses them at 998 plays in a thousand. The
+/// requests no draw answers are decided among the same workers by the
+/// whole decision, by the same rule, and are counted with the rest: the
+/// ones whose draws ran their bound out, about three draws in ten, and
+/// the ones the list is asked whole for behind them.
 #[test]
 fn a_draw_among_a_rules_workers_gives_each_its_share_by_its_load() {
-    const REQUESTS: u32 = 28_000;
+    const REQUESTS: u32 = 224_000;
     const PAIRS: u32 = 28;
     let engine = hosted(engine_of(&stock()));
     assert_eq!(first_under(engine), SingleFirst::Drawn);
@@ -254,10 +275,9 @@ fn a_draw_among_a_rules_workers_gives_each_its_share_by_its_load() {
     let mut lighter_of = 7_u32;
     for &at in &taken {
         let share = REQUESTS / PAIRS * lighter_of;
-        let near = share - share / 10..=share + share / 10;
         let count = placed[at];
         assert!(
-            near.contains(&count),
+            within_six_deviations(count, share, REQUESTS),
             "worker {at}: {count} of {REQUESTS}, its share {share}"
         );
         lighter_of = lighter_of.saturating_sub(1);
@@ -270,7 +290,12 @@ fn a_draw_among_a_rules_workers_gives_each_its_share_by_its_load() {
 /// workers all the same: from sixteen workers on a draw is made again
 /// behind a row a test refuses, as behind one the rule refuses. No worker
 /// that is not ready is placed, none over its threshold beside the ones
-/// that stand, and not the worker the rule refuses.
+/// that stand, and not the worker the rule refuses. A draw that answers
+/// asks the rule of ten workers at the most. One that meets eight refused
+/// rows first has its request asked of the list, and the next request
+/// with it: with three rows of 32 refused that is one draw in eighteen
+/// million, so the 256 requests hold one such draw at the most. A second
+/// comes at one play in ten thousand million.
 #[test]
 fn a_draw_among_a_rules_workers_passes_a_worker_that_does_not_stand() {
     let engine = hosted(engine_of(&stock()));
@@ -285,6 +310,9 @@ fn a_draw_among_a_rules_workers_passes_a_worker_that_does_not_stand() {
         asked.set(asked.get() + 1);
         worker_id(worker) != first
     };
+    // The requests whose rule was asked of the list: one whose draw ran
+    // its bound out, and the request behind it.
+    let mut listed = 0_u32;
     for turn in 0..256 {
         asked.set(0);
         let request = PlaceRequest {
@@ -294,9 +322,9 @@ fn a_draw_among_a_rules_workers_passes_a_worker_that_does_not_stand() {
         let placement = engine.place(&request).expect("a placement");
         let at = place_of(&list, &placement);
         assert!(![0, 3, 5].contains(&at), "turn {turn}: worker {at}");
-        let calls = asked.get();
-        assert!(calls <= 2 + DRAW_BOUND, "turn {turn}: asked {calls} times");
+        listed += u32::from(asked.get() > 2 + DRAW_BOUND);
     }
+    assert!(listed <= 2, "{listed} requests were asked of the list");
 }
 
 /// Under sixteen workers a ruled request is asked its rule of the list
