@@ -140,8 +140,9 @@ pub(crate) fn check_plaintext_inference_pool<H: WorkflowHost>(
             || host.pool_backend_tls(&key).is_some();
     if tls_required_or_not_plaintext {
         return Err(format!(
-            "BackendTLSPolicy for InferencePool {key} {POOL_TLS_SUPERSEDED}; \
-             refusing plaintext registration"
+            "InferencePool {key} is not explicitly plaintext in the current transport \
+             snapshot (TLS required, policy invalid or unsupported, or pool no longer \
+             routed); refusing plaintext registration ({POOL_TLS_SUPERSEDED})"
         ));
     }
     Ok(registry.map(|reg| PoolTlsPolicyGuard::plaintext(reg, key)))

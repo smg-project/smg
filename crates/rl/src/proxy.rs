@@ -136,6 +136,7 @@ fn same_selected_target(selected: &RlWorkerInfo, live: &RlWorkerInfo) -> bool {
         && selected.runtime == live.runtime
         && selected.worker_type == live.worker_type
         && selected.connection_mode == live.connection_mode
+        && selected.status == live.status
         && selected.is_dp_aware == live.is_dp_aware
         && selected.dp_size == live.dp_size
         && selected.labels == live.labels

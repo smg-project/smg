@@ -322,7 +322,7 @@ async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
     grpc_health_answer(&connector, url, 5, another)
         .await
         .expect_err("another runtime's service does not answer there");
-    let err = do_grpc_health_check(&connector, url, 5, runtime)
+    let err = do_grpc_health_check(&connector, url, 5, runtime, None)
         .await
         .expect_err("an engine reporting not healthy must not pass the probe");
     assert_eq!(
@@ -343,7 +343,7 @@ async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
         healthy: true,
         message: String::new(),
     }));
-    do_grpc_health_check(&connector, url, 5, runtime)
+    do_grpc_health_check(&connector, url, 5, runtime, None)
         .await
         .expect("a healthy engine passes the probe");
     try_grpc_reachable(&connector, url, 5)

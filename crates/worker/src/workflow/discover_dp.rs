@@ -5,16 +5,17 @@ use std::{collections::HashMap, time::Duration};
 
 use async_trait::async_trait;
 use tracing::{debug, warn};
-use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
+use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use super::{
     data::{DpInfo, WorkerKind, WorkerRegistrationWorkflowData},
-    host::{is_pool_tls_superseded, require_host, WorkflowHost},
+    host::{is_pool_tls_superseded, require_host, WorkflowHost, POOL_TLS_SUPERSEDED},
     reach::http_base_url,
     registration::DISCOVER_DP_STEP,
     runtimes::reports_dp,
 };
 use crate::{
+    connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
     identity::{
         basic::{ConnectionMode, RuntimeType},
         endpoint::{grpc_base_url, Endpoint},
@@ -121,12 +122,28 @@ fn dp_info_of(
 /// A vLLM servicer may manage only part of a DP group, including a slice
 /// starting above rank zero. Before creating workers at ranks 0..count from a
 /// configured count, read its own ranks under the registration probe deadline.
-async fn vllm_fallback_width<H: WorkflowHost>(host: &H, url: &str, count: usize) -> Option<usize> {
+///
+/// Propagates `Err` only when `policy_guard` becomes stale (policy superseded);
+/// ordinary connect or RPC failures log a warning and fall back to `Ok(None)`.
+async fn vllm_fallback_width<H: WorkflowHost>(
+    host: &H,
+    url: &str,
+    count: usize,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
+) -> Result<Option<usize>, String> {
+    let check_guard = || {
+        if policy_guard.is_some_and(|guard| !guard.is_current()) {
+            return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
+        }
+        Ok(())
+    };
+    check_guard()?;
     let read = async {
         let connection = host
             .engine_connector()
             .connect_grpc(&grpc_base_url(url), RuntimeType::Vllm)
             .await?;
+        check_guard()?;
         let loads = connection
             .get_loads()
             .await
@@ -146,10 +163,11 @@ async fn vllm_fallback_width<H: WorkflowHost>(host: &H, url: &str, count: usize)
         .map_err(|expired| expired.to_string())
         .and_then(|answer| answer);
     match result {
-        Ok(()) => Some(count),
+        Ok(()) => Ok(Some(count)),
+        Err(reason) if reason.contains(POOL_TLS_SUPERSEDED) => Err(reason),
         Err(reason) => {
             warn!(worker = %Endpoint::redacted_str(url), count, %reason, "Configured engine count could not be confirmed; registering one worker");
-            None
+            Ok(None)
         }
     }
 }
@@ -240,7 +258,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
             // pins independently of its width report. Other servicers either
             // have no pin or advertise a width as their pin capability.
             Some(ConnectionMode::Grpc) => {
-                context.data.check_pool_tls_guard(DISCOVER_DP_STEP)?;
+                let policy_guard = context.data.check_pool_tls_guard(DISCOVER_DP_STEP)?;
                 let fallback = match (
                     context.data.detected_runtime_type.as_deref(),
                     config.dp_size,
@@ -250,7 +268,17 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                             && !labels.contains_key("dp_size")
                             && !labels.contains_key("attn_dp_size") =>
                     {
-                        vllm_fallback_width(host.as_ref(), &config.url, count).await
+                        vllm_fallback_width(
+                            host.as_ref(),
+                            &config.url,
+                            count,
+                            policy_guard.as_ref(),
+                        )
+                        .await
+                        .map_err(|message| WorkflowError::StepFailed {
+                            step_id: StepId::new(DISCOVER_DP_STEP),
+                            message,
+                        })?
                     }
                     _ => None,
                 };

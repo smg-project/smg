@@ -169,11 +169,27 @@ pub async fn grpc_health_answer(
     timeout_secs: u64,
     runtime: RuntimeType,
 ) -> Result<HealthAnswer, String> {
+    grpc_health_answer_guarded(connector, grpc_url, timeout_secs, runtime, None).await
+}
+
+pub(super) async fn grpc_health_answer_guarded(
+    connector: &dyn EngineConnector,
+    grpc_url: &str,
+    timeout_secs: u64,
+    runtime: RuntimeType,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
+) -> Result<HealthAnswer, String> {
+    if policy_guard.is_some_and(|guard| !guard.is_current()) {
+        return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
+    }
     let connect_future = connector.connect_grpc(grpc_url, runtime);
     let connection = tokio::time::timeout(Duration::from_secs(timeout_secs), connect_future)
         .await
         .map_err(|_| "gRPC connection timeout".to_string())?
         .map_err(|e| format!("gRPC connection failed: {e}"))?;
+    if policy_guard.is_some_and(|guard| !guard.is_current()) {
+        return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
+    }
 
     let health_future = connection.health_answer();
     tokio::time::timeout(Duration::from_secs(timeout_secs), health_future)
@@ -196,8 +212,11 @@ async fn do_grpc_health_check(
     grpc_url: &str,
     timeout_secs: u64,
     runtime: RuntimeType,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<(), String> {
-    let response = grpc_health_answer(connector, grpc_url, timeout_secs, runtime).await?;
+    let response =
+        grpc_health_answer_guarded(connector, grpc_url, timeout_secs, runtime, policy_guard)
+            .await?;
     if !response.healthy {
         return Err(not_healthy_error(&response.message));
     }
@@ -318,7 +337,8 @@ pub(super) async fn try_grpc_reachable_guarded(
             checks.push(async move {
                 (
                     index,
-                    do_grpc_health_check(connector, grpc_url, timeout_secs, runtime).await,
+                    do_grpc_health_check(connector, grpc_url, timeout_secs, runtime, policy_guard)
+                        .await,
                 )
             });
         }

@@ -20,7 +20,7 @@ use super::{
     data::{WorkerKind, WorkerRegistrationWorkflowData},
     host::{is_pool_tls_superseded, require_host, WorkflowHost, POOL_TLS_SUPERSEDED},
     model_list::ModelsResponse,
-    reach::{grpc_health_answer, http_base_url},
+    reach::{grpc_health_answer_guarded, http_base_url},
     registration::DETECT_RUNTIME_STEP,
     runtimes::{listed, runtime_of_owner, HttpRuntime, GRPC_DETECTION_ORDER, HTTP_RUNTIMES},
 };
@@ -62,8 +62,11 @@ async fn detect_grpc_runtime(
 
     for runtime in GRPC_DETECTION_ORDER {
         ensure_policy_current(policy_guard)?;
-        match grpc_health_answer(connector, &grpc_url, timeout_secs, runtime).await {
+        match grpc_health_answer_guarded(connector, &grpc_url, timeout_secs, runtime, policy_guard)
+            .await
+        {
             Ok(_) => return Ok(runtime),
+            Err(error) if error.contains(POOL_TLS_SUPERSEDED) => return Err(error),
             Err(error) => errors.push(format!("{runtime}: {error}")),
         }
     }
