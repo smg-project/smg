@@ -4,6 +4,7 @@ use std::{
 };
 
 use super::{charged::Again, *};
+use crate::engine::framework::admission::edges::tests::logged;
 
 mod amounts;
 mod at_default;
@@ -79,7 +80,7 @@ impl Limit {
 
     /// The warning the upkeep's pass writes for this limit.
     fn says(&self) -> String {
-        crate::engine::framework::admission::edges::tests::logged(|| self.say("batch", 0))
+        logged(|| self.say("batch", 0))
     }
 }
 
