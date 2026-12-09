@@ -208,10 +208,25 @@ async fn an_open_request_that_ended_by_itself_short_of_a_whole_answer_fails_the_
     end_of(Vec::new()).await.unwrap();
     let whole = serving(|_| json!({}));
     end_of(vec![client.post(&whole)]).await.unwrap();
+    // So is a stream that ends whole, an event of it that writes its error
+    // as `null` among them.
+    let stream = "HTTP/1.1 200 OK\r\n\r\ndata: {\"error\": null}\n\ndata: [DONE]\n\n";
+    end_of(vec![client.post(hanging_up(stream))]).await.unwrap();
 
-    // One that got no answer at all, one that was refused, and one whose
-    // answer ends short of the length its head states.
+    // One that got no answer at all, one that was refused, one whose answer
+    // ends short of the length its head states, and a stream that ends whole
+    // behind an event that states an error: as the gateway ends the stream
+    // of a worker that failed, and as an event of the type `error` does.
     for (answer, said) in [
+        (
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"id\": 1}\n\n\
+             data: {\"error\": {\"type\": \"stream_error\"}}\n\ndata: [DONE]\n\n",
+            "`backlog`: open request 2 ended with an error event",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"type\": \"error\", \"message\": \"x\"}",
+            "`backlog`: open request 2 ended with an error event",
+        ),
         ("", "`backlog`: open request 2 ended with no answer: "),
         (
             "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n",

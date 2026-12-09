@@ -25,7 +25,7 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::header::{HeaderName, HeaderValue};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 /// The file of a cell's workers, script and expected answers.
@@ -150,12 +150,19 @@ pub struct SendStep {
     /// where the send states no `body`.
     pub prompt_tokens: Option<u32>,
     /// The body of each request. Unwritten, a short chat. A text of it may
-    /// hold a placeholder.
+    /// hold a placeholder. A `null` that is written is sent as `null`.
+    #[serde(default, deserialize_with = "written")]
     pub body: Option<Value>,
 }
 
 fn one() -> u32 {
     1
+}
+
+/// A value that the file writes, a `null` among them: only a word that is
+/// not written reads as none.
+fn written<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(from).map(Some)
 }
 
 /// A pause of the script.

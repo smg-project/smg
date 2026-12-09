@@ -49,14 +49,22 @@ const RUNTIME_THREADS: &str = "4";
 /// How often the gateway reads its workers' load reports, in milliseconds:
 /// a cell waits for a report to be read, so the read is frequent.
 const LOAD_READ_MS: &str = "100";
-/// The environment's proxy settings, which no program of a bed reads.
-const PROXIES: [&str; 6] = [
+/// What no program of a bed is handed of the harness's environment: the
+/// proxy settings, and the settings a gateway takes its own keys from. A
+/// gateway that took a key there would shut its worker list to the harness,
+/// which reads it with none.
+const NOT_HANDED: [&str; 11] = [
     "http_proxy",
     "https_proxy",
     "all_proxy",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
+    "SMG_API_KEY",
+    "SMG_API_KEY_FILE",
+    "JWT_ISSUER",
+    "JWT_AUDIENCE",
+    "JWT_JWKS_URI",
 ];
 
 /// The ports handed to beds and not taken back. A port is free when it is
@@ -123,6 +131,17 @@ pub struct Programs {
     pub gateway: PathBuf,
     /// The mock worker.
     pub mock_worker: PathBuf,
+}
+
+/// The whole path of the program file that stands at `path`. A bare name
+/// handed on as it is written would be looked for on the search path, and
+/// another program of that name could start in its place.
+pub fn program(path: &Path) -> Result<PathBuf> {
+    let whole = path.canonicalize().ok().filter(|whole| whole.is_file());
+    whole.with_context(|| {
+        let path = path.display();
+        format!("no program at {path} (build it, or name it with its flag)")
+    })
 }
 
 /// One mock worker of a bed that is up.
@@ -291,8 +310,8 @@ impl Bed {
         make_way(&log)?;
         let out = File::create_new(&log).with_context(|| format!("creating {}", log.display()))?;
         let err = out.try_clone()?;
-        for proxy in PROXIES {
-            command.env_remove(proxy);
+        for name in NOT_HANDED {
+            command.env_remove(name);
         }
         let child = command
             .env("TOKIO_WORKER_THREADS", RUNTIME_THREADS)

@@ -33,6 +33,7 @@ ok   plans/single-least-load (1.3 s)
 
 `gateway-e2e` finds `smg` and `mock-worker` beside itself.
 Name another binary with `--gateway-bin` or `--mock-worker-bin`.
+A name with no folder is read in the folder the run starts in, and never on the search path.
 
 | Command | What it does |
 |---|---|
@@ -45,10 +46,13 @@ Name another binary with `--gateway-bin` or `--mock-worker-bin`.
 The exit code is 0 when every cell passed, 1 when a cell failed, and 2 when the run could not be made.
 
 Each cell gets a gateway and mock workers of its own, on free loopback ports.
+No program takes a proxy or a gateway's key from the environment: such a key would shut the gateway's worker list to the harness.
+The harness follows no redirect: a cell reads the answer of the program it asked.
 Its run folder holds each program's log, the spec the gateway ran, and `seen.json`: every answer the cell read.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
 The run folder stands apart from the cells folder: one that is the cells folder, lies inside it or holds it is refused.
 A cell whose own folder there leads out of the run folder, by a link on its path, does not run.
+Nor does a cell whose folder among the cells leads into the run folder: a run would remove its spec.
 
 ## A failed cell
 
@@ -114,6 +118,8 @@ It also asks the gateway to name the worker of each answer in a header, and to r
 For a cell that leaves requests to the gateway open, it also holds the gateway to one attempt a request, with `--retry-max-retries 1`: such a cell cannot read what a gateway does at a second try.
 That cell names no `--retry-max-retries` of its own, or it is refused when it is read: the gateway takes no command line that holds the word twice.
 Every other cell's gateway retries as the gateway's defaults and the cell's own words say, and a worker then counts each try.
+A cell cannot turn the gateway's own key on yet.
+The harness reads the gateway's worker list with no credential, so such a gateway would never read as up.
 
 ### The steps of `script`
 
@@ -131,7 +137,7 @@ Each step is a map of one key: `send`, `wait` or `until`.
 | `path` | The route. It begins with `/`. | `/v1/chat/completions` |
 | `headers` | Headers of each request. | None |
 | `prompt_tokens` | The prompt's size in tokens, for the chat the harness writes. | A prompt of one word |
-| `body` | The body of each request. | A short chat for the model `mock-model` |
+| `body` | The body of each request. A `null` that is written is sent as `null`. | A short chat for the model `mock-model` |
 
 A send states `body` or `prompt_tokens`, not both.
 
@@ -143,6 +149,8 @@ For a send to the gateway, the wait counts on each request reaching one worker, 
 A request that the gateway tried again at a second worker would be counted twice, and the step could end with another of its requests still on its way.
 So the harness holds the gateway of such a cell to one attempt a request.
 An open request that ends by itself with no answer at all, with a status that is no success, or with its answer cut, fails the cell.
+So does one whose stream holds an event that states an error, as the gateway ends the stream of a worker that failed.
+Such an event is a `data:` line whose JSON is of the type `error`, or holds an `error` that is not null.
 A cell reads the refusals it expects with a send that is not open.
 
 **`wait`** pauses the script: `wait: { ms: 200 }`.

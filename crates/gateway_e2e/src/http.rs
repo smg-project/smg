@@ -13,9 +13,10 @@ use serde_json::Value;
 /// from memory: a longer wait is a program that hangs.
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The one client of a run. It speaks plain HTTP to loopback and reads no
-/// proxy from the environment, so a cell reaches the programs it started and
-/// nothing else.
+/// The one client of a run. It speaks plain HTTP to loopback, reads no
+/// proxy from the environment and follows no redirect, so a cell reaches
+/// the programs it started and nothing else, and reads the answer that the
+/// program it asked gave.
 ///
 /// It first installs `ring` as the process's rustls crypto provider, unless
 /// one is installed. The client speaks no TLS, but built beside a crate
@@ -33,6 +34,7 @@ pub fn client() -> Result<Client> {
     }
     Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .http1_only()
         .tcp_nodelay(true)
         .build()

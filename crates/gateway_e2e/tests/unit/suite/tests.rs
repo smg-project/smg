@@ -144,3 +144,29 @@ async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
     )
     .unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cell_whose_own_folder_leads_into_the_run_folder_does_not_run() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let cells = cells_under(root.path());
+    // The cell's folder is a link to the cell's own run folder, which holds
+    // its files: the spec that a run would copy is the copy it removes first.
+    let (out, linked) = (root.path().join("out"), cells.join("linked"));
+    fs::create_dir_all(&out).unwrap();
+    fs::rename(cells.join("plans/only"), out.join("linked")).unwrap();
+    symlink(out.join("linked"), &linked).unwrap();
+    apart(&out, &cells).unwrap();
+    let cell = cell::load(&cells, &linked).unwrap();
+    let outcomes = run(vec![cell], stand_ins(out.clone())).await.unwrap();
+    let findings = &outcomes[0].findings;
+    assert!(
+        findings[0].contains("leads into the run folder"),
+        "{findings:?}"
+    );
+    // The cell did not run: its spec stands.
+    let spec = fs::read_to_string(out.join("linked").join(SPEC_FILE)).unwrap();
+    assert_eq!(spec, "apiVersion: smg.policy/v1\n");
+}

@@ -180,23 +180,41 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
 }
 
 /// Sends a request that stays open. Its answer is read to the end, so that
-/// a streamed answer is not cut at its first bytes, and each part is let go
-/// before the next is read. The request ends with the cell at the latest.
-/// One that ends by itself with no answer, with a status that is no
-/// success, or with its answer cut, is an error that names it: a request
-/// that was refused did not stand open, and no entry reads its answer.
+/// a streamed answer is not cut at its first bytes, and of what was read
+/// the line that has not ended yet is kept alone. The request ends with
+/// the cell at the latest. One that ends by itself with no answer, with a
+/// status that is no success, with its answer cut, or with an event that
+/// states an error, is an error that names it: a request that was refused
+/// or that failed did not stand open, and no entry reads its answer.
 async fn held_open(name: String, number: usize, request: RequestBuilder) -> Result<()> {
     let ended = |how: &str| format!("`{name}`: open request {} ended with {how}", number + 1);
     let mut response = request.send().await.with_context(|| ended("no answer"))?;
     let status = response.status();
     ensure!(status.is_success(), ended(&format!("status {status}")));
-    while response
-        .chunk()
-        .await
-        .with_context(|| ended("its answer cut"))?
-        .is_some()
-    {}
+    let mut line = Vec::new();
+    let cut = || ended("its answer cut");
+    while let Some(part) = response.chunk().await.with_context(cut)? {
+        for byte in part {
+            if byte != b'\n' {
+                line.push(byte);
+                continue;
+            }
+            ensure!(!states_error(&line), ended("an error event"));
+            line.clear();
+        }
+    }
+    ensure!(!states_error(&line), ended("an error event"));
     Ok(())
+}
+
+/// Whether a line of a streamed answer is an event that states an error:
+/// its JSON is of the type `error`, or holds an `error` that is not null.
+/// The gateway ends the stream of a worker that failed with such an event
+/// and a whole end, under a status of success.
+fn states_error(line: &[u8]) -> bool {
+    let event = line.strip_prefix(b"data:");
+    let event = event.and_then(|event| serde_json::from_slice::<Value>(event).ok());
+    event.is_some_and(|event| event["type"] == "error" || !event["error"].is_null())
 }
 
 /// Ends the requests that are still open, and fails for one that had ended

@@ -159,6 +159,14 @@ expect: [{ answers: { of: one, status: 200 } }]
         panic!("the expectation is of answers");
     };
     assert_eq!(answers.status, Statuses::Every(200));
+
+    // A body that is written is sent as written, a `null` among them: the
+    // default chat stands for a body that is not written, and for no other.
+    let written = parse(&text.replace("as: one }", "as: one, body: null }")).unwrap();
+    let Step::Send(send) = &written.script[0] else {
+        panic!("the step is a send");
+    };
+    assert_eq!(send.body, Some(Value::Null));
 }
 
 #[test]

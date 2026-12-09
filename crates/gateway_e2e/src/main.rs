@@ -18,7 +18,7 @@ use std::{
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use gateway_e2e::{
-    bed::Programs,
+    bed::{self, Programs},
     cell::{self, Loaded},
     suite::{self, Outcome, Settings},
 };
@@ -163,7 +163,7 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
 }
 
 /// A program's path: the one named, or the default beside this program.
-/// Either must be a file.
+/// Either must be a file, and is handed on by its whole path.
 fn program(named: Option<PathBuf>, default: &str) -> Result<PathBuf> {
     let path = match named {
         Some(path) => path,
@@ -171,13 +171,7 @@ fn program(named: Option<PathBuf>, default: &str) -> Result<PathBuf> {
             .context("finding this program's own folder")?
             .with_file_name(default),
     };
-    if !path.is_file() {
-        bail!(
-            "no program at {} (build it, or name it with its flag)",
-            path.display()
-        );
-    }
-    Ok(path)
+    bed::program(&path)
 }
 
 /// Prints one line a cell and each finding, then the count, and gives the
