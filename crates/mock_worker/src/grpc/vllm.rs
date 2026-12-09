@@ -518,11 +518,11 @@ impl VllmEngine for MockScheduler {
         let loads: Vec<vllm::SchedulerLoad> = self
             .load_rows(request.into_inner().dp_rank)?
             .into_iter()
-            .map(|(dp_rank, s)| vllm::SchedulerLoad {
+            .map(|(dp_rank, s, fields)| vllm::SchedulerLoad {
                 dp_rank,
                 num_running_reqs: s.num_running_reqs,
                 num_waiting_reqs: s.num_waiting_reqs,
-                num_total_reqs: s.num_running_reqs + s.num_waiting_reqs,
+                num_total_reqs: s.num_running_reqs.saturating_add(s.num_waiting_reqs),
                 num_used_tokens: s.num_used_tokens,
                 max_total_num_tokens: s.max_total_num_tokens,
                 token_usage: s.token_usage,
@@ -532,7 +532,7 @@ impl VllmEngine for MockScheduler {
                 utilization: s.token_usage,
                 max_running_requests: s.max_running_requests,
                 num_waiting_uncached_tokens: s.num_waiting_uncached_tokens,
-                values: self.load_values(dp_rank),
+                values: fields.into_values(),
             })
             .collect();
         Ok(Response::new(vllm::GetLoadsResponse {

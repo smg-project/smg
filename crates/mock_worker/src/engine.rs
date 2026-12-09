@@ -632,7 +632,7 @@ pub enum GenEvent {
 }
 
 /// A point-in-time view of engine load, served via `GetLoads` / `/v1/loads`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LoadSnapshot {
     pub num_running_reqs: i32,
     pub num_waiting_reqs: i32,
@@ -1018,7 +1018,7 @@ fn records() -> &'static Mutex<(u64, VecDeque<RequestRecord>)> {
     RECORDS.get_or_init(|| Mutex::new((0, VecDeque::new())))
 }
 
-const RECORD_CAPACITY: usize = 500_000;
+pub(crate) const RECORD_CAPACITY: usize = 500_000;
 
 /// How long the last prefill pass keeps the snapshot's measured input
 /// capacity: the servicers' load trackers drop their samples after a minute,
@@ -3533,6 +3533,15 @@ impl std::str::FromStr for LoadsLike {
 }
 
 impl LoadSnapshot {
+    /// A canned worker counts the answers it still has open.
+    pub(crate) fn canned(running: usize) -> Self {
+        Self {
+            num_running_reqs: i32::try_from(running).unwrap_or(i32::MAX),
+            max_total_num_tokens: 1_000_000,
+            ..Self::default()
+        }
+    }
+
     /// The snapshot as a backend of kind `like` would report it: whole on
     /// both shapes.
     pub(crate) fn as_reported_by(&self, like: LoadsLike) -> Self {
