@@ -3695,3 +3695,27 @@ fn cors_allowed_origins_are_exact_origins_or_a_lone_wildcard_on_every_path() {
         "{built:?}"
     );
 }
+
+#[test]
+fn parser_flags_accept_native_tables_and_refuse_unknown_names_at_config_validation() {
+    let config = RouterConfig::default();
+    for (tool, reasoning, accepted) in [
+        (Some("qwen3_tagged"), Some("qwen3"), true),
+        (None, Some("hf"), true),
+        (Some("hf"), Some("qwen3"), false),
+        (Some("qwen_xml"), None, false),
+        (None, Some("passthrough"), false),
+    ] {
+        let config = RouterConfig {
+            tool_call_parser: tool.map(str::to_string),
+            reasoning_parser: reasoning.map(str::to_string),
+            ..config.clone()
+        };
+        let result = config.validate();
+        assert_eq!(
+            result.is_ok(),
+            accepted,
+            "{tool:?} {reasoning:?}: {result:?}"
+        );
+    }
+}

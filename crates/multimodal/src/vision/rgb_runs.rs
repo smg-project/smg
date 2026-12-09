@@ -259,7 +259,10 @@ pub(crate) mod avx2 {
         );
     }
 
-    /// The loop of [`split_rows`] with each run split in this clone.
+    /// The loop of [`split_rows`] with each run split in this clone. A run of
+    /// one step (sixteen pixels: the rows of a sixteen-pixel patch) is that
+    /// step in place, with no call to [`split_avx2`] and no test of the run
+    /// length a row.
     #[target_feature(enable = "avx2")]
     fn split_rows_avx2(
         pixels: &[u8],
@@ -269,6 +272,22 @@ pub(crate) mod avx2 {
         b: &mut [u8],
         run: usize,
     ) {
+        if run == 16 {
+            for (k, ((r, g), b)) in r
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .zip(g.as_chunks_mut::<16>().0)
+                .zip(b.as_chunks_mut::<16>().0)
+                .enumerate()
+            {
+                let at = 3 * k * stride;
+                if let Some(pixels) = pixels[at..at + 48].first_chunk::<48>() {
+                    [*r, *g, *b] = deinterleave16(*pixels);
+                }
+            }
+            return;
+        }
         for (k, ((r, g), b)) in r
             .chunks_exact_mut(run)
             .zip(g.chunks_exact_mut(run))
@@ -480,14 +499,14 @@ mod tests {
         }
     }
 
-    /// Five runs of every length from 1 to 20 pixels, back to back and a
-    /// stride wider than the run apart, the input ending where the last run
-    /// ends: each channel holds the pixels' bytes run by run, on the vector
-    /// path and the scalar one alike.
+    /// Five runs of every length from 1 to 40 pixels (whole sixteens, eights
+    /// and remainders), back to back and a stride wider than the run apart,
+    /// the input ending where the last run ends: each channel holds the
+    /// pixels' bytes run by run, on the vector path and the scalar one alike.
     #[test]
     fn rows_a_stride_apart_split_into_runs_back_to_back() {
         let rows = 5;
-        for run in 1..=20 {
+        for run in 1..=40 {
             for stride in [run, run + 13] {
                 let len = 3 * ((rows - 1) * stride + run);
                 let pixels: Vec<u8> = (0..len).map(|i| (i * 37 % 251) as u8).collect();

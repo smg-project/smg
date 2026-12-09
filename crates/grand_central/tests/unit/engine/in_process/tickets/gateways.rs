@@ -1,8 +1,11 @@
 //! The tickets a controller's file holds for its gateways: the turns it
 //! lists for a gateway and tells a session that starts, what leaves with
 //! a ticket or with a gateway let go, a call that is lent an earlier
-//! document and the door's one ask more, and a gateway's own request
-//! at its turn.
+//! document and the door's one ask more, a gateway's own request at its
+//! turn, and a session's take of the leases named to be put out.
+
+#[cfg(feature = "controller")]
+use std::{sync::mpsc, thread};
 
 use super::*;
 
@@ -354,4 +357,35 @@ fn a_gateways_ticket_under_another_admission_passes_at_its_turn_and_is_new_befor
     let anew = held(tickets.admit(&moved(3, third), other, &spec, now));
     assert_ne!(anew, third, "a ticket of the other admission");
     assert!(tickets.waiter(third).is_none(), "the ticket left the file");
+}
+
+/// A session asks for the leases named to be put out at each wake of its
+/// list, and most wakes are a turn's. Where no lease stands named the take
+/// reads one word and takes no lock: it answers while another thread holds
+/// the lock of the named leases. A lease named is taken by the next take,
+/// once, and the word is clear again behind that take.
+#[cfg(feature = "controller")]
+#[test]
+fn a_take_with_no_lease_named_takes_no_lock() {
+    // What a take answers while this thread holds the lock of the named
+    // leases: a take that asked for the lock would wait for the drop.
+    let taken_under_the_lock = |turned: &Arc<Turned>| {
+        let held = turned.named.lock();
+        let (said, heard) = mpsc::channel();
+        let taker = {
+            let turned = Arc::clone(turned);
+            thread::spawn(move || said.send(turned.take_named()).is_ok())
+        };
+        let taken = heard.recv_timeout(Duration::from_secs(10));
+        drop(held);
+        assert!(taker.join().expect("the take ends"), "its answer was read");
+        taken
+    };
+    let turned = Arc::new(Turned::default());
+    let none = Ok(Vec::new());
+    assert_eq!(taken_under_the_lock(&turned), none, "no lease is named");
+
+    turned.tell_named(41);
+    assert_eq!(turned.take_named(), [41], "a lease named is taken");
+    assert_eq!(taken_under_the_lock(&turned), none, "the word is clear");
 }

@@ -179,6 +179,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - They also cover cases such as raw prompt text, an unsupported side, a decider fault or exit, spent lease IDs or a controller that holds no spec.
 
 - `unspecified` also answers every request of a leader that holds a watch for its unproven worker list: see [`WatchWorkers`](service.md#what-each-call-does).
+  Ahead of that watch it answers a request for which that list holds no worker.
 
 - `unspecified` also answers a side issued on a worker whose slot neither the decision's world nor the store's own lookup names.
   The side gets no lease.
@@ -256,18 +257,20 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them.
 
-- It refuses a slice this build does not serve as `UNIMPLEMENTED`.
-  It serves the workers, their health, their loads, the sessions a call asks, the leases, the spec, the cache index's summary and the gateways.
-  An empty list asks for every slice, and is refused the same way.
+- It serves every slice: the workers, their health, their loads, the sessions a call asks, the leases, the spec, the plugins, the cache index's summary and the gateways.
+
+- An empty list asks for every slice.
+  The sessions slice is then told by the keys the call states, and no session row where it states none.
 
 - It refuses a model list over 128 IDs, and an ID that is empty, over 256 bytes, or holds a blank or a control character.
 
 - It refuses identifiers in clear as `UNIMPLEMENTED`.
 
-- It refuses the sessions slice asked with no session key as `INVALID_ARGUMENT`, and session keys stated with that slice not asked.
+- It refuses the sessions slice named with no session key as `INVALID_ARGUMENT`, and session keys stated beside other slices' names.
   It refuses a list over 128 keys, and a key of 0.
 
 - It refuses the spec slice as `UNIMPLEMENTED` where the controller has no spec source and holds no spec.
+  An empty list asks the spec slice, so it is refused there too.
   These checks run in the order of these points, and the first refusal answers.
 
 - The sessions slice of `GetSnapshot` tells where the keys asked are pinned, and never the whole table.
@@ -302,6 +305,18 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - The count is whole whatever a file holds, and sets no `truncated`.
   A decision that meets a hold waits for it.
   A stream can also wait for the slice at its open, and at its first request under a new term.
+
+- The plugins slice of `GetSnapshot` tells each plugin the replica's catalog was handed, in the order of the hand-over, under the cap and 128 KiB.
+  It tells every plugin whatever models are asked.
+
+- A plugin's row holds its name, the digest of the bytes it was loaded from, its instances, traps, budget hits and declines, and whether its breaker is open.
+
+- A plugin row's `state` is empty: a plugin can be asked for no dump yet.
+  A gRPC plugin's digest is empty and its traps are 0.
+  A stock program loads no plugin, so the stock controller's slice is empty.
+
+- A call that asks the plugins takes no lock, and no decision waits for it.
+  Each replica tells its own plugins, a standby too, with the counts of the decisions it made itself.
 
 - The cache index's summary of `GetSnapshot` is five counts, whatever cap is asked, and never sets `truncated`.
   With models named it sums their indexes alone, each row under its first model.
@@ -1072,6 +1087,13 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - A tally that credits a remainder counts what is left of an owed send, by what the send's decision said the worker holds.
 
+- Where an admission with a load limit is on and no stage of the spec reads a tally, sends are counted for those load limits alone.
+  The place one pick decides then owes its send only over a list that shares a worker with a load limit's pool.
+
+- A worker that enters such a pool is read without the sends placed on it earlier.
+  The load limit reads it low by each until its request ends or a later load report covers the send.
+  A stage that a later spec brings reads its tally without those sends too.
+
 - A pair whose request states a later decode holds its lease under either spec.
   A tally that a later spec brings does not count a decision with no lease and no send owed.
   A later pick that reads the tally is made without that send.
@@ -1218,7 +1240,8 @@ The validator refuses these, among others.
 
 - A binding's range with neither `min` nor `max`, or with `min` above `max`.
 
-- A binding that names no profile or an unknown one, or states its single profile both as `profile` and under `profiles`, and a plan's side left unnamed.
+- A binding that names no profile or an unknown one, or leaves a side unnamed.
+  The validator also refuses a map under `single` or one name under a plan with several sides.
 
 - No bindings at all in a spec of more than one profile.
   A spec of one profile and no binding binds it to every request that takes one worker, and to no other.
@@ -1250,6 +1273,8 @@ apiVersion: smg.policy/v1
 profiles:
   default:
     pick: random
+tenants:
+  acme: {}
 bindings:
   - match: { model: "*", tenant: acme }
     profile: default

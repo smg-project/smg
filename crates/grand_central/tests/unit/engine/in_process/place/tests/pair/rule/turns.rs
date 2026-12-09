@@ -16,7 +16,7 @@
 //! workers 600 times each, and the ruled ones to the third.
 
 use super::*;
-use crate::document::spec::Bounds;
+use crate::document::spec::{Bounds, ProfileNames};
 
 /// A fresh engine under the stock pair document of round robin on both
 /// sides.
@@ -758,7 +758,7 @@ fn turning_under_a_canary_in_order() -> (&'static InProcess, Budgets) {
     next.pick = "in-order".into();
     document.profiles.insert("next-prefill".to_owned(), next);
     let sides = r#"{ "prefill": "next-prefill" }"#;
-    let canary = format!(r#"{{ "profiles": {sides}, "header": {{ "name": "x-canary" }} }}"#);
+    let canary = format!(r#"{{ "profile": {sides}, "header": {{ "name": "x-canary" }} }}"#);
     document.bindings[0].canary = serde_json::from_str(&canary).ok();
     assert!(document.bindings[0].canary.is_some(), "{canary}");
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
@@ -906,7 +906,9 @@ pub(in super::super) fn by_size(document: &mut PolicySpec) {
         max: None,
     });
     if document.profiles.contains_key("long") {
-        let sides = &mut long.profiles;
+        let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+            panic!("expected profiles by side");
+        };
         sides.insert("prefill".to_owned(), "long".to_owned());
     }
     document.bindings = vec![long, rest];
@@ -1054,7 +1056,7 @@ fn a_pair_is_held_ahead_where_its_bindings_canary_takes_turns() {
     let next = next.expect("the preset's profile");
     document.profiles.insert("next-prefill".into(), next);
     let sides = r#"{ "prefill": "next-prefill" }"#;
-    let canary = format!(r#"{{ "profiles": {sides}, "header": {{ "name": "x-canary" }} }}"#);
+    let canary = format!(r#"{{ "profile": {sides}, "header": {{ "name": "x-canary" }} }}"#);
     document.bindings[0].canary = serde_json::from_str(&canary).ok();
     assert!(document.bindings[0].canary.is_some(), "{canary}");
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);

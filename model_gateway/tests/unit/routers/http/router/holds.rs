@@ -277,13 +277,15 @@ async fn sized_on(router: &Router, capacity: u32, holders: bool) {
         (written, "p")
     };
     written["admissions"] = json!({ "batch": {
-        "enabled": true,
-        "mode": "enforce",
-        "priority": { "max": 0 },
-        "load_limits": [{ "used": { "sent.uncached_tokens": 1 }, "capacity": capacity }],
-        "queue_timeout_ms": 60_000,
-        "queue_size": 1,
-        "retry_after_s": { "min": 3, "max": 3 },
+        "load_limits": [{
+            "used": { "sent.uncached_tokens": 1 },
+            "capacity_per_worker": capacity,
+        }],
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 3, "max": 3 },
+            "queues": [{ "priority": { "max": 0 }, "size": 1, "timeout_ms": 60_000 }],
+        },
     } });
     let binding = json!({ "match": { "model": "*" }, "profile": profile, "admission": "batch" });
     written["bindings"] = json!([binding]);
@@ -664,6 +666,7 @@ mod under_controller {
     /// does not decide. Each profile takes its workers in turn.
     fn shadowed(canaried: bool) -> PolicySpec {
         let in_turn = || json!({ "filter": ["healthy"], "pick": "round-robin" });
+        let mut tenants = json!({});
         let mut profiles = json!({ "live": in_turn(), "twin": in_turn() });
         let mut binding = json!({
             "match": { "model": "*" },
@@ -671,12 +674,14 @@ mod under_controller {
             "shadow": "twin",
         });
         if canaried {
+            tenants[CANARIED] = json!({});
             profiles["next"] = in_turn();
             binding["canary"] = json!({ "profile": "next", "tenants": [CANARIED] });
         }
         let spec = json!({
             "apiVersion": "smg.policy/v1",
             "generation": 1,
+            "tenants": tenants,
             "profiles": profiles,
             "bindings": [binding],
         });

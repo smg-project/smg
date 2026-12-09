@@ -11,6 +11,10 @@
 //! workers that carry its binding's labels, and answers it as a pair
 //! nobody can take where a side holds none: it is not placed past its
 //! binding.
+//!
+//! A pair that the engine shed while a worker of each side came free is
+//! asked of it once more: those cases stand in a file of their own
+//! ([`asked_once_more`]).
 
 use openai_protocol::{
     model_card::ModelCard,
@@ -32,6 +36,8 @@ use crate::{
     config::types::{PolicyConfig, RouterConfig},
     routers::grpc::backend_client::BasicWorkerBuilder,
 };
+
+mod asked_once_more;
 
 /// How a case leaves a worker of its fleet.
 #[derive(Clone, Copy, Debug)]
@@ -589,7 +595,7 @@ fn a_labelled_pair_is_placed_among_the_workers_that_carry_its_labels() {
         document.view.labels.push("tier=gold".to_owned());
         let binding = document.bindings.first_mut();
         let binding = binding.expect("the presets' binding");
-        binding.matcher.labels.push("tier=gold".to_owned());
+        binding.labels.push("tier=gold".to_owned());
         let stages = RouterConfig::default().stage_table(None);
         let spec = AppliedSpec::validate_in(&document, &stages, &[]);
         let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
@@ -632,4 +638,13 @@ fn a_labelled_pair_is_placed_among_the_workers_that_carry_its_labels() {
     );
     assert!(by_labels, "{:?}", failure.verdict);
     assert_eq!(failure.role, WorkerRole::Decode);
+    // A plain decode stands available beside the labelled prefill, so the
+    // gateway's read asks the engine once more for this shed too: no word
+    // of it tells the labels from a lifted veto. The engine counts the one
+    // shed that answers the call.
+    let pairs = pairs_of(&none, &policies);
+    let for_want = asked_once_more::shed(ShedReason::NoEndpoints, "binding-labels");
+    let inputs = PlacementInputs::default();
+    assert!(pair_came_free(&pairs, None, &inputs, &for_want));
+    assert_eq!(asked_once_more::sheds(&policies), 1);
 }

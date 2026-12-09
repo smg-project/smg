@@ -80,10 +80,11 @@ These are new with Grand Central:
 |---|---|
 | `smg_policy_faults_total{kind}` | Panics Grand Central caught and counted: `decision`, `event` or `upkeep`. |
 | `smg_policy_shadow_decisions_total{binding,side,kind}` | [Shadow](policy-spec.md#a-shadow-profile) decisions, by the binding's position in the spec, the side of its plan, and the result: `agreed`, `other-target`, `other-outcome` or `skipped`. |
-| `smg_policy_admission_*` | What a spec's admissions count: [the metrics page](metrics.md#admissions) has the nine families. |
+| `smg_policy_admission_*` | What a spec's admissions count: [the metrics page](metrics.md#admissions) has the ten families. |
 | `smg_policy_sheds_total{reason,name}` | Requests that Grand Central refused, by the reason and by the stage or check that stopped the decision: [the metrics page](metrics.md#refusals-by-reason-and-name) has the five reasons. |
 | `smg_policy_spec_generation` | The number this gateway's own engine runs its spec under: 0 for a spec that states none. Under a controller it is not the controller's number: they are not compared. |
 | `smg_policy_spec_apply_total{result}` | The specs this gateway's engine was handed: `applied` where it took one, its start's spec among them, and `rejected` where it refused one and kept the spec it ran. |
+| `smg_policy_hosts` | The count of hosts that an admission's `share: auto` divides by: 0 in this build, where a gateway states none. |
 
 Most of the gateway's other series keep their names, such as `smg_worker_selection_total{policy}` and `smg_cache_aware_match_ratio`.
 Under a spec of your own, `smg_worker_selection_total` counts a request under its profile's name, or under `controller` where a controller placed it; [the metrics page](metrics.md#the-selections-policy-label) has the other cases.
@@ -115,7 +116,7 @@ The series to watch first:
 | `smg_worker_health_checks_total{worker_type,result}` | The controller's health checks of its workers. |
 
 The two spec series appear once the controller has applied its first spec.
-The controller also serves `smg_policy_faults_total`, `smg_policy_shadow_decisions_total`, `smg_policy_sheds_total` and the admission series.
+The controller also serves `smg_policy_faults_total`, `smg_policy_shadow_decisions_total`, `smg_policy_sheds_total`, the admission series and `smg_policy_hosts`, which reads 0 there.
 Only the leader checks its workers' health, so sum `smg_worker_health_checks_total` over every controller.
 [The metrics page](metrics.md#the-services-metrics) has every series of the controller, with its label values.
 
@@ -142,7 +143,8 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 
 - With no `view.max_report_age_ms` in the spec, a report counts at any age: scorers keep reading each worker's last report.
 - With it, an older report no longer counts: `least-load`, for one, then scores by counts of requests in flight.
-- A load limit counts only the workers with a fresh report, so with none left it reads as over its ceiling.
+- A load limit that reads a `load.` name counts only the workers with a fresh report, so with none left it reads as over its ceiling.
+- A load limit that reads `sent.` terms alone counts every worker, with or without a report.
 - [The age of a load report](policy-spec.md#the-age-of-a-load-report) lists the stages that follow the limit.
 
 ## Log entries

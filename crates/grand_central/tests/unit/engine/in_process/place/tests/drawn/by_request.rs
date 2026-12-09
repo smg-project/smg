@@ -324,8 +324,16 @@ fn held_by_its_binding(
         let mut whole = loaded.made(&made, true, true);
         whole.facts.seed = seed;
         let mut said = None;
-        let decision =
-            loaded.decide_made(&made, Some(&made), NoAsker, &mut whole, own, now, &mut said);
+        let decision = loaded.decide_made(
+            &made,
+            Some(&made),
+            NoAsker,
+            &mut whole,
+            own,
+            now,
+            &mut said,
+            None,
+        );
         assert!(said.is_none(), "no shadow");
         let first = picked(&decision).and_then(|pick| {
             let first = pick.targets.first();
@@ -461,4 +469,51 @@ fn a_request_no_binding_takes_is_declined_as_under_any_document() {
     let members = PublishedList::new(pool(8));
     let placed = engine.place(&stated(&members, of_tokens(&long)));
     assert_eq!(placed.expect("a placement").profile, "long");
+}
+
+/// A list keeps the bindings that its first model's single requests can
+/// take, beside its word of that model, under a document that states a
+/// request field: each binding of this document takes every model. A
+/// request of another model is handed none, and it is drawn under the
+/// binding the engine's lookup finds, as before. Under a document that
+/// states no request field a list keeps none.
+#[test]
+fn a_list_keeps_the_bindings_its_models_requests_can_take() {
+    let engine = hosted(engine_with(&by_size()).0);
+    let members = PublishedList::new(pool(8));
+    let loaded = engine.loaded();
+    let own = loaded.members_of(members.lent());
+    let spec = &loaded.document.spec;
+    let places = |model: &str| {
+        let (word, kept) = own.alone_and_kept(spec, model);
+        assert!(word.is_none(), "no profile by the word");
+        let takers = kept.and_then(|kept| kept.4.as_ref());
+        takers.map(|takers| takers.places())
+    };
+    assert_eq!(places(MODEL), Some(vec![0, 1]), "both bindings");
+    assert_eq!(places("another-model"), None, "another model's");
+
+    let (long, short) = ([7_u32; 8], [7_u32; 7]);
+    for (tokens, profile) in [(&long[..], "long"), (&short[..], "power_of_two")] {
+        for model in [MODEL, "another-model"] {
+            let request = PlaceRequest {
+                prompt: of_tokens(tokens),
+                ..PlaceRequest::of(model, WorkerLists::Single(members.lent()))
+            };
+            let mut placement = engine.place(&request).expect("a placement");
+            assert_eq!(placement.profile, profile, "{model}");
+            placement.sent(Side::Single);
+            placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        }
+    }
+    assert_eq!(places(MODEL), Some(vec![0, 1]), "kept for the list's model");
+
+    let engine = hosted(engine_with(&stock()).0);
+    let members = PublishedList::new(pool(8));
+    let loaded = engine.loaded();
+    let own = loaded.members_of(members.lent());
+    let (word, kept) = own.alone_and_kept(&loaded.document.spec, MODEL);
+    assert!(word.is_some(), "the list's bare word");
+    let takers = kept.and_then(|kept| kept.4.as_ref());
+    assert!(takers.is_none(), "no request field");
 }

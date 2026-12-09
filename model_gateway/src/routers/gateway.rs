@@ -65,6 +65,10 @@ use crate::{
         error as route_error,
         factory::{router_ids, RouterId},
         grpc::regular::stages::decisions::supports_worker as supports_decisions_worker,
+        inference_pool::{
+            backend_tls_unsupported, pool_route_unsupported, pool_unavailable, scope_of_extensions,
+            scope_of_meta, InferencePoolScope,
+        },
         message_threads::{MessageThreads, ThreadTurn},
         BodyPolicy, RouterFactory, RouterTrait,
     },
@@ -771,6 +775,63 @@ impl Gateway {
         self.enable_igw && (model_id.trim().is_empty() || model_id == UNKNOWN_MODEL_ID)
     }
 
+    /// Selects the router serving `model_id` strictly within `scope`.
+    ///
+    /// In single-router mode (`!enable_igw`), returns the default router so it
+    /// enforces the scope itself. In IGW mode, weights only the regular HTTP
+    /// and regular gRPC families by their in-pool worker counts, never falling
+    /// back to disaggregated, external, or default routers. When the scope
+    /// carries a backend TLS policy, gRPC workers are excluded and a gRPC-only
+    /// pool fails closed with `502 backend_tls_unsupported`.
+    fn select_router_in_pool(
+        &self,
+        scope: &InferencePoolScope,
+        model_id: Option<&str>,
+    ) -> Result<Arc<dyn RouterTrait>, Response> {
+        if !self.enable_igw {
+            return self
+                .default_router
+                .load()
+                .as_ref()
+                .and_then(|default| default.router.clone())
+                .ok_or_else(|| {
+                    pool_unavailable(format!("No router available for InferencePool {scope}"))
+                });
+        }
+        let snapshot = self
+            .worker_registry
+            .get_routing_snapshot(model_id.unwrap_or(UNKNOWN_MODEL_ID));
+        let count = |pool: RoutingPool| {
+            snapshot
+                .pool(pool)
+                .iter()
+                .filter(|worker| scope.accepts(worker.as_ref()))
+                .count()
+        };
+        let grpc_count = count(RoutingPool::GrpcPipelineRegular);
+        let http_count = count(RoutingPool::HttpRegular);
+        let effective_grpc = if scope.has_tls() {
+            if http_count == 0 && grpc_count > 0 {
+                return Err(backend_tls_unsupported(format!(
+                    "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
+                )));
+            }
+            0
+        } else {
+            grpc_count
+        };
+        self.pick_router_by_weights(&[0, 0, 0, effective_grpc, http_count])
+            .ok_or_else(|| {
+                let message = match model_id {
+                    Some(model) => {
+                        format!("No eligible workers in InferencePool {scope} for model '{model}'")
+                    }
+                    None => format!("No eligible workers in InferencePool {scope}"),
+                };
+                pool_unavailable(message)
+            })
+    }
+
     /// The router that serves `model_id`, or the default router when the
     /// fleet gives no answer.
     pub fn select_router_for_request(
@@ -915,13 +976,24 @@ impl Gateway {
         };
         let lineage = self.thread_lineage_headers(headers, turn.as_ref());
         let headers = lineage.as_ref().or(headers);
-        let response = match self.select_messages_router(body.max_tokens, model_id) {
-            Some(router) => {
-                router
-                    .route_messages(headers, tenant_meta, Arc::new(body), model_id)
-                    .await
+        let response = if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            match self.select_router_in_pool(scope, Some(model_id)) {
+                Ok(router) => {
+                    router
+                        .route_messages(headers, tenant_meta, Arc::new(body), model_id)
+                        .await
+                }
+                Err(resp) => resp,
             }
-            None => no_router(),
+        } else {
+            match self.select_messages_router(body.max_tokens, model_id) {
+                Some(router) => {
+                    router
+                        .route_messages(headers, tenant_meta, Arc::new(body), model_id)
+                        .await
+                }
+                None => no_router(),
+            }
         };
         match turn {
             Some(turn) => self.threads.stored(turn, response).await,
@@ -946,6 +1018,12 @@ impl RouterTrait for Gateway {
     }
 
     async fn health_generate(&self, req: Request<Body>) -> Response {
+        if let Some(scope) = scope_of_extensions(req.extensions()) {
+            return match self.select_router_in_pool(scope, None) {
+                Ok(router) => router.health_generate(req).await,
+                Err(resp) => resp,
+            };
+        }
         let miss = || {
             route_error::service_unavailable(
                 "no_routers",
@@ -959,6 +1037,12 @@ impl RouterTrait for Gateway {
     }
 
     async fn get_server_info(&self, req: Request<Body>) -> Response {
+        if let Some(scope) = scope_of_extensions(req.extensions()) {
+            return match self.select_router_in_pool(scope, None) {
+                Ok(router) => router.get_server_info(req).await,
+                Err(resp) => resp,
+            };
+        }
         let miss = || route_error::service_unavailable("no_routers", "No routers available");
         Self::dispatch_to(
             self.select_router_for_fleet_info(),
@@ -969,6 +1053,12 @@ impl RouterTrait for Gateway {
     }
 
     async fn get_model_info(&self, req: Request<Body>) -> Response {
+        if let Some(scope) = scope_of_extensions(req.extensions()) {
+            return match self.select_router_in_pool(scope, None) {
+                Ok(router) => router.get_model_info(req).await,
+                Err(resp) => resp,
+            };
+        }
         // Fleet-wide, as the server info is: an HTTP router when one has a
         // healthy worker, else the request draw (see
         // `select_router_for_fleet_info`), not the router mounted first,
@@ -995,6 +1085,16 @@ impl RouterTrait for Gateway {
                 "missing_model",
                 "/generate requests must include a model when IGW routing is enabled",
             );
+        }
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return match self.select_router_in_pool(scope, Some(model_id)) {
+                Ok(router) => {
+                    router
+                        .route_generate(headers, tenant_meta, body, model_id)
+                        .await
+                }
+                Err(resp) => resp,
+            };
         }
         let router = self.select_router_for_adapter(
             model_id,
@@ -1029,6 +1129,16 @@ impl RouterTrait for Gateway {
             Err(response) => return response,
         };
         let model_id = lora_model.as_deref().unwrap_or(model_id);
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return match self.select_router_in_pool(scope, Some(model_id)) {
+                Ok(router) => {
+                    router
+                        .route_chat(headers, tenant_meta, body, model_id)
+                        .await
+                }
+                Err(resp) => resp,
+            };
+        }
         let router = if lora_model.is_some() {
             self.select_lora_router(model_id)
         } else {
@@ -1060,6 +1170,16 @@ impl RouterTrait for Gateway {
             Err(response) => return response,
         };
         let model_id = lora_model.as_deref().unwrap_or(model_id);
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return match self.select_router_in_pool(scope, Some(model_id)) {
+                Ok(router) => {
+                    router
+                        .route_completion(headers, tenant_meta, body, model_id)
+                        .await
+                }
+                Err(resp) => resp,
+            };
+        }
         let router = if lora_model.is_some() {
             self.select_lora_router(model_id)
         } else {
@@ -1089,6 +1209,16 @@ impl RouterTrait for Gateway {
             return Box::pin(self.route_messages_thread(headers, tenant_meta, body, model_id))
                 .await;
         }
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return match self.select_router_in_pool(scope, Some(model_id)) {
+                Ok(router) => {
+                    router
+                        .route_messages(headers, tenant_meta, body, model_id)
+                        .await
+                }
+                Err(resp) => resp,
+            };
+        }
         match self.select_messages_router(body.max_tokens, model_id) {
             Some(router) => {
                 router
@@ -1106,6 +1236,16 @@ impl RouterTrait for Gateway {
         body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return match self.select_router_in_pool(scope, Some(model_id)) {
+                Ok(router) => {
+                    router
+                        .route_messages_count_tokens(headers, tenant_meta, body, model_id)
+                        .await
+                }
+                Err(resp) => resp,
+            };
+        }
         let router = if self.enable_igw {
             let snapshot = self.worker_registry.get_routing_snapshot(model_id);
             if snapshot.pool(RoutingPool::External).is_empty() {
@@ -1147,6 +1287,16 @@ impl RouterTrait for Gateway {
         body: ResponsesRequest,
         model_id: &str,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return match self.select_router_in_pool(scope, Some(model_id)) {
+                Ok(router) => {
+                    router
+                        .route_responses(headers, tenant_meta, body, model_id)
+                        .await
+                }
+                Err(resp) => resp,
+            };
+        }
         let miss = || {
             route_error::not_found(
                 "no_router",
@@ -1168,6 +1318,16 @@ impl RouterTrait for Gateway {
         body: InteractionsRequest,
         model_id: Option<&str>,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return match self.select_router_in_pool(scope, model_id) {
+                Ok(router) => {
+                    router
+                        .route_interactions(headers, tenant_meta, body, model_id)
+                        .await
+                }
+                Err(resp) => resp,
+            };
+        }
         let miss = || {
             route_error::not_found(
                 "no_router",
@@ -1188,6 +1348,16 @@ impl RouterTrait for Gateway {
         tenant_meta: &TenantRequestMeta,
         response_id: &str,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return match self.select_router_in_pool(scope, None) {
+                Ok(router) => {
+                    router
+                        .cancel_response(headers, tenant_meta, response_id)
+                        .await
+                }
+                Err(resp) => resp,
+            };
+        }
         let miss = || {
             route_error::not_found(
                 "no_router",
@@ -1209,6 +1379,16 @@ impl RouterTrait for Gateway {
         body: EmbeddingRequest,
         model_id: &str,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return match self.select_router_in_pool(scope, Some(model_id)) {
+                Ok(router) => {
+                    router
+                        .route_embeddings(headers, tenant_meta, body, model_id)
+                        .await
+                }
+                Err(resp) => resp,
+            };
+        }
         self.dispatch(Some(model_id), no_router, |router| async move {
             router
                 .route_embeddings(headers, tenant_meta, body, model_id)
@@ -1224,6 +1404,16 @@ impl RouterTrait for Gateway {
         body: ClassifyRequest,
         model_id: &str,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return match self.select_router_in_pool(scope, Some(model_id)) {
+                Ok(router) => {
+                    router
+                        .route_classify(headers, tenant_meta, body, model_id)
+                        .await
+                }
+                Err(resp) => resp,
+            };
+        }
         self.dispatch(Some(model_id), no_router, |router| async move {
             router
                 .route_classify(headers, tenant_meta, body, model_id)
@@ -1247,6 +1437,16 @@ impl RouterTrait for Gateway {
                 == Some(UNKNOWN_MODEL_ID)
         {
             return route_error::model_not_found(model_id);
+        }
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return match self.select_router_in_pool(scope, Some(model_id)) {
+                Ok(router) => {
+                    router
+                        .route_decisions(headers, tenant_meta, body, model_id)
+                        .await
+                }
+                Err(resp) => resp,
+            };
         }
         let router = if self.enable_igw {
             let snapshot = self.worker_registry.get_routing_snapshot(model_id);
@@ -1312,6 +1512,16 @@ impl RouterTrait for Gateway {
         {
             return route_error::model_not_found(model_id);
         }
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return match self.select_router_in_pool(scope, Some(model_id)) {
+                Ok(router) => {
+                    router
+                        .route_systemone(headers, tenant_meta, body, model_id)
+                        .await
+                }
+                Err(resp) => resp,
+            };
+        }
         let router = if self.enable_igw {
             let snapshot = self.worker_registry.get_routing_snapshot(model_id);
             if snapshot.is_empty() {
@@ -1350,6 +1560,16 @@ impl RouterTrait for Gateway {
         audio: AudioFile,
         model_id: &str,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return match self.select_router_in_pool(scope, Some(model_id)) {
+                Ok(router) => {
+                    router
+                        .route_audio_transcriptions(headers, tenant_meta, body, audio, model_id)
+                        .await
+                }
+                Err(resp) => resp,
+            };
+        }
         self.dispatch(Some(model_id), no_router, |router| async move {
             router
                 .route_audio_transcriptions(headers, tenant_meta, body, audio, model_id)
@@ -1365,6 +1585,16 @@ impl RouterTrait for Gateway {
         body: RerankRequest,
         model_id: &str,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
+            return match self.select_router_in_pool(scope, Some(model_id)) {
+                Ok(router) => {
+                    router
+                        .route_rerank(headers, tenant_meta, body, model_id)
+                        .await
+                }
+                Err(resp) => resp,
+            };
+        }
         let miss = || route_error::not_found("no_router", "No router available for rerank request");
         self.dispatch(Some(model_id), miss, |router| async move {
             router
@@ -1380,6 +1610,11 @@ impl RouterTrait for Gateway {
         caller: Option<&TenantRequestMeta>,
         body: &RealtimeSessionCreateRequest,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(caller) {
+            return pool_route_unsupported(format!(
+                "Realtime sessions are not supported for InferencePool {scope}"
+            ));
+        }
         let miss = || {
             route_error::not_found(
                 "no_router",
@@ -1399,6 +1634,11 @@ impl RouterTrait for Gateway {
         caller: Option<&TenantRequestMeta>,
         body: &RealtimeClientSecretCreateRequest,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(caller) {
+            return pool_route_unsupported(format!(
+                "Realtime client secrets are not supported for InferencePool {scope}"
+            ));
+        }
         let miss = || {
             route_error::not_found(
                 "no_router",
@@ -1420,6 +1660,11 @@ impl RouterTrait for Gateway {
         caller: Option<&TenantRequestMeta>,
         body: &RealtimeTranscriptionSessionCreateRequest,
     ) -> Response {
+        if let Some(scope) = scope_of_meta(caller) {
+            return pool_route_unsupported(format!(
+                "Realtime transcription sessions are not supported for InferencePool {scope}"
+            ));
+        }
         let miss = || {
             route_error::not_found(
                 "no_router",
@@ -1436,6 +1681,11 @@ impl RouterTrait for Gateway {
     }
 
     async fn route_realtime_ws(&self, req: Request<Body>, model: &str) -> Response {
+        if let Some(scope) = scope_of_extensions(req.extensions()) {
+            return pool_route_unsupported(format!(
+                "Realtime WebSocket is not supported for InferencePool {scope}"
+            ));
+        }
         let miss = || {
             route_error::not_found(
                 "no_router",
@@ -1449,6 +1699,11 @@ impl RouterTrait for Gateway {
     }
 
     async fn route_realtime_webrtc(&self, req: Request<Body>, model: &str) -> Response {
+        if let Some(scope) = scope_of_extensions(req.extensions()) {
+            return pool_route_unsupported(format!(
+                "Realtime WebRTC is not supported for InferencePool {scope}"
+            ));
+        }
         let miss = || {
             route_error::not_found(
                 "no_router",
@@ -1479,6 +1734,10 @@ impl std::fmt::Debug for Gateway {
 #[cfg(test)]
 #[path = "../../tests/unit/routers/gateway/labelled_draw.rs"]
 mod labelled_draw;
+
+#[cfg(all(test, feature = "gateway-api"))]
+#[path = "../../tests/unit/routers/gateway/inference_pool.rs"]
+mod inference_pool;
 
 #[cfg(test)]
 #[path = "../../tests/unit/routers/gateway/ready_draw.rs"]

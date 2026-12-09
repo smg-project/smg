@@ -1,6 +1,5 @@
-//! A list's table: a request of a phase that reads no affinity, which reads
-//! no table, how long one stands, a number of the index that changes hands,
-//! and a model's first block and its last.
+//! How long a list's table stands, how it tracks a number that changes hands,
+//! and how it reads a model's first and last blocks.
 
 use super::*;
 
@@ -9,22 +8,25 @@ use super::*;
 #[test]
 fn a_lists_table_stands_for_a_second() {
     let (affinity, host, _) = hosted(true);
-    // The index holds a block, another worker's of another prompt: a host
-    // hands no index that holds none, and is then asked for its tree too.
+    // The index holds a block, another worker's of another prompt. A
+    // table's read asks the host twice: for its index, and for its token
+    // tree, which a request of text reads beside an index where the host
+    // lends no string tree. A host that hands no index while it holds no
+    // block is asked for its tree too.
     let index = host.index.as_ref().expect("the index");
     store(index, 3, &hashes_of(&prompt(9_000, 1)));
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
     let asked = prompt(1_000, 4);
-    let reads = || host.asked.load(Ordering::Relaxed);
-    assert_eq!(reads(), 0);
+    let asks = || host.asked.load(Ordering::Relaxed);
+    assert_eq!(asks(), 0);
     bed.holders(&asked, NOW);
-    assert_eq!(reads(), 1);
+    assert_eq!(asks(), 2, "one read: the index and the token tree");
     for step in 1..100 {
         bed.holders(&asked, NOW + step * (SECOND / 100) - 1);
     }
-    assert_eq!(reads(), 1);
+    assert_eq!(asks(), 2, "the table stands");
     bed.holders(&asked, NOW + SECOND);
-    assert_eq!(reads(), 2);
+    assert_eq!(asks(), 4, "a second read");
     // Blocks stored behind a read are named by the next one.
     store(index, 2, &hashes_of(&asked));
     assert!(bed.holders(&asked, NOW + SECOND + 1).is_empty());
@@ -267,40 +269,26 @@ fn a_host_that_hands_no_empty_index_learns_of_a_block_with_the_next_table() {
     assert_eq!(named_at(NOW + 2 * SECOND), [(1, 0, 4)]);
 }
 
-/// Under a document where one model's profile reads affinity in the single
-/// phase and every other place reads none, each request is decided as under
-/// a document of its own. A request of a phase that reads none is named no
-/// row and reads no table. Another model's request of the reader's phase is
-/// named none behind its list's table. The reader is named its rows.
+/// A model whose profile reads affinity is named its rows. Another model's
+/// profile reads none, as its list's table records.
 #[test]
 fn a_profile_that_reads_affinity_is_named_its_rows_beside_one_that_reads_none() {
     let mut document = PolicySpec::preset("least_load").expect("the preset");
     let reader = PolicySpec::preset("cache_aware").expect("the preset");
     let mut binding = reader.bindings[0].clone();
     binding.matcher.model = MODEL.into();
-    binding.matcher.phase = vec![Phase::Single];
     document.bindings.insert(0, binding);
     document.profiles.extend(reader.profiles);
     let spec = AppliedSpec::validate(&document).expect("the document validates");
     let engine = spec.engine();
     assert!(engine.needs_for(MODEL, Phase::Single).affinity);
     assert!(!engine.needs_for("model-b", Phase::Single).affinity);
-    assert!(!engine.needs_for_phase(Phase::Decode).affinity);
     let (affinity, _, index) = hosted(true);
     let index = index.expect("the index");
     let asked = prompt(1_000, 4);
     store(&index, 2, &hashes_of(&asked));
     let bed = Bed::new(affinity, spec, 4);
-    // The phase asked is the request's own: no binding of this one reads
-    // affinity, so no table is read.
-    let decode = RequestFacts {
-        phase: Phase::Decode,
-        ..request(&asked, 7, NOW)
-    };
-    assert_eq!(bed.decide(&decode, Some(1)), None);
-    assert!(bed.pool.table.load().is_none(), "no table is read");
-    // In the reader's phase the other model's profile reads none: its
-    // list's table is what says so.
+    // The other model's list records that its profile reads no row.
     let other = RequestFacts {
         model: "model-b",
         ..request(&asked, 7, NOW)

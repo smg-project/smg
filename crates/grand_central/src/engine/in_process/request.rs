@@ -378,9 +378,10 @@ pub struct PlaceRequest<'a> {
     /// unbounded. A single request's first decision is given all of it,
     /// and each later one what its call has left: the call reads the
     /// clock once ahead of its first decision, for a request that states
-    /// a budget and for no other. Under a picker that takes turns, where
-    /// the call asks the rule of a single request that names no worker
-    /// of its list ahead of that decision ([`Self::admits`]), the clock
+    /// a budget and for no other. Where the call asks the rule of a
+    /// single request that names no worker of its list ahead of that
+    /// decision, under a picker that takes turns or a scorer that orders
+    /// by its rows ([`Self::admits`]), the clock
     /// is read ahead of those calls, and the first decision is given what
     /// they left. A later decision is given the budget less the time
     /// since that read, the time of a pick's rule call among it. The
@@ -478,7 +479,8 @@ pub struct PlaceRequest<'a> {
     pub ring: Option<&'a dyn LentRing>,
     /// The route's own rule for a worker its request may be sent to, and
     /// `None` for a route that has none. It is asked of the workers the
-    /// engine picked: under a picker that keeps no order, a request whose
+    /// engine picked: under a profile that holds no request to its rule
+    /// ahead of a decision (below), a request whose
     /// first pick it admits pays one call of it, and a pair's request one
     /// for each of its two workers. A
     /// request whose decision stores where its prompt went, in a tree or
@@ -514,12 +516,17 @@ pub struct PlaceRequest<'a> {
     /// the list its caller hands.
     ///
     /// Under a profile whose picker takes turns
-    /// ([`Picker::takes_turns`](crate::engine::Picker::takes_turns)), the
-    /// rule of a single request that names no worker is asked of every
+    /// ([`Picker::takes_turns`](crate::engine::Picker::takes_turns)), or
+    /// one of whose scorers orders a single request's rows by a figure it
+    /// takes over them
+    /// ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows)),
+    /// the rule of a single request that names no worker is asked of every
     /// worker of its list ahead of the call's first decision, on the
     /// request's wire or off it, and of its pick behind that. Where it
     /// refuses a worker and takes another, every decision of the call is
-    /// held to the workers it takes: the request's turn goes among them,
+    /// held to the workers it takes: such a scorer's figure counts no
+    /// worker the rule refuses. Under a picker that takes turns the
+    /// request's turn goes among them,
     /// and it takes no turn of the whole list. Where a request with no
     /// rule is one pick, such a request is one pick among those workers
     /// under the crate's own `round-robin`: each of them is read once,
@@ -527,7 +534,8 @@ pub struct PlaceRequest<'a> {
     /// of which publishes its state available, none of them is read
     /// where the rule takes a third of the list's workers or more.
     /// A retry, a request that
-    /// states a demand, and every such request under a host's own picker
+    /// states a demand, every such request under a host's own picker,
+    /// and every request such a scorer holds
     /// are decided whole among them. Where it takes every
     /// worker, the request takes its list's turn, and the rule is asked
     /// of the list a second time behind a first decision none of whose
@@ -538,7 +546,41 @@ pub struct PlaceRequest<'a> {
     /// rule. The time those calls take is counted in the request's
     /// budget ([`Self::budget_micros`]). A request of a model whose first
     /// binding asks a fact of the request is not held so, whatever its
-    /// picker: its rule is asked of its picks.
+    /// stages: its rule is asked of its picks.
+    ///
+    /// One request that such a scorer holds is asked its rule of no list:
+    /// a first attempt that states no demand and no budget, under a
+    /// document whose every single place is a draw of two workers, over a
+    /// list of sixteen workers or more that holds no worker of several
+    /// ranks. Its place is drawn among the workers the
+    /// rule takes, with no decision made, as the place of a request with
+    /// no rule is drawn there. The rule is asked of each worker a draw
+    /// lands on, ready or not, and of no other: of two workers where it
+    /// takes both, and a worker it refuses is drawn past. It is not asked
+    /// of the pick again. Where the draws name no place within their
+    /// bound of refused workers, as under a rule that takes few, the rule
+    /// is asked of the list and the request is held as above. The list's
+    /// next such requests are then asked their rule of the list with no
+    /// draw tried: one behind a draw that named no place, and up to
+    /// fifteen behind four in a row, until a draw names a place again. A
+    /// list of 64 workers or more waits later and for fewer requests, and
+    /// one of 4,096 or more not at all. A request that states a budget is
+    /// not drawn: its rule is asked of the list as above, and the time of
+    /// those calls is counted in its budget.
+    ///
+    /// A list keeps for a while that a rule which takes few of its
+    /// workers sent a request to it: one worker in eight or fewer of a
+    /// list of sixteen, and a smaller share of a longer list. A request
+    /// that states a rule then has the rule asked of two workers drawn at
+    /// random ahead of its draw, and of a third where the two differ.
+    /// Where the rule refuses most of them, no draw is tried and the rule
+    /// is asked of the list at once. So on a list whose requests state
+    /// two rules, the one that takes few workers pays those calls and
+    /// not a draw at each of its requests, and the other pays them ahead
+    /// of its draws. The list forgets such a rule behind a few thousand
+    /// draws that named a place with no request of its kind. The counts
+    /// and sizes named here are the engine's own tuning: they may change
+    /// with no word of a break.
     ///
     /// Where a picker that may decide a side of its pair takes turns,
     /// the rule of a pair or of an encode request that names no worker
@@ -646,6 +688,16 @@ pub struct PlaceRequest<'a> {
     /// limit refuses pays nothing for it. `None`, as a request is made:
     /// the call then writes the amount nowhere, and the host reads none.
     pub refusal_amount_kept: Option<&'a Cell<Option<LimitAmount>>>,
+    /// The cell the host lends for the amount that a rate limit under
+    /// `count-only` had no room for. Such a limit refuses nothing: the
+    /// request goes on, and the call writes the amount there, so a request
+    /// that each limit has room for pays nothing for it. Where more than
+    /// one such limit lacks, the cell holds the first amount in the order
+    /// a refusal names them ([`LimitAmount`]). The call clears no cell: a
+    /// host lends one that holds none. A load limit under `count-only`
+    /// writes nothing there. `None`, as a request is made: the call then
+    /// writes the amount nowhere.
+    pub would_refuse_kept: Option<&'a Cell<Option<LimitAmount>>>,
     /// Whether [`Self::priority`] is cut to the highest band of the
     /// request's tenant already: the engine's own word, on the copy of a
     /// request that a placing call goes on with under a document that
@@ -702,6 +754,7 @@ impl<'a> PlaceRequest<'a> {
             ticket: None,
             unjudged: false,
             refusal_amount_kept: None,
+            would_refuse_kept: None,
             band_cut: false,
             passed: false,
         }
@@ -730,6 +783,22 @@ impl<'a> PlaceRequest<'a> {
         self.refusal_amount_kept.and_then(Cell::get)
     }
 
+    /// Writes in the cell the host lends ([`Self::would_refuse_kept`]) that
+    /// a rate limit under `count-only` had no room for `amount`, by the
+    /// rule of each cell that keeps that word ([`would_refuse_into`]).
+    /// Nothing where the host lent no cell.
+    ///
+    /// The limits' teller writes it for a request that the host's own
+    /// engine charges ([`admitted::charge`](super::admitted::charge)), and
+    /// the call that asks a controller writes what that controller's
+    /// answer states.
+    #[inline]
+    pub(super) fn would_refuse(&self, amount: LimitAmount) {
+        if let Some(kept) = self.would_refuse_kept {
+            would_refuse_into(kept, amount);
+        }
+    }
+
     /// The phase the request is decided at: a pair is asked at its
     /// prefill, over its two lists or an encode request's three, and every
     /// other request is single.
@@ -747,6 +816,24 @@ impl<'a> PlaceRequest<'a> {
     pub(super) const fn asks_decode_again(&self) -> bool {
         self.decode_again && matches!(self.lists, WorkerLists::Pair(_) | WorkerLists::Encode(_))
     }
+}
+
+/// Writes in `kept` that a rate limit under `count-only` had no room for
+/// `amount`: the one rule of each cell that keeps that word. Where the
+/// cell holds an amount already, another such limit's of the same request,
+/// the first of the two stands, in the order a refusal names them
+/// ([`LimitAmount`]).
+///
+/// Two cells keep the word: the one a request lends its host's own engine
+/// ([`PlaceRequest::would_refuse_kept`]), and the one that waits with a
+/// controller's deciding thread
+/// ([`would_refuse_unfiled`](super::hold::would_refuse_unfiled)). So one
+/// spec and one request give one word in a host's own process and under
+/// a controller.
+#[inline(always)]
+pub(super) fn would_refuse_into(kept: &Cell<Option<LimitAmount>>, amount: LimitAmount) {
+    let first = kept.get().map_or(amount, |first| first.min(amount));
+    kept.set(Some(first));
 }
 
 /// The tenant `request` is of, as its facts state it: the text where its

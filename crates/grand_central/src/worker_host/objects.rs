@@ -40,12 +40,16 @@ use smg_worker::{
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
     worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
 };
+#[cfg(feature = "controller")]
+use smg_worker::{registry::worker_model_ids, UNKNOWN_MODEL_ID};
 use tracing::warn;
 
 #[cfg(feature = "in-process")]
-use super::found::left_to_object;
+use super::found::{left_to_object, lends_images};
 #[cfg(feature = "in-process")]
 use super::members::{EncodeColumns, Members, MembersRing, Stated};
+#[cfg(feature = "controller")]
+use super::object::KV_ENGINE_ID_LABEL;
 #[cfg(feature = "in-process")]
 use super::object::{runtime, wire_number};
 #[cfg(feature = "in-process")]
@@ -61,7 +65,7 @@ use super::{
         thresholds, unchecked,
     },
     remainder::RowRemainder,
-    steps::DISCOVERY,
+    DISCOVERY,
 };
 #[cfg(feature = "controller")]
 use crate::document::spec::ViewLists;
@@ -171,14 +175,21 @@ pub(crate) enum RowLent {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OldLife {
     /// It ends first, and the row's object is registered under a new id,
-    /// on a running state of its own. A controller's word of a key's next
-    /// life is laid so, and a standby's restore.
+    /// on a running state of its own. A standby's restore is laid so, and
+    /// every write that is no next life of its row's key.
     Ends,
     /// It stands until the registry's write lays the row's object in its
-    /// place, with its running state. A watcher's snapshot is laid so: its
-    /// host counts a request on its worker's address by a guard, whatever
-    /// id its controller gives the row.
+    /// place, with its running state. A key's next life is laid so, at a
+    /// leader's write and at a follower's event: the requests that still
+    /// run on the address count on, and its breaker stands. So is a
+    /// watcher's snapshot laid: its host counts a request on its worker's
+    /// address by a guard, whatever id its controller gives the row.
     HandsOn,
+    /// [`Self::HandsOn`], and the registry admits the row's object anew in
+    /// that same write: its probes are counted anew and it reads pending,
+    /// unless a drain marks it. A next life that starts pending is laid so
+    /// ([`Objects::put`]). A snapshot's lay is not.
+    HandsOnAnew,
 }
 
 /// What stands, by each of its keys.
@@ -220,9 +231,11 @@ struct Held {
     /// calls the holder.
     tables: Option<Arc<KvTables>>,
     /// The host's trees of the prompts it sent, where it handed any. A
-    /// row that leaves is told to them by its object's address, inside
-    /// this entry's lock: the trees queue the address under a lock of
-    /// their own, the last in that order, and walk no tree in this turn.
+    /// row whose object ends is told to them by that object's address,
+    /// inside this entry's lock: the trees queue the address under a lock
+    /// of their own, the last in that order, and walk no tree in this
+    /// turn. A row whose next life takes its object's place is told to
+    /// nobody, unless that life left a list.
     #[cfg(feature = "controller")]
     sent: Option<Arc<SentTrees>>,
 }
@@ -269,18 +282,91 @@ impl Held {
     /// its engine's ranks, its object's id, and that object's
     /// own entry. Its lane in the KV tables goes with it, with the blocks
     /// it wrote. A row that leaves goes through here, at its object's end
-    /// and where its next life takes its object's place.
+    /// ([`Self::end`]) and where its next life takes its object's place.
+    /// The trees are told nothing here: a next life laid in its object's
+    /// place is no removal, and they keep what the address was sent.
     fn leave(&mut self, id: WorkerId) {
+        // The rank first: it is found by the row's object.
+        self.unrank(id);
+        self.replace(id, None);
+        if let Some(tables) = &self.tables {
+            tables.forget(id);
+        }
+    }
+
+    /// [`Self::leave`] for a row whose object ends: the trees are told the
+    /// object's address first, and their next pass takes it out.
+    fn end(&mut self, id: WorkerId) {
         // The trees first: the address is the standing object's.
         #[cfg(feature = "controller")]
         if let (Some(sent), Some((_, laid))) = (&self.sent, self.objects.get(&id)) {
             sent.left(laid.object.url());
         }
-        // The rank next: it is found by the row's object.
-        self.unrank(id);
-        self.replace(id, None);
-        if let Some(tables) = &self.tables {
-            tables.forget(id);
+        self.leave(id);
+    }
+
+    /// Tell the trees the address of the row `id`'s object where `next`,
+    /// the object of that row's next life, left a list that it stands in
+    /// ([`Self::left_a_list`]), or where `stated`, the facts of the next
+    /// life's row, move another fact of the old life's row than its
+    /// models ([`moved_models_alone`]). Their next pass takes the address
+    /// out, as at an end ([`Self::end`]). A request's places are read by
+    /// such a fact: the worker's wires, who dials it, what it states for
+    /// a hard demand. So a request that took the old life can find the
+    /// next no place, and the address's entries would hide another
+    /// worker's shorter match from it. An entry that holds no tree
+    /// compares nothing.
+    #[cfg(feature = "controller")]
+    fn tell_a_list_left(&self, id: WorkerId, next: &Arc<dyn Worker>, stated: &WorkerFacts) {
+        if let (Some(sent), Some((_, laid))) = (&self.sent, self.objects.get(&id)) {
+            let old = laid.remainder.row_before(laid.object.as_ref());
+            let left = Self::left_a_list(&laid.object, &old.facts.models, next);
+            if left || !moved_models_alone(&old.facts, stated) {
+                sent.left(laid.object.url());
+            }
+        }
+    }
+
+    /// Whether `next`, the object of a key's next life, left a list that
+    /// `old`, its old life's object, stands in: its role moved, or the
+    /// registry lists it under one of the old life's models no more.
+    ///
+    /// The old life's lists are the ones its registration wrote: the
+    /// registry writes a worker's lists from its registration, and a
+    /// refresh of the worker's cards moves none
+    /// ([`RowRemainder::row_before`]). So they are read off `stated`, the
+    /// models the old life's row stated, and not off the cards its object
+    /// serves at that minute. A row that stated none stands under the
+    /// model its object names of itself: its label's, or the wildcard.
+    /// The next life is read by the rule the registry lists a worker by
+    /// ([`worker_model_ids`]): the ids of its cards, and for a worker that
+    /// lists no card the model its label states.
+    ///
+    /// The trees of sent prefixes are told such a next life as they are
+    /// told an end: its entries in a list it left would name nobody and
+    /// hide another worker's shorter match, since a tree's match answers
+    /// the tenants of its deepest node alone. A next life that stands in
+    /// every list of its old life, and states every other fact of its row
+    /// as its old life did, is told to nobody and keeps what its address
+    /// was sent.
+    ///
+    /// The wildcard's list is no model's ([`UNKNOWN_MODEL_ID`]): a worker
+    /// that lists no card and states no model stands there, and a request
+    /// that names the wildcard is decided over every worker. So an old
+    /// life that stood there left no list by stating its first model: no
+    /// entry of its address is read by a list it stands in no more.
+    #[cfg(feature = "controller")]
+    fn left_a_list(old: &Arc<dyn Worker>, stated: &[String], next: &Arc<dyn Worker>) -> bool {
+        if old.worker_type() != next.worker_type() {
+            return true;
+        }
+        let stands = worker_model_ids(next);
+        let left =
+            |model: &str| model != UNKNOWN_MODEL_ID && !stands.iter().any(|held| held == model);
+        if stated.is_empty() {
+            left(old.model_id())
+        } else {
+            stated.iter().any(|model| left(model))
         }
     }
 
@@ -315,6 +401,29 @@ impl Held {
 /// among the objects that live ([`Held::by_object`]).
 fn place_of(object: &Arc<dyn Worker>) -> usize {
     Arc::as_ptr(object).cast::<()>().addr()
+}
+
+/// Whether `next`, the facts of a key's next life, state the worker that
+/// `old`, its old life's, stated with nothing moved but its models. Any
+/// other fact of a row can be one that a request's places are read by, so
+/// each is held equal ([`WorkerFacts::alike_but_models`]): the role, the
+/// wires, who dials the worker, what it states for a hard demand, its
+/// labels. The incarnation is the life's own number, and no part of the
+/// question. Nothing is copied here: the holder's turn waits for it.
+///
+/// The labels are compared as an object holds them. A KV transfer engine
+/// id that states a value is no label of its object, which keeps it as a
+/// field of its own. It is a health loop's word behind a registration: a
+/// next life takes its own labels whole, and its engine is read again. So
+/// such an id is not compared. An id that states no value stays a label
+/// of its object, where a binding's selector can name its key: it is
+/// compared as every label is.
+#[cfg(feature = "controller")]
+fn moved_models_alone(old: &WorkerFacts, next: &WorkerFacts) -> bool {
+    old.alike_but_models(next, |old, next| {
+        let held = |(name, id): &(&String, &String)| *name != KV_ENGINE_ID_LABEL || id.is_empty();
+        old.iter().filter(held).eq(next.iter().filter(held))
+    })
 }
 
 /// A replica's worker objects: for every row of the membership store that
@@ -684,9 +793,16 @@ impl<G: Generation> Objects<G> {
     /// had taken out of that world, that its object's end has returned:
     /// the count is let go behind that end, and this read takes it with
     /// it.
+    ///
+    /// A host that places its controller's answer asks it too. Inside the
+    /// write of a key's next life the registry lists the old life's object
+    /// under the next life's entry, and a target is not placed on that one.
     #[cfg_attr(
-        not(any(test, feature = "controller")),
-        expect(dead_code, reason = "a controller's deciding thread asks it")
+        not(any(test, feature = "controller", feature = "follower")),
+        expect(
+            dead_code,
+            reason = "a controller's deciding thread and a follower's placing ask it"
+        )
     )]
     pub(crate) fn leaving(&self) -> bool {
         self.leaving.load(Acquire) != 0
@@ -731,8 +847,11 @@ impl<G: Generation> Objects<G> {
     /// did not register a found row dials that row's worker with them all
     /// the same, where it was started with the same files.
     ///
-    /// A row of any other maker keeps the worker crate's own client. An
-    /// object takes its client at its build: one that stands keeps it.
+    /// A row of any other maker takes none of them. It takes the host's
+    /// own where the host handed those too ([`Self::with_http_clients`]),
+    /// as the stock controller does, and keeps the worker crate's own
+    /// client else. An object takes its client at its build: one that
+    /// stands keeps it.
     #[cfg_attr(
         not(any(test, feature = "controller")),
         expect(dead_code, reason = "the stock controller's holder hands them")
@@ -758,15 +877,41 @@ impl<G: Generation> Objects<G> {
     /// follows a list it did not write builds this cache with none.
     ///
     /// A gRPC row and a row of the host-local wire keep the worker crate's
-    /// own client, unbuilt. Under the stock controller, a row its own
-    /// discovery made keeps the client that controller builds for such
-    /// rows. An object takes its client at its build: one that stands
-    /// keeps it. Where the cache builds no client, one warning a process
-    /// says so, and each object keeps the worker crate's own.
+    /// own client, unbuilt. A row the host's own discovery made keeps its
+    /// found client where the host handed found clients too: the stock
+    /// controller hands both where its start gave a client identity or a
+    /// CA. An object takes its client at its build: one that stands keeps
+    /// it. Where the cache builds no client, one warning a process says
+    /// so, and each object keeps the worker crate's own.
     #[must_use]
     pub fn with_http_clients(mut self, clients: Arc<WorkerHttpClientCache>) -> Self {
         self.http_clients = Some(clients);
         self
+    }
+
+    /// The host's own HTTP clients, where it handed them
+    /// ([`Self::with_http_clients`]). The stock controller's registrations
+    /// ask them too, so a registration's probe and its row's object hold
+    /// one client.
+    #[cfg(feature = "discovery")]
+    pub(crate) fn http_clients(&self) -> Option<&Arc<WorkerHttpClientCache>> {
+        self.http_clients.as_ref()
+    }
+
+    /// The host's found HTTP clients, where it handed them
+    /// ([`Self::with_found_http_clients`]), for the same asker.
+    #[cfg(feature = "discovery")]
+    pub(crate) fn found_http_clients(&self) -> Option<&Arc<WorkerHttpClientCache>> {
+        self.found_clients.as_ref()
+    }
+
+    /// The connector the host handed for its objects' engine connections
+    /// ([`Self::with_connector`]), where it handed one. A controller's
+    /// registrations ask it too, so a registration's reads of a worker and
+    /// that worker's object dial through one connector.
+    #[cfg(feature = "discovery")]
+    pub(crate) fn connector(&self) -> Option<&Arc<dyn EngineConnector>> {
+        self.connector.as_ref()
     }
 
     /// Build each object with `settings`, the host's own breaker settings:
@@ -808,10 +953,12 @@ impl<G: Generation> Objects<G> {
     }
 
     /// Hand the holder the host's trees of the prompts it sent. The holder
-    /// tells them each row that leaves, by its object's address, so a
-    /// tree names no worker that left past its next pass. A holder handed
-    /// none tells nobody, which suits a host that lends its engine no
-    /// tree.
+    /// tells them each row whose object ends, by that object's address, so
+    /// a tree names no removed worker past its next pass. A row whose next
+    /// life takes its object's place in every list it stood in is told to
+    /// nobody: the trees keep what its address was sent. One whose next
+    /// life left a list is told as an end is. A holder handed none tells
+    /// nobody, which suits a host that lends its engine no tree.
     #[cfg(feature = "controller")]
     #[must_use]
     pub(crate) fn with_sent_trees(mut self, trees: Arc<SentTrees>) -> Self {
@@ -1491,7 +1638,7 @@ impl<G: Generation> Objects<G> {
                 self.registry.release_reservation(&url);
             }
         }
-        self.held.write().leave(id);
+        self.held.write().end(id);
     }
 
     /// Lay `row`'s object: one built from the row. `old` is the put's
@@ -1656,8 +1803,8 @@ impl<G: Generation> Objects<G> {
         let host_clients = || self.http_clients.as_ref().filter(|_| dials_http(row));
         if let Some(clients) = found_clients.or_else(host_clients) {
             let http2 = clients.upstream_http2() && answers_http2(row);
-            match clients.get(&HttpPoolConfig::default(), http2) {
-                Ok(client) => worker = worker.http_client(client).http2(http2),
+            match clients.slot(&HttpPoolConfig::default(), http2) {
+                Ok(slot) => worker = worker.http_client_slot(Arc::new(slot)).http2(http2),
                 Err(reason) if found_clients.is_some() => warn!(
                     worker = ?row.id,
                     reason,
@@ -1673,9 +1820,33 @@ impl<G: Generation> Objects<G> {
     /// Put `object` in the registry as `row`'s: registered under a new id
     /// where the row's URL holds no object, else in the place of the one
     /// that stands there, under its id and with its running state. An
-    /// object another row holds under the URL is dropped first: a row takes
-    /// the place of its own object alone. Where the registry holds nothing
-    /// under the URL by then, the object is registered under a new id.
+    /// object another row holds under the URL goes by `old` ([`OldLife`]).
+    /// A key's next life takes its place too: the row's id is new, and the
+    /// object stands under the id the registry gave the address. Under
+    /// every other write it is dropped first: a row takes the place of its
+    /// own object alone. Where the registry holds nothing under the URL by
+    /// then, the object is registered under a new id.
+    ///
+    /// The object a next life is laid in the place of hands it its status
+    /// and its probe counts with the running state. So a next life that
+    /// starts pending is admitted anew in the registry's own write
+    /// ([`OldLife::HandsOnAnew`]). Under the standing object's mutation
+    /// lock its probes are counted anew and it reads pending, unless a
+    /// drain marks it, and the replacement the registry tells reads so. A
+    /// drain's mark that the row does not tell is cleared in that write
+    /// too, with no event, as at every hand-on ([`Self::put_beside`]). No
+    /// probe of the old life lands between: the two are one write, and
+    /// from it on such a probe's outcome is stale. The requests that run
+    /// on the address and its breaker stand. Whether the next life starts
+    /// pending is read off the object as it was built.
+    ///
+    /// The store's rule starts another worker's next life pending, and one
+    /// behind a drain. The same worker's next life starts in the status
+    /// that stood: where that is not pending it is laid as it was handed,
+    /// and its counts stand, as under a row changed in place. The writer
+    /// lays the status the row tells behind this put once more
+    /// ([`Self::copy_status`]), as the store's word. The store's table is
+    /// told nothing here: it holds the next life's row already.
     ///
     /// A row holds one object. Where the row's own object stands under
     /// another URL, that one is dropped first too. A cut that names an id
@@ -1699,8 +1870,12 @@ impl<G: Generation> Objects<G> {
     /// registry says it did not hand the running state on (its warning
     /// line), a lease booked between the two writes stays on the standing
     /// object's count for its life.
-    fn put(&self, row: &WorkerRow, object: Arc<dyn Worker>) {
-        self.put_beside(row, object, RowRemainder::of(row), OldLife::Ends);
+    fn put(&self, row: &WorkerRow, object: Arc<dyn Worker>, old: OldLife) {
+        // Read off the object as built: behind the registry's write it
+        // reads the status it was handed.
+        let anew = old == OldLife::HandsOn && object.status() == ObjectStatus::Pending;
+        let old = if anew { OldLife::HandsOnAnew } else { old };
+        self.put_beside(row, object, RowRemainder::of(row), old);
     }
 
     /// [`Self::put`] with what the entry keeps beside the object handed
@@ -1717,7 +1892,9 @@ impl<G: Generation> Objects<G> {
     /// A row that tells `Draining` itself is written as every other put
     /// is: the mark stands. `object` takes the standing status with the
     /// running state, so a status the row tells anew is told behind the
-    /// replacement, by the writer of the row's status.
+    /// replacement, by the writer of the row's status. A next life admitted
+    /// anew ([`OldLife::HandsOnAnew`]) reads pending in the registry's own
+    /// write, by the registration that starts a worker anew.
     fn put_beside(
         &self,
         row: &WorkerRow,
@@ -1729,17 +1906,23 @@ impl<G: Generation> Objects<G> {
         // event finds the entry.
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
         // A key's next life finds its old life's object under the URL:
-        // that one leaves first, or its entry alone where it hands its
-        // running state on.
+        // that one ends first, or its entry alone leaves where it hands
+        // its running state on. The trees are told the address where the
+        // object ends, and where the next life left a list of its old
+        // life's or moved another fact of its row than its models
+        // ([`Held::tell_a_list_left`]).
         let others = |other: &RowRevision| other.row != row.id;
         let mut handed = None;
         if let Some(other) = self.standing(&id).filter(others) {
-            if old == OldLife::HandsOn {
-                handed = self.object_of(other.row);
-                self.held.write().leave(other.row);
-            } else {
+            if old == OldLife::Ends {
                 self.end(other.row);
                 id = self.registry.reserve_id_for_url(&row.facts.key);
+            } else {
+                handed = self.object_of(other.row);
+                let mut held = self.held.write();
+                #[cfg(feature = "controller")]
+                held.tell_a_list_left(other.row, &object, &row.facts);
+                held.leave(other.row);
             }
         }
         // A row this host does not dial stands as its entry alone.
@@ -1796,13 +1979,19 @@ impl<G: Generation> Objects<G> {
         // A drain's mark the row does not tell is cleared: it is a
         // removal's, pinned to the object laid over. A row its controller
         // tells draining keeps the shared status as it stands, so no
-        // status is told of it.
+        // status is told of it. A next life admitted anew is registered as
+        // another worker: the registry counts its probes anew and lays
+        // pending under the lock of its replacement.
         let told_draining = object.status() == ObjectStatus::Draining;
-        if handed.is_some() && !told_draining {
-            let object = Arc::clone(&object);
-            self.registry.register_or_replace_clearing_drain(object);
+        let clear_drain = handed.is_some() && !told_draining;
+        let laid_over = Arc::clone(&object);
+        if old == OldLife::HandsOnAnew {
+            self.registry
+                .register_or_replace_starting_anew(laid_over, clear_drain);
+        } else if clear_drain {
+            self.registry.register_or_replace_clearing_drain(laid_over);
         } else {
-            self.registry.register_or_replace(Arc::clone(&object));
+            self.registry.register_or_replace(laid_over);
         }
         // The status the object stands in behind the registry's write: the
         // one it was built in, or the one it took from an object it was
@@ -2101,6 +2290,9 @@ impl Objects<Members> {
     /// What the holder's rows say of each of `members`, in their order:
     /// whether the worker takes images, the row's id, what the worker
     /// states for a request's hard demands, and who can dial the worker.
+    /// Whether it takes images is its row's word, but for a decode of a
+    /// runtime that a gateway's own encode stage holds to no such word:
+    /// that decode is lent as one that takes images ([`lends_images`]).
     /// Whether it takes a realtime session is asked of its object, by the
     /// worker crate's own test: no row states that fact beside its labels.
     /// `None` for a member the holder holds no row's object for, which is
@@ -2119,7 +2311,11 @@ impl Objects<Members> {
             }
             laid.map(|laid| Stated {
                 facts: FixedFacts {
-                    vision: laid.remainder.vision,
+                    vision: lends_images(
+                        *member.worker_type(),
+                        member.metadata().spec.runtime_type,
+                        laid.remainder.vision,
+                    ),
                     id: Some(laid.remainder.standing.row),
                     // What the row states (`demands_of`), but for one fact
                     // no registration's block states: whether the worker

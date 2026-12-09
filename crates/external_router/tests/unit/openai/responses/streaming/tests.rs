@@ -818,7 +818,9 @@ async fn a_turn_of_two_calls_costs_one_upstream_round_trip() {
     use smg_mcp::McpConfig;
 
     use crate::{
-        openai::context::StorageHandles, openai_bridge::FormatRegistry, test_support::http_client,
+        openai::context::StorageHandles,
+        openai_bridge::FormatRegistry,
+        test_support::{http_client, StubWorker},
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -874,9 +876,9 @@ async fn a_turn_of_two_calls_costs_one_upstream_round_trip() {
             tenant: None,
         },
     };
+    let worker = StubWorker::with_client(&format!("http://127.0.0.1:{port}"), client);
     let response = handle_streaming_with_tool_interception(
-        &client,
-        None,
+        worker,
         None,
         req,
         &orchestrator,
@@ -1182,7 +1184,9 @@ async fn a_limited_turn_stored_in(
     use smg_data_connector::{MemoryConversationItemStorage, MemoryConversationStorage};
     use smg_mcp::McpConfig;
 
-    use crate::{openai::context::StorageHandles, openai_bridge::FormatRegistry};
+    use crate::{
+        openai::context::StorageHandles, openai_bridge::FormatRegistry, test_support::StubWorker,
+    };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1451,9 +1455,9 @@ async fn a_limited_turn_stored_in(
             tenant: None,
         },
     };
+    let worker = StubWorker::with_client(&format!("http://127.0.0.1:{port}"), client);
     let response = handle_streaming_with_tool_interception(
-        &client,
-        None,
+        worker,
         None,
         req,
         &orchestrator,
@@ -2514,7 +2518,9 @@ async fn a_tool_interception_stream_ends_with_the_terminal_and_the_sentinel() {
     use smg_mcp::McpConfig;
 
     use crate::{
-        openai::context::StorageHandles, openai_bridge::FormatRegistry, test_support::http_client,
+        openai::context::StorageHandles,
+        openai_bridge::FormatRegistry,
+        test_support::{http_client, StubWorker},
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2563,9 +2569,9 @@ async fn a_tool_interception_stream_ends_with_the_terminal_and_the_sentinel() {
             tenant: None,
         },
     };
+    let worker = StubWorker::with_client(&format!("http://127.0.0.1:{port}"), client);
     let response = handle_streaming_with_tool_interception(
-        &client,
-        None,
+        worker,
         None,
         req,
         &orchestrator,
@@ -2618,7 +2624,7 @@ async fn a_streaming_mcp_request_hands_its_payload_to_the_loop_without_a_copy() 
     use crate::{
         openai::context::StorageHandles,
         openai_bridge::FormatRegistry,
-        test_support::{counting_alloc, http_client},
+        test_support::{counting_alloc, http_client, StubWorker},
     };
 
     let orchestrator = Arc::new(
@@ -2676,13 +2682,13 @@ async fn a_streaming_mcp_request_hands_its_payload_to_the_loop_without_a_copy() 
             },
         };
 
+        let worker = StubWorker::with_client(&format!("http://127.0.0.1:{port}"), client.clone());
         // The call spawns the loop and returns; on this current-thread
         // runtime the loop has not run yet, so the counters move only by
         // what the call itself allocated.
         let (calls_before, bytes_before) = (counting_alloc::calls(), counting_alloc::bytes());
         let response = handle_streaming_with_tool_interception(
-            &client,
-            None,
+            worker,
             None,
             req,
             &orchestrator,
@@ -2745,7 +2751,7 @@ async fn a_large_final_response_is_streamed_and_stored_with_the_same_items() {
     use crate::{
         openai::context::StorageHandles,
         openai_bridge::FormatRegistry,
-        test_support::{counting_alloc, http_client},
+        test_support::{counting_alloc, http_client, StubWorker},
     };
 
     let text = "x".repeat(2048);
@@ -2815,10 +2821,10 @@ async fn a_large_final_response_is_streamed_and_stored_with_the_same_items() {
         },
     };
 
+    let worker = StubWorker::with_client(&format!("http://127.0.0.1:{port}"), client);
     let allocations_before = counting_alloc::calls();
     let response = handle_streaming_with_tool_interception(
-        &client,
-        None,
+        worker,
         None,
         req,
         &orchestrator,

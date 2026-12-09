@@ -711,7 +711,6 @@ fn the_table_sweeps_at_the_shortest_interval_of_the_bindings_rules() {
     };
     let binding = |model: &str, rule: SessionRule| Binding {
         model: model.into(),
-        phases: vec![],
         plan: Plan::Single,
         profile: 0,
         decode_profile: None,
@@ -1100,7 +1099,6 @@ fn a_keyed_request_under_a_binding_without_a_sessions_rule_pins_nothing() {
         vec![least_requests_profile()],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -1210,7 +1208,6 @@ fn manual_engine(sessions: Option<SessionRule>) -> Engine {
         vec![manual_profile()],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,

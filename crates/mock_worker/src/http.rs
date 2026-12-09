@@ -90,11 +90,16 @@ fn router(state: Arc<AppState>) -> Router {
     };
     Router::new()
         .route("/health", get(health))
+        // The HTTP PD router checks each side of a pair with this route: it
+        // answers as `/health` does.
+        .route("/health_generate", get(health))
         .route("/v1/models", get(models))
         .merge(generate_routes)
         .route("/v1/loads", get(loads))
         .route("/server_info", get(server_info))
         .route("/get_server_info", get(server_info))
+        .route("/model_info", get(model_info))
+        .route("/get_model_info", get(model_info))
         .route("/flush_cache", post(flush_cache))
         .route("/start_profile", post(start_profile))
         .route("/stop_profile", post(stop_profile))
@@ -389,6 +394,14 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
         }
     }
     Json(info).into_response()
+}
+
+/// `GET /model_info` (and its older spelling `/get_model_info`): the rest of
+/// the gateway's metadata read of an HTTP engine. It names the model path, as
+/// the server info does, and that the model generates; the gateway keeps
+/// each as a label of the worker.
+async fn model_info(State(state): State<Arc<AppState>>) -> Response {
+    Json(json!({ "model_path": state.cfg.model_id, "is_generation": true })).into_response()
 }
 
 /// What a disaggregated worker reads of the rendezvous the gateway injected
@@ -2270,6 +2283,48 @@ mod tests {
         serde_json::from_str(&text_of(response).await).expect("json")
     }
 
+    /// The health generate check the HTTP PD router sends to each side of a
+    /// pair is answered as `/health` is: 200 with `OK`.
+    #[tokio::test]
+    async fn the_health_generate_check_answers_as_health_does() {
+        crate::tls::install_crypto_provider();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test's client; the process TLS crypto provider is installed first"
+        )]
+        let http = reqwest::Client::new();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the worker listener");
+        let port = listener.local_addr().expect("address").port();
+        let (stop, stopped) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the server task is joined at the end of the case"
+        )]
+        let server = tokio::spawn(serve_with_listener_until(
+            Arc::new(Config::default()),
+            listener,
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        for path in ["/health", "/health_generate"] {
+            let response = http
+                .get(format!("http://127.0.0.1:{port}{path}"))
+                .send()
+                .await
+                .expect("the worker answers");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.text().await.expect("a body"), "OK", "{path}");
+        }
+        stop.send(()).expect("the server waits on its shutdown");
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the server stops at its shutdown")
+            .expect("the server task");
+    }
+
     /// A chat body of 3 MiB, an inline image past axum's 2 MiB default,
     /// reaches the chat route and is answered where media parts count
     /// (`media_tokens_per_item` set); at the default 0 the route keeps that
@@ -2869,5 +2924,50 @@ mod tests {
             decode.get("disaggregation_bootstrap_port").is_none(),
             "{decode}"
         );
+    }
+
+    /// The gateway's metadata read asks `/model_info`, then `/get_model_info`:
+    /// both answer 200 with the model path and `is_generation: true`.
+    #[tokio::test]
+    async fn the_model_info_answers_under_both_spellings() {
+        crate::tls::install_crypto_provider();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test's client; the process TLS crypto provider is installed first"
+        )]
+        let http = reqwest::Client::new();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the worker listener");
+        let port = listener.local_addr().expect("address").port();
+        let (stop, stopped) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the server task is joined at the end of the case"
+        )]
+        let server = tokio::spawn(serve_with_listener_until(
+            Arc::new(Config::default()),
+            listener,
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        for path in ["/model_info", "/get_model_info"] {
+            let response = http
+                .get(format!("http://127.0.0.1:{port}{path}"))
+                .send()
+                .await
+                .expect("the worker answers");
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = response.text().await.expect("a body");
+            let info: Value = serde_json::from_str(&body).expect("a JSON body");
+            assert_eq!(info["model_path"], Config::default().model_id, "{path}");
+            assert_eq!(info["is_generation"], true, "{path}");
+        }
+        stop.send(()).expect("the server waits on its shutdown");
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the server stops at its shutdown")
+            .expect("the server task");
     }
 }

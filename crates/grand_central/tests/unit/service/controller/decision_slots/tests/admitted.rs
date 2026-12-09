@@ -25,12 +25,13 @@ pub(crate) fn admitting(load_limit: &str, bindings: &str) -> AppliedSpec {
               "view": {{ "max_report_age_ms": 60000 }},
               "profiles": {{ "p": {{ "pick": "random" }} }},
               "admissions": {{ "batch": {{
-                "enabled": true,
-                "priority": {{ "min": 0, "max": 0 }},
                 "load_limits": [{load_limit}],
-                "queue_timeout_ms": 60000,
-                "queue_size": 8,
-                "retry_after_s": {{ "min": 1, "max": 2 }}
+                "scheduler": {{
+                  "retry_after_s": {{ "min": 1, "max": 2 }},
+                  "queues": [{{
+                    "priority": {{ "min": 0, "max": 0 }}, "size": 8, "timeout_ms": 60000
+                  }}]
+                }}
               }} }},
               "bindings": [{bindings}]
             }}"#
@@ -83,7 +84,8 @@ fn counted(bed: &Bed) -> u32 {
 /// `would-hold` too.
 #[tokio::test]
 async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
-    let load_limit = r#"{ "used": { "load.running": 1, "sent.requests": 1 }, "capacity": 4 }"#;
+    let load_limit =
+        r#"{ "used": { "load.running": 1, "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
     let spec = admitting(load_limit, r#"{ "profile": "p", "admission": "batch" }"#);
     let mut bed = bed(Some(spec), true, (2, 8), []);
     let (stop, stopped) = watch::channel(false);
@@ -125,9 +127,10 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
 /// the pair passes and is placed.
 #[tokio::test]
 async fn a_pair_of_a_held_band_is_judged_at_a_controllers_decider() {
-    let load_limit = r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 }"#;
-    let bindings = r#"{ "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-                        "profiles": { "prefill": "p", "decode": "p" }, "admission": "batch" },
+    let load_limit =
+        r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
+    let bindings = r#"{ "plan": "pd-pair",
+                        "profile": { "prefill": "p", "decode": "p" }, "admission": "batch" },
                       { "profile": "p" }"#;
     let mut bed = bed(Some(admitting(load_limit, bindings)), true, (2, 8), []);
     let answer = bed.ask(phased(frame(1, 101), proto::Phase::Prefill)).await;
@@ -146,12 +149,11 @@ fn limiting_pairs() -> AppliedSpec {
           "view": { "max_report_age_ms": 60000 },
           "profiles": { "p": { "pick": "random" } },
           "admissions": { "batch": {
-            "enabled": true,
             "rate_limits": [{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]
           } },
           "bindings": [
-            { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-              "profiles": { "prefill": "p", "decode": "p" }, "admission": "batch" },
+            { "plan": "pd-pair",
+              "profile": { "prefill": "p", "decode": "p" }, "admission": "batch" },
             { "profile": "p" }
           ]
         }"#;

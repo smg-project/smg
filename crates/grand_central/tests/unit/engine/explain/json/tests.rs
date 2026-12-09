@@ -353,8 +353,10 @@ fn closed(
 /// leaves out, held for a pick that holds every option. At the record
 /// those are the two ids of the request, which the record does not hold,
 /// and six fields that no kept record holds and the control call leaves
-/// unset. Below it they are a decision's leases, five fields of a trace and
-/// two of a top row, which no trace holds. A decision's outcome stands
+/// unset. Below it they are a decision's leases and the amount that a rate
+/// limit under `count-only` lacked, which a controller's answer states and
+/// no record keeps, five fields of a trace and two of a top row, which no
+/// trace holds. A decision's outcome stands
 /// under the contract's word for it, and so does each reason, each amount
 /// and each lifted veto.
 #[cfg(feature = "controller")]
@@ -397,7 +399,8 @@ fn every_name_is_the_contracts_but_two_closed_lists() {
         assert_eq!(names, wanted, "a decision's outcome and its trace");
         let mut wire = wire_names(&proto::Decision::default());
         wire.sort_unstable();
-        assert_eq!(wire, ["leases", "outcome", "trace"], "a decision");
+        let contract = ["leases", "outcome", "trace", "would_refuse"];
+        assert_eq!(wire, contract, "a decision");
         let trace = &decision["trace"];
         match outcome {
             Outcome::Pick(pick) => {

@@ -43,5 +43,5 @@ profiles:
 bindings:
   - match: { model: "*" }
     plan: epd
-    profiles: { encode: encode, prefill: prefill, decode: decode }
+    profile: { encode: encode, prefill: prefill, decode: decode }
 ```

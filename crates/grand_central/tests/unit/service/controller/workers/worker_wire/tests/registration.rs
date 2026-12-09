@@ -14,6 +14,8 @@ fn a_bare_registration_is_one_checked_rank_under_the_stores_defaults() {
             role: Role::Single,
             wire_modes: WireModes::GRPC,
             dp_size: 1,
+            // No word on images and no label of them: a new row takes them.
+            vision: true,
             ..WorkerFacts::default()
         }
     );
@@ -116,6 +118,8 @@ fn a_registration_states_its_row_field_by_field() {
                 kv_usage_permille: Overload::default().kv_usage_permille,
                 waiting_requests: Some(40),
             },
+            // No word on images and no label of them: a new row takes them.
+            vision: true,
             ..WorkerFacts::default()
         }
     );
@@ -269,27 +273,46 @@ fn a_block_of_demand_facts_is_the_rows_whole_and_one_left_out_keeps_the_rows() {
 }
 
 /// Whether a worker takes images is its registration's where it states
-/// it. A registration that states none keeps the row's, and a new row
-/// takes no images.
+/// it. A registration that states none keeps the row's. A new row that
+/// states none is read as a found worker's row is, by the registration's
+/// own `supports_vision` label: it takes images unless that label says
+/// `false`.
 #[test]
 fn a_registration_states_whether_its_worker_takes_images_and_one_that_states_none_keeps_the_rows() {
     let with = |vision: bool| proto::WorkerSpec {
         vision: Some(vision),
         ..spec()
     };
+    let labelled = |says: &str, vision: Option<bool>| proto::WorkerSpec {
+        vision,
+        labels: [("supports_vision".to_owned(), says.to_owned())].into(),
+        ..spec()
+    };
     let stated = |stated: &proto::WorkerSpec, standing: Option<&WorkerFacts>| {
         facts(stated, standing).map(|made| made.vision)
     };
-    assert_eq!(stated(&spec(), None), Ok(false));
+    // A new row that states none: images under no label and under a label
+    // that says anything but `false`.
+    assert_eq!(stated(&spec(), None), Ok(true));
+    assert_eq!(stated(&labelled("true", None), None), Ok(true));
+    assert_eq!(stated(&labelled("no", None), None), Ok(true));
+    assert_eq!(stated(&labelled("false", None), None), Ok(false));
+    // A new row that states the bit: the bit, whatever its label says.
     assert_eq!(stated(&with(true), None), Ok(true));
     assert_eq!(stated(&with(false), None), Ok(false));
+    assert_eq!(stated(&labelled("false", Some(true)), None), Ok(true));
+    assert_eq!(stated(&labelled("true", Some(false)), None), Ok(false));
 
     // Over a standing row: a registration that states none keeps the
-    // row's, and one that states it is the row's, either way.
+    // row's, whatever its labels say, and one that states it is the row's,
+    // either way.
     let seeing = facts(&with(true), None).expect("a registration");
     assert_eq!(stated(&spec(), Some(&seeing)), Ok(true));
+    assert_eq!(stated(&labelled("false", None), Some(&seeing)), Ok(true));
     assert_eq!(stated(&with(false), Some(&seeing)), Ok(false));
-    let blind = facts(&spec(), None).expect("a registration");
+    let blind = facts(&with(false), None).expect("a registration");
+    assert_eq!(stated(&spec(), Some(&blind)), Ok(false));
+    assert_eq!(stated(&labelled("true", None), Some(&blind)), Ok(false));
     assert_eq!(stated(&with(true), Some(&blind)), Ok(true));
 }
 
@@ -416,6 +439,151 @@ fn a_block_of_an_encode_offer_is_the_rows_whole_and_one_left_out_keeps_the_rows(
     let Refused { path, why } = stated(&with(unknown), None).expect_err("the form is refused");
     assert_eq!(path, "spec.encode.handoff");
     assert!(!why.is_empty());
+}
+
+/// A new row whose registration states no block of an encode offer takes
+/// its end as a found worker's row does: an encoder's and a prefill's, by
+/// the form of the registration's runtime, and under a push by the role
+/// its three EC labels state on their connector. A registration carries no
+/// capability of a prepared input, so under that form it states the form
+/// and no contract. A block that is present is still the row's, whole: an
+/// empty one states no end, whatever the runtime and the labels say. A
+/// registration that states none over a standing row keeps the row's end.
+#[test]
+fn a_new_row_that_states_no_encode_block_takes_its_end_as_a_found_worker_does() {
+    let silent = |role: proto::Role, runtime: &str, labels: &[(&str, &str)]| proto::WorkerSpec {
+        role: role as i32,
+        runtime: runtime.to_owned(),
+        labels: labels
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        ..spec()
+    };
+    let stated = |stated: &proto::WorkerSpec, standing: Option<&WorkerFacts>| {
+        facts(stated, standing).map(|made| made.encode)
+    };
+    let form = |handoff: EncodeHandoff| EncodeOffer {
+        handoff,
+        ..EncodeOffer::default()
+    };
+    let (encoder, prefill) = (proto::Role::Encode, proto::Role::Prefill);
+
+    // A rendezvous runtime states the end by its name alone.
+    for role in [encoder, prefill] {
+        assert_eq!(
+            stated(&silent(role, "tokenspeed", &[]), None),
+            Ok(form(EncodeHandoff::Rendezvous)),
+            "{role:?}"
+        );
+    }
+    // A worker of another role has no end, and neither has an encoder of a
+    // runtime with no form, of a name the worker crate does not know, or of
+    // no runtime.
+    for role in [proto::Role::Decode, proto::Role::Single] {
+        assert_eq!(
+            stated(&silent(role, "tokenspeed", &[]), None),
+            Ok(EncodeOffer::default()),
+            "{role:?}"
+        );
+    }
+    for runtime in ["trtllm", "one", ""] {
+        assert_eq!(
+            stated(&silent(encoder, runtime, &[]), None),
+            Ok(EncodeOffer::default()),
+            "{runtime:?}"
+        );
+    }
+
+    // Under a push the three EC labels state the role and its connector,
+    // and a registration that leaves one out states the form and no role.
+    let ec = |role: &'static str| {
+        [
+            ("supports_ec_transfer", "true"),
+            ("ec_role", role),
+            ("ec_connector", "connector-a"),
+        ]
+    };
+    let pushing = |producer: bool, consumer: bool| EncodeOffer {
+        handoff: EncodeHandoff::Push,
+        producer,
+        consumer,
+        connector: Some("connector-a".to_owned()),
+        ..EncodeOffer::default()
+    };
+    assert_eq!(
+        stated(&silent(encoder, "vllm", &ec("ec_producer")), None),
+        Ok(pushing(true, false))
+    );
+    assert_eq!(
+        stated(&silent(prefill, "vllm", &ec("ec_consumer")), None),
+        Ok(pushing(false, true))
+    );
+    assert_eq!(
+        stated(&silent(prefill, "vllm", &ec("ec_both")), None),
+        Ok(pushing(true, true))
+    );
+    assert_eq!(
+        stated(&silent(encoder, "vllm", &ec("ec_producer")[1..]), None),
+        Ok(pushing(false, false))
+    );
+    assert_eq!(
+        stated(&silent(encoder, "vllm", &[]), None),
+        Ok(form(EncodeHandoff::Push))
+    );
+    // The end takes an item's references where the registration's demand
+    // facts say that the worker processes them, under a push alone.
+    let referring = |runtime: &str| proto::WorkerSpec {
+        demand_facts: Some(proto::DemandFacts {
+            references: true,
+            ..Default::default()
+        }),
+        ..silent(encoder, runtime, &[])
+    };
+    assert_eq!(
+        stated(&referring("vllm"), None),
+        Ok(EncodeOffer {
+            references: true,
+            ..form(EncodeHandoff::Push)
+        })
+    );
+    assert_eq!(
+        stated(&referring("tokenspeed"), None),
+        Ok(form(EncodeHandoff::Rendezvous))
+    );
+    // Under a prepared input the registration states the form and no
+    // contract: the contract is a block's to state.
+    assert_eq!(
+        stated(&silent(encoder, "sglang", &[]), None),
+        Ok(form(EncodeHandoff::PreparedInput))
+    );
+
+    // A block that is present is the row's, whole: an empty one states no
+    // end under a runtime and labels that would state one.
+    let emptied = |spec: proto::WorkerSpec| proto::WorkerSpec {
+        encode: Some(proto::EncodeOffer::default()),
+        ..spec
+    };
+    assert_eq!(
+        stated(&emptied(silent(prefill, "tokenspeed", &[])), None),
+        Ok(EncodeOffer::default())
+    );
+    assert_eq!(
+        stated(&emptied(silent(encoder, "vllm", &ec("ec_producer"))), None),
+        Ok(EncodeOffer::default())
+    );
+    // Over a standing row a registration that states none keeps the row's
+    // end: the one it stated, and none where it stated an empty block.
+    let stood = facts(&emptied(silent(prefill, "tokenspeed", &[])), None).expect("a registration");
+    assert_eq!(
+        stated(&silent(prefill, "tokenspeed", &[]), Some(&stood)),
+        Ok(EncodeOffer::default())
+    );
+    let met = facts(&silent(prefill, "tokenspeed", &[]), None).expect("a registration");
+    assert_eq!(
+        stated(&silent(prefill, "vllm", &ec("ec_consumer")), Some(&met)),
+        Ok(form(EncodeHandoff::Rendezvous))
+    );
 }
 
 /// The descriptor's five numbers of an encode offer left the contract: the

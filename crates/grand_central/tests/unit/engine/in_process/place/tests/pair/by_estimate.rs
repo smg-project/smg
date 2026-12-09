@@ -8,11 +8,14 @@ use std::cell::Cell;
 use kv_index::ChainIndex;
 
 use super::{
-    super::request_match::{Hands, StoresAtItsSecondRead},
+    super::{
+        request_match::{Hands, StoresAtItsSecondRead},
+        target::TARGET,
+    },
     *,
 };
 use crate::{
-    document::spec::{Bounds, Override},
+    document::spec::{Bounds, Override, ProfileNames},
     engine::in_process::document::SingleFirst,
 };
 
@@ -44,7 +47,7 @@ fn cold_prompts_document(generation: u64, estimates: bool) -> PolicySpec {
             min: Some(512),
             max: None,
         });
-        cold.matcher.labels = vec!["tier=gold".to_owned()];
+        cold.labels = vec!["tier=gold".to_owned()];
         document.bindings.insert(0, cold);
     }
     document
@@ -156,6 +159,69 @@ fn a_pairs_decode_decided_again_states_the_estimate_its_first_call_took() {
         assert_eq!(placement.decode_again(&request), Ok(()), "{decode}");
         assert_eq!(lists.places(&placement), (0, decode));
         loaded.decrement_load();
+    }
+}
+
+/// A pair that carries its binding's number takes no estimate at either of
+/// its calls: each is matched by the pair's whole prompt. Both bindings
+/// name one routing key with a target source, and the one prefill holds
+/// the prompt whole. A pair with no number is estimated at nothing and is
+/// the stock binding's at both calls. The same pair with a number is the
+/// first binding's, which its whole prompt finds. Its decode decided again
+/// states the count zero, so its decision finds the first binding too: it
+/// takes the decode that carries the label, which holds a request. An
+/// estimate taken at either call would name the stock binding, and the
+/// other decode.
+///
+/// First the hash ring picks the prefills, and the prefill's side reads the
+/// number. Then a rotation picks them and no side reads it: the pair names
+/// no worker, so a number past every worker sheds nothing. It takes no
+/// estimate all the same: the binding that decides it is the one whose key
+/// its header was read under.
+#[test]
+fn a_pair_that_carries_its_number_takes_no_estimate_at_either_call() {
+    let key =
+        format!(r#"{{"sources":[{{"header":"x-talk"}},{{"header":"{TARGET}","target":true}}]}}"#);
+    for (prefills, number) in [("consistent_hashing", "0"), ("round_robin", "7")] {
+        let mut document = PolicySpec::pair_presets(prefills, "least_load").expect("presets");
+        document.generation = 1;
+        document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        document.view.labels = vec!["tier=gold".to_owned()];
+        // The ring brings the binding its key. A rotation brings none.
+        if document.bindings[0].routing_key.is_none() {
+            document.bindings[0].routing_key = serde_json::from_str(&key).ok();
+        }
+        let mut cold = document.bindings[0].clone();
+        cold.matcher.uncached_tokens = Some(Bounds {
+            min: Some(512),
+            max: None,
+        });
+        cold.labels = vec!["tier=gold".to_owned()];
+        document.bindings.insert(0, cold);
+        let catalog = StageRegistry::builtin()
+            .asking_by_placing_calls()
+            .holding_labels();
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+        let (engine, index) = over_an_index(spec.expect("the document validates"));
+        assert!(engine.spec().names_target(), "{prefills}");
+        let lists = named::carrying([&[true], &[true, false]]);
+        let classes = lists.every();
+        let (prefill, loaded) = (lists.prefills[0].as_ref(), &lists.decodes[0]);
+        let held: Vec<u32> = (10_000..11_600).collect();
+        prompt_entry::stores(engine, &index, prefill, &held);
+        let numbered = [(TARGET, number)];
+        let carried: [(&dyn HeaderRead, usize); 2] = [(&(), 1), (&numbered, 0)];
+        for (headers, decode) in carried {
+            let mut request = asked(&lists, &classes, &held, true);
+            request.headers = headers;
+            let mut placement = engine.place(&request).expect("a placement");
+            placement.sent(Side::Prefill);
+            loaded.increment_load();
+            let shape = (prefills, decode);
+            assert_eq!(placement.decode_again(&request), Ok(()), "{shape:?}");
+            assert_eq!(lists.places(&placement), (0, decode), "{shape:?}");
+            loaded.decrement_load();
+        }
     }
 }
 
@@ -304,8 +370,10 @@ fn a_pairs_decode_label_is_that_of_the_binding_its_one_estimate_chose() {
         min: Some(512),
         max: None,
     });
-    cold.profiles
-        .insert("decode".to_owned(), "decode-cold".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut cold.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("decode".to_owned(), "decode-cold".to_owned());
     document.bindings.insert(0, cold);
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);

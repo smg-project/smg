@@ -78,6 +78,7 @@ fn a_match_on_an_event_names_todays_cases_and_keeps_an_arm_for_the_rest() {
         ReleaseReason::CommitFailed => "commit-failed",
         ReleaseReason::Expired => "expired",
         ReleaseReason::WorkerRemoved => "worker-removed",
+        ReleaseReason::Preempted => "preempted",
         _ => ANOTHER,
     };
     assert_eq!(reason(ReleaseReason::Expired), "expired");
@@ -575,11 +576,11 @@ mod a_plugins_row {
     fn an_interface_version_is_made_by_its_call_and_read_by_a_pattern_that_ends_open() {
         use smg_grand_central::plugins::wasm::Abi;
 
-        const PINNED: Abi = Abi::of(1, 2);
+        const PINNED: Abi = Abi::of(1, 3);
 
         let Abi { major, minor, .. } = PINNED;
-        assert_eq!((major, minor), (1, 2));
-        assert_eq!(PINNED, Abi::V1_2);
+        assert_eq!((major, minor), (1, 3));
+        assert_eq!(PINNED, Abi::V1_3);
     }
 
     /// The TLS of a dial to a gRPC plugin is made by its call, which takes

@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::document::spec::{
-    BoundedLoadParams, BucketParams, ConsistentHashParams, ScoreStage, ShadowSpec,
+    BoundedLoadParams, BucketParams, ConsistentHashParams, ProfileNames, ScoreStage, ShadowSpec,
 };
 
 /// A document of two pair bindings: the pair of [`MODEL`] under the preset
@@ -18,10 +18,13 @@ pub(super) fn beside(mine: &str, other: &str) -> PolicySpec {
     let pair = |preset| PolicySpec::pair_presets(preset, preset).expect("the pair presets");
     let (mut document, second) = (pair(mine), pair(other));
     let mut binding = second.bindings[0].clone();
+    let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+        panic!("expected profiles by side");
+    };
     for (side, profile) in second.profiles {
         let name = format!("z-{side}");
         document.profiles.insert(name.clone(), profile);
-        binding.profiles.insert(side, name);
+        sides.insert(side, name);
     }
     binding.matcher.model = "model-b".into();
     document.bindings[0].matcher.model = MODEL.into();

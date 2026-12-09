@@ -85,8 +85,8 @@ fn a_pairs_sides_read_the_reports_of_the_snapshot_their_request_is_given() {
         "side": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" }
       },
       "bindings": [
-        { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-          "profiles": { "prefill": "side", "decode": "side" } }
+        { "plan": "pd-pair",
+          "profile": { "prefill": "side", "decode": "side" } }
       ]
     }"#;
     let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
@@ -641,8 +641,8 @@ fn a_pair_and_its_decode_call_pair_by_the_classes_of_the_documents_pairing() {
               {plans}
               "profiles": {{ "side": {{ "pick": "random" }} }},
               "bindings": [
-                {{ "match": {{ "phase": ["prefill", "decode"] }}, "plan": "pd-pair",
-                  "profiles": {{ "prefill": "side", "decode": "side" }} }}
+                {{ "plan": "pd-pair",
+                  "profile": {{ "prefill": "side", "decode": "side" }} }}
               ]
             }}"#
         );
@@ -1036,8 +1036,8 @@ fn crediting_pair_plan() -> AppliedSpec {
             "decodes": { "pick": "random" }
           },
           "bindings": [
-            { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-              "profiles": { "prefill": "prefills", "decode": "decodes" } },
+            { "plan": "pd-pair",
+              "profile": { "prefill": "prefills", "decode": "decodes" } },
             { "profile": "prefills" }
           ]
         }"#;

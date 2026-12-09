@@ -65,6 +65,7 @@ These are its fields:
 | `signals` | Extra named values of a worker's load report, for stages to read. | Empty |
 | `plugins` | The plugins the profiles name: stages that run as a WebAssembly component or a gRPC service, each loaded by the program that runs the spec. | Empty |
 | `admissions` | Named blocks that a binding can point to: each queues low-priority requests while workers are busy, limits request rates, or both. | Empty |
+| `tenants` | The ids that bindings and canaries can name, with an optional highest priority band for each. | Empty |
 
 [The policy spec's page](policy-spec.md) has each field's rules.
 
@@ -110,19 +111,18 @@ The controller refuses a spec that writes one, and so does a gateway that reads 
 ## Bindings
 
 A binding's `match` block has the fields below.
-All but `match.labels` match a request, and a request must meet every one that the binding writes:
+A request must meet every field in the block.
 
 | Field | What it matches | Default |
 |---|---|---|
 | `match.model` | An exact id, `prefix*`, `*suffix` or `*`. | `*` |
-| `match.phase` | The kind of worker the decision is for: a list of `single`, `prefill`, `decode` and `encode`. | Every phase |
 | `match.prompt_tokens` | A prompt size from `min` to `max`; write one bound or both. | Every size |
-| `match.uncached_tokens` | An estimate of the request's uncached tokens from `min` to `max`; write one bound or both. A controller takes it on a `single` binding alone: [its rules](policy-spec.md#the-estimated-uncached-tokens). | Every request |
+| `match.uncached_tokens` | An estimate of the request's uncached tokens from `min` to `max`; write one bound or both. A controller takes it on a `single` binding whose `override` is `locked`: [its rules](policy-spec.md#the-estimated-uncached-tokens). | Every request |
 | `match.header` | A header's `name`, and the `values` that match. | Every request |
 | `match.tenant` | One tenant id: the gateway's name for a caller, as [By tenant and priority](#by-tenant-and-priority) lists. | Every request |
 | `match.priority` | A priority band from `min` to `max`: the request's class as a number, as [By tenant and priority](#by-tenant-and-priority) says. | Every band |
 
-`match.labels` matches no request: it limits the workers, as [By worker labels](#by-worker-labels) says.
+A single request passes over a binding of `pd-pair` or `epd`.
 A spec with one profile and no bindings sends every request that one worker answers alone to that profile, whatever its model.
 A spec with more than one profile and no bindings is refused.
 A binding's *plan* says how many workers one decision picks: [`single`, the default, `pd-pair` or `epd`](how-a-decision-works.md#4-the-plan-says-how-many-workers-to-pick).
@@ -174,7 +174,7 @@ The gateway names each caller's tenant in one of four forms:
 | `ip:<address>` | A caller known by its address alone. |
 | `anonymous` | A caller the gateway knows nothing of. |
 
-Write `match.tenant` in one of these forms.
+Write `match.tenant` in one of these forms and list the id under `tenants`.
 A gateway refuses any other, and a `header:` form while it does not trust the tenant header.
 
 A request's priority band comes from the class that its `x-smg-priority` header names.
@@ -198,7 +198,7 @@ A request with no tenant matches no `match.tenant`, and a request with no band i
 
 ### By worker labels
 
-`match.labels` does not choose requests: it limits the binding's requests to the workers that carry every label.
+List `labels` on the binding to hold its requests to workers that carry every label.
 A worker's *labels* are the `key=value` pairs that it registers with: at a gateway, the body of a `POST /workers` call carries them, as in `"labels": {"tier": "gold"}`.
 At a controller, a `RegisterWorker` call or discovery registers a worker with its labels.
 List each label under `view.labels` too, as `key` or `key=value`.

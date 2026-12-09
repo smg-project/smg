@@ -94,8 +94,14 @@ impl Replica {
     /// A replica that does not lead yet, its engine healthy and its
     /// prober's task started.
     fn new() -> Result<Self, ElectError> {
+        Self::over(ScriptedAnswers::answering_health(Ok(says(true))))
+    }
+
+    /// A replica that does not lead yet over `engine`, its prober's task
+    /// started.
+    fn over(engine: ScriptedAnswers) -> Result<Self, ElectError> {
         let store = Arc::new(MemoryStore::new());
-        let engine = Arc::new(ScriptedAnswers::answering_health(Ok(says(true))));
+        let engine = Arc::new(engine);
         let connector = Arc::new(
             ScriptedConnector::default().with_engine(RuntimeType::default(), Arc::clone(&engine)),
         );
@@ -662,6 +668,78 @@ async fn a_first_take_that_heard_no_leader_probes_a_ready_row_one_interval_out()
     );
     time::sleep(Duration::from_secs(2)).await;
     assert_eq!(replica.status(row), Some(WorkerStatus::NotReady));
+    assert!(replica.stopped().await, "the task ends at the stop");
+}
+
+/// The label a row states its engine's KV transfer id under.
+const ENGINE_ID: &str = "kv_engine_id";
+
+/// [`facts`] of a KV worker: a prefill worker on gRPC that names a KV
+/// connector, the kind whose engine id a health loop reads. Its row states
+/// `engine_id`, as a probe's read wrote it.
+fn kv_worker(key: &str, engine_id: &str) -> WorkerFacts {
+    let mut facts = facts(key, 1);
+    facts.role = Role::Prefill;
+    let labels = [("kv_connector", "Custom"), (ENGINE_ID, engine_id)];
+    let owned = |(name, value): (&str, &str)| (name.to_owned(), value.to_owned());
+    facts.labels = labels.into_iter().map(owned).collect();
+    facts
+}
+
+/// A replica that takes the lead reads again the engine id a KV worker's
+/// row states. The worker's engine came back as another process, and its
+/// last leader had not read the new id yet: the mark of that read is on no
+/// wire. As a standby this replica laid the object from its row and read
+/// no engine, so it holds the earlier id. Its first probe that passes
+/// under its own term reads the engine, and the row is written again with
+/// the id the engine reports: the object that write laid is built with it.
+///
+/// A row that misses one of a KV worker's three tests is owed no read by
+/// the take: a single worker, one off gRPC, and one that names no KV
+/// connector. No loop reads the engine id of any of the three.
+#[tokio::test(start_paused = true)]
+async fn a_take_reads_again_the_engine_id_a_kv_workers_row_states() {
+    let leader = Replica::new().expect("a leader");
+    let engine = ScriptedAnswers::reporting(Ok(&[(ENGINE_ID, "engine-2")]));
+    engine.set_health(Ok(says(true)));
+    let mut replica = Replica::over(engine).expect("a replica");
+    let row = leader.register(kv_worker(A, "engine-1"));
+    let mut single = kv_worker(B, "engine-1");
+    single.role = Role::Single;
+    // A row off gRPC states no probes: no case here dials over HTTP.
+    let mut off_grpc = kv_worker("http://d:9000", "engine-1");
+    off_grpc.wire_modes = WireModes::HTTP;
+    off_grpc.health.probes = false;
+    let mut names_none = kv_worker(C, "engine-1");
+    names_none.labels.remove("kv_connector");
+    let owed_none = [single, off_grpc, names_none].map(|facts| leader.register(facts));
+    let start = clock();
+    assert!(replica.restored_from(&leader, |_| start));
+    // The id the row's object was built with: what the row states.
+    let built_with = |replica: &Replica| {
+        let (_, worker) = replica.object(row)?;
+        worker.metadata().spec.kv_engine_id.clone()
+    };
+    assert_eq!(built_with(&replica).as_deref(), Some("engine-1"));
+
+    replica.lead().expect("a term");
+    time::sleep(INTERVAL + INTERVAL / 2).await;
+    assert_eq!(
+        built_with(&replica).as_deref(),
+        Some("engine-2"),
+        "the new leader read the engine again"
+    );
+    assert_eq!(replica.status(row), Some(WorkerStatus::Ready));
+    for other in owed_none {
+        let confirmed = replica
+            .object(other)
+            .map(|(_, worker)| worker.kv_engine_id_confirmed());
+        assert_eq!(
+            confirmed,
+            Some(true),
+            "a row that misses a test is owed no read"
+        );
+    }
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 

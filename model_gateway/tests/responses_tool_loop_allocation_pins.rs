@@ -101,7 +101,7 @@ async fn loop_of(tool_results: usize, images: bool) -> (u64, usize) {
         .max_payload_size(64 * 1024 * 1024)
         .build_unchecked();
     config.health_check.disable_health_check = true;
-    config.tool_call_parser = Some("qwen".to_string());
+    config.tool_call_parser = Some("qwen3".to_string());
     let tokenizers = Arc::new(TokenizerRegistry::new());
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(
         ScriptedTokenizer::from_chunks(vec![TOOL_CALL.to_string()])

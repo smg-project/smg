@@ -159,9 +159,10 @@ pub async fn list_models(
     query: Option<&str>,
     request_id: String,
 ) -> Response {
+    let client = context.current_client();
     list_models_with(
         &context.worker_registry,
-        &context.client,
+        &client,
         &context.gateway_auth,
         headers,
         query,

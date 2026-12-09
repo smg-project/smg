@@ -154,7 +154,12 @@ async fn test_state_synchronization() {
             tracing::error!("Mesh server failed: {}", e);
         }
     });
-    for (handler, name) in [(&handler_a, "A"), (&handler_b, "B"), (&handler_c, "C")] {
+    for (handler, name) in [
+        (&handler_a, "A"),
+        (&handler_b, "B"),
+        (&handler_c, "C"),
+        (&handler_d, "D"),
+    ] {
         wait_for(
             || handler.state.read().len() == 5,
             budget,
@@ -164,7 +169,8 @@ async fn test_state_synchronization() {
     }
     member_e.shutdown_background();
 
-    // 4. Gracefully shutdown D
+    // 4. Gracefully shutdown D (D already knows A, B, C, and E so its LEAVING
+    //    broadcast reaches every remaining member before shutdown).
     handler_d.graceful_shutdown().await.unwrap();
 
     // 5. D=Leaving and E not Alive on every remaining node
@@ -186,6 +192,9 @@ async fn test_state_synchronization() {
         .await;
     }
 
+    handler_a.shutdown();
+    handler_b.shutdown();
+    handler_c.shutdown();
     log::info!("All nodes converged to expected state");
 }
 

@@ -249,9 +249,12 @@ pub use self::document as spec;
 ///   the workers the count-first picker passed over;
 /// - the first value of the seed's stream: the seed a pair plan hands its
 ///   decode side, whose stages derive their streams from it as above;
-/// - the seed under the two naming masks: where a decision's rows are named
-///   and a list is cut at the profile's sample, the holders' draw and the
-///   warming rows' draw;
+/// - the seed under the three naming masks: where a decision's rows are
+///   named and a list is cut at the profile's sample, the holders' draw and
+///   the warming rows' draw. And where the pass refuses every holder of a
+///   full cap, the draw of the naming's second read: of the stream itself,
+///   and of the stream of the seed under each holder's number or row, one
+///   value each, for the order one depth's holders are asked in;
 /// - the seed under the canary's mask: whether a binding's canary decides
 ///   a request that carries no session key;
 /// - the seed under the refused draw's mask: the seed a pair's whole pass

@@ -231,6 +231,7 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
                     own,
                     now,
                     &mut said,
+                    None,
                 );
                 assert!(said.is_none(), "no shadow");
                 let whole = single::issued(loaded, decision, &whole, now);

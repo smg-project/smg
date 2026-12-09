@@ -572,6 +572,65 @@ fn a_placement_answers_its_host_alike_under_a_lease_and_under_none() {
     );
 }
 
+/// What a placement that owes its send under no lease states of its
+/// request's routing key ([`Placement::key_read`]): none. The word stands
+/// with a placement's lease, and no lease stands here. None was read
+/// either: a document that states a sessions rule takes a dispatch and a
+/// release of its own, so a count of sends is not all that takes a word
+/// of a lease there. The same picker under the sticky override leases the
+/// same request, and its placement states its key's source.
+#[test]
+fn a_placement_that_owes_its_send_under_no_lease_states_no_key() {
+    use crate::{
+        document::{PolicySettings, RoutingSettings},
+        tracking::KeyRead,
+    };
+    let engine = stock();
+    assert!(engine.standing_spec().engine().owes_sends_alone());
+    assert!(
+        bare_lease(engine).is_none(),
+        "the bare decision is issued no lease"
+    );
+    let members = PublishedList::new(pool(4));
+    let headers = [(MANUAL_SESSION_HEADER, "talk-1")];
+    let request = PlaceRequest {
+        headers: &headers,
+        request_id: Some("request-1"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let placement = engine.place(&request).expect("a placement");
+    assert!(placement.owes_events(), "it owes its send");
+    assert_eq!(placement.key_read(), key_read::NO_KEY, "no lease, no word");
+    assert_eq!(placement.kept().key_read(), key_read::NO_KEY, "nor kept");
+
+    // The same picker under the sticky override: its rule takes a dispatch
+    // and a release, so the document owes no send alone and the bare
+    // decision is leased.
+    let mut settings = RoutingSettings {
+        policy: PolicySettings::of_label("power_of_two").expect("a policy"),
+        ..RoutingSettings::default()
+    };
+    settings.routing_key_override.enabled = true;
+    let document = settings.policy_document();
+    let mut document = document.expect("the settings' document under the override");
+    document.generation = 1;
+    let ruled = hosted(engine_of(&document));
+    assert!(!ruled.standing_spec().engine().owes_sends_alone());
+    assert!(
+        bare_lease(ruled).is_some(),
+        "a sessions rule takes a word of the lease"
+    );
+    let placement = ruled.place(&request).expect("a placement");
+    assert_eq!(placement.key_read(), [KeyRead::HEADER, KeyRead::NONE]);
+    let plain = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let placement = ruled.place(&plain).expect("a placement");
+    assert_eq!(
+        placement.key_read(),
+        key_read::NO_KEY,
+        "no key, under the rule"
+    );
+}
+
 /// A single request the placing call makes is issued as its bare decision
 /// is. Under a document where a count of sends is all that takes a word of
 /// a lease, it holds no lease and takes no id of the engine's counter. The
@@ -761,7 +820,16 @@ fn a_send_said_past_a_leases_deadline_is_counted_under_a_lease_and_under_none() 
         };
         let sides = |target: &Target| Ok((Arc::clone(&list[target.position as usize]), None));
         let mut missed = Vec::new();
-        let walked = walk(loaded, &decided, later, ago, &mut missed, owes, sides);
+        let walked = walk(
+            loaded,
+            &decided,
+            later,
+            ago,
+            &mut missed,
+            owes,
+            |_| (),
+            sides,
+        );
         let mut placement = walked.expect("a pick").expect("a target");
         let now = || engine.clock.micros(Instant::now());
         let before = now();
@@ -1023,9 +1091,10 @@ fn cache_aware_of(generation: u64, hashed: bool, credits: bool, sample: bool) ->
 /// `hashed`, the documents stand under a hash index and the host lends its
 /// placement map ([`cache_aware_hashed`]): the pick states the holder's
 /// head where the first document writes the credit, and nothing under any
-/// other. Where `other`, the request's rule refuses the holder, and the
-/// walk takes another target of the same decision. The host writes the
-/// placement's statement off ahead of the send: a send states its own.
+/// other. Where `other`, the request's rule refuses the holder at its
+/// pick, and the walk takes another target of the same decision. The
+/// host writes the placement's statement off ahead of the send: a send
+/// states its own.
 fn said_behind_a_reload(hashed: bool, credits: [bool; 2], sample: bool, other: bool) -> u64 {
     use super::prompt_entry::{stating, Entry};
     use crate::engine::{
@@ -1050,7 +1119,14 @@ fn said_behind_a_reload(hashed: bool, credits: [bool; 2], sample: bool, other: b
     first.sent(Side::Single);
     let holder = first.id();
 
-    let admits = |worker: &dyn Worker| worker_id(worker) != holder;
+    // The profile's stages order by their rows, so the rule is asked of
+    // the list's eight workers ahead of the decision: it takes each of
+    // them there, and refuses the holder at its pick.
+    let calls = Cell::new(0);
+    let admits = |worker: &dyn Worker| {
+        calls.set(calls.get() + 1);
+        calls.get() <= 8 || worker_id(worker) != holder
+    };
     let rule: Option<WorkerRule<'_>> = if other { Some(&admits) } else { None };
     let entry = Entry::of(&tokens);
     let second = engine.place(&stating(&members, &entry, rule));
@@ -1123,7 +1199,7 @@ fn a_labelled_bindings_request_owes_its_send_where_its_sends_are_counted() {
         "view":{"labels":["tier=gold"]},
         "profiles":{"live":{"filter":["healthy","not-overloaded","not-tried"],
                             "score":["least-load"],"pick":"best"}},
-        "bindings":[{"match":{"model":"*","labels":["tier=gold"]},"profile":"live"}]}"#;
+        "bindings":[{"match":{"model":"*"},"labels":["tier=gold"],"profile":"live"}]}"#;
     let counting = holding(&serde_json::from_str(text).expect("a well-formed document"));
     for (engine, owes) in [(turned_among_gold(false), false), (counting, true)] {
         let words = engine.loaded().document;

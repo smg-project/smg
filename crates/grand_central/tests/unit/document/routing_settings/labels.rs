@@ -116,7 +116,8 @@ fn a_label_adds_no_binding_where_no_single_request_is_bound() {
             .policy_document()
             .expect("a document of the mode alone");
         assert_eq!(own.bindings.len(), 1);
-        assert_eq!(own.bindings[0].profiles.len(), sides);
+        let names = own.bindings[0].profile.as_ref().expect("the sided plan");
+        assert_eq!(names.sides().count(), sides);
         assert_eq!(with_labels(&settings, &[("m", "random")]), Ok(own));
         // A label's own id and name are checked here as everywhere.
         assert_eq!(
@@ -493,7 +494,11 @@ fn a_label_of_the_main_policy_gets_the_main_profiles_text_under_its_own_name() {
                 continue;
             };
             let document = said.unwrap_or_else(|refusal| panic!("{name}: {refusal}"));
-            let Some(single) = own.bindings.last().filter(|last| last.profile.is_some()) else {
+            let Some(single) = own
+                .bindings
+                .last()
+                .filter(|last| matches!(last.profile, Some(ProfileNames::One(_))))
+            else {
                 assert_eq!(document, own, "{name}: no single request is bound");
                 continue;
             };
@@ -504,7 +509,7 @@ fn a_label_of_the_main_policy_gets_the_main_profiles_text_under_its_own_name() {
             expected.profiles.insert(own_name.clone(), main_profile);
             let mut binding = single.clone();
             binding.matcher.model = "m".to_owned();
-            binding.profile = Some(own_name.clone());
+            binding.profile = Some(ProfileNames::One(own_name.clone()));
             let at = own.bindings.len() - 1;
             expected.bindings.insert(at, binding);
             assert_eq!(document, expected, "{name}");
@@ -532,7 +537,7 @@ fn a_label_of_the_main_policy_gets_the_main_profiles_text_under_its_own_name() {
     assert!(own
         .bindings
         .last()
-        .is_some_and(|last| last.profile.is_some()));
+        .is_some_and(|last| matches!(last.profile, Some(ProfileNames::One(_)))));
     let document = with_labels(&fleet("prefix_hash"), &[("m", "prefix_hash")]);
     let document = document.expect("the main policy's own ring as a label");
     assert_eq!(document.bindings.len(), own.bindings.len() + 1);
@@ -556,9 +561,11 @@ fn each_stock_policy_as_a_label_binds_its_model_ahead_of_every_model() {
         let document = with_labels(&settings, &[("labelled", name)]).expect("a labelled one");
         assert_eq!(document.bindings.len(), 2, "{name}");
         assert_eq!(document.bindings[0].matcher.model, "labelled", "{name}");
-        assert!(document.bindings[0].matcher.phase.is_empty(), "{name}");
         let own_name = RoutingSettings::label_profile(name, "labelled");
-        assert_eq!(document.bindings[0].profile, Some(own_name.clone()));
+        assert_eq!(
+            document.bindings[0].profile,
+            Some(ProfileNames::One(own_name.clone()))
+        );
         assert_eq!(document.bindings[1], own.bindings[0], "{name}");
         assert_eq!(document.profiles[main], own.profiles[main], "{name}");
         assert_eq!(single_profile(&document, "labelled"), own_name);
@@ -628,7 +635,7 @@ fn a_labels_binding_is_the_one_its_policy_gets_as_the_main_policy() {
             let own_name = RoutingSettings::label_profile(name, "m");
             let mut expected = as_main.bindings[0].clone();
             expected.matcher.model = "m".to_owned();
-            expected.profile = Some(own_name.clone());
+            expected.profile = Some(ProfileNames::One(own_name.clone()));
             assert_eq!(document.bindings[0], expected, "{name}, {way}");
             assert_eq!(document.bindings[1], own.bindings[0], "{name}, {way}");
             assert_eq!(
@@ -708,7 +715,7 @@ fn a_pair_mode_keeps_its_pair_binding_ahead_of_a_labels() {
         assert_eq!(document.bindings.len(), 3);
         assert_eq!(document.bindings[0], own.bindings[0]);
         assert_eq!(document.bindings[1].matcher.model, "m");
-        assert_eq!(document.bindings[1].profile.as_deref(), Some("random:m"));
+        assert_eq!(document.bindings[1].profile, Some("random:m".into()));
         assert_eq!(document.bindings[1].overload, own.bindings[1].overload);
         assert_eq!(document.bindings[2], own.bindings[1]);
         let engine = document
@@ -950,7 +957,10 @@ fn labelled_models_stand_in_id_order_each_under_a_profile_of_its_own() {
     let bound: Vec<_> = document
         .bindings
         .iter()
-        .map(|binding| (binding.matcher.model.as_str(), binding.profile.as_deref()))
+        .map(|binding| {
+            let profile = binding.profile.as_ref().and_then(ProfileNames::one);
+            (binding.matcher.model.as_str(), profile)
+        })
         .collect();
     assert_eq!(
         bound,
@@ -1008,9 +1018,9 @@ fn labelled_models_stand_in_id_order_each_under_a_profile_of_its_own() {
         assert_eq!(twice.bindings[0], once.bindings[0], "{name}");
         let mut second = twice.bindings[1].clone();
         assert_eq!(second.matcher.model, "b", "{name}");
-        assert_eq!(second.profile, Some(of_b), "{name}");
+        assert_eq!(second.profile, Some(ProfileNames::One(of_b)), "{name}");
         second.matcher.model = "a".to_owned();
-        second.profile = Some(of_a);
+        second.profile = Some(ProfileNames::One(of_a));
         assert_eq!(second, twice.bindings[0], "{name}");
     }
 }

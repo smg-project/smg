@@ -6,10 +6,12 @@ mod budget;
 mod by_estimate;
 mod by_request;
 mod canary;
+mod canary_by_request;
 #[path = "encode/admission/encoders_load_limit.rs"]
 mod encoders_load_limit;
 #[path = "encode/admission/held.rs"]
 mod held;
+mod holding;
 #[path = "encode/admission/limit.rs"]
 mod limit;
 mod named;

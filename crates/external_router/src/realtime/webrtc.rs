@@ -450,13 +450,14 @@ async fn setup_and_spawn_bridge(
         "Creating WebRTC bridge ({label})"
     );
 
+    let http_client = worker.http_client();
     let (mut bridge, client_sdp_answer) = match WebRtcBridge::setup(
         sdp_str,
         &upstream_url,
         auth_str,
         session_config,
         call_id.clone(),
-        worker.http_client(),
+        &http_client,
         bind_addr,
         stun_server,
         model,

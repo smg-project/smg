@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use axum::http::{header::RETRY_AFTER, StatusCode};
+use axum::{http::header::RETRY_AFTER, response::Response};
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use smg_grand_central::document::{AppliedSpec, PolicySpec};
 use smg_grpc_client::{
@@ -27,15 +27,12 @@ use crate::{
     routers::{
         common::{
             placement::{
-                hold::limited_spec,
-                select_single, single_failure,
+                hold::{amount_with_no_room, limited_spec, placed_or_limited},
                 tests::{engine_on, heard_pair, heard_request, Heard, MODEL},
-                Placed, PlacementFailure, PlacementInputs, RequestEnd, SharedEnd, Stated,
-                POLICY_RATE_LIMIT_CODE,
+                Placed, PlacementInputs, RequestEnd, SharedEnd, Stated,
             },
-            snapshot::{RoutingPool, WorkerRegistry},
+            snapshot::WorkerRegistry,
         },
-        error,
         grpc::{
             backend_client::BasicWorkerBuilder,
             common::response_formatting::TokenCounts,
@@ -43,6 +40,8 @@ use crate::{
         },
     },
 };
+
+mod kind_budgets;
 
 /// The terminal frame of the choice at `index`, with its two counts.
 fn completed(index: u32, prompt_tokens: u32, completion_tokens: u32) -> vllm::GenerateComplete {
@@ -571,28 +570,27 @@ fn limited_in(unit: &str, budget: u32) -> (WorkerRegistry, PolicyRegistry) {
 }
 
 /// What a single route's placement step makes of one request of `gateway`
-/// whose body states `tokens`: its placement, or the seconds that the
-/// limit's own 429 sends as its `Retry-After`.
-fn asked(gateway: &(WorkerRegistry, PolicyRegistry), tokens: u32) -> Result<Placed, u16> {
+/// whose body states `tokens`: its placement, or the limit's own 429, read
+/// for its status and its code ([`placed_or_limited`]).
+fn placed_or_refused(
+    gateway: &(WorkerRegistry, PolicyRegistry),
+    tokens: u32,
+) -> Result<Placed, Box<Response>> {
     let (registry, policies) = gateway;
-    let pool = RoutingPool::GrpcPipelineRegular;
     let inputs = PlacementInputs::default();
-    let stated = || Stated::nothing().sized(tokens);
-    match select_single(registry, policies, MODEL, pool, None, inputs, stated) {
-        Ok(placed) => Ok(placed),
-        Err(miss) => {
-            let verdict = single_failure(registry, MODEL, pool, None, miss);
-            let PlacementFailure::Refused(answer) = verdict else {
-                panic!("{verdict:?}");
-            };
-            assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
-            let code = error::extract_error_code_from_response(&answer);
-            assert_eq!(code, POLICY_RATE_LIMIT_CODE);
-            let hint = answer.headers().get(RETRY_AFTER).expect("a hint");
-            let secs = hint.to_str().expect("a number").parse::<u16>();
-            Err(secs.expect("whole seconds"))
-        }
-    }
+    placed_or_limited(registry, policies, inputs, || {
+        Stated::nothing().sized(tokens)
+    })
+}
+
+/// [`placed_or_refused`], with the seconds that the limit's 429 sends as
+/// its `Retry-After`.
+fn asked(gateway: &(WorkerRegistry, PolicyRegistry), tokens: u32) -> Result<Placed, u16> {
+    placed_or_refused(gateway, tokens).map_err(|answer| {
+        let hint = answer.headers().get(RETRY_AFTER).expect("a hint");
+        let secs = hint.to_str().expect("a number").parse::<u16>();
+        secs.expect("whole seconds")
+    })
 }
 
 /// The answer of `placed` as its route reads it. The worker's stream
@@ -675,26 +673,10 @@ async fn answered_from_cache(placed: Placed, counts: (u32, u32), cached: u32) {
 /// request of `gateway` whose body states `tokens` is refused ([`asked`]
 /// reads the same refusal for its hint).
 async fn refused_for(gateway: &(WorkerRegistry, PolicyRegistry), tokens: u32) -> String {
-    let (registry, policies) = gateway;
-    let pool = RoutingPool::GrpcPipelineRegular;
-    let inputs = PlacementInputs::default();
-    let stated = || Stated::nothing().sized(tokens);
-    let placed = select_single(registry, policies, MODEL, pool, None, inputs, stated);
-    let Err(miss) = placed else {
+    let Err(answer) = placed_or_refused(gateway, tokens) else {
         panic!("the budget has room for {tokens}");
     };
-    let verdict = single_failure(registry, MODEL, pool, None, miss);
-    let PlacementFailure::Refused(answer) = verdict else {
-        panic!("{verdict:?}");
-    };
-    assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
-    let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
-    let body = serde_json::from_slice::<serde_json::Value>(&body.expect("the answer's body"));
-    let body = body.expect("an error's body");
-    let said = body["error"]["message"].as_str().expect("a message");
-    let named = said.rsplit_once("no room in its ");
-    let (_, amount) = named.expect("the amount with no room");
-    amount.to_owned()
+    amount_with_no_room(*answer).await
 }
 
 /// A gateway alone keeps a budget of uncached input by the part of a

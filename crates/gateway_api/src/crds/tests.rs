@@ -407,6 +407,100 @@ fn resource_identities_match_the_upstream_apis() {
     );
     assert_eq!(ReferenceGrant::kind(&()), "ReferenceGrant");
     assert_eq!(ReferenceGrant::plural(&()), "referencegrants");
+    assert_eq!(
+        BackendTLSPolicy::api_version(&()),
+        "gateway.networking.k8s.io/v1"
+    );
+    assert_eq!(BackendTLSPolicy::kind(&()), "BackendTLSPolicy");
+    assert_eq!(BackendTLSPolicy::plural(&()), "backendtlspolicies");
+}
+
+#[test]
+fn backend_tls_policy_reads_target_refs_validation_and_status() {
+    const POLICY: &str = r"
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: llama-backend-tls
+  namespace: ml-serving
+spec:
+  targetRefs:
+  - group: inference.networking.k8s.io
+    kind: InferencePool
+    name: llama3-stable
+  - group: ''
+    kind: Service
+    name: fallback
+    sectionName: https
+  validation:
+    caCertificateRefs:
+    - group: ''
+      kind: ConfigMap
+      name: model-ca
+    hostname: llama.ml-serving.svc.cluster.local
+    subjectAltNames:
+    - type: Hostname
+      hostname: llama.ml-serving.svc.cluster.local
+    - type: URI
+      uri: spiffe://cluster.local/ns/ml-serving/sa/vllm
+status:
+  ancestors:
+  - ancestorRef:
+      group: gateway.networking.k8s.io
+      kind: Gateway
+      namespace: ml-serving
+      name: inference-gateway
+    controllerName: smg.ai/gateway-controller
+    conditions:
+    - type: Accepted
+      status: 'True'
+      reason: Accepted
+      message: ''
+      observedGeneration: 1
+      lastTransitionTime: '2025-01-01T00:00:00Z'
+";
+    let policy: BackendTLSPolicy = serde_yaml::from_str(POLICY).unwrap();
+    assert_eq!(policy.spec.target_refs.len(), 2);
+    assert_eq!(policy.spec.target_refs[0].group, INFERENCE_API_GROUP);
+    assert_eq!(policy.spec.target_refs[0].kind, "InferencePool");
+    assert_eq!(
+        policy.spec.target_refs[1].section_name.as_deref(),
+        Some("https")
+    );
+    assert_eq!(
+        policy.spec.validation.hostname,
+        "llama.ml-serving.svc.cluster.local"
+    );
+    assert_eq!(
+        policy.spec.validation.ca_certificate_refs.as_ref().unwrap()[0].name,
+        "model-ca"
+    );
+    let sans = policy.spec.validation.subject_alt_names.as_ref().unwrap();
+    assert_eq!(sans[0].type_, SubjectAltNameType::Hostname);
+    assert_eq!(sans[1].type_, SubjectAltNameType::Uri);
+    let status = policy.status.as_ref().unwrap();
+    assert_eq!(status.ancestors[0].ancestor_ref.name, "inference-gateway");
+    let json = serde_json::to_value(status).unwrap();
+    let back: PolicyStatus = serde_json::from_value(json).unwrap();
+    assert_eq!(back, *status);
+
+    let system_policy: BackendTLSPolicy = serde_json::from_value(serde_json::json!({
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "kind": "BackendTLSPolicy",
+        "metadata": {"name": "sys", "namespace": "ml-serving"},
+        "spec": {
+            "targetRefs": [{"group": "", "kind": "Service", "name": "api"}],
+            "validation": {
+                "wellKnownCACertificates": "System",
+                "hostname": "api.example.com"
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        system_policy.spec.validation.well_known_ca_certificates,
+        Some(WellKnownCACertificatesType::System)
+    );
 }
 
 #[test]
@@ -524,14 +618,34 @@ fn gateway_tls_frontend_round_trips() {
                 "tls": {
                     "validation": {
                         "mode": "AllowInsecureFallback",
-                        "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "alt-ca"}]
+                        "caCertificateRefs": [{
+                            "group": "",
+                            "kind": "ConfigMap",
+                            "name": "alt-ca",
+                            "namespace": "certs"
+                        }]
                     }
                 }
             }]
         }
     });
     let tls: GatewayTlsConfig = serde_json::from_value(fixture.clone()).unwrap();
-    assert!(tls.frontend.is_some());
+    let frontend = tls.frontend.as_ref().unwrap();
+    let default_val = frontend.default.validation.as_ref().unwrap();
+    assert_eq!(default_val.mode.as_deref(), Some("AllowValidOnly"));
+    assert_eq!(default_val.ca_certificate_refs.len(), 1);
+    assert_eq!(default_val.ca_certificate_refs[0].group, "");
+    assert_eq!(default_val.ca_certificate_refs[0].kind, "ConfigMap");
+    assert_eq!(default_val.ca_certificate_refs[0].name, "client-ca");
+    assert_eq!(default_val.ca_certificate_refs[0].namespace, None);
+    assert_eq!(frontend.per_port.len(), 1);
+    assert_eq!(frontend.per_port[0].port, 8443);
+    let per_port_val = frontend.per_port[0].tls.validation.as_ref().unwrap();
+    assert_eq!(per_port_val.mode.as_deref(), Some("AllowInsecureFallback"));
+    assert_eq!(
+        per_port_val.ca_certificate_refs[0].namespace.as_deref(),
+        Some("certs")
+    );
     assert_eq!(
         tls.backend
             .as_ref()
@@ -541,6 +655,39 @@ fn gateway_tls_frontend_round_trips() {
     );
     let out = serde_json::to_value(&tls).unwrap();
     assert_eq!(out, fixture);
+
+    // Unknown fields inside `spec.tls.frontend` deserialize cleanly.
+    let with_unknown = serde_json::json!({
+        "frontend": {
+            "futureTopLevel": true,
+            "default": {
+                "futureDefaultField": "ignored",
+                "validation": {
+                    "caCertificateRefs": [{"kind": "ConfigMap", "name": "client-ca", "futureRef": 1}],
+                    "futureValidationField": "ignored"
+                }
+            },
+            "perPort": [{
+                "port": 8443,
+                "futurePortField": "ignored",
+                "tls": {}
+            }]
+        }
+    });
+    let parsed: GatewayTlsConfig = serde_json::from_value(with_unknown).unwrap();
+    let parsed_fe = parsed.frontend.as_ref().unwrap();
+    assert_eq!(
+        parsed_fe
+            .default
+            .validation
+            .as_ref()
+            .unwrap()
+            .ca_certificate_refs[0]
+            .name,
+        "client-ca"
+    );
+    assert_eq!(parsed_fe.per_port[0].port, 8443);
+    assert!(parsed_fe.per_port[0].tls.is_empty());
 }
 
 #[test]
@@ -602,6 +749,13 @@ fn custom_resource_definitions_generate() {
             INFERENCE_API_GROUP,
             "InferencePool",
             "inferencepools",
+            "Namespaced",
+        ),
+        (
+            BackendTLSPolicy::crd(),
+            GATEWAY_API_GROUP,
+            "BackendTLSPolicy",
+            "backendtlspolicies",
             "Namespaced",
         ),
     ];

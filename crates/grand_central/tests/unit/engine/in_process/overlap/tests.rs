@@ -27,7 +27,10 @@ use crate::{
     },
 };
 
+mod asked_again;
 mod column;
+#[path = "lent/column_tree.rs"]
+mod column_tree;
 mod hash_index;
 mod index;
 mod kept_writes;
@@ -39,6 +42,7 @@ mod placement_map;
 mod places;
 mod record;
 mod request_match;
+mod second_read;
 mod standing;
 mod stated;
 #[path = "lent/string_tree.rs"]
@@ -555,6 +559,19 @@ fn holds(blocks: u16, of: u16, source: OverlapSource) -> Overlap {
     }
 }
 
+/// Gives `profile` a second warm-up stage that rules by another window
+/// than the preset's, so the profile is named no row ([`handed_whole`]).
+fn ruled_twice(profile: &mut ProfileSpec) {
+    profile.score.push(
+        ScoreStage::WarmupSlice(WarmupSliceParams {
+            weight: 1.0,
+            secs: Some(7),
+            ..WarmupSliceParams::default()
+        })
+        .into(),
+    );
+}
+
 /// The cache-aware preset with a second warm-up stage that rules by another
 /// window: no one ruling names its warming rows, so the profile is named no
 /// row and its decision is handed the column whole.
@@ -570,14 +587,7 @@ fn named_no_row(change: impl FnOnce(PolicySpec) -> PolicySpec) -> AppliedSpec {
         .profiles
         .get_mut("cache_aware")
         .expect("the preset's profile");
-    profile.score.push(
-        ScoreStage::WarmupSlice(WarmupSliceParams {
-            weight: 1.0,
-            secs: Some(7),
-            ..WarmupSliceParams::default()
-        })
-        .into(),
-    );
+    ruled_twice(profile);
     let spec = AppliedSpec::validate(&change(document)).expect("the document validates");
     assert_eq!(spec.engine().affinity_rows_cap(MODEL, Phase::Single), 0);
     spec
@@ -793,7 +803,7 @@ impl Bed {
         let hashes = hashed(&key[marker..]);
         let entry = TokenKey::of(Cow::Borrowed(key), marker);
         let mut named = None;
-        let decision = decide_hashed(
+        let decision = decide_hashed::<Never>(
             &self.affinity,
             &self.pool,
             &self.spec,
@@ -812,9 +822,12 @@ impl Bed {
             || None,
             |_| true,
             || None,
-            &|_, holders| kept(holders),
+            &|_, holders, head| {
+                assert!(head, "a lent map asks its head's word");
+                kept(holders).map(|stands| stands.then_some(0))
+            },
             || now,
-            |facts| {
+            |facts, _| {
                 named = facts.named.map(Named::of);
                 match target {
                     Some(position) => picked(position, self.ids[position as usize]),
@@ -1182,6 +1195,84 @@ fn a_token_tree_names_the_worker_a_prefix_was_sent_to() {
     assert!(bed.holders(&prompt(1_000, 4), NOW).is_empty());
 }
 
+/// A decision made inside a lent tree's walk is written into the room its
+/// keeper lends, which the lookup is handed beside the pass's test
+/// ([`Lending`]). The room holds the decision that a caller which lends
+/// nothing is answered, stated as that one is, with no lease and no later
+/// decode. Behind the lookup the value it was handed says that the room
+/// was taken ([`Keeps::took`]), and the value answered states no decision.
+/// A request that names no entry is decided in no tree: it is answered as
+/// a value, its room stays empty and nothing is said taken.
+#[test]
+fn a_lent_trees_walk_writes_its_decision_into_the_room_it_is_lent() {
+    /// The lookup's answer for the entry `key` behind the decision
+    /// `answer`, and whether a walk took `room`.
+    fn through(
+        bed: &Bed,
+        facts: &RequestFacts<'_>,
+        key: Option<TokenKey<'_>>,
+        answer: Decision,
+        room: Option<&mut Room>,
+    ) -> (Decision, bool) {
+        let hand = Lending::new(|_, _, _| None, room);
+        let decision = decide_hashed_lent::<Never>(
+            &bed.affinity,
+            &bed.pool,
+            &bed.spec,
+            &bed.workers,
+            &bed.ids,
+            &mut { *facts },
+            None,
+            |_| key,
+            || None,
+            |_| true,
+            || None,
+            &hand,
+            Instant::now,
+            |_, _| answer,
+        );
+        (decision, hand.took())
+    }
+    let (affinity, _tree) = lending(false);
+    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    let asked = tokens(1_000, 4);
+    // The prompt is written for the worker at 1, which holds its four
+    // blocks from here on.
+    assert!(bed.keyed(&asked, 0, Some(1)).is_empty());
+    let hashes = hashed(&asked);
+    let facts = request(&hashes, 7, NOW);
+    let entry = || Some(TokenKey::of(Cow::Borrowed(&asked[..]), 0));
+    let answer = picked(1, bed.ids[1]);
+    let (valued, took) = through(&bed, &facts, entry(), answer, None);
+    assert!(!took, "a caller that lends nothing has no room taken");
+    assert_eq!(unstated(valued), answer, "the answer handed");
+    // The tree's match names the worker at 1: sixty-four tokens of
+    // sixty-four.
+    let stated = valued.pick().map(Pick::overlap).unwrap_or_default();
+    assert_eq!(
+        stated,
+        holds(64, 64, OverlapSource::Tree),
+        "the pick's match"
+    );
+
+    let mut room = None;
+    let (handed, took) = through(&bed, &facts, entry(), answer, Some(&mut room));
+    assert!(took, "the walk took the room");
+    assert_eq!(handed, undecided(), "the value states no decision");
+    let (kept, later) = room.expect("the room holds the answer");
+    assert_eq!(kept.decision, valued, "the decision a value was answered");
+    assert!(kept.lease.is_none(), "no lease is issued by the lookup");
+    assert_eq!(kept.decode_session, Session::NONE);
+    assert!(!later, "no later decode is stated by the lookup");
+
+    // No entry: no tree decides, and the decision is a value.
+    let mut room = None;
+    let (handed, took) = through(&bed, &facts, None, answer, Some(&mut room));
+    assert_eq!(unstated(handed), answer, "the answer handed, as a value");
+    assert!(room.is_none(), "the room stays empty");
+    assert!(!took, "and no walk took it");
+}
+
 /// The tree stores a prompt for the first target of the pick its caller
 /// sends to, asked best first, and for no worker where the caller sends to
 /// none: a worker the caller passed over is named no holder.
@@ -1299,7 +1390,7 @@ fn a_string_tree_names_the_worker_a_text_was_sent_to() {
 /// tree, and a request of text is decided inside it. A tokenized request
 /// under the same host is never asked for a text entry, and neither is a
 /// request of text whose host lends no string tree: that one is named no
-/// holder.
+/// holder where its host names it no entry in its token tree either.
 ///
 /// A host that keeps no index and lends both trees has each request
 /// decided in the tree of its kind. A request of text is asked for its
@@ -1341,7 +1432,8 @@ fn a_request_of_text_is_decided_in_the_string_tree_beside_an_index() {
     let (tokenized, of_text) = (prompt(1_000, 4), worded(&text(2_000, 4)));
     assert_eq!(asks(&bed, &request(&of_text, 7, NOW)), 1);
     assert_eq!(asks(&bed, &request(&tokenized, 7, NOW)), 0);
-    // A host that lends its token tree alone: a text is named nobody.
+    // A host that lends its token tree alone, and names a text no entry
+    // in it: the text is named nobody.
     let (affinity, _tree) = lending(false);
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
     assert_eq!(asks(&bed, &request(&of_text, 7, NOW)), 0);

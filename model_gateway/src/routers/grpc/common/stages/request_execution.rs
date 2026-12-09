@@ -72,6 +72,7 @@ use crate::{
             },
             zmq_client::CacheSessionHeaders,
         },
+        inference_pool::{backend_tls_unsupported, pool_unavailable, scope_of_meta},
     },
 };
 
@@ -282,6 +283,27 @@ pub(crate) fn execute_plan<'a>(
     // exit.
     #[inline(always)]
     async move {
+        // Post-selection backstop for Gateway API InferencePool scopes:
+        // gRPC execution never runs under a BackendTLSPolicy and never dispatches
+        // to a worker outside the scoped pool.
+        if let Some(scope) = scope_of_meta(ctx.caller.as_ref()) {
+            if scope.has_tls() {
+                return Err(backend_tls_unsupported(format!(
+                    "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
+                )));
+            }
+            if let Some(workers) = ctx.workers.as_ref() {
+                if !workers
+                    .workers()
+                    .into_iter()
+                    .all(|w| scope.accepts(w.as_ref()))
+                {
+                    return Err(pool_unavailable(format!(
+                        "Selected worker is outside InferencePool {scope}"
+                    )));
+                }
+            }
+        }
         // One bootstrap room per backend request the plan will post: a batched
         // completion fans out one PD dispatch per sub-request, so admission has
         // to claim for all of them or the siblings walk past a gate that only
@@ -7472,23 +7494,47 @@ pub(crate) mod tests {
     fn kv_transfer_params_json_complete_accessor_filters_empty() {
         use crate::routers::grpc::proto_wrapper::ProtoGenerateComplete;
 
-        let complete = ProtoGenerateComplete::Vllm(Box::new(vllm::GenerateComplete {
+        let mut complete = ProtoGenerateComplete::Vllm(Box::new(vllm::GenerateComplete {
             kv_transfer_params_json: Some(r#"{"do_remote_prefill":true}"#.to_string()),
             ..Default::default()
         }));
         assert_eq!(
-            complete.kv_transfer_params_json(),
+            complete.take_kv_transfer_params_json().as_deref(),
             Some(r#"{"do_remote_prefill":true}"#)
         );
+        assert_eq!(complete.take_kv_transfer_params_json(), None);
 
-        let empty = ProtoGenerateComplete::Vllm(Box::new(vllm::GenerateComplete {
+        let mut empty = ProtoGenerateComplete::Vllm(Box::new(vllm::GenerateComplete {
             kv_transfer_params_json: Some(String::new()),
             ..Default::default()
         }));
-        assert_eq!(empty.kv_transfer_params_json(), None);
+        assert_eq!(empty.take_kv_transfer_params_json(), None);
 
-        let unset = ProtoGenerateComplete::Vllm(Box::default());
-        assert_eq!(unset.kv_transfer_params_json(), None);
+        let mut unset = ProtoGenerateComplete::Vllm(Box::default());
+        assert_eq!(unset.take_kv_transfer_params_json(), None);
+    }
+
+    /// The prefill side's transfer parameters reach the decode side moved,
+    /// not copied: taking them allocates nothing.
+    #[cfg(all(
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
+        not(target_env = "musl")
+    ))]
+    #[test]
+    fn kv_transfer_params_json_is_taken_without_a_copy() {
+        use crate::routers::grpc::{
+            proto_wrapper::ProtoGenerateComplete, testing::bytes_allocated_during,
+        };
+
+        let mut complete = ProtoGenerateComplete::Vllm(Box::new(vllm::GenerateComplete {
+            kv_transfer_params_json: Some("x".repeat(1024)),
+            ..Default::default()
+        }));
+        let mut taken = None;
+        let bytes = bytes_allocated_during(|| taken = complete.take_kv_transfer_params_json());
+        assert_eq!(bytes, 0);
+        assert_eq!(taken.map(|json| json.len()), Some(1024));
     }
 
     /// The regular dispatch books the request on its worker before its call

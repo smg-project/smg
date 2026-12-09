@@ -49,7 +49,7 @@ use serde_json::{Map, Value};
 
 use super::{reader::over_bound, SpecRejected};
 use crate::document::spec::{
-    BindingSpec, Digest, PolicySpec, ProfileSpec, ShadowSpec, SpecError, AUDIT_PREFIX,
+    BindingSpec, Digest, PolicySpec, ProfileNames, ProfileSpec, ShadowSpec, SpecError, AUDIT_PREFIX,
 };
 
 const BLOCK: &str =
@@ -122,7 +122,7 @@ fn base(standing: &PolicySpec) -> PolicySpec {
 /// builds it.
 fn built(spec: &PolicySpec) -> BindingSpec {
     BindingSpec {
-        profile: spec.profiles.keys().next().cloned(),
+        profile: spec.profiles.keys().next().cloned().map(ProfileNames::One),
         ..BindingSpec::default()
     }
 }
@@ -249,7 +249,7 @@ fn blocks_alike(stands: &PolicySpec, audited: &PolicySpec) -> Result<(), SpecRej
     Ok(())
 }
 
-/// The first field of `twin`, beside its profiles, that differs from the
+/// The first field of `twin`, beside its `profile`, that differs from the
 /// standing binding's, as a document names the field. A plan left out is
 /// the plan of one profile.
 fn differs(stands: &BindingSpec, twin: &BindingSpec) -> Option<&'static str> {
@@ -259,7 +259,7 @@ fn differs(stands: &BindingSpec, twin: &BindingSpec) -> Option<&'static str> {
         matcher,
         profile: _,
         plan,
-        profiles: _,
+        labels,
         overload,
         routing_key,
         sessions,
@@ -274,6 +274,7 @@ fn differs(stands: &BindingSpec, twin: &BindingSpec) -> Option<&'static str> {
             "plan",
             plan.unwrap_or_default() != twin.plan.unwrap_or_default(),
         ),
+        ("labels", *labels != twin.labels),
         ("overload", *overload != twin.overload),
         ("routing_key", *routing_key != twin.routing_key),
         ("sessions", *sessions != twin.sessions),
@@ -287,29 +288,23 @@ fn differs(stands: &BindingSpec, twin: &BindingSpec) -> Option<&'static str> {
 }
 
 /// The profiles a binding names for its live decisions, by side: `single`
-/// for a binding of one profile, however it writes it.
+/// for a binding of one profile.
 fn sides(binding: &BindingSpec) -> BTreeMap<&str, &str> {
     match &binding.profile {
-        Some(name) => BTreeMap::from([("single", name.as_str())]),
-        None => {
-            let sides = binding.profiles.iter();
-            sides
-                .map(|(side, name)| (side.as_str(), name.as_str()))
-                .collect()
-        }
+        Some(ProfileNames::One(name)) => BTreeMap::from([("single", name.as_str())]),
+        Some(named @ ProfileNames::Sides(_)) => named.sides().collect(),
+        None => BTreeMap::new(),
     }
 }
 
 /// The profiles a binding names beside the ones of its live decisions:
 /// its canary's and its own shadow's.
-fn beside(binding: &BindingSpec) -> impl Iterator<Item = &String> {
-    let canary = binding.canary.iter().flat_map(|canary| {
-        let one = Some(&canary.profile);
-        one.into_iter().chain(canary.profiles.values())
-    });
+fn beside(binding: &BindingSpec) -> impl Iterator<Item = &str> {
+    let canary = binding.canary.iter();
+    let canary = canary.flat_map(|canary| canary.profile.names());
     let shadow = binding.shadow.iter().flat_map(|shadow| match shadow {
-        ShadowSpec::Profile(name) => vec![name],
-        ShadowSpec::Sides(sides) => sides.values().collect(),
+        ShadowSpec::Profile(name) => vec![name.as_str()],
+        ShadowSpec::Sides(sides) => sides.values().map(String::as_str).collect(),
     });
     canary.chain(shadow)
 }
@@ -411,12 +406,12 @@ pub(super) fn composed(
         .iter()
         .flat_map(|twin| sides(twin).into_values())
         .collect();
-    let aside: Vec<&String> = twins.iter().flat_map(beside).collect();
+    let aside: Vec<&str> = twins.iter().flat_map(beside).collect();
     for (name, profile) in &audited.profiles {
         if composed.profiles.get(name) == Some(profile) {
             continue;
         }
-        if aside.contains(&name) {
+        if aside.contains(&name.as_str()) {
             return Err(refused(format!("profiles.{name}"), BESIDE));
         }
         if !live.contains(&name.as_str()) {

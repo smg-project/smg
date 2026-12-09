@@ -15,8 +15,8 @@ Key capabilities:
 - stop sequence handling via `StopSequenceDecoder` with token-level and string-level triggers
 - optional Jinja2 chat-template rendering that matches Hugging Face semantics
 
-The implementation deliberately keeps the surface area small—metrics, batching, or SentencePiece
-support mentioned in earlier drafts do **not** exist today. This document reflects the actual code
+The implementation deliberately keeps the surface area small—SentencePiece (`.model`) support
+mentioned in earlier drafts does **not** exist today. This document reflects the actual code
 as of `tokenizer/src/*`.
 
 ## Source Map
@@ -92,8 +92,9 @@ as of `tokenizer/src/*`.
 
 ### Native Inkling2 requests (`encoders/inkling2.rs`)
 
-The tokenizer selects the native renderer only for `Inkling2ForConditionalGeneration` or model type
-`inkling2`. It uses the checkpoint's `tokenizer.json`, not a built-in
+The tokenizer selects the native renderer only for `Inkling2ForConditionalGeneration` or
+`Inkling2LoopForConditionalGeneration`, or model type `inkling2` or `inkling2_loop`. It uses the
+checkpoint's `tokenizer.json`, not a built-in
 OpenAI vocabulary or a Jinja template. Loading validates the structural token IDs.
 
 Use `apply_chat_template_with_encoding` and run its deferred `EncodeJob`. The
@@ -137,8 +138,8 @@ Direct typed thinking, tool-error and tool-call parts also require support in th
 gateway's request schema.
 
 ### TiktokenTokenizer (`tiktoken.rs`)
-- Wraps the `tiktoken-rs` `CoreBPE` builders (`cl100k_base`, `p50k_base`, `p50k_edit`, `r50k_base`).
-- `from_model_name` heuristically maps OpenAI model IDs (e.g. `gpt-4`, `text-davinci-003`) to those
+- Wraps the `tiktoken-rs` `CoreBPE` builders (`cl100k_base`, `o200k_base`, `p50k_base`, `p50k_edit`, `r50k_base`).
+- `from_model_name` heuristically maps OpenAI model IDs (e.g. `gpt-4o`, `gpt-4`, `text-davinci-003`) to those
   bases. Unknown model names return an error rather than silently defaulting.
 - `from_dir` loads hub-hosted tiktoken models (e.g. Kimi K2, DeepSeek) from a directory containing
   `tiktoken.model` and `tokenizer_config.json`, with full vocab maps and chat template support.
@@ -167,8 +168,10 @@ gateway's request schema.
       without tools (`processor_chat_template`, one read): the tiktoken backend does so for every
       vocabulary format it loads (`tiktoken.model`, `*.tiktoken`, `tekken.json`), as the engine's
       processor and the conversion of the same checkpoint do.
-   2. Strings that look like OpenAI model names (`gpt-*`, `davinci`, `curie`, `babbage`, `ada`) use
-      `TiktokenTokenizer`.
+   2. Strings that look like OpenAI model names (`gpt-` followed by a digit, `chatgpt-*`,
+      `o1`/`o3`/`o4`-style names, `davinci`, `curie`, `babbage`, `ada`, their `text-` names,
+      `code-davinci` and `code-cushman`) try `TiktokenTokenizer` first; a name it has no
+      mapping for (`o4` is one) falls through to the Hugging Face Hub download below.
    3. Everything else attempts a Hugging Face Hub download via `download_tokenizer_from_hf`.
 - Chat templates can be injected with `create_tokenizer_with_chat_template`. It reads the files
   beside the tokenizer as a gateway that runs remote code does, where `create_tokenizer{,_async}`,
@@ -230,10 +233,7 @@ warning if the checkpoint advertises Jinja that SMG cannot select.
 Symphony uses the selected format table to read the initial reasoning state
 from the Python-rendered assistant prefix. The prefix must use framing and
 reasoning markers the table recognizes, such as `<|im_start|>assistant`
-followed by `<think>` for `qwen3_tagged`. When legacy parsing handles the
-response, including when Symphony falls back because no table matches,
-reasoning opened by the Python prompt can appear in `content` with its closing
-marker.
+followed by `<think>` for `qwen3_tagged`.
 
 A request has 30 seconds to queue and receive its render reply. Once the
 request reaches the subprocess, the exchange has its own 30-second budget.
@@ -574,8 +574,8 @@ difference between implementations.
 - `Encoding::Plain` is a general-purpose `Vec<u32>` container used by mock tokenizers and cache merge logic.
 - Built-in `TiktokenTokenizer` models (via `from_model_name`) keep no text-to-id map, so
   `token_to_id` returns `None`; `id_to_token` reads the encoder and answers. Hub-loaded models (via `from_dir`) answer both.
-- There is no metrics or batching layer inside this module; the router records metrics elsewhere.
-- Dynamic batching / sequence pooling code that earlier READMEs mentioned never landed in Rust.
+- The crate keeps process-lifetime activity counters, which the gateway exports (see
+  [Prometheus cache activity](#prometheus-cache-activity)); there is no dynamic batching layer.
 
 ## Usage Examples
 ```rust
@@ -623,7 +623,7 @@ match stop.finish()? {
 
 ```rust
 // Apply a chat template when one is bundled with the tokenizer
-use llm_tokenizer::{chat_template::ChatTemplateParams, HuggingFaceTokenizer};
+use llm_tokenizer::{chat_template::ChatTemplateParams, HuggingFaceTokenizer, TokenizerTrait as _};
 
 let hf = HuggingFaceTokenizer::from_file_with_chat_template(
     "./tokenizer.json",
@@ -637,9 +637,7 @@ let prompt = hf.apply_chat_template(
     &messages,
     ChatTemplateParams {
         add_generation_prompt: true,
-        tools: None,
-        documents: None,
-        template_kwargs: None,
+        ..Default::default()
     },
 )?;
 ```
@@ -657,6 +655,7 @@ The gateway exports process-lifetime totals across tokenizer instances on `/metr
 | `smg_tokenizer_cache_reused_bytes_total` | `layer=l0` or `l1` | UTF-8 input bytes served by hits: whole input for L0, matched prefix for L1 |
 | `smg_tokenizer_encode_path_loads_total` | `path=v1`, `native` or `tokenizers` | Hugging Face tokenizers loaded, by the encode path chosen at load (see `encode_path.rs`); a tokenizer loaded twice counts twice |
 | `smg_tokenizer_encode_fallbacks_total` | `reason=piece_declined` | Inputs the direct byte-level encoder gave up to `tokenizers` after the load's choice |
+| `smg_detokenize_prefix_mismatch_total` | `kind=byte_run` or `decoder` | Incremental decode steps and end-of-input finishes whose output no longer started with the text already decoded: `byte_run`, an invalid byte collapsed a byte-fallback run already decoded; `decoder`, another decoder step rewrote decoded text |
 
 Labels are fixed; no model IDs or prompt text are retained. L0 hits bypass L1,
 so each layer's hit ratio uses its own lookup count. Disabled layers have no

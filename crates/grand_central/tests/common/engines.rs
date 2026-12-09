@@ -51,6 +51,9 @@ async fn serve(
 ) -> Result<(SocketAddr, oneshot::Sender<()>), std::io::Error> {
     let listener = TcpListener::bind(loopback()).await?;
     let addr = listener.local_addr()?;
+    // A port handed out again keeps a finished engine's overrides, its
+    // count of load polls among them.
+    mock_worker::overrides::fresh_for_port(addr.port());
     let cfg = Arc::new(Config {
         realistic,
         ..engine_config(addr.port(), ranks)

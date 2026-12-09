@@ -42,11 +42,22 @@ type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>, Arc<KvTables>);
 /// 512 block hashes of a request, a case's whole prompt. The document is
 /// validated over the catalog that the standalone service serves under.
 fn by_estimate(held: bool) -> AppliedSpec {
+    estimating(held, "")
+}
+
+/// A routing key with a target source, as a binding states it behind its
+/// profile: the three bindings of [`estimating`] name it alike.
+const NUMBERED: &str = r#", "routing_key": { "sources": [
+    { "header": "x-routing-key" }, { "header": "x-target", "target": true }] }"#;
+
+/// [`by_estimate`] where each of the three bindings states `key` behind
+/// its profile.
+fn estimating(held: bool, key: &str) -> AppliedSpec {
     let (admissions, admission) = if held {
-        let admissions = r#""admissions": { "batch": { "enabled": true, "mode": "enforce",
-            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 1 }],
-            "queue_timeout_ms": 1000, "queue_size": 8,
-            "retry_after_s": { "min": 1, "max": 2 } } },"#;
+        let admissions = r#""admissions": { "batch": {
+            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
+            "scheduler": { "mode": "enforce", "retry_after_s": { "min": 1, "max": 2 },
+              "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }] } } },"#;
         (admissions, r#", "admission": "batch""#)
     } else {
         ("", "")
@@ -61,10 +72,10 @@ fn by_estimate(held: bool) -> AppliedSpec {
           {admissions}
           "bindings": [
             {{ "match": {{ "model": "{BOOKED}", "uncached_tokens": {{ "min": 6144 }} }},
-              "profile": "cold" }},
+              "profile": "cold"{key} }},
             {{ "match": {{ "model": "{BOOKED}", "uncached_tokens": {{ "min": 2048 }} }},
-              "profile": "part"{admission} }},
-            {{ "profile": "warm" }}
+              "profile": "part"{admission}{key} }},
+            {{ "profile": "warm"{key} }}
           ]
         }}"#
     );
@@ -150,6 +161,34 @@ fn a_frame_is_decided_by_the_binding_its_estimate_finds() {
         .expect("the case's frame has facts");
     facts.block_size = 0;
     assert_eq!(decided_under(&bed, stateless), Some(PART), "by the view's");
+}
+
+/// A frame that names its worker takes no estimate: it is decided under
+/// the binding that its whole prompt finds, where its gateway read the
+/// number. Here each binding names one routing key with a target source,
+/// and the controller's index says that its one worker holds 256 blocks. A
+/// prompt of 512 blocks whose first 256 are those is estimated at 4,096
+/// tokens and goes by `part`. The same prompt with a number counts whole,
+/// at 8,192 tokens: `cold` decides it, on the worker the number counts. A
+/// number past that worker sheds the request under the name of a named
+/// worker: the number is read under such a document.
+#[test]
+fn a_frame_that_names_its_worker_is_decided_by_its_whole_prompt() {
+    let (bed, _) = holding_a_head(estimating(false, NUMBERED));
+    let naming = |id: u8, number: u32| {
+        let mut frame = prompt_of(id, 512);
+        frame.named_worker = Some(number);
+        frame
+    };
+    assert_eq!(
+        decided_under(&bed, prompt_of(1, 512)),
+        Some(PART),
+        "estimated"
+    );
+    assert_eq!(decided_under(&bed, naming(2, 0)), Some(COLD), "whole");
+    let past = answered(&bed, naming(3, 7));
+    let missed = Some((ShedReason::NoEndpoints, "target-worker"));
+    assert_eq!(shed_of(&past), missed, "{past:?}");
 }
 
 /// The estimate counts a worker's second cache group by the size of a

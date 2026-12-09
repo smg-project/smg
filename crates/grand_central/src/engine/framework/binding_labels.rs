@@ -1,7 +1,7 @@
 //! A binding that holds its workers to labels.
 //!
-//! A document's binding may list label selectors in its `match`
-//! (`match.labels`). They are a fact of a worker and none of a request: the
+//! A document's binding may list label selectors under `labels`.
+//! They are a fact of a worker and none of a request. The
 //! binding takes the requests its other fields take, and its profile is
 //! shown the workers whose rows carry every selector listed, and no other.
 //! Each selector is one the document's view lists (`view.labels`), so a
@@ -284,10 +284,9 @@ impl Engine {
     /// the binding that takes them all ([`Self::binding`]). `None` where
     /// that binding lists no label, and where no one binding takes the
     /// model's every request: its first asks a fact of the request, or
-    /// none names the model. `None` too at a phase the binding's plan
-    /// places no request of: a pair's phase under a single binding, the
-    /// single phase under a pair's. Under a document that holds no binding
-    /// to labels it is one read of a flag.
+    /// none matches the model at this phase. `None` too for a `single`
+    /// binding at `prefill`, `decode` or `encode`. Under a document that
+    /// holds no binding to labels it is one read of a flag.
     #[cfg(feature = "in-process")]
     pub(crate) fn labels_for(&self, model: &str, phase: Phase) -> Option<u64> {
         if !self.holds_labels() {

@@ -17,7 +17,7 @@ categories = ["web-programming", "network-programming"]
 
 [features]
 default = ["grpc-client", "jemalloc-stats", "providers"]
-gateway-api = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:x509-parser"]
+gateway-api = ["dep:hyper", "hyper-util/client-legacy", "dep:hyper-rustls", "dep:x509-parser", "dep:smg-gateway-api", "smg-gateway-api/kubernetes"]
 tokenizers-v1 = ["llm-tokenizer/tokenizers-v1"]
 grpc-client = []
 jemalloc-stats = ["tikv-jemallocator/stats", "dep:tikv-jemalloc-ctl"]
@@ -95,8 +95,6 @@ uuid = { workspace = true, features = ["serde", "fast-rng"] }
 openai-protocol = { workspace = true, features = ["axum"] }
 smg-worker = { workspace = true, features = ["axum", "metrics", "runtime", "workflow"] }
 smg-service-discovery = { workspace = true, features = ["consul", "file", "fs-watch", "kubernetes", "slurm"] }
-reasoning-parser.workspace = true
-tool-parser.workspace = true
 smg-symphony.workspace = true
 smg-response-template = { workspace = true, features = ["symphony"] }
 wfaas.workspace = true
@@ -112,6 +110,7 @@ smg-wasm = { workspace = true, features = ["storage-hooks"] }
 smg-mesh.workspace = true
 smg-rl.workspace = true
 smg-grand-central = { workspace = true, features = ["in-process", "operator", "follower"] }
+smg-gateway-api = { workspace = true, optional = true }
 smg-grpc-client.workspace = true
 engine-zmq-client.workspace = true
 engine-zmq-adapter.workspace = true
@@ -131,7 +130,7 @@ bytes.workspace = true
 http-body = "1.0"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"], optional = true }
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"], optional = true }
+hyper-util = { version = "0.1", features = ["http1", "http2", "server-auto", "service", "tokio"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12", "native-tokio", "webpki-tokio"], optional = true }
 futures-util = "0.3"
 pin-project-lite = "0.2"
@@ -168,6 +167,7 @@ chrono = { workspace = true, features = ["clock"] }
 toml = "1.1"
 
 [dev-dependencies]
+tokio-tungstenite = "0.29.0"
 # Self dev-dependency: turns on `test-util` for this crate's own test targets,
 # and only that. Without `default-features = false` the default set (including
 # the provider routers) would leak into every test target whatever features the

@@ -16,7 +16,7 @@ pub enum AppProtocol {
 }
 
 /// A valid backend of a rule.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackendTarget {
     /// A Kubernetes Service port.
     Service {

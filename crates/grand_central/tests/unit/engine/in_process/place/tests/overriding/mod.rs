@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    document::spec::{Override, SpecError},
+    document::spec::{Override, ProfileNames, SpecError},
     engine::{
         decision::PROFILE_OVERRIDE,
         in_process::{document::SingleFirst, single::ID_RUN},
@@ -163,7 +163,7 @@ fn a_profile_the_hosts_judge_refuses_is_one_no_request_names() {
     // A host that binds no rotation.
     let judge = |document: &PolicySpec| {
         let mut bound = document.bindings.iter().map(|binding| &binding.profile);
-        if bound.any(|profile| profile.as_deref() == Some("turns")) {
+        if bound.any(|profile| profile.as_ref().and_then(ProfileNames::one) == Some("turns")) {
             return Err(refusal());
         }
         Ok(())
@@ -249,8 +249,7 @@ fn a_named_request_is_asked_first_what_its_profiles_spec_asks() {
         document.profiles.insert("turns".to_owned(), turns);
         document.profiles.insert("whole".to_owned(), whole);
         let binding = &mut document.bindings[0];
-        binding.profile = Some(own.to_owned());
-        binding.profiles.clear();
+        binding.profile = Some(own.into());
         binding.profile_override = Override::Allowed;
         let engine = hosted(naming(&document));
         let first = |name: &[u8]| {
@@ -558,7 +557,7 @@ fn the_spec_in_force_says_what_a_named_request_reads() {
         let first = spec(r#"{ "profile": "first" }"#).profiles.remove("first");
         let first = first.expect("the profile that takes the first worker");
         document.profiles.insert("first".to_owned(), first);
-        document.bindings[0].profile = Some("first".to_owned());
+        document.bindings[0].profile = Some("first".into());
         document.bindings[0].profile_override = word;
         naming(&document)
     };

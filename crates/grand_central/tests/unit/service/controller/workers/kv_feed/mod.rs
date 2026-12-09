@@ -493,6 +493,8 @@ mod tests {
             .await
             .expect("the mock worker's listener binds");
         let addr = listener.local_addr().expect("the mock worker's address");
+        // A port handed out again keeps a finished engine's overrides.
+        mock_worker::overrides::fresh_for_port(addr.port());
         let url = format!("grpc://{addr}");
         let tokens = [1, 2, 3, 4];
         let block_size = tokens.len() as u32;
@@ -521,6 +523,7 @@ mod tests {
         let idle_addr = idle_listener
             .local_addr()
             .expect("the second mock worker's address");
+        mock_worker::overrides::fresh_for_port(idle_addr.port());
         let idle_url = format!("grpc://{idle_addr}");
         let idle_row = WorkerFacts {
             engine_kind: row.engine_kind.clone(),
@@ -673,6 +676,8 @@ mod tests {
             .await
             .expect("the mock worker's listener binds");
         let addr = listener.local_addr().expect("the mock worker's address");
+        // A port handed out again keeps a finished engine's overrides.
+        mock_worker::overrides::fresh_for_port(addr.port());
         let url = format!("grpc://{addr}");
         // An engine that keeps a prefix cache serves the event stream, and
         // its load records ride that stream from the subscription on.

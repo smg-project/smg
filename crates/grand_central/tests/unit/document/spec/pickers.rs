@@ -90,12 +90,15 @@ fn the_manual_preset_states_its_whole_rule() {
 fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
     for (prefill, decode) in [("q", "q"), ("sticky", "sticky")] {
         let epd = doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},"bindings":[{{"plan":"epd","profiles":{{"encode":"sticky","prefill":"{prefill}","decode":"{decode}"}}}}]}}"#
+            r#"{{"apiVersion":"smg.policy/v1",
+                "profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},
+                "bindings":[{{"plan":"epd",
+                  "profile":{{"encode":"sticky","prefill":"{prefill}","decode":"{decode}"}}}}]}}"#
         ));
         assert_eq!(
             not_in_build(&epd),
             (
-                "bindings[0].profiles.encode".to_string(),
+                "bindings[0].profile.encode".to_string(),
                 "a picker that places by the sessions rule on the encode side"
             ),
             "{prefill} and {decode}"
@@ -106,12 +109,16 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
     // other on the prefill side.
     for (encode, prefill) in [("held", "sticky"), ("sticky", "held")] {
         let epd = doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"held":{{"pick":"manual"}},"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},"bindings":[{{"plan":"epd","profiles":{{"encode":"{encode}","prefill":"{prefill}","decode":"q"}}}}]}}"#
+            r#"{{"apiVersion":"smg.policy/v1",
+                "profiles":{{"held":{{"pick":"manual"}},"q":{{"pick":"random"}},
+                            "sticky":{{"pick":"manual"}}}},
+                "bindings":[{{"plan":"epd",
+                  "profile":{{"encode":"{encode}","prefill":"{prefill}","decode":"q"}}}}]}}"#
         ));
         assert_eq!(
             not_in_build(&epd),
             (
-                "bindings[0].profiles.encode".to_string(),
+                "bindings[0].profile.encode".to_string(),
                 "a picker that places by the sessions rule on the encode side"
             ),
             "{encode} on the encode side"
@@ -120,9 +127,9 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
     // On a side of a pair the same profile validates, and so it does
     // under the single plan, here with no rule; the preset is the
     // profile with one.
-    let pair = doc(
-        r#"{"apiVersion":"smg.policy/v1","profiles":{"q":{"pick":"random"},"sticky":{"pick":"manual"}},"bindings":[{"plan":"pd-pair","profiles":{"prefill":"q","decode":"sticky"}}]}"#,
-    );
+    let pair = doc(r#"{"apiVersion":"smg.policy/v1",
+            "profiles":{"q":{"pick":"random"},"sticky":{"pick":"manual"}},
+            "bindings":[{"plan":"pd-pair","profile":{"prefill":"q","decode":"sticky"}}]}"#);
     assert!(pair.validate().is_ok());
     let single = doc(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"sticky":{"pick":"manual"}},"bindings":[{"profile":"sticky"}]}"#,
@@ -301,8 +308,8 @@ fn override_allowed_runs_under_every_plan_of_a_host_in_process() {
     let bound = |plan: &str, word: &str| {
         let profiles = match plan {
             "single" => r#""profile":"p""#,
-            "pd-pair" => r#""plan":"pd-pair","profiles":{"prefill":"p","decode":"q"}"#,
-            _ => r#""plan":"epd","profiles":{"encode":"q","prefill":"p","decode":"q"}"#,
+            "pd-pair" => r#""plan":"pd-pair","profile":{"prefill":"p","decode":"q"}"#,
+            _ => r#""plan":"epd","profile":{"encode":"q","prefill":"p","decode":"q"}"#,
         };
         spec_with_binding(&format!(r#"{{{profiles},"override":"{word}"}}"#))
     };
@@ -353,7 +360,10 @@ fn the_manual_picker_runs_on_the_pairs_two_sides_of_epd() {
     let rule = r#","sessions":{"sticky_header":"x-session-id","inflight_cap":65535}"#;
     let epd = |prefill: &str, decode: &str, rule: &str| {
         doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},"bindings":[{{"plan":"epd","profiles":{{"encode":"q","prefill":"{prefill}","decode":"{decode}"}}{rule}}}]}}"#
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},
+                "profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},
+                "bindings":[{{"plan":"epd",
+                  "profile":{{"encode":"q","prefill":"{prefill}","decode":"{decode}"}}{rule}}}]}}"#
         ))
     };
     for (prefill, decode) in [("sticky", "sticky"), ("sticky", "q"), ("q", "sticky")] {
@@ -372,7 +382,7 @@ fn the_manual_picker_runs_on_the_pairs_two_sides_of_epd() {
 fn a_pairs_sessions_rule_is_in_the_build_of_a_host_whose_leases_are_on_file() {
     let rule = r#"{"sticky_header":"x-session-id","inflight_cap":65535}"#;
     let pair = format!(
-        r#"{{"plan":"pd-pair","profiles":{{"prefill":"q","decode":"q"}},"sessions":{rule}}}"#
+        r#"{{"plan":"pd-pair","profile":{{"prefill":"q","decode":"q"}},"sessions":{rule}}}"#
     );
     let pair = spec_with_binding(&pair);
     assert!(pair.validate_in(&StageRegistry::builtin(), &[]).is_ok());
@@ -453,8 +463,8 @@ fn the_tempered_picker_runs_where_best_runs_and_at_zero_decides_as_it_does() {
     for binding in [
         r#"{"profile":"t"}"#,
         r#"{"profile":"q","shadow":"t"}"#,
-        r#"{"plan":"pd-pair","profiles":{"prefill":"t","decode":"t"}}"#,
-        r#"{"plan":"epd","profiles":{"encode":"t","prefill":"t","decode":"t"}}"#,
+        r#"{"plan":"pd-pair","profile":{"prefill":"t","decode":"t"}}"#,
+        r#"{"plan":"epd","profile":{"encode":"t","prefill":"t","decode":"t"}}"#,
     ] {
         let built = bound(binding).validate_in(&StageRegistry::builtin(), &[]);
         assert!(built.is_ok(), "{binding}: {:?}", built.err());

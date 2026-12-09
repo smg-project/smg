@@ -116,6 +116,7 @@ fn a_placement_says_a_pairs_words_and_names_the_workers_that_served() {
         Arc::clone(prefill),
         Some(Arc::clone(decode)),
         |_| Default::default(),
+        |_| (),
     );
     let mut placement = placement.expect("a placement");
     assert!(Arc::ptr_eq(&placement.worker, prefill));
@@ -145,6 +146,7 @@ fn a_placement_says_a_pairs_words_and_names_the_workers_that_served() {
         Arc::clone(prefill),
         Some(Arc::clone(decode)),
         |_| Default::default(),
+        |_| (),
     );
     let mut unsent = unsent.expect("a placement");
     unsent.sent(Side::Encode);
@@ -591,6 +593,51 @@ fn a_pairs_word_is_told_wherever_the_document_hears_a_word_of_a_lease() {
         [("completed", Side::Prefill), ("completed", Side::Decode)]
     );
     assert_eq!(told_of(EventKind::Released), [("released", Side::Prefill)]);
+}
+
+/// The word of a hearer of a lease's words for whether a stage of its
+/// own takes a lease's end ([`Issuing::takes_completed`]), which the rule
+/// of a pair's words asks ahead of an end's word. The engine says yes
+/// under a document whose one stage takes a completion, and so does the
+/// engine whole as a controller names it for a lease of the document's
+/// own generation. Each says no under a document whose stage takes
+/// another kind of word. Under one that hears no word of a lease the
+/// engine says no, and so does what it kept of an earlier generation.
+#[test]
+fn an_engine_says_whether_a_stage_of_its_own_takes_an_end() {
+    use crate::engine::framework::Issuing;
+    let kinds = [
+        EventKind::Issued,
+        EventKind::Dispatched,
+        EventKind::Completed,
+        EventKind::Released,
+    ];
+    for kind in kinds {
+        let host = Host::under(hearing_only(kind), 1, 1);
+        let document = host.engine.in_force();
+        let takes = Issuing::takes_completed(document.spec.engine());
+        assert_eq!(takes, kind == EventKind::Completed, "{kind:?}");
+        // The engine whole, as a controller names it: every profile
+        // stood, so the list's answer is the walk's.
+        #[cfg(feature = "controller")]
+        {
+            let whole = Issuing::takes_completed(document.spec.engine().stands());
+            assert_eq!(
+                whole,
+                kind == EventKind::Completed,
+                "{kind:?}: the engine whole"
+            );
+        }
+    }
+    let mut plain =
+        PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets");
+    plain.generation = 3;
+    let digest = plain.digest().expect("a digest");
+    let plain = AppliedSpec::validate_digested(&plain, digest, &StageRegistry::builtin(), &[]);
+    let host = Host::under((plain.expect("a valid document"), Arc::default()), 1, 1);
+    let document = host.engine.in_force();
+    assert!(!Issuing::takes_completed(document.spec.engine()));
+    assert!(!Issuing::takes_completed(document.stood_at(1)));
 }
 
 /// A pair's decision alone ([`decide`]) is the decision its leasing form

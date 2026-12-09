@@ -153,7 +153,6 @@ The costs of (b):
 - The document comes by the controller's push.
   The controller sends it on the session, and the gateway puts each push it takes in force on its own engine.
   A pushed block size moves the page of the trees the gateway lends that engine.
-  A push with a shadow outside the `single` phase is refused as a start refuses it (section 11).
 
 - Gateways and controller must be built with the same stages.
 
@@ -216,8 +215,24 @@ A request the draw takes is decided whole under the canary's profile, in the pla
 That decision is a live one.
 Its lease is the one issued, its trace names the canary profile, and its words are told as every lease's are (section 6).
 No request of such a binding is answered by one pick, and none the canary takes by the rows its key names.
-The canary profile decides over what the binding's own profile is handed, so the validator takes it only where that is what it would be handed live: the same affinity rows or no column.
-A hash ring is the one thing it may read by a place of its own, on a binding of one profile: by another form than the binding's own profile, by another depth of the prefix form, or behind an own profile that reads no ring.
+The canary profile decides over what the binding's own profile is handed, so the validator takes it where that is what it would be handed live: the same affinity rows or no column.
+On a binding of one profile it may read two things of its own.
+They are affinity rows behind an own profile that reads none, and a hash ring by a place of its own.
+A canary profile that is named rows behind an own profile that reads no affinity column holds the place's holders alone (`Canary::holds_alone`).
+A host keeps one table of a list's holders and no second one, and reads it there by the canary profile's cap, ruling and record (`Engine::holders`).
+A request the canary takes is named its holders from that table and its send is kept there.
+A request the canary leaves is the binding's own profile's: it is decided by the form of a request that is named none, states no overlap and writes no record.
+So the canary profile learns of the sends it decided, and of every other prompt from the workers' cache events alone.
+A host that brings its own decision asks no canary (`Engine::decide`).
+So the lookup's own entry (`overlap::decide`) names no request of such a place its holders.
+The engine's own decision asks its canary ahead of the lookup.
+Such a canary is refused beside a shadow.
+A shadow on its binding is asked by a form that names every request.
+Another binding's shadow of the same model may keep the record of sent prefixes for itself alone.
+It is refused on a pair's side and in a document that matches by a fact of the request.
+So is a canary profile that reads the rows another way than the binding's own profile.
+It may read a hash ring by a place of its own too.
+That is another form than the binding's own profile, another depth of the prefix form, or a ring behind an own profile that reads none.
 Where no ring is lent, each ring stage places by its own ring, the canary's too.
 Under a lender, a request is made with its places stated by the binding's own profile's word.
 A host that asks by the placing calls asks the canary once, of the made request, and states a request the canary takes the canary profile's places in the place of the binding's own (`Canary::ring_of_its_own`): one list a request, the deciding profile's.
@@ -242,7 +257,7 @@ Under `enforce` it runs in a host that says it holds requests: such a host that 
 The standalone service takes that mode: an ask that says its host holds requests takes a ticket there, and any other ask is shed where it would be held.
 On an `epd` binding it takes that mode too: a frame with an item takes a ticket there.
 
-A `pd-pair` binding names its canary's profiles by side (`canary.profiles`), as it names its own, and a side left out keeps the binding's profile.
+A `pd-pair` binding names its canary's profiles by side (`canary.profile`), as it names its own, and a side left out keeps the binding's profile.
 An `epd` binding names its canary the same way, for the two sides of its pair and for its encode side.
 An encode request's pair is decided by the pair's own decision.
 Each item's encoder is decided by the profile the canary names for the encode side, for a request the canary takes, and by the binding's own encode profile for every other and under a canary that names none.

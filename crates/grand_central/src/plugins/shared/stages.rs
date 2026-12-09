@@ -29,6 +29,8 @@
 use std::sync::Arc;
 
 use super::config::Failure;
+#[cfg(feature = "controller")]
+use crate::document::spec::Digest;
 use crate::{
     document::spec::Needs,
     engine::{
@@ -145,6 +147,31 @@ pub trait Loaded: Send + Sync + 'static {
         let _ = kind;
         true
     }
+}
+
+/// What a loaded plugin shows an operator of itself: the controller's
+/// snapshot tells it, a row a plugin
+/// ([`plugins::shown`](crate::plugins::shown)). Each kind of this crate
+/// answers it off its own counters, by atomic reads alone: the read takes
+/// no lock and waits for no decision. The counts are of the decisions
+/// this process made.
+#[cfg(feature = "controller")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Shown {
+    /// The digest of the bytes the host handed at the load, and none of a
+    /// kind that is handed no bytes.
+    pub(crate) digest: Option<Digest>,
+    /// What stands of the plugin now. Each kind says what it counts.
+    pub(crate) instances: u32,
+    /// Calls that trapped.
+    pub(crate) traps: u64,
+    /// The budget hits the plugin ran out of under its own bounds: the
+    /// ones its breaker counts as failures.
+    pub(crate) budget_hits: u64,
+    /// Stages the plugin declined.
+    pub(crate) declines: u64,
+    /// Whether the plugin's breaker is open at the read.
+    pub(crate) breaker_open: bool,
 }
 
 /// One engine build's hold on a loaded plugin, as the validator asks it for

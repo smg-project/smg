@@ -436,3 +436,51 @@ async fn a_peer_that_suspected_this_node_takes_its_entry_and_its_leave() {
         (NodeStatus::Leaving as i32, 4)
     );
 }
+
+/// A member that missed a node's leave and then probed the stopped node
+/// holds it `Suspected` at the version the node wrote `Leaving` at. The
+/// two entries meet in either order, and the member holds `Leaving`. A
+/// member held `Alive` at that version keeps it: the leave takes the place
+/// of a suspicion alone.
+#[test]
+fn a_leave_beats_a_suspicion_at_the_same_version_in_either_order() {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use parking_lot::RwLock;
+
+    use super::{status_of, ClusterState, GossipService, NodeState, NodeStatus};
+
+    let address: SocketAddr = "127.0.0.1:39531".parse().unwrap();
+    let node_d = |status: NodeStatus| NodeState {
+        name: "node-d".to_string(),
+        address: "127.0.0.1:39532".to_string(),
+        status: status as i32,
+        version: 2,
+        ..Default::default()
+    };
+    let kept = [
+        (NodeStatus::Suspected, NodeStatus::Leaving),
+        (NodeStatus::Leaving, NodeStatus::Suspected),
+        (NodeStatus::Alive, NodeStatus::Leaving),
+    ]
+    .map(|(held, incoming)| {
+        let state: ClusterState = Arc::new(RwLock::new(BTreeMap::from([(
+            "node-d".to_string(),
+            node_d(held),
+        )])));
+        let service = GossipService::new(Arc::clone(&state), address, address, "node-a");
+        service.merge_state(vec![node_d(incoming)]);
+        let entry = state.read()["node-d"].clone();
+        (status_of(&entry), entry.version)
+    });
+
+    assert_eq!(
+        kept,
+        [
+            (NodeStatus::Leaving, 2),
+            (NodeStatus::Leaving, 2),
+            (NodeStatus::Alive, 2)
+        ],
+        "held Suspected, then took Leaving; held Leaving or Alive, kept it"
+    );
+}

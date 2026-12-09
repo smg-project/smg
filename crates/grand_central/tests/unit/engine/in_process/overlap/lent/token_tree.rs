@@ -180,6 +180,132 @@ fn a_text_request_under_a_unit_states_its_match_in_bytes() {
     assert_eq!(tokens.tree, Some(TreeMatch::new(8 * BLOCK, 8 * BLOCK)));
 }
 
+/// The same beside an index of cache events that holds a block. A request
+/// hashed by its text reads no index. So a host that lends no string tree
+/// is asked for its token tree beside one too, and has such a request
+/// decided inside the tree's match there. A request hashed by its token
+/// ids is the index's beside it, as before: its host is asked no entry,
+/// and the tree takes nothing of it.
+#[test]
+fn a_text_request_under_a_unit_is_decided_in_the_tree_beside_an_index() {
+    const PAGE: u32 = 2;
+    const WINDOW: u32 = BLOCK * crate::engine::TEXT_BYTES_PER_TOKEN;
+    let (affinity, tree) = lending_by(PAGE as usize, true);
+    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    // Eight windows behind one page of a partition, a page a window.
+    let ids: Vec<u32> = (100..100 + PAGE).chain(7_000..7_000 + 8 * PAGE).collect();
+    let facts = |hash_kind, block_size| RequestFacts {
+        model: MODEL,
+        seed: 7,
+        now_micros: NOW,
+        prompt_tokens: 8 * BLOCK,
+        hash_kind,
+        block_size,
+        ..RequestFacts::default()
+    };
+    let named = |facts: &RequestFacts<'_>, pages: usize, target: Option<u32>| {
+        let ids = &ids[..(1 + pages) * PAGE as usize];
+        let mut key = TokenKey::of(Cow::Borrowed(ids), PAGE as usize);
+        key.page_tokens = BLOCK;
+        bed.decide_keyed(facts, Some(key), target)
+    };
+    let text = facts(HashKind::Text, WINDOW);
+    let first = named(&text, 5, Some(1));
+    assert!(first.is_none_or(|named| named.holders.is_empty()));
+    // The first five windows stand in the tree for the worker at 1.
+    let entry = (1 + 5) * PAGE as usize;
+    assert_eq!(tree.total_token_size(), entry, "the tree took the entry");
+    let partly = named(&text, 8, Some(1)).expect("rows named");
+    assert_eq!(partly.holders, [(1, 0, 5)]);
+    assert_eq!(partly.tree, Some(TreeMatch::new(5 * WINDOW, 8 * WINDOW)));
+    // A request hashed by its token ids is the index's: its host is asked
+    // no entry, the decision is handed no match, and the tree stands.
+    let held = tree.total_token_size();
+    let asked = Cell::new(0);
+    decide(
+        &bed.affinity,
+        &bed.pool,
+        &bed.spec,
+        &bed.workers,
+        &bed.ids,
+        &mut facts(HashKind::Token, BLOCK),
+        None,
+        |_| {
+            asked.set(asked.get() + 1);
+            None
+        },
+        || None,
+        |_| true,
+        |facts| {
+            assert!(facts.named.is_none_or(|named| named.tree.is_none()));
+            picked(2, bed.ids[2])
+        },
+    );
+    assert_eq!(asked.get(), 0, "a request of token ids is asked no entry");
+    assert_eq!(tree.total_token_size(), held, "the index decides it");
+}
+
+/// A host that lends its string tree is asked for no token tree beside an
+/// index that holds a block. Its request of text is decided inside the
+/// string tree, asked its text entry once and no token entry. Its request
+/// of token ids is the index's, asked neither. So a host that holds a
+/// request's text pays nothing for the host that holds none.
+#[test]
+fn a_host_that_lends_both_trees_is_asked_for_no_token_tree_beside_an_index() {
+    let index = Arc::new(ChainIndex::new());
+    store(&index, 0, &[7]);
+    let tree = Arc::new(TokenTree::with_config(BLOCK as usize, Default::default()));
+    let host = Arc::new(Host {
+        index: Some(index),
+        tree: Some(Arc::clone(&tree)),
+        text: Some(Arc::new(StringTree::new())),
+        ..Host::default()
+    });
+    let affinity = Affinity::default();
+    affinity.set_indexes(Arc::clone(&host) as Arc<dyn CacheIndexes>);
+    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    // How often a decision of `facts` asks for each entry, where the
+    // request names `key` in the token tree and `words` in the string tree.
+    let asks = |facts: &RequestFacts<'_>, key: &[u32], words: Option<&str>| {
+        let (keyed, worded) = (Cell::new(0), Cell::new(0));
+        decide(
+            &bed.affinity,
+            &bed.pool,
+            &bed.spec,
+            &bed.workers,
+            &bed.ids,
+            &mut { *facts },
+            None,
+            |_| {
+                keyed.set(keyed.get() + 1);
+                Some(TokenKey::of(Cow::Borrowed(key), 0))
+            },
+            || {
+                worded.set(worded.get() + 1);
+                words.map(|text| TextKey {
+                    text: Cow::Borrowed(text),
+                    marker: 0,
+                })
+            },
+            |_| true,
+            |_| picked(1, bed.ids[1]),
+        );
+        (keyed.get(), worded.get())
+    };
+    let (ids, words) = (tokens(3_000, 4), text(3_000, 4));
+    let (tokenized, of_text) = (hashed(&ids), worded(&words));
+    let entries = asks(&request(&of_text, 7, NOW), &ids, Some(&words));
+    assert_eq!(entries, (0, 1), "a request of text");
+    let entries = asks(&request(&tokenized, 7, NOW), &ids, None);
+    assert_eq!(entries, (0, 0), "a tokenized request");
+    // One table was read: its host was asked for its index, and no more.
+    assert_eq!(host.asked.load(Ordering::Relaxed), 1, "no token tree");
+    // The text stands in the string tree for the worker picked, and the
+    // token tree took nothing.
+    assert_eq!(bed.worded(&words, 0, None), [(1, 0, 4)]);
+    assert_eq!(tree.total_token_size(), 0);
+}
+
 /// Two conversations that begin alike for longer than a host hashes are each
 /// named their own worker, by every block they were sent: the tree matches
 /// the whole prompt. The record of hashed prefixes holds the first 256
@@ -309,10 +435,12 @@ fn a_tree_names_every_worker_at_an_address_and_nobody_at_a_strangers() {
 /// The host is asked for the entry once a decision, with the tree's page,
 /// here four of the document's blocks, and only where it lends the place a
 /// tree: not where it lends none, and not under a profile that reads no
-/// affinity. A list's table that read the model's index as holding a block
-/// asks for the token tree only under a profile that reads its holders in
-/// a tree alone
+/// affinity. Beside an index that holds a block a request of token ids is
+/// asked for none, unless its profile reads its holders in a tree alone
 /// (`a_reader_of_sent_prefixes_alone_is_decided_in_the_token_tree_beside_an_index`).
+/// The token tree a list's table asks for there, of a host that lends no
+/// string tree, is read by a request of text alone
+/// (`a_text_request_under_a_unit_is_decided_in_the_tree_beside_an_index`).
 #[test]
 fn the_entry_is_asked_for_once_and_only_where_the_host_lends_a_tree() {
     let hashes = prompt(1_000, 4);

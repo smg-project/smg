@@ -287,16 +287,19 @@ impl std::str::FromStr for Role {
     }
 }
 
-/// The scheduler proto a gRPC worker serves (`--grpc-wire`): one of the
-/// three engine wires the gateway's gRPC client speaks. The canned and
-/// scripted answers, the realistic engine, the rank placement and the roles
-/// are the same behind each; the wire module shapes the messages.
+/// The scheduler proto a gRPC worker serves (`--grpc-wire`): four of the
+/// engine wires the gateway's gRPC client speaks (all but MLX). The canned and
+/// scripted answers, the realistic engine and the rank placement are the
+/// same behind each, and so are the roles but on the TensorRT-LLM wire, which
+/// takes none; the wire module shapes the messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SchedulerWire {
     #[default]
     TokenSpeed,
     Vllm,
     Sglang,
+    /// The TensorRT-LLM engine's service, served with no role.
+    Trtllm,
 }
 
 impl SchedulerWire {
@@ -315,7 +318,7 @@ impl SchedulerWire {
         match self {
             Self::TokenSpeed => "kv_bootstrap_info",
             Self::Vllm => "kv_transfer_params_json",
-            Self::Sglang => "disaggregated_params",
+            Self::Sglang | Self::Trtllm => "disaggregated_params",
         }
     }
 
@@ -335,6 +338,7 @@ impl SchedulerWire {
             Self::TokenSpeed => "tokenspeed",
             Self::Vllm => "vllm",
             Self::Sglang => "sglang",
+            Self::Trtllm => "trtllm",
         }
     }
 }
@@ -347,8 +351,9 @@ impl std::str::FromStr for SchedulerWire {
             "tokenspeed" => Ok(Self::TokenSpeed),
             "vllm" => Ok(Self::Vllm),
             "sglang" => Ok(Self::Sglang),
+            "trtllm" => Ok(Self::Trtllm),
             other => Err(format!(
-                "--grpc-wire must be tokenspeed|vllm|sglang, got {other}"
+                "--grpc-wire must be tokenspeed|vllm|sglang|trtllm, got {other}"
             )),
         }
     }
@@ -766,6 +771,13 @@ impl Config {
                  needs --grpc-wire tokenspeed, not {}",
                 cfg.grpc_wire.as_str()
             ));
+        }
+        if cfg.role.is_some() && cfg.grpc_count > 0 && cfg.grpc_wire == SchedulerWire::Trtllm {
+            return Err(
+                "--worker-type is not served on --grpc-wire trtllm: a worker of that wire \
+                 answers whole requests and takes no role"
+                    .to_string(),
+            );
         }
         if cfg.role.is_some() && cfg.http_count > 0 && (cfg.grpc_count > 0 || cfg.zmq_count > 0) {
             return Err(
@@ -1296,8 +1308,9 @@ pub fn usage() -> String {
                                 rank, an unpinned one on the rank with the fewest of its own requests,\n\
                                 GetLoads and the KV-event stream report per rank; no\n\
                                 --kv-events-zmq-base-port publisher (it would carry rank 0 alone)\n\
-       --grpc-wire <tokenspeed|vllm|sglang>  the scheduler proto the gRPC workers serve (default\n\
-                                tokenspeed): the same answers, engine, ranks and roles behind each;\n\
+       --grpc-wire <tokenspeed|vllm|sglang|trtllm>  the scheduler proto the gRPC workers serve\n\
+                                (default tokenspeed): the same answers, engine and ranks behind\n\
+                                each, and the roles behind each but trtllm;\n\
                                 the gateway detects the runtime from it (--capture: tokenspeed only)\n\
        --grpc-max-message-bytes <n>  largest gRPC message a worker decodes or encodes, in bytes\n\
                                 (default none, as the engine servicers; tonic's own default is 4 MiB)\n\
@@ -2022,7 +2035,7 @@ mod tests {
     /// another; a wire the gateway's client does not speak is refused, and
     /// the last flag wins, as a class's own argument after a lane's.
     #[test]
-    fn the_grpc_wire_defaults_to_tokenspeed_and_takes_the_three_names() {
+    fn the_grpc_wire_defaults_to_tokenspeed_and_takes_the_four_names() {
         let grpc = ["--grpc-base-port", "19000", "--grpc-count", "1"];
         assert_eq!(
             parse(&grpc).expect("defaults").grpc_wire,
@@ -2032,6 +2045,7 @@ mod tests {
             ("tokenspeed", SchedulerWire::TokenSpeed),
             ("vllm", SchedulerWire::Vllm),
             ("sglang", SchedulerWire::Sglang),
+            ("trtllm", SchedulerWire::Trtllm),
         ] {
             let cfg = parse(&[&grpc[..], &["--grpc-wire", name]].concat()).expect(name);
             assert_eq!(cfg.grpc_wire, wire);
@@ -2041,10 +2055,36 @@ mod tests {
             .expect("two flags");
         assert_eq!(last.grpc_wire, SchedulerWire::Sglang);
         let refused =
-            parse(&[&grpc[..], &["--grpc-wire", "trtllm"]].concat()).expect_err("an unknown wire");
+            parse(&[&grpc[..], &["--grpc-wire", "mlx"]].concat()).expect_err("an unknown wire");
         assert!(
-            refused.contains("--grpc-wire must be tokenspeed|vllm|sglang, got trtllm"),
+            refused.contains("--grpc-wire must be tokenspeed|vllm|sglang|trtllm, got mlx"),
             "{refused}"
+        );
+    }
+
+    /// A worker of the TensorRT-LLM wire takes no role: the start refuses
+    /// each role with it, and takes the wire with no role.
+    #[test]
+    fn a_role_on_the_trtllm_wire_is_refused_at_the_start() {
+        let grpc = [
+            "--grpc-base-port",
+            "19000",
+            "--grpc-count",
+            "1",
+            "--grpc-wire",
+            "trtllm",
+        ];
+        for role in ["prefill", "decode", "encode"] {
+            let refused = parse(&[&grpc[..], &["--worker-type", role]].concat())
+                .expect_err("a role on the trtllm wire");
+            assert!(
+                refused.contains("--worker-type is not served on --grpc-wire trtllm"),
+                "{role}: {refused}"
+            );
+        }
+        assert_eq!(
+            parse(&grpc).expect("no role").grpc_wire,
+            SchedulerWire::Trtllm
         );
     }
 

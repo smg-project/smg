@@ -1208,8 +1208,7 @@ struct DiscoveryArgs {
     /// ...) also gives the served model that vendor's contract profile under
     /// both names. An alias that is the name of a checkpoint Symphony lists
     /// gives the served model that checkpoint's table, where the served name
-    /// is not listed, the legacy parsers detect no parser by it and no
-    /// parser name is set for the model; of several such aliases the first
+    /// does not already select a format and no parser name is set for the model; of several such aliases the first
     /// in sorted order gives its table.
     #[arg(long = "model-alias", action = ArgAction::Append, value_parser = parse_model_alias, help_heading = "Service Discovery (Kubernetes)")]
     model_alias: Vec<String>,
@@ -1326,12 +1325,8 @@ struct ServingArgs {
     #[arg(long, value_delimiter = ',', value_parser = parse_access_log_field, help_heading = "Logging")]
     access_log_fields: Vec<AccessLogField>,
 
-    /// Send the response headers that describe how a request was served:
-    /// the worker it went to (x-smg-routed-worker-id) and the parser that
-    /// read the answer (x-smg-parser). Off by default: the worker's header is
-    /// its address, which a client outside the deployment should not see. The
-    /// access log records the worker either way under
-    /// --access-log-fields worker
+    /// Include the routed worker address in the x-smg-routed-worker-id response header.
+    /// The access log can record the worker independently with --access-log-fields worker.
     #[arg(long, default_value_t = false, help_heading = "Logging")]
     debug_headers: bool,
 
@@ -1513,6 +1508,10 @@ struct ServingArgs {
     /// no bound
     #[arg(long, default_value_t = 0, help_heading = "Request Handling")]
     max_connections: usize,
+
+    /// Enable authenticated GET upgrades on /v1/responses for store:false sessions
+    #[arg(long, help_heading = "Request Handling")]
+    enable_responses_websocket: bool,
 
     /// Most client connections the admin listener (--admin-port) holds open
     /// at once, the bound --max-connections puts on the data listener: a
@@ -1758,48 +1757,18 @@ struct ModelArgs {
     tokenizer_cache_l1_max_memory: usize,
 
     // ==================== Parsers ====================
-    /// Parser for reasoning models (e.g., deepseek-r1, qwen3). Under --parser
-    /// symphony, a worker's labels decide for its model, else this flag and
-    /// --tool-call-parser, before Symphony's registry, for every model; a
-    /// name here alone that a table answers to leaves a model the registry
-    /// knows to the registry and reads only the models it does not know: a
-    /// Symphony table's name here (and in
-    /// --tool-call-parser, or there alone) reads them with that table, and
-    /// so does a legacy parser's name whose format a table reads (the
-    /// table's aliases); `hf` reads each with the table its tokenizer's
-    /// response_template compiles into; any other legacy parser's name keeps
-    /// the legacy parsers for them.
+    /// Native Symphony format for reasoning (e.g. qwen3). A known checkpoint keeps
+    /// its native format when only this flag names a format. If both flags name formats,
+    /// --tool-call-parser selects the format for both channels. Worker format labels take
+    /// precedence. Use hf for the tokenizer's response template (the other flag must be hf or unset).
     #[arg(long, help_heading = "Parsers")]
     reasoning_parser: Option<String>,
 
-    /// Parser for tool-call interactions (e.g., json, qwen). Under --parser
-    /// symphony, a worker's labels decide for its model, else this flag, for
-    /// every model, before Symphony's registry, which reads a model it knows
-    /// only where the flags select nothing: a Symphony table's name here (and in
-    /// --reasoning-parser, or here alone) reads them with that table, and
-    /// so does a legacy parser's name whose format a table reads (the
-    /// table's aliases); `hf` reads each with the table its tokenizer's
-    /// response_template compiles into; any other legacy parser's name keeps
-    /// the legacy parsers for them.
+    /// Native Symphony format for tool calls (e.g. json or qwen3). When both flags
+    /// name formats, this format reads both tool calls and reasoning. Worker format labels
+    /// take precedence. Use hf for the tokenizer's response template (the other flag must be hf or unset).
     #[arg(long, help_heading = "Parsers")]
     tool_call_parser: Option<String>,
-
-    /// Which parser reads a chat completion's reasoning and tool calls:
-    /// Symphony (the default) or the per-model parsers (legacy); a model
-    /// whose cards mark a table is read by it under either choice. With
-    /// Symphony, a model's worker labels decide, else --tool-call-parser and
-    /// --reasoning-parser, else Symphony's registry for a model it knows (a
-    /// reasoning name alone that a table answers to comes after the
-    /// registry): a Symphony table's name reads with that table,
-    /// and so does a legacy parser's name whose format a table reads (qwen
-    /// for qwen3, qwen_xml for qwen3_tagged: the table's aliases, so
-    /// existing flags keep a working parser); any other legacy parser's
-    /// name keeps the legacy parsers (the Symphony crate lists each with
-    /// the reason, passthrough among them), and no name leaves the legacy
-    /// parsers to detect. A request's X-SMG-Parser header overrides the
-    /// flag for that request.
-    #[arg(long, default_value = "symphony", value_parser = ["legacy", "symphony"], help_heading = "Parsers")]
-    parser: String,
 
     /// Path to MCP server configuration file
     #[arg(long, help_heading = "Parsers")]
@@ -1968,6 +1937,21 @@ struct IntegrationArgs {
     #[arg(long, help_heading = "TLS/mTLS Security")]
     tls_key_path: Option<String>,
 
+    /// CA certificates (PEM) inbound client TLS certificates are verified
+    /// against (mTLS); several paths per flag, and the flag repeats. Requires
+    /// --tls-cert-path and --tls-key-path
+    #[arg(long, num_args = 1.., help_heading = "TLS/mTLS Security")]
+    tls_client_ca_paths: Vec<String>,
+
+    /// Inbound client certificate verification mode when --tls-client-ca-paths
+    /// is set: required (default when CAs are given) or optional
+    #[arg(
+        long,
+        value_parser = ["required", "optional"],
+        help_heading = "TLS/mTLS Security"
+    )]
+    tls_client_auth: Option<String>,
+
     /// Client certificate (PEM) presented to workers for mTLS; with
     /// --client-key-path, both or neither
     #[arg(long, help_heading = "TLS/mTLS Security")]
@@ -2099,10 +2083,13 @@ struct IntegrationArgs {
     secret_files: SecretFiles,
 
     /// Watch the key files (`--api-key-file`, `--tenant-api-keys-file`,
-    /// `--control-plane-api-keys-file`) and put a changed file's keys in
-    /// force, as `POST /secrets/reload` does: a mounted secret rotated in
-    /// place takes effect without a restart. Off by default; a start with no
-    /// key file has nothing to watch and says so.
+    /// `--control-plane-api-keys-file`), server TLS files (`--tls-cert-path`,
+    /// `--tls-key-path`, `--tls-client-ca-paths`), and worker TLS files
+    /// (`--client-cert-path`, `--client-key-path`, `--ca-cert-paths`) and put
+    /// changed files in force without a restart: a mounted secret or
+    /// certificate rotated in
+    /// place takes effect automatically. Off by default; a start with no
+    /// watched file has nothing to watch and says so.
     #[arg(
         long,
         default_value_t = false,
@@ -2341,8 +2328,8 @@ mod tests {
     use crate::{
         config::{
             CacheIndexKind, ConfigError, ConfigResult, ConsulDiscoveryConfig, DiscoveryConfig,
-            FileDiscoveryConfig, ManualAssignmentMode, ParserChoice, PolicyConfig,
-            SlurmDiscoveryConfig, UnhealthyRemovalScope, DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
+            FileDiscoveryConfig, ManualAssignmentMode, PolicyConfig, SlurmDiscoveryConfig,
+            UnhealthyRemovalScope, DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
         },
         server::posture::SecretSource,
     };
@@ -3384,7 +3371,7 @@ mod tests {
             config.client_identity.is_some(),
             "certificate and key form the identity"
         );
-        assert_eq!(config.client_key_path.as_deref(), Some(key.as_str()));
+        assert_eq!(config.client_key_path(), Some(key.as_str()));
         assert_eq!(config.ca_certificates.len(), 3);
 
         let err = cli_args_from(&["--client-cert-path", &cert])
@@ -3398,6 +3385,83 @@ mod tests {
             "no flags, no client identity"
         );
         assert!(plain.ca_certificates.is_empty(), "no flags, no CA list");
+    }
+
+    #[test]
+    fn server_tls_client_auth_flags_parse_and_validate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cert = dir.path().join("server.crt");
+        let key = dir.path().join("server.key");
+        let ca1 = dir.path().join("ca1.pem");
+        let ca2 = dir.path().join("ca2.pem");
+        std::fs::write(&cert, b"cert-pem").expect("write cert");
+        std::fs::write(&key, b"key-pem").expect("write key");
+        std::fs::write(&ca1, b"ca1-pem").expect("write ca1");
+        std::fs::write(&ca2, b"ca2-pem").expect("write ca2");
+        let cert_s = cert.to_str().expect("utf8");
+        let key_s = key.to_str().expect("utf8");
+        let ca1_s = ca1.to_str().expect("utf8");
+        let ca2_s = ca2.to_str().expect("utf8");
+
+        // Repeatable --tls-client-ca-paths defaults to required client auth
+        let cfg = cli_args_from(&[
+            "--tls-cert-path",
+            cert_s,
+            "--tls-key-path",
+            key_s,
+            "--tls-client-ca-paths",
+            ca1_s,
+            "--tls-client-ca-paths",
+            ca2_s,
+        ])
+        .to_router_config(vec![], vec![])
+        .expect("repeatable client CA paths build");
+        assert_eq!(cfg.server_client_ca_certs().len(), 2);
+        assert_eq!(cfg.server_client_ca_paths(), &[ca1_s, ca2_s]);
+        assert_eq!(
+            cfg.effective_server_client_auth(),
+            Some(crate::config::TlsClientAuthMode::Required)
+        );
+
+        // Explicit --tls-client-auth optional
+        let opt_cfg = cli_args_from(&[
+            "--tls-cert-path",
+            cert_s,
+            "--tls-key-path",
+            key_s,
+            "--tls-client-ca-paths",
+            ca1_s,
+            "--tls-client-auth",
+            "optional",
+        ])
+        .to_router_config(vec![], vec![])
+        .expect("optional client auth builds");
+        assert_eq!(
+            opt_cfg.effective_server_client_auth(),
+            Some(crate::config::TlsClientAuthMode::Optional)
+        );
+
+        // --tls-client-ca-paths without server cert/key is refused
+        let err = cli_args_from(&["--tls-client-ca-paths", ca1_s])
+            .to_router_config(vec![], vec![])
+            .expect_err("client CAs without server TLS refused");
+        assert!(err.to_string().contains("--tls-cert-path"), "{err}");
+
+        // --tls-client-auth without --tls-client-ca-paths is refused
+        let err = cli_args_from(&[
+            "--tls-cert-path",
+            cert_s,
+            "--tls-key-path",
+            key_s,
+            "--tls-client-auth",
+            "required",
+        ])
+        .to_router_config(vec![], vec![])
+        .expect_err("client auth without CAs refused");
+        assert!(err.to_string().contains("--tls-client-ca-paths"), "{err}");
+
+        // Invalid --tls-client-auth value is rejected by clap
+        assert!(CliArgs::try_parse_from(["smg", "--tls-client-auth", "invalid"]).is_err());
     }
 
     #[test]
@@ -3819,6 +3883,17 @@ mod tests {
 
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.max_connections, 0);
+    }
+
+    #[test]
+    fn responses_websocket_requires_the_cli_flag() {
+        let config = |flags: &[&str]| {
+            cli_args_from(flags)
+                .to_router_config(vec![], vec![])
+                .unwrap()
+        };
+        assert!(!config(&[]).enable_responses_websocket);
+        assert!(config(&["--enable-responses-websocket"]).enable_responses_websocket);
     }
 
     /// `--admin-max-connections` is the admin listener's own bound and must
@@ -5256,30 +5331,6 @@ mod tests {
 
         let server_config = cli.to_server_config(router_config).unwrap();
         assert!(!server_config.router_config.engine_metrics);
-    }
-
-    /// Symphony is the default parser in both conversions; `--parser legacy`
-    /// selects the per-model parsers, and any other name is refused by clap.
-    #[test]
-    fn parser_defaults_to_symphony_and_legacy_selects_the_legacy_parsers() {
-        let cli = cli_args_from(&[]);
-        let router_config = cli.to_router_config(vec![], vec![]).unwrap();
-        assert_eq!(router_config.parser, ParserChoice::Symphony);
-        let server_config = cli.to_server_config(router_config).unwrap();
-        assert_eq!(server_config.router_config.parser, ParserChoice::Symphony);
-
-        let cli = cli_args_from(&["--parser", "legacy"]);
-        let router_config = cli.to_router_config(vec![], vec![]).unwrap();
-        assert_eq!(router_config.parser, ParserChoice::Legacy);
-        let server_config = cli.to_server_config(router_config).unwrap();
-        assert_eq!(server_config.router_config.parser, ParserChoice::Legacy);
-
-        let cli = cli_args_from(&["--parser", "symphony"]);
-        assert_eq!(
-            cli.to_router_config(vec![], vec![]).unwrap().parser,
-            ParserChoice::Symphony
-        );
-        assert!(Cli::try_parse_from(["smg", "--parser", "fast"]).is_err());
     }
 
     /// clap rejects out-of-range probe ports at parse time (the `u16`

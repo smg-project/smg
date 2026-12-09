@@ -69,13 +69,13 @@ profiles:
       - healthy
       - has-room:
           used: { load.resident_tokens: 1, sent.tokens: 1, request.prompt_tokens: 1 }
-          capacity: 200000
+          capacity_per_worker: 200000
           headroom: 0.05
     score: [least-load]
     pick: best
 ```
 
-- A worker has room where `used <= (1 - headroom) * capacity`.
+- A worker has room where `used <= (1 - headroom) * capacity_per_worker`.
 
 - `used` adds each named value times its coefficient, in the document's units.
 
@@ -97,7 +97,7 @@ profiles:
 
 - A `sent.` name reads the profile's count of sends, so the profile may set `sent_ttl_ms`.
 
-- `capacity` is a number above zero, or a declared signal written `signal.<name>`.
+- `capacity_per_worker` is a number above zero, or a declared signal written `signal.<name>`.
 
 - A worker whose capacity reads zero or less has no room, and so has one whose capacity has no fresh value.
 
@@ -105,7 +105,7 @@ profiles:
 
 - An empty map is refused by the part it lacks.
 
-- A null under the name is refused with both forms named: a rule with `used` and `capacity`, or the bare name, which reads the host's bit.
+- A null under the name is refused with both forms named: a rule with `used` and `capacity_per_worker`, or the bare name, which reads the host's bit.
   That holds whichever reader takes the document.
 
 - A profile that names the rule is asked a filter at a time.
@@ -134,6 +134,38 @@ A fraction's range includes its ends unless its line says otherwise.
 <!-- scorers: end -->
 
 `least-requests`, `fewest-sessions` and `session-affinity` take a weight and nothing else.
+
+### A request that states a route's rule
+
+A host can state a rule with a request: which workers the request may be sent to.
+Six scorers compare a worker with the others they are handed.
+`prefix-affinity` and `warmup-slice` read the mean of the requests in flight at their spill gate, and `consistent-hash` for its bound where it sets `bounded_load`.
+`least-load`, `resident-work` and `least-cost` cost a worker with no report over the least cost among the workers that report.
+`least-cost` does so where its `unreported` says `over-least`, and it ties the workers within its `margin` of the least cost.
+
+Under a profile that holds one of them, a single request that states a rule is decided among the workers the rule takes.
+So the mean, and the least cost, count no worker the request cannot be sent to.
+The `cache_aware`, `least_load`, `power_of_two` and `prefix_hash` presets are such profiles.
+The engine asks the rule of every worker of the list first.
+It does so in a host's own process: a served controller is sent no rule, and decides over the whole list.
+
+The `power_of_two` preset spares a first attempt that states no demand and no budget that cost, over sixteen workers or more.
+Its two workers are drawn among the ones the rule takes: the rule is asked of each worker a draw lands on, and of no other.
+Where the rule takes too few workers for two draws to hold, it is asked of the list as above.
+So it is over a list that holds a worker of several ranks, and under a spec that names another kind of single place beside such a profile.
+
+A rule that takes few workers runs its draws out often.
+So behind draws that did not hold, the list's next requests under a rule try no draw: one, then three, seven and fifteen, until a draw holds again.
+A list of 64 workers or more waits later and for fewer requests, and one of 4,096 or more does not wait.
+
+Another rule's draw that holds ends that wait.
+So a list keeps, for a while, that a rule taking few of its workers sent it a request.
+A request under a rule then has the rule asked of two workers drawn at random ahead of its draw, and of a third where the two differ.
+Where the rule refuses most of them, no draw is tried: the rule is asked of the list at once.
+So on a list whose requests state two rules, the one that takes few workers pays those calls and not a draw at each request.
+
+Under these scorers a pair and an encode request are not decided so: their first decision reads every worker their filters keep.
+Neither is a request under `bucket`, which places a prefill.
 
 ### `least-load`
 
@@ -313,13 +345,20 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 - The slice gives young or thin workers a share of the misses.
 
-- A single request warms nobody while the model's index of cache events holds no block.
-  A pair's side still warms a young worker there.
-  So does a profile with a plugin's stage, or with warm-up stages that rule differently.
+- A request that gives no token ids takes no turn: one hashed by its text, or one that states no prompt.
+  The slice takes no miss for it and diverts no hit.
+  The classic policy warms on its road of cache events alone.
+
+- Nobody warms while the model's index of cache events holds no block: not at a single request, and not on a pair's side.
+
+- A pair's side warms nobody either while the index holds no block for its own workers, though it holds blocks for the other side's.
+  The classic policy slices a miss to a young worker there.
 
 - Under a `tree` index a single request warms nobody either where `prefix-affinity` reads sent prefixes alone (`source: predictor`) and no other stage reads the index's holders.
   The slice takes no miss there and diverts no hit.
-  A pair's side and those two profiles still warm.
+
+- A pair's side still warms under such an index.
+  So does a profile with a plugin's stage, or with warm-up stages that rule differently.
 
 - It can divert shallow hits to refill a thin cache.
 
@@ -346,11 +385,30 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 - The standalone controller serves this stage: it reports each lease's issue and dispatch to it.
 
+- A worker that an update takes off a model keeps its place and its size range under that model.
+  Its sizes go to the worker below it meanwhile, else to the one above.
+  When it serves the model again, it takes its range back and no other range moves.
+
+- The next worker that registers, of any model or role, settles the kept places at each model's next prefill request.
+  A worker that is back by then keeps its place, and any other loses it: the sizes are split evenly among the workers left.
+
+- A model whose last worker left keeps its booked sizes, and its next workers' ranges are cut from them.
+
 | Parameter | Default | Bound |
 |---|---|---|
 | `abs_threshold` | 64 tokens | 0 to 4,294,967,295. |
 | `rel_threshold` | 1.5 | Finite, 1 or above. |
 | `adjust_interval_s` | 5 | Above zero. The booking window and the adjustment cadence. |
+
+**Limits.**
+The stage keeps the booked sizes of at most 64 models that have no worker.
+Each of them keeps its window of bookings, so 64 such windows may stand.
+Past that, the model that lost its workers first starts again from an even split.
+
+**Differences from the gateway's built-in `bucket`.**
+A worker that lost its place and serves its model again is listed at once, behind the others, and the sizes are split evenly again.
+The built-in policy gives such a worker no size range until another worker registers.
+The built-in policy keeps every model's booked sizes for as long as the gateway runs.
 
 ### `consistent-hash`
 
@@ -529,6 +587,7 @@ With no tree lent, or no entry named, the engine names it no holder.
 Under the kind `hash` no tree is asked for.
 
 - Cache events are token blocks, so the index of cache events is never asked for a text request.
+  A host that lends no string tree has its token tree read for one beside an index that holds a block too.
 
 - Where `prefix-affinity` reads the record of sent prefixes, it speaks for every worker of a text request's list, whatever the index holds for the worker.
 
@@ -608,7 +667,7 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
 - The sampled path needs a host that names prefix holders and warming rows, and stages that can work on a draw.
 
 - A scorer works on a draw when it scores each drawn row from that row alone.
-  These do: `least-load`, `least-requests`, `resident-work`, `least-cost` and `kv-pressure`.
+  These do: `least-load`, `least-requests`, `fewest-sessions`, `resident-work`, `least-cost` and `kv-pressure`.
   So do `prefix-affinity` and `warmup-slice` while the KV gate is off.
   The scores are normalized over the drawn rows.
 
@@ -617,7 +676,18 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
 
 - A longer list reads the whole pool: past the sample a holder costs less there than behind a draw.
 
-- A profile that names `fewest-sessions`, `session-affinity`, `bucket` or `consistent-hash` uses the full path.
+- Under neither a `temperature` nor a `decay`, the host names a sample of holders at most, the deepest first.
+  A sample full of holders that the profile's filters refuse is read past once: four more samples are asked.
+  Those that pass are named, a sample at most.
+
+- A profile that names `session-affinity`, `bucket` or `consistent-hash` uses the full path.
+
+- The rows a profile is named follow its path.
+  On its sample it is named the sample's rows, and every holder under a `temperature` or a `decay`.
+  On the full path it is named every holder, or none where it holds a plugin stage.
+
+- A second binding of one model's requests, a canary and a shadow ask for the same rows as the profile beside them.
+  [What a match on the request changes](policy-spec.md#what-a-match-on-the-request-changes) lists what makes two profiles' rows the same.
 
 - It runs at 16 or more rows and more than twice the sample size.
 

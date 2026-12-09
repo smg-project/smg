@@ -17,8 +17,8 @@ fn pair_plan(catalog: &StageRegistry, pick: &str) -> AppliedSpec {
               "generation": 1,
               "profiles": {{ "p": {{ "pick": "{pick}" }} }},
               "bindings": [
-                {{ "match": {{ "phase": ["prefill", "decode"] }}, "plan": "pd-pair",
-                  "profiles": {{ "prefill": "p", "decode": "p" }} }},
+                {{ "plan": "pd-pair",
+                  "profile": {{ "prefill": "p", "decode": "p" }} }},
                 {{ "profile": "p" }}
               ]
             }}"#
@@ -173,6 +173,52 @@ async fn a_pair_at_its_prefill_is_answered_a_lease_a_side_under_one_id() {
         on_file(&bed, id(2)),
         (Some(DecodeMark), Some(LeaseState::Chosen))
     );
+}
+
+/// A pair one of whose sides holds no worker yet is decided over no worker:
+/// one side alone is no pair. Under an unproven list a pair's frame for a
+/// model whose prefill registered ahead of its decode is answered `Busy`
+/// with no reason, and no shed is counted. The decode registers, and the
+/// pair is picked. With no decode once the list is proven, the frame is
+/// shed for no endpoint, under no stage's name.
+#[tokio::test]
+async fn a_pair_whose_decode_is_still_to_register_is_answered_busy_under_an_unproven_list() {
+    const LATE: &str = "model-b";
+    let asks = |id| phased(frame_for(LATE, id, 1), proto::Phase::Prefill);
+    // A leader that took its lead over no row, and the model's prefill
+    // alone behind that.
+    let prefill_alone = || {
+        let journaled = journaled_at(&LeasePlace::Process, 0, 1);
+        journaled.0.lead_taken();
+        journaled.0.lead_opened(Instant::now());
+        let spec = pair_plan(&StageRegistry::builtin(), "random");
+        let bed = bed_over(journaled, Some(spec), true, (1, 8), []);
+        let (store, objects) = (&bed.store, &bed.reads.objects);
+        let prefill = ready(store, objects, "p9", LATE, Role::Prefill, WireModes::NONE);
+        (bed, prefill)
+    };
+    let (mut bed, prefill) = prefill_alone();
+    assert_eq!(busy(&bed.ask(asks(1)).await), Reason::Unspecified);
+    assert_eq!(bed.counts.busy[0].load(Ordering::Relaxed), 1);
+    assert!(sheds(&bed.store).is_empty(), "no shed left");
+    let (store, objects) = (&bed.store, &bed.reads.objects);
+    let decode = ready(store, objects, "d9", LATE, Role::Decode, WireModes::NONE);
+    let answer = bed.ask(asks(2)).await;
+    let Outcome::Pick(pick) = outcome(&answer) else {
+        panic!("a pick: {answer:?}");
+    };
+    let first = pick.targets.first().expect("a target");
+    let beside = first.pair.as_ref().expect("its decode");
+    assert_eq!(
+        (WorkerId(first.id), WorkerId(beside.decode_id)),
+        (prefill, decode)
+    );
+    // No decode, and the proof.
+    let (mut bed, _) = prefill_alone();
+    bed.store.list_proven();
+    let none = declined(proto::ShedReason::NoEndpoints, "none");
+    assert_eq!(*outcome(&bed.ask(asks(1)).await), none);
+    assert_eq!(sheds(&bed.store).len(), 1);
 }
 
 /// The bed of a pair plan with the row of its one worker of `role` taken
@@ -338,58 +384,6 @@ async fn a_prefill_or_a_decode_frame_that_stands_alone_is_decided_over_its_own_p
     assert_eq!(bed.store.live(GATEWAY), 2);
 }
 
-/// The decode phase's own lookup says whether a decode frame that names
-/// no lease stands alone. Under the pair plan it is a pair's side with
-/// no lease to decide behind: `Busy` with no reason, counted with the
-/// sides. With a binding of one profile listed ahead of the pair's for
-/// the decode phase, the same frame is decided alone over the decodes
-/// and filed a single's lease, and the model's prefill frame is still
-/// its pair's one request.
-#[tokio::test]
-async fn a_binding_of_one_profile_ahead_of_the_pairs_decides_a_decode_frame_alone() {
-    let ahead = |alone: &str| {
-        let document = format!(
-            r#"{{
-                  "apiVersion": "smg.policy/v1",
-                  "generation": 1,
-                  "profiles": {{ "p": {{ "pick": "random" }} }},
-                  "bindings": [
-                    {alone}
-                    {{ "match": {{ "phase": ["prefill", "decode"] }}, "plan": "pd-pair",
-                      "profiles": {{ "prefill": "p", "decode": "p" }} }},
-                    {{ "profile": "p" }}
-                  ]
-                }}"#
-        );
-        let document: PolicySpec =
-            serde_json::from_str(&document).expect("a document of this build");
-        applied(&document)
-    };
-    let decode = phased(frame(1, 1), proto::Phase::Decode);
-    let mut paired = bed(Some(ahead("")), true, (2, 8), []);
-    assert_eq!(busy(&paired.ask(decode.clone()).await), Reason::Unspecified);
-    assert_eq!(paired.counts.pair_sides.load(Ordering::Relaxed), 1);
-
-    let alone = r#"{ "match": { "phase": ["decode"] }, "profile": "p" },"#;
-    let mut bed = bed(Some(ahead(alone)), true, (2, 8), []);
-    let (prefill, decoder) = (side_of(&bed, Role::Prefill), side_of(&bed, Role::Decode));
-    let answer = bed.ask(decode).await;
-    assert_eq!(picked(&answer), decoder);
-    let id = |count: u64| 1 << 32 | count;
-    assert_eq!(sides_of(&answer), [(id(1), proto::Side::Single, 0)]);
-    assert_eq!(bed.counts.pair_sides.load(Ordering::Relaxed), 0);
-    // The prefill lookup resolves to the pair still: both sides run
-    // under the pair binding, whatever binding the decode phase names
-    // first.
-    let answer = bed.ask(phased(frame(2, 2), proto::Phase::Prefill)).await;
-    let pair = [
-        (id(2), proto::Side::Prefill, 0),
-        (id(2), proto::Side::Decode, 0),
-    ];
-    assert_eq!(sides_of(&answer), pair);
-    assert_eq!(booked(&bed, [prefill, decoder]), [1, 2]);
-}
-
 /// A prefill frame, and a decode frame that names no lease, of a model
 /// that no binding matches stand alone too: the document pairs the
 /// sides of another model, and no plan pairs a side of this one. The
@@ -404,8 +398,8 @@ async fn a_prefill_or_a_decode_frame_of_a_model_no_binding_matches_is_declined_a
           "generation": 1,
           "profiles": { "p": { "pick": "random" } },
           "bindings": [
-            { "match": { "model": "model-of-another", "phase": ["prefill", "decode"] },
-              "plan": "pd-pair", "profiles": { "prefill": "p", "decode": "p" } },
+            { "match": { "model": "model-of-another" },
+              "plan": "pd-pair", "profile": { "prefill": "p", "decode": "p" } },
             { "match": { "model": "model-of-another" }, "profile": "p" }
           ]
         }"#;
@@ -523,8 +517,8 @@ fn ruled_pair_plan_under(
               "view": {{ "headers": ["x-session-id"] }},
               "profiles": {{ "p": {{ "pick": "{pick}" }} }},
               "bindings": [
-                {{ "match": {{ "phase": ["prefill", "decode"] }}, "plan": "pd-pair",
-                  "profiles": {{ "prefill": "p", "decode": "p" }},
+                {{ "plan": "pd-pair",
+                  "profile": {{ "prefill": "p", "decode": "p" }},
                   "sessions": {{ "sticky_header": "x-session-id", "inflight_cap": 65535 }} }},
                 {{ "profile": "p" }}
               ]

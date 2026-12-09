@@ -15,9 +15,10 @@ use smg_grand_central::{
     engine::WorkerId,
     service::proto::{
         completed::Class, controller_frame, decide_answer::Answer, decision::Outcome,
-        gateway_frame::Frame, grand_central_client::GrandCentralClient, Completed, ControllerFrame,
-        DecideRequest, Decision, Dispatched, GatewayFrame, HashKind, Hello, Phase as WirePhase,
-        RequestFacts as WireFacts, Side,
+        gateway_frame::Frame, grand_central_client::GrandCentralClient, identity, Completed,
+        ControllerFrame, DecideAnswer, DecideRequest, Decision, Dispatched, EncodeItems,
+        GatewayFrame, HashKind, Hello, Identity, Phase as WirePhase, RequestFacts as WireFacts,
+        Side,
     },
     store::{GatewayId, Hand, MemoryStore},
     tracking::{self, Dispatch, LeaseId, ReleaseReason, Said, Side as LeaseSide, TransportClass},
@@ -57,6 +58,9 @@ const BLOCK_TOKENS: u64 = 16;
 const BODY: u32 = 64;
 const TOKENS_IN: u32 = 64;
 const TOKENS_OUT: u32 = 16;
+/// The band a request of a row under a load limit states: one that the
+/// row's admission holds.
+const HELD_BAND: i32 = -100;
 /// A stream's window of credit, as the `Welcome` states it.
 const WINDOW: u64 = 128;
 /// An offered request handed over this long after it was due is counted
@@ -235,8 +239,12 @@ impl Ends {
     /// At the door a lease ends by a release, as a client that went away
     /// ends one. On a `road` under a limit of tokens it ends by a good end
     /// with its worker's counts ([`counts`]), the word a limit reads. A
-    /// pair's lease ends a side at a time there: its prefill's good end,
-    /// which gives no token, then its decode's with the request's counts.
+    /// pair's lease ends a side at a time there, an encode request's too:
+    /// its prefill's good end, which gives no token, then its decode's with
+    /// the request's counts. On a `road` under a load limit the pick is
+    /// told dispatched first, as a gateway tells one, and then ends by a
+    /// good end that states no count: a load limit reads none, and the end
+    /// of its send gives back what the dispatch counted.
     async fn over(&mut self, gateway: GatewayId, pick: &Answered, road: Road) {
         match self {
             Self::Door(store, hand) => {
@@ -255,6 +263,12 @@ impl Ends {
                             }
                         };
                         Said::Completed(counts(side, served, TOKENS_OUT))
+                    } else if road.sent().is_some() {
+                        let mut sent = Dispatch::default();
+                        sent.side = LeaseSide::Single;
+                        store.hand(hand, LeaseId(lease), Said::Dispatched(sent, Instant::now()));
+                        let ended = tracking::Outcome::reported(200, TransportClass::Ok);
+                        Said::Completed(ended.with_served(LeaseSide::Single, WorkerId(pick.served)))
                     } else {
                         Said::Released(None, ReleaseReason::ClientGone)
                     };
@@ -348,6 +362,22 @@ fn answered(decision: &Decision) -> Answered {
     }
 }
 
+/// A pick of an encode plan's row places the request's one item: beside the
+/// pick, the answer names that item's encoder. An answer that names none is
+/// a plain pair's, and the row would print that path's numbers.
+fn item_placed(answer: &DecideAnswer, road: Road) {
+    if road.encodes() {
+        let encoders = answer
+            .encode
+            .as_ref()
+            .map_or(0, |placed| placed.encoders.len());
+        assert_eq!(
+            encoders, 1,
+            "an encode request's pick names its item's encoder"
+        );
+    }
+}
+
 fn slot(id: u64) -> usize {
     usize::try_from(id % RING).expect("a slot of the ring")
 }
@@ -361,12 +391,24 @@ fn blocks(prompt: u64) -> Vec<u64> {
         .collect()
 }
 
+/// The one item a request of an encode plan's row carries: a key of the
+/// request's own, as a hash.
+fn item(id: u64) -> EncodeItems {
+    let mut key = Identity::default();
+    key.form = Some(identity::Form::Hash((id << 8) | 1));
+    let mut items = EncodeItems::default();
+    items.keys = vec![key];
+    items
+}
+
 /// Request `id` of a row, for one of its models, as the row's road asks
 /// it: a pair's enters at its prefill, and says so where its decode is sent
-/// later. A hashed row's request carries one of its prompts, in turn, as
-/// blocks of tokens, or as windows of text on that row's road. A request
+/// later. An encode plan's enters at the encode phase with its one item
+/// ([`item`]). A hashed row's request carries one of its prompts, in turn,
+/// as blocks of tokens, or as windows of text on that row's road. A request
 /// under a limit of tokens states the size of its body ([`BODY`]), which
-/// the limit charges it.
+/// the limit charges it. A request under a load limit states a band that
+/// its admission holds ([`HELD_BAND`]), from a host that holds requests.
 ///
 /// With `call`, the lease the request's first answer carried, the frame is
 /// the request's decode call: the request's own frame under that lease. Its
@@ -376,7 +418,9 @@ fn request(id: u64, models: &[String], road: Road, call: Option<u64>) -> DecideR
     let name = models
         .get(slot(id) % models.len().max(1))
         .expect("a model of the row");
-    let phase = if road.pair() {
+    let phase = if road.encodes() {
+        WirePhase::Encode
+    } else if road.pair() {
         WirePhase::Prefill
     } else {
         WirePhase::default()
@@ -412,13 +456,18 @@ fn request(id: u64, models: &[String], road: Road, call: Option<u64>) -> DecideR
         wire_facts.prompt_tokens = prompt_tokens;
         wire_facts.hash_kind = hash_kind;
         wire_facts.block_size = block_size;
+        if road.sent().is_some() {
+            wire_facts.priority = HELD_BAND;
+        }
         wire_facts
     });
     decide_request.constraints = None;
     decide_request.again = false;
     decide_request.decode_later = road.later();
     decide_request.decode_of = call;
+    decide_request.holds_requests = road.sent().is_some();
     decide_request.body_tokens = if road.limited() { BODY } else { 0 };
+    decide_request.encode = road.encodes().then(|| item(id));
     decide_request
 }
 
@@ -522,6 +571,7 @@ pub(super) async fn ask(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Tall
             continue;
         }
         if let Some(pick) = &pick {
+            item_placed(&answer, shape.road);
             ends.over(gateway, pick, shape.road).await;
         }
         if done == shape.warm {
@@ -649,6 +699,7 @@ pub(super) async fn offer(addr: SocketAddr, shape: Shape, ends: &mut Ends) -> Ta
             _ => continue,
         };
         if let Some(pick) = &pick {
+            item_placed(&answer, shape.road);
             ends.over(gateway, pick, shape.road).await;
         }
         let id: [u8; 8] = answer

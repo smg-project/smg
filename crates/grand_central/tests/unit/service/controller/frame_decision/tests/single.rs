@@ -614,66 +614,6 @@ fn a_frame_that_stands_alone_takes_its_own_phases_list_by_that_roles_places_and_
     assert_eq!(named(OTHER, behind), BTreeSet::from(decodes));
 }
 
-/// A frame that stands alone is decided behind an apply of what waits at
-/// the other files where a stage of its OWN phase's binding may refuse by
-/// a report of leases: a frame left under another file's watch is applied
-/// by the decision, where its decider lent its place. Another phase's
-/// binding says nothing for it: where the single requests' picker alone
-/// may so refuse, the frame takes no turn there, and what waits is left
-/// for its own file's look. A prefill frame and a decode frame alike.
-#[test]
-fn a_frame_that_stands_alone_applies_what_waits_where_its_own_phases_binding_reads_reports() {
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .picker("by-reports", || Box::new(ByReports))
-        .expect("a free name");
-    // The picker of the two sides' phases, then of every other request.
-    let cases = [
-        (["by-reports", "random"], LookOutcome::Quiet),
-        (["random", "by-reports"], LookOutcome::Fed),
-    ];
-    let sides = [
-        (proto::Phase::Prefill, Role::Prefill),
-        (proto::Phase::Decode, Role::Decode),
-    ];
-    for (picks, waited) in cases {
-        for (phase, role) in sides {
-            let [sided, rest] = picks;
-            let document = format!(
-                r#"{{
-                  "apiVersion": "smg.policy/v1",
-                  "generation": 1,
-                  "profiles": {{
-                    "sides": {{ "filter": [], "pick": "{sided}" }},
-                    "rest": {{ "filter": [], "pick": "{rest}" }}
-                  }},
-                  "bindings": [
-                    {{ "match": {{ "phase": ["prefill", "decode"] }}, "profile": "sides" }},
-                    {{ "profile": "rest" }}
-                  ]
-                }}"#
-            );
-            let document: PolicySpec =
-                serde_json::from_str(&document).expect("a document of this build");
-            let store = Arc::new(MemoryStore::new().with_decision_slots(2));
-            let objects = holder(&store);
-            store
-                .apply(staged(&document, &catalog))
-                .expect("above the unbound start");
-            let member = side_member(&store, &objects, "w0", role, None);
-            MemoryStore::set_term(&store, 1);
-            let mut watch = a_frame_under_the_second_files_watch(&store, member);
-            // The first file's decision, its place lent.
-            let _acting = DecisionSlot::new(0).enter();
-            let place = store.at_work();
-            let asking = (GATEWAY, Instant::now());
-            let decision = served_alone(&store, &objects, alone_at(1, phase), asking, Some(&place));
-            assert_eq!(first(&decision), Some(member), "{phase:?}: {decision:?}");
-            assert_eq!(watch.look(), waited, "{phase:?} under {picks:?}");
-        }
-    }
-}
-
 /// A pick that is no member of the store meets the store's word on the
 /// decision's term first, as a member's pick does. Under a term the store
 /// left behind and under one it has not taken, the two picks meet one
@@ -968,7 +908,7 @@ fn a_controller_refuses_a_second_holders_profile_by_rows_of_its_own_over_any_cat
             other => panic!("not refused as lacking: {:?}", other.err()),
         };
         let at = "bindings[1].profile".to_owned();
-        let lacks = "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request";
+        let lacks = "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request (both must read the same rows: where a `sample` parts them, write `pick: best` on both profiles, or one `sample` on both)";
         assert_eq!(refused, (at, lacks));
     }
 }
@@ -987,10 +927,10 @@ fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catal
     // A document whose first binding matches by the estimate and states
     // `rest` beside its match, with the admission `batch` where `held`.
     let shaped = |held: bool, rest: &str| {
-        let admissions = r#""admissions": { "batch": { "enabled": true, "mode": "enforce",
-            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
-            "queue_timeout_ms": 1000, "queue_size": 8,
-            "retry_after_s": { "min": 1, "max": 2 } } },"#;
+        let admissions = r#""admissions": { "batch": {
+            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }],
+            "scheduler": { "mode": "enforce", "retry_after_s": { "min": 1, "max": 2 },
+              "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }] } } },"#;
         let admissions = if held { admissions } else { "" };
         let text = format!(
             r#"{{
@@ -1020,13 +960,13 @@ fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catal
             "a profile that a request names where its estimated uncached tokens choose its binding",
         ),
         (
-            r#""plan": "pd-pair", "profiles": { "prefill": "cold", "decode": "warm" }"#,
+            r#""plan": "pd-pair", "profile": { "prefill": "cold", "decode": "warm" }"#,
             field,
             "the uncached-tokens matcher",
         ),
         (
             r#""plan": "epd",
-               "profiles": { "encode": "cold", "prefill": "warm", "decode": "warm" }"#,
+               "profile": { "encode": "cold", "prefill": "warm", "decode": "warm" }"#,
             field,
             "the uncached-tokens matcher",
         ),
@@ -1134,6 +1074,8 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
 /// refuses a key on such a binding, and a profile that reads a hash ring,
 /// each by the binding's own field. A lower end alone leaves no such
 /// request, and neither does a binding behind it that takes every request.
+/// A target source that the estimate could choose where the whole prompt
+/// finds no binding that names it is refused first, by the source's path.
 ///
 /// A request names its profile on neither of two bindings that share a
 /// request: the later one is refused by the word's path too.
@@ -1201,6 +1143,24 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
     // frame states that key at either end.
     let same = format!(r#", {{ "profile": "warm"{keyed} }}"#);
     assert_eq!(checked("", most, keyed, &same), Ok(()));
+
+    // A target source on a binding that states an upper end is refused
+    // first, by the source's own path: a request over that end could carry
+    // a number that no binding reads. One that the binding behind names
+    // too stands. Under a lower end the whole prompt finds the binding, so
+    // a source on the binding behind alone is the one refused.
+    let target = "a target source chosen by a request's estimated uncached tokens";
+    let numbered = concat!(
+        r#", "routing_key": { "sources": ["#,
+        r#"{ "header": "x-session" }, { "header": "x-target", "target": true }] }"#
+    );
+    let source = |at: usize| format!("bindings[{at}].routing_key.sources[1].target");
+    assert_eq!(checked("", most, numbered, ""), told(&source(0), target));
+    assert_eq!(checked("", most, numbered, &same), told(&source(0), target));
+    let alike = format!(r#", {{ "profile": "warm"{numbered} }}"#);
+    assert_eq!(checked("", most, numbered, &alike), Ok(()));
+    assert_eq!(checked("", least, numbered, &alike), Ok(()));
+    assert_eq!(checked("", least, keyed, &alike), told(&source(1), target));
 
     // No request names its profile on the later of two that share one.
     let named = r#", { "match": { "model": "m" }, "profile": "warm", "override": "allowed" }"#;

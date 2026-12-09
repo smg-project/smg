@@ -52,7 +52,7 @@ mod hello_pages;
 mod lease_words;
 mod lifecycle;
 pub(crate) mod metrics;
-mod policy;
+pub(crate) mod policy;
 mod principal;
 pub(crate) mod readiness;
 mod replication;
@@ -70,7 +70,7 @@ use std::{
 };
 
 use axum::serve::{ListenerExt as _, TapIo};
-use smg_worker::load::state::LoadReceiver;
+use smg_worker::{connection::engine::EngineConnector, load::state::LoadReceiver};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
@@ -82,17 +82,18 @@ use tonic_health::{server::HealthReporter, ServingStatus};
 use tracing::{error, info, warn};
 
 pub(crate) use self::admin::VERSION;
+#[cfg(feature = "discovery")]
+use self::workers::{discovery, membership};
 pub use self::{
     admin::Version,
     config::{Config, ConfigError, DiscoverySettings, Listener, Scope, Tls},
     readiness::{Readiness, State},
     replication::election::{ElectionConfig, LeaseError, LeasePlace},
-    run::run,
+    run::{run, run_dialing},
     spec_store::StoreRefused,
     tls::TlsError,
 };
 use self::{
-    policy::spec_file::SpecFile,
     principal::Layer,
     readiness::Phase,
     replication::{
@@ -101,6 +102,7 @@ use self::{
     },
     service::{Service, Shared},
     spec_store::SpecStore,
+    workers::worker_objects,
 };
 // The protocol's two versions and the principal's entry stand in
 // `service::protocol`, where a build with no controller reads them too.
@@ -109,6 +111,7 @@ use self::{
 #[doc(inline)]
 pub use crate::service::protocol::{PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION};
 use crate::{
+    document::operator::spec_file::SpecFile,
     service::elector::{Elector, Fence},
     stages::registry::StageRegistry,
     store::MemoryStore,
@@ -170,19 +173,19 @@ pub struct Controller {
     admin_addr: SocketAddr,
     /// The replica's worker objects: one object of the worker crate a row
     /// of the store, followed by one task of the serve.
-    workers: Arc<workers::worker_objects::WorkerObjects>,
+    workers: Arc<worker_objects::WorkerObjects>,
     kv_feed: KvFeed<Members>,
     /// The health probes of the replica's workers: one task of the serve,
     /// which probes while this replica leads.
-    prober: workers::worker_objects::Prober,
+    prober: worker_objects::Prober,
     /// The load reports of the replica's workers: one task of the serve,
     /// which polls while this replica leads. The deciding threads hold its
     /// channel from the bind.
-    monitor: workers::worker_objects::LoadMonitor,
+    monitor: worker_objects::LoadMonitor,
     /// Worker discovery, where the configuration names a provider: one task
     /// of the serve, which runs the provider while this replica leads.
     #[cfg(feature = "discovery")]
-    discovery: Option<Box<workers::discovery::Discovery>>,
+    discovery: Option<Box<discovery::Discovery>>,
 }
 
 /// Sets an accepted socket to send at once. An answer is a few small writes
@@ -552,6 +555,58 @@ impl Controller {
     /// pair's decode call asks the decode side's shadow beside the decode
     /// decided again, and its word is counted once that side is issued.
     pub async fn bind_with(config: Config, catalog: StageRegistry) -> Result<Self, Error> {
+        Self::bound(config, catalog, None).await
+    }
+
+    /// [`Controller::bind_with`] for a host that dials its workers with a
+    /// client of its own: `connector` makes every engine connection of the
+    /// replica, in the place of the engine clients' gRPC connector.
+    ///
+    /// Four reads go through it. A probe asks a worker's health. The load
+    /// monitor reads a worker's load report at each poll, and takes the
+    /// stream of its load records where the connection serves one. The
+    /// cache feed takes the stream of a worker's KV cache events, for a
+    /// worker whose events a cache index reads. A registration of the
+    /// replica's discovery dials an address, asks which runtime speaks
+    /// there and reads the worker's labels. The connector answers each in
+    /// the worker crate's own types ([`EngineConnector`]).
+    ///
+    /// A connection must answer its health call: one that fails is a
+    /// failed probe, and a registration reaches a worker and tells its
+    /// runtime by that answer. A connection whose protocol has no server
+    /// labels, no load report or no stream answers that call as
+    /// unimplemented, and the replica goes without it.
+    ///
+    /// The stock command line alone selects a discovery
+    /// ([`Config::discovery`]). A program that takes one calls
+    /// [`run_dialing`]: this bind behind that command line.
+    ///
+    /// The replica keeps everything else: its discovery's passes, a
+    /// registration's steps and bounds, the probes' schedule, the load
+    /// monitor's interval and deadline, its rows and its leases. A worker
+    /// that speaks HTTP is dialed with the replica's own HTTP clients. The
+    /// connector is asked for such a worker's load source alone
+    /// ([`EngineConnector::http_load_source`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Controller::bind_with`].
+    pub async fn bind_dialing(
+        config: Config,
+        catalog: StageRegistry,
+        connector: Arc<dyn EngineConnector>,
+    ) -> Result<Self, Error> {
+        Self::bound(config, catalog, Some(connector)).await
+    }
+
+    /// The bind behind [`Controller::bind_with`]. `connector` is a host's
+    /// own ([`Controller::bind_dialing`]): with none the worker objects
+    /// dial through the engine clients' gRPC connector.
+    async fn bound(
+        config: Config,
+        catalog: StageRegistry,
+        connector: Option<Arc<dyn EngineConnector>>,
+    ) -> Result<Self, Error> {
         config.validate()?;
         tls::install_crypto_provider();
         // The stages a policy document may name in this build, the host's
@@ -662,12 +717,17 @@ impl Controller {
             .map(DiscoverySettings::found_dial)
             .unwrap_or_default();
         #[cfg(not(feature = "discovery"))]
-        let found = workers::worker_objects::FoundDial::default();
-        let workers = Arc::new(workers::worker_objects::WorkerObjects::stating(
-            Arc::clone(&journal.0),
-            config.worker_overload,
-            found,
-        ));
+        let found = worker_objects::FoundDial::default();
+        // The worker objects dial through the host's connector where its
+        // bind stated one, and through the engine clients' own else: the
+        // stock controller's call, as it was.
+        let (rows, overload) = (Arc::clone(&journal.0), config.worker_overload);
+        let workers = Arc::new(match connector {
+            Some(dials) => {
+                worker_objects::WorkerObjects::with_connector(rows, dials, overload, found)
+            }
+            None => worker_objects::WorkerObjects::stating(rows, overload, found),
+        });
         let kv_feed = KvFeed::new(workers.holder());
         // The engine reads the index the feed's streams write: the store is
         // lent it once, ahead of the first decision, and its one engine
@@ -675,8 +735,7 @@ impl Controller {
         journal.0.lend_cache_indexes(workers.cache_indexes());
         // The load monitor is built stopped, ahead of the deciding threads:
         // each takes its channel at its start, and the serve runs its task.
-        let monitor =
-            workers::worker_objects::LoadMonitor::new(&workers, config.load_poll_interval);
+        let monitor = worker_objects::LoadMonitor::new(&workers, config.load_poll_interval);
         // The feed takes the monitor's two parts ahead of its first stream.
         // The load records on the workers' streams go to the monitor while
         // this replica leads. The monitor says whose loads are wanted, so a
@@ -695,11 +754,8 @@ impl Controller {
         ));
         // The prober reads in that lag when this replica last heard a
         // leader: a term's loop arms its rows from there.
-        let prober = workers::worker_objects::Prober::new(
-            Arc::clone(&workers),
-            elector.fence(),
-            Arc::clone(&lag),
-        );
+        let prober =
+            worker_objects::Prober::new(Arc::clone(&workers), elector.fence(), Arc::clone(&lag));
         // No method of the shared state returns its store or the log that
         // store journals to: the run loop's handle of the store and the
         // readiness's handle of the log are taken here, ahead of it.
@@ -735,12 +791,12 @@ impl Controller {
                 // The replica's own writes are admitted as a control call's
                 // are: under the term its store leads, read at each write.
                 let own = Service::new(Vec::new(), Arc::clone(&shared));
-                let door = workers::membership::ReplicaMembershipWriter::new(
+                let door = membership::ReplicaMembershipWriter::new(
                     Arc::clone(&shared.door),
                     principal::Principal::replica(&config.controller_id),
                     move || own.leading(std::time::Instant::now()),
                 );
-                workers::discovery::Discovery::registering(
+                discovery::Discovery::registering(
                     settings,
                     &workers.holder(),
                     Arc::new(door),
@@ -751,6 +807,14 @@ impl Controller {
                 .map(Box::new)
             })
             .transpose()?;
+        // A worker that comes into service is asked of the discovery's
+        // queue, which has the worker's source register it again. A
+        // replica with no discovery found no worker, and asks nothing.
+        #[cfg(feature = "discovery")]
+        let prober = match discovery.as_ref().and_then(|discovery| discovery.queue()) {
+            Some(queue) => prober.asking(queue),
+            None => prober,
+        };
         Ok(Self {
             config,
             catalog,

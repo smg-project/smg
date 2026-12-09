@@ -303,7 +303,7 @@ impl Stream for TokenSpeedGenerateStream {
 /// [`fan_out_requests`]: crate::vllm::fan_out_requests
 pub(crate) fn fan_out_tokenspeed_requests(
     req: tokenspeed_proto::GenerateRequest,
-) -> Vec<tokenspeed_proto::GenerateRequest> {
+) -> impl ExactSizeIterator<Item = tokenspeed_proto::GenerateRequest> {
     let n = req.sampling_params.as_ref().map_or(1, |sp| sp.n.max(1));
     fan_out_n(req, n, |sub, i| {
         sub.request_id = format!("{}-{i}", sub.request_id);
@@ -3231,18 +3231,19 @@ mod tests {
             }));
 
         assert_eq!(subs.len(), 3);
-        for (i, sub) in (0_u64..).zip(&subs) {
+        for (i, sub) in (0_u64..).zip(subs) {
             let sampling = sub.sampling_params.as_ref().expect("sampling params");
             assert_eq!(sub.request_id, format!("r1-{i}"));
             assert_eq!(sampling.n, 1);
             assert_eq!(sampling.sampling_seed, Some(7 + i));
         }
 
-        let subs =
+        let subs: Vec<_> =
             fan_out_tokenspeed_requests(ts_tokenized_req(tokenspeed_proto::SamplingParams {
                 n: 2,
                 ..Default::default()
-            }));
+            }))
+            .collect();
         assert!(subs.iter().all(|sub| sub
             .sampling_params
             .as_ref()

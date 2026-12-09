@@ -35,17 +35,18 @@
 //! literal anchor spelled inside message text stays text, as the checkpoint's
 //! own encoder keeps it.
 
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
 
 use anyhow::{anyhow, Result};
+use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use super::RendererProfile;
 pub(crate) use super::{join_segments, PromptSegment};
 use crate::{
     chat_template::{
-        developer_messages_as_system, ChatTemplateContentFormat, ChatTemplateParams,
-        SystemRewrites, ThinkingKeyName, ThinkingToggle,
+        developer_messages_as_system, serialize_with_python_json, ChatTemplateContentFormat,
+        ChatTemplateParams, JsonSeparators, SystemRewrites, ThinkingKeyName, ThinkingToggle,
     },
     json_dumps,
     traits::RendererCapabilities,
@@ -245,22 +246,19 @@ fn render_xtml(
     let developer = developer_messages_as_system(messages);
     let messages = developer.as_deref().unwrap_or(messages);
     // Re-sort tool results by tool_call_id, then normalize each message
-    // (deep-sort tool schemas, coerce tool-call arguments) — both side-effect
-    // free, mirroring the Python entry point.
+    // (coerce tool-call arguments) — both side-effect free, mirroring the
+    // Python entry point. Tool schemas are written with sorted keys.
     let reordered = normalize_xtml_tool_result_messages(messages);
     let normalized: Vec<Value> = reordered.iter().map(normalize_message).collect();
 
-    // Top-level tools declaration is deep-sorted before compact JSON encoding.
-    let tools_sorted: Option<Value> = params
-        .tools
-        .filter(|t| !t.is_empty())
-        .map(|t| deep_sort(&Value::Array(t.to_vec())));
+    // Top-level tools declaration, written with sorted keys by `push_tool_declare`.
+    let tools: Option<&[Value]> = params.tools.filter(|t| !t.is_empty());
 
     let thinking = resolve_thinking(params.template_kwargs, params.thinking);
 
     let mut out: Vec<PromptSegment> = Vec::new();
 
-    if let Some(tools) = &tools_sorted {
+    if let Some(tools) = tools {
         push_tool_declare(&mut out, tools, false)?;
     }
 
@@ -397,13 +395,13 @@ fn push_user_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) {
     push_message(out, &message_attrs("user", obj), obj.get("content"));
 }
 
-/// A system message: a dynamic tool declaration when it carries tools
-/// (already deep-sorted by `normalize_message`), a `message` element with its
-/// role and name otherwise.
+/// A system message: a dynamic tool declaration when it carries tools, a
+/// `message` element with its role and name otherwise.
 fn push_system_message(out: &mut Vec<PromptSegment>, obj: &Map<String, Value>) -> Result<()> {
     if let Some(tools) = obj
         .get("tools")
-        .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
+        .and_then(Value::as_array)
+        .filter(|tools| !tools.is_empty())
     {
         push_tool_declare(out, tools, true)?;
     } else {
@@ -626,8 +624,13 @@ fn push_content(out: &mut Vec<PromptSegment>, content: Option<&Value>) {
     }
 }
 
-fn push_tool_declare(out: &mut Vec<PromptSegment>, tools: &Value, dynamic: bool) -> Result<()> {
-    let compact = json_compact(tools)?;
+fn push_tool_declare(out: &mut Vec<PromptSegment>, tools: &[Value], dynamic: bool) -> Result<()> {
+    let spelled_apart = Cell::new(false);
+    let sorted: Vec<SortedKeys<'_>> = tools
+        .iter()
+        .map(|tool| SortedKeys::new(tool, &spelled_apart))
+        .collect();
+    let compact = json_compact(&sorted, &spelled_apart)?;
     let body = if dynamic {
         format!(
             "## New Tools Available\n\
@@ -680,8 +683,8 @@ fn push_thinking_effort(out: &mut Vec<PromptSegment>, effort: &str) {
 /// Emit the `response-format` internal system message for `json_object` /
 /// `json_schema`, mirroring the Python reference. The schema is resolved from an
 /// explicit `response_schema` template kwarg, falling back to
-/// `response_format.json_schema.schema`; it is deep-sorted then compacted so the
-/// output is stable and byte-identical to the reference renderer.
+/// `response_format.json_schema.schema`; it is compacted with sorted keys so
+/// the output is stable and byte-identical to the reference renderer.
 fn push_response_format(
     out: &mut Vec<PromptSegment>,
     response_format: &Value,
@@ -708,8 +711,10 @@ fn push_response_format(
                         .and_then(|schema| schema.get("schema"))
                 });
             let schema = response_schema
-                .map(deep_sort)
-                .map(|schema| json_compact(&schema))
+                .map(|schema| {
+                    let spelled_apart = Cell::new(false);
+                    json_compact(&SortedKeys::new(schema, &spelled_apart), &spelled_apart)
+                })
                 .transpose()?
                 .unwrap_or_else(|| "null".to_string());
             let body = format!(
@@ -745,7 +750,7 @@ fn render_assistant_segments(
         push_open_tag(out, "think", &[]);
         if let Some(rc) = reasoning {
             let rc_str = plain_string(rc);
-            if !rc_str.trim().is_empty() {
+            if !rc_str.is_empty() {
                 push_message_text(out, &rc_str);
             }
         }
@@ -878,33 +883,74 @@ fn scalar_str(value: &Value) -> String {
 
 /// Compact JSON with `serde_json`'s `(",", ":")` separators and no non-ASCII
 /// escaping — matching `json.dumps(..., ensure_ascii=False, separators=(",", ":"))`.
-/// Callers deep-sort the value beforehand so object keys serialize in sorted
-/// order despite the crate's `preserve_order` feature.
-fn json_compact(value: &Value) -> Result<String> {
-    serde_json::to_string(value).map_err(Into::into)
+/// Callers wrap the value in [`SortedKeys`] so object keys serialize in sorted
+/// order despite the crate's `preserve_order` feature. serde_json spells a
+/// float as Python's `repr` does but a nonzero one from 1e-9 up to 1e-4
+/// (`0.00001` and `1e-6` where Python writes `1e-05` and `1e-06`): where the
+/// view met one, `spelled_apart` reads true and the value is written again by
+/// the shared Python writer.
+fn json_compact(value: &impl Serialize, spelled_apart: &Cell<bool>) -> Result<String> {
+    let text = serde_json::to_string(value)?;
+    if spelled_apart.get() {
+        return serialize_with_python_json(value, None, JsonSeparators::compact(), false)
+            .map_err(Into::into);
+    }
+    Ok(text)
 }
 
 fn empty_object() -> Value {
     Value::Object(Map::new())
 }
 
-/// Recursively sort object keys (ascending); array order is preserved.
+/// A value that serializes with the keys of every object in ascending order
+/// (array order is kept), read in place rather than copied into a sorted value.
+/// `spelled_apart` turns true at a float serde_json spells apart from Python's
+/// `repr`: nonzero, from 1e-9 up to 1e-4.
 ///
 /// Required because the crate enables `serde_json`'s `preserve_order` feature,
 /// so serialization would otherwise keep the caller's insertion order.
-fn deep_sort(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by_key(|entry| entry.0);
-            let mut sorted = Map::with_capacity(entries.len());
-            for (key, val) in entries {
-                sorted.insert(key.clone(), deep_sort(val));
-            }
-            Value::Object(sorted)
+struct SortedKeys<'a> {
+    value: &'a Value,
+    spelled_apart: &'a Cell<bool>,
+}
+
+impl<'a> SortedKeys<'a> {
+    fn new(value: &'a Value, spelled_apart: &'a Cell<bool>) -> Self {
+        Self {
+            value,
+            spelled_apart,
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(deep_sort).collect()),
-        other => other.clone(),
+    }
+}
+
+impl Serialize for SortedKeys<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self.value {
+            Value::Object(map) => {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_by_key(|entry| entry.0);
+                let mut object = serializer.serialize_map(Some(entries.len()))?;
+                for (key, value) in entries {
+                    object.serialize_entry(key, &SortedKeys::new(value, self.spelled_apart))?;
+                }
+                object.end()
+            }
+            Value::Array(items) => serializer.collect_seq(
+                items
+                    .iter()
+                    .map(|item| SortedKeys::new(item, self.spelled_apart)),
+            ),
+            Value::Number(number) => {
+                if number.is_f64() {
+                    let magnitude = number.as_f64().unwrap_or_default().abs();
+                    if (1e-9..1e-4).contains(&magnitude) {
+                        self.spelled_apart.set(true);
+                    }
+                }
+                number.serialize(serializer)
+            }
+            other => other.serialize(serializer),
+        }
     }
 }
 
@@ -923,7 +969,9 @@ fn normalize_tool_arguments(arguments: Option<&Value>) -> (Value, Option<String>
         None | Some(Value::Null) => (empty_object(), None),
         Some(Value::Object(m)) => (Value::Object(m.clone()), None),
         Some(Value::String(s)) => {
-            if s.trim().is_empty() {
+            // An empty string is no arguments; a blank one is not JSON and is
+            // kept as a raw block below.
+            if s.is_empty() {
                 return (empty_object(), None);
             }
             match serde_json::from_str::<Value>(s) {
@@ -939,20 +987,13 @@ fn normalize_tool_arguments(arguments: Option<&Value>) -> (Value, Option<String>
     }
 }
 
-/// Deep-sort a message's `tools` and normalize any `tool_calls[].arguments`.
+/// Normalize any `tool_calls[].arguments` of a message.
 fn normalize_message(message: &Value) -> Value {
     let obj = match message.as_object() {
         Some(o) => o,
         None => return message.clone(),
     };
     let mut normalized = obj.clone();
-
-    if let Some(tools) = normalized.get("tools") {
-        if !tools.is_null() {
-            let sorted = deep_sort(tools);
-            normalized.insert("tools".to_string(), sorted);
-        }
-    }
 
     let tool_calls = match normalized.get("tool_calls").and_then(Value::as_array) {
         Some(tc) if !tc.is_empty() => tc.clone(),
@@ -1214,10 +1255,81 @@ mod tests {
     }
 
     #[test]
-    fn deep_sort_orders_nested_keys() {
-        let value = json!({"b": 1, "a": {"d": 2, "c": 3}});
-        let sorted = json_compact(&deep_sort(&value)).unwrap();
-        assert_eq!(sorted, r#"{"a":{"c":3,"d":2},"b":1}"#);
+    fn sorted_keys_order_nested_keys() {
+        let value = json!({"b": 1, "a": {"d": 2, "c": [{"f": 3, "e": 4}, 5]}});
+        assert_eq!(
+            compact(&value),
+            r#"{"a":{"c":[{"e":4,"f":3},5],"d":2},"b":1}"#
+        );
+    }
+
+    fn compact(value: &Value) -> String {
+        let spelled_apart = Cell::new(false);
+        json_compact(&SortedKeys::new(value, &spelled_apart), &spelled_apart).unwrap()
+    }
+
+    #[test]
+    fn json_compact_writes_each_float_as_the_reference_does() {
+        // `json.dumps` writes a float positionally from 1e-4 up to 1e16 and in
+        // exponent form with two digits at least beyond; serde_json spells a
+        // nonzero float from 1e-9 up to 1e-4 apart (`0.00001`, `1e-6`).
+        for (float, written) in [
+            (0.0, "[0.0]"),
+            (-0.0, "[-0.0]"),
+            (1e-4, "[0.0001]"),
+            (0.5, "[0.5]"),
+            (9999999999999998.0, "[9999999999999998.0]"),
+            (9.999999999999999e-5, "[9.999999999999999e-05]"),
+            (1e-5, "[1e-05]"),
+            (-2.5e-7, "[-2.5e-07]"),
+            (1e-9, "[1e-09]"),
+            (9.999999999999999e-10, "[9.999999999999999e-10]"),
+            (1e-10, "[1e-10]"),
+            (1e16, "[1e+16]"),
+            (1.5e300, "[1.5e+300]"),
+        ] {
+            assert_eq!(compact(&json!([float])), written, "{float:e}");
+        }
+    }
+
+    #[test]
+    fn tool_schema_floats_render_as_the_reference_writes_them() {
+        // `json.dumps(tools, ensure_ascii=False, separators=(",", ":"))` spells a
+        // float as Python's `repr` does: `1e-05` and `1e+16`.
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "f",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"x": {"type": "number", "minimum": 1e-5, "maximum": 1e16}}
+                }
+            }
+        })];
+        let messages = vec![json!({"role": "user", "content": "Hi"})];
+        let rendered = apply_kimi_k3_xtml(&messages, &params(Some(true), Some(&tools))).unwrap();
+        assert!(
+            rendered.contains(r#"{"maximum":1e+16,"minimum":1e-05,"type":"number"}"#),
+            "got: {rendered}"
+        );
+    }
+
+    #[test]
+    fn system_message_tools_are_declared_with_sorted_keys() {
+        let messages = vec![
+            json!({"role": "system", "tools": [{
+                "type": "function",
+                "function": {"parameters": {"type": "object", "properties": {}}, "name": "f"}
+            }]}),
+            json!({"role": "user", "content": "Hi"}),
+        ];
+        let rendered = apply_kimi_k3_xtml(&messages, &params(Some(true), None)).unwrap();
+        assert!(
+            rendered.contains(
+                r#"[{"function":{"name":"f","parameters":{"properties":{},"type":"object"}},"type":"function"}]"#
+            ),
+            "got: {rendered}"
+        );
     }
 
     #[test]
@@ -1655,6 +1767,40 @@ mod tests {
             rendered.contains(
                 "<|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|close|>call<|sep|>"
             ),
+            "got: {rendered}"
+        );
+    }
+
+    #[test]
+    fn blank_string_arguments_render_as_a_json_block() {
+        let messages = vec![json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "function": {"name": "get_weather", "arguments": " \n "}
+            }]
+        })];
+        let rendered = apply_kimi_k3_xtml(&messages, &params(Some(true), None)).unwrap();
+        assert!(
+            rendered.contains(
+                "<|open|>call tool=\"get_weather\" index=\"1\"<|sep|>\
+                 <|open|>json type=\"object\"<|sep|> \n <|close|>json<|sep|>\
+                 <|close|>call<|sep|>"
+            ),
+            "got: {rendered}"
+        );
+    }
+
+    #[test]
+    fn blank_reasoning_is_kept_in_the_think_channel() {
+        let messages = vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": "hello", "reasoning_content": " \n"}),
+            json!({"role": "user", "content": "again"}),
+        ];
+        let rendered = apply_kimi_k3_xtml(&messages, &params(Some(true), None)).unwrap();
+        assert!(
+            rendered.contains("<|open|>think<|sep|> \n<|close|>think<|sep|>"),
             "got: {rendered}"
         );
     }

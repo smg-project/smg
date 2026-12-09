@@ -6,6 +6,10 @@ The controller is the `smg-grand-central` binary.
 It keeps the worker list, the policy spec and one set of request counts for all the gateways.
 For one gateway by itself, run Grand Central in the gateway's own process: see [Run Grand Central inside the gateway](run-in-the-gateway.md).
 
+Remote mode is a preview in this release.
+It works as these pages say, within the limits they list, and its behaviour and its wire may still change in a later release.
+[What remote mode cannot do yet](#what-remote-mode-cannot-do-yet) and [What works where](what-works-where.md) list the limits.
+
 [Run the service](service.md) is the reference behind this page: it lists every flag and every call.
 [The glossary](glossary.md#as-a-service) explains the terms.
 
@@ -85,7 +89,8 @@ A worker that a call registered is gone until a caller registers it again.
 
 A gateway that was connected before the restart keeps the worker list it had.
 It decides its requests by itself until the controller's new list has settled.
-In the first moments after the restart, the controller can refuse a request for which it has no worker yet.
+A request that waits in a hold keeps waiting until then, or until its own wait ends.
+A request for a model that still has no worker once the list has settled is refused then.
 
 The list has settled once workers have registered again, none still waits for its health checks, and nothing has changed for 5 seconds.
 A worker that discovery registered waits for none: it is ready when its registration ends.
@@ -134,7 +139,7 @@ What else changes on the gateway:
 - The gateway's health check, load and overload settings apply to no worker of the list.
   The controller probes and polls those workers, and the gateway's start logs a warning that names each such setting it was given.
 - Give those settings to the controller.
-  The controller takes `--load-monitor-interval`, `--worker-overload-waiting-requests` and `--worker-overload-token-usage`, under the gateway's own names.
+  The controller takes `--load-monitor-interval`, `--load-monitor-interval-ms`, `--worker-overload-waiting-requests` and `--worker-overload-token-usage`, under the gateway's own names.
   A worker that a call registers states its health check settings in that call.
 - The gateway's circuit breaker still applies to each worker of the list.
   When the controller answers with a worker that this breaker refuses, the gateway skips that worker.
@@ -280,8 +285,10 @@ So set `share` to one over the number of gateways.
 
 A tenant's sustained rate is then at most two budgets a minute: the controller's and the gateways' together.
 That is a rate, not a cap on one minute's spend.
-Each budget is a bucket that starts full and refills over a minute, so a single minute can spend up to twice its amount.
-So one minute can take four budgets, and a change of leader a fifth: the new leader's counters start full.
+Each budget's bucket starts full: `burst_s` seconds of its amount, a minute's by default, so one minute can spend up to twice its amount.
+So with no `burst_s` written one minute can take four budgets, and a change of leader a fifth: the new leader's counters start full.
+Requests over one gateway's part can raise it: each gateway passes one of up to the limit's amount.
+
 A request can be charged twice, by the controller and by its gateway's own engine, when the controller's answer comes after the gateway's 5 ms wait.
 
 [Several gateways](rate-limit-tenants.md#several-gateways) has the rules next to a worked spec, and [the rate limit](rate-limit.md) is the design.
@@ -315,8 +322,23 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | What | Today |
 |---|---|
 | Keep a rate limit's counts through a change of leader | A new leader does not have the old leader's counts. |
-| Send a prefill-decode pair or an encode request by its uncached tokens | A controller refuses `match.uncached_tokens` on a `pd-pair` or an `epd` binding. It takes the field on a `single` binding. |
+| Keep the record of sent prefixes through a change of leader | A standby that takes the lead starts with an empty record. |
+| Send a prefill-decode pair or an encode request by its uncached tokens | A controller refuses `match.uncached_tokens` on a `pd-pair` or an `epd` binding, and beside `override: allowed`. It takes the field on a `single` binding whose `override` is `locked`. |
 | Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
 | Copy a leader's worker list under TLS | A standby copies it only where the controllers start without `--tls-cert`. |
+| Keep the lease for a named successor past one renew period | Every other standby that read the name waits one renew period for it, and then takes the lease itself. |
+| Size a pair's load limit by uncached tokens | A controller refuses `sent.uncached_tokens` on a load limit of the `prefill` or `decode` side. It takes the name on the `single` side. |
+| Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
+| Have the controller place an encode request with an item that names its worker by a number | The gateway decides that request itself. |
+| Run a stage of your own that keeps load reports | A controller tells such a stage no report yet. Under it a spec that holds one reads no load report. No stock stage keeps reports. |
+| Reach a worker over ZMQ | A controller refuses a worker of the ZMQ wire, registered or found by its discovery. That wire is one gateway's, and neither names a gateway yet. |
+| Speak HTTP/2 over clear text to a worker of the controller's list | The gateway dials it over HTTP/1.1, also under `--upstream-http2`, unless discovery found it at an `http://` address. |
+| Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |
+| Send the controller a gateway's liveness veto of a worker | Under a controller the gateway runs no liveness check. It sends its circuit breaker's veto alone. |
+| Read cache events from an engine that asks for an API key | A controller's connection to an engine carries no key, so that engine gives it no stream. A gateway alone sends none either. |
+| Run an audit as a dry run | Not built: a dry run checks a spec as one to put in force. |
+| Ask the controller with a prompt as raw text | The controller answers `Busy`, and an SMG gateway sends hashes of the prompt in its place. |
+
+[The reference](../REFERENCE.md#what-is-not-built-yet) describes the cases that are not built yet or not planned, and what the build does in each.

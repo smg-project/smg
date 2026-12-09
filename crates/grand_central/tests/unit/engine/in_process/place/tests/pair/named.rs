@@ -12,6 +12,7 @@ use super::{
 };
 use crate::engine::DecodeRefused;
 
+mod by_request;
 mod decode_alone;
 
 /// The stock pair of the presets `prefill` and `decode`. A side that is
@@ -34,7 +35,7 @@ pub(super) fn gold(prefill: &str, decode: &str) -> &'static InProcess {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets");
     document.generation = 1;
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     let catalog = StageRegistry::builtin().holding_labels();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(applied.expect("the document validates")))

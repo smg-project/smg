@@ -25,13 +25,16 @@ use std::{borrow::Cow, cmp::Ordering, collections::HashMap, sync::Arc, time::Dur
 pub use backend::{
     AppProtocol, BackendSelection, BackendTarget, WeightedBackend, WeightedBackends,
 };
-pub use filter::{HeaderModifier, PathModifier, RequestRedirect, RouteFilter, UrlRewrite};
+pub use filter::{
+    HeaderModifier, MirrorFraction, PathModifier, RequestMirror, RequestRedirect, RouteFilter,
+    UrlRewrite,
+};
 pub use hostname::effective_hostnames;
 use http::{header::HeaderName, HeaderMap, Method};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use regex::Regex;
 
-use crate::ObjectKey;
+use crate::{compiler::CompiledClientValidation, ObjectKey};
 
 /// The protocol of a listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -178,6 +181,17 @@ pub struct RouteTimeouts {
     pub backend_request: Option<Duration>,
 }
 
+/// Compiled retry policy of a rule (GEP-1731).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RouteRetry {
+    /// HTTP status codes (`400..=599`) eligible for retry.
+    pub codes: Vec<u16>,
+    /// Minimum backoff duration between retries.
+    pub backoff: Option<Duration>,
+    /// Maximum number of retry attempts.
+    pub attempts: Option<u32>,
+}
+
 /// One rule of a route, shared by the matches it lists.
 #[derive(Clone, Debug)]
 pub struct CompiledRule {
@@ -195,6 +209,8 @@ pub struct CompiledRule {
     pub backends: WeightedBackends,
     /// The timeouts of the rule.
     pub timeouts: RouteTimeouts,
+    /// The retry policy of the rule (GEP-1731), when configured.
+    pub retry: Option<RouteRetry>,
 }
 
 impl CompiledRule {
@@ -203,6 +219,14 @@ impl CompiledRule {
     pub fn redirect(&self) -> Option<&RequestRedirect> {
         self.filters.iter().find_map(|f| match f {
             RouteFilter::RequestRedirect(r) => Some(r),
+            _ => None,
+        })
+    }
+
+    /// All resolved `RequestMirror` filters on the rule, in order.
+    pub fn mirrors(&self) -> impl Iterator<Item = &RequestMirror> {
+        self.filters.iter().filter_map(|f| match f {
+            RouteFilter::RequestMirror(m) => Some(m),
             _ => None,
         })
     }
@@ -398,6 +422,9 @@ pub struct ListenerTls {
     /// The certificate Secrets, in the Gateway's namespace or permitted by a
     /// `ReferenceGrant`.
     pub certificate_refs: Vec<ObjectKey>,
+    /// Optional frontend client-certificate validation configuration
+    /// (`Gateway.spec.tls.frontend`, GEP-91).
+    pub client_validation: Option<CompiledClientValidation>,
 }
 
 /// A programmed listener of a Gateway with the route entries attached to

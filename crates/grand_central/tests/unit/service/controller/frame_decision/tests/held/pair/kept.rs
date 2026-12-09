@@ -35,8 +35,8 @@ fn kept_under(generation: u64, load_limits: serde_json::Value) -> AppliedSpec {
         "decodes": { "filter": ["healthy"], "pick": "random" }
       },
       "bindings": [
-        { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-          "profiles": { "prefill": "prefills", "decode": "decodes" },
+        { "plan": "pd-pair",
+          "profile": { "prefill": "prefills", "decode": "decodes" },
           "sessions": { "sticky_header": "x-session-id", "inflight_cap": 65535 } },
         { "profile": "prefills" }
       ]
@@ -661,8 +661,8 @@ fn a_kept_decode_released_behind_its_dispatch_leaves_by_the_tokens_its_call_stat
     /// The tokens the decode call states.
     const CALLED: u32 = 512;
     let load_limits = serde_json::json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.tokens": 1 }, "capacity": 4096 },
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 },
+        { "pool": "decode", "used": { "sent.tokens": 1 }, "capacity_per_worker": 4096 },
     ]);
     let bed = pair_bed(kept_under(1, load_limits));
     let (store, objects) = (&bed.0, &bed.1);

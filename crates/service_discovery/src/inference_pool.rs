@@ -32,20 +32,34 @@ use std::{
     fmt,
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
+use futures::StreamExt;
 use k8s_openapi::{api::core::v1::Pod, apimachinery::pkg::apis::meta::v1::LabelSelector};
+use kube::{
+    api::Api,
+    runtime::{reflector, watcher, WatchStreamExt},
+    Client,
+};
 use openai_protocol::worker::{ConnectionMode, WorkerType};
 use smg_worker::{
     identity::endpoint::Endpoint,
     inference_pool::{InferencePoolKey, INFERENCE_POOL_LABEL},
 };
-use tracing::warn;
+use tokio::{
+    sync::{watch, Notify},
+    time,
+};
+use tracing::{debug, error, info, warn};
 
 use super::{
-    kubernetes::{pod_ip, pod_is_ready, POD_NAME_LABEL, POD_UID_LABEL},
+    config::DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
+    host::DiscoveryHost,
+    kubernetes::{drive_watch, pod_ip, pod_is_ready, POD_NAME_LABEL, POD_UID_LABEL},
     label_selector::{LabelSelectorError, LabelSelectorMatcher},
-    provider::DiscoveredWorker,
+    provider::{DiscoveredWorker, DiscoveryKind},
+    reconciler::{self, DesiredState},
 };
 
 /// The application protocol that puts a pool on gRPC (HTTP/2 over cleartext).
@@ -85,6 +99,31 @@ impl fmt::Display for InferencePoolTargetError {
 
 impl std::error::Error for InferencePoolTargetError {}
 
+/// Transport policy governing how workers projected from an
+/// [`InferencePoolTarget`] are probed and registered.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PoolTransport {
+    /// Plaintext transport (`http://` for HTTP pools, `grpc://` for h2c pools).
+    #[default]
+    Plaintext,
+    /// TLS/mTLS transport governed by a `BackendTLSPolicy` whose effective
+    /// configuration hashes to `digest`.
+    ///
+    /// Projects `https://` endpoints for HTTP pools and feeds a short digest
+    /// tag into the worker's discovery fingerprint so CA or client-certificate
+    /// rotation triggers an in-place worker upsert.
+    Tls {
+        /// Deterministic 32-byte digest of the effective TLS policy material
+        /// (CA certificates, SNI/SANs, and any Gateway client certificate).
+        digest: [u8; 32],
+    },
+    /// The pool's TLS policy is invalid, unresolved, or unsupported (for
+    /// example a per-port `sectionName` policy on an `InferencePool`):
+    /// projection fails closed and emits no endpoints so owned workers are
+    /// removed.
+    Invalid,
+}
+
 /// One `InferencePool` spec, checked and ready to select Pods.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InferencePoolTarget {
@@ -92,6 +131,7 @@ pub struct InferencePoolTarget {
     selector: LabelSelectorMatcher,
     target_ports: Vec<u16>,
     connection_mode: ConnectionMode,
+    transport: PoolTransport,
 }
 
 impl InferencePoolTarget {
@@ -143,7 +183,15 @@ impl InferencePoolTarget {
             selector,
             target_ports: ports,
             connection_mode,
+            transport: PoolTransport::Plaintext,
         })
+    }
+
+    /// Set the transport policy for endpoints projected from this pool.
+    #[must_use]
+    pub fn with_transport(mut self, transport: PoolTransport) -> Self {
+        self.transport = transport;
+        self
     }
 
     pub fn key(&self) -> &InferencePoolKey {
@@ -160,6 +208,11 @@ impl InferencePoolTarget {
 
     pub fn connection_mode(&self) -> ConnectionMode {
         self.connection_mode
+    }
+
+    /// The transport policy governing endpoints projected from this pool.
+    pub fn transport(&self) -> &PoolTransport {
+        &self.transport
     }
 
     /// Whether the pool selects `pod`: in the pool's namespace, by label.
@@ -179,13 +232,16 @@ pub struct InferencePoolEndpoint {
     pub ip: IpAddr,
     pub port: u16,
     pub connection_mode: ConnectionMode,
+    pub transport: PoolTransport,
 }
 
 impl InferencePoolEndpoint {
-    /// `http://ip:port` or `grpc://ip:port`, an IPv6 address in brackets.
+    /// `http://ip:port`, `https://ip:port`, or `grpc://ip:port`, an IPv6
+    /// address in brackets.
     pub fn url(&self) -> String {
-        let scheme = match self.connection_mode {
-            ConnectionMode::Grpc => "grpc",
+        let scheme = match (self.connection_mode, &self.transport) {
+            (ConnectionMode::Grpc, _) => "grpc",
+            (_, PoolTransport::Tls { .. }) => "https",
             _ => "http",
         };
         format!("{scheme}://{}", SocketAddr::new(self.ip, self.port))
@@ -199,6 +255,9 @@ impl InferencePoolEndpoint {
 
 /// The endpoints `targets` publish from `pods`, pools in key order, Pods in
 /// the order given, ports in each pool's order.
+///
+/// Pools with [`PoolTransport::Invalid`] and gRPC (`kubernetes.io/h2c`) pools
+/// with [`PoolTransport::Tls`] fail closed and project no endpoints.
 pub fn project_inference_pool_endpoints(
     targets: &[InferencePoolTarget],
     pods: &[Arc<Pod>],
@@ -207,6 +266,24 @@ pub fn project_inference_pool_endpoints(
     ordered.sort_by(|a, b| a.key.cmp(&b.key));
     let mut endpoints = Vec::new();
     for target in ordered {
+        match (&target.transport, target.connection_mode) {
+            (PoolTransport::Invalid, _) => {
+                debug!(
+                    pool = %target.key,
+                    "InferencePool has invalid TLS policy; projecting no endpoints (fail-closed)"
+                );
+                continue;
+            }
+            (PoolTransport::Tls { .. }, ConnectionMode::Grpc) => {
+                debug!(
+                    pool = %target.key,
+                    "BackendTLSPolicy on gRPC (kubernetes.io/h2c) InferencePool is not yet \
+                     supported; projecting no endpoints (fail-closed)"
+                );
+                continue;
+            }
+            _ => {}
+        }
         for pod in pods {
             if !target.selects(pod) {
                 continue;
@@ -222,6 +299,7 @@ pub fn project_inference_pool_endpoints(
                     ip,
                     port: *port,
                     connection_mode: target.connection_mode,
+                    transport: target.transport.clone(),
                 });
             }
         }
@@ -284,24 +362,37 @@ fn routable_pod(pod: &Pod) -> Option<(&str, &str, IpAddr)> {
     Some((name, uid, ip))
 }
 
+/// Lowercase hex encoding of the first 16 bytes (128 bits) of a 32-byte
+/// transport policy digest.
+fn transport_digest_tag(digest: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+
+    let mut tag = String::with_capacity(32);
+    for byte in &digest[..16] {
+        let _ = write!(&mut tag, "{byte:02x}");
+    }
+    tag
+}
+
 /// Turn projected endpoints into reconciler [`DiscoveredWorker`] records.
 ///
 /// Callers that also want [`shadowed_inference_pool_endpoints`] project once
 /// with [`project_inference_pool_endpoints`], pass `&endpoints` to the shadow
 /// check, and move `endpoints` here so both read the same projection.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the InferencePool provider that hands these to the reconciler lands separately"
-    )
-)]
 pub(crate) fn inference_pool_workers(
     endpoints: Vec<InferencePoolEndpoint>,
 ) -> Vec<DiscoveredWorker> {
     endpoints
         .into_iter()
         .filter_map(|endpoint| {
+            let (transport_tag, expected_pool_tls_digest) =
+                match (&endpoint.transport, endpoint.connection_mode) {
+                    (PoolTransport::Plaintext, _) => (None, None),
+                    (PoolTransport::Tls { digest }, ConnectionMode::Http) => {
+                        (Some(transport_digest_tag(digest)), Some(*digest))
+                    }
+                    (PoolTransport::Invalid, _) | (PoolTransport::Tls { .. }, _) => return None,
+                };
             let url = endpoint.url();
             let Ok(parsed) = Endpoint::parse(&url) else {
                 warn!(
@@ -320,6 +411,8 @@ pub(crate) fn inference_pool_workers(
                 kv_role: None,
                 kv_engine_id: None,
                 pairing_protocol: None,
+                transport_tag,
+                expected_pool_tls_digest,
                 // The pool label rides in `compat_labels`, which do not move
                 // the fingerprint. It stays correct only because the pool is
                 // part of `discovery_id`: a backend that changes pools gets a
@@ -334,6 +427,125 @@ pub(crate) fn inference_pool_workers(
             })
         })
         .collect()
+}
+
+/// Configuration for [`run_inference_pool_discovery`].
+#[derive(Debug, Clone)]
+pub struct InferencePoolDiscoveryConfig {
+    /// Optional single namespace to watch Pods in (`None` watches all namespaces).
+    pub namespace: Option<String>,
+    /// Periodic reconciliation interval for retrying deferred or failed updates.
+    pub check_interval: Duration,
+}
+
+impl Default for InferencePoolDiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            namespace: None,
+            check_interval: Duration::from_secs(DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS),
+        }
+    }
+}
+
+/// Pure projection from live `InferencePoolTarget` specs and Pods into a
+/// reconciler [`DesiredState`], warning on endpoints shadowed by an earlier
+/// pool in key order.
+pub(crate) fn desired_inference_pool_state(
+    targets: &[InferencePoolTarget],
+    pods: &[Arc<Pod>],
+) -> DesiredState {
+    let endpoints = project_inference_pool_endpoints(targets, pods);
+    for shadowed in shadowed_inference_pool_endpoints(&endpoints) {
+        warn!(
+            pool = %shadowed.endpoint.pool,
+            kept_by = %shadowed.kept_by,
+            pod = %shadowed.endpoint.pod_name,
+            port = shadowed.endpoint.port,
+            "InferencePool endpoint shadowed by another pool at the same address; keeping lower pool key"
+        );
+    }
+    DesiredState::from_workers(inference_pool_workers(endpoints))
+}
+
+/// Runs one `InferencePool` worker reconciliation pass against `host`, dropping
+/// addresses owned by foreign sources so an `Upsert` never overwrites a manual,
+/// classic Kubernetes, or mesh-imported worker.
+pub(crate) async fn reconcile_inference_pools(
+    targets: &[InferencePoolTarget],
+    pods: &[Arc<Pod>],
+    host: &dyn DiscoveryHost,
+) {
+    let started_at = time::Instant::now();
+    let mut desired = desired_inference_pool_state(targets, pods);
+    reconciler::drop_foreign_addresses(&mut desired, host, DiscoveryKind::InferencePool);
+    reconciler::reconcile(&desired, DiscoveryKind::InferencePool, host, started_at).await;
+}
+
+/// Watches Kubernetes Pods and live `InferencePoolTarget` updates, reconciling
+/// `smg.ai/inference-pool`-labelled workers owned by `DiscoveryKind::InferencePool`.
+///
+/// Runs until dropped (the caller selects on its shutdown token) or until the
+/// `targets` watch sender is dropped.
+pub async fn run_inference_pool_discovery(
+    client: Client,
+    config: InferencePoolDiscoveryConfig,
+    mut targets: watch::Receiver<Vec<InferencePoolTarget>>,
+    host: Arc<dyn DiscoveryHost>,
+) {
+    let pods: Api<Pod> = match &config.namespace {
+        Some(namespace) => Api::namespaced(client, namespace),
+        None => Api::all(client),
+    };
+    let (store, writer) = reflector::store::<Pod>();
+    let notify = Notify::new();
+
+    let stream = watcher(pods, watcher::Config::default())
+        .modify(|pod| pod.metadata.managed_fields = None)
+        .default_backoff()
+        .reflect(writer)
+        .boxed();
+
+    let reconcile_loop = async {
+        if store.wait_until_ready().await.is_err() {
+            error!(
+                "InferencePool Pod watcher dropped before initial sync; reconciliation disabled"
+            );
+            return;
+        }
+        info!(
+            namespace = config.namespace.as_deref().unwrap_or("*"),
+            check_interval_secs = config.check_interval.as_secs(),
+            "InferencePool Pod store synced; reconciling on change and periodically"
+        );
+        let mut interval = time::interval(config.check_interval);
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        interval.tick().await;
+
+        let mut current_targets = targets.borrow_and_update().clone();
+        reconcile_inference_pools(&current_targets, &store.state(), host.as_ref()).await;
+
+        loop {
+            tokio::select! {
+                () = notify.notified() => {
+                    time::sleep(Duration::from_secs(1)).await;
+                }
+                changed = targets.changed() => {
+                    if changed.is_err() {
+                        debug!("InferencePool targets watch closed; stopping discovery");
+                        return;
+                    }
+                    current_targets.clone_from(&targets.borrow_and_update());
+                }
+                _ = interval.tick() => {}
+            }
+            reconcile_inference_pools(&current_targets, &store.state(), host.as_ref()).await;
+        }
+    };
+
+    tokio::select! {
+        () = drive_watch(stream, &notify) => {}
+        () = reconcile_loop => {}
+    }
 }
 
 #[cfg(test)]

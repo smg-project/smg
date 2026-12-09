@@ -33,34 +33,6 @@ fn omit_thinking_text_keeps_the_blocks_and_drops_their_text() {
 }
 
 #[test]
-fn anthropic_tool_use_id_swaps_standard_prefix() {
-    assert_eq!(
-        anthropic_tool_use_id("call_0123456789abcdef01234567"),
-        "toolu_0123456789abcdef01234567"
-    );
-    // Deterministic: same input, same output.
-    assert_eq!(
-        anthropic_tool_use_id("call_0123456789abcdef01234567"),
-        anthropic_tool_use_id("call_0123456789abcdef01234567"),
-    );
-}
-
-#[test]
-fn anthropic_tool_use_id_passes_other_shapes_through() {
-    // Prompt-visible / reference-correlated id formats keep their shape.
-    assert_eq!(anthropic_tool_use_id("Bash_3"), "Bash_3");
-    assert_eq!(
-        anthropic_tool_use_id("functions.get_weather:2"),
-        "functions.get_weather:2"
-    );
-    // Already-native ids are untouched.
-    assert_eq!(
-        anthropic_tool_use_id("toolu_0123456789abcdef01234567"),
-        "toolu_0123456789abcdef01234567"
-    );
-}
-
-#[test]
 fn test_simple_user_message() {
     let messages = vec![InputMessage {
         role: Role::User,
@@ -239,6 +211,56 @@ fn test_assistant_with_tool_use() {
     let tool_calls = result[0]["tool_calls"].as_array().unwrap();
     assert_eq!(tool_calls.len(), 1);
     assert_eq!(tool_calls[0]["function"]["name"], "calculator");
+}
+
+/// The input of a tool use reaches a renderer that reads objects as the very
+/// object `process_tool_call_arguments` would parse back from its JSON text,
+/// floats at their limits included: the turns are the same values in the same
+/// order. An input that is not an object still goes as its text, which that
+/// step turns into the empty object.
+#[test]
+fn a_tool_use_input_reaches_a_renderer_that_reads_objects_as_its_object() {
+    let tool_use = |id: &str, input: Value| {
+        InputContentBlock::ToolUse(messages::ToolUseBlock {
+            id: id.to_string(),
+            name: "lookup".to_string(),
+            input,
+            cache_control: None,
+        })
+    };
+    let messages = vec![InputMessage {
+        role: Role::Assistant,
+        content: InputContent::Blocks(vec![
+            tool_use(
+                "tu_1",
+                json!({"query": "rain", "days": 3, "limits": {"ratio": 0.1, "big": 1.797_693_134_862_315_7e308, "tiny": 5e-324}, "tags": ["a", "b"]}),
+            ),
+            tool_use("tu_2", json!("not an object")),
+            tool_use("tu_3", json!({})),
+        ]),
+    }];
+    let convert = |as_objects| {
+        process_message_content_format_keyed(
+            &messages,
+            ChatTemplateContentFormat::String,
+            None,
+            MediaPartOrder::MediaFirst,
+            &CallTurns::default,
+            as_objects,
+        )
+        .unwrap()
+    };
+    let mut by_object = convert(true);
+    let calls = by_object[0]["tool_calls"].as_array().unwrap();
+    assert!(calls[0]["function"]["arguments"].is_object());
+    assert!(calls[1]["function"]["arguments"].is_string());
+    let mut by_text = convert(false);
+    chat_utils::process_tool_call_arguments(&mut by_text);
+    chat_utils::process_tool_call_arguments(&mut by_object);
+    assert_eq!(
+        serde_json::to_string(&by_object).unwrap(),
+        serde_json::to_string(&by_text).unwrap()
+    );
 }
 
 /// An assistant turn without a text block (a tool-use-only turn) is

@@ -240,7 +240,11 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
         // and a video (the patch, merge and temporal sizes, the size edges)
         // and names its pads by its own token ids.
         let is_lfm3_vl = model_type.is_some_and(|mt| mt == "lfm3_vl");
-        is_qwen3_vl || is_qwen3_5 || is_qwen4_exp || is_lfm3_vl
+        // A `cosmos3_omni` config wraps a Qwen3-VL vision tower and text
+        // model, and the serving engine prepares its media with this family's
+        // processor.
+        let is_cosmos3 = model_type.is_some_and(|mt| mt == "cosmos3_omni");
+        is_qwen3_vl || is_qwen3_5 || is_qwen4_exp || is_lfm3_vl || is_cosmos3
     }
 
     fn placeholder_token(&self, metadata: &ModelMetadata) -> RegistryResult<String> {
@@ -829,6 +833,28 @@ mod tests {
             .lookup(&metadata)
             .expect("should match qwen4_exp alias");
         assert_eq!(spec.name(), "qwen3_vl");
+    }
+
+    #[test]
+    fn cosmos3_matches_via_model_type() {
+        let tokenizer = TestTokenizer::new(&[("<|image_pad|>", 151655), ("<|video_pad|>", 151656)]);
+        let config = json!({
+            "model_type": "cosmos3_omni",
+            "image_token_id": 151655,
+            "video_token_id": 151656,
+        });
+        let metadata = ModelMetadata {
+            model_id: "custom-model",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let registry = ModelRegistry::new();
+        let spec = registry
+            .lookup(&metadata)
+            .expect("should match a cosmos3 config");
+        assert_eq!(spec.name(), "qwen3_vl");
+        let limits = spec.modality_limits(&metadata).unwrap();
+        assert!(limits.contains_key(&Modality::Video));
     }
 
     /// The media tokens of an LFM3-VL checkpoint: the pads carry its own

@@ -12,6 +12,7 @@ mod mesh_tls_startup_test;
 mod numeric_flag_bounds_startup_test;
 mod policy_spec_check_startup_test;
 mod policy_spec_print_startup_test;
+mod policy_spec_watch_startup_test;
 mod priority_scheduler_config_startup_test;
 mod rdma_listen_ip_startup_test;
 mod secrets_auto_reload_startup_test;

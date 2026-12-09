@@ -15,7 +15,7 @@ use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
 use super::holding;
 use crate::{
-    document::spec::{AppliedSpec, Assignment, PolicySpec, RulePlaced},
+    document::spec::{AppliedSpec, Assignment, PolicySpec, ProfileNames, RulePlaced},
     engine::{
         decision::{Decision, Overlap, OverlapSource, Pick, PlacedBy, Target, Targets},
         decision_engine::{Request, RequestMaker},
@@ -95,7 +95,7 @@ fn ruled(stock: PolicySpec, assignment: Assignment, kept: RulePlaced) -> PolicyS
     let name = stock.profiles.keys().next().expect("a profile").clone();
     document.profiles = stock.profiles;
     let binding = &mut document.bindings[0];
-    binding.profile = Some(name);
+    binding.profile = Some(ProfileNames::One(name));
     let rule = binding.sessions.as_mut().expect("the stock rule");
     rule.assignment = assignment;
     rule.inflight_cap = 2;

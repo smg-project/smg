@@ -19,8 +19,9 @@ pub(super) fn budget_of(sent: &proto::DecideRequest) -> Duration {
 /// ([`holding`]).
 fn holding_for(wait_ms: u32) -> InProcess {
     let mut document = admitting("enforce");
-    let batch = document.admissions.get_mut("batch");
-    batch.expect("the admission").queue_timeout_ms = Some(wait_ms);
+    let batch = document.admissions.get_mut("batch").expect("the admission");
+    let scheduler = batch.scheduler.as_mut().expect("a scheduler");
+    scheduler.queues[0].timeout_ms = Some(wait_ms);
     holds(document)
 }
 
@@ -135,7 +136,8 @@ async fn the_hosts_own_ticket_counts_its_wait_from_its_first_frame() {
 /// The link's credit bounds the asks that are out, kept or not: it is
 /// its controller's decide window. An ask with no credit sends nothing.
 /// Its request takes the ticket of the host's own all the same, which
-/// keeps no ask and asks again a second on.
+/// keeps no ask. No credit comes back here, so it asks again a second on:
+/// the word of a grant has its own cases (`room`).
 #[tokio::test(start_paused = true)]
 async fn the_links_credit_bounds_the_asks_that_tickets_keep() {
     // A window of two: two first asks are out, and no third leaves.
@@ -444,8 +446,9 @@ async fn kept_then_spec<'h>(
     let asked = timeout(PATIENCE, ask).await.expect("its host's wait ends");
     let mut next = admitting("enforce");
     next.generation = 2;
-    let batch = next.admissions.get_mut("batch");
-    batch.expect("the admission").queue_timeout_ms = Some(hold_ms);
+    let batch = next.admissions.get_mut("batch").expect("the admission");
+    let scheduler = batch.scheduler.as_mut().expect("a scheduler");
+    scheduler.queues[0].timeout_ms = Some(hold_ms);
     let catalog = StageRegistry::builtin()
         .stating_priorities()
         .holding_requests();

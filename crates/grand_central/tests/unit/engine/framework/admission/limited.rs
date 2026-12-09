@@ -67,7 +67,7 @@ fn a_bindings_limits_are_those_of_the_admission_it_names() {
     }
     assert!(!admitted.named_at(3));
     // The two bindings of one admission spend one budget.
-    let charge = |at: u32| admitted.limits_of(at)[0].charge(0, 0, 0);
+    let charge = |at: u32| admitted.limits_of(at)[0].charge(0, 0, 0, |_| ());
     assert_eq!(
         [charge(0), charge(2), charge(0)],
         [Answer::Passed; 3],
@@ -147,7 +147,7 @@ fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
     ];
     standing.limit("budget", stood, [0]);
     for limit in standing.limits_of(0) {
-        let passed = (0..4).filter(|_| limit.charge(0, 0, 0) == Answer::Passed);
+        let passed = (0..4).filter(|_| limit.charge(0, 0, 0, |_| ()) == Answer::Passed);
         assert_eq!(passed.count(), 3, "three of four find room");
     }
 
@@ -167,7 +167,7 @@ fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
     );
     let limits = next.limits_of(0);
     let passes = |limit: &Limit, tenant: u64| {
-        let passed = |_: &u32| limit.charge(tenant, 0, 0) == Answer::Passed;
+        let passed = |_: &u32| limit.charge(tenant, 0, 0, |_| ()) == Answer::Passed;
         (0..4).filter(passed).count()
     };
     assert_eq!(passes(&limits[0], 0), 2, "three of the new five were spent");
@@ -176,7 +176,7 @@ fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
     assert_eq!(passes(&next.limits_of(1)[0], 0), 3, "a new name");
     // A request under the standing document is charged in the same counter.
     assert_eq!(
-        standing.limits_of(0)[0].charge(0, 0, 0),
+        standing.limits_of(0)[0].charge(0, 0, 0, |_| ()),
         Answer::WouldRefuse,
         "one counter under both documents"
     );
@@ -195,7 +195,7 @@ fn the_upkeeps_pass_drops_the_counters_that_have_filled_again() {
     let limit = &admitted.limits_of(0)[0];
     let at = |seconds: u64| start + Duration::from_secs(seconds);
     for tenant in 1..=3 {
-        limit.charge(tenant, 0, clock.micros(at(0)));
+        limit.charge(tenant, 0, clock.micros(at(0)), |_| ());
     }
     admitted.swept(&clock, at(0));
     assert_eq!(
@@ -205,7 +205,7 @@ fn the_upkeeps_pass_drops_the_counters_that_have_filled_again() {
     );
     // The third tenant spends forty more half a minute on.
     for _ in 0..40 {
-        limit.charge(3, 0, clock.micros(at(30)));
+        limit.charge(3, 0, clock.micros(at(30)), |_| ());
     }
     admitted.swept(&clock, at(31));
     assert_eq!(

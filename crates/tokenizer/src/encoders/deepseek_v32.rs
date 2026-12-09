@@ -193,16 +193,17 @@ fn equals_last_user(index: usize, last_user_idx: Option<usize>) -> bool {
 // ---------------------------------------------------------------------------
 // render_message — direct port of the Python function with the same name:
 // the message read into its parts (the family's `Turn`), one function per
-// role for the arms of its `match role`.
+// role for the arms of its `match role`. The last user turn, which the Python
+// finds again for every message, comes from the caller: one scan a render.
 // ---------------------------------------------------------------------------
 
 fn render_message(
     index: usize,
     messages: &[Value],
+    last_user_idx: Option<usize>,
     thinking_mode: ThinkingMode,
 ) -> Result<String, DsEncodingError> {
     let turn = Turn::read(index, messages)?;
-    let last_user_idx = find_last_user_index(messages);
     let mut prompt = String::new();
 
     // The thinking token after a user or developer message opens the thinking
@@ -464,8 +465,15 @@ pub(crate) fn render_messages(
             drop_thinking_messages(full_messages, last_user_idx, &["user", "system", "tool"]);
     }
 
+    // Read behind the drop, which can move the last user turn.
+    let last_user_idx = find_last_user_index(&full_messages);
     for idx in 0..full_messages.len() {
-        prompt.push_str(&render_message(idx, &full_messages, thinking_mode)?);
+        prompt.push_str(&render_message(
+            idx,
+            &full_messages,
+            last_user_idx,
+            thinking_mode,
+        )?);
     }
 
     Ok(prompt)
@@ -695,6 +703,25 @@ mod tests {
             out.contains("now") && !out.contains("earlier developer note"),
             "the last user turn stays, the earlier developer turn goes: {out}"
         );
+    }
+
+    #[test]
+    fn the_thinking_opens_at_the_last_user_turn_the_drop_moved() {
+        // The drop takes the developer message out from before the last user
+        // turn, which moves from index 2 to 1: the opener follows that turn,
+        // and the earlier user turn keeps the closer.
+        let msgs = [
+            user("first"),
+            json!({ "role": "developer", "content": "earlier developer note" }),
+            user("now"),
+        ];
+        let out = encode_messages(&msgs, ThinkingMode::Thinking, &EncodeParams::default()).unwrap();
+
+        let expected = format!(
+            "{BOS_TOKEN}{USER_SP_TOKEN}first{ASSISTANT_SP_TOKEN}{THINKING_END_TOKEN}\
+             {USER_SP_TOKEN}now{ASSISTANT_SP_TOKEN}{THINKING_START_TOKEN}"
+        );
+        assert_eq!(out, expected);
     }
 
     /// The engine's renderer hands this encoder a `developer` message as

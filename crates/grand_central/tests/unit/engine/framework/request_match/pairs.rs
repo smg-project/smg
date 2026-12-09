@@ -21,9 +21,9 @@ mod epd;
 /// profile `third`.
 const PAIRS_BY_SIZE: &str = r#"
     {"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
-     "plan":"pd-pair","profiles":{"prefill":"first","decode":"third"}},
+     "plan":"pd-pair","profile":{"prefill":"first","decode":"third"}},
     {"match":{"model":"chat-*"},
-     "plan":"pd-pair","profiles":{"prefill":"second","decode":"third"}}"#;
+     "plan":"pd-pair","profile":{"prefill":"second","decode":"third"}}"#;
 
 /// `rows` routable rows of one pair class.
 fn side(rows: u32) -> Vec<Candidate> {
@@ -170,21 +170,21 @@ fn a_decode_decided_again_runs_the_one_decode_profile_whatever_its_call_states()
 /// decode profile `second`.
 const CANARY_BY_SIZE: &str = r#"
     {"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
-     "plan":"pd-pair","profiles":{"prefill":"first","decode":"second"},
-     "canary":{"profiles":{"decode":"third"},"percent":100}},
+     "plan":"pd-pair","profile":{"prefill":"first","decode":"second"},
+     "canary":{"profile":{"decode":"third"},"percent":100}},
     {"match":{"model":"chat-*"},
-     "plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},
-     "canary":{"profiles":{"decode":"third"},"header":{"name":"x-canary"}}}"#;
+     "plan":"pd-pair","profile":{"prefill":"second","decode":"second"},
+     "canary":{"profile":{"decode":"third"},"header":{"name":"x-canary"}}}"#;
 
 /// The two bindings of [`CANARY_BY_SIZE`] the other way round: the first
 /// the models' requests can take names the canary by a header.
 const CANARY_BEHIND: &str = r#"
     {"match":{"model":"chat-*","prompt_tokens":{"max":4095}},
-     "plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},
-     "canary":{"profiles":{"decode":"third"},"header":{"name":"x-canary"}}},
+     "plan":"pd-pair","profile":{"prefill":"second","decode":"second"},
+     "canary":{"profile":{"decode":"third"},"header":{"name":"x-canary"}}},
     {"match":{"model":"chat-*"},
-     "plan":"pd-pair","profiles":{"prefill":"first","decode":"second"},
-     "canary":{"profiles":{"decode":"third"},"percent":100}}"#;
+     "plan":"pd-pair","profile":{"prefill":"first","decode":"second"},
+     "canary":{"profile":{"decode":"third"},"percent":100}}"#;
 
 /// Long prompts of the `chat-` models pair under a canary that takes every
 /// pair of theirs and names a prefill profile alone: its pairs' decode side
@@ -193,10 +193,10 @@ const CANARY_BEHIND: &str = r#"
 #[cfg(feature = "in-process")]
 const PREFILL_CANARY_BY_SIZE: &str = r#"
     {"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
-     "plan":"pd-pair","profiles":{"prefill":"first","decode":"second"},
-     "canary":{"profiles":{"prefill":"third"},"percent":100}},
+     "plan":"pd-pair","profile":{"prefill":"first","decode":"second"},
+     "canary":{"profile":{"prefill":"third"},"percent":100}},
     {"match":{"model":"chat-*"},
-     "plan":"pd-pair","profiles":{"prefill":"second","decode":"second"}}"#;
+     "plan":"pd-pair","profile":{"prefill":"second","decode":"second"}}"#;
 
 /// The engine of `bindings` over a catalog that says a later decode is
 /// handed its pair's first decision: a pair's binding names a canary there.
@@ -279,11 +279,11 @@ fn a_held_pairs_later_decode_follows_its_pair_whatever_size_its_call_states() {
 #[cfg(feature = "in-process")]
 const CANARY_DECODES_BY_SIZE: &str = r#"
     {"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
-     "plan":"pd-pair","profiles":{"prefill":"first","decode":"second"},
-     "canary":{"profiles":{"decode":"third"},"percent":100}},
+     "plan":"pd-pair","profile":{"prefill":"first","decode":"second"},
+     "canary":{"profile":{"decode":"third"},"percent":100}},
     {"match":{"model":"chat-*"},
-     "plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},
-     "canary":{"profiles":{"decode":"first"},"percent":100}}"#;
+     "plan":"pd-pair","profile":{"prefill":"second","decode":"second"},
+     "canary":{"profile":{"decode":"first"},"percent":100}}"#;
 
 /// The first binding of [`CANARY_DECODES_BY_SIZE`] ahead of one that names
 /// no canary: the models' other requests pair under the bindings' own
@@ -291,10 +291,10 @@ const CANARY_DECODES_BY_SIZE: &str = r#"
 #[cfg(feature = "in-process")]
 const CANARY_DECODE_BESIDE_NONE: &str = r#"
     {"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
-     "plan":"pd-pair","profiles":{"prefill":"first","decode":"second"},
-     "canary":{"profiles":{"decode":"third"},"percent":100}},
+     "plan":"pd-pair","profile":{"prefill":"first","decode":"second"},
+     "canary":{"profile":{"decode":"third"},"percent":100}},
     {"match":{"model":"chat-*"},
-     "plan":"pd-pair","profiles":{"prefill":"second","decode":"second"}}"#;
+     "plan":"pd-pair","profile":{"prefill":"second","decode":"second"}}"#;
 
 /// [`CANARY_DECODE_BESIDE_NONE`] with a decode profile of its own for each
 /// binding: long prompts pair under `first`, and the models' other
@@ -302,10 +302,10 @@ const CANARY_DECODE_BESIDE_NONE: &str = r#"
 #[cfg(feature = "in-process")]
 const CANARY_OVER_TWO_DECODES: &str = r#"
     {"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
-     "plan":"pd-pair","profiles":{"prefill":"second","decode":"first"},
-     "canary":{"profiles":{"decode":"third"},"percent":100}},
+     "plan":"pd-pair","profile":{"prefill":"second","decode":"first"},
+     "canary":{"profile":{"decode":"third"},"percent":100}},
     {"match":{"model":"chat-*"},
-     "plan":"pd-pair","profiles":{"prefill":"second","decode":"second"}}"#;
+     "plan":"pd-pair","profile":{"prefill":"second","decode":"second"}}"#;
 
 /// Long prompts of the `chat-` models pair under the decode profile `first`
 /// and no canary. The models' other requests pair under the decode profile
@@ -314,10 +314,10 @@ const CANARY_OVER_TWO_DECODES: &str = r#"
 #[cfg(feature = "in-process")]
 const CANARY_OF_THE_FIRST_DECODE: &str = r#"
     {"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
-     "plan":"pd-pair","profiles":{"prefill":"second","decode":"first"}},
+     "plan":"pd-pair","profile":{"prefill":"second","decode":"first"}},
     {"match":{"model":"chat-*"},
-     "plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},
-     "canary":{"profiles":{"decode":"first"},"percent":100}}"#;
+     "plan":"pd-pair","profile":{"prefill":"second","decode":"second"},
+     "canary":{"profile":{"decode":"first"},"percent":100}}"#;
 
 /// Two models' pair bindings in one document. The two of the `chat-`
 /// models name no canary, and the decode profiles `second` and `third` as
@@ -326,15 +326,15 @@ const CANARY_OF_THE_FIRST_DECODE: &str = r#"
 #[cfg(feature = "in-process")]
 const CANARIES_BESIDE_ANOTHER_MODEL: &str = r#"
     {"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
-     "plan":"pd-pair","profiles":{"prefill":"first","decode":"second"}},
+     "plan":"pd-pair","profile":{"prefill":"first","decode":"second"}},
     {"match":{"model":"chat-*"},
-     "plan":"pd-pair","profiles":{"prefill":"first","decode":"third"}},
+     "plan":"pd-pair","profile":{"prefill":"first","decode":"third"}},
     {"match":{"model":"code-*","prompt_tokens":{"min":4096}},
-     "plan":"pd-pair","profiles":{"prefill":"first","decode":"second"},
-     "canary":{"profiles":{"decode":"third"},"percent":100}},
+     "plan":"pd-pair","profile":{"prefill":"first","decode":"second"},
+     "canary":{"profile":{"decode":"third"},"percent":100}},
     {"match":{"model":"code-*"},
-     "plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},
-     "canary":{"profiles":{"decode":"third"},"percent":100}}"#;
+     "plan":"pd-pair","profile":{"prefill":"second","decode":"second"},
+     "canary":{"profile":{"decode":"third"},"percent":100}}"#;
 
 /// A fact of the request chooses a canary's decode profile. Two bindings
 /// one request can be taken by name a canary's decode profile each, or one
@@ -491,9 +491,9 @@ fn a_call_that_holds_no_pair_asks_the_canary_of_the_binding_its_request_finds() 
 /// profile `second`.
 const DECODES_BY_SIZE: &str = r#"
     {"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
-     "plan":"pd-pair","profiles":{"prefill":"second","decode":"first"}},
+     "plan":"pd-pair","profile":{"prefill":"second","decode":"first"}},
     {"match":{"model":"chat-*"},
-     "plan":"pd-pair","profiles":{"prefill":"second","decode":"third"}}"#;
+     "plan":"pd-pair","profile":{"prefill":"second","decode":"third"}}"#;
 
 /// A fact of the request chooses a pair's decode profile. A decode decided
 /// after its prefill runs the decode profile of the binding its call's
@@ -547,9 +547,9 @@ fn a_models_decode_profile_is_its_first_bindings_where_no_request_chooses_one() 
         engine_of(&format!(
             r#"{PAIRS_BY_SIZE},
                {{"match":{{"model":"code-*","prompt_tokens":{{"min":4096}}}},
-                "plan":"pd-pair","profiles":{{"prefill":"second","decode":"{long}"}}}},
+                "plan":"pd-pair","profile":{{"prefill":"second","decode":"{long}"}}}},
                {{"match":{{"model":"code-*"}},
-                "plan":"pd-pair","profiles":{{"prefill":"second","decode":"first"}}}}"#
+                "plan":"pd-pair","profile":{{"prefill":"second","decode":"first"}}}}"#
         ))
     };
     let alike = stated("first");
@@ -566,21 +566,17 @@ fn a_models_decode_profile_is_its_first_bindings_where_no_request_chooses_one() 
 
 /// What a host asks of a pair's decode side ahead of a request is answered
 /// for every pair binding the model's requests can take: the union of what
-/// each one's decode profile reads. A binding of the decode phase stands
-/// ahead here, so the decode phase's own answer is that binding's, and the
-/// pair's decode side joins it. One decode profile reads load reports and
-/// the other nothing a host feeds: the answer carries the reports
+/// each one's decode profile reads. The answer carries load reports
 /// whichever pair binding stands first. Two pair bindings that name one
 /// decode profile answer as one binding does.
 #[test]
 fn a_pairs_decode_side_is_answered_for_each_decode_profile_of_its_model() {
     let ahead = |long: &str, rest: &str| {
         engine_of(&format!(
-            r#"{{"match":{{"model":"chat-*","phase":["decode"]}},"profile":"third"}},
-               {{"match":{{"model":"chat-*","prompt_tokens":{{"min":4096}}}},
-                "plan":"pd-pair","profiles":{{"prefill":"second","decode":"{long}"}}}},
+            r#"{{"match":{{"model":"chat-*","prompt_tokens":{{"min":4096}}}},
+                "plan":"pd-pair","profile":{{"prefill":"second","decode":"{long}"}}}},
                {{"match":{{"model":"chat-*"}},
-                "plan":"pd-pair","profiles":{{"prefill":"second","decode":"{rest}"}}}}"#
+                "plan":"pd-pair","profile":{{"prefill":"second","decode":"{rest}"}}}}"#
         ))
     };
     for (long, rest, loads) in [
@@ -591,7 +587,6 @@ fn a_pairs_decode_side_is_answered_for_each_decode_profile_of_its_model() {
         ("second", "third", false),
     ] {
         let engine = ahead(long, rest);
-        assert_eq!(engine.binding_position("chat-1", Phase::Decode), Some(0));
         let needs = engine.needs_for("chat-1", Phase::Decode);
         assert_eq!(needs.loads, loads, "{long} and {rest}");
         let (read, _, _) = engine.reads_for("chat-1", Phase::Decode);
@@ -640,11 +635,10 @@ fn a_pairs_decode_side_shows_its_rows_where_one_decode_profile_of_its_model_does
         .expect("the stage's name is free");
     let engine = |long: &str, rest: &str| {
         let mut spec = document(&format!(
-            r#"{{"match":{{"model":"chat-*","phase":["decode"]}},"profile":"third"}},
-               {{"match":{{"model":"chat-*","prompt_tokens":{{"min":4096}}}},
-                "plan":"pd-pair","profiles":{{"prefill":"second","decode":"{long}"}}}},
+            r#"{{"match":{{"model":"chat-*","prompt_tokens":{{"min":4096}}}},
+                "plan":"pd-pair","profile":{{"prefill":"second","decode":"{long}"}}}},
                {{"match":{{"model":"chat-*"}},
-                "plan":"pd-pair","profiles":{{"prefill":"second","decode":"{rest}"}}}}"#
+                "plan":"pd-pair","profile":{{"prefill":"second","decode":"{rest}"}}}}"#
         ));
         let shown = serde_json::from_str(r#"{"filter":["shown"],"pick":"random"}"#);
         spec.profiles
@@ -694,49 +688,23 @@ fn a_question_of_a_pairs_model_alone_is_answered_by_its_first_binding() {
     }
     let prefill = engine.needs_for("chat-1", Phase::Prefill);
     assert!(prefill.prompt_size && prefill.loads, "{prefill:?}");
-
-    // A binding of the decode phase listed ahead of the pair's decides a
-    // decode asked alone. The decode phase still carries the pair's decode
-    // side, which reads load reports here, by the pair bindings a request
-    // of the model can take.
-    let ahead = engine_of(
-        r#"{"match":{"model":"chat-*","phase":["decode"]},"profile":"third"},
-           {"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
-            "plan":"pd-pair","profiles":{"prefill":"second","decode":"first"}},
-           {"match":{"model":"chat-*"},
-            "plan":"pd-pair","profiles":{"prefill":"third","decode":"first"}}"#,
-    );
-    assert_eq!(ahead.binding_position("chat-1", Phase::Decode), Some(0));
-    assert!(ahead.needs_for("chat-1", Phase::Decode).loads);
-    assert!(!ahead.needs_for("chat-1", Phase::Prefill).loads);
-    #[cfg(feature = "in-process")]
-    {
-        assert!(ahead.pairs("chat-1", Phase::Prefill));
-        assert!(!ahead.pairs("chat-1", Phase::Decode));
-        assert_eq!(ahead.decode_profile_of("chat-1"), Some(0));
-    }
 }
 
 /// What a host feeds a model's workers holds what the canary of each pair
-/// binding reads, also where a binding of the decode phase stands ahead of
-/// the pair's and answers a decode asked alone. The decode phase carries
-/// the pair's decode side as the union over the pair bindings a request of
-/// the model can take, each with its canary: a model's canaries may name a
-/// decode profile each, so the later binding's canary alone may name the
-/// one that reads them. The prefill phase is that union too: a canary's
-/// prefill profile is its binding's own.
+/// binding reads. The decode phase carries the union of their decode sides.
+/// The decode phase includes load reports even when only the later canary
+/// reads them. The prefill phase also includes each canary's needs.
 #[test]
 fn a_models_reads_hold_what_each_pair_bindings_canary_reads() {
     let engine = |sized: &str, rest: &str| {
         canaried(&format!(
-            r#"{{"match":{{"model":"chat-*","phase":["decode"]}},"profile":"third"}},
-               {{"match":{{"model":"chat-*","prompt_tokens":{{"min":4096}}}},
-                "plan":"pd-pair","profiles":{{"prefill":"second","decode":"third"}}{sized}}},
+            r#"{{"match":{{"model":"chat-*","prompt_tokens":{{"min":4096}}}},
+                "plan":"pd-pair","profile":{{"prefill":"second","decode":"third"}}{sized}}},
                {{"match":{{"model":"chat-*"}},
-                "plan":"pd-pair","profiles":{{"prefill":"third","decode":"third"}}{rest}}}"#
+                "plan":"pd-pair","profile":{{"prefill":"third","decode":"third"}}{rest}}}"#
         ))
     };
-    // No profile of the three bindings reads a load report.
+    // Neither binding reads a load report.
     let plain = engine("", "");
     assert!(!plain.needs_for("chat-1", Phase::Prefill).loads);
     assert!(!plain.needs_for("chat-1", Phase::Decode).loads);
@@ -744,12 +712,12 @@ fn a_models_reads_hold_what_each_pair_bindings_canary_reads() {
     // reads them: the prefill phase reads them.
     let behind = engine(
         "",
-        r#","canary":{"profiles":{"prefill":"first"},"percent":5}"#,
+        r#","canary":{"profile":{"prefill":"first"},"percent":5}"#,
     );
     assert!(behind.needs_for("chat-1", Phase::Prefill).loads);
     // Each pair binding's canary names the decode profile that reads them:
     // the decode phase reads them.
-    let decode = r#","canary":{"profiles":{"decode":"first"},"percent":5}"#;
+    let decode = r#","canary":{"profile":{"decode":"first"},"percent":5}"#;
     let both = engine(decode, decode);
     assert!(both.needs_for("chat-1", Phase::Decode).loads);
     // The later pair binding's canary alone names it: the decode phase
@@ -780,9 +748,9 @@ fn drawing(bindings: &str) -> Engine {
 fn a_pair_under_a_match_is_asked_by_the_draws_of_its_requests_binding() {
     let engine = drawing(
         r#"{"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
-            "plan":"pd-pair","profiles":{"prefill":"long","decode":"tail"}},
+            "plan":"pd-pair","profile":{"prefill":"long","decode":"tail"}},
            {"match":{"model":"chat-*"},
-            "plan":"pd-pair","profiles":{"prefill":"short","decode":"tail"}}"#,
+            "plan":"pd-pair","profile":{"prefill":"short","decode":"tail"}}"#,
     );
     assert!(engine.pairs_drawn());
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
@@ -816,7 +784,7 @@ fn differs(path: &str, what: &'static str, other: usize) -> SpecError {
 }
 
 const SIZED: &str = r#""match":{"model":"m","prompt_tokens":{"min":4096}}"#;
-const PAIR: &str = r#""plan":"pd-pair","profiles":{"prefill":"second","decode":"third"}"#;
+const PAIR: &str = r#""plan":"pd-pair","profile":{"prefill":"second","decode":"third"}"#;
 
 /// The bindings one model's requests can take state alike what a host asks
 /// of a pair ahead of a request's facts: one plan and one overload block.
@@ -827,12 +795,14 @@ const PAIR: &str = r#""plan":"pd-pair","profiles":{"prefill":"second","decode":"
 #[test]
 fn a_models_pair_bindings_differ_in_match_profiles_and_sessions_rule_alone() {
     let stock = StageRegistry::builtin();
-    let rest = r#"{"match":{"model":"m"},"plan":"pd-pair","profiles":{"prefill":"first","decode":"third"}}"#;
+    let rest = r#"{"match":{"model":"m"},"plan":"pd-pair",
+        "profile":{"prefill":"first","decode":"third"}}"#;
     let alike = format!("{{{SIZED},{PAIR}}},{rest}");
     assert!(document(&alike).validate().is_ok(), "{alike}");
     // A decode profile of its own on the later binding: each of a pair's
     // decisions runs the decode profile of its request's own binding.
-    let other = r#"{"match":{"model":"m"},"plan":"pd-pair","profiles":{"prefill":"second","decode":"first"}}"#;
+    let other = r#"{"match":{"model":"m"},"plan":"pd-pair",
+        "profile":{"prefill":"second","decode":"first"}}"#;
     let decodes = format!("{{{SIZED},{PAIR}}},{other}");
     assert!(document(&decodes).validate().is_ok(), "{decodes}");
 
@@ -840,12 +810,12 @@ fn a_models_pair_bindings_differ_in_match_profiles_and_sessions_rule_alone() {
         (
             r#"{"match":{"model":"m"},"profile":"second"}"#,
             "bindings[1].plan",
-            "a plan chosen by a fact of the request",
+            "a single plan behind a plan chosen by a fact of the request",
         ),
         (
             concat!(
                 r#"{"match":{"model":"m"},"plan":"pd-pair","#,
-                r#""profiles":{"prefill":"second","decode":"third"},"#,
+                r#""profile":{"prefill":"second","decode":"third"},"#,
                 r#""overload":{"shed_when_all_vetoed":true}}"#
             ),
             "bindings[1].overload",
@@ -859,6 +829,35 @@ fn a_models_pair_bindings_differ_in_match_profiles_and_sessions_rule_alone() {
             "{later}"
         );
     }
+    // The first of those refusals says its cure, and the cure loads. Behind
+    // the pair's binding that asks, one that asks nothing takes the rest of
+    // the model's pairs first, and the single binding behind the two shares
+    // no request with the one that asks.
+    let behind = "a single plan behind a plan chosen by a fact of the request";
+    assert_eq!(
+        differs("bindings[1].plan", behind, 0).to_string(),
+        concat!(
+            "bindings[1].plan: a single plan behind a plan chosen by a fact of the request ",
+            "is not in this build: it differs from that of bindings[0], ",
+            "which takes requests of the same model: behind that binding, ",
+            "write one of the same plan and models that asks no fact of the request"
+        )
+    );
+    let between = |model: &str| {
+        format!(
+            r#"{{{SIZED},{PAIR}}},{{"match":{{"model":"{model}"}},{PAIR}}},
+               {{"match":{{"model":"m"}},"profile":"second"}}"#
+        )
+    };
+    let cured = between("m");
+    let validated = document(&cured).validate();
+    assert!(validated.is_ok(), "{cured}: {:?}", validated.err());
+    // One of another model between the two takes none of the model's
+    // pairs, and the single binding is refused as before.
+    assert_eq!(
+        refusal(&between("other"), &stock),
+        differs("bindings[2].plan", behind, 0)
+    );
     // A binding of one profile that asks, ahead of a pair's.
     let single = format!(r#"{{{SIZED},"profile":"first"}},{{"match":{{"model":"m"}},{PAIR}}}"#);
     let plan = "a plan chosen by a fact of the request";
@@ -897,12 +896,12 @@ fn a_models_pair_bindings_list_labels_of_their_own() {
         document.validate_in(&holding, &[])
     };
     let long = concat!(
-        r#""match":{"model":"m","prompt_tokens":{"min":4096},"#,
-        r#""labels":["tier=gold","zone=a"]}"#
+        r#""match":{"model":"m","prompt_tokens":{"min":4096}},"#,
+        r#""labels":["tier=gold","zone=a"]"#
     );
     let rest = |labels: &str| {
-        let profiles = r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"third"}"#;
-        format!(r#"{{"match":{{"model":"m"{labels}}},{profiles}}}"#)
+        let profiles = r#""plan":"pd-pair","profile":{"prefill":"first","decode":"third"}"#;
+        format!(r#"{{"match":{{"model":"m"}}{labels},{profiles}}}"#)
     };
     for (later, mask) in [
         (rest(r#","labels":["zone=a","tier=gold"]"#), 0b11),
@@ -939,9 +938,9 @@ fn a_models_canaries_may_name_a_decode_profile_each() {
     };
     // The binding's own decode profile is `third`: `own` leaves the side to
     // it, `same` names it, and `other` names another.
-    let own = r#","canary":{"profiles":{"prefill":"first"},"percent":5}"#;
-    let same = r#","canary":{"profiles":{"decode":"third"},"percent":50}"#;
-    let other = r#","canary":{"profiles":{"decode":"first"},"percent":5}"#;
+    let own = r#","canary":{"profile":{"prefill":"first"},"percent":5}"#;
+    let same = r#","canary":{"profile":{"decode":"third"},"percent":50}"#;
+    let other = r#","canary":{"profile":{"decode":"first"},"percent":5}"#;
     // One binding names a canary and the other none, either way round: the
     // canary's pairs run the bindings' own decode profile.
     for canary in [own, same] {
@@ -953,12 +952,13 @@ fn a_models_canaries_may_name_a_decode_profile_each() {
     taken(&two(own, same));
     taken(&two(
         other,
-        r#","canary":{"profiles":{"prefill":"first","decode":"first"},"percent":50}"#,
+        r#","canary":{"profile":{"prefill":"first","decode":"first"},"percent":50}"#,
     ));
-    // A binding of the `epd` plan names no canary in such a document, so
-    // each counts by its own decode profile: two that share a request and
-    // name one decode profile are taken, as before the rule.
-    let epd = r#""plan":"epd","profiles":{"encode":"second","prefill":"second","decode":"third"}"#;
+    // A binding of the `epd` plan that names no canary counts by its own
+    // decode profile: two that share a request and name one decode profile
+    // are taken, as before the rule. Their canaries are held in the plan's
+    // own cases.
+    let epd = r#""plan":"epd","profile":{"encode":"second","prefill":"second","decode":"third"}"#;
     taken(&format!(
         r#"{{{SIZED},{epd}}},{{"match":{{"model":"m"}},{epd}}}"#
     ));
@@ -990,16 +990,16 @@ fn two_decode_profiles_stand_beside_a_canary() {
     let says = StageRegistry::builtin().following_first_decisions();
     // The earlier binding's decode profile is `third`, the later's `first`.
     let two = |sized: &str, rest: &str| {
-        let later = r#""plan":"pd-pair","profiles":{"prefill":"second","decode":"first"}"#;
+        let later = r#""plan":"pd-pair","profile":{"prefill":"second","decode":"first"}"#;
         format!(r#"{{{SIZED},{PAIR}{sized}}},{{"match":{{"model":"m"}},{later}{rest}}}"#)
     };
     let validated = document(&two("", "")).validate_in(&says, &[]);
     assert!(validated.is_ok(), "{:?}", validated.err());
     // `own` leaves the decode side to its binding. `first` and `third`
     // name the decode profile of the later binding and of the earlier.
-    let own = r#","canary":{"profiles":{"prefill":"first"},"percent":5}"#;
-    let first = r#","canary":{"profiles":{"decode":"first"},"percent":5}"#;
-    let third = r#","canary":{"profiles":{"decode":"third"},"percent":5}"#;
+    let own = r#","canary":{"profile":{"prefill":"first"},"percent":5}"#;
+    let first = r#","canary":{"profile":{"decode":"first"},"percent":5}"#;
+    let third = r#","canary":{"profile":{"decode":"third"},"percent":5}"#;
     for (sized, rest) in [(own, ""), ("", own), (first, ""), ("", third), (own, own)] {
         let bindings = two(sized, rest);
         let validated = document(&bindings).validate_in(&says, &[]);
@@ -1010,8 +1010,7 @@ fn two_decode_profiles_stand_beside_a_canary() {
 /// Two bindings are held to the rule where one request can be taken by
 /// either. A binding ahead of the later one that asks nothing and names
 /// every model of either takes each such request first. Two bindings of
-/// two models share no request, and neither do two that share no phase of
-/// a pair.
+/// two models share no request. A single request passes over a pair binding.
 #[test]
 fn the_rule_holds_the_bindings_one_request_can_be_taken_by() {
     let stock = StageRegistry::builtin();
@@ -1035,20 +1034,10 @@ fn the_rule_holds_the_bindings_one_request_can_be_taken_by() {
     validates(&format!(
         r#"{{{SIZED},"profile":"first"}},{{"match":{{"model":"other"}},{PAIR}}}"#
     ));
-    // A binding of single requests alone shares no phase of the pair.
+    // The pair takes every pair request ahead of the sized single binding.
     validates(&format!(
-        r#"{{"match":{{"model":"m","phase":["single"],"prompt_tokens":{{"min":1}}}},"profile":"first"}},
-           {{"match":{{"model":"m"}},{PAIR}}}"#
+        r#"{{"match":{{"model":"m"}},{PAIR}}},{{{SIZED},"profile":"first"}}"#
     ));
-    // One of the decode phase does.
-    let decode = format!(
-        r#"{{"match":{{"model":"m","phase":["decode"],"prompt_tokens":{{"min":1}}}},"profile":"first"}},
-           {{"match":{{"model":"m"}},{PAIR}}}"#
-    );
-    assert_eq!(
-        refusal(&decode, &stock),
-        differs("bindings[1].plan", plan, 0)
-    );
     // A prefix's binding ahead that asks nothing takes every model of an
     // id it names, and none of an id it does not.
     let behind = |ahead: &str| {
@@ -1082,7 +1071,7 @@ fn many_bindings_that_ask_are_held_to_the_rule_in_little_time() {
     assert!(validated.is_ok(), "{:?}", validated.err());
     let other = concat!(
         r#"{"match":{"model":"m"},"plan":"pd-pair","#,
-        r#""profiles":{"prefill":"second","decode":"third"},"#,
+        r#""profile":{"prefill":"second","decode":"third"},"#,
         r#""overload":{"shed_when_all_vetoed":true}}"#
     );
     let refused = refusal(&format!("{alike},{other}"), &StageRegistry::builtin());
@@ -1113,7 +1102,7 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     // The `epd` plan of another model, beside the pair that asks.
     let epd = concat!(
         r#"{"match":{"model":"other"},"plan":"epd","#,
-        r#""profiles":{"encode":"first","prefill":"second","decode":"third"}}"#
+        r#""profile":{"encode":"first","prefill":"second","decode":"third"}}"#
     );
     let beside = document(&format!("{sized},{epd}")).validate_in(&stock, &[]);
     assert!(beside.is_ok(), "{:?}", beside.err());
@@ -1160,16 +1149,16 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     for (profiles, path) in [
         (
             r#"{"prefill":"held","decode":"third"}"#,
-            "bindings[1].profiles.prefill",
+            "bindings[1].profile.prefill",
         ),
         (
             r#"{"prefill":"second","decode":"held"}"#,
-            "bindings[1].profiles.decode",
+            "bindings[1].profile.decode",
         ),
     ] {
         let bindings = format!(
             r#"{{{SIZED},"profile":"first"}},
-               {{"match":{{"model":"other"}},"plan":"pd-pair","profiles":{profiles}}}"#
+               {{"match":{{"model":"other"}},"plan":"pd-pair","profile":{profiles}}}"#
         );
         let mut document = document(&bindings);
         document.profiles.insert("held".to_owned(), aware());
@@ -1212,7 +1201,7 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
         let follows = StageRegistry::builtin()
             .naming_profiles()
             .following_first_decisions();
-        let canary = r#""canary":{"profiles":{"prefill":"first"},"percent":5}"#;
+        let canary = r#""canary":{"profile":{"prefill":"first"},"percent":5}"#;
         let named = format!(r#"{{"match":{{"model":"m"}},{PAIR},{allowed}}}"#);
         for bindings in [
             format!("{{{SIZED},{PAIR},{allowed},{canary}}},{rest}"),
@@ -1332,7 +1321,7 @@ fn a_decode_decided_again_answers_alike_under_each_of_a_models_pair_bindings() {
     assert_eq!(again(&engine, 4096), again(&engine, 9));
     let long_alone = engine_of(
         r#"{"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
-            "plan":"pd-pair","profiles":{"prefill":"first","decode":"third"}}"#,
+            "plan":"pd-pair","profile":{"prefill":"first","decode":"third"}}"#,
     );
     assert!(paired(&long_alone, &sized("chat-1", 9)).pick().is_none());
     assert_eq!(again(&long_alone, 4096), again(&long_alone, 9));
@@ -1351,9 +1340,9 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
         "loaded":{"filter":["healthy"],"score":["least-requests"],"pick":"best"}},
         "bindings":[
         {"match":{"model":"m","prompt_tokens":{"min":4096}},"plan":"pd-pair",
-         "profiles":{"prefill":"loaded","decode":"loaded"}},
+         "profile":{"prefill":"loaded","decode":"loaded"}},
         {"match":{"model":"m"},"plan":"pd-pair",
-         "profiles":{"prefill":"loaded","decode":"loaded"},
+         "profile":{"prefill":"loaded","decode":"loaded"},
          "sessions":{"sticky_header":"x-tier"}}]}"#;
     let mut document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     document.view.headers = vec!["x-tier".to_owned()];
@@ -1437,8 +1426,8 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
 /// under a host that keys a request by the request's own binding: on the
 /// pair's binding that asks, and on one that asks nothing. Over the stock
 /// catalog it stays refused, by its path and in the words of every plan.
-/// A target source in a key that stands is refused by the source's own
-/// path, as on a binding of one profile.
+/// A target source in a key that stands is taken with it, as on a binding
+/// of one profile, and the key's refusal stands ahead of the source's.
 ///
 /// A shadow on a pair's binding stands there by side, over both catalogs:
 /// on the pair's binding that asks, and on one that asks nothing. Two
@@ -1449,7 +1438,6 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
 #[test]
 fn a_pairs_routing_key_beside_a_match_stands_by_binding_and_its_shadows_by_side() {
     const EVERY_PLAN: &str = "a routing key in a document that matches by a fact of the request";
-    const TARGET: &str = "a target source in a document that matches by a fact of the request";
     const HELD: &str = "a pair's side whose shadow reads who holds a prompt in a document that matches by a fact of the request";
     const RINGED: &str = "a pair's side whose shadow reads a hash ring in a document that matches by a fact of the request";
     const KEY: &str = r#""routing_key":{"sources":[{"rid":true}]}"#;
@@ -1478,13 +1466,15 @@ fn a_pairs_routing_key_beside_a_match_stands_by_binding_and_its_shadows_by_side(
             "{bindings}"
         );
     }
-    // A key that stands names no target: the source is refused by its own
-    // path.
+    // A key that stands names its target too. Over the stock catalog the
+    // key's own refusal stands ahead of the source's.
     for (at, bindings) in on_each(NUMBERED).iter().enumerate() {
-        let path = format!("bindings[{at}].routing_key.sources[1].target");
+        let validated = document(bindings).validate_in(&by_binding, &[]);
+        assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
+        let path = format!("bindings[{at}].routing_key");
         assert_eq!(
-            lacks(refusal(bindings, &by_binding)),
-            (path, TARGET),
+            lacks(refusal(bindings, &stock)),
+            (path, EVERY_PLAN),
             "{bindings}"
         );
     }
@@ -1646,9 +1636,9 @@ fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
             let expected = if ring(decode) || ring(prefill) {
                 Some(("bindings[0].routing_key", KEY))
             } else if holds(decode) {
-                Some(("bindings[0].profiles.decode", HELD))
+                Some(("bindings[0].profile.decode", HELD))
             } else if holds(prefill) {
-                Some(("bindings[0].profiles.prefill", HELD))
+                Some(("bindings[0].profile.prefill", HELD))
             } else {
                 None
             };

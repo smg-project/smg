@@ -148,6 +148,8 @@ async fn served<F: Future<Output = ()>>(
         .await
         .expect("the mock worker's listener binds");
     let addr = listener.local_addr().expect("the mock worker's address");
+    // A port handed out again keeps a finished engine's overrides.
+    mock_worker::overrides::fresh_for_port(addr.port());
     let url = format!("grpc://{addr}");
     let mock = MockConfig {
         model_id: MODEL.to_owned(),

@@ -61,7 +61,7 @@ fn ruled_encode_plan_in(
           }},
           "bindings": [
             {{ "plan": "epd",
-              "profiles": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }},
+              "profile": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }},
               "sessions": {{ "sticky_header": "x-session-id", "inflight_cap": 65535 }} }}
           ]
         }}"#
@@ -110,7 +110,7 @@ pub(super) fn leased_encode(
         })
     };
     let (id, placed) = frames.answered(request, &decision);
-    let answer = wire::decided(id, 1, &decision, None, placed);
+    let answer = wire::decided(id, 1, &decision, None, placed, None);
     (decision, encoders_of(answer.encode.as_ref()), filed)
 }
 

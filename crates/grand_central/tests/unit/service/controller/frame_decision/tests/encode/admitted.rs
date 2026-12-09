@@ -15,7 +15,7 @@ use crate::{
         decision_slots::tests::admitted::admitting,
         lifecycle::{
             self,
-            tests::{a_released, open},
+            tests::{a_dispatched, a_released, open},
         },
     },
     tracking::lease::Lease,
@@ -44,9 +44,9 @@ fn judged(store: &MemoryStore) -> [u64; 2] {
 /// not reach, so each request is counted `passed`.
 #[test]
 fn an_encode_requests_frame_is_asked_of_its_bindings_admission() {
-    let line = r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 }"#;
+    let line = r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
     let binding = r#"{ "plan": "epd", "admission": "batch",
-        "profiles": { "encode": "p", "prefill": "p", "decode": "p" } }"#;
+        "profile": { "encode": "p", "prefill": "p", "decode": "p" } }"#;
     let store = Arc::new(MemoryStore::new());
     let applied = store.apply(admitting(line, binding));
     applied.expect("above the unbound start");
@@ -75,19 +75,22 @@ fn holding_document(capacity: u32) -> PolicySpec {
               "view": {{ "max_report_age_ms": 60000 }},
               "profiles": {{ "p": {{ "pick": "random" }} }},
               "admissions": {{ "batch": {{
-                "enabled": true,
-                "mode": "enforce",
-                "priority": {{ "min": 0, "max": 0 }},
                 "load_limits": [
-                  {{ "pool": "prefill", "used": {{ "sent.requests": 1 }}, "capacity": {capacity} }},
-                  {{ "pool": "decode", "used": {{ "sent.requests": 1 }}, "capacity": {capacity} }}
+                  {{ "pool": "prefill", "used": {{ "sent.requests": 1 }},
+                     "capacity_per_worker": {capacity} }},
+                  {{ "pool": "decode", "used": {{ "sent.requests": 1 }},
+                     "capacity_per_worker": {capacity} }}
                 ],
-                "queue_timeout_ms": 60000,
-                "queue_size": 2,
-                "retry_after_s": {{ "min": 1, "max": 2 }}
+                "scheduler": {{
+                  "mode": "enforce",
+                  "retry_after_s": {{ "min": 1, "max": 2 }},
+                  "queues": [{{
+                    "priority": {{ "min": 0, "max": 0 }}, "size": 2, "timeout_ms": 60000
+                  }}]
+                }}
               }} }},
               "bindings": [{{ "plan": "epd", "admission": "batch",
-                "profiles": {{ "encode": "p", "prefill": "p", "decode": "p" }} }}]
+                "profile": {{ "encode": "p", "prefill": "p", "decode": "p" }} }}]
             }}"#
     );
     serde_json::from_str(&document).expect("a document of this build")
@@ -337,15 +340,22 @@ fn holding_under_pair(prefill: &str, decode: &str) -> (Bed, [WorkerId; 3]) {
 /// binding no side of which reads the number, the frame is decided as one
 /// that names no worker. Under two hash rings a frame with a key is held
 /// to the pair its number reaches by the entry for three lists, and a
-/// frame with no key by its pair's entry. On each road one request fits a
+/// frame with no key by its pair's entry. Under a ring on the decode's
+/// side alone a frame with a key is lent the decodes its number counts,
+/// by the entry for three lists too. On each road one request fits a
 /// pool. The next takes a ticket and no encoder, and books no part.
 #[test]
 fn a_held_frame_that_names_its_worker_takes_a_ticket_too() {
-    for (rings, keys) in [(false, 1), (true, 1), (true, 0)] {
-        let (bed, [p, d, _]) = if rings {
-            holding_under_pair(RING, RING)
-        } else {
-            holding(1)
+    let roads = [
+        (None, 1),
+        (Some((RING, RING)), 1),
+        (Some((RING, RING)), 0),
+        (Some(("round_robin", RING)), 1),
+    ];
+    for (rings, keys) in roads {
+        let (bed, [p, d, _]) = match rings {
+            Some((prefill, decode)) => holding_under_pair(prefill, decode),
+            None => holding(1),
         };
         let named = |n: u8| {
             let mut frame = encode_frame(n, keys);
@@ -354,28 +364,29 @@ fn a_held_frame_that_names_its_worker_takes_a_ticket_too() {
             frame
         };
         let (fits, _) = answered(&bed, named(1));
-        assert_eq!(pairs_of(&fits), [(p, d)], "{rings}, {keys}: {fits:?}");
+        assert_eq!(pairs_of(&fits), [(p, d)], "{rings:?}, {keys}: {fits:?}");
         let (held, placed) = answered(&bed, named(2));
         assert!(
             matches!(held, Decision::Queue(_)),
-            "{rings}, {keys}: {held:?}"
+            "{rings:?}, {keys}: {held:?}"
         );
-        assert_eq!(encoders_of(placed.as_ref()), [], "{rings}, {keys}");
+        assert_eq!(encoders_of(placed.as_ref()), [], "{rings:?}, {keys}");
         let booked = booked_on(&bed.0).1;
-        assert_eq!(booked, 1, "{rings}, {keys}: a held request books none");
+        assert_eq!(booked, 1, "{rings:?}, {keys}: a held request books none");
     }
 }
 
-/// A named frame with no key under the pair's presets `prefill` and the
+/// A named frame of `keys` keys under the pair's presets `prefill` and the
 /// hash ring, whose number is left unread once its one prefill is over
-/// its thresholds: the frame is then decided as one that names no worker,
-/// by its pair's entry, over the pair's two lists. One request fits a pool
-/// while the prefill is under its thresholds. The next finds the pools
-/// full: it takes a ticket and no encoder, and books no part.
-fn left_unread_takes_a_ticket(prefill: &str) {
+/// its thresholds: the frame is then decided as one that names no worker.
+/// With no key that is its pair's entry, over the pair's two lists, and
+/// with a key the entry for three lists. One request fits a pool while
+/// the prefill is under its thresholds. The next finds the pools full: it
+/// takes a ticket and no encoder, and books no part.
+fn left_unread_takes_a_ticket(prefill: &str, keys: u64) {
     let (bed, [p, d, _]) = holding_under_pair(prefill, RING);
     let named = |n: u8| {
-        let mut frame = encode_frame(n, 0);
+        let mut frame = encode_frame(n, keys);
         frame.holds_requests = true;
         frame.named_worker = Some(0);
         frame
@@ -385,7 +396,11 @@ fn left_unread_takes_a_ticket(prefill: &str) {
     named::overload(&bed.1, "p0");
     let (held, placed) = answered(&bed, named(2));
     assert!(matches!(held, Decision::Queue(_)), "no room: {held:?}");
-    assert_eq!(encoders_of(placed.as_ref()), [], "no item, no encoder");
+    assert_eq!(
+        encoders_of(placed.as_ref()),
+        [],
+        "a held request, no encoder"
+    );
     assert_eq!(booked_on(&bed.0).1, 1, "a held request books none");
 }
 
@@ -394,13 +409,79 @@ fn left_unread_takes_a_ticket(prefill: &str) {
 /// over its thresholds ([`left_unread_takes_a_ticket`]).
 #[test]
 fn a_held_frame_no_prefill_is_counted_for_takes_a_ticket_too() {
-    left_unread_takes_a_ticket(RING);
+    left_unread_takes_a_ticket(RING, 0);
 }
 
 /// So is one whose pair no prefill opens: under a ring on the decode's
 /// side alone, with its one prefill over its thresholds
-/// ([`left_unread_takes_a_ticket`]).
+/// ([`left_unread_takes_a_ticket`]). A frame with a key is asked there
+/// too, by the entry for three lists.
 #[test]
 fn a_held_frame_whose_pair_no_prefill_opens_takes_a_ticket_too() {
-    left_unread_takes_a_ticket("round_robin");
+    left_unread_takes_a_ticket("round_robin", 0);
+    left_unread_takes_a_ticket("round_robin", 1);
+}
+
+/// [`holding_document`] of one send a worker, whose admission holds the
+/// bands from -100 to -1 in the place of band 0. Its first queue gives
+/// the bands from -10 to -1 the right to put a placed request of a lower
+/// band out (`can_preempt`), and its second holds the bands under them.
+/// Two requests wait at the most.
+fn granting_document() -> PolicySpec {
+    let mut document = holding_document(1);
+    let written = serde_json::json!({
+        "load_limits": [
+            { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
+            { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 1 },
+        ],
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "size": 2,
+            "queues": [
+                {
+                    "priority": { "min": -10, "max": -1 },
+                    "size": 2,
+                    "timeout_ms": 60000,
+                    "can_preempt": true,
+                },
+                { "priority": { "min": -100, "max": -11 }, "size": 2, "timeout_ms": 60000 },
+            ],
+        },
+    });
+    let admission = serde_json::from_value(written).expect("a well-formed admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document
+}
+
+/// An encode request stands on its controller's list as its pair does,
+/// under its pair's one lease, from its prefill's send. The word that its
+/// items went out to their encoder comes first, and the file tells it to
+/// nobody: it lists nothing. An arrival of a band with the right that
+/// finds the prefills full names the lease, once, to the gateway that
+/// holds it.
+#[test]
+fn an_encode_request_is_named_by_its_pairs_one_lease() {
+    let (bed, _) = holding_under(&granting_document());
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = store.with_snapshot(|world| world.front().turned_of(GATEWAY));
+    let of_band = |n: u8, band: i32| {
+        let mut frame = held_frame(n, None);
+        frame.facts.as_mut().expect("the frame's facts").priority = band;
+        frame
+    };
+    let lease = filed(&bed, of_band(1, -100));
+    for side in [proto::Side::Encode, proto::Side::Prefill] {
+        let sent = proto::Dispatched {
+            side: side.into(),
+            ..a_dispatched(lease.id.0)
+        };
+        lifecycle::dispatched(store, &hand, &sent, Instant::now()).expect("the frame reads");
+    }
+
+    let (held, placed) = answered(&bed, of_band(2, -5));
+    let _ticket = ticket_of(&held);
+    assert_eq!(encoders_of(placed.as_ref()), [], "it is placed nowhere");
+    assert_eq!(session.take_named(), [lease.id.0], "the pair's one lease");
 }

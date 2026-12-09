@@ -12,14 +12,14 @@
 //! counts of that ticket. They cover the first ask that ticket keeps,
 //! and each way that ask ends. They cover the tickets a link remembers
 //! as let go, which no ticket of the host's own enters, and the word a
-//! host reads ahead of that ticket. They cover the wait and the cap that
-//! an entry of the admission's `bands` states for that ticket's band.
+//! host reads ahead of that ticket. They cover the wait and the size that
+//! a queue of the admission's scheduler states for that ticket's band.
 
 use serde_json::json;
 
 use super::*;
 use crate::{
-    document::spec::{Admission, BindingAdmission, Bounds},
+    document::spec::{Admission, Bounds},
     engine::{
         decision::{LimitAmount, ADMISSION, ADMISSION_CLOSED},
         framework::admission::edges::tests::logged,
@@ -38,7 +38,9 @@ mod own_bands;
 mod own_counts;
 mod own_ticket;
 mod pauses;
+mod room;
 mod waits;
+mod would_refuse;
 
 /// The number a case's controller queues its request under: one of the
 /// term 3, as a controller mints them.
@@ -65,17 +67,16 @@ fn holding(own: bool) -> InProcess {
 fn admitting(mode: &str) -> PolicySpec {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let written = json!({
-        "enabled": true,
-        "mode": mode,
-        "priority": { "max": TOP },
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity": 64 }],
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": HINT, "max": HINT },
+        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 64 }],
+        "scheduler": {
+            "mode": mode,
+            "retry_after_s": { "min": HINT, "max": HINT },
+            "queues": [{ "priority": { "max": TOP }, "size": 8, "timeout_ms": 1000 }],
+        },
     });
     let admission: Admission = serde_json::from_value(written).expect("an admission");
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 

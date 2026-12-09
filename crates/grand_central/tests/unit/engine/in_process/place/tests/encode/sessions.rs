@@ -2,6 +2,7 @@
 //! side of the pair it covers (`sessions.sides`).
 
 use super::*;
+use crate::{document::spec::ProfileNames, tracking::KeyRead};
 
 /// One item, under a key its host holds as a fingerprint.
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
@@ -10,10 +11,14 @@ const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 /// the pair its `sides` names, as under the pair plan. The side it names
 /// keeps its key's worker from request to request. The side it leaves out
 /// is its profile's: here a rotation, which moves on between the key's
-/// requests. The rule places no item.
+/// requests. The rule places no item. The placement states the key's
+/// source for the side the rule names, and none for the other
+/// ([`Placement::key_read`]).
 #[test]
 fn an_encode_requests_rule_covers_the_side_of_the_pair_it_names() {
     for (named, left) in [("decode", 0), ("prefill", 1)] {
+        let mut stated = [KeyRead::HEADER; 2];
+        stated[left] = KeyRead::NONE;
         let presets = PolicySpec::epd_presets("power_of_two", "round_robin", "round_robin");
         let mut document = presets.expect("presets");
         document.generation = 1;
@@ -37,6 +42,7 @@ fn an_encode_requests_rule_covers_the_side_of_the_pair_it_names() {
                 ..asking(three.lists((&[PLAIN; 2], &[1; 3])), items)
             };
             let mut placement = engine.place(&request).expect("a placement");
+            assert_eq!(placement.key_read(), stated, "{named}: the side it names");
             placement.sent(Side::Prefill);
             placement.sent(Side::Decode);
             let (prefill, decode, encoders) = three.places(&placement);
@@ -52,6 +58,63 @@ fn an_encode_requests_rule_covers_the_side_of_the_pair_it_names() {
     }
 }
 
+/// Where a request's prompt chooses among a model's `epd` bindings and
+/// each names a decode profile of its own, an encode request's pair states
+/// the key for its decode side by the decode profile of the binding its
+/// request takes, as a pair does. The long prompts' picker here leaves the
+/// placement to the rule, and their pair states none for the side. Every
+/// other request's is a rotation, and its pair states the key's source.
+#[test]
+fn an_encode_requests_pair_states_the_key_by_the_decode_profile_its_request_takes() {
+    use crate::document::spec::Bounds;
+
+    let of = |decode| PolicySpec::epd_presets("power_of_two", "round_robin", decode);
+    let mut document = of("round_robin").expect("presets");
+    let ruled = of("manual").expect("presets");
+    let ruled = ruled.profiles.get("decode").cloned();
+    let profiles = &mut document.profiles;
+    profiles.insert("ruled".to_owned(), ruled.expect("the decode profile"));
+    document.generation = 1;
+    document.view.headers = vec![MANUAL_SESSION_HEADER.to_owned()];
+    let rule = format!(r#"{{"sticky_header":"{MANUAL_SESSION_HEADER}","inflight_cap":65535}}"#);
+    document.bindings[0].sessions = Some(serde_json::from_str(&rule).expect("a rule"));
+    let mut long = document.bindings[0].clone();
+    long.matcher.prompt_tokens = Some(Bounds {
+        min: Some(8),
+        max: None,
+    });
+    let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("decode".to_owned(), "ruled".to_owned());
+    document.bindings.insert(0, long);
+    let engine = hosted(engine_of(&document));
+    let three = Three::of([3, 3, 2], |_, _| false);
+    let header = KeyRead::HEADER;
+    let cells: [(&'static [u32], _, _, _); 2] = [
+        (&[7; 8], "ruled", [header, KeyRead::NONE], "talk-1"),
+        (&[7; 7], "decode", [header; 2], "talk-2"),
+    ];
+    for (tokens, label, stated, key) in cells {
+        let headers = [(MANUAL_SESSION_HEADER, key)];
+        let items = EncodeItems {
+            keys: &KEYS,
+            ..EncodeItems::default()
+        };
+        let request = PlaceRequest {
+            headers: &headers,
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            ..asking(three.lists((&[PLAIN; 2], &[1; 3])), items)
+        };
+        let placement = engine.place(&request).expect("a placement");
+        let named = (placement.decode_profile, placement.key_read());
+        assert_eq!(named, (Some(label), stated), "{} token ids", tokens.len());
+    }
+}
+
 /// The routing settings write the sticky override's rule under the encode
 /// mode's plan of three sides, and the engine runs it as the gateway's
 /// sticky map places such a request
@@ -62,7 +125,8 @@ fn an_encode_requests_rule_covers_the_side_of_the_pair_it_names() {
 /// rotation moves on between the requests of one key, as the gateway's
 /// encode policy is asked with no key of the request's
 /// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs`,
-/// `assign_encode_workers`).
+/// `assign_encode_workers`). The placement states the key's source for
+/// both sides of the pair ([`Placement::key_read`]).
 #[test]
 fn the_settings_override_pins_an_encode_requests_pair_and_no_item() {
     use crate::document::{ModeSettings, PolicySettings, RoutingSettings};
@@ -93,6 +157,7 @@ fn the_settings_override_pins_an_encode_requests_pair_and_no_item() {
             ..asking(three.lists((&[PLAIN; 2], &[1; 3])), items)
         };
         let mut placement = engine.place(&request).expect("a placement");
+        assert_eq!(placement.key_read(), [KeyRead::HEADER; 2], "{key}");
         placement.sent(Side::Prefill);
         placement.sent(Side::Decode);
         let (prefill, decode, encoders) = three.places(&placement);

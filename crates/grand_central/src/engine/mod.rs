@@ -37,8 +37,8 @@ pub(crate) mod warm_up;
 pub use decision::{
     refuses_under, Decision, DecodePlacing, LiftedVeto, LimitAmount, Overlap, OverlapSource, Pair,
     PairSide, Pick, PlacedBy, Queue, ShadowKind, Shed, ShedReason, Survivors, Target, Targets,
-    Trace, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT, BINDING, MAX_TARGETS, PROFILE_OVERRIDE,
-    TARGET_WORKER, TRACE_TOP,
+    Trace, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT, ADMISSION_PREEMPTED, BINDING, MAX_TARGETS,
+    PROFILE_OVERRIDE, TARGET_WORKER, TRACE_TOP,
 };
 pub use decision_engine::{
     AlonePick, DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, DecodeRefused,
@@ -80,6 +80,8 @@ pub use in_process::place::Asked;
 pub use in_process::place::DecodeAsked;
 #[cfg(feature = "in-process")]
 pub use in_process::policy_labels::{PolicyLabelHost, PolicyLabels};
+#[cfg(feature = "in-process")]
+pub use in_process::put_out::Preemptible;
 #[cfg(feature = "in-process")]
 pub use in_process::request::issued::IssuedSession;
 #[cfg(feature = "in-process")]

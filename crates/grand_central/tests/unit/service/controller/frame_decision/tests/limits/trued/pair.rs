@@ -309,12 +309,12 @@ fn a_pairs_pick_that_is_filed_no_lease_keeps_no_word() {
 /// limit of [`sixty`].
 fn holding_pairs() -> PolicySpec {
     let admission = json!({
-        "enabled": true,
-        "mode": "enforce",
-        "load_limits": [{ "pool": "prefill", "used": { "sent.requests": 1.0 }, "capacity": 1.0 }],
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "load_limits": [{ "pool": "prefill", "used": { "sent.requests": 1.0 }, "capacity_per_worker": 1.0 }],
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+        },
         "rate_limits": sixty()
     });
     admitting(true, 1, &admission)
@@ -428,12 +428,11 @@ pub(super) fn band_counts(store: &MemoryStore) -> [u64; 2] {
 #[test]
 fn a_charged_pair_is_judged_behind_its_charge() {
     let admission = json!({
-        "enabled": true,
-        "priority": { "min": 0, "max": 0 },
-        "load_limits": [{ "pool": "prefill", "used": { "sent.requests": 1.0 }, "capacity": 4.0 }],
-        "queue_timeout_ms": 1000,
-        "queue_size": 8,
-        "retry_after_s": { "min": 1, "max": 2 },
+        "load_limits": [{ "pool": "prefill", "used": { "sent.requests": 1.0 }, "capacity_per_worker": 4.0 }],
+        "scheduler": {
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": { "min": 0, "max": 0 }, "size": 8, "timeout_ms": 1000 }],
+        },
         "rate_limits": sixty()
     });
     let bed = pair_bed_of(&admitting(true, 1, &admission));

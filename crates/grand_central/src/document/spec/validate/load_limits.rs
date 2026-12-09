@@ -25,18 +25,19 @@
 use std::sync::Arc;
 
 use super::{
-    admission::{keep_one_tally, profile_of},
+    admission::{bands_of, keep_one_tally, profile_of, NO_CAPACITY, UNSET},
     named_term,
     profile::mean_prefill,
     At, Deferred, Named,
 };
 use crate::{
     document::spec::{
-        AdmissionBand, AdmissionLoadLimit, AdmissionMode, AdmissionRateLimit, BindingAdmission,
-        BindingSpec, PolicySpec, QueueOrder, SpecError, MAX_ADMISSION_BANDS,
+        AdmissionLoadLimit, AdmissionMode, AdmissionQueue, AdmissionRateLimit, AdmissionScheduler,
+        BindingSpec, PolicySpec, QueueOrder, SpecError, MAX_ADMISSION_LOAD_LIMITS,
+        MAX_ADMISSION_QUEUES,
     },
     engine::framework::{
-        admission::{Admitted, BandEntries, BandTerms, Hold, LoadLimitRule},
+        admission::{put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule},
         limits::Limit,
     },
     load::signals::SignalColumn,
@@ -48,20 +49,53 @@ use crate::{
 /// names a `sent.` term: no count takes an encoder's send. A load limit of the
 /// encoders reads what they report, and only gates.
 const ENCODE_LOAD_LIMIT_COUNTS_SENDS: &str =
-    "an admission that is on, whose load limit of the `encode` pool names a `sent.` term";
+    "an admission that a binding names, whose load limit of the `encode` pool names a `sent.` term";
 
 /// What this build lacks where two bindings of one admission keep two
 /// counts of sends on one side: an admission's load limit reads one count.
-const SECOND_TALLY: &str = "an admission that is on, whose bindings' profiles of one side state \
-                            another `sent_ttl_ms` or `sent_report_delay_ms`";
+const SECOND_TALLY: &str = "an admission that a binding names, whose bindings' profiles of one \
+                            side state another `sent_ttl_ms` or `sent_report_delay_ms`";
 
-// The engine keeps as many entries as a document may list: a list that
-// the shape's check takes is held whole, and no entry of it is dropped.
-const _: () = assert!(BandEntries::MOST >= MAX_ADMISSION_BANDS);
+// The engine keeps as many entries as a scheduler may list queues: a list
+// that the shape's check takes is held whole, and no queue of it is
+// dropped.
+const _: () = assert!(BandEntries::MOST >= MAX_ADMISSION_QUEUES);
+
+// An arrival that may put a request out keeps what it lacks on each load
+// limit of its admission: as many as a document may list.
+const _: () = assert!(put_out::RULES >= MAX_ADMISSION_LOAD_LIMITS);
 
 /// Whether `binding` names the admission `name`.
 fn names(binding: &BindingSpec, name: &str) -> bool {
-    matches!(&binding.admission, Some(BindingAdmission::Named(named)) if named == name)
+    binding.admission.as_deref() == Some(name)
+}
+
+/// How a host reads an admission's `share`, by its catalog's two words
+/// of it ([`StageRegistry`](crate::stages::StageRegistry)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostShare {
+    /// The host reads none: it counts for every gateway at once. Each
+    /// hold is built at the whole share, and each limit's budget with the
+    /// limit's whole amount, whatever the document states.
+    Unread,
+    /// The host reads it and states no count of hosts: it is one host
+    /// alone. A number is its part, and `auto` is the whole.
+    Alone,
+    /// The host reads it and states its count of hosts: a number is its
+    /// part, and under `auto` the part follows the count.
+    Counted,
+}
+
+impl HostShare {
+    /// The word of a host that reads a share or none (`reads`), and that
+    /// states its count of hosts or none (`states`).
+    pub(super) const fn of(reads: bool, states: bool) -> Self {
+        match (reads, states) {
+            (false, _) => Self::Unread,
+            (true, false) => Self::Alone,
+            (true, true) => Self::Counted,
+        }
+    }
 }
 
 /// What the engine keeps of the admissions `spec` turns on, each with the
@@ -74,10 +108,7 @@ fn names(binding: &BindingSpec, name: &str) -> bool {
 /// count, as a `least-cost` with such a term does. A load limit that names a
 /// signal, in its sum or as its capacity, has the engine keep the
 /// document's signals ([`Admitted::name_signals`]).
-/// `reads_share` is the host's word of an admission's `share`: for a
-/// host that reads none each hold is built at the whole share, and each
-/// limit's budget with the limit's whole amount, whatever the document
-/// states. Such a host counts for every gateway at once.
+/// `host` is how the host reads an admission's `share` ([`HostShare`]).
 ///
 /// # Errors
 ///
@@ -88,7 +119,7 @@ pub(super) fn admitted_of(
     spec: &PolicySpec,
     signals: &[SignalColumn],
     mut sent: impl FnMut(SentSettings) -> Arc<DispatchCredit>,
-    reads_share: bool,
+    host: HostShare,
     deferred: &mut Deferred,
 ) -> Result<Option<Admitted>, SpecError> {
     let max_age = spec.view.max_report_age_ms;
@@ -100,12 +131,12 @@ pub(super) fn admitted_of(
         let named: Vec<_> = bindings
             .filter(|(_, binding)| names(binding, name))
             .collect();
-        let Some((_, first)) = named.first().filter(|_| admission.enabled) else {
+        // An admission that a binding names is on.
+        let Some((_, first)) = named.first() else {
             continue;
         };
         let at = At::new(format!("admissions.{name}"));
         let load_limited = !admission.load_limits.is_empty();
-        let enforce = admission.mode == AdmissionMode::Enforce;
         for (place, binding) in &named {
             let path = || format!("bindings[{place}].admission");
             // A load limit reads one count of sends a side: the first
@@ -133,10 +164,14 @@ pub(super) fn admitted_of(
                     Named::Signal(signal) => signal_terms.push((signal, coefficient)),
                 }
             }
-            // Under a signal the capacity is one: each worker's value scales
-            // the load limit's bound.
+            // The shape's check refused a load limit that leaves its
+            // capacity out. Under a signal the capacity is one: each
+            // worker's value scales the load limit's bound.
+            let capacity = load_limit.capacity_per_worker.as_ref();
+            let capacity =
+                capacity.ok_or_else(|| at.bad("capacity_per_worker", UNSET, NO_CAPACITY))?;
             let (capacity, by_signal) =
-                super::profile::capacity_of(&load_limit.capacity, signals, &at)?;
+                super::profile::capacity_of(capacity, signals, &at, "capacity_per_worker")?;
             reads |= !signal_terms.is_empty() || by_signal.is_some();
             let side = load_limit.pool.as_deref().unwrap_or("single");
             // A decode worker prefills nothing: a request is sized whole on
@@ -205,16 +240,35 @@ pub(super) fn admitted_of(
             });
         }
         let places = || named.iter().map(|(place, _)| *place);
+        // The part that this host builds the admission at. A number is
+        // the host's part. Under `auto`, written or left out, a host that
+        // states its count of hosts follows it: the engine states the
+        // admission's amounts at that count, and hands out nothing of
+        // them until the first. A limit is then built at the whole: it
+        // states the amounts that a count divides. A host that states no
+        // count is one host alone, and its part is the whole: the engine
+        // says so at the document's start. A host that counts for every
+        // gateway at once reads no share, and builds at the whole
+        // whatever the document states.
+        let stated = admission.share_stated();
+        let follows = stated.is_none() && host == HostShare::Counted;
+        if stated.is_none() && host == HostShare::Alone {
+            admitted.stand_alone();
+        }
+        let share = match host {
+            HostShare::Unread => 1.0,
+            HostShare::Alone | HostShare::Counted => stated.unwrap_or(1.0),
+        };
         if !admission.rate_limits.is_empty() {
-            // A host that counts for every gateway at once reads no share:
-            // each budget there is the limit's whole amount.
-            let share = if reads_share { admission.share } else { 1.0 };
             let built = |limit: &AdmissionRateLimit| {
                 let [(_, requests), (_, tokens), kinds @ ..] = limit.amounts();
                 let kinds = kinds.map(|(_, amount)| amount);
                 let enforces = limit.mode == AdmissionMode::Enforce;
+                let seconds = limit.burst_s;
                 let limit = Limit::new(limit.by, requests, tokens, share);
-                limit.with_kinds(kinds, share).enforcing(enforces)
+                let limit = limit.with_kinds(kinds, share).bursting(seconds);
+                let limit = if follows { limit.following() } else { limit };
+                limit.enforcing(enforces)
             };
             admitted.limit(
                 name,
@@ -222,42 +276,12 @@ pub(super) fn admitted_of(
                 places(),
             );
         }
-        if load_limited {
-            let bands = &admission.priority;
-            let bands = (bands.min.unwrap_or(i32::MIN), bands.max.unwrap_or(i32::MAX));
-            // The shape's check refused an admission with a load limit that
-            // leaves one of the three out: each is read with a word that
-            // holds nothing. An admission with no load limit states none,
-            // and builds no hold.
-            let retry = admission.retry_after_s.as_ref();
-            let least = retry.and_then(|retry| retry.min).unwrap_or(1);
-            let most = retry.and_then(|retry| retry.max).unwrap_or(least);
-            let queue_timeout_ms = admission.queue_timeout_ms.unwrap_or(0);
-            let queue_size = admission.queue_size.unwrap_or(0);
-            // An entry of `bands` reads the admission's word where it
-            // states none of its own. The admission states no age and no
-            // order: an entry that states none does not age, and is `fifo`.
-            let entry = |entry: &AdmissionBand| BandTerms {
-                bands: (
-                    entry.priority.min.unwrap_or(i32::MIN),
-                    entry.priority.max.unwrap_or(i32::MAX),
-                ),
-                queue_timeout_ms: entry.queue_timeout_ms.unwrap_or(queue_timeout_ms),
-                starvation_threshold_ms: entry.starvation_threshold_ms.unwrap_or(0),
-                queue_size: entry.queue_size.unwrap_or(queue_size),
-                reserved_share: entry.reserved_share,
-            };
-            let entries = BandEntries::of(admission.bands.iter().map(entry));
-            let orders = admission.bands.iter().map(|entry| entry.queue_order);
-            let orders = orders.map(|order| order == Some(QueueOrder::FirstFit));
-            let hold = Hold {
-                enforce,
-                share: if reads_share { admission.share } else { 1.0 },
-                queue_timeout_ms,
-                queue_size,
-                retry_after_s: (least, most.max(least)),
-                entries: entries.choosing(orders),
-            };
+        // The shape's check refused an admission with a load limit that
+        // states no scheduler. An admission with no load limit states no
+        // scheduler, and builds no hold.
+        if let (true, Some(scheduler)) = (load_limited, &admission.scheduler) {
+            let share = if follows { Hold::FOLLOWS } else { share };
+            let (bands, hold) = hold_of(scheduler, share);
             admitted.admit(name, bands, rules, hold, places());
         }
         any = true;
@@ -269,6 +293,77 @@ pub(super) fn admitted_of(
     }
     Ok(any.then_some(admitted))
 }
+
+/// What the engine keeps of the scheduler of an admission's hold: the
+/// range of bands the admission holds, and the hold's words at `share`.
+///
+/// The held range runs from the lowest queue's least band to the highest
+/// queue's last one: the queues' ranges make one range. The cap over all
+/// queues is the scheduler's own, or the sum of the queues' sizes, which
+/// the shape's check holds to the cap's kind of number.
+///
+/// The hold keeps one size and one wait of its own, which a held band
+/// reads where no entry names it. A queue that says nothing more than
+/// those two gives no entry: it reserves nothing, does not age, is `fifo`,
+/// states no right to put a request out, its size is the cap and its wait
+/// is the hold's own, the longest among such queues. So a scheduler of one
+/// such queue is kept in the forms of a hold with no entry, and a ticket of
+/// its bands reads none. Every other queue gives one entry, with its own
+/// words.
+///
+/// A queue's right to put a request out (`can_preempt`) acts where the
+/// admission holds: under `count-only` every request is placed, and nobody
+/// is put out.
+///
+/// The shape's check refused a scheduler that leaves a word with no
+/// default out: each such word is read here with one that holds nothing.
+fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
+    let queues = &scheduler.queues;
+    let ends = queues.iter().map(bands_of);
+    let bands = ends.fold((i32::MAX, i32::MIN), |(least, most), (min, max)| {
+        (least.min(min), most.max(max))
+    });
+    let retry = scheduler.retry_after_s.as_ref();
+    let least = retry.and_then(|retry| retry.min).unwrap_or(1);
+    let most = retry.and_then(|retry| retry.max).unwrap_or(least);
+    let queue_size = u16::try_from(scheduler.cap()).unwrap_or(u16::MAX);
+    let plain = |queue: &&AdmissionQueue| {
+        queue.reserved_share == 0.0
+            && queue.starvation_threshold_ms.is_none()
+            && queue.order.unwrap_or_default() == QueueOrder::Fifo
+            && queue.size == Some(queue_size)
+            && !queue.can_preempt
+    };
+    let waits = |queue: &AdmissionQueue| queue.timeout_ms;
+    let own = queues.iter().filter(plain).filter_map(waits).max();
+    let longest = queues.iter().filter_map(waits).max();
+    let entry = |queue: &AdmissionQueue| BandTerms {
+        bands: bands_of(queue),
+        queue_timeout_ms: queue.timeout_ms.unwrap_or(0),
+        starvation_threshold_ms: queue.starvation_threshold_ms.unwrap_or(0),
+        queue_size: queue.size.unwrap_or(0),
+        queue_order: queue.order.unwrap_or_default(),
+        reserved_share: queue.reserved_share,
+    };
+    let gives_entry = |queue: &&AdmissionQueue| !(plain(queue) && queue.timeout_ms == own);
+    let enforce = scheduler.mode == AdmissionMode::Enforce;
+    let entries = BandEntries::of(queues.iter().filter(gives_entry).map(entry));
+    let rights = queues.iter().filter(gives_entry);
+    let rights = rights.map(|queue| queue.can_preempt && enforce);
+    let hold = Hold {
+        enforce,
+        share,
+        queue_timeout_ms: own.or(longest).unwrap_or(0),
+        queue_size,
+        retry_after_s: (least, most.max(least)),
+        entries: entries.putting_out(rights),
+    };
+    (bands, hold)
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/document/spec/validate/load_limits/queues.rs"]
+mod queues;
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/document/spec/validate/load_limits/tests.rs"]

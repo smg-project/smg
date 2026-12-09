@@ -15,7 +15,10 @@ use smg_worker::{
 use tokio::sync::Semaphore;
 
 use super::*;
-use crate::{middleware::scheduler, policies::cost as selection_cost, tenant::MAX_TENANT_ID_LEN};
+use crate::{
+    middleware::scheduler, policies::cost as selection_cost,
+    routers::grpc::regular::symphony::check_names, tenant::MAX_TENANT_ID_LEN,
+};
 
 /// The credential header names `routing_key_override.headers` may not carry
 /// (see [`ConfigValidator::validate_routing_key_headers`]). The Grand
@@ -510,6 +513,7 @@ impl ConfigValidator {
     pub(crate) fn validate(config: &RouterConfig) -> ConfigResult<()> {
         Self::validate_routing_shapes(config)?;
         Self::validate_server_settings(config)?;
+        Self::validate_server_tls(config)?;
         Self::validate_cors_allowed_origins(config)?;
         Self::validate_value_shapes(config)?;
         Self::validate_log_dir(config)?;
@@ -519,6 +523,13 @@ impl ConfigValidator {
         Self::validate_tenant_api_keys(config)?;
         Self::validate_memory_history(config)?;
         Self::validate_model_aliases(config)?;
+        check_names(
+            config.tool_call_parser.as_deref(),
+            config.reasoning_parser.as_deref(),
+        )
+        .map_err(|error| ConfigError::ValidationFailed {
+            reason: error.to_string(),
+        })?;
         Self::validate_rl(config)?;
         Self::validate_prefill_admission(config)?;
         Self::validate_priority_scheduler(config)?;
@@ -586,6 +597,41 @@ impl ConfigValidator {
         Self::validate_tokenizer_cache(&config.tokenizer_cache)?;
         Self::validate_tokenizer_sources(config)?;
 
+        Ok(())
+    }
+
+    /// Validates inbound server TLS / mTLS configuration regardless of how
+    /// `RouterConfig` was constructed (CLI, Python binding, or Rust library).
+    fn validate_server_tls(config: &RouterConfig) -> ConfigResult<()> {
+        let has_cert = config.server_cert.is_some();
+        let has_key = config.server_key.is_some();
+        if has_cert != has_key {
+            return Err(ConfigError::ValidationFailed {
+                reason: "Both --tls-cert-path and --tls-key-path must be specified together"
+                    .to_string(),
+            });
+        }
+        let has_server_tls = has_cert && has_key;
+        if let Some(client_tls) = config.server_client_tls.as_deref() {
+            if !client_tls.ca_paths.is_empty() && client_tls.ca_certs.is_empty() {
+                return Err(ConfigError::ValidationFailed {
+                    reason:
+                        "--tls-client-ca-paths was specified without loaded client CA certificates"
+                            .to_string(),
+                });
+            }
+            if !client_tls.ca_certs.is_empty() && !has_server_tls {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--tls-client-ca-paths requires --tls-cert-path and --tls-key-path"
+                        .to_string(),
+                });
+            }
+            if client_tls.auth_mode.is_some() && client_tls.ca_certs.is_empty() {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--tls-client-auth requires --tls-client-ca-paths".to_string(),
+                });
+            }
+        }
         Ok(())
     }
 

@@ -4,8 +4,7 @@
 //! gives the [`Format`] that reads its output: the table of the checkpoint group the model belongs
 //! to, with the group's own turn opener where its template writes one the table does not expect,
 //! and the text its template writes after the thought's close where that is not the table's.
-//! `None` means the registry does not know the model, and the caller reads its output another
-//! way; the gateway keeps its older parsers for such a model.
+//! `None` means the registry does not know the model.
 //!
 //! The groups are bellwether's: the checkpoints that share a tokenizer and the wire the table
 //! reads (a template too, except for a checkpoint `docs/tables.md` notes as differing only
@@ -17,10 +16,8 @@
 //!
 //! A lookup matches the repository name, the text after the last path separator (either slash),
 //! exactly and without regard to case, under any organisation or path: `Qwen/Qwen3-8B`,
-//! `qwen3-8b` and a local path ending in `Qwen3-8B` all read with the same table. Unlike the
-//! gateway's parser registries, which match a pattern anywhere in the name, a quantized or
-//! renamed checkpoint (`Qwen3-8B-FP8`) is not matched and gives `None`, so the gateway keeps its
-//! older parsers for it until its group lists the name under `also`.
+//! `qwen3-8b` and a local path ending in `Qwen3-8B` all read with the same table. A quantized or
+//! renamed checkpoint such as `Qwen3-8B-FP8` matches only if its group lists that name.
 
 use std::{
     collections::HashMap,
@@ -145,6 +142,8 @@ tables! {
     LongCat => "longcat", longcat;
     /// [`muse_spark()`].
     MuseSpark => "muse_spark", muse_spark;
+    /// Sarashina's Python list of function-call dictionaries.
+    Sarashina => "sarashina", super::sarashina;
     /// [`plain()`].
     Plain => "plain", plain;
     /// [`deepseek_v3()`].
@@ -257,8 +256,7 @@ impl Table {
     }
 
     /// The table named `name`, a table's own name ([`Self::name`]) in any case; `None` for any
-    /// other text. The gateway's older parser names are the gateway's to map (`qwen` for `qwen3`):
-    /// the crate knows a table by its own name.
+    /// other text.
     pub fn named(name: &str) -> Option<Self> {
         let name = name.trim();
         ROWS.iter()

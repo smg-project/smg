@@ -16,6 +16,8 @@
 //! a chat stream is asked for its usage frame.
 //! A gateway that starts again under its name gives its controller's load
 //! limit back the pair that its process before left.
+//! A pair that its controller shed is asked once: that case stands in a
+//! file of its own ([`asked_once`]).
 //!
 //! The cases stand on the two targets that build a controller.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -45,8 +47,8 @@ use super::{
 };
 use crate::{
     app_context::worker_follower_tests::{
-        controller_config, each_side_is_shadowed, gateway_no_controller_answers, shadowed_pair,
-        side_shadows_in, until_one_waits, SIDES,
+        controller_config, each_side_is_shadowed, gateway_no_controller_answers,
+        proven_from_its_first_lead, shadowed_pair, side_shadows_in, until_one_waits, SIDES,
     },
     config::{RouterConfig, RoutingMode},
     middleware::request_id::OWN_REQUEST_ID,
@@ -59,6 +61,8 @@ use crate::{
     },
     tenant::TenantKey,
 };
+
+mod asked_once;
 
 const MODEL: &str = "sample-model";
 /// How long a step of another task may take: far more than a busy machine
@@ -624,17 +628,18 @@ const GOLD: &str = "auth:gold";
 /// `tier=talk`, and every other pair to `tier=rest`. Each side takes its
 /// workers in turn.
 fn told_apart_by_the_request() -> PolicySpec {
-    let sides = r#""plan":"pd-pair","profiles":{"prefill":"turns","decode":"turns"}"#;
+    let sides = r#""plan":"pd-pair","profile":{"prefill":"turns","decode":"turns"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"headers":["x-tier"],
                     "labels":["tier=gold","tier=talk","tier=rest"]}},
+            "tenants":{{"{GOLD}":{{}}}},
             "profiles":{{"turns":{{"pick":"round-robin"}}}},
             "bindings":[
-                {{"match":{{"model":"*","tenant":"{GOLD}","labels":["tier=gold"]}},{sides}}},
-                {{"match":{{"model":"*","header":{{"name":"x-tier","values":["talk"]}},
-                           "labels":["tier=talk"]}},{sides}}},
-                {{"match":{{"model":"*","labels":["tier=rest"]}},{sides}}}]}}"#
+                {{"match":{{"model":"*","tenant":"{GOLD}"}},"labels":["tier=gold"],{sides}}},
+                {{"match":{{"model":"*","header":{{"name":"x-tier","values":["talk"]}}}},
+                  "labels":["tier=talk"],{sides}}},
+                {{"match":{{"model":"*"}},"labels":["tier=rest"],{sides}}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
@@ -780,16 +785,16 @@ where
 /// `tier=long`, and every other pair to `tier=rest`. Each side takes its
 /// workers in turn.
 fn told_apart_by_band_and_size() -> PolicySpec {
-    let sides = r#""plan":"pd-pair","profiles":{"prefill":"turns","decode":"turns"}"#;
+    let sides = r#""plan":"pd-pair","profile":{"prefill":"turns","decode":"turns"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"labels":["tier=high","tier=long","tier=rest"]}},
             "profiles":{{"turns":{{"pick":"round-robin"}}}},
             "bindings":[
-                {{"match":{{"model":"*","priority":{{"min":1}},"labels":["tier=high"]}},{sides}}},
-                {{"match":{{"model":"*","prompt_tokens":{{"min":256}},
-                           "labels":["tier=long"]}},{sides}}},
-                {{"match":{{"model":"*","labels":["tier=rest"]}},{sides}}}]}}"#
+                {{"match":{{"model":"*","priority":{{"min":1}}}},"labels":["tier=high"],{sides}}},
+                {{"match":{{"model":"*","prompt_tokens":{{"min":256}}}},
+                  "labels":["tier=long"],{sides}}},
+                {{"match":{{"model":"*"}},"labels":["tier=rest"],{sides}}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
@@ -962,7 +967,11 @@ const CANARIED: &str = "auth:canaried";
 /// canary by `tenants` too, which takes the pairs of [`CANARIED`].
 fn shadowed_by_side(canaried: bool) -> PolicySpec {
     let canary = canaried.then(|| json!({ "tenants": [CANARIED] }));
-    serde_json::from_value(shadowed_pair(false, canary)).expect("a policy spec")
+    let mut spec = shadowed_pair(false, canary);
+    if canaried {
+        spec["tenants"][CANARIED] = json!({});
+    }
+    serde_json::from_value(spec).expect("a policy spec")
 }
 
 /// A gateway of the pair mode under a controller that holds `document`,
@@ -1175,11 +1184,15 @@ async fn own_pair(
 /// own selection and meets the admission's word, so the case asks until one
 /// is shed, with a short wait between two asks. The queue's one place
 /// stayed its waiter's: the waiter is admitted once the first pair lets go.
+/// The controller's list is proven from its first lead
+/// ([`proven_from_its_first_lead`]): under an unproven list it would answer
+/// `Busy`, and shed nothing for want of a worker.
 #[tokio::test]
 async fn a_pair_its_controller_refused_takes_no_place_in_the_admission() {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let document = document.expect("the pair presets");
     let (controller, [address, _], _file) = controller_holding(&document).await;
+    proven_from_its_first_lead(&controller);
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
     let served = controller.serve(async {

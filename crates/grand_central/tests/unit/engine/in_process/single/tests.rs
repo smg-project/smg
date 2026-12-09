@@ -20,7 +20,7 @@ use super::{super::InProcess, *};
 use crate::{
     document::spec::{
         AppliedSpec, Assignment, Capacity, FilterStage, HasRoomParams, IndexKind, IndexSpec,
-        KvPressureParams, PolicySpec, RulePlaced, ScoreSpec, ScoreStage, ShadowSpec,
+        KvPressureParams, PolicySpec, ProfileNames, RulePlaced, ScoreSpec, ScoreStage, ShadowSpec,
         WarmupSliceParams,
     },
     engine::{
@@ -52,6 +52,7 @@ mod lifecycle;
 mod no_key;
 mod no_key_ruled;
 mod no_ring_key;
+mod refused_holders;
 mod retry;
 mod selection;
 
@@ -166,12 +167,15 @@ pub(crate) enum Also {
 pub(crate) fn lent(name: &str, also: Also) -> (InProcess, Arc<TokenTree>) {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;
-    let live = document.bindings[0].profile.clone();
+    let live = document.bindings[0]
+        .profile
+        .as_ref()
+        .and_then(ProfileNames::one);
     let live = live.expect("a binding of one profile");
     match also {
         Also::Nothing => {}
         Also::Shadow => {
-            let twin = document.profiles[&live].clone();
+            let twin = document.profiles[live].clone();
             document.profiles.insert("twin".into(), twin);
             document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
         }
@@ -180,7 +184,7 @@ pub(crate) fn lent(name: &str, also: Also) -> (InProcess, Arc<TokenTree>) {
             document.signals.insert("held".into(), tokens);
             let cost =
                 r#"{"least-cost":{"terms":{"signal.held":1},"unreported":"missing-as-zero"}}"#;
-            let profile = document.profiles.get_mut(&live);
+            let profile = document.profiles.get_mut(live);
             let profile = profile.expect("the binding's profile");
             profile
                 .score
@@ -1608,8 +1612,9 @@ fn roomed_document() -> PolicySpec {
     let profile = document.profiles.get_mut("cache_aware");
     let room = HasRoomParams {
         used: BTreeMap::from([("candidate.in_flight".to_owned(), 1.0)]),
-        capacity: Capacity::Fixed(100.0),
+        capacity_per_worker: Some(Capacity::Fixed(100.0)),
         headroom: 0.0,
+        capacity: None,
     };
     let filters = &mut profile.expect("the preset's profile").filter;
     filters.push(FilterStage::HasRoom(room).into());
@@ -1804,7 +1809,7 @@ fn a_heads_holders_are_asked_the_test_of_the_profile_whose_rows_they_are() {
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":4096}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(rest);
-    document.bindings[1].profile = Some("roomed".to_owned());
+    document.bindings[1].profile = Some("roomed".into());
     let sum = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
     assert_eq!(spec.engine().most_rows(), 2, "the later profile's rows");
@@ -1848,7 +1853,7 @@ fn a_heads_holders_are_asked_that_profiles_test_beside_a_shadow_too() {
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":4096}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(rest);
-    document.bindings[1].profile = Some("roomed".to_owned());
+    document.bindings[1].profile = Some("roomed".into());
     document.bindings[1].shadow = Some(ShadowSpec::Profile("plain".to_owned()));
     let sum = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
@@ -2555,7 +2560,11 @@ fn a_conversation_stays_with_its_worker_beside_a_new_one_where_no_cache_event_ca
 }
 
 /// What a stage heard of a lease: the word, the worker the lease told
-/// books (the target's own at a dispatch), and the lease's index.
+/// books (the target's own at a dispatch), and the lease's index. A word
+/// of membership states the worker's id and zero. A leave of models other
+/// than the cases' model alone states which it names, a bit a model: the
+/// first for the cases' model, the next two for `model-b` and `model-c`,
+/// the highest for any other name.
 pub(in crate::engine::in_process) type Heard = Arc<Mutex<Vec<(&'static str, WorkerId, u8)>>>;
 
 /// The `random` picker, keeping what it hears of the words it names
@@ -2599,9 +2608,19 @@ impl Lifecycle for Hears {
         let heard = match *change {
             Membership::Added(id) => ("joined", id, 0),
             Membership::Removed(id) => ("left", id, 0),
-            // A leave of the cases' model, and one of any other.
+            // A leave of the cases' model alone, and any other leave of
+            // models, with a bit a model it names.
             Membership::Left { id, models } if models == [MODEL] => ("left a model", id, 0),
-            Membership::Left { id, .. } => ("left another model", id, 0),
+            Membership::Left { id, models } => {
+                let bit = |model: &String| match model.as_str() {
+                    MODEL => 1,
+                    "model-b" => 2,
+                    "model-c" => 4,
+                    _ => 128,
+                };
+                let named = models.iter().map(bit).fold(0, |named, bit| named | bit);
+                ("left models", id, named)
+            }
             // The ids that stand, one word each.
             Membership::Snapshot(ids) => {
                 let standing = ids.iter().map(|&id| ("standing", id, 0));

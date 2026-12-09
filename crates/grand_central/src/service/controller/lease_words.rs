@@ -14,12 +14,13 @@ use std::{
 
 use crate::{
     engine::{
-        decision::Decision,
+        decision::{Decision, Pair, Target},
         decision_slot::DecisionSlot,
         framework::{
             admission::{booked::Key, Admitted},
             release, Engine, Issuing, Stood,
         },
+        in_process::sent_no_byte,
         lease_events::{self, Hearers},
         view::WorkerId,
     },
@@ -225,6 +226,11 @@ pub(crate) fn issuing<'a>(world: &'a StoreSnapshot, lease: &Lease) -> Option<Sto
 /// take a pair's words too, by the pair's rule ([`Settles::end_pair`]):
 /// the good end of its decode trues the pair's charge up.
 ///
+/// A third part is no stage's either, under a document whose admission may
+/// put a placed request out: a booked lease's word moves what its
+/// controller keeps of the lease for an arrival ([`OutWord`]). Every word
+/// of a single's lease does, and three words of a pair's ([`moves_out`]).
+///
 /// [`PickRecord::untaken`]: crate::store::PickRecord
 fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(WorkerId, u16) -> bool) {
     if let Some(at) = found.filed_again_by(said) {
@@ -266,6 +272,13 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         let settles = Settles::of(hearers.sends, said);
         let pools = if booked { lease_events::FIRST_POOL } else { 0 };
         let ends = booked || settles.is_some();
+        // A request that an arrival may put out stands booked. Under a
+        // document that states that right, a booked lease's word moves
+        // what its controller keeps of it for an arrival, at the scope's
+        // end. The value is made first, so it drops behind the word and
+        // behind the booking's end.
+        let outs = booked && hearers.sends.puts_out();
+        let _out = outs.then(|| OutWord(world, found, said));
         let _ends = ends.then(|| Unbooks(world, lease, pools, settles));
         found.with_held_single(said, |held| lease_events::single(&hearers, held, said));
         return;
@@ -276,6 +289,10 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     // stands on the road of a lease that keeps neither a booking nor a
     // word, and the drop reads the rest out of line.
     let trues = hearers.sends.admitted().is_some_and(|on| on.trues_up());
+    // A booked pair's word moves what its controller keeps of the lease
+    // for an arrival too, as a single's does, by a value made first.
+    let outs = booked && hearers.sends.puts_out();
+    let _out = outs.then(|| OutWord(world, found, said));
     let _ends = (booked || trues).then(|| PairEnds(world, found, said));
     let micros = |at| world.micros(at);
     found.with_held_pair(said, |held, said| {
@@ -336,6 +353,117 @@ impl Drop for Unbooks<'_> {
         if let Some(settles) = settles {
             settles.end(world, key);
         }
+    }
+}
+
+/// Moves what a controller keeps of a lease for an arrival that may put
+/// its request out (`can_preempt`). The teller makes it ahead of
+/// [`Unbooks`], and ahead of [`PairEnds`] for a pair's lease: for a word
+/// of a booked lease under a document whose admission states that right.
+/// It is a value by itself: a word of any other lease makes none, and
+/// pays the test of that.
+///
+/// The word of the lease's send lists the lease: a controller names the
+/// request whose send it heard last. Its end or its release takes it off
+/// the list. Where an arrival named the lease and it ends with no byte
+/// sent, the request was put out: it is counted there, and its room goes
+/// to the order of tickets.
+///
+/// The word is read at the value's drop (`Loaded::lease_said`): behind the
+/// word, which told the counts the end of a send, and behind the booking's
+/// end. The end of a send moves no load limit's use until its worker is
+/// restated. So the room of a request put out goes on once the workers
+/// that the lease's sides stood on are restated ([`stood_on`]), by the
+/// sums as they stand then.
+///
+/// A pair's lease is one request's, heard a side at a time: it is told
+/// the words that move it, and no other ([`moves_out`]).
+///
+/// The engine in force is asked, as for a booking. A lease of an earlier
+/// document stands on no list there.
+struct OutWord<'a>(&'a StoreSnapshot, &'a Sides, Said);
+
+impl Drop for OutWord<'_> {
+    /// Cold and out of line, as [`Unbooks`]' is.
+    #[cold]
+    #[inline(never)]
+    fn drop(&mut self) {
+        let (world, found, said) = (self.0, self.1, self.2);
+        if !moves_out(found, said) {
+            return;
+        }
+        let record = &found.record;
+        let lease = (record.gateway, record.lease.id.0);
+        world.front().lease_said(lease, &said, || stood_on(found));
+    }
+}
+
+/// The workers that the sides of the lease `found` stand on, as one
+/// target: a single's worker, or a pair's prefill with its decode. Each is
+/// the worker that its side books as the file found it ahead of the word:
+/// the one a dispatch took, or the pick's first where none was sent. The
+/// end of a lease that was put out restates them, and no other
+/// ([`OutWord`]). A decode that stands chosen was sent nothing, and its
+/// restate reads what stood.
+fn stood_on(found: &Sides) -> Target {
+    let record = &found.record;
+    let own = record.target_at(record.lease.target_index);
+    let (id, dp_rank) = own.unwrap_or((record.target, 0));
+    let pair = found.decode.map(|decode| {
+        let stands = decode.target_at(decode.target_index);
+        let (decode_id, decode_dp_rank) = stands.unwrap_or((decode.target, 0));
+        Pair {
+            decode_id,
+            decode_dp_rank,
+            ..Pair::default()
+        }
+    });
+    Target {
+        id,
+        dp_rank,
+        pair,
+        ..Target::default()
+    }
+}
+
+/// Whether `said` moves what a controller keeps of the lease `found` for
+/// an arrival ([`OutWord`]). Every word of a single's lease does. A pair
+/// is one request under one lease, and three of its words do:
+///
+/// - **A dispatch**, of either side: the first one told lists the lease.
+///   The word that an encode request's items went out is told to nobody,
+///   so such a request is listed at its prefill's send, as a pair is.
+/// - **A completion of the decode that is no giving-up**: any completion
+///   of that side but one of the class cancelled with no time to a first
+///   token. A byte went, or the side failed by itself. Nobody puts the
+///   request out from there, so the lease leaves the list, and a try
+///   that named it is lost. A host may end the prefill behind that end
+///   by a completion of the class cancelled: it finds no lease listed.
+/// - **The pair's last word**: no side flies behind it. A release that
+///   names no side is one. So is a word of one side where the other does
+///   not fly, as the file reads the sides: a decode that stands chosen
+///   leaves with its prefill. The lease leaves the list there, and the
+///   word says whether a named pair was put out.
+///
+/// A word of one side beside a side in flight moves nothing: the request
+/// runs on. `found` is the lease as its file found it ahead of the word.
+fn moves_out(found: &Sides, said: Said) -> bool {
+    let Some(decode) = found.decode else {
+        return true;
+    };
+    let side = match said {
+        Said::Dispatched(..) => return true,
+        Said::Completed(outcome) if outcome.side == Side::Decode && !sent_no_byte(&said) => {
+            return true;
+        }
+        Said::Completed(outcome) => Some(outcome.side),
+        Said::Released(side, _) => side,
+    };
+    match side {
+        None => true,
+        Some(Side::Prefill) => !decode.state.is_live(),
+        Some(Side::Decode) => !found.record.state.is_live(),
+        Some(Side::Single | Side::Encode) => false,
     }
 }
 

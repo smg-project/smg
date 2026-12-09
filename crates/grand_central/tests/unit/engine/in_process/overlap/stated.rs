@@ -66,6 +66,7 @@ fn a_pick_states_its_workers_entry_of_the_rows_its_host_named() {
             thin: false,
             mean_in_flight: None,
             tree: None,
+            cap: Cap::Unsaid,
         }),
         ..request(&asked, 7, NOW)
     };
@@ -318,13 +319,11 @@ fn a_profile_that_reads_no_affinity_states_nothing() {
         tree.get_tenant_token_counts().is_empty(),
         "nothing is written"
     );
-    // One model's profile reads affinity in the single phase. Another
-    // model's reads none there.
+    // Only one model's profile reads affinity.
     let mut document = PolicySpec::preset("least_load").expect("the preset");
     let reader = PolicySpec::preset("cache_aware").expect("the preset");
     let mut binding = reader.bindings[0].clone();
     binding.matcher.model = MODEL.into();
-    binding.matcher.phase = vec![Phase::Single];
     document.bindings.insert(0, binding);
     document.profiles.extend(reader.profiles);
     let spec = AppliedSpec::validate(&document).expect("the document validates");

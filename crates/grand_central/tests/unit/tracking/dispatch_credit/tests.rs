@@ -988,7 +988,7 @@ fn every_word_of_a_count_that_follows_goes_to_the_entries_of_the_count_it_follow
     followed.dispatched(&lease, &target(&b), Side::Single, DELAY, || true);
     assert_eq!(follows.read(&facts, &b), one(TOKENS));
     assert_eq!(follows.pass(&facts).counts(&b).requests, 1);
-    assert_eq!(follows.reads_unlimited().reported(&b).requests, 1);
+    assert_eq!(follows.reads_unlimited().rows().reported(&b).requests, 1);
     assert_eq!(follows.credits().held(b.id), 1);
     assert_eq!(follows.credits().held_at(b.id, b.dp_rank), 1);
 
@@ -1070,7 +1070,7 @@ fn a_profiles_limit_does_not_end_another_profiles_sends() {
             "brief": { "sent_ttl_ms": 23, "score": ["avoid-sent"], "pick": "best" },
             "long": { "sent_ttl_ms": 3719, "score": ["avoid-sent"], "pick": "best" }
         },
-        "bindings": [{ "match": { "model": "*" }, "profiles": { "single": "brief" } }]
+        "bindings": [{ "match": { "model": "*" }, "profile": "brief" }]
     }))
     .expect("a document");
     let engine = document.validate_in(&catalog, &[]).expect("validates");

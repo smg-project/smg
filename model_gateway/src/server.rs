@@ -54,6 +54,8 @@ use tokio::{signal, spawn};
 use tracing::{debug, error, info, warn, Level};
 use wfaas::LoggingSubscriber;
 
+mod responses_ws;
+
 pub mod connection_limit;
 pub mod connection_timeouts;
 pub mod health;
@@ -62,6 +64,8 @@ pub mod posture;
 mod rate_limit_document;
 pub(crate) mod tls;
 
+#[cfg(feature = "gateway-api")]
+use smg_service_discovery::DiscoveryHost;
 use smg_service_discovery::{export_manifest, start_service_discovery, RuntimeDiscoveryConfig};
 // The HTTP client constructors and the process crypto provider they install
 // first live in the worker tree, which builds the worker-directed clients
@@ -77,7 +81,10 @@ use smg_worker::{
     jobs::WorkerJobs,
     registry::WorkerId,
 };
+pub use tls::ClientCertIdentity;
 
+#[cfg(feature = "gateway-api")]
+use crate::gateway_api::runtime::{GatewayApiRuntime, InferencePoolIntegration};
 use crate::{
     admin::{
         json::AdminJson,
@@ -88,8 +95,7 @@ use crate::{
         available_cpus, bind_socket_addr, dp_aware_deprecation_warning,
         dp_minimum_tokens_scheduler_scope_warning, redacted,
         runtime_worker_threads_oversubscription, unused_credentials_warnings,
-        validate_mesh_listener_port, validation::ConfigValidator, ConfigError, ParserChoice,
-        RouterConfig,
+        validate_mesh_listener_port, validation::ConfigValidator, ConfigError, RouterConfig,
     },
     endpoints::{
         conversations, messages::MessagesHeaders, models, parse, responses as response_handlers,
@@ -109,10 +115,10 @@ use crate::{
         runtime_metrics,
     },
     routers::{
-        common::realtime::ws::RealtimeQueryParams,
+        common::{placement, realtime::ws::RealtimeQueryParams, worker_selection::WorkerSelector},
         error as route_error,
         gateway::Gateway,
-        grpc::{common::responses::spawn_unstored_sweeper, regular::symphony::telemetry},
+        grpc::common::responses::spawn_unstored_sweeper,
         http::router::StreamBodyState,
         RouterTrait,
     },
@@ -120,10 +126,14 @@ use crate::{
     server::{
         connection_limit::{BoundedListener, ConnectionLimitAcceptor},
         connection_timeouts::{ConnectionTimeoutAcceptor, ConnectionTimeouts},
-        health::{liveness_response, spawn_readiness_maintainer, start_probe_listener, ProbeState},
+        health::{
+            liveness_response, spawn_readiness_maintainer, start_probe_listener_with_handle,
+            ProbeState,
+        },
     },
     tenant,
     wasm::route::{add_wasm_module, list_wasm_modules, remove_wasm_module},
+    worker_tls_reload::{start_worker_tls_auto_reload, WorkerTlsReloader},
     workflow::{
         job_queue::{JobQueue, JobQueueConfig},
         worker_events::spawn_worker_event_reactions,
@@ -150,18 +160,12 @@ pub struct AppState {
     pub secrets: Option<Arc<SecretReloader>>,
 }
 
-async fn parse_function_call(
-    State(state): State<Arc<AppState>>,
-    AdminJson(req): AdminJson<ParseFunctionCallRequest>,
-) -> Response {
-    parse::parse_function_call(&state.context, &req).await
+async fn parse_function_call(AdminJson(req): AdminJson<ParseFunctionCallRequest>) -> Response {
+    parse::parse_function_call(&req)
 }
 
-async fn parse_reasoning(
-    State(state): State<Arc<AppState>>,
-    AdminJson(req): AdminJson<SeparateReasoningRequest>,
-) -> Response {
-    parse::parse_reasoning(&state.context, &req).await
+async fn parse_reasoning(AdminJson(req): AdminJson<SeparateReasoningRequest>) -> Response {
+    parse::parse_reasoning(&req)
 }
 
 /// An unknown URL: a JSON envelope, never an empty body.
@@ -256,13 +260,11 @@ fn generate(
     // argument and its binding both in the future axum boxes for every call.
     let model = body.model.clone();
     async move {
-        cancel
-            .guard(
-                state
-                    .router
-                    .route_generate(Some(&headers), &tenant_meta, body, &model),
-            )
-            .await
+        let route = state
+            .router
+            .route_generate(Some(&headers), &tenant_meta, body, &model);
+        let watched = placement::watched(&state.context.policy_registry, route);
+        cancel.guard(watched).await
     }
 }
 
@@ -280,13 +282,11 @@ fn v1_chat_completions(
     // binding in the future axum boxes for every call.
     let body = Arc::new(body);
     async move {
-        cancel
-            .guard(
-                state
-                    .router
-                    .route_chat(Some(&headers), &tenant_meta, body, &model),
-            )
-            .await
+        let route = state
+            .router
+            .route_chat(Some(&headers), &tenant_meta, body, &model);
+        let watched = placement::watched(&state.context.policy_registry, route);
+        cancel.guard(watched).await
     }
 }
 
@@ -300,13 +300,11 @@ fn v1_completions(
     // A plain fn, not an async fn, as in generate.
     let model = body.model.clone();
     async move {
-        cancel
-            .guard(
-                state
-                    .router
-                    .route_completion(Some(&headers), &tenant_meta, body, &model),
-            )
-            .await
+        let route = state
+            .router
+            .route_completion(Some(&headers), &tenant_meta, body, &model);
+        let watched = placement::watched(&state.context.policy_registry, route);
+        cancel.guard(watched).await
     }
 }
 
@@ -325,13 +323,11 @@ async fn rerank(
     ValidatedJson(body): ValidatedJson<RerankRequest>,
 ) -> Response {
     let model = body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_rerank(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    let route = state
+        .router
+        .route_rerank(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 /// The OpenAI-compatible rerank route: `V1RerankReqInput` (`query`,
@@ -347,13 +343,11 @@ async fn v1_rerank(
 ) -> Response {
     let rerank_body: RerankRequest = body.into();
     let model = rerank_body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_rerank(Some(&headers), &tenant_meta, rerank_body, &model),
-        )
-        .await
+    let route = state
+        .router
+        .route_rerank(Some(&headers), &tenant_meta, rerank_body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 fn v1_responses(
@@ -361,18 +355,47 @@ fn v1_responses(
     headers: HeaderMap,
     Extension(tenant_meta): Extension<middleware::TenantRequestMeta>,
     cancel: middleware::scheduler::PreemptionGuard,
+    socket_turn: Option<Extension<responses_ws::SocketTurn>>,
     ValidatedJson(body): ValidatedJson<ResponsesRequest>,
 ) -> impl Future<Output = Response> {
     // A plain fn, not an async fn, as in generate.
     let model = body.model.clone();
+    let turn = socket_turn.map(|Extension(turn)| turn);
     async move {
-        cancel
-            .guard(
-                state
-                    .router
-                    .route_responses(Some(&headers), &tenant_meta, body, &model),
-            )
-            .await
+        // Validate the final body after any WASM rewrite, before storage or routing.
+        if turn.is_some()
+            && (body.store != Some(false)
+                || body.stream != Some(true)
+                || body.background == Some(true)
+                || body.conversation.is_some()
+                || body.previous_response_id.is_some())
+        {
+            return route_error::bad_request(
+                "websocket_request_mode",
+                "Responses WebSockets require a streamed, non-stored request with connection-local history",
+            );
+        }
+        // This future holds the request once: each road takes it into a box
+        // of its own. A socket's prewarm is rare, so its road and the
+        // discovery's future lie in that box, and a plain request pays for
+        // neither: its routing's future goes under the guard as it is.
+        if let Some(refresh) = turn.and_then(|turn| turn.prewarm) {
+            let prewarm = Box::pin(async move {
+                if let Err(unavailable) = WorkerSelector::new(&state.context.worker_registry)
+                    .discover_openai_model(&model, &refresh)
+                    .await
+                {
+                    return unavailable;
+                }
+                responses_ws::prewarm_response(body)
+            });
+            return cancel.guard(prewarm).await;
+        }
+        let route = state
+            .router
+            .route_responses(Some(&headers), &tenant_meta, body, &model);
+        let watched = placement::watched(&state.context.policy_registry, route);
+        cancel.guard(watched).await
     }
 }
 
@@ -386,14 +409,14 @@ fn v1_interactions(
     // A plain fn, not an async fn, as in generate.
     let model_id = body.model.clone().or_else(|| body.agent.clone());
     async move {
-        cancel
-            .guard(state.router.route_interactions(
-                Some(&headers),
-                &tenant_meta,
-                body,
-                model_id.as_deref(),
-            ))
-            .await
+        let route = state.router.route_interactions(
+            Some(&headers),
+            &tenant_meta,
+            body,
+            model_id.as_deref(),
+        );
+        let watched = placement::watched(&state.context.policy_registry, route);
+        cancel.guard(watched).await
     }
 }
 
@@ -405,13 +428,11 @@ async fn v1_decisions(
     ValidatedJson(body): ValidatedJson<DecisionsRequest>,
 ) -> Response {
     let model = body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_decisions(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    let route = state
+        .router
+        .route_decisions(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 async fn v1_systemone(
@@ -422,13 +443,11 @@ async fn v1_systemone(
     ValidatedJson(body): ValidatedJson<SystemOneRequest>,
 ) -> Response {
     let model = body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_systemone(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    let route = state
+        .router
+        .route_systemone(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 async fn v1_embeddings(
@@ -439,13 +458,11 @@ async fn v1_embeddings(
     ValidatedJson(body): ValidatedJson<EmbeddingRequest>,
 ) -> Response {
     let model = body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_embeddings(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    let route = state
+        .router
+        .route_embeddings(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 /// The Messages route: its typed headers ([`MessagesHeaders`]) are read
@@ -467,13 +484,11 @@ async fn v1_messages(
     // As for chat: the router layers below move this pointer, not the
     // parsed request.
     let body = Arc::new(body);
-    cancel
-        .guard(
-            state
-                .router
-                .route_messages(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    let route = state
+        .router
+        .route_messages(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 /// The count-tokens route reads the typed headers for the version refusal
@@ -487,13 +502,12 @@ async fn v1_messages_count_tokens(
     ValidatedJson(body): ValidatedJson<CountMessageTokensRequest>,
 ) -> Response {
     let model = body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_messages_count_tokens(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    let route =
+        state
+            .router
+            .route_messages_count_tokens(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 async fn v1_classify(
@@ -504,13 +518,11 @@ async fn v1_classify(
     ValidatedJson(body): ValidatedJson<ClassifyRequest>,
 ) -> Response {
     let model = body.model.clone();
-    cancel
-        .guard(
-            state
-                .router
-                .route_classify(Some(&headers), &tenant_meta, body, &model),
-        )
-        .await
+    let route = state
+        .router
+        .route_classify(Some(&headers), &tenant_meta, body, &model);
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 async fn v1_audio_transcriptions(
@@ -520,15 +532,15 @@ async fn v1_audio_transcriptions(
     cancel: middleware::scheduler::PreemptionGuard,
     AudioTranscriptionMultipart { request, audio }: AudioTranscriptionMultipart,
 ) -> Response {
-    cancel
-        .guard(state.router.route_audio_transcriptions(
-            Some(&headers),
-            &tenant_meta,
-            &request,
-            audio,
-            &request.model,
-        ))
-        .await
+    let route = state.router.route_audio_transcriptions(
+        Some(&headers),
+        &tenant_meta,
+        &request,
+        audio,
+        &request.model,
+    );
+    let watched = placement::watched(&state.context.policy_registry, route);
+    cancel.guard(watched).await
 }
 
 // The stored-state routes act for the caller's tenant (`storage_tenant` of
@@ -1497,6 +1509,34 @@ pub fn build_apps(
     // the bound on the buffered body read (inside admission, so a stalled
     // upload releases its permit, and inside the stream-vs-buffer decision,
     // since the streamed relay has its own watchdog).
+    let typed_protection = tower::ServiceBuilder::new()
+        .layer(middleware::MessagesErrorEnvelopeLayer)
+        .layer(InertLayer(wasm_layer.clone()))
+        .layer(InertLayer(serving_auth_layer.clone()))
+        .layer(tenant_resolution_state.clone().layer());
+    let access_log_fields = middleware::AccessLogFields::from_fields(
+        &app_state.context.router_config.access_log_fields,
+    );
+    // Under a policy spec that keeps a sample, each router also gets the
+    // write of a request's own id, directly inside the edge layers
+    // ([`own_request_id_layer`]). A gateway under a controller gets the
+    // write that follows the spec in force in its place
+    // ([`pushed_request_id_layer`]): a pushed spec can start a sample, and
+    // end one. Every other gateway installs nothing.
+    let policies = &app_state.context.policy_registry;
+    let pushed = app_state
+        .context
+        .router_config
+        .grand_central_address
+        .is_some();
+    let own_request_id = own_request_id_layer(policies.engine(), pushed);
+    let pushed_request_id = pushed_request_id_layer(policies.engine(), pushed);
+    let websocket_enabled = app_state.context.router_config.enable_responses_websocket;
+    let typed_protection =
+        typed_protection
+            .layer(InertLayer(websocket_enabled.then(|| {
+                axum::middleware::from_fn(responses_ws::tenant_binding_guard)
+            })));
     let typed_routes = Router::new()
         .route("/v1/responses", post(v1_responses))
         .route("/v1/responses/{response_id}", get(v1_responses_get))
@@ -1541,11 +1581,7 @@ pub fn build_apps(
         .route("/v1/decisions", post(v1_decisions))
         .route("/v1/systemone", post(v1_systemone))
         .route_layer(
-            tower::ServiceBuilder::new()
-                .layer(middleware::MessagesErrorEnvelopeLayer)
-                .layer(InertLayer(wasm_layer.clone()))
-                .layer(InertLayer(serving_auth_layer.clone()))
-                .layer(tenant_resolution_state.clone().layer())
+            typed_protection
                 .layer(InertLayer(priority_admission.clone()))
                 .layer(InertLayer(legacy_limit.clone()))
                 .layer(
@@ -1595,6 +1631,9 @@ pub fn build_apps(
     // WebSocket and WebRTC routes: auth + admission but no WASM middleware.
     // The hooks filter HTTP requests and responses; a realtime session is
     // upgraded away from HTTP and its frames are not run through modules.
+    // The WebRTC set-up reads its whole body, so it reads it under the body
+    // clocks of the other data routes; the WebSocket upgrade reads no body
+    // and arms no clock.
     let realtime_routes = Router::new()
         .route("/v1/realtime", get(v1_realtime_ws))
         .route("/v1/realtime/calls", post(v1_realtime_webrtc))
@@ -1603,8 +1642,52 @@ pub fn build_apps(
                 .layer(InertLayer(serving_auth_layer.clone()))
                 .layer(tenant_resolution_state.clone().layer())
                 .layer(InertLayer(priority_admission.clone()))
-                .layer(InertLayer(legacy_limit.clone())),
+                .layer(InertLayer(legacy_limit.clone()))
+                .layer(
+                    middleware::RequestBodyTimeouts::from_config(&app_state.context.router_config)
+                        .layer(),
+                ),
         );
+    let realtime_routes = if websocket_enabled {
+        let max_payload_bytes = max_payload_size.min(responses_ws::MAX_PAYLOAD_BYTES);
+        let dispatch = responses_ws::Dispatch {
+            // The edge takes ownership of admission and keep-alive duties
+            // from the protected service and holds them on the response body.
+            service: attach_edge_layers(
+                protected_routes
+                    .clone()
+                    .layer(axum::middleware::from_fn_with_state(
+                        serving_auth_config.clone(),
+                        responses_ws::before_request_hooks,
+                    ))
+                    .layer_if_some(own_request_id.clone())
+                    .layer_if_some(pushed_request_id.clone()),
+                max_payload_bytes,
+                app_state.context.inflight_tracker.clone(),
+                request_id_headers.clone(),
+                Vec::new(),
+                access_log_fields,
+                app_state.context.router_config.debug_headers,
+            )
+            .with_state(app_state.clone()),
+            auth: serving_auth_config.clone(),
+            inventory: Arc::default(),
+            tracker: app_state.context.inflight_tracker.clone(),
+            max_payload_bytes,
+            origins: cors_allowed_origins.clone().into(),
+            connections: Arc::default(),
+        };
+        let websocket = Router::new().route(
+            "/v1/responses",
+            get(responses_ws::upgrade)
+                .layer(Extension(dispatch))
+                .layer(InertLayer(serving_auth_layer.clone()))
+                .layer(axum::middleware::from_fn(responses_ws::capture_credential)),
+        );
+        realtime_routes.merge(websocket)
+    } else {
+        realtime_routes
+    };
 
     // Multipart upload routes: auth + admission but NO WASM middleware.
     // The WASM OnRequest phase buffers the full body into a `Vec<u8>` subject
@@ -1775,23 +1858,6 @@ pub fn build_apps(
 
     // Each listener's router gets the edge layers; their not-found fallback
     // is what answers 404 for a route that lives on the other listener.
-    let access_log_fields = middleware::AccessLogFields::from_fields(
-        &app_state.context.router_config.access_log_fields,
-    );
-    // Under a policy spec that keeps a sample, each router also gets the
-    // write of a request's own id, directly inside the edge layers
-    // ([`own_request_id_layer`]). A gateway under a controller gets the
-    // write that follows the spec in force in its place
-    // ([`pushed_request_id_layer`]): a pushed spec can start a sample, and
-    // end one. Every other gateway installs nothing.
-    let policies = &app_state.context.policy_registry;
-    let pushed = app_state
-        .context
-        .router_config
-        .grand_central_address
-        .is_some();
-    let own_request_id = own_request_id_layer(policies.engine(), pushed);
-    let pushed_request_id = pushed_request_id_layer(policies.engine(), pushed);
     let finish = |app: Router<Arc<AppState>>| {
         attach_edge_layers(
             app.layer_if_some(own_request_id.clone())
@@ -1901,9 +1967,7 @@ fn pushed_request_id_layer(
 /// routes ran outside all of them: no log line, no metric (the metrics layer
 /// already labels them `other`), no `x-request-id`, no CORS headers.
 ///
-/// `debug_headers` keeps the debug headers on the responses (the routed
-/// worker's and the parser's, `--debug-headers`); without it they leave no
-/// response.
+/// `debug_headers` exposes the routed worker ID on responses.
 fn attach_edge_layers<S>(
     app: Router<S>,
     max_payload_size: usize,
@@ -1922,7 +1986,7 @@ where
         // once per layer call and a request clones the boxed stack at every
         // level, so one call costs one level where seven cost seven (and
         // their clones). Outermost first: the request id; the HTTP metrics;
-        // the debug headers (the routed worker, the parser), removed unless
+        // the routed worker ID, removed unless
         // `debug_headers` (outside the access log, which reads the worker
         // first); the access log; the trace
         // context on the response; the Messages
@@ -1968,6 +2032,16 @@ where
 #[derive(Default)]
 struct DiscoveryTasks(Vec<tokio::task::AbortHandle>);
 
+impl DiscoveryTasks {
+    fn push(&mut self, handle: tokio::task::AbortHandle) {
+        self.0.push(handle);
+    }
+
+    fn extend(&mut self, mut other: Self) {
+        self.0.append(&mut other.0);
+    }
+}
+
 impl Drop for DiscoveryTasks {
     fn drop(&mut self) {
         for task in self.0.drain(..) {
@@ -1998,33 +2072,91 @@ fn supervise_discovery(
     abort
 }
 
-/// The observability the gateway serves beside its routes, started once the
-/// router and the app context are built (the storage hooks, policy files and
-/// store connections are behind us; the mesh TLS material, the apps and the
-/// listener addresses can still fail the start after this, with these
-/// listeners bound) and before the admin and HTTP listeners: the O(1)
-/// readiness state the probes read (maintained from
-/// WorkerRegistry events plus a short checkpoint for what no event carries,
-/// served by `/readiness` on the main listener and on the optional
-/// probe listener); the metrics listener (the recorder exists since the top of
-/// start-up, the port binds only now, eagerly, so a conflict or a bad address
-/// fails the start before the HTTP listener) with the Tokio runtime observer
-/// on it (event-loop canary and sampler; `startup` runs on the main runtime,
-/// so the observer lands on, and measures, the runtime that serves requests);
-/// the sweeper of unstored background responses whose polling window ended
-/// with no gateway there to retire them (swept now whatever this gateway's
-/// background setting, an earlier one may have had it on, then once per window
-/// while background mode is on); and the optional isolated probe listener
-/// (`--health-check-port`: /liveness, /readiness, /health on a dedicated
-/// single-worker runtime on its own OS thread, so probes cannot be starved by
-/// the request runtime; the same routes stay on the main listener). The
-/// maintainer's and the sweeper's join handles detach on drop; the tasks run
-/// on. Returns the probe state the app and the probe listener share.
+/// Releases the dedicated probe listener, metrics server, and readiness
+/// maintainer if `startup_with` fails after [`start_observability_guarded`]
+/// binds them; disarmed once all listeners are bound so probes stay answerable
+/// through normal shutdown drain.
+pub(crate) struct ObservabilityGuard {
+    probe: Option<health::ProbeListenerHandle>,
+    metrics: Option<tokio::task::JoinHandle<()>>,
+    readiness_maintainer: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ObservabilityGuard {
+    fn disarm(&mut self) {
+        self.probe = None;
+        self.metrics = None;
+        self.readiness_maintainer = None;
+    }
+
+    /// Shut down observability listeners and wait until their tasks/threads
+    /// exit so their bound sockets are closed before returning a startup error
+    /// (even on a `current_thread` Tokio runtime).
+    pub(crate) async fn shutdown(&mut self) {
+        if let Some(handle) = self.readiness_maintainer.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        if let Some(handle) = self.metrics.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        if let Some(mut probe) = self.probe.take() {
+            probe.shutdown().await;
+        }
+    }
+}
+
+impl Drop for ObservabilityGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.readiness_maintainer.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.metrics.take() {
+            handle.abort();
+        }
+        if let Some(probe) = self.probe.take() {
+            probe.request_shutdown();
+        }
+    }
+}
+
+#[cfg(test)]
 async fn start_observability(
     config: &ServerConfig,
     app_context: &Arc<AppContext>,
     metrics_handle: Option<PrometheusHandle>,
 ) -> Result<Arc<ProbeState>, Box<dyn std::error::Error>> {
+    let (probe_state, mut guard) =
+        start_observability_guarded(config, app_context, metrics_handle).await?;
+    guard.disarm();
+    Ok(probe_state)
+}
+
+/// The observability the gateway serves beside its routes, started once the
+/// router and the app context are built (the storage hooks, policy files and
+/// store connections are behind us) and before `ControlPlaneAuthState::try_init`
+/// and the admin/HTTP listeners: the O(1) readiness state the probes read
+/// (maintained from `WorkerRegistry` events plus a short checkpoint for what
+/// no event carries, served by `/readiness` on the main listener and on the
+/// optional probe listener); the metrics listener (the recorder exists since
+/// the top of start-up, the port binds only now, eagerly, so a conflict or a
+/// bad address fails the start before the HTTP listener) with the Tokio
+/// runtime observer on it (event-loop canary and sampler; `startup` runs on
+/// the main runtime, so the observer lands on, and measures, the runtime that
+/// serves requests); and the optional isolated probe listener
+/// (`--health-check-port`: `/liveness`, `/readiness`, `/health` on a dedicated
+/// single-worker runtime on its own OS thread, so probes cannot be starved by
+/// the request runtime; the same routes stay on the main listener). Returns
+/// the probe state together with an [`ObservabilityGuard`] that shuts down and
+/// awaits listener termination if a later startup step fails (the
+/// unstored-response sweeper is spawned only after startup completes so a
+/// failed start cannot leak it).
+pub(crate) async fn start_observability_guarded(
+    config: &ServerConfig,
+    app_context: &Arc<AppContext>,
+    metrics_handle: Option<PrometheusHandle>,
+) -> Result<(Arc<ProbeState>, ObservabilityGuard), Box<dyn std::error::Error>> {
     // Under a controller the state holds the follower of its worker list:
     // readiness waits for the first snapshot. It holds the policy registry
     // too, for the pairing mode in force.
@@ -2033,7 +2165,7 @@ async fn start_observability(
         app_context.worker_follower.as_ref(),
         Some(&app_context.policy_registry),
     );
-    let _readiness_maintainer = spawn_readiness_maintainer(
+    let readiness_maintainer = spawn_readiness_maintainer(
         probe_state.clone(),
         app_context.worker_registry.clone(),
         app_context.tokenizer_registry.clone(),
@@ -2047,33 +2179,51 @@ async fn start_observability(
         config.router_config.idle_connection_timeout_secs,
     );
 
+    let mut guard = ObservabilityGuard {
+        probe: None,
+        metrics: None,
+        readiness_maintainer: Some(readiness_maintainer),
+    };
+
     if let (Some(handle), Some(prometheus_config)) = (metrics_handle, &config.prometheus_config) {
-        let (_metrics_addr, _server_handle) = metrics_server::start_metrics_server(
+        match metrics_server::start_metrics_server(
             handle,
             prometheus_config.host.clone(),
             prometheus_config.port,
             app_context.policy_registry.engine(),
             side_timeouts,
         )
-        .await?;
-        runtime_metrics::spawn_observer();
+        .await
+        {
+            Ok((_metrics_addr, server_handle)) => {
+                guard.metrics = Some(server_handle);
+                runtime_metrics::spawn_observer();
+            }
+            Err(err) => {
+                guard.shutdown().await;
+                return Err(err.into());
+            }
+        }
     }
 
-    let _unstored_sweeper = spawn_unstored_sweeper(
-        app_context.response_storage.clone(),
-        config.router_config.max_background_responses > 0,
-    );
-
     if let Some(probe_port) = config.router_config.health_check_port {
-        let probe_addr = start_probe_listener(
+        match start_probe_listener_with_handle(
             &config.router_config.host,
             probe_port,
             probe_state.clone(),
             side_timeouts,
-        )?;
-        info!("Probe listener started on {probe_addr} (--health-check-port {probe_port})");
+        ) {
+            Ok((probe_addr, probe_handle)) => {
+                guard.probe = Some(probe_handle);
+                info!("Probe listener started on {probe_addr} (--health-check-port {probe_port})");
+            }
+            Err(err) => {
+                guard.shutdown().await;
+                return Err(err.into());
+            }
+        }
     }
-    Ok(probe_state)
+    Ok((probe_state, guard))
 }
 
 /// Worker discovery and mesh-router discovery, two independent lifetimes:
@@ -2286,7 +2436,7 @@ async fn start_workflow_engines(
 async fn prepare_mesh_server(
     mesh_server: Option<MeshServer>,
     mesh_server_config: Option<&MeshServerConfig>,
-) -> Result<Option<PreparedMeshServer>, Box<dyn std::error::Error>> {
+) -> Result<Option<PreparedMeshServer>, String> {
     let Some((mesh_server, mesh_server_config)) = mesh_server.zip(mesh_server_config) else {
         return Ok(None);
     };
@@ -2392,7 +2542,7 @@ fn listen_on(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListene
 fn bind_listeners(
     addr: std::net::SocketAddr,
     admin_addr: Option<std::net::SocketAddr>,
-) -> Result<BoundListeners, Box<dyn std::error::Error>> {
+) -> Result<BoundListeners, String> {
     // The admin listener binds now, before the HTTP listener, as the mesh
     // listener did in `startup` before this call: a port another process
     // holds fails the start here, before anything serves.
@@ -2416,6 +2566,29 @@ fn bind_listeners(
     })
 }
 
+#[derive(Clone)]
+enum ListenerHandle {
+    Http(axum_server::Handle<std::net::SocketAddr>),
+    Https(tls::HttpsListenerHandle),
+}
+
+impl ListenerHandle {
+    fn graceful_shutdown(&self, timeout: Option<Duration>) {
+        match self {
+            Self::Http(handle) => handle.graceful_shutdown(timeout),
+            Self::Https(handle) => handle.graceful_shutdown(timeout),
+        }
+    }
+}
+
+enum ListenerServeMode {
+    Http(axum_server::Handle<std::net::SocketAddr>),
+    Https {
+        tls_state: tls::ListenerTlsState,
+        handle: tls::HttpsListenerHandle,
+    },
+}
+
 /// What each listener serves, as the two futures `serve_together` runs: the
 /// admin listener the control plane, with the data listener's TLS material
 /// and connection timeouts but outside its connection limit; the data
@@ -2425,10 +2598,9 @@ fn bind_listeners(
 fn serve_listeners(
     listeners: BoundListeners,
     apps: GatewayApps,
-    tls_config: Option<axum_server::tls_rustls::RustlsConfig>,
+    data_mode: ListenerServeMode,
+    admin_mode: ListenerServeMode,
     router_config: &RouterConfig,
-    handle: axum_server::Handle<std::net::SocketAddr>,
-    admin_handle: axum_server::Handle<std::net::SocketAddr>,
 ) -> Result<(Serving, Serving), Box<dyn std::error::Error>> {
     let BoundListeners {
         addr,
@@ -2494,61 +2666,74 @@ fn serve_listeners(
                 "Admin listener serving the control plane on {admin_addr} (--admin-port): the \
                  admin, worker-registry and RL routes answer there, and 404 on {addr}"
             );
-            let admin_app = admin_app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-            match tls_config.clone() {
-                Some(tls_config) => Box::pin(
-                    axum_server::from_tcp_rustls(admin_listener, tls_config)?
-                        .map(|acceptor| {
-                            ConnectionLimitAcceptor::new(
-                                tls_acceptor(acceptor, connection_timeouts),
+            match admin_mode {
+                ListenerServeMode::Https {
+                    tls_state,
+                    handle: admin_handle,
+                } => Box::pin(tls::prepare_https_listener(tls::HttpsListenerParams {
+                    tcp_listener: admin_listener,
+                    local_addr: admin_addr,
+                    router: admin_app,
+                    tls_state,
+                    timeouts: connection_timeouts,
+                    listener: BoundedListener::Admin,
+                    max_connections: admin_max_connections,
+                    handle: admin_handle,
+                })?),
+                ListenerServeMode::Http(admin_handle) => {
+                    let admin_app =
+                        admin_app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+                    Box::pin(
+                        axum_server::from_tcp(admin_listener)?
+                            .acceptor(ConnectionLimitAcceptor::new(
+                                http_acceptor(connection_timeouts),
                                 BoundedListener::Admin,
                                 admin_max_connections,
-                            )
-                        })
-                        .handle(admin_handle)
-                        .serve(admin_app),
-                ),
-                None => Box::pin(
-                    axum_server::from_tcp(admin_listener)?
-                        .acceptor(ConnectionLimitAcceptor::new(
-                            http_acceptor(connection_timeouts),
-                            BoundedListener::Admin,
-                            admin_max_connections,
-                        ))
-                        .handle(admin_handle)
-                        .serve(admin_app),
-                ),
+                            ))
+                            .handle(admin_handle)
+                            .serve(admin_app),
+                    )
+                }
             }
         }
         _ => Box::pin(std::future::ready(Ok(()))),
     };
-    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-    let data_serving: Serving = if let Some(tls_config) = tls_config {
-        info!("TLS enabled");
-
-        Box::pin(
-            axum_server::from_tcp_rustls(listener, tls_config)?
-                .map(|acceptor| {
-                    ConnectionLimitAcceptor::new(
-                        tls_acceptor(acceptor, connection_timeouts),
+    let data_serving: Serving = match data_mode {
+        ListenerServeMode::Https { tls_state, handle } => {
+            if let Some(client_auth) = router_config.effective_server_client_auth() {
+                info!(
+                    client_auth = client_auth.as_str(),
+                    client_cas = router_config.server_client_ca_certs().len(),
+                    "TLS enabled with inbound client certificate authentication (mTLS)"
+                );
+            } else {
+                info!("TLS enabled");
+            }
+            let local_addr = listener.local_addr()?;
+            Box::pin(tls::prepare_https_listener(tls::HttpsListenerParams {
+                tcp_listener: listener,
+                local_addr,
+                router: app,
+                tls_state,
+                timeouts: connection_timeouts,
+                listener: BoundedListener::Data,
+                max_connections,
+                handle,
+            })?)
+        }
+        ListenerServeMode::Http(handle) => {
+            let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+            Box::pin(
+                axum_server::from_tcp(listener)?
+                    .acceptor(ConnectionLimitAcceptor::new(
+                        http_acceptor(connection_timeouts),
                         BoundedListener::Data,
                         max_connections,
-                    )
-                })
-                .handle(handle)
-                .serve(app),
-        )
-    } else {
-        Box::pin(
-            axum_server::from_tcp(listener)?
-                .acceptor(ConnectionLimitAcceptor::new(
-                    http_acceptor(connection_timeouts),
-                    BoundedListener::Data,
-                    max_connections,
-                ))
-                .handle(handle)
-                .serve(app),
-        )
+                    ))
+                    .handle(handle)
+                    .serve(app),
+            )
+        }
     };
     Ok((data_serving, admin_serving))
 }
@@ -2575,12 +2760,19 @@ async fn build_app_context(
 /// What `--check-policy-spec` asks: the policy spec of `config` checked as
 /// a start checks it first ([`AppContextBuilder::spec_checked`]), over the
 /// table of policy stages the host added. Nothing is built or started, and
-/// a refusal reads as a start's own.
+/// a refusal reads as a start's own. A spec that passes is warned of as a
+/// start's engine warns of the spec it takes: the check starts no engine
+/// to say so.
 pub(crate) fn policy_spec_checked(
     config: &ServerConfig,
     extensions: Extensions,
 ) -> Result<(), String> {
-    AppContextBuilder::spec_checked(&config.router_config, extensions.policy_stages).map(drop)
+    let (policy, _) =
+        AppContextBuilder::spec_checked(&config.router_config, extensions.policy_stages)?;
+    if let Some((_, spec)) = &policy {
+        smg_grand_central::engine::InProcess::warn_of_start(spec);
+    }
+    Ok(())
 }
 
 /// What the start line says places this process's requests: the policy
@@ -2649,6 +2841,35 @@ pub async fn startup_with(
     config: ServerConfig,
     extensions: Extensions,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    Box::pin(startup_with_inner(config, extensions, None, true)).await
+}
+
+/// Test entry point for [`startup_with`] that accepts a pre-built local
+/// `PrometheusHandle` and skips installing the process-global tracing
+/// subscriber so unit tests can exercise the full startup error path
+/// (including metrics + probe port cleanup) without mutating global metrics
+/// or poisoning `#[traced_test]` tests.
+#[cfg(test)]
+pub(crate) async fn startup_with_metrics_handle(
+    config: ServerConfig,
+    extensions: Extensions,
+    metrics_handle: Option<PrometheusHandle>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Box::pin(startup_with_inner(
+        config,
+        extensions,
+        metrics_handle,
+        false,
+    ))
+    .await
+}
+
+async fn startup_with_inner(
+    config: ServerConfig,
+    extensions: Extensions,
+    prebuilt_metrics_handle: Option<PrometheusHandle>,
+    init_logging: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     install_crypto_provider();
 
     // Defense in depth: the CLI and Python bindings both validate via
@@ -2660,6 +2881,11 @@ pub async fn startup_with(
     // of construction path — a bypassed empty/duplicate tenant key would
     // otherwise silently reach `AuthConfig`.
     config.router_config.validate()?;
+    // Validate file-backed worker CA source digests before initializing
+    // process-global logging/Prometheus recorders or binding any listeners.
+    if config.secrets_auto_reload {
+        WorkerTlsReloader::validate_router_config(&config.router_config)?;
+    }
     // A gateway under a controller follows the controller's worker list, and
     // nothing else writes its registry. The discovery's runtime settings and
     // the mesh, which shares each gateway's workers with its peers, stand
@@ -2685,20 +2911,16 @@ pub async fn startup_with(
         )?;
     }
 
-    // The TLS material is parsed before anything binds: a certificate or key
-    // file the gateway could read but not use used to fail at the HTTP bind,
-    // after the metrics listener was up.
-    let tls_config = match (
-        &config.router_config.server_cert,
-        &config.router_config.server_key,
-    ) {
-        (Some(cert), Some(key)) => Some(
-            axum_server::tls_rustls::RustlsConfig::from_pem(cert.clone(), key.clone())
-                .await
-                .map_err(|e| format!("Failed to create TLS config: {e}"))?,
-        ),
-        _ => None,
-    };
+    // The TLS material (and optional inbound client CA bundle) is parsed
+    // before anything binds: a certificate, key, or client CA file the gateway
+    // could read but not use fails here, before any listener comes up.
+    let (tls_state, tls_reloader) =
+        match tls::build_rustls_config_from_router(&config.router_config)
+            .map_err(|e| format!("Failed to create TLS config: {e}"))?
+        {
+            Some(prepared) => (Some(prepared.listener), prepared.reloader),
+            None => (None, None),
+        };
 
     static LOGGING_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
@@ -2709,7 +2931,7 @@ pub async fn startup_with(
         )?;
     }
 
-    let _log_guard = if LOGGING_INITIALIZED.swap(true, Ordering::SeqCst) {
+    let _log_guard = if !init_logging || LOGGING_INITIALIZED.swap(true, Ordering::SeqCst) {
         None
     } else {
         Some(logging::init_logging(
@@ -2784,7 +3006,7 @@ pub async fn startup_with(
     if let Some(path) = &config.router_config.server_key_path {
         tls::warn_if_private_key_is_shared(std::path::Path::new(path), "--tls-key-path");
     }
-    if let Some(path) = &config.router_config.client_key_path {
+    if let Some(path) = config.router_config.client_key_path() {
         tls::warn_if_private_key_is_shared(std::path::Path::new(path), "--client-key-path");
     }
     if let Some(mtls) = config
@@ -2818,25 +3040,23 @@ pub async fn startup_with(
     // can still fail (storage hooks, policy files, store connections) has
     // happened, right before the probe and HTTP listeners: nothing binds
     // before a fatal configuration error.
-    let metrics_handle = config.prometheus_config.as_ref().map(|prometheus_config| {
-        let handle = metrics::start_prometheus(prometheus_config.clone());
-        // This start hands the handle to its own metrics listener and to
-        // nothing else, and that listener's scrape appends the per-worker
-        // store's text to the exporter's: the histogram families record in
-        // the store's fixed cells, from the first series on.
-        if worker_series::keep_histograms() {
-            debug!("Histogram families record in the per-worker series store's cells");
-        } else {
-            warn!("Histogram families stay with the exporter: one registered there first");
-        }
-        metrics::init_startup_series();
-        // Under Symphony the series of a request no table reads exist at zero
-        // from the start; a table's own follow its model's first registration.
-        if config.router_config.parser == ParserChoice::Symphony {
-            telemetry::init_startup_series();
-        }
-        handle
-    });
+    let metrics_handle = match prebuilt_metrics_handle {
+        Some(handle) => Some(handle),
+        None => config.prometheus_config.as_ref().map(|prometheus_config| {
+            let handle = metrics::start_prometheus(prometheus_config.clone());
+            // This start hands the handle to its own metrics listener and to
+            // nothing else, and that listener's scrape appends the per-worker
+            // store's text to the exporter's: the histogram families record in
+            // the store's fixed cells, from the first series on.
+            if worker_series::keep_histograms() {
+                debug!("Histogram families record in the per-worker series store's cells");
+            } else {
+                warn!("Histogram families stay with the exporter: one registered there first");
+            }
+            metrics::init_startup_series();
+            handle
+        }),
+    };
 
     // The JPEG decoder report and the TurboJPEG policy come after the
     // recorder: the report sets its gauges (`smg_mm_turbojpeg_available`,
@@ -2996,10 +3216,30 @@ pub async fn startup_with(
     // The readiness state, the metrics listener, the sweeper and the probe
     // listener: the router and the app context are built (the storage hooks,
     // policy files and store connections are behind us), so the listeners
-    // among them bind now, before the admin and HTTP listeners; the mesh TLS
-    // material, the apps and the listener addresses can still fail the start
-    // after this point, with these two bound.
-    let probe_state = start_observability(&config, &app_context, metrics_handle).await?;
+    // among them bind now, before `ControlPlaneAuthState::try_init` (which may
+    // wait on OIDC/JWKS network fetches) and before the admin and HTTP
+    // listeners. `observability_guard` releases the metrics and probe sockets
+    // if any later startup step (such as `--secrets-auto-reload` watcher setup
+    // or listener bind) fails, and is disarmed once all listeners are bound.
+    let (probe_state, mut observability_guard) =
+        start_observability_guarded(&config, &app_context, metrics_handle).await?;
+
+    // Every fallible step until `bind_listeners` awaits `observability_guard.shutdown()`
+    // before returning so metrics and probe ports are closed before `startup_with`
+    // returns `Err` (including on a `current_thread` runtime). All guarded calls
+    // return concrete `Send` errors so `err` stays concrete across `.await`
+    // (preserving downcasting / `Error::source` chains and `startup_with: Send`).
+    macro_rules! try_guarded {
+        ($expr:expr) => {
+            match $expr {
+                Ok(val) => val,
+                Err(err) => {
+                    observability_guard.shutdown().await;
+                    return Err(err.into());
+                }
+            }
+        };
+    }
 
     // Initialize control plane authentication if configured
     let control_plane_auth_state =
@@ -3034,21 +3274,48 @@ pub async fn startup_with(
         },
     )
     .map(Arc::new);
-    // `--secrets-auto-reload`: the key files watched, a change reloading
-    // them as the route does; a directory that cannot be watched refuses the
-    // start. The sources record says which it is, and names the settings
-    // whose files are watched.
-    let secrets_auto_reload = match (config.secrets_auto_reload, &secrets) {
-        (false, _) => "off".to_string(),
-        (true, Some(reloader)) => {
-            start_auto_reload(Arc::clone(reloader))?;
-            let names: Vec<&str> = reloader.files().names().collect();
-            format!("on ({})", names.join(", "))
+    // Background watchers and discovery tasks cancelled automatically when
+    // `startup_with` returns (normal shutdown or any early startup error).
+    let mut discovery_tasks = DiscoveryTasks::default();
+    // `--secrets-auto-reload`: the key files, server TLS files, and worker TLS
+    // files watched, a change reloading them without a restart; a directory
+    // that cannot be watched refuses the start (shutting down
+    // `observability_guard` and releasing the metrics/probe sockets before
+    // returning).
+    let secrets_auto_reload = if config.secrets_auto_reload {
+        let worker_tls_reloader = try_guarded!(WorkerTlsReloader::from_router_config(
+            &config.router_config,
+            Arc::clone(&app_context.worker_client_cache),
+            app_context.followed_worker_client_cache(),
+        ))
+        .map(Arc::new);
+        let mut watched_names: Vec<&str> = Vec::new();
+        if let Some(reloader) = &secrets {
+            discovery_tasks
+                .push(try_guarded!(start_auto_reload(Arc::clone(reloader))).abort_handle());
+            watched_names.extend(reloader.files().names());
         }
-        (true, None) => {
-            warn!("--secrets-auto-reload is set and no key came from a file: nothing to watch");
+        if let Some(reloader) = &tls_reloader {
+            discovery_tasks
+                .push(try_guarded!(tls::start_auto_reload(Arc::clone(reloader))).abort_handle());
+            watched_names.extend(reloader.files().names());
+        }
+        if let Some(reloader) = &worker_tls_reloader {
+            discovery_tasks.push(
+                try_guarded!(start_worker_tls_auto_reload(Arc::clone(reloader))).abort_handle(),
+            );
+            watched_names.extend(reloader.files().names());
+        }
+        if watched_names.is_empty() {
+            warn!(
+                "--secrets-auto-reload is set and no key or TLS file is configured: nothing to watch"
+            );
             "on (no file to watch)".to_string()
+        } else {
+            format!("on ({})", watched_names.join(", "))
         }
+    } else {
+        "off".to_string()
     };
 
     let app_state = Arc::new(AppState {
@@ -3068,14 +3335,16 @@ pub async fn startup_with(
     // Worker discovery and mesh-router discovery are independent lifetimes:
     // either may run without the other. Each is supervised for unexpected exit
     // and its abort handle held so shutdown cancels it.
-    let discovery_tasks = start_discovery(
-        config.service_discovery_config,
-        config.mesh_discovery_config,
-        &app_state.context,
-        mesh_cluster_state,
-        mesh_port,
-    )
-    .await;
+    discovery_tasks.extend(
+        start_discovery(
+            config.service_discovery_config,
+            config.mesh_discovery_config,
+            &app_state.context,
+            mesh_cluster_state,
+            mesh_port,
+        )
+        .await,
+    );
 
     info!(
         "Router ready | workers: {:?}",
@@ -3103,19 +3372,17 @@ pub async fn startup_with(
     // Read from the router configuration, the copy `validate` above checked
     // (port, host, distinct ports), whichever way the caller built it.
     let admin_addr = match config.router_config.admin_port {
-        Some(admin_port) => Some(
-            bind_socket_addr(
-                config
-                    .router_config
-                    .admin_host
-                    .as_deref()
-                    .unwrap_or(&config.router_config.host),
-                admin_port,
-            )
-            .map_err(|e| {
-                format!("Invalid admin listener address (--admin-host, --admin-port): {e}")
-            })?,
-        ),
+        Some(admin_port) => Some(try_guarded!(bind_socket_addr(
+            config
+                .router_config
+                .admin_host
+                .as_deref()
+                .unwrap_or(&config.router_config.host),
+            admin_port,
+        )
+        .map_err(|e| {
+            format!("Invalid admin listener address (--admin-host, --admin-port): {e}")
+        }))),
         None => None,
     };
 
@@ -3135,7 +3402,7 @@ pub async fn startup_with(
     // authentication, so a start without it says they are off.
     posture::log_gated_routes(control_plane_auth_state.is_some(), GATED_ROUTES);
 
-    let apps = build_apps(
+    let apps = try_guarded!(build_apps(
         app_state,
         serving_auth_config,
         admin_auth_config,
@@ -3144,15 +3411,61 @@ pub async fn startup_with(
         request_id_headers,
         config.router_config.cors_allowed_origins.clone(),
         admin_addr.is_some(),
-    )?;
+    ));
 
     // One bind-host rule for every listener: IPv6 with or without brackets.
-    let addr = bind_socket_addr(&config.router_config.host, config.router_config.port)
-        .map_err(|e| format!("Invalid address: {e}"))?;
+    let addr = try_guarded!(bind_socket_addr(
+        &config.router_config.host,
+        config.router_config.port
+    )
+    .map_err(|e| format!("Invalid address: {e}")));
+    let budget = ShutdownBudget::from_grace_secs(
+        config.shutdown_grace_period_secs,
+        config.shutdown_settle_secs,
+    );
+    let drain_timeout = budget.drain;
+    // The Gateway API runtime starts before the mesh server prepares so a
+    // failed start (no Kubernetes client, bad Lease config) never leaves a
+    // member that joined the mesh. Its listeners bind asynchronously, and
+    // `InferencePool` backends route through the allow-listed data-plane view
+    // while `InferencePool` Pod discovery reconciles pool-scoped workers.
+    #[cfg(feature = "gateway-api")]
+    let (gateway_api_shutdown, gateway_api_runtime) = try_guarded!(
+        GatewayApiRuntime::start_if_enabled(
+            &config.router_config,
+            addr.ip(),
+            drain_timeout,
+            [
+                config.prometheus_config.as_ref().map(|p| p.port),
+                config
+                    .mesh_server_config
+                    .as_ref()
+                    .map(|m| m.bind_addr.port()),
+            ]
+            .into_iter()
+            .flatten(),
+            Some(InferencePoolIntegration {
+                data: apps.data.clone(),
+                host: (!under_controller)
+                    .then(|| Arc::clone(&app_context) as Arc<dyn DiscoveryHost>),
+                pool_backend_tls: Arc::clone(&app_context.pool_backend_tls),
+            }),
+        )
+        .await
+    );
     // The mesh listener binds and the mesh server prepares now, eagerly,
     // before the admin and HTTP listeners bind (see `prepare_mesh_server`).
-    let mesh_server = prepare_mesh_server(mesh_server, config.mesh_server_config.as_ref()).await?;
-    let listeners = bind_listeners(addr, admin_addr)?;
+    let mesh_server =
+        try_guarded!(prepare_mesh_server(mesh_server, config.mesh_server_config.as_ref()).await);
+    let listeners = try_guarded!(bind_listeners(addr, admin_addr));
+    // Every fallible startup step is behind us; disarm the guard so the
+    // dedicated probe and metrics listeners stay alive through shutdown drain,
+    // and start the unstored-response sweeper now that startup cannot fail.
+    observability_guard.disarm();
+    let _unstored_sweeper = spawn_unstored_sweeper(
+        app_context.response_storage.clone(),
+        config.router_config.max_background_responses > 0,
+    );
 
     // The mesh server serves once every listener is bound: a member that
     // joined the cluster and vanished with a failed bind is the partial start
@@ -3173,21 +3486,42 @@ pub async fn startup_with(
 
     // Set up graceful shutdown (common to both TLS and non-TLS)
 
-    let handle = axum_server::Handle::new();
+    let (handle, admin_handle, data_mode, admin_mode) = match tls_state {
+        Some(tls_state) => {
+            let data_h = tls::HttpsListenerHandle::new();
+            let admin_h = tls::HttpsListenerHandle::new();
+            (
+                ListenerHandle::Https(data_h.clone()),
+                ListenerHandle::Https(admin_h.clone()),
+                ListenerServeMode::Https {
+                    tls_state: tls_state.clone(),
+                    handle: data_h,
+                },
+                ListenerServeMode::Https {
+                    tls_state,
+                    handle: admin_h,
+                },
+            )
+        }
+        None => {
+            let data_h = axum_server::Handle::new();
+            let admin_h = axum_server::Handle::new();
+            (
+                ListenerHandle::Http(data_h.clone()),
+                ListenerHandle::Http(admin_h.clone()),
+                ListenerServeMode::Http(data_h),
+                ListenerServeMode::Http(admin_h),
+            )
+        }
+    };
     let handle_clone = handle.clone();
-    let data_stop = handle.clone();
+    let data_stop = handle;
     // The admin listener's handle: it drains with the data listener's.
-    let admin_handle = axum_server::Handle::new();
     let admin_handle_clone = admin_handle.clone();
-    let admin_stop = admin_handle.clone();
+    let admin_stop = admin_handle;
     let inflight_tracker = app_context.inflight_tracker.clone();
     // The gateway's own engine, whose admission step the shutdown closes.
     let engine = app_context.policy_registry.engine();
-    let budget = ShutdownBudget::from_grace_secs(
-        config.shutdown_grace_period_secs,
-        config.shutdown_settle_secs,
-    );
-    let drain_timeout = budget.drain;
     // A listener's failure leaves the mesh too (see `serve_until_drained`).
     let failure_mesh = mesh_handler.clone();
     #[expect(
@@ -3222,6 +3556,10 @@ pub async fn startup_with(
             |drain_timeout| {
                 handle_clone.graceful_shutdown(Some(drain_timeout));
                 admin_handle_clone.graceful_shutdown(Some(drain_timeout));
+                #[cfg(feature = "gateway-api")]
+                if let Some(token) = &gateway_api_shutdown {
+                    token.cancel();
+                }
             },
         )
         .await
@@ -3230,10 +3568,9 @@ pub async fn startup_with(
     let (data_serving, admin_serving) = serve_listeners(
         listeners,
         apps,
-        tls_config,
+        data_mode,
+        admin_mode,
         &config.router_config,
-        handle,
-        admin_handle,
     )?;
     // Until both listeners have stopped; one that fails stops the other
     // (see `serve_together`), so the gateway is never half-served. The
@@ -3265,6 +3602,11 @@ pub async fn startup_with(
     leave_the_controller(&app_context).await;
 
     drop(discovery_tasks);
+
+    #[cfg(feature = "gateway-api")]
+    if let Some(runtime) = gateway_api_runtime {
+        runtime.shutdown().await;
+    }
 
     // This triggers background task cancellation, waits for tools, and denies approvals
     if let Some(orchestrator) = app_context.mcp_orchestrator.get() {
@@ -3424,20 +3766,21 @@ async fn graceful_shutdown(
     // Phase 2: Drain — wait for in-flight requests to complete
     // Re-check after gating to catch requests that arrived between the
     // snapshot and graceful_shutdown stopping the accept loop.
-    if !inflight_tracker.is_empty() {
+    if inflight_tracker.shutdown_pending() {
         // The last of the drain is the notice: the listeners close what
         // stands at the end of the grace, as they did, and a `503` written
         // at that instant would not leave.
         let notice = SHUTDOWN_NOTICE.min(drain_timeout / 2);
         let waited = drain_timeout.saturating_sub(notice);
-        let drained = inflight_tracker.wait_for_drain(waited).await;
+        let drained = inflight_tracker.wait_for_shutdown(waited).await;
         if drained {
             info!("All in-flight requests drained");
         } else {
             warn!(
-                remaining = inflight_tracker.len(),
+                remaining_requests = inflight_tracker.len(),
+                remaining_upgraded_sessions = inflight_tracker.upgraded_sessions(),
                 timeout_secs = drain_timeout.as_secs(),
-                "Drain timed out, forcing shutdown with requests still in-flight"
+                "Drain timed out, forcing shutdown with work still in flight"
             );
             // Who still waits for a handler answers now, a 503 that names
             // the shutdown, and has the notice to leave in. Where all of it
@@ -3447,7 +3790,7 @@ async fn graceful_shutdown(
             // The notice ends with the grace: where the wait above woke
             // late, it is that much shorter.
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if !inflight_tracker.wait_for_drain(left).await {
+            if !inflight_tracker.wait_for_shutdown(left).await {
                 return None;
             }
         }
@@ -3597,7 +3940,7 @@ async fn drain_before_teardown(
     failure: Option<(tokio::time::Instant, bool)>,
     drain: Duration,
 ) {
-    if inflight_tracker.is_empty() {
+    if !inflight_tracker.shutdown_pending() {
         return;
     }
     // With no failure the listeners ended on their own, now, and the drain
@@ -3611,10 +3954,11 @@ async fn drain_before_teardown(
             // with no time left it is given up on here, and said.
             Ok(Some(deadline)) => {
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if !inflight_tracker.wait_for_drain(left).await {
+                if !inflight_tracker.wait_for_shutdown(left).await {
                     warn!(
-                        remaining = inflight_tracker.len(),
-                        "Drain timed out, forcing shutdown with requests still in-flight"
+                        remaining_requests = inflight_tracker.len(),
+                        remaining_upgraded_sessions = inflight_tracker.upgraded_sessions(),
+                        "Drain timed out, forcing shutdown with work still in flight"
                     );
                 }
             }
@@ -3626,10 +3970,11 @@ async fn drain_before_teardown(
         // What is left of the drain since the failure; a listener it stopped
         // closed its connections inside the same drain.
         let left = drain.saturating_sub(stopped.elapsed());
-        if !inflight_tracker.wait_for_drain(left).await {
+        if !inflight_tracker.wait_for_shutdown(left).await {
             warn!(
-                remaining = inflight_tracker.len(),
-                "Drain timed out after a listener failed, tearing down with requests still in-flight"
+                remaining_requests = inflight_tracker.len(),
+                remaining_upgraded_sessions = inflight_tracker.upgraded_sessions(),
+                "Drain timed out after a listener failed, tearing down with work still in flight"
             );
         }
     }
@@ -4215,9 +4560,9 @@ pub(crate) fn http_acceptor(
 
 /// The TLS acceptor: Nagle buffering disabled on the accepted TCP socket
 /// before the handshake, as [`http_acceptor`] does for plain HTTP, so small
-/// streaming records need not wait for the client's delayed ACK; the
+/// streaming records need not wait for the client's delayed ACK; and
 /// connections that carry no request are bounded around the handshake.
-fn tls_acceptor(
+pub(crate) fn tls_acceptor(
     acceptor: axum_server::tls_rustls::RustlsAcceptor,
     timeouts: ConnectionTimeouts,
 ) -> ConnectionTimeoutAcceptor<
@@ -4371,6 +4716,15 @@ mod tests {
         size_of::<R>()
     }
 
+    /// [`future_size`] of a handler of six arguments: the responses handler
+    /// takes a socket's turn beside its request.
+    fn future_size_of_six<F, A, B, C, D, E, G, R>(_: &F) -> usize
+    where
+        F: FnOnce(A, B, C, D, E, G) -> R,
+    {
+        size_of::<R>()
+    }
+
     /// The chat handler puts its request in the request's one allocation
     /// before it builds its future, so the future, which axum keeps in the
     /// box it makes of every call, holds the pointer and not the request.
@@ -4406,7 +4760,7 @@ mod tests {
 
     #[test]
     fn the_responses_handler_future_holds_its_request_once() {
-        let future = future_size(&v1_responses);
+        let future = future_size_of_six(&v1_responses);
         let request = size_of::<ResponsesRequest>();
         assert!(
             future < 2 * request,
@@ -4583,14 +4937,10 @@ mod tests {
         }
     }
 
-    /// The headers a router describes its serving by (the worker's address,
-    /// the parser that read the answer) leave the gateway only under
-    /// `--debug-headers`; the edge removes them otherwise, whatever route set
-    /// them. A client's `X-SMG-Parser` request header still reaches the route.
+    /// Even a proxied parser identity is stripped. The routed worker ID follows the debug flag.
     #[tokio::test]
     async fn the_debug_headers_leave_only_under_debug_headers() {
-        use axum::{body::Body, http::HeaderMap, response::IntoResponse};
-        use http_body_util::BodyExt;
+        use axum::{body::Body, response::IntoResponse};
         use tower::ServiceExt;
 
         const WORKER: &str = "grpc://10.0.0.7:8080@3";
@@ -4598,15 +4948,13 @@ mod tests {
             let app = attach_edge_layers(
                 Router::new().route(
                     "/v1/chat/completions",
-                    post(|headers: HeaderMap| async move {
-                        // The route answers with the parser the request asked for.
-                        let asked = headers["x-smg-parser"].to_str().unwrap().to_owned();
+                    post(|| async {
                         (
                             [
-                                ("x-smg-routed-worker-id", WORKER.to_owned()),
-                                ("x-smg-parser", "symphony".to_owned()),
+                                ("x-smg-routed-worker-id", WORKER),
+                                ("x-smg-parser", "upstream"),
                             ],
-                            asked,
+                            "ok",
                         )
                             .into_response()
                     }),
@@ -4623,7 +4971,6 @@ mod tests {
                     http::Request::builder()
                         .method("POST")
                         .uri("/v1/chat/completions")
-                        .header("x-smg-parser", "legacy")
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -4641,13 +4988,7 @@ mod tests {
                 debug_headers.then(|| WORKER.to_owned()),
                 "debug_headers {debug_headers}"
             );
-            assert_eq!(
-                header("x-smg-parser"),
-                debug_headers.then(|| "symphony".to_owned()),
-                "debug_headers {debug_headers}"
-            );
-            let body = response.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(body, "legacy", "the request header reached the route");
+            assert!(header("x-smg-parser").is_none());
         }
     }
 
@@ -5435,7 +5776,8 @@ mod tests {
                     lines
                         .iter()
                         .filter(|line| line.contains("Drain timed out"))
-                        .filter(|line| line.contains("remaining=1"))
+                        .filter(|line| line.contains("remaining_requests=1"))
+                        .filter(|line| line.contains("remaining_upgraded_sessions=0"))
                         .count(),
                 );
                 Ok(())

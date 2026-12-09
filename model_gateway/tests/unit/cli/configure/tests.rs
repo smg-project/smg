@@ -1116,6 +1116,12 @@ fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
         "--gateway-watch-backend-tls",
         "--gateway-lease-name",
         "custom-lease",
+        "--gateway-address",
+        "10.20.30.40",
+        "--gateway-address",
+        "Hostname:gw.example.com",
+        "--gateway-endpoint-picker",
+        "ml-serving/smg-router:30000",
         "--admin-port",
         "9001",
         "--health-check-port",
@@ -1143,6 +1149,49 @@ fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
             .as_deref(),
         Some("custom-lease")
     );
+    assert_eq!(
+        enabled_cfg.gateway_api.gateway_addresses,
+        vec![
+            "10.20.30.40".to_string(),
+            "Hostname:gw.example.com".to_string(),
+        ]
+    );
+    assert_eq!(
+        enabled_cfg.gateway_api.endpoint_picker.as_deref(),
+        Some("ml-serving/smg-router:30000")
+    );
+
+    // Invalid `--gateway-endpoint-picker` fails `ConfigValidator` through the real CLI path.
+    let bad_epp_err = router_config(&argv(&[
+        "--gateway-api",
+        "--gateway-name",
+        "ml-serving/inference.gw",
+        "--gateway-endpoint-picker",
+        "http://smg-router:30000",
+        "--admin-port",
+        "9001",
+    ]))
+    .unwrap_err();
+    assert!(
+        bad_epp_err.to_string().contains("endpoint_picker"),
+        "{bad_epp_err}"
+    );
+
+    // Invalid `--gateway-address` fails `ConfigValidator` through the real CLI path.
+    let bad_addr_err = router_config(&argv(&[
+        "--gateway-api",
+        "--gateway-name",
+        "ml-serving/inference.gw",
+        "--gateway-address",
+        "http://gw.example.com",
+        "--admin-port",
+        "9001",
+    ]))
+    .unwrap_err();
+    assert!(
+        bad_addr_err.to_string().contains("gateway_addresses"),
+        "{bad_addr_err}"
+    );
 
     // Missing `--admin-port` fails `ConfigValidator` through the real CLI path.
     let err = router_config(&argv(&[
@@ -1157,4 +1206,64 @@ fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
     let err = router_config(&argv(&["--gateway-api", "--admin-port", "9001"]))
         .expect_err("ConfigValidator rejects missing --gateway-name");
     assert!(err.contains("--gateway-name"), "{err}");
+}
+
+#[test]
+fn tls_client_ca_paths_rejects_empty_flag_and_accepts_repeated_paths() {
+    let argv = |args: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(args.iter().copied())
+            .map(String::from)
+            .collect()
+    };
+
+    // Bare `--tls-client-ca-paths` with no value must fail CLI parsing rather
+    // than silently disabling inbound mTLS.
+    assert!(
+        parsed(&argv(&["--tls-client-ca-paths"])).is_err(),
+        "empty --tls-client-ca-paths must be rejected"
+    );
+    assert!(
+        parsed(&argv(&[
+            "--tls-cert-path",
+            "server.crt",
+            "--tls-key-path",
+            "server.key",
+            "--tls-client-ca-paths",
+        ]))
+        .is_err(),
+        "empty --tls-client-ca-paths alongside server TLS flags must be rejected"
+    );
+    assert!(
+        parsed(&argv(&["--tls-client-ca-paths", "--port", "8080"])).is_err(),
+        "empty --tls-client-ca-paths before another flag must be rejected"
+    );
+
+    // Absent flag keeps ordinary HTTPS valid with an empty path list.
+    let (absent, _, _) = parsed(&argv(&[
+        "--tls-cert-path",
+        "server.crt",
+        "--tls-key-path",
+        "server.key",
+    ]))
+    .expect("HTTPS without --tls-client-ca-paths parses");
+    assert!(absent.integrations.tls_client_ca_paths.is_empty());
+
+    // Multi-value and repeated flags both compose in order.
+    let (repeated, _, _) = parsed(&argv(&[
+        "--tls-client-ca-paths",
+        "/ca/a.pem",
+        "/ca/b.pem",
+        "--tls-client-ca-paths",
+        "/ca/c.pem",
+    ]))
+    .expect("non-empty repeated --tls-client-ca-paths parses");
+    assert_eq!(
+        repeated.integrations.tls_client_ca_paths,
+        vec![
+            "/ca/a.pem".to_string(),
+            "/ca/b.pem".to_string(),
+            "/ca/c.pem".to_string(),
+        ]
+    );
 }

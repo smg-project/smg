@@ -602,11 +602,13 @@ fn shed_reason(number: i32) -> Result<ShedReason, Unread> {
     }
 }
 
-/// The amount a shed names, where its sender wrote one that this build
-/// knows. A sender older than the field writes none. An amount of a newer
-/// sender reads as none too: the shed stands, and its answer says no word
-/// of an amount.
-fn limit_amount(number: i32) -> Option<LimitAmount> {
+/// The amount a shed names, or the one an answer states beside its
+/// decision (`Decision.would_refuse`: a rate limit under `count-only` had no
+/// room for it at the controller, and the request went on), where its
+/// sender wrote one that this build knows. A sender older than the field
+/// writes none. An amount of a newer sender reads as none too: the shed
+/// stands, and its answer says no word of an amount.
+pub(crate) fn limit_amount(number: i32) -> Option<LimitAmount> {
     match proto::LimitAmount::try_from(number) {
         Ok(proto::LimitAmount::Requests) => Some(LimitAmount::Requests),
         Ok(proto::LimitAmount::Tokens) => Some(LimitAmount::Tokens),

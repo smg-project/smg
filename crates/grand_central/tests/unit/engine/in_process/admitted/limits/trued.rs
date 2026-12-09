@@ -405,7 +405,7 @@ fn a_retry_behind_an_uncounted_pass_gives_back_nothing_of_another_requests_charg
         let limit = &admitted.expect("an admission is on").limits_of(0)[0];
         for other in 1..=full {
             let other = other.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            assert_eq!(limit.charge(other, 1, 0), Answer::Passed);
+            assert_eq!(limit.charge(other, 1, 0, |_| ()), Answer::Passed);
         }
     }
     let first = engine.place(&of_late(40));
@@ -585,7 +585,7 @@ fn a_binding_that_names_no_admission_keeps_its_bare_place_under_a_limit_of_token
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
-        "admissions":{"batch":{"enabled":true,
+        "admissions":{"batch":{
           "rate_limits":[{"by":"admission","tokens_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"free"},"profile":"turns"},

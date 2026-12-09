@@ -141,8 +141,9 @@ fn a_name_that_would_read_the_holders_by_rows_of_its_own_declines_the_request() 
     let matched = |short: &str| {
         let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
         document.generation = 1;
-        let own = document.bindings[0].profile.clone();
-        let own = own.expect("the preset's profile");
+        let Some(ProfileNames::One(own)) = document.bindings[0].profile.clone() else {
+            panic!("expected one profile");
+        };
         let held = document.profiles[&own].clone();
         let mut alike = held.clone();
         assert!(alike.score.pop().is_some());
@@ -326,6 +327,7 @@ fn a_named_requests_binding_is_found_by_each_fact_a_match_reads() {
           "first":{"filter":["healthy"],"pick":"passthrough"},
           "shade":{"filter":["healthy"],"pick":"passthrough"},
           "turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "tenants":{"acme":{}},
         "bindings":[
           {"match":{"model":"*","tenant":"acme"},"profile":"first","override":"allowed"},
           {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},

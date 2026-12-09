@@ -179,8 +179,11 @@ pub struct WorkerFacts {
     /// The worker takes images, as its registration states: an encoder
     /// encodes them and a decode attends to them. A request that needs
     /// vision ([`Demands::vision`](crate::engine::demands::Demands::vision)) takes
-    /// no other worker. A registration that changes the bit changes the row
-    /// in place ([`Self::compare_to_standing`]): the worker keeps its id.
+    /// no other worker, but for a decode that its host holds to no such
+    /// bit: a worker host lends a decode of a named runtime other than the
+    /// one held to it as a worker that takes images, as a gateway's own
+    /// selection reads it. A registration that changes the bit changes the
+    /// row in place ([`Self::compare_to_standing`]): the worker keeps its id.
     pub vision: bool,
     /// The engine's admission window (maximum running requests); `None`
     /// when it reports none.
@@ -253,6 +256,70 @@ impl WorkerFacts {
             ids
         }
         self.models == other.models || named(&self.models) == named(&other.models)
+    }
+
+    /// Whether these facts and `other` state one worker but for its
+    /// models and its incarnation: every other fact of the two is equal,
+    /// and their labels are alike by `labels`. Each fact is named here, so
+    /// a fact that a row gains is decided here before the crate builds.
+    #[cfg(feature = "controller")]
+    pub(crate) fn alike_but_models(
+        &self,
+        other: &Self,
+        labels: impl FnOnce(&BTreeMap<String, String>, &BTreeMap<String, String>) -> bool,
+    ) -> bool {
+        let Self {
+            key,
+            engine,
+            incarnation: _,
+            role,
+            wire_modes,
+            engine_kind,
+            models: _,
+            dp_rank,
+            dp_size,
+            labels: own,
+            zone,
+            pairing,
+            encode,
+            vision,
+            max_running,
+            kv_block_size,
+            bootstrap_port,
+            priority,
+            reachable_from,
+            signals,
+            health,
+            overload,
+            drain_settle_secs,
+            demand_facts,
+            http_version,
+            wire_number,
+        } = self;
+        *key == other.key
+            && *engine == other.engine
+            && *role == other.role
+            && *wire_modes == other.wire_modes
+            && *engine_kind == other.engine_kind
+            && *dp_rank == other.dp_rank
+            && *dp_size == other.dp_size
+            && *zone == other.zone
+            && *pairing == other.pairing
+            && *encode == other.encode
+            && *vision == other.vision
+            && *max_running == other.max_running
+            && *kv_block_size == other.kv_block_size
+            && *bootstrap_port == other.bootstrap_port
+            && *priority == other.priority
+            && *reachable_from == other.reachable_from
+            && *signals == other.signals
+            && *health == other.health
+            && *overload == other.overload
+            && *drain_settle_secs == other.drain_settle_secs
+            && *demand_facts == other.demand_facts
+            && *http_version == other.http_version
+            && *wire_number == other.wire_number
+            && labels(own, &other.labels)
     }
 }
 

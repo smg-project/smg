@@ -115,8 +115,8 @@ async fn metrics(AxumState(admin): AxumState<Admin>) -> Response {
         },
     );
     // The store's engine writes the series it keeps itself behind the
-    // page's other text: the families of a spec's admissions, which no
-    // recorder of the controller holds.
+    // page's other text: the families of a spec's admissions and the count
+    // of hosts, which no recorder of the controller holds.
     let store = &admin.store;
     store.deciding(|world| world.applied().render_series(&mut page));
     (

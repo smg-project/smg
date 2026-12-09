@@ -11,7 +11,6 @@ use tracing::{error, warn};
 
 use crate::routers::{
     common::snapshot::RoutingPool,
-    error,
     grpc::{
         common::stages::PipelineStage,
         context::{PreparationOutput, RequestContext},
@@ -66,13 +65,6 @@ impl MessagePreparationStage {
         // Step 0: Resolve tokenizer from registry (cached for reuse in response processing)
         let tokenizer = utils::resolve_tokenizer(ctx, "MessagePreparationStage::prepare_messages")
             .map_err(|e| *e)?;
-        // Which parser reads this message: the request's X-SMG-Parser header
-        // when it carries one, else the gateway's --parser flag (see
-        // `regular::symphony`). Decided once here; the constraint below and
-        // request building read the same choice.
-        let parser = symphony::choice(ctx.components.parser, ctx.input.headers.as_ref())
-            .map_err(|why| error::bad_request("invalid_parser_header", why))?;
-        ctx.state.parser = Some(parser);
 
         // Step 1: The response spec, built here because its chat tools (the
         // custom tools, converted once) are what the template renders,
@@ -120,18 +112,10 @@ impl MessagePreparationStage {
                 // The askers of the chat preparation, by the same rule: the
                 // table that reads the model, asked once at most and only
                 // where the turns or the tools need it.
-                &|| {
-                    reading::call_turns(
-                        &ctx.components,
-                        ctx.state.parser,
-                        &ctx.input.model_id,
-                        &request.model,
-                    )
-                },
+                &|| reading::call_turns(&ctx.components, &ctx.input.model_id, &request.model),
                 &|| {
                     reading::needs_tool_descriptions(
                         &ctx.components,
-                        ctx.state.parser,
                         &ctx.input.model_id,
                         &request.model,
                     )

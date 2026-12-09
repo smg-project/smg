@@ -1122,6 +1122,13 @@ impl Scorer for ConsistentHash {
         self.bounded.is_none()
     }
 
+    /// Yes under a bounded-load rule: an owner is held against the mean of
+    /// the requests in flight of the rows handed. The plain ring reads each
+    /// row by its place alone.
+    fn orders_by_its_rows(&self) -> bool {
+        self.bounded.is_some()
+    }
+
     /// The walk a whole pass ranks, with no pool read: from the request's
     /// routing key over the ring's members, each member's row found by its
     /// id among the rows, the filters asked about the rows met and no

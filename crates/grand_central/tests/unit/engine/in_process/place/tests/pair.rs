@@ -294,8 +294,8 @@ fn a_pairs_first_decision_is_kept_and_found_by_its_request() {
 }
 
 /// A kept decision is kept under the binding its request matches at its own
-/// phase. A binding of the single phase alone stands ahead of the pair's,
-/// for the same model. A pair's first decision, made at its prefill, is
+/// phase. A pair's binding stands ahead of a single binding for the same
+/// model. Its first decision, made at prefill, is
 /// kept under the pair's binding and names the pair's plan.
 #[test]
 fn a_kept_pair_is_kept_under_the_binding_its_prefill_matches() {
@@ -304,9 +304,7 @@ fn a_kept_pair_is_kept_under_the_binding_its_prefill_matches() {
     document.explain.sample = 1;
     let single = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.profiles.extend(single.profiles);
-    let mut ahead = single.bindings[0].clone();
-    ahead.matcher.phase = vec![Phase::Single];
-    document.bindings.insert(0, ahead);
+    document.bindings.extend(single.bindings);
     let engine = hosted(engine_of(&document));
     let lists = Lists::of(2, 2);
     let classes = lists.every();
@@ -316,7 +314,7 @@ fn a_kept_pair_is_kept_under_the_binding_its_prefill_matches() {
     };
     let _ = engine.place(&request).expect("a placement");
     let record = engine.explained(b"pair-1").expect("the decision is kept");
-    assert_eq!(record.binding, Some(1), "the pair's binding");
+    assert_eq!(record.binding, Some(0), "the pair's binding");
     let names = record.names(engine.standing_spec().engine());
     assert_eq!(names.expect("its names").plan, "pd-pair");
 }

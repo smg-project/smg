@@ -36,7 +36,7 @@ use crate::{
     },
     plugins::shared::{
         config::{EventSet, Exposure, Failure, FrameBudget},
-        intern, BoundPlugin, Budget, Counters, Fallback, HalfOpen, Loaded, Stage,
+        intern, BoundPlugin, Budget, Counters, Fallback, HalfOpen, Loaded, Shown, Stage,
     },
     service::proto,
     stages::registry::StageKind,
@@ -484,6 +484,28 @@ impl Plugin {
     /// set would forward the lifecycle.
     pub fn bind(self: &Arc<Self>) -> Arc<PluginBinding> {
         self.binder().bind()
+    }
+
+    /// What the plugin shows an operator ([`Shown`]), by atomic reads and
+    /// a walk of its lanes that takes no lock. It was handed no bytes, so
+    /// it shows no digest. Its instances are its lanes: one stream for the
+    /// thread that loaded it and one for each thread that decides, open
+    /// or not. No call of it traps. Its budget hits are the two its
+    /// breaker counts: a decision whose budget was gone on arrival, and a
+    /// frame missed under the plugin's own bound. A budget the decision's
+    /// other stages spent is no hit ([`Stats::budget_spent`]). A Busy
+    /// frame is no hit either: it counts among the declines, by the
+    /// stages it declines.
+    pub(crate) fn shown(&self) -> Shown {
+        let stats = self.stats();
+        Shown {
+            digest: None,
+            instances: u32::try_from(self.lanes.iter().count()).unwrap_or(u32::MAX),
+            traps: 0,
+            budget_hits: stats.budget_gone.saturating_add(stats.own_misses),
+            declines: stats.declined,
+            breaker_open: self.inner.unit.is_open(self.inner.now()),
+        }
     }
 }
 

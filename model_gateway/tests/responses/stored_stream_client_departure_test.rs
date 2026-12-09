@@ -94,7 +94,7 @@ async fn app_with(
     config.health_check.disable_health_check = true;
     let tokenizers = match scripted {
         Some(text) => {
-            config.tool_call_parser = Some("qwen".into());
+            config.tool_call_parser = Some("qwen3".into());
             let tokenizers = Arc::new(TokenizerRegistry::new());
             let tokenizer: Arc<dyn Tokenizer> = Arc::new(
                 ScriptedTokenizer::new(text).with_final_answer(1, "Final answer after tools"),

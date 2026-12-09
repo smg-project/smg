@@ -28,7 +28,7 @@ use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 use serde::{de::DeserializeOwned, Deserialize};
 use smg_grand_central::{
-    document::{AppliedSpec, BindingSpec, OverloadSpec, PolicySpec},
+    document::{AppliedSpec, BindingSpec, OverloadSpec, PolicySpec, ProfileNames},
     engine::{
         Constraints, Decides, Decision, DemandFacts, Demands, FixedFacts, InProcess, LendsLists,
         LentList, ListCell, PlaceRequest, Request, RequestFacts, RequestMaker, ShedReason,
@@ -262,7 +262,7 @@ impl Bed {
         document.generation = 1;
         let profile = document.profiles.keys().next().cloned();
         let mut binding = BindingSpec::default();
-        binding.profile = Some(profile.ok_or("the preset's profile")?);
+        binding.profile = Some(ProfileNames::One(profile.ok_or("the preset's profile")?));
         binding.overload = Some({
             let mut overload = OverloadSpec::default();
             overload.shed_when_all_vetoed = shed;

@@ -76,14 +76,21 @@
 
 #[cfg(feature = "in-process")]
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+#[cfg(feature = "follower")]
+use std::sync::Arc;
 use std::{
     fmt,
     ops::Deref,
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "follower")]
+use crate::engine::decision::LimitAmount;
 #[cfg(feature = "in-process")]
-use crate::engine::view::Session;
+use crate::{
+    engine::view::Session,
+    tracking::placement::{KeyRead, KeyReads, Told},
+};
 use crate::{
     engine::{
         decision::{Decision, Target},
@@ -102,7 +109,7 @@ use crate::{
 use crate::{
     engine::{
         demands::Demands,
-        framework::{EncodeItems, EncodePlaced},
+        framework::{admission::put_out::Mark, EncodeItems, EncodePlaced},
         view::Phase,
         GivenUp,
     },
@@ -144,10 +151,18 @@ enum Arm<D> {
     Link(Box<Linked<D>>),
 }
 
-/// A handle's link, and what a decode call over it keeps.
+/// A handle's link, what its answer stated beside the decision, and what
+/// a decode call over it keeps.
 #[cfg(feature = "follower")]
 struct Linked<D> {
     link: Link,
+    /// The amount that a rate limit under `count-only` had no room for at
+    /// the controller that decided the request, by the number that the
+    /// link's answer stated for it (`Decision.would_refuse`). It is kept
+    /// as told, and read where the handle's holder asks
+    /// ([`DecisionGuard::would_refuse`]): an answer that states none pays
+    /// no reading of it. Zero where the answer stated none.
+    would_refuse: i32,
     /// The engine of the host that placed the request by the link's answer
     /// ([`DecisionGuard::hosted_by`]): it makes the request of the placing
     /// call's decode call. None for a handle its host asked by itself,
@@ -241,12 +256,17 @@ pub struct DecisionGuard<D: Deref<Target: DecisionEngine>> {
     /// chosen. A decode that owes a dispatch or an end was then picked by
     /// a decode call, and was issued with its prefill otherwise.
     later: bool,
-    /// Whether the document the decision was made under takes an end, for a
-    /// stage, a rate limit of tokens or a load limit's count of sends, as
-    /// the call that placed the request stated it
-    /// ([`Self::set_takes_end`]). `false` where no call stated it.
+    /// What the call that placed the request stated of its placement
+    /// where it made this guard, in one byte ([`Told`]). One word is
+    /// whether the document the decision was made under takes an end, for
+    /// a stage, a rate limit of tokens or a load limit's count of sends
+    /// ([`Self::set_told`]). The rest is what the decision's placement
+    /// states of its request's routing key: a single request's source
+    /// ([`Self::tell_key_from`]), or both sides' words as a call that
+    /// judged them stated them ([`Self::set_key_read`]). Nothing where no
+    /// call stated it.
     #[cfg(feature = "in-process")]
-    takes_end: bool,
+    told: Told,
     /// The three sizes the decode side's words state: the lease's own, and
     /// a decode call's from the call that picks the side. Nothing reads a
     /// single's.
@@ -370,7 +390,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             index: 0,
             later,
             #[cfg(feature = "in-process")]
-            takes_end: false,
+            told: Told::default(),
             stated,
             target,
             owed,
@@ -692,24 +712,50 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         self.later && !self.owes()
     }
 
-    /// States whether the document the decision was made under takes an
-    /// end: a stage of it does, a rate limit of tokens, or a count of sends
-    /// under a load limit. The call that places a request states it of the
-    /// document it decided under, and the split of the placement reads it
-    /// ([`Self::takes_end`]).
+    /// States what the call that places a request states of its placement
+    /// in one byte ([`Told`]). One word is whether the document the
+    /// decision was made under takes an end: a stage of it does, a rate
+    /// limit of tokens, or a count of sends under a load limit. The call
+    /// states it of the document it decided under, and the split of the
+    /// placement reads it ([`Self::takes_end`]). The rest is what a
+    /// request of one side states of its routing key, which the placement
+    /// reads ([`Self::was_told`]).
     #[cfg(feature = "in-process")]
-    pub(crate) fn set_takes_end(&mut self, takes: bool) {
-        self.takes_end = takes;
+    #[inline]
+    pub(crate) fn set_told(&mut self, told: Told) {
+        self.told = told;
+    }
+
+    /// Joins the kind of source a single request's routing key came
+    /// `from` to what the handle was told ([`Self::set_told`]): the call
+    /// that places the request states it where its walk makes the
+    /// placement, and reads nothing of the decision for it. The placement
+    /// reads the kind with the decision's verdict where it is asked its
+    /// word on the key ([`Told::key_read`]).
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn tell_key_from(&mut self, from: KeyRead) {
+        self.told = self.told.keyed(from);
+    }
+
+    /// What the call that placed the request stated of its placement
+    /// ([`Self::set_told`], [`Self::tell_key_from`]): nothing where no
+    /// call stated it.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn was_told(&self) -> Told {
+        self.told
     }
 
     /// Whether the document the decision was made under takes an end
-    /// ([`Self::set_takes_end`]). A document put in force since the
+    /// ([`Self::set_told`]). A document put in force since the
     /// decision changes nothing here: a word of the handle's lease goes to
     /// the stages that stood at its issue.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub(crate) fn takes_end(&self) -> bool {
-        self.takes_end
+        self.told.takes_end()
     }
 
     /// Keeps the count the call that placed a pair took for its request's
@@ -737,6 +783,31 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             Owed::Later { held_blocks, .. } => held_blocks,
             _ => 0,
         }
+    }
+
+    /// States what the decision's placement states of its request's
+    /// routing key, a side. The call that places a pair or an encode
+    /// request judges its sides and states them where its walk makes the
+    /// placement, and the placement reads them
+    /// ([`Self::stated_key_read`]). The words stand in the byte the handle
+    /// was told ([`Self::set_told`]), beside its word on an end.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn set_key_read(&mut self, read: KeyReads) {
+        self.told = self.told.stating(read);
+    }
+
+    /// The words a call stated of the request's routing key, a side
+    /// ([`Self::set_key_read`]): nothing where no call stated them, as for
+    /// a single request, which states its key's source alone
+    /// ([`Self::tell_key_from`]). The placement's own read answers for
+    /// every request
+    /// ([`Placement::key_read`](super::Placement::key_read)).
+    #[cfg(feature = "in-process")]
+    #[inline]
+    #[must_use]
+    pub(crate) fn stated_key_read(&self) -> KeyReads {
+        self.told.stated()
     }
 
     /// The engine of this process the handle decides by. `None` for a
@@ -1353,10 +1424,15 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// gap it names over the lists whole.
     ///
     /// Where the decode's side alone reads the number, a request with an
-    /// item, or one whose decode is held to images, is shed so too, for the
-    /// decode's side: an encode request's decision counts no number. This
-    /// process's one call answers each the same way where its host states
-    /// no rule of its route
+    /// item, or one whose decode is held to images, goes to the decode at
+    /// its number, behind the prefill its profile picks: its decision
+    /// counts the number among the decodes its encode pass admits. A
+    /// number that reaches none of them sheds the request so too, for the
+    /// decode's side. Under a binding that lists labels it goes on
+    /// counting those decodes, whatever their labels, and takes the one it
+    /// reaches only where that decode carries them. This process's one
+    /// call answers each the same way where its host states no rule of its
+    /// route
     /// ([`InProcess::place`](crate::engine::InProcess::place)). A
     /// controller older than this read places the request by the rest of
     /// its document, and its session tells no difference: both speak one
@@ -1603,6 +1679,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             Ok((decided, later)) => Ok(Self::hold(
                 Arm::Link(Box::new(Linked {
                     link: link.clone(),
+                    would_refuse: told.would_refuse,
                     host: None,
                     out: false,
                 })),
@@ -1619,6 +1696,21 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         }
     }
 
+    /// The amount that a rate limit under `count-only` had no room for at
+    /// the controller that decided the request, as the answer over the
+    /// handle's link stated it beside its decision
+    /// (`Decision.would_refuse`): the limit refused nothing, and the
+    /// request went on. None where the answer stated none or an amount
+    /// that this build does not know, and for a handle of the host's own
+    /// engine: that engine writes the word in the cell its request lends
+    /// ([`PlaceRequest::would_refuse_kept`](crate::engine::PlaceRequest::would_refuse_kept)).
+    pub(crate) fn would_refuse(&self) -> Option<LimitAmount> {
+        match &self.arm {
+            Arm::Link(linked) => wire::limit_amount(linked.would_refuse),
+            Arm::Engine { .. } => None,
+        }
+    }
+
     /// States the engine of the host that placed the request by this
     /// handle's answer: a decode call's request is made by it
     /// ([`Self::decode_call`]).
@@ -1626,6 +1718,20 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         if let Arm::Link(linked) = &mut self.arm {
             linked.host = Some(host);
         }
+    }
+
+    /// The wait of the request that this handle's answer placed, for a
+    /// host that takes it: the mark that its controller's `Preempt` takes
+    /// where the frame names the handle's lease
+    /// ([`Link::waits_put_out`]). `None` for a handle of the host's own
+    /// engine, for an answer that carries no lease, and where the link
+    /// hands no wait.
+    pub(crate) fn waits_put_out(&self) -> Option<Arc<Mark>> {
+        let Arm::Link(linked) = &self.arm else {
+            return None;
+        };
+        let leased = self.lease()?;
+        linked.link.waits_put_out(leased.lease.id.0)
     }
 
     /// Whether a decode call over the handle's link took the decode side

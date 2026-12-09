@@ -6,6 +6,20 @@ Section 3 of [the design](design.md), on a page of its own: section 3 and its pa
 
 Section 14 names the parts of it that are on main in part, each with what is missing.
 
+**The target design changes this shape, and it is not built yet.**
+[The target design of the policy spec](design-target-spec.md) is section 17 of the design, and [its table](design-target-spec.md#what-changes-against-main) lists each difference to main.
+It turns four things that this section states as main has them:
+
+- The blocks `overload`, `routing_key` and `sessions` leave the binding.
+
+- The filters `not-overloaded` and `has-room`: one filter, `has-capacity`, takes their place.
+
+- The two documents of section 3.2, which name those filters.
+
+- The document that the routing settings build, in section 3.3: it writes the same fields.
+
+Every record, document and table below is main's.
+
 A policy document says how workers are chosen.
 It has a generation number.
 A new document replaces the old one whole, under a number above the old one's.
@@ -23,6 +37,8 @@ pub struct PolicySpec {
     pub signals: BTreeMap<String, SignalSpec>,   // named values of a worker's report that stages read
     pub plugins: BTreeMap<String, NamedPlugin>,  // the loaded plugins the profiles name: section 12
     pub profiles: BTreeMap<String, ProfileSpec>, // the profiles (required, as `apiVersion` is)
+    pub admissions: BTreeMap<String, Admission>, // the admissions a binding can name
+    pub tenants: BTreeMap<String, TenantSpec>,   // the tenant ids a binding or canary can name
     pub plans: PlansSpec,                        // rules of the prefill-decode plan
     pub bindings: Vec<BindingSpec>,              // in order; the first match wins; an empty
                                                  // list binds a lone profile under the `single`
@@ -42,39 +58,35 @@ pub struct ProfileSpec {
 
 pub struct BindingSpec {
     pub matcher: Match,                      // which requests the binding takes (written `match`)
-    pub profile: Option<String>,             // the profile of a single decision
+    pub profile: Option<ProfileNames>,       // one name under `single`, a map by side otherwise
     pub plan: Option<PlanName>,              // `single` (default), `pd-pair` or `epd`
-    pub profiles: BTreeMap<String, String>,  // a profile for each side of a pair
+    pub labels: Vec<String>,                 // the labels of the view each worker must carry
     pub overload: Option<OverloadSpec>,      // the overload switch (`enabled`) and shed word (`shed_when_all_vetoed`) of these workers
     pub routing_key: Option<RoutingKeySpec>, // where a request's routing key is read from
     pub sessions: Option<SessionsSpec>,      // sticky sessions
     pub shadow: Option<ShadowSpec>,          // a second profile run for comparison only
     pub canary: Option<CanarySpec>,          // a second profile that decides a share of the requests
     pub profile_override: Override,          // whether a request may name its profile (`override`)
+    pub admission: Option<String>,           // the name of an entry in `admissions`
     // what of an admission and of a canary is built: section 14
 }
 
 pub struct Match {
-    pub model: String,     // an exact id, `prefix*`, `*suffix` or `*`
-    pub phase: Vec<Phase>, // single, prefill, decode, encode; empty covers every phase
+    pub model: String, // an exact id, `prefix*`, `*suffix` or `*`
     // The five fields that read a fact of the request (section 14):
     pub prompt_tokens: Option<Bounds<u32>>, // the prompt's size, a closed range
     // its estimated uncached tokens, a closed range, where the host's engine takes the estimate
     pub uncached_tokens: Option<Bounds<u32>>,
-    pub tenant: Option<String>,             // the request's tenant, under a host that states it
+    pub tenant: Option<String>,             // an id listed in `tenants`
     pub priority: Option<Bounds<i32>>,      // its priority band, a closed range, under such a host
     pub header: Option<HeaderMatch>,        // a header of the view: present, or one value of it
-    // No fact of a request: the labels of the view a worker must carry to take the binding's
-    // requests, under a host whose catalog says that it holds them (below)
-    pub labels: Vec<String>,
 }
 ```
 
-A binding matches a request by its model and its phase.
+A single request passes over a binding of `pd-pair` or `epd`.
 The first match in document order wins.
-A binding may list labels of the view in its match (`match.labels`).
-They choose no request: the binding takes the requests its other fields take.
-The engine over worker lists holds each one to the workers whose rows carry every label, as places of the request (`Constraints::places`), behind the one call the function that decides a made single request makes and ahead of every way that decision runs (`engine/in_process/binding_labels.rs`).
+A binding may list labels of the view under its own `labels` key.
+The engine over worker lists holds each request to the workers whose rows carry every label, as places of the request (`Constraints::places`), behind the one call the function that decides a made single request makes and ahead of every way that decision runs (`engine/in_process/binding_labels.rs`).
 Such a request is made, but for one place.
 A binding that asks nothing but its labels is decided by one pick where the call that places a request states it (`InProcess::place`), under four of the crate's own pickers.
 Under round robin the pick is the next turn of the list's cut (its workers that carry the labels), a rotation that a whole decision held to those workers turns too while it keeps them all.
@@ -96,6 +108,7 @@ A request with no item reads no encoder.
 A draw asks about any worker of its list, so the pair of a labelled binding is asked by no draw (`Engine::hold_to_labels`).
 A labelled pair whose decode's side alone reads a number counts it among the decodes its host lent, whatever their labels, and takes the decode it reaches only where that decode carries them (`Constraints::counted`).
 A number that reaches another sheds the pair under `target-worker`, for the decodes.
+A labelled encode request whose decode's side alone reads a number counts it so too, among the lent decodes that its encode pass admits (`Scratch::counted_places`).
 The validator takes the field under every plan, over a catalog that says its host holds labels (`StageRegistry::holding_labels`): the stock controller's and the SMG gateway's.
 A binding that says `override: allowed` lets a request name the profile that decides it.
 The validator takes that field in the build of a host that says it hands names (`StageRegistry::naming_profiles`), and refuses it in any other.
@@ -166,12 +179,19 @@ A frame that states no tenant is of none, and one that states no band is in band
 The engine of a document that states such a field keeps a table with no place in it.
 Each lookup misses that table, as the lookup of a model no binding names does, and the miss reads the bindings in document order with the request's facts.
 A lookup that finds its binding under any other document runs none of that, so such a document pays nothing for the fields.
+A host's list of one model's workers keeps the bindings its model's requests can take, where each asks a prompt's size, a band or nothing.
+It keeps none where one of them asks a band under a document that states a tenant's highest band, which cuts the band a match reads.
+A plain request of that model that is placed ahead of its maker is then asked by the kept bindings alone, so the document's other bindings cost it nothing.
 A host also asks some things of a model alone.
 They are answered where one binding takes the model's every request.
 Where the model's first binding states such a field, `needs_for` answers the union over the bindings its requests can take, and `place_for` says that no pick alone decides the place.
 A question about who holds a prompt (`affinity_rows_cap`, `warm_up_rule_for`) answers there for the first profile among those bindings that reads holders.
 The validator leaves a model's requests one such profile, or several that are named the same rows.
 Over the catalog of a host that asks by the placing calls it takes two that read rows of their own too: that host keeps a table of holders for each, and these questions answer for the first.
+
+Under a `single` binding whose canary profile alone reads who holds a prompt, the same questions answer for the canary's profile.
+The binding's own profile reads no holder there, so the list's one table is the canary's.
+`Engine::decide` asks no canary, so a host that decides by it names no rows there, and the lookup `overlap::decide` names no holder.
 
 A binding of the `pd-pair` plan or of the `epd` plan may state the prompt's size or a header, in a host's own process and through a served controller.
 A pair's first decision finds its binding by the request's facts, as a single request's does.
@@ -204,8 +224,9 @@ Where none of them takes that request, the first decides: the prefill has run.
 A served controller finds a pair's binding by the request as well, and an encode request's: each frame states the request's facts.
 It keeps a pair's record and its decode call's each under the binding its own frame's facts resolve to.
 
-A `pd-pair` binding's `canary` stands beside a fact of the request that its `match` states.
+A `pd-pair` binding's `canary` stands beside a fact of the request that its `match` states, and so does an `epd` binding's.
 Each binding's canary takes its own pairs at their first decision.
+An encode request's pass asks the canary of the binding its request takes, for its pair and for the profile that places its items.
 A later decode follows what its pair says.
 A pair a canary took reads the canary of the binding its own request finds, and that binding's own decode profile where it names none.
 The canaries of two such bindings may name a decode profile each: a later decode of such a pair runs the canary's profile of the binding its own call's request finds.
@@ -224,11 +245,10 @@ A side's shadow that reads who holds a prompt is refused there, and so is one th
 
 Every host refuses a side that reads who holds a prompt beside such a field, on a binding of either plan.
 A routing key stands there on a binding of either plan, under a host that keys a request by the request's own binding: each of a pair's two decisions reads the key off the sources of the binding its own request takes, and an encode request's pass reads it so too, for its pair's sides alone: an item's own key picks its encoder.
-An `epd` binding's `canary` is refused there too: no encode request's pair is decided under one beside such a field yet.
 A side whose profile reads the hash ring is refused there on a binding that names a canary, the binding's own side and its canary's: no case of this build holds a ring side on such a binding.
 On a binding that names no canary such a side is taken, beside another binding's canary too: what answers the ring's question for such a model names the model's first such profile on a side too, a pair's decode side among them, or, where the model's bindings read the ring by two rules, such a profile of the request's own binding.
 A pair that other canary took walks the ring where its decode is decided again under such a binding.
-`override: allowed` is taken there on a binding of either plan, beside a pair's canary too: the profile a request names decides both sides of its pair.
+`override: allowed` is taken there on a binding of either plan, beside a canary too: the profile a request names decides both sides of its pair.
 
 A binding of either plan matches by a tenant or a band under a host that states that fact, as a binding of one profile does.
 A sessions rule stands on a binding of either plan: each of a pair's decisions reads the rule of the binding its request takes, and so does an encode request's pass.
@@ -273,7 +293,7 @@ profiles:
 bindings:
   - match: { model: "*" }
     plan: pd-pair
-    profiles: { prefill: prefill, decode: decode }
+    profile: { prefill: prefill, decode: decode }
 ```
 
 ### 3.3 From routing flags to a document
@@ -356,8 +376,10 @@ A prefix ring names no block size, and the view's default is 16 tokens.
 A ring of fewer tokens has no key in that size, so the controller's check refuses its stage, while the gateway's own policy keys a prompt by that many tokens.
 Where no policy of the document names a size, the settings name one for such a ring: the largest size that every ring's depth and every cache boundary ends on a whole block of.
 One flag gives every ring its depth, so `--prefix-token-count 8` says `view.block_size: 8`, and a request carries one block.
-A controller keeps its own prefix ring and reads a key in the request's blocks, hashed by the size its model's workers state.
-A size above the ring's depth leaves no key, and the next stage places it.
+A controller keeps its own prefix ring, and places on it a frame that does not state where its prompt's heads stand on its gateway's ring (section 8.1).
+That ring reads a key in the request's blocks, hashed by the size its model's workers state.
+There a size above the ring's depth leaves no key, and the next stage places it.
+A frame that states those places is placed on the controller's lay of its gateway's ring, which reads no block.
 The settings name the size only where each of those depths holds no more blocks of it than a request carries (`view.max_block_hashes`, 256 at every size).
 Past that they write the document they wrote, and the check refuses it as it did.
 A size a policy names is never turned: beside `cache_aware` a ring under one block stands as it stood, and the size's own flag at the ring's depth (`--block-size 8`) binds both.
@@ -372,7 +394,8 @@ So they write a prefix ring beside any block size, and both families are bound.
 A gateway says the word at the one place that makes its catalog.
 Every document it checks is checked over that catalog: its start's, a worker label's and the launcher's print, the document that `--print-policy-spec` writes out.
 It lends the ring on every road to the engine: a single request, a pair, three sides, a later attempt and a decode asked again.
-A library host that says no word is answered as it was, and so is a controller, which keeps its own prefix ring.
+A library host that says no word is answered as it was, and so is a controller.
+Its own prefix ring still places a frame that states no place of its prompt's heads.
 
 The print is therefore a gateway's own document.
 A controller's check refuses a ring of it whose depth holds no whole block of the size: 256 tokens under `--block-size 512`.
@@ -654,10 +677,9 @@ The table can also carry the program's own judge of a document (`StageRegistry::
 The check asks the judge first, at every door that validates over the table, and answers a refusal of the judge's as its own.
 A judge builds no stage.
 
-A table can say two things more of its program, and the check asks each behind the judge and ahead of the document's content.
-One is what a caller of the program's requests can be (`StageRegistry::resolving_callers`): the check refuses a binding's tenant, a canary's tenant or a priority band that no request of the program has, in the program's own reason.
-The other is that the program asks a single request at the `single` phase alone (`StageRegistry::asking_singles_at_the_single_phase`): the check refuses a shadow by one profile on a binding whose phase list leaves `single` out.
-A table that says neither is asked nothing.
+A table can say what a caller of the program's requests can be (`StageRegistry::resolving_callers`).
+The validator asks it after the judge and before checking the document's content.
+It refuses a binding's tenant, a canary's tenant or a priority band that no request of the program has, in the program's own words.
 
 **[built]** One default method is shown, `balances_load_against_affinity`: a scorer of a program's own that weighs load against affinity must answer it, because a pair's lift rests on it: the decision of its prefill with the overload filter lifted.
 A scorer that answers yes places a request by who holds the prompt's beginning, and a gate of its own bounds where it sends the request by the workers' load: `prefix-affinity` moves a request off that worker once it is loaded well past the others.
