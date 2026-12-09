@@ -46,7 +46,7 @@ pub(super) const KEYED_ROWS: [(Option<&str>, &str, &str); 2] = [
     (None, "x-chat", "x-talk"),
 ];
 
-/// A spec whose two `pd-pair` bindings state a sessions rule each, told
+/// A spec whose two `pd-pair` bindings name a sessions rule each, told
 /// apart by a header of the request. A pair under `x-tier: talk` is keyed
 /// by the header `x-talk`, and every other pair by `x-chat`. Each binding
 /// decodes by the hash ring over its key, and takes its prefills in turn.
@@ -57,11 +57,13 @@ pub(super) fn keyed_by_binding() -> PolicySpec {
             "view":{{"headers":["x-tier","x-talk","x-chat"]}},
             "profiles":{{"turns":{{"pick":"round-robin"}},
                         "ring":{{"score":["consistent-hash"],"pick":"best"}}}},
+            "sessions":{{
+                "talk":{{"sticky_header":"x-talk","inflight_cap":65535,"sides":["decode"]}},
+                "chat":{{"sticky_header":"x-chat","inflight_cap":65535,"sides":["decode"]}}}},
             "bindings":[
                 {{"match":{{"model":"*","header":{{"name":"x-tier","values":["talk"]}}}},
-                  {sides},"sessions":{{"sticky_header":"x-talk","inflight_cap":65535,"sides":["decode"]}}}},
-                {{"match":{{"model":"*"}},
-                  {sides},"sessions":{{"sticky_header":"x-chat","inflight_cap":65535,"sides":["decode"]}}}}]}}"#
+                  {sides},"sessions":"talk"}},
+                {{"match":{{"model":"*"}},{sides},"sessions":"chat"}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
 }

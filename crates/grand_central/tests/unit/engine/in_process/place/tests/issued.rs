@@ -342,7 +342,7 @@ fn an_id_is_issued_behind_every_source_of_the_key() {
 fn an_issued_id_comes_back_under_no_header_that_names_a_worker() {
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
-    let mut document = spec(r#""sessions": { "inflight_cap": 65535, "issue_session_id": true }"#);
+    let mut document = spec(ISSUES_BY_KEY);
     let key = serde_json::from_str(BESIDE_A_TARGET).expect("the routing key parses");
     document.view.routing_key = Some(key);
     let ring = consistent_hashing::profile();

@@ -339,18 +339,19 @@ mod under_controller {
     /// than a busy machine needs.
     const WITHIN: Duration = Duration::from_secs(20);
 
-    /// A spec whose two `single` bindings state a sessions rule each, told
+    /// A spec whose two `single` bindings name a sessions rule each, told
     /// apart by a header of the request. A chat under `x-tier: talk` is
     /// keyed by the header `x-talk`, and every other chat by `x-chat`. Each
     /// binding places by the hash ring over its key.
     const KEYED: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-tier","x-talk","x-chat"]},
         "profiles":{"ring":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}},
+        "sessions":{"talk":{"sticky_header":"x-talk","inflight_cap":65535},
+                    "chat":{"sticky_header":"x-chat","inflight_cap":65535}},
         "bindings":[
             {"match":{"model":"*","header":{"name":"x-tier","values":["talk"]}},
-             "profile":"ring","sessions":{"sticky_header":"x-talk","inflight_cap":65535}},
-            {"match":{"model":"*"},
-             "profile":"ring","sessions":{"sticky_header":"x-chat","inflight_cap":65535}}]}"#;
+             "profile":"ring","sessions":"talk"},
+            {"match":{"model":"*"},"profile":"ring","sessions":"chat"}]}"#;
 
     /// The headers of the chat `n` of a row: the row's value of `x-tier`
     /// where it has one, one value under the header `kept`, the same for

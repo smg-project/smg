@@ -1342,11 +1342,12 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     ];
     for (plan, sides, phases) in plans {
         let keyed = doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk","x-chat"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk","x-chat"]}},"profiles":{{"p":{{"pick":"best"}}}},
+                "sessions":{{"talk":{{"sticky_header":"x-talk"}},"chat":{{"sticky_header":"x-chat"}}}},"bindings":[
                 {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"plan":"{plan}","profile":{sides},
-                 "sessions":{{"sticky_header":"x-talk"}}}},
+                 "sessions":"talk"}},
                 {{"match":{{"model":"code/*"}},"plan":"{plan}","profile":{sides},
-                 "sessions":{{"sticky_header":"x-chat"}}}}]}}"#
+                 "sessions":"chat"}}]}}"#
         ));
         let refused = AppliedSpec::validate(&keyed).err();
         assert_eq!(

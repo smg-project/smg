@@ -747,7 +747,7 @@ async fn a_long_prompts_pair_is_decoded_where_its_key_stands_on_the_ring() {
 
 /// A pair stage over two prefills and two decodes of [`MODEL`], under a
 /// spec whose two `pd-pair` bindings are told apart by the prompt's size
-/// and state a sessions rule each. A prompt of eight token ids or more is
+/// and name a sessions rule each. A prompt of eight token ids or more is
 /// keyed by the header `x-talk`, and every other pair by `x-chat`. Both
 /// bindings decode by the hash ring, from where the pair's key stands, and
 /// take their prefills in turn.
@@ -755,10 +755,10 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     register_pd_workers(&registry, MODEL, 2);
     let stage = round_robin_pd_stage(Arc::clone(&registry));
-    let sides = |header: &str| {
+    let sides = |rule: &str| {
         format!(
             r#""plan":"pd-pair","profile":{{"prefill":"first","decode":"ring"}},
-               "sessions":{{"sticky_header":"{header}","sides":["decode"]}}"#
+               "sessions":"{rule}""#
         )
     };
     let text = format!(
@@ -766,11 +766,13 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
             "view":{{"headers":["x-talk","x-chat"]}},
             "profiles":{{"first":{{"pick":"round-robin"}},
                          "ring":{{"score":["consistent-hash"],"pick":"best"}}}},
+            "sessions":{{"talk":{{"sticky_header":"x-talk","sides":["decode"]}},
+                         "chat":{{"sticky_header":"x-chat","sides":["decode"]}}}},
             "bindings":[
                 {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},{long}}},
                 {{"match":{{"model":"*"}},{short}}}]}}"#,
-        long = sides("x-talk"),
-        short = sides("x-chat"),
+        long = sides("talk"),
+        short = sides("chat"),
     );
     host(&stage, &text);
     (stage, registry)

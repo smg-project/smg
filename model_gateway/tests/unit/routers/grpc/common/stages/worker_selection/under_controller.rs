@@ -1051,11 +1051,11 @@ fn keyed_by_size(plan: &str) -> PolicySpec {
             format!(r#""plan":"{plan}","profile":{{{encode}"prefill":"turns","decode":"ring"}}"#);
         (sides, r#","sides":["decode"]"#)
     };
-    let binding = |size: &str, header: &str| {
-        format!(
-            r#"{{"match":{{"model":"*"{size}}},{sides},
-                "sessions":{{"sticky_header":"{header}","inflight_cap":65535{pinned}}}}}"#
-        )
+    let binding = |size: &str, rule: &str| {
+        format!(r#"{{"match":{{"model":"*"{size}}},{sides},"sessions":"{rule}"}}"#)
+    };
+    let rule = |header: &str| {
+        format!(r#"{{"sticky_header":"{header}","inflight_cap":65535{pinned}}}"#)
     };
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -1063,9 +1063,12 @@ fn keyed_by_size(plan: &str) -> PolicySpec {
             "profiles":{{
                 "turns":{{"filter":["healthy"],"pick":"round-robin"}},
                 "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}}}},
+            "sessions":{{"talk":{talk},"chat":{chat}}},
             "bindings":[{long},{short}]}}"#,
-        long = binding(r#","prompt_tokens":{"min":1024}"#, "x-talk"),
-        short = binding("", "x-chat"),
+        talk = rule("x-talk"),
+        chat = rule("x-chat"),
+        long = binding(r#","prompt_tokens":{"min":1024}"#, "talk"),
+        short = binding("", "chat"),
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
