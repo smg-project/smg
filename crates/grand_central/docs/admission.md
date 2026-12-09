@@ -437,6 +437,38 @@ Each states a sum of named values (`metrics`) and the most for one worker (`limi
   When `limit` names a signal, each worker's own value takes the number's place.
   At zero or less, that worker is left out.
 
+- **The running window as a limit.**
+  `limit: load.max_running` holds each worker to its own running window: the most requests that it runs at once.
+  The window is the one that the worker's fresh load report states.
+  Where no fresh report states one, it is the one that the worker's registration states by a label, `max_num_seqs` or `max_running_requests`.
+  A label has no age, so it binds a worker from its registration on, ahead of its first report.
+  The headroom is kept free of each worker's own window.
+  Such a limit needs no `view.max_report_age_ms` of its own: a stale report closes nothing there.
+  Where the spec writes none, a report never turns stale, and its window stands until the worker's next report.
+
+- **A worker that states no window is counted and not bound.**
+  Its ceiling is infinite, so the limit never finds it overloaded.
+  A role that counts such a worker holds nobody under that limit, whatever its other workers hold.
+  The limit's use ratio reads 0 for that time.
+  Under a metric of the load report, a worker with no fresh report is left out, as under every such limit.
+
+- **A window that a controller is given as a field alone binds late.**
+  A load limit asks the worker for its label, in a gateway and in a controller.
+  A worker that is registered at a controller with `max_running` and no such label states no window until its first fresh report, and again while its report is stale.
+  Write the window as a label to bind the worker from its registration on.
+
+- **A label states one number for the whole worker.**
+  A report states the sum of its ranks' windows, and a label is read as written.
+  So a worker of several ranks is bound alike with no fresh report only where its label states that sum.
+
+- **A label is a number from 1 to 65,535.**
+  A label above 65,535 reads as 65,535.
+  A label of zero, or one that is no number, states no window.
+
+- **A report of some ranks states their sum.**
+  A report that lists some of a worker's ranks alone states the windows and the running requests of those ranks.
+  The worker is held to them until a report lists every rank.
+
 - **Which workers.**
   A load limit counts the workers a decision takes before its overload veto: ready, with no open breaker and no liveness veto.
   Of these it counts the ones with a fresh value of every name it reads.

@@ -235,6 +235,7 @@ The rules:
 
 - **The limit may be the worker's own running window.**
   `limit: load.max_running` reads the most requests that the worker runs at once, as its own report states.
+  With no fresh report, its registration's label states it.
   A worker that states no such number is not bound by that limit.
 
 - **One test: each worker by itself.**

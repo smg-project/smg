@@ -828,7 +828,10 @@ impl LoadLimits {
     /// whose room is the smallest share of its band's ceiling, and a tie
     /// goes to the first listed. A load limit whose sum names no `sent.`
     /// term is never the measure: no part adds to it. Neither is one that
-    /// counts no worker: no part fits there.
+    /// counts no worker: no part fits there. Nor is one whose ceiling is
+    /// infinity, a limit of `load.max_running` while a counted worker
+    /// states no running window: every part fits there, and its room is
+    /// no share of a ceiling.
     ///
     /// The pass of a band that says `best-fit` reads it once a turn, and
     /// sets each ticket's part against it ahead of the ticket's look. A
@@ -863,6 +866,8 @@ impl LoadLimits {
             } else {
                 room
             };
+            // Under an infinite ceiling the share is no number, and no
+            // compare of it holds: such a load limit is left out here.
             if room / ceiling < tightest {
                 tightest = room / ceiling;
                 measure = Measure {

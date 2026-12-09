@@ -28,7 +28,16 @@
 //! named values come with its report, made by the crate's one conversion
 //! of a report ([`Held::read`]). So a value lands at its report's
 //! restate, and ends at the upkeep's pass by its signal's own age
-//! ([`LoadLimitRule::by_signals`]): no event of its own.
+//! ([`LoadLimitRule::by_own`]): no event of its own.
+//!
+//! A load limit's limit can be each worker's running window, the most
+//! requests it runs at once ([`OwnLimit::RunningWindow`]): what its fresh
+//! report states, else what its object states of itself by its
+//! registration ([`running_window`]). A worker that states no window is
+//! counted under a ceiling of infinity. While such a worker stands in the
+//! pool the load limit's ceiling is infinity too
+//! ([`LoadLimitSums::unbound_ceiling`]), so the load limit is never crossed
+//! and every request fits it: no reader of a ceiling tests for that state.
 //!
 //! A request of a band the admission holds is judged against the load
 //! limits ([`LoadLimits::book`], or [`LoadLimits::fits`] under an admission
@@ -545,6 +554,46 @@ pub(crate) fn by_sign(held: f64) -> (f64, f64) {
     }
 }
 
+/// What each worker states of its own limit, where a load limit's `limit`
+/// is no number.
+#[derive(Clone, Debug)]
+pub(crate) enum OwnLimit {
+    /// The value of a signal the document declares, as the worker's report
+    /// states it. A worker with no fresh value is not counted.
+    Signal(SignalColumn),
+    /// The worker's running window, the most requests it runs at once
+    /// (`load.max_running`), by [`running_window`]. A worker that states
+    /// none is counted, and no ceiling binds it.
+    RunningWindow,
+}
+
+/// A worker's running window: what its report states, where the report is
+/// no older than `max_age_micros` at `now_micros` and states one, and else
+/// what the worker object states of itself by its registration
+/// ([`Worker::max_running_requests`]). A report states none by a zero.
+/// `None` where neither states one.
+///
+/// The object's word has no age, so a worker is bound from its
+/// registration on, ahead of its first report, and stays bound while its
+/// report is stale.
+///
+/// Out of line: a load limit whose limit is a number or a signal's never
+/// asks it, and the restate of such a load limit works no word of it.
+#[inline(never)]
+fn running_window(
+    worker: &dyn Worker,
+    report: Option<&(LoadRow, u64)>,
+    now_micros: u64,
+    max_age_micros: u64,
+) -> Option<u32> {
+    let fresh = report.filter(|(_, sampled_at_micros)| {
+        now_micros.saturating_sub(*sampled_at_micros) <= max_age_micros
+    });
+    let reported = fresh.map(|(row, _)| row.max_running);
+    let reported = reported.filter(|&window| window != 0);
+    reported.or_else(|| worker.max_running_requests().map(u32::from))
+}
+
 /// One load limit as its document writes it.
 #[derive(Debug)]
 pub(crate) struct LoadLimitRule {
@@ -594,10 +643,11 @@ pub(crate) struct LoadLimitRule {
     /// them in that order. Such a load limit counts a worker under a fresh
     /// value of each alone.
     pub(crate) signals: Box<[SignalTerm]>,
-    /// The capacity's signal, where the load limit names one. A worker's
-    /// ceiling is then its own value at the percent that the headroom
-    /// leaves ([`Self::rest`]), worked at each read.
-    pub(crate) capacity: Option<SignalColumn>,
+    /// What each worker states of its own limit, where the load limit's
+    /// `limit` names such a value and no number. A worker's ceiling is then
+    /// its own value at the percent that the headroom leaves
+    /// ([`Self::rest`]), worked at each read.
+    pub(crate) capacity: Option<OwnLimit>,
 }
 
 impl LoadLimitRule {
@@ -618,7 +668,11 @@ impl LoadLimitRule {
     /// `now_micros`. `ranks` are the worker's, each a row of the count of
     /// sends: every send to the worker is counted, whichever rank took it.
     /// `cells` are the worker's named values, as its report states them:
-    /// a load limit that names a signal reads them ([`Self::by_signals`]).
+    /// a load limit that names a signal reads them ([`Self::by_own`]).
+    /// `worker` is the handle of the worker's object: a load limit whose
+    /// limit is the running window asks the object where no fresh report
+    /// states one ([`running_window`]), and no other load limit follows
+    /// the handle.
     ///
     /// Each of the two counts, the side's and the admissions' own, is
     /// read where it takes ends as each rank's sends less its ended
@@ -638,7 +692,7 @@ impl LoadLimitRule {
         &self,
         id: WorkerId,
         ranks: (u16, u16),
-        report: Option<&(LoadRow, u64)>,
+        (worker, report): (&Arc<dyn Worker>, Option<&(LoadRow, u64)>),
         cells: &[SignalCell],
         now_micros: u64,
         max_age_micros: u64,
@@ -702,28 +756,38 @@ impl LoadLimitRule {
             }
         }
         if !self.signals.is_empty() || self.capacity.is_some() {
-            return self.by_signals((used, sends), cells, now_micros);
+            let window = || running_window(&**worker, report, now_micros, max_age_micros);
+            return self.by_own((used, sends), cells, now_micros, window);
         }
         Some((used, self.bound, sends))
     }
 
-    /// [`Self::part`] of a load limit that names a signal, among its metrics or
-    /// as its limit: `used` closed by the signals' terms, the worker's bound,
-    /// and the host's own sends in `used`, which no signal moves. `None`
-    /// where a signal the load limit names holds no fresh value
-    /// among `cells`. Fresh is the signal's own maximum age, counted from
-    /// the value's own sample: the view's age reaches a report's fields
-    /// alone, as in `has-room`. Under a signal's capacity the bound is
-    /// worked a worker: the worker's capacity at the percent that the
-    /// headroom leaves. A capacity that reads zero or less states none, so
-    /// that worker is not counted either: `has-room` says of such a row
-    /// that it has no room, and its work is not what the pool's other
+    /// [`Self::part`] of a load limit that reads what each worker states of
+    /// its own: a signal, among its metrics or as its limit, or the running
+    /// window as its limit. `used` is closed by the signals' terms, beside
+    /// the worker's bound and the host's own sends in `used`, which no
+    /// signal moves. `None` where a signal the load limit names holds no
+    /// fresh value among `cells`. Fresh is the signal's own maximum age,
+    /// counted from the value's own sample: the view's age reaches a
+    /// report's fields alone, as in `has-room`. Under a signal's capacity
+    /// the bound is worked a worker: the worker's capacity at the percent
+    /// that the headroom leaves. A capacity that reads zero or less states
+    /// none, so that worker is not counted either: `has-room` says of such
+    /// a row that it has no room, and its work is not what the pool's other
     /// workers wait for.
-    fn by_signals(
+    ///
+    /// Under the running window the bound is the number `window` answers,
+    /// at the percent that the headroom leaves. A worker that states no
+    /// window is counted all the same, under a ceiling of infinity: nothing
+    /// that it holds reaches one, so the limit never finds it overloaded.
+    /// That is not a signal's rule. `window` is asked under that limit
+    /// alone.
+    fn by_own(
         &self,
         (mut used, sends): (f64, f64),
         cells: &[SignalCell],
         now_micros: u64,
+        window: impl FnOnce() -> Option<u32>,
     ) -> Option<(f64, f64, f64)> {
         let facts = RequestFacts {
             now_micros,
@@ -732,18 +796,25 @@ impl LoadLimitRule {
         for (signal, coefficient) in &*self.signals {
             used += signal.among(cells, signal.oldest(&facts))? * coefficient;
         }
-        let Some(signal) = &self.capacity else {
-            return Some((used, self.bound, sends));
+        let capacity = match &self.capacity {
+            None => return Some((used, self.bound, sends)),
+            Some(OwnLimit::Signal(signal)) => signal.among(cells, signal.oldest(&facts))?,
+            Some(OwnLimit::RunningWindow) => {
+                let bound = |window| percent_of(f64::from(window), self.rest);
+                return Some((used, window().map_or(f64::INFINITY, bound), sends));
+            }
         };
-        let capacity = signal.among(cells, signal.oldest(&facts))?;
         (capacity > 0.0).then_some((used, percent_of(capacity, self.rest), sends))
     }
 
     /// Whether the load limit counts a worker by its report alone
     /// ([`Self::part`]): its sum names a field of a load report or a
-    /// signal, or its capacity is a signal's.
+    /// signal, or its capacity is a signal's. The running window is no
+    /// such capacity: with no fresh report the worker's object states it
+    /// ([`running_window`]).
     fn reads_report(&self) -> bool {
-        self.loads || !self.signals.is_empty() || self.capacity.is_some()
+        let by_signal = matches!(self.capacity, Some(OwnLimit::Signal(_)));
+        self.loads || !self.signals.is_empty() || by_signal
     }
 
     /// What `part` adds to the load limit's use.
@@ -754,7 +825,12 @@ impl LoadLimitRule {
 
 /// What a load limit sums over its pool. The restates write the sums and
 /// `workers`, one restate at a time: one lock orders them.
+///
+/// Laid out as written, to a cache line. What a request's judgment reads
+/// fills the first line. `unbound` and `bound`, which the restates alone
+/// keep, stand on the next.
 #[derive(Debug)]
+#[repr(C, align(64))]
 struct LoadLimitSums {
     /// What the counted workers hold, as each one's last restate left it,
     /// what they can hold, and the host's own sends in what they hold
@@ -771,7 +847,19 @@ struct LoadLimitSums {
     /// or under that ceiling's reopen mark. An admission that reserves
     /// nothing has one level, of the whole ceiling.
     crossed: AtomicU32,
+    /// The counted workers that no ceiling binds: each states no running
+    /// window under a load limit that reads one ([`OwnLimit`]). While one
+    /// stands, the ceiling of `words` is infinity, and the load limit holds
+    /// nobody. The restates alone read and write it, as they do `bound`.
+    unbound: AtomicU32,
+    /// The ceilings of the counted workers that one binds, summed, as an
+    /// `f64`'s bits: kept here while `unbound` is not zero, to stand in
+    /// `words` again where the last such worker leaves or states a window.
+    bound: AtomicU64,
 }
+
+// What a request's judgment reads ends where the first line does.
+const _: () = assert!(std::mem::offset_of!(LoadLimitSums, unbound) == 64);
 
 impl LoadLimitSums {
     /// What the counted workers hold and what they can hold, as one
@@ -847,21 +935,70 @@ impl LoadLimitSums {
         let (was, is) = (old.unwrap_or_default(), new.unwrap_or_default());
         let turn = self.turn.load(Relaxed);
         let (stands, next) = (&self.words[turn & 1], &self.words[!turn & 1]);
+        let stood = |at: usize| f64::from_bits(stands[at].load(Relaxed));
         // A load limit that counts nobody holds nothing: no rounding is left.
-        let sum = |at: usize, change: f64| {
-            let sum = f64::from_bits(stands[at].load(Relaxed)) + change;
+        let put = |at: usize, sum: f64| {
             let sum = if workers == 0 { 0.0 } else { sum };
             next[at].store(sum.to_bits(), Release);
         };
-        sum(0, is.0 - was.0);
+        put(0, stood(0) + (is.0 - was.0));
         // A case's step runs here, between the writes of the first two
         // words.
         #[cfg(test)]
         tests::run_the_set_step();
-        sum(1, is.1 - was.1);
-        sum(2, is.2 - was.2);
+        // The ceilings add up while each is a number. A part that no
+        // ceiling binds states infinity, and the sum is made out of line
+        // from its first such part to its last.
+        let ceiling = stood(1) + (is.1 - was.1);
+        let ceiling = if ceiling.is_finite() {
+            ceiling
+        } else {
+            self.unbound_ceiling(stood(1), (was.1, is.1))
+        };
+        put(1, ceiling);
+        put(2, stood(2) + (is.2 - was.2));
         self.turn.store(turn.wrapping_add(1), Release);
         *old = new;
+    }
+
+    /// The ceiling behind a restate that puts a part of the ceiling `is`
+    /// in the place of one of `was`, where the plain sum is no number: one
+    /// of the two is the infinity of a part that no ceiling binds
+    /// ([`LoadLimitRule::by_own`]), or `stood`, the ceiling that stands, is
+    /// one. Infinity while such a part is counted: no use reaches it, so
+    /// the load limit is never crossed and every request fits it. Else the
+    /// sum of the other parts' ceilings, which `bound` kept meanwhile.
+    ///
+    /// Out of line: a load limit whose limit is a number or a signal's
+    /// never comes here.
+    #[cold]
+    #[inline(never)]
+    fn unbound_ceiling(&self, stood: f64, (was, is): (f64, f64)) -> f64 {
+        // What a part adds to the sum of the bound parts' ceilings, and to
+        // the count of the other parts.
+        let of = |ceiling: f64| {
+            if ceiling.is_finite() {
+                (ceiling, 0)
+            } else {
+                (0.0, 1)
+            }
+        };
+        let ((was, left), (is, joined)) = (of(was), of(is));
+        // The words hold that sum until the first unbound part joins.
+        let bound = if stood.is_finite() {
+            stood
+        } else {
+            f64::from_bits(self.bound.load(Relaxed))
+        };
+        let bound = bound + (is - was);
+        let unbound = self.unbound.load(Relaxed) + joined - left;
+        self.unbound.store(unbound, Relaxed);
+        self.bound.store(bound.to_bits(), Relaxed);
+        if unbound == 0 {
+            bound
+        } else {
+            f64::INFINITY
+        }
     }
 }
 
@@ -1109,6 +1246,8 @@ impl LoadLimits {
             turn: AtomicUsize::new(0),
             workers: AtomicU32::new(0),
             crossed: AtomicU32::new(every),
+            unbound: AtomicU32::new(0),
+            bound: AtomicU64::new(0),
         });
         Self {
             latch: AtomicU32::new(every | banded),
@@ -1573,6 +1712,7 @@ impl Held {
     /// a decision would not take ahead of its overload veto is in no sum.
     fn restate(&mut self, (id, first): Key, now_micros: u64, max_age_micros: u64) {
         let ready = object_stated(&*self.worker).0.routable_ignoring_overload();
+        let worker = &self.worker;
         let (ranks, report) = ((first, self.ranks), self.report);
         let cells = self.cells.row(0).unwrap_or_default();
         for member in &mut self.of {
@@ -1591,7 +1731,7 @@ impl Held {
                     rule.part(
                         id,
                         ranks,
-                        report.as_ref(),
+                        (worker, report.as_ref()),
                         cells,
                         now_micros,
                         max_age_micros,
@@ -3361,7 +3501,9 @@ pub struct AdmissionLoadLimitUse<'a> {
     /// crossed. A load limit of the encoders whose pool holds no list with
     /// a worker reads zero of zero, and closes nothing.
     pub used: f64,
-    /// What they can hold: each one's limit less the headroom.
+    /// What they can hold: each one's limit less the headroom. Infinity
+    /// under a limit of `load.max_running` while a counted worker states
+    /// no running window: such a load limit holds nobody.
     pub ceiling: f64,
     /// The workers the load limit counts. Zero says its reports are stale, or
     /// that the encoders' pool holds no list with a worker.

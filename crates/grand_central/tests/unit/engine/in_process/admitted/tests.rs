@@ -16,8 +16,12 @@ use std::{
 
 use serde_json::{json, Value};
 use smg_worker::{
-    identity::{basic::Worker, builder::BasicWorkerBuilder},
+    identity::{
+        basic::{ConnectionMode, Worker},
+        builder::BasicWorkerBuilder,
+    },
     load::state::one_rank_load_reqs_only,
+    model_card::ModelCard,
     test_support::{no_health_check, ready_worker},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus, WorkerType},
 };
@@ -199,6 +203,46 @@ fn a_request_of_a_held_band_is_judged_counted_and_placed_at_once() {
         "every send is in the load limit"
     );
     drop((first, fifth, other, unheld));
+}
+
+/// A load limit whose limit is the running window holds each worker to
+/// the window that its registration states, with no report read: the
+/// spec's word, from its text to the judge. The role's ceiling is the
+/// windows' sum, each at the percent that the headroom leaves.
+#[test]
+fn a_load_limit_of_the_running_window_holds_each_worker_to_its_own() {
+    let load_limits = json!({ "single": [{
+        "limit": "load.max_running",
+        "metrics": [{ "name": "sent.requests" }],
+        "headroom_percent": 50,
+    }] });
+    let engine = hosted(&admitting(stock("round_robin"), 1, load_limits));
+    let windowed = |(at, window): (usize, u16)| -> Arc<dyn Worker> {
+        let worker = <BasicWorkerBuilder>::new(url(at))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new(MODEL))
+            .label("max_running_requests", window.to_string())
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+    // Windows of 2 and 6: a half of each is four in all.
+    let list: Arc<[_]> = [2, 6].into_iter().enumerate().map(windowed).collect();
+    let members = PublishedList::new(Arc::clone(&list));
+    let sent = || {
+        let request = request(-100, 0, WorkerLists::Single(members.lent()));
+        let mut placement = engine.place(&request).expect("a placement");
+        placement.sent(Side::Single);
+        placement
+    };
+    let first: Vec<_> = (0..4).map(|_| sent()).collect();
+    assert_eq!(counted(engine, Some(-100)), (4, 0));
+    assert_eq!(load_limits_of(engine), [(4.0, 4.0, 2)], "1 of 2, 3 of 6");
+    let fifth = sent();
+    assert_eq!(counted(engine, Some(-100)), (4, 1), "at the ceiling");
+    drop((first, fifth));
 }
 
 /// The admission of a pair's caller in these cases: every worker is

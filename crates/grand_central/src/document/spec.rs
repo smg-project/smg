@@ -1661,6 +1661,29 @@ impl LoadLimitMetric {
     }
 }
 
+/// The schema of a load limit's `limit` in a document: what a capacity
+/// takes, or the name of the running window. It holds no value.
+enum CapacityOrWindow {}
+
+impl JsonSchema for CapacityOrWindow {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "CapacityOrWindow".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "anyOf": [
+                generator.subschema_for::<Capacity>(),
+                { "const": AdmissionLoadLimit::RUNNING_WINDOW }
+            ]
+        })
+    }
+}
+
 /// One load limit of an admission: what the workers of one role carry
 /// against what they can carry. A worker's load is each metric times its
 /// multiplier, added up. The load limit's ceiling is the limit less the
@@ -1671,10 +1694,15 @@ impl LoadLimitMetric {
 #[non_exhaustive]
 pub struct AdmissionLoadLimit {
     /// The most for one worker, in the units of `metrics`: a number above
-    /// zero, or a signal the document declares, written `signal.<name>`. A
-    /// load limit that leaves it out is refused.
+    /// zero, a signal the document declares, written `signal.<name>`, or
+    /// `load.max_running`, the worker's own running window: the most
+    /// requests it runs at once, as its load report states it, and as its
+    /// registration's label does where no fresh report stands. A worker
+    /// that states no window is not bound by the limit, and a role that
+    /// counts such a worker holds nobody under it. A load limit that leaves
+    /// the limit out is refused.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Capacity")]
+    #[schemars(with = "CapacityOrWindow")]
     pub limit: Option<Capacity>,
     /// What is measured against the limit: one metric or more, summed as
     /// `has-room` sums its values, whatever the order of the list. No value
@@ -1708,6 +1736,12 @@ impl AdmissionLoadLimit {
     /// request of a held band is sized by the same rule, against the
     /// deepest holding its decision is named.
     pub(crate) const UNCACHED_TOKENS: &'static str = "sent.uncached_tokens";
+
+    /// The one name that a load limit's `limit` takes beside a declared
+    /// signal's: the worker's own running window, the most requests it
+    /// runs at once. It names a field of a load report, and needs no
+    /// declaration.
+    pub(crate) const RUNNING_WINDOW: &'static str = "load.max_running";
 
     const fn default_reopen() -> f64 {
         Self::REOPEN_AT_PERCENT

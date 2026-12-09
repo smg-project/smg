@@ -452,6 +452,8 @@ fn each_field_of_a_load_limit_is_held_at_its_edge() {
         (json!({ "limit": null }), "limit", "unset"),
         (json!({ "limit": 0.0 }), "limit", "0"),
         (json!({ "limit": "queued" }), "limit", "queued"),
+        // The running window is the one field of a report that is a limit.
+        (json!({ "limit": "load.queued" }), "limit", "load.queued"),
         (
             json!({ "limit": "signal.undeclared" }),
             "limit",
@@ -504,6 +506,8 @@ fn each_field_of_a_load_limit_is_held_at_its_edge() {
         counted(1.0, json!({ "load.queued": -1.0 })),
         counted(1.0, json!({ "sent.tokens": 0.001 })),
         json!({ "limit": 0.001 }),
+        json!({ "limit": "load.max_running" }),
+        json!({ "limit": "load.max_running", "headroom_percent": 20 }),
         json!({ "headroom_percent": 0 }),
         json!({ "headroom_percent": 99 }),
         json!({ "reopen_at_percent": 100 }),
@@ -512,6 +516,18 @@ fn each_field_of_a_load_limit_is_held_at_its_edge() {
     for changed in at_the_edge {
         let document = listing(load_limit(changed.clone()));
         assert!(document.validate().is_ok(), "{changed}");
+    }
+    // The refusal of a name that is no limit says which names are.
+    for named in ["load.queued", "sent.requests", "queued"] {
+        let document = listing(load_limit(json!({ "limit": named })));
+        let Err(told) = document.validate() else {
+            panic!("a limit of {named} is refused");
+        };
+        let said = told.to_string();
+        assert!(
+            said.contains("signal.<name>") && said.contains("load.max_running"),
+            "{said}"
+        );
     }
     // The refusal of a percent with a fraction says what a percent is.
     for (changed, said) in [
@@ -634,6 +650,12 @@ fn a_load_limit_that_reads_a_report_needs_its_age_limit() {
         assert_eq!(refused_field(&no_limit), told, "{read}");
         assert!(under(aged.clone(), admissions).validate().is_ok(), "{read}");
     }
+    // The running window as a limit needs no age limit: a stale report
+    // closes nothing there, since a worker's registration states its
+    // window beside its report.
+    let by_window = load_limit(json!({ "limit": "load.max_running" }));
+    let no_age = under(json!({}), json!({ "held": by_window }));
+    assert!(no_age.validate().is_ok());
 }
 
 /// An empty list of limits holds no limit: it reads as the key left out,

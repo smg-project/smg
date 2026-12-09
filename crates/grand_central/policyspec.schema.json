@@ -1674,8 +1674,15 @@
       "type": "object",
       "properties": {
         "limit": {
-          "description": "The most for one worker, in the units of `metrics`: a number above\nzero, or a signal the document declares, written `signal.<name>`. A\nload limit that leaves it out is refused.",
-          "$ref": "#/$defs/Capacity"
+          "description": "The most for one worker, in the units of `metrics`: a number above\nzero, a signal the document declares, written `signal.<name>`, or\n`load.max_running`, the worker's own running window: the most\nrequests it runs at once, as its load report states it, and as its\nregistration's label does where no fresh report stands. A worker\nthat states no window is not bound by the limit, and a role that\ncounts such a worker holds nobody under it. A load limit that leaves\nthe limit out is refused.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Capacity"
+            },
+            {
+              "const": "load.max_running"
+            }
+          ]
         },
         "metrics": {
           "description": "What is measured against the limit: one metric or more, summed as\n`has-room` sums its values, whatever the order of the list. No value\nof a request or of a candidate is read, and no value is named twice.",

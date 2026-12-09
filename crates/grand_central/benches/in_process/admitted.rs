@@ -200,6 +200,16 @@
 //! reads no holder is sized whole, ahead of its decision. A run that times a
 //! ticket keeps its load limit of requests.
 //!
+//! `--window 1`: each load limit of the run's admission takes the running
+//! window as its limit (`limit: load.max_running`) in the place of a
+//! number, and the registration of each worker states a window by its
+//! label ([`WINDOW`]), which no counted run reaches. A request of the
+//! admission's bands is judged by the same words as under a number: the
+//! count beside the same run without the switch is what the limit's form
+//! costs it. A single request's cell under an admission that times no
+//! ticket takes it, with the load limit of requests and under no
+//! `--labels`.
+//!
 //! `--limit admission|tenant|no-tenant`: the cell's admission states one
 //! limit, of requests and of tokens. Each request takes its whole decision
 //! and is charged at it: in the admission's one counter, in its tenant's
@@ -427,6 +437,12 @@ pub(super) fn fits(run: &Run) {
         "--line: a run that times a ticket names no metric: its load limit counts requests, \
          or tokens under --sizes"
     );
+    let windowed = !by_its_file && run.admission.is_some() && run.ticketed == Ticketed::No;
+    assert!(
+        !run.window || (windowed && run.line == Term::Requests && run.labels == 0),
+        "--window: a single request's cell under an admission that times no ticket, with \
+         the load limit of requests and no --labels: each worker states a window"
+    );
     assert!(
         !run.bands || !(run.ticketed == Ticketed::No || run.ticketed.by_many()),
         "--bands: a run that times one caller's ticket"
@@ -467,6 +483,10 @@ pub(super) fn fits(run: &Run) {
         "--reserve: an admission that holds the requests' band"
     );
 }
+
+/// The running window that each worker's registration states under
+/// `--window 1`, as its label writes it: the widest that a label states.
+pub(super) const WINDOW: (&str, &str) = ("max_running_requests", "65535");
 
 /// The metric that each load limit of a run's admission reads of its side's
 /// sends.
@@ -638,6 +658,9 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // and half a token.
         // Any other run's load limit no run reaches, in requests or in tokens.
         let capacity = match run.ticketed {
+            // Each worker's own running window, which its registration
+            // states: no run reaches it either.
+            _ if run.window => r#""load.max_running""#.to_owned(),
             Ticketed::No if run.line != Term::Requests => "1e12".to_owned(),
             Ticketed::No => "1e9".to_owned(),
             Ticketed::Issue | Ticketed::Turn | Ticketed::Stopped | Ticketed::Reach => {
@@ -1134,6 +1157,7 @@ pub(super) fn word(run: &Run) -> String {
     let load_limit = match (run.admission, line(run)) {
         (Some(_), Term::Tokens) => " load limit=tokens",
         (Some(_), Term::Uncached) => " load limit=uncached",
+        (Some(_), Term::Requests) if run.window => " load limit=window",
         (Some(_), Term::Requests) | (None, _) => "",
     };
     let limit = match run.limit {

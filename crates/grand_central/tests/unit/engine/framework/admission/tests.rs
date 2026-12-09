@@ -20,7 +20,7 @@ use smg_worker::{
 
 use super::{
     percent_of, AdmissionCount, AdmissionResult, Admitted, BandEntries, Hold, Judged,
-    LoadLimitRule, LoadLimits, Part, Sums, TicketEnd, DECODES, ENDS, FIRST,
+    LoadLimitRule, LoadLimits, OwnLimit, Part, Sums, TicketEnd, DECODES, ENDS, FIRST,
 };
 use crate::{
     engine::{
@@ -42,6 +42,7 @@ mod measure;
 mod reserved;
 mod shared;
 mod signals;
+mod window;
 
 const MODEL: &str = "model-a";
 const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);

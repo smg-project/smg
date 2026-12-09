@@ -26,8 +26,8 @@ use std::sync::Arc;
 
 use super::{
     admission::{
-        bands_of, keep_one_tally, profile_of, whole_percent, NO_CAPACITY, UNSET, WHOLE_HEADROOM,
-        WHOLE_REOPEN,
+        bands_of, keep_one_tally, limit_of, profile_of, whole_percent, LIMIT_FORMS, UNSET,
+        WHOLE_HEADROOM, WHOLE_REOPEN,
     },
     named_term,
     profile::mean_prefill,
@@ -40,7 +40,9 @@ use crate::{
         MAX_ADMISSION_QUEUES,
     },
     engine::framework::{
-        admission::{percent_of, put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule},
+        admission::{
+            percent_of, put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule, OwnLimit,
+        },
         limits::Limit,
     },
     load::signals::SignalColumn,
@@ -117,7 +119,7 @@ impl HostShare {
 ///
 /// A name of a load limit's metrics that reads neither a field of this build
 /// nor a signal the document declares, and a limit that is neither a finite
-/// number above zero nor such a signal.
+/// number above zero, nor such a signal, nor the running window's name.
 pub(super) fn admitted_of(
     spec: &PolicySpec,
     signals: &[SignalColumn],
@@ -176,12 +178,17 @@ pub(super) fn admitted_of(
             // the other side of a ceiling.
             signal_terms.sort_unstable_by_key(|&(written, ..)| written);
             // The shape's check refused a load limit that leaves its limit
-            // out. Under a signal the limit is one: each worker's value
-            // scales the load limit's bound.
+            // out. Under a value that each worker states of its own, a
+            // signal's or its running window, the limit is one: the
+            // worker's value scales the load limit's bound.
             let limit = load_limit.limit.as_ref();
-            let limit = limit.ok_or_else(|| at.bad("limit", UNSET, NO_CAPACITY))?;
-            let (capacity, by_signal) = super::profile::capacity_of(limit, signals, &at, "limit")?;
-            reads |= !signal_terms.is_empty() || by_signal.is_some();
+            let limit = limit.ok_or_else(|| at.bad("limit", UNSET, LIMIT_FORMS))?;
+            let (capacity, own) = match limit_of(limit, signals, &at)? {
+                Some((capacity, signal)) => (capacity, signal.map(OwnLimit::Signal)),
+                None => (1.0, Some(OwnLimit::RunningWindow)),
+            };
+            let by_signal = matches!(own, Some(OwnLimit::Signal(_)));
+            reads |= !signal_terms.is_empty() || by_signal;
             // A decode worker prefills nothing: a request is sized whole on
             // a load limit of the decodes, and a decode's send counts whole.
             // The load limit's own term reads the side's whole tokens there,
@@ -258,7 +265,7 @@ pub(super) fn admitted_of(
                     .into_iter()
                     .map(|(_, signal, multiplier)| (signal, multiplier))
                     .collect(),
-                capacity: by_signal,
+                capacity: own,
             });
         }
         let places = || named.iter().map(|(place, _)| *place);

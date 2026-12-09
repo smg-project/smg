@@ -544,7 +544,7 @@ admissions:                          # at most 16
         mode: count-only             # count-only | enforce
     load_limits:                     # at most 4 over all roles; what the workers can hold
       single:                        # single | prefill | decode | encode
-        - limit: 4                   # required; an example: the most for one worker, or signal.<name>
+        - limit: 4                   # required; an example: the most for one worker, signal.<name> or load.max_running
           metrics:                   # required; the two metrics are an example
             - name: load.queued
               multiplier: 1          # not 0, and above 0 on a sent. name
@@ -583,7 +583,7 @@ A load limit reads one pool as the filter `has-room` reads one worker:
 
 | Field | What it holds | Default |
 |---|---|---|
-| `limit` | The most for one worker, in the units of `metrics`. A number above zero, or `signal.<name>`. | Required |
+| `limit` | The most for one worker, in the units of `metrics`. A number above zero, `signal.<name>`, or `load.max_running` for the worker's own running window ([The load limits](admission.md#the-load-limits)). | Required |
 | `metrics` | A list of one or more metrics measured against the limit. | Required |
 | `metrics[].name` | A `load.` or `sent.` name, or `signal.<name>`. No `request.` or `candidate.` name, and no name twice in one load limit. | Required |
 | `metrics[].multiplier` | What one unit of the value counts. From -1e15 to 1e15 except 0, and above 0 on a `sent.` metric. | `1` |

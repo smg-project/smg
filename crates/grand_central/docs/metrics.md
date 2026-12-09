@@ -461,6 +461,9 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   Under `count-only` every request is placed, and under `enforce` the bands that no queue takes are counted and not judged.
   A report's figure also counts work that ended since.
 
+- The ratio reads 0 under a limit of `load.max_running` while a worker that the load limit counts states no running window.
+  The load limit holds nobody for that time.
+
 - `smg_policy_admission_load_limit_workers{admission,model,load_limit}` is the workers the load limit counts.
   Zero says its reports are stale, or that the encoders' pool has no list that holds a worker.
 

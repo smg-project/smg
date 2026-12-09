@@ -182,7 +182,7 @@ A load limit and a scheduler come together: a spec that writes one without the o
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `limit` | number, or `signal.<name>` | A number above 0 | Required | The most for one worker, in the units of `metrics`. |
+| `limit` | number, `signal.<name>` or `load.max_running` | A number above 0 | Required | The most for one worker, in the units of `metrics`. `load.max_running` reads each worker's own running window. |
 | `metrics` | list of metrics | At least one | Required | What is measured against the limit. A `sent.` metric leaves out each send whose request ended, where its host tells that end and no `sent_ttl_ms` is set. |
 | `metrics[].name` | string | A `load.` or `sent.` name, or `signal.<name>`. No `request.` or `candidate.` name. No name twice in one load limit | Required | The worker value this metric reads. |
 | `metrics[].multiplier` | number | From -1e15 to 1e15 except 0. Above 0 on a `sent.` metric | `1` | What one unit of the value counts. |

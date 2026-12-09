@@ -45,6 +45,27 @@ fn the_committed_schema_matches_the_spec_types() {
     );
 }
 
+/// A load limit's `limit` takes what a capacity takes, and the name of the
+/// running window beside it. The capacity of `has-room` takes no such
+/// name.
+#[test]
+fn the_committed_schema_admits_the_running_window_as_a_load_limits_limit() {
+    let committed = fs::read_to_string(schema_path()).expect("the committed schema");
+    let schema: Value = serde_json::from_str(&committed).expect("a JSON schema");
+    let defs = &schema["$defs"];
+    let load_limit = &defs["AdmissionLoadLimit"];
+    assert_eq!(
+        load_limit["properties"]["limit"]["anyOf"],
+        serde_json::json!([{ "$ref": "#/$defs/Capacity" }, { "const": "load.max_running" }])
+    );
+    assert_eq!(
+        load_limit["required"],
+        serde_json::json!(["limit", "metrics"])
+    );
+    let capacity = defs["Capacity"].to_string();
+    assert!(!capacity.contains("load.max_running"), "{capacity}");
+}
+
 #[test]
 fn the_committed_schema_admits_least_cost_with_terms_and_a_margin() {
     let committed = fs::read_to_string(schema_path()).expect("the committed schema");

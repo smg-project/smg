@@ -38,7 +38,7 @@ fn reading(
     let held = held.map(|coefficient| (held_column, coefficient));
     LoadLimitRule {
         signals: held.into_iter().collect(),
-        capacity: of_room.map(|_| room_column),
+        capacity: of_room.map(|_| OwnLimit::Signal(room_column)),
         rest: of_room.unwrap_or(100),
         ..load_limit(terms, bound, None)
     }

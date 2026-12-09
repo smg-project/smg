@@ -450,7 +450,7 @@ The roles are `single`, `prefill`, `decode` and, under the `epd` plan, `encode`.
 
 | Field | What it sets | Default |
 |---|---|---|
-| `limit` | The most for one worker, in the units of `metrics`. A number above zero, or `signal.<name>`. | Required |
+| `limit` | The most for one worker, in the units of `metrics`. A number above zero, `signal.<name>`, or `load.max_running` for the worker's own running window ([The load limits](admission.md#the-load-limits)). | Required |
 | `metrics` | A list of one or more metrics measured against the limit. | Required |
 | `metrics[].name` | The name of a `load.` or `sent.` value, or `signal.<name>`. No `request.` or `candidate.` name, and no name twice in one load limit. | Required |
 | `metrics[].multiplier` | What one unit of the value counts. Any nonzero number from -1e15 to 1e15, above zero on a `sent.` metric. | `1` |

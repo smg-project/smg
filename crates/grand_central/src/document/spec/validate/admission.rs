@@ -136,10 +136,19 @@ const OLD_WORDS: [(&str, &str); 6] = [
 /// capacity is told.
 pub(super) const CAPACITY_LEFT: &str = "left out: the word is written `capacity_per_worker`";
 
-/// What a load limit that leaves its `limit` out is held to, and a rule of
-/// `has-room` that leaves its capacity out: neither word has a default.
+/// What a rule of `has-room` that writes the running window as its
+/// capacity is told: the name is a load limit's own.
+pub(super) const WINDOW_ELSEWHERE: &str = "a capacity of this rule: the worker's running window is written as the `limit` of an admission's load limit";
+
+/// What a rule of `has-room` that leaves its capacity out is held to: the
+/// word has no default.
 pub(super) const NO_CAPACITY: &str =
     "a finite number above zero, or a declared signal written signal.<name>";
+
+/// What a load limit's `limit` is held to, where it is left out or names
+/// neither a declared signal nor the running window: the word has no
+/// default, and no other field of a load report is a limit.
+pub(super) const LIMIT_FORMS: &str = "a finite number above zero, a declared signal written signal.<name>, or the worker's running window written load.max_running";
 
 /// What a refusal shows where a field with no default is left out.
 pub(super) const UNSET: &str = "unset";
@@ -695,7 +704,9 @@ fn check_retry_range(range: &Bounds<u16>, at: &At) -> Result<(), SpecError> {
 /// a name of a request's own value or of a candidate's is refused. A report
 /// that grew stale closes the load limit's gate, so a load limit that reads
 /// a load report needs the view's age limit, and one that reads a signal
-/// needs that signal's.
+/// needs that signal's. The running window as a limit needs neither: a
+/// stale report closes nothing there, since the worker's registration
+/// states the window beside its report.
 fn check_load_limit(
     load_limit: &AdmissionLoadLimit,
     role: &str,
@@ -763,9 +774,9 @@ fn check_load_limit(
     // One worker's limit has no default: a load limit that leaves it out
     // is refused by its path.
     let Some(limit) = &load_limit.limit else {
-        return Err(at.bad("limit", UNSET, NO_CAPACITY));
+        return Err(at.bad("limit", UNSET, LIMIT_FORMS));
     };
-    capacity_of(limit, signals, at, "limit")?;
+    limit_of(limit, signals, at)?;
     if let Capacity::Field(name) = limit {
         needs_signal_age(spec, name)?;
     }
@@ -778,6 +789,29 @@ fn check_load_limit(
         return Err(at.bad("reopen_at_percent", reopen, WHOLE_REOPEN));
     }
     Ok(counts_sends)
+}
+
+/// One worker's limit as the load limit under `at` writes it, by the one
+/// resolver of a capacity ([`capacity_of`]): a finite number above zero,
+/// or a declared signal with its column, under which the number is that
+/// of a limit of one. `None` for the one name that resolver does not know,
+/// the worker's own running window
+/// ([`AdmissionLoadLimit::RUNNING_WINDOW`]): each worker states it, as it
+/// states a signal's value, and it needs no declaration. Any other name
+/// that is no signal's is refused here, in words that name the window too:
+/// no other field of a load report is a limit.
+pub(super) fn limit_of(
+    limit: &Capacity,
+    signals: &[SignalColumn],
+    at: &At,
+) -> Result<Option<(f64, Option<SignalColumn>)>, SpecError> {
+    match limit {
+        Capacity::Field(name) if name == AdmissionLoadLimit::RUNNING_WINDOW => Ok(None),
+        Capacity::Field(name) if signal_named(name).is_none() => {
+            Err(at.bad("limit", name, LIMIT_FORMS))
+        }
+        _ => capacity_of(limit, signals, at, "limit").map(Some),
+    }
 }
 
 /// What the check says of a headroom percent that it refuses.

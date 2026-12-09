@@ -28,7 +28,7 @@ An admission's fields:
 | Field | Meaning | Bounds | Default |
 |---|---|---|---|
 | `load_limits` | A map from each role to its list of load limits. With none, the admission holds no request. | `single`, `prefill`, `decode` or `encode`. Each role belongs to the plan of every binding that names the admission. At least one load limit per listed role, at most 4 in all. | None |
-| `load_limits.<role>[].limit` | The most for one worker, in the units of `metrics`. | A number above 0, or `signal.<name>`. | Required |
+| `load_limits.<role>[].limit` | The most for one worker, in the units of `metrics`. | A number above 0, `signal.<name>`, or `load.max_running` for the worker's own running window. | Required |
 | `load_limits.<role>[].metrics` | The worker values measured against the limit, summed as in `has-room`. | A list of one metric or more. | Required |
 | `load_limits.<role>[].metrics[].name` | A `load.` or `sent.` name, or `signal.<name>`. One name is a load limit's own, `sent.uncached_tokens`. | No `request.` or `candidate.` name. No name twice in one load limit. | Required |
 | `load_limits.<role>[].metrics[].multiplier` | What one unit of the value counts. | From -1e15 to 1e15 except 0. Above 0 on a `sent.` metric. | 1 |

@@ -275,6 +275,26 @@ fn a_rows_card_carries_the_parsers_its_labels_name() {
     assert_eq!(card.reasoning_parser, None);
 }
 
+/// A load limit of the running window asks a worker's object for the
+/// window, in a controller's process as in a gateway's. The object states
+/// the window that its row's labels name. The row's own fact of the window
+/// reaches no object: a row that states it by the fact alone states none
+/// to such a load limit until a report of the worker does.
+#[test]
+fn an_object_states_the_running_window_that_its_rows_labels_name() {
+    let window = ("max_running_requests".to_string(), "4".to_string());
+    let labelled = object(&row(WorkerFacts {
+        labels: BTreeMap::from([window]),
+        ..at(URL)
+    }));
+    assert_eq!(labelled.max_running_requests(), Some(4));
+    let by_its_fact = object(&row(WorkerFacts {
+        max_running: Some(4),
+        ..at(URL)
+    }));
+    assert_eq!(by_its_fact.max_running_requests(), None);
+}
+
 /// What a row's cards cost is held to a number, whatever its labels say. A
 /// `num_labels` label within the bound makes the label map a registration
 /// makes. One that asks for more class labels than the cards of a row hold
