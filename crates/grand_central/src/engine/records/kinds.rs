@@ -8,6 +8,11 @@
 //! a worker of the list fails is then judged once a kind, and the places
 //! of the kinds that meet it are kept with no row judged
 //! ([`Kinds::meeting`]).
+//!
+//! The rows of a kind are a set a rotation turns: the workers a request
+//! is picked among where that kind alone meets its demand. The list keeps
+//! the key of each such set, made with the kinds, so that pick folds no
+//! row ([`Kinds::key_at`]).
 
 use crate::engine::demands::{DemandFacts, Demands, UnmetDemand};
 
@@ -38,18 +43,28 @@ pub(super) struct Kinds {
     places: Box<[u32]>,
     /// Where each kind's places end in `places`.
     ends: Box<[u32]>,
+    /// The key of the set of each kind's rows, as a rotation keys the rows
+    /// a pass kept: folded once, of the kind's rows in the order of its
+    /// places ([`Self::of`]).
+    keys: Box<[u64]>,
 }
 
 impl Kinds {
     /// The kinds of a list of `rows` workers, whose worker at each place
-    /// states what `stated_at` answers for the place.
+    /// states what `stated_at` answers for the place. `key_of` answers the
+    /// key of the set of the rows at the places it is handed, in their
+    /// order: it is asked once a kind, of the kind's places.
     ///
     /// `None` for a list of one kind, and for a list of no worker. Every
     /// worker of such a list is judged alike, and its rows are few to
     /// judge where a request comes to them: the list allocates nothing
     /// here. `None` for a list of more kinds than a judgement's word
     /// holds, too.
-    pub(super) fn of(rows: usize, stated_at: impl Fn(usize) -> Stated) -> Option<Self> {
+    pub(super) fn of(
+        rows: usize,
+        stated_at: impl Fn(usize) -> Stated,
+        key_of: impl Fn(&[u32]) -> u64,
+    ) -> Option<Self> {
         if rows == 0 {
             return None;
         }
@@ -95,12 +110,17 @@ impl Kinds {
             }
             *at += 1;
         }
-        Some(Self {
+        let mut kinds = Self {
             stated: stated.into(),
             of_row: of_row.into(),
             places: places.into(),
             ends: next.into(),
-        })
+            keys: Box::default(),
+        };
+        let keys = (0..kinds.stated.len()).map(|kind| key_of(kinds.places_of(kind)));
+        let keys: Box<[u64]> = keys.collect();
+        kinds.keys = keys;
+        Some(kinds)
     }
 
     /// The places of the list whose worker meets `demands`, pushed onto
@@ -171,6 +191,32 @@ impl Kinds {
             }
         }
         unmet
+    }
+
+    /// The key of the set of the rows at `places`, where they are every
+    /// row of one kind in the list's order ([`Self::of`]): what a
+    /// judgement of every place keeps where one kind alone meets the
+    /// demands ([`Self::meeting`]), and what a rule keeps that takes the
+    /// workers of one kind. It is the key a rotation folds of those rows,
+    /// answered as the list keeps it.
+    ///
+    /// The places are held to the kind's own, compared as they stand, four
+    /// bytes a place: places that are as many as a kind's and are not its
+    /// rows have no key here. `None` for those, for the rows of several
+    /// kinds, and for no place.
+    ///
+    /// Asked by whoever turns the set, of the places it holds: nothing is
+    /// told by the judgement that kept them. Told there, beside the
+    /// judgement's answer, the key cost every judgement 38 instructions,
+    /// counted with Callgrind: the walk went out of the line of its one
+    /// caller.
+    #[inline]
+    pub(super) fn key_at(&self, places: &[u32]) -> Option<u64> {
+        let kind = usize::from(*self.of_row.get(*places.first()? as usize)?);
+        if self.places_of(kind) != places {
+            return None;
+        }
+        self.keys.get(kind).copied()
     }
 
     /// The places of the rows of `kind`, ascending. None for a kind the

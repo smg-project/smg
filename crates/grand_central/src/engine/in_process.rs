@@ -2176,6 +2176,13 @@ impl Loaded<'_, '_> {
     /// the pass would take. Where the list does not rest, and for fewer
     /// places than that share, the pass over the places decides, as
     /// before, and no turn is taken ahead of it.
+    ///
+    /// Where the places are every worker of one kind of the list's, as
+    /// the workers that meet a held request's demand are where one kind
+    /// alone meets it, the list keeps the key of that set
+    /// ([`PoolRecords::key_at`]): the set's turn is taken by it, and no
+    /// row is folded. A few places are folded all the same
+    /// ([`FOLDS_ITS_KEY`]).
     #[inline]
     pub(super) fn pick_eligible(
         self,
@@ -4246,18 +4253,18 @@ fn rows_of(members: &PoolMembers) -> Option<&[Candidate]> {
 
 /// How many times over the places a request is held to must hold their
 /// list's workers for the request to ask the list whether it rests
-/// ([`resting_rows`]): three, so places that are a third of the list or
+/// ([`resting`]): three, so places that are a third of the list or
 /// more ask. Behind a published state that moved the question asks every
 /// worker of the list once, each at about a quarter of what a pass's read
 /// of a worker costs. From that share on it costs a request less than the
 /// reads its answer saves the same request.
 const ASKS_ITS_LIST: usize = 3;
 
-/// The rows of `members` ([`rows_of`]) where the list rests, for a
-/// request held to `places` of its workers: its records are made, and
-/// every worker of it publishes its routing state available. Such a
-/// worker answers its read eligible with no read of its facts, so a pass
-/// over any places of the list would keep them all.
+/// The records of `members` where the list rests, for a request held to
+/// `places` of its workers: they are made, with one row a worker
+/// ([`rows_of`]), and every worker of the list publishes its routing state
+/// available. Such a worker answers its read eligible with no read of its
+/// facts, so a pass over any places of the list would keep them all.
 ///
 /// Places that are a third of the list or more ask it
 /// ([`PoolRecords::stands`], [`ASKS_ITS_LIST`]): one load where no
@@ -4269,26 +4276,39 @@ const ASKS_ITS_LIST: usize = 3;
 /// records of, and for one that does not rest: a worker that publishes a
 /// veto, or one that publishes no state.
 #[inline]
-fn resting_rows(members: &PoolMembers, places: usize) -> Option<&[Candidate]> {
+fn resting(members: &PoolMembers, places: usize) -> Option<&PoolRecords> {
     let workers = &members.workers;
     if places.saturating_mul(ASKS_ITS_LIST) < workers.len() {
         return None;
     }
     let records = members.records.get()?;
-    let rows = records.fixed();
-    if rows.len() != workers.len() {
+    if records.fixed().len() != workers.len() {
         return None;
     }
     records
         .stands(workers, smg_worker::runtime::published_word())
-        .then_some(rows)
+        .then_some(records)
 }
 
+/// The most places whose key a request folds with no question to their
+/// list of a key it keeps ([`set_at_rest`]): four. The question costs a
+/// request what the fold of four rows costs it, counted with Callgrind,
+/// so that few places gain nothing by it.
+const FOLDS_ITS_KEY: usize = 4;
+
 /// The key of the set of the workers of `members` at `places`, where the
-/// list rests ([`resting_rows`]): the names of their rows, folded in the
-/// order of the places ([`RoundRobin::key_with`]). It is the key a pass
-/// over those places folds where every worker there passes
-/// ([`among_listed`]), and no worker is read for it.
+/// list rests ([`resting`]): the names of their rows, folded in the order
+/// of the places ([`RoundRobin::key_with`]). It is the key a pass over
+/// those places folds where every worker there passes ([`among_listed`]),
+/// and no worker is read for it.
+///
+/// Where the places are every row of one kind of the list's workers, the
+/// list keeps that key, folded once with its records
+/// ([`PoolRecords::key_at`]): it is answered as it stands, and no row is
+/// folded. The workers that meet a held request's demand are such places
+/// where one kind alone meets it, and so are a rule's workers where the
+/// rule takes one kind. More places than [`FOLDS_ITS_KEY`] ask the list,
+/// and a build with debug assertions holds the kept key to the fold.
 ///
 /// `None` for a list that does not rest, for no place, and where a place
 /// names no row: the pass decides those. So it does for places that are
@@ -4298,7 +4318,13 @@ fn set_at_rest(members: &PoolMembers, places: &[u32]) -> Option<u64> {
     if places.is_empty() {
         return None;
     }
-    let rows = resting_rows(members, places.len())?;
+    let records = resting(members, places.len())?;
+    if places.len() > FOLDS_ITS_KEY {
+        if let Some(kept) = records.key_at(places) {
+            return Some(kept);
+        }
+    }
+    let rows = records.fixed();
     places.iter().try_fold(RoundRobin::KEY_OF_NONE, |key, &at| {
         let row = rows.get(at as usize)?;
         Some(RoundRobin::key_with(key, RoundRobin::name_of(row)))

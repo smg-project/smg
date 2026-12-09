@@ -151,6 +151,65 @@ fn kinds_that_meet_a_demand_are_kept_in_the_lists_order() {
     assert_eq!(by_rows(&stated, demands, None), (window, vec![0, 2, 3]));
 }
 
+/// A list keeps the rotation key of the set of each kind's rows, and
+/// answers it for the places that are every row of one kind, in the list's
+/// order ([`PoolRecords::key_at`]): the key a pass that kept those rows
+/// folds of them. Of six workers three are on one runtime with no window,
+/// two are on another, and one is on the first with a window of 64. The
+/// places a demand keeps of one kind have that kind's key: those of a
+/// request that stays on the second runtime, and those of one of 100
+/// tokens that stays on the first. The kinds' keys differ: three sets,
+/// three rotations. The places two kinds' rows make have no key, nor have
+/// every row and no row. Neither have places that are as many as a kind's
+/// and are not its rows, a part of a kind's rows, its rows out of their
+/// order, or a place the list does not hold. A list of one kind keeps no
+/// key.
+#[test]
+fn the_places_of_one_kind_have_the_key_the_list_keeps_of_its_rows() {
+    let stated = [on(7, 0), on(8, 0), on(7, 0), on(8, 0), on(7, 0), on(7, 64)];
+    let pool = stating(&stated);
+    assert_eq!(kinds_of(&stated), Some(3));
+    // The places a demand keeps of every place, and the key the list
+    // keeps of them.
+    let keyed = |pool: &PoolRecords, demands: Demands| {
+        let (_, kept) = judged(pool, demands, None);
+        let key = pool.key_at(&kept);
+        (kept, key)
+    };
+    let key_of = |places: &[u32]| Some(RoundRobin::set_key(pool.fixed(), places));
+    let none = Demands::default();
+    let stays = |runtime| Demands { runtime, ..none };
+    let sized = Demands {
+        input_window: 100,
+        ..stays(7)
+    };
+    let second = (vec![1, 3], key_of(&[1, 3]));
+    assert_eq!(keyed(&pool, stays(8)), second);
+    let first = (vec![0, 2, 4], key_of(&[0, 2, 4]));
+    assert_eq!(keyed(&pool, sized), first);
+    assert_eq!(pool.key_at(&[5]), key_of(&[5]));
+    assert_ne!(second.1, first.1);
+    assert_ne!(pool.key_at(&[5]), first.1);
+    // Two kinds' rows, every row, and no row.
+    assert_eq!(keyed(&pool, stays(7)), (vec![0, 2, 4, 5], None));
+    assert_eq!(keyed(&pool, none), (vec![0, 1, 2, 3, 4, 5], None));
+    assert_eq!(keyed(&pool, stays(9)), (vec![], None));
+    // As many places as the first one's kind holds, and not its rows.
+    assert_eq!(pool.key_at(&[0, 1, 2]), None);
+    assert_eq!(pool.key_at(&[0, 2, 5]), None);
+    // A part of a kind's rows, its rows out of their order, and a place
+    // the list does not hold.
+    assert_eq!(pool.key_at(&[0, 2]), None);
+    assert_eq!(pool.key_at(&[2, 0, 4]), None);
+    assert_eq!(pool.key_at(&[6]), None);
+    assert_eq!(pool.key_at(&[0, 2, 4, 6]), None);
+
+    let alike = stating(&[on(7, 0); 4]);
+    assert_eq!(keyed(&alike, stays(7)), (vec![0, 1, 2, 3], None));
+    assert_eq!(keyed(&alike, stays(8)), (vec![], None));
+    assert_eq!(alike.key_at(&[0]), None);
+}
+
 /// A request its host holds to places is judged of those places alone, and
 /// keeps them in the places' order. A place the list does not hold is
 /// passed over. The answer names a demand only where a place judged fails
