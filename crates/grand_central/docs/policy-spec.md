@@ -2082,8 +2082,10 @@ bindings:
 - The number holds a request only where the profile that decides it scores by `consistent-hash` with no `prefix_tokens`.
   Under any other profile the header is carried for nothing: the request names no worker, and its profile places it.
 
-- A binding with a `canary` holds its single requests to the number where its own profile or the canary's scores so.
-  Which requests a canary takes is known inside the decision alone.
+- A binding with a `canary` holds its single requests to the number where its own profile scores so, whichever of the two profiles decides each.
+
+- Where the canary's profile alone scores so, the number holds the requests the canary takes, by its `tenants` or its `header`.
+  A canary by `percent` draws inside the decision: there the number holds every request of the binding.
 
 - For this count a worker can take the request where it is ready and under no veto.
   It also meets the hard demands its role is held to, and passes its host's rule for the route.
@@ -2248,6 +2250,9 @@ A spec that [matches on a fact of the request](#what-a-match-on-the-request-chan
 - A target entry is refused there where a request's estimate could choose a binding that reads the number and its whole prompt finds one that reads none.
   Such a request could carry a number that nobody reads.
   The refusal names the entry's path, `view.routing_key.sources[M].target`.
+
+- Two bindings that no one request can be taken by are not held against each other.
+  Such are two whose `prompt_tokens` or `priority` ranges share no number, and two that name two tenants, or one header with no value in common.
 
 - Under `min`, a later binding of the same requests reads the number only where the matching binding reads it.
 

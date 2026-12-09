@@ -349,7 +349,11 @@ fn a_binding_starts_from_its_default_and_takes_a_field_by_assignment() {
         ..
     } = binding;
     assert_eq!(
-        (matcher.model.as_str(), profile.as_ref().and_then(ProfileNames::one), sessions),
+        (
+            matcher.model.as_str(),
+            profile.as_ref().and_then(ProfileNames::one),
+            sessions
+        ),
         ("a model", Some("p"), None)
     );
     assert!(plan.is_none() && labels.is_empty());

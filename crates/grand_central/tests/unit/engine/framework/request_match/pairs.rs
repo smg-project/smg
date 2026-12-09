@@ -1613,7 +1613,7 @@ fn nine_stock_presets_stand_on_a_pairs_side_beside_a_match() {
             // another rule is refused by its own path.
             let mixed = by_key(decode) && by_heads(prefill) || by_heads(decode) && by_key(prefill);
             let expected = if mixed {
-                Some(("bindings[0].profiles.prefill", RING))
+                Some(("bindings[0].profile.prefill", RING))
             } else if holds(decode) {
                 Some(("bindings[0].profile.decode", HELD))
             } else if holds(prefill) {

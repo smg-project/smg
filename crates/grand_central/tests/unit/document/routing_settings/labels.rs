@@ -96,7 +96,7 @@ fn a_manual_label_names_its_header_beside_a_prefix_ring_with_no_source() {
     assert_eq!(document.view.routing_key, None);
     assert_eq!(document.view.headers, ["x-smg-routing-key"]);
     assert_eq!(label.matcher.model, "m");
-    assert_eq!(label.profile.as_deref(), Some("manual:m"));
+    assert_eq!(label.profile, Some("manual:m".into()));
     let rule = label.sessions.as_ref().expect("the manual label's rule");
     assert_eq!(rule.sticky_header, "x-smg-routing-key");
     assert!(rule.headers.is_empty());

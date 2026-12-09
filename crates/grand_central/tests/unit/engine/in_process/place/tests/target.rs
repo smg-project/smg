@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::{
+    document::spec::TenantSpec,
     engine::in_process::place::target::{reached, Reached},
     policies::consistent_hashing::{self, target_source},
 };
@@ -51,14 +52,14 @@ fn naming(name: &str) -> &'static InProcess {
     hosted(engine_of(&document))
 }
 
-/// A binding whose canary is the plain ring holds its requests to the
-/// workers they name, whichever profile decides each: which requests a
-/// canary takes is known inside the decision alone. Under the stock
-/// rotation with the ring's profile as the canary of half its requests,
-/// each number in the list names its worker, and one past the list is
-/// shed under the target's name.
+/// A binding whose canary by a share is the plain ring holds its
+/// requests to the workers they name, whichever profile decides each: a
+/// share is drawn inside the decision, behind the number's read. Under
+/// the stock rotation with the ring's profile as the canary of half its
+/// requests, each number in the list names its worker, and one past the
+/// list is shed under the target's name.
 #[test]
-fn a_ring_canary_holds_its_bindings_requests_to_their_numbers() {
+fn a_ring_canary_by_a_share_holds_its_bindings_requests_to_their_numbers() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.generation = 1;
     names_target(&mut document);
@@ -85,6 +86,74 @@ fn a_ring_canary_holds_its_bindings_requests_to_their_numbers() {
         assert_eq!(placed(&at.to_string()), Ok(Some(at)), "{at}");
     }
     assert_eq!(placed("4"), Err(MISSED));
+}
+
+/// A canary whose profile alone is the plain ring holds the requests it
+/// takes to the workers they name, and no other request of its binding: a
+/// request says by its tenant, or by a header, whether the canary takes
+/// it, ahead of its decision. Under the stock rotation with the
+/// ring's profile as the canary of one tenant, and then of the requests
+/// that carry one header, each number in the list names its worker for a
+/// request the canary takes, and one past the list is shed under the
+/// target's name. A request the canary leaves carries the header for
+/// nothing: the rotation places it whatever its number, one past the list
+/// among them.
+#[test]
+fn a_ring_canary_holds_the_requests_it_takes_to_their_numbers() {
+    const BY_HEADER: &str = "x-canary";
+    let catalog = StageRegistry::builtin().stating_tenants();
+    for by in [r#""tenants":["acme"]"#, r#""header":{"name":"x-canary"}"#] {
+        let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+        document.generation = 1;
+        names_target(&mut document);
+        document.view.headers.push(BY_HEADER.to_owned());
+        document
+            .tenants
+            .insert("acme".to_owned(), TenantSpec::default());
+        let ring = consistent_hashing::profile();
+        document.profiles.insert("ring".to_owned(), ring);
+        let canary = format!(r#"{{"profile":"ring",{by}}}"#);
+        document.bindings[0].canary = serde_json::from_str(&canary).expect("a canary");
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+        let engine = hosted(InProcess::new(spec.expect("the document validates")));
+        let list = pool(4);
+        let members = PublishedList::new(Arc::clone(&list));
+        // Where a request that carries `number` went, and under which
+        // profile: one of the canary's tenant that carries its header
+        // (`taken`), or one of another tenant that carries no such header.
+        let placed = |number: &str, taken: bool| {
+            let left = [(TARGET, number)];
+            let carried = [(TARGET, number), (BY_HEADER, "1")];
+            let headers: &dyn HeaderRead = if taken { &carried } else { &left };
+            let request = PlaceRequest {
+                headers,
+                tenant: Some(if taken { "acme" } else { "other" }),
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            };
+            let placed = engine.place(&request);
+            placed.map(|placed| {
+                let at = list
+                    .iter()
+                    .position(|worker| Arc::ptr_eq(worker, &placed.worker));
+                (at, placed.profile)
+            })
+        };
+        for at in [2, 0, 3, 2, 1, 1, 0, 3] {
+            let named = Ok((Some(at), "ring"));
+            assert_eq!(placed(&at.to_string(), true), named, "{by}: {at}");
+        }
+        assert_eq!(placed("4", true), Err(MISSED), "{by}");
+        // The rotation's turn, eight requests over four workers: each
+        // worker twice, whatever number a request carries.
+        let mut turns = [0_u32; 4];
+        for number in ["0", "0", "4", "0", "4", "4", "0", "0"] {
+            let (at, profile) = placed(number, false).expect("a placement");
+            assert_eq!(profile, "round_robin", "{by}: {number}");
+            turns[at.expect("a worker of the list")] += 1;
+        }
+        assert_eq!(turns, [2; 4], "{by}");
+        assert_eq!(engine.faults(), 0, "{by}: no fault");
+    }
 }
 
 /// [`names_target`], with the plain ring's scorer in each profile of the

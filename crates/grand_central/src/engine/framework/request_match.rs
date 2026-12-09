@@ -143,11 +143,28 @@ impl HeaderAsked {
                 self.values.is_empty() || self.values.iter().any(|value| **value == *header.value)
             })
     }
+
+    /// Whether no request carries what both ask: the two name one header,
+    /// each with values, and share none of them. A request is read one
+    /// value of a header ([`Self::carried_by`]).
+    fn apart_from(&self, other: &Self) -> bool {
+        let named = |values: &[Box<str>]| !values.is_empty();
+        let shared = || self.values.iter().any(|value| other.values.contains(value));
+        self.at == other.at && named(&self.values) && named(&other.values) && !shared()
+    }
 }
 
-// `asks_nothing`, `holds` and, in a build with the engine in process,
-// `sizes_and_bands` each name every field of the struct in one pattern, so
-// a field added later stops the build here until each has answered for it.
+/// Whether two closed ranges that two matches state of one fact share no
+/// number: each match states one, and one ends ahead of the other's start.
+fn ranges_apart<T: PartialOrd>(one: Option<(T, T)>, other: Option<(T, T)>) -> bool {
+    let apart = |((least, most), (from, to)): ((T, T), (T, T))| most < from || to < least;
+    one.zip(other).is_some_and(apart)
+}
+
+// `asks_nothing`, `holds`, `apart_from` and, in a build with the engine in
+// process, `sizes_and_bands` each name every field of the struct in one
+// pattern, so a field added later stops the build here until each has
+// answered for it.
 impl RequestMatch {
     /// Whether the binding asks nothing of a request: every request of its
     /// model and phase is its own.
@@ -205,6 +222,35 @@ impl RequestMatch {
             && tenant.is_none_or(|tenant| tenant.is(facts.tenant))
             && header.is_none_or(|header| header.carried_by(facts))
             && (!ESTIMATED || uncached.is_none_or(left))
+    }
+
+    /// Whether no request holds for this match and for `other`, by a
+    /// fact that an estimate leaves as it is. Their prompt sizes share no
+    /// number, or their priority bands share none, or they name two
+    /// tenants, or one header with no value in common. A request states
+    /// one size, one band, one tenant and one value of a header, and its
+    /// estimated uncached tokens change none of them: that range is not
+    /// asked here. Two tenants are two where their fingerprints differ, as
+    /// a request that states its tenant by the fingerprint alone tells
+    /// them ([`Tenant::is`]).
+    ///
+    /// A document's check asks it of two bindings that an estimate could
+    /// move a request between: two such matches share no request, so the
+    /// estimate moves none.
+    pub(crate) fn apart_from(&self, other: &Self) -> bool {
+        let Self {
+            prompt_size,
+            uncached: _,
+            tenant,
+            priority,
+            header,
+        } = self;
+        let tenants = tenant.as_ref().zip(other.tenant.as_ref());
+        let headers = header.as_ref().zip(other.header.as_ref());
+        ranges_apart(*prompt_size, other.prompt_size)
+            || ranges_apart(*priority, other.priority)
+            || tenants.is_some_and(|(one, other)| one.hash != other.hash)
+            || headers.is_some_and(|(one, other)| one.apart_from(other))
     }
 
     /// The prompt sizes and the priority bands this match takes, where it

@@ -24,9 +24,7 @@ use smg_worker::{
 use tokio::time::sleep;
 
 use crate::{
-    document::spec::{
-        Admission, AppliedSpec, FilterSpec, PolicySpec, TenantSpec,
-    },
+    document::spec::{Admission, AppliedSpec, FilterSpec, PolicySpec, TenantSpec},
     engine::{
         decision::Targets,
         decision_engine::{Decides, Request, RequestMaker},

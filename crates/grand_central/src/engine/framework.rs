@@ -99,6 +99,8 @@ pub(crate) use alone::AloneAsks;
 #[cfg(feature = "in-process")]
 pub(crate) use alone::ModelTakers;
 pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
+#[cfg(feature = "in-process")]
+pub(crate) use canary::NumberHolds;
 pub(crate) use canary::{Canary, CanaryBy};
 use canary::{ASKED, OWN, TAKEN};
 pub use encode::{EncodeItems, EncodePlaced, EncodePool};
@@ -11552,36 +11554,55 @@ impl Engine {
         marks.is_some_and(|marks| marks.key_place())
     }
 
-    /// Whether the spec's target source holds a request that the binding
-    /// at `at` decides alone at `phase` to the worker it names: a single
-    /// request, and a frame decided over one list. It does where the
-    /// profile that decides the request is the hash ring keyed by no
-    /// prefix, as it holds a side of a pair ([`Self::names_worker_on`]):
-    /// that is the policy that reads the header in a gateway. Under any
-    /// other profile the request carries the header for nothing, and the
-    /// profile's pick stands. `false` where the binding's plan has no side
-    /// for the phase.
+    /// Which requests that the binding at `at` decides alone at `phase`
+    /// the spec's target source holds to the worker each names: a single
+    /// request, and a frame decided over one list. The number holds a
+    /// request under the hash ring keyed by no prefix, as it holds a side
+    /// of a pair ([`Self::names_worker_on`]): that is the policy that
+    /// reads the header in a gateway. Under any other profile the request
+    /// carries the header for nothing, and the profile's pick stands. No
+    /// request where the binding's plan has no side for the phase.
     ///
-    /// A request that the binding's canary takes is decided by the
-    /// canary's profile ([`Canary::takes`]), and which requests those are
-    /// is known inside the decision alone. So the number holds the
-    /// binding's requests where its own profile or its canary's is that
-    /// ring: the decision then picks the one worker the request names,
-    /// whichever profile decides it.
+    /// The binding's own profile answers for every request of the
+    /// binding, as a pair's side does. Where it is that ring, a request
+    /// that the binding's canary takes is decided over the one worker it
+    /// names, as a canary decides over what the binding's own profile is
+    /// handed.
+    ///
+    /// Where the canary's profile alone is that ring, the number holds the
+    /// requests the canary takes and no other ([`NumberHolds::Taken`]):
+    /// each request says by its tenant or by a header whether the canary
+    /// takes it ([`Canary::told_by_request`]), and its caller asks the
+    /// canary ahead of the request's decision. A canary by a share draws
+    /// inside the decision, behind the number's read. So under such a
+    /// canary the number holds every request of the binding: the decision
+    /// picks the one worker the request names, whichever profile decides
+    /// it.
     #[cfg(feature = "in-process")]
-    pub(crate) fn names_worker_alone_at(&self, at: u32, phase: Phase) -> bool {
+    pub(crate) fn names_worker_alone_at(&self, at: u32, phase: Phase) -> NumberHolds<'_> {
         let Some(entry) = self.bindings.get(at as usize) else {
-            return false;
+            return NumberHolds::No;
         };
         let Some(own) = profile_index(&entry.binding, phase) else {
-            return false;
+            return NumberHolds::No;
         };
-        let canary = entry.canary.as_ref().and_then(|canary| match phase {
-            Phase::Single | Phase::Prefill => Some(canary.profile),
-            Phase::Decode => Some(canary.sides()[1]),
-            Phase::Encode => canary.encode,
-        });
-        self.plain(Some(usize::from(own))) || self.plain(canary.map(usize::from))
+        if self.plain(Some(usize::from(own))) {
+            return NumberHolds::Every;
+        }
+        // The canary whose profile at the phase is that ring.
+        let ring = |canary: &&Canary| {
+            let profile = match phase {
+                Phase::Single | Phase::Prefill => Some(canary.profile),
+                Phase::Decode => Some(canary.sides()[1]),
+                Phase::Encode => canary.encode,
+            };
+            self.plain(profile.map(usize::from))
+        };
+        match entry.canary.as_ref().filter(ring) {
+            Some(canary) if canary.told_by_request() => NumberHolds::Taken(canary),
+            Some(_) => NumberHolds::Every,
+            None => NumberHolds::No,
+        }
     }
 
     /// [`Self::resolve`] at a pair's prefill for a request that found its

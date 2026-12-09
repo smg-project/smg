@@ -108,7 +108,9 @@ use crate::{
         },
         decision_engine::{DecisionRefused, DecodeRefused},
         explain::shadow::Shadowed,
-        framework::{admission::booked::Key, release, EncodeItems, EncodePlaced, Engine},
+        framework::{
+            admission::booked::Key, release, EncodeItems, EncodePlaced, Engine, NumberHolds,
+        },
         in_process::{
             self,
             named_worker::{self, Reached, ReachedPair},
@@ -1847,16 +1849,18 @@ fn sides_named(
 
 /// Whether the number that a frame of one list states holds its request
 /// under `spec`: the spec names a target source, a binding takes the
-/// frame, and the profile that decides the frame at `phase` is the plain
-/// hash ring
+/// frame, and the profile that reads the number for the frame at `phase`
+/// is the plain hash ring
 /// ([`Engine::names_worker_alone_at`](crate::engine::framework::Engine::names_worker_alone_at)).
-/// It is the word of a pair's sides ([`sides_named`]) for a frame of one
-/// list, and a host's own call asks its request the same. A frame that
-/// it does not hold is decided as one that states no number: it names
-/// its entry and takes its estimate. Its host states the number as the
-/// request carries it, and may have read it under another spec. The
-/// frame finds its binding by its model or, where a binding matches by a
-/// fact of the request, by the frame's own facts ([`taker_sources`]).
+/// Where that is a canary's profile alone, the canary is asked of the
+/// frame's own facts, which its decision asks it by too. It is the word
+/// of a pair's sides ([`sides_named`]) for a frame of one list, and a
+/// host's own call asks its request the same. A frame that it does not
+/// hold is decided as one that states no number: it names its entry and
+/// takes its estimate. Its host states the number as the request carries
+/// it, and may have read it under another spec. The frame finds its
+/// binding by its model or, where a binding matches by a fact of the
+/// request, by the frame's own facts ([`taker_sources`]).
 ///
 /// Out of line and cold: a frame that states no number asks nothing.
 #[cold]
@@ -1868,7 +1872,11 @@ fn held_alone(spec: &AppliedSpec, frame: &Checked, read: &FrameLists<'_>, phase:
     }
     let bindings = spec.engine();
     let at = taken.or_else(|| bindings.binding_position(frame.model(), phase));
-    at.is_some_and(|at| bindings.names_worker_alone_at(at, phase))
+    at.is_some_and(|at| match bindings.names_worker_alone_at(at, phase) {
+        NumberHolds::No => false,
+        NumberHolds::Every => true,
+        NumberHolds::Taken(canary) => canary.takes(&frame.facts(read, 0, 0)),
+    })
 }
 
 /// The key sources of the binding that takes `frame`'s request at `phase`

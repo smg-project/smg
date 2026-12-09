@@ -33,6 +33,7 @@ use crate::{
     engine::{
         decision::{LimitAmount, MAX_TARGETS},
         decision_engine::{Plain, Request, RequestMaker},
+        framework::Canary,
         in_process::lists::LentList,
         prompt_hashes::PromptHashes,
         view::{Constraints, Header, Phase, RequestFacts, WorkerId},
@@ -845,7 +846,18 @@ impl<'r, 'a> Made<'r, 'a> {
         let (bindings, request) = (spec.engine(), self.request);
         let found = bindings.binding_position(request.model, request.phase());
         let at = found.or_else(|| self.taker_whole(spec));
-        at.is_some_and(|at| super::place::target::named_under(spec, at, request).is_some())
+        let taken = |canary: &Canary| self.taken_by(spec, canary);
+        at.is_some_and(|at| super::place::target::numbered_under(spec, at, request, taken))
+    }
+
+    /// Whether `canary`, a canary that each request tells whether it
+    /// takes it (`Canary::told_by_request`), takes the request: asked
+    /// ahead of the request's making, of the facts stated with no request
+    /// made ([`Self::matched_whole`]). Those state the request's tenant
+    /// and the view's headers as the making states them, so the request's
+    /// decision asks the canary the same and is answered the same.
+    pub(super) fn taken_by(&self, spec: &AppliedSpec, canary: &Canary) -> bool {
+        canary.takes(&self.matched_whole(spec))
     }
 
     /// The headers of `spec`'s view that the request carries, each read

@@ -1772,11 +1772,14 @@ fn reads_number(binding: &Binding, plain: &[bool]) -> bool {
 /// So a binding that the estimate can give a request reads the number
 /// only where the binding that the request's whole prompt finds reads it.
 /// Two bindings stand so where the earlier matches by the estimate and one
-/// request can be taken by both ([`BesideAPair::share_a_request`]). Where
-/// the earlier states an upper end, the estimate gives it a request whose
-/// whole prompt goes on to the later. Where it states a lower end, the
-/// whole prompt finds it and the estimate goes on to the later. And where
-/// the earlier states an upper end and no binding takes what it leaves
+/// request can be taken by both ([`BesideAPair::share_a_request`]). Two
+/// whose matches no one request holds for share none, whatever its
+/// estimate: the estimate changes no prompt's size, no tenant, no band
+/// and no header ([`RequestMatch::apart_from`]). Where the earlier states
+/// an upper end, the estimate gives it a request whose whole prompt goes
+/// on to the later. Where it states a lower end, the whole prompt finds it
+/// and the estimate goes on to the later. And where the earlier states an
+/// upper end and no binding takes what it leaves
 /// ([`BesideAPair::leaves_to_none`]), a whole prompt may find no binding
 /// at all: the earlier reads no number.
 ///
@@ -1802,7 +1805,10 @@ fn check_estimated_targets(
     };
     let count = document.bindings.len();
     for first in 0..count {
-        let Some((least, most)) = asked.get(first).and_then(|asks| asks.uncached) else {
+        let Some(own) = asked.get(first) else {
+            continue;
+        };
+        let Some((least, most)) = own.uncached else {
             continue;
         };
         let (lower, upper) = (least > 0, most != u32::MAX);
@@ -1818,7 +1824,14 @@ fn check_estimated_targets(
             let lost = |&(arises, given, found): &(bool, usize, usize)| {
                 arises && unfound(given, Some(found))
             };
-            if ends.iter().any(lost) && beside.share_a_request(first, second) {
+            // Whether one request holds for both matches, by the facts
+            // that its estimate leaves as they are.
+            let meet = || {
+                asked
+                    .get(second)
+                    .is_some_and(|later| !own.apart_from(later))
+            };
+            if ends.iter().any(lost) && beside.share_a_request(first, second) && meet() {
                 return Err(refused());
             }
         }

@@ -3,7 +3,10 @@
 //! a model alone answers, and what a document that states no such field
 //! keeps.
 
-use super::super::{DecisionScope, Engine, Filter, HoldersNamed, InTheWay, NotAlone, Place};
+use super::{
+    super::{DecisionScope, Engine, Filter, HoldersNamed, InTheWay, NotAlone, Place},
+    HeaderAsked, RequestMatch, Tenant,
+};
 use crate::{
     document::spec::{PolicySpec, ProfileSpec, SpecError},
     engine::{
@@ -1247,6 +1250,104 @@ fn a_target_source_beside_an_estimate_stands_where_the_whole_prompt_finds_it() {
         let alone = estimated(bound, profile);
         let expected = lacks.then_some(&refused);
         assert_eq!(checked(&alone).as_ref(), expected, "{alone}");
+    }
+}
+
+/// The estimate moves no request between two bindings that no one request
+/// can be taken by, so the view's target source stands over them. A
+/// binding of the prompts of sixteen tokens and more matches by the
+/// estimate under a profile that reads no number, and the hash ring takes
+/// the prompts of fifteen tokens at the most. The estimate changes no
+/// prompt's size, so no request of the first goes on to the ring. Where
+/// the ring takes a prompt of sixteen tokens too, such a request could:
+/// the source is refused by its path, as over two bindings that state no
+/// size.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_target_source_stands_over_two_bindings_that_share_no_request() {
+    const CHOSEN: &str = "a target source chosen by a request's estimated uncached tokens";
+    let placing = StageRegistry::builtin().asking_by_placing_calls();
+    let numbered =
+        r#"{"sources":[{"header":"x-routing-key"},{"header":"x-target","target":true}]}"#;
+    let ring = r#"{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}"#;
+    let refused = SpecError::NotInBuild {
+        path: "view.routing_key.sources[1].target".to_owned(),
+        what: CHOSEN,
+    };
+    let first = r#"{"model":"m","prompt_tokens":{"min":16},"uncached_tokens":{"min":8}}"#;
+    for (most, lacks) in [(15, false), (16, true)] {
+        let second = format!(r#"{{"model":"m","prompt_tokens":{{"max":{most}}}}}"#);
+        let bindings = format!(
+            r#"{{"match":{first},"profile":"first"}},{{"match":{second},"profile":"ring"}}"#
+        );
+        let mut spec = document(&bindings);
+        let ring = serde_json::from_str(ring).expect("a profile");
+        spec.profiles.insert("ring".to_owned(), ring);
+        spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
+        let checked = spec.validate_in(&placing, &[]).err();
+        assert_eq!(checked.as_ref(), lacks.then_some(&refused), "{bindings}");
+    }
+}
+
+/// Two matches are apart where no one request holds for both, by a fact
+/// that an estimate leaves as it is: two ranges of prompt sizes or of
+/// priority bands that share no number, two tenants, or two lists of
+/// values for one header that share none. Two ranges that meet at one
+/// number part no two matches. Neither does a match that states no such
+/// fact, a header asked for with no value, or two headers. Neither do two
+/// ranges of estimated uncached tokens: the estimate is what moves.
+#[test]
+fn two_matches_are_apart_where_no_request_holds_for_both() {
+    let sized = |least, most| RequestMatch {
+        prompt_size: Some((least, most)),
+        ..RequestMatch::default()
+    };
+    let banded = |least, most| RequestMatch {
+        priority: Some((least, most)),
+        ..RequestMatch::default()
+    };
+    let of = |id: &str| RequestMatch {
+        tenant: Some(Tenant::of(id)),
+        ..RequestMatch::default()
+    };
+    let carrying = |at: u8, values: &[&str]| {
+        let values: Vec<String> = values.iter().map(|value| (*value).to_owned()).collect();
+        RequestMatch {
+            header: Some(HeaderAsked::of(at, &values)),
+            ..RequestMatch::default()
+        }
+    };
+    let estimated = |least, most| RequestMatch {
+        uncached: Some((least, most)),
+        ..RequestMatch::default()
+    };
+    let whole = RequestMatch::default;
+    for (one, other, apart) in [
+        (sized(16, u32::MAX), sized(0, 15), true),
+        (sized(16, u32::MAX), sized(0, 16), false),
+        (sized(4, 8), whole(), false),
+        (banded(5, 9), banded(-3, 4), true),
+        (banded(5, 9), banded(9, 12), false),
+        (of("acme"), of("other"), true),
+        (of("acme"), of("acme"), false),
+        (of("acme"), whole(), false),
+        (
+            carrying(0, &["gold"]),
+            carrying(0, &["free", "trial"]),
+            true,
+        ),
+        (
+            carrying(0, &["gold"]),
+            carrying(0, &["free", "gold"]),
+            false,
+        ),
+        (carrying(0, &["gold"]), carrying(0, &[]), false),
+        (carrying(0, &["gold"]), carrying(1, &["free"]), false),
+        (estimated(8, u32::MAX), estimated(0, 7), false),
+        (sized(16, u32::MAX), banded(5, 9), false),
+    ] {
+        assert_eq!(one.apart_from(&other), apart, "{one:?} and {other:?}");
+        assert_eq!(other.apart_from(&one), apart, "{other:?} and {one:?}");
     }
 }
 
