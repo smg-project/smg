@@ -1161,6 +1161,14 @@ impl Owed<'_> {
 /// and the hint as ever. A list where no limit enforces refuses nobody,
 /// and is not looked at.
 ///
+/// Until a first count of hosts a limit that follows it keeps every
+/// request out, whatever it asks ([`Admitted::awaits_hosts`]): the look
+/// tells nothing of an estimate there. Such a request takes its estimate,
+/// and its refusal reads what it truly asks of each input kind. Judged
+/// with its whole body as uncached, a prompt that a worker holds would be
+/// told that no retry helps wherever that body is over the uncached
+/// amount, though it passes once a count stands.
+///
 /// **The word made again.** A ticket's turn takes the cached part that its
 /// ticket kept of the request's first charge
 /// ([`Tickets::turned_charged`]): its end corrects each input budget by
@@ -1180,6 +1188,7 @@ impl Owed<'_> {
 ///
 /// The shed of a request that a limit in `enforce` refuses here.
 ///
+/// [`Admitted::awaits_hosts`]: crate::engine::framework::admission::Admitted::awaits_hosts
 /// [`Admitted::estimates_at`]: crate::engine::framework::admission::Admitted::estimates_at
 /// [`Admitted::untrued`]: crate::engine::framework::admission::Admitted::untrued
 /// [`Engine::profile_reads_affinity`]: crate::engine::Engine::profile_reads_affinity
@@ -1237,7 +1246,9 @@ pub(super) fn charge_looking<'d>(
         }
     }
     let now_micros = own.clock.micros(now);
-    if enforces && limits::lacks_ahead(list, tenant, body_tokens, now_micros) {
+    let kept_out = enforces && limits::lacks_ahead(list, tenant, body_tokens, now_micros);
+    // The count is read for a request that the look keeps out alone.
+    if kept_out && !admitted.awaits_hosts() {
         // An amount that needs no estimate keeps the request out: it is
         // judged as with no estimate, and that judge counts it.
         // A host's own request: no asker's word stands for it.
