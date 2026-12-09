@@ -1030,7 +1030,8 @@ impl LoadLimits {
     /// ahead of the sent, as [`Self::added`] reads its own. `among` says
     /// whether the part stands among the tried ones: its own tokens leave
     /// that count ahead of the coefficient, as its whole tokens leave
-    /// theirs ([`Self::tried`]).
+    /// theirs ([`Self::tried`]). They leave it whatever the part's pools:
+    /// its booking put them into that one count so ([`move_left`]).
     fn left_of(
         &self,
         rule: &LoadLimitRule,
@@ -1046,7 +1047,7 @@ impl LoadLimits {
         };
         let (tried, booked) = if own {
             let (tried, booked) = (&self.left.tried, &self.left.booked);
-            let beside = if among { asked } else { 0 };
+            let beside = if among { i64::from(part.uncached) } else { 0 };
             (tried.load(Acquire) - beside, booked.load(Acquire))
         } else {
             (0, 0)

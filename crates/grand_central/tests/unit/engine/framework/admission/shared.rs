@@ -703,22 +703,69 @@ fn a_request_put_out_leaves_the_counts_ahead_of_the_terms() {
 /// and the host's counts never held it. One worker is bounded at 1, and
 /// its report states 1,073,741,824 requests at 2,048 each: two to the
 /// 41st. A listed request of as many tokens, at 2,048 a token, is that
-/// use. An arrival of that size lacks all of it. No count goes under 0
-/// for the listed request: its size stands beside the ceiling and beside
-/// the reopen mark as it is, with no slack, and the one request serves.
+/// use, and an arrival of that size lacks all of it. No count gives up
+/// anything for the listed request: its size stands beside the ceiling
+/// and beside the reopen mark as it is, with no slack, and the one
+/// request serves. Beside one request more in the report, 2,048 stay
+/// behind its end, over the ceiling, and nobody goes.
+///
+/// At 8,388,608 each the use is two to the 53rd, where the step of a
+/// double is 2: no ceiling of 1 stands beside that size, and a second
+/// request of 0.9 in the report would read as nothing. The look puts
+/// nobody out there. A request that went for nothing is the worse error.
 #[test]
 fn a_listed_request_that_no_count_holds_stands_beside_each_bound() {
     const MANY: u32 = 1 << 30;
+    let reports = i32::try_from(MANY).expect("under two to the 31st");
+    // The weight, the requests that the report states, and who goes.
+    let rows = [
+        (2048.0, reports, Some(-50)),
+        (2048.0, reports + 1, None),
+        (8_388_608.0, reports, None),
+    ];
+    for (weight, stated, goes) in rows {
+        let start = Instant::now();
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let terms = [(QUEUED, weight), (CostTerm::SentTokens, weight)];
+        let rule = load_limit(&terms, 1.0, Some(&tally));
+        let room = putting_out(rule, stated, start);
+        let list = room.load_limits.put_out_list().expect("a right is stated");
+        assert!(list.list(sized(MANY), FIRST, -50).is_some(), "{weight}");
+        let out = room.load_limits.put_out(sized(MANY), FIRST, 0);
+        assert_eq!(out, goes, "{weight} each, {stated} in the report");
+        let live = usize::from(goes.is_none());
+        assert_eq!(list.held(), (1, live), "{weight} each, {stated}");
+    }
+}
+
+/// A request put out takes no part of another request out of the counts.
+/// One worker is bounded at 0.3, at 0.1 a token and at 0.1 a request in
+/// its queue. Two tokens are booked, and the worker's report then states
+/// 40,964 in its queue: a listed request that the counts never held. An
+/// arrival of one token lacks room, and the end of the listed request
+/// leaves three tokens: 0.3, the ceiling to the digit. The counts do not
+/// hold that request whole, so they give up nothing for it: its whole
+/// size stands beside the ceiling, where the worker's part reads it too.
+/// With the two booked tokens counted toward it, 4096.500000000001 stood
+/// against 4096.5, and the one request that serves was passed over.
+#[test]
+fn a_request_put_out_takes_no_part_of_another_out_of_the_counts() {
     let start = Instant::now();
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    let terms = [(QUEUED, 2048.0), (CostTerm::SentTokens, 2048.0)];
-    let rule = load_limit(&terms, 1.0, Some(&tally));
-    let reports = i32::try_from(MANY).expect("under two to the 31st");
-    let room = putting_out(rule, reports, start);
+    let terms = [(QUEUED, 0.1), (CostTerm::SentTokens, 0.1)];
+    let rule = load_limit(&terms, 0.3, Some(&tally));
+    let room = putting_out(rule, 0, start);
+    for token in 1..=2 {
+        assert!(room.load_limits.book(sized(1), FIRST), "token {token}");
+    }
+    // The report that states the listed request's send.
+    let later = start + Duration::from_secs(1);
+    let stated = room.loads(&[(0, 40_964)], later);
+    room.admitted.reported(&stated, &room.clock, later);
     let list = room.load_limits.put_out_list().expect("a right is stated");
-    assert!(list.list(sized(MANY), FIRST, -50).is_some(), "listed");
-    let out = room.load_limits.put_out(sized(MANY), FIRST, 0);
-    assert_eq!(out, Some(-50), "its end empties the load limit");
+    assert!(list.list(sized(40_964), FIRST, -50).is_some(), "listed");
+    let out = room.load_limits.put_out(sized(1), FIRST, 0);
+    assert_eq!(out, Some(-50), "its end leaves 0.3 of 0.3");
     assert_eq!(list.held(), (1, 0));
 }
 

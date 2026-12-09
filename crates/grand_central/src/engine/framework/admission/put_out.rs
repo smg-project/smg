@@ -664,11 +664,12 @@ impl List {
 /// parts must stand inside it too ([`LoadLimits::own_sides`]).
 ///
 /// No side subtracts. The request that ends leaves the whole counts of
-/// what this host added, ahead of the load limit's terms, as far as they
-/// hold it: no count goes under 0. The sums are then the ones that the
-/// booking behind that end reads. What the counts do not hold of the
-/// request stands in what the workers hold, where a restate read its
-/// send: that size stands beside each bound, with no slack.
+/// what this host added, ahead of the load limit's terms, where they hold
+/// it whole: no count goes under 0, and none gives up a part of another
+/// request for it. The sums are then the ones that the booking behind
+/// that end reads. A request that the counts do not hold stands in what
+/// the workers hold, where a restate read its send: its size stands
+/// beside each bound, with no slack.
 #[derive(Clone, Copy, Debug)]
 struct Lack {
     /// What this host added, in whole numbers: its requests, their tokens
@@ -710,14 +711,25 @@ impl Lack {
     /// answer is whether the arrival has its room as the load limit
     /// stands.
     ///
-    /// Each count gives up what it holds of the request, and no more.
-    /// What is left of the counts is weighed by the load limit's terms in
-    /// the booking's order, and judged by the booking's tests
-    /// ([`LoadLimits::book`]). What the counts did not hold of the request
-    /// is weighed alike, and stands beside each bound: under a share, as
-    /// many times as one part of the host's side counts there.
+    /// The counts give the request up where they hold it whole: its
+    /// request, its tokens and its tokens left to prefill. What is left of
+    /// them is weighed by the load limit's terms in the booking's order,
+    /// and judged by the booking's tests ([`LoadLimits::book`]). A request
+    /// that the counts do not hold is weighed alike, and stands beside
+    /// each bound whole: under a share, as many times as one part of the
+    /// host's side counts there. Counts that gave up as much as they held
+    /// took other requests' tokens for it, and the two sizes that this
+    /// left read a step off their decimal.
+    ///
+    /// A size beside a bound is a double. From two to the 53rd times a
+    /// ceiling on, its own step is over that ceiling: what the workers
+    /// hold beside such a request cannot be told from nothing, and the
+    /// look puts nobody out there. A request that went for nothing would
+    /// be the worse error. Where the counts hold the request, every size
+    /// passes.
     fn ends_with(&self, limits: &LoadLimits, rule: &LoadLimitRule, freed: [i64; 3]) -> bool {
-        let taken = [0, 1, 2].map(|at| freed[at].min(self.added[at].max(0)));
+        let whole = (0..3).all(|at| self.added[at] >= freed[at]);
+        let taken = if whole { freed } else { [0; 3] };
         let weigh = |[requests, tokens, left]: [i64; 3]| {
             let terms = &rule.terms;
             let whole = requests as f64 * terms.sent_requests + tokens as f64 * terms.sent_tokens;
@@ -834,7 +846,7 @@ impl LoadLimits {
     /// any listed request serves. The lacks are read once, behind the
     /// list's counts: an arrival that finds every count at zero reads no
     /// load limit. A listed request is read in whole numbers ([`frees`]):
-    /// it leaves the counts that the lacks keep, as far as they hold it
+    /// it leaves the counts that the lacks keep, where they hold it whole
     /// ([`Lack::ends_with`]).
     ///
     /// Nobody is put out for a lack on a load limit whose count of sends

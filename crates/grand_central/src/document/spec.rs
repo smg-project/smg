@@ -1650,7 +1650,8 @@ pub struct AdmissionLoadLimit {
         "additionalProperties" = {
             "type": "number",
             "format": "double",
-            "not": { "const": 0 }
+            "exclusiveMinimum": 0,
+            "maximum": COST_PARAMETER_LIMIT
         }
     ))]
     pub used: BTreeMap<String, f64>,
