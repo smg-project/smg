@@ -61,7 +61,7 @@ This table says what each section of this page means for such a gateway:
 - A worker's status there is the one that the controller's list last told.
 - So while the gateway has no link to the controller, only its own [circuit breaker](#a-worker-fails) can shut out a worker that starts to fail.
 - A request it decides by itself still tells the controller how it ended, while the link is open.
-- A spec can set rate limits: each allows a *budget* of requests or tokens, for each *tenant* (the caller that a request belongs to) or for all together.
+- A spec can set rate limits: each allows a *budget* of requests or tokens for each *tenant*, the caller that a request belongs to.
 - A budget refills evenly, the whole amount in a minute.
 - For the requests it decides by itself, each gateway counts those limits by itself, and may hand out only its `share` of each budget.
 - `share` is a field of the spec's admission, `admissions.NAME.share`, and `auto` by default: in this build each gateway then hands out a whole budget.

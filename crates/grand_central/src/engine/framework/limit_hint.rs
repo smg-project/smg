@@ -1,9 +1,9 @@
 //! The retry hint of a request that a rate limit refused.
 //!
-//! A limit keeps two budgets, one of requests and one of tokens: an amount
-//! a minute times its admission's share, or over the count of hosts that
+//! A limit keeps a budget of each amount that it states: an amount a
+//! minute times its admission's share, or over the count of hosts that
 //! the share follows, filled again evenly through the minute. A request
-//! that a limit in `enforce` refuses is shed under
+//! that a limit refuses is shed under
 //! [`ADMISSION_LIMIT`](crate::engine::decision::ADMISSION_LIMIT) with a
 //! hint: the seconds until every budget that refused it has room for it,
 //! from 1 up to 65535. Zero says that no retry helps: the request asks

@@ -190,23 +190,29 @@ One controller ran with one gateway under it, and with three where a line says s
 Two builds of main ran: `39b1c1f16` for the limit of 240 requests a minute, `46bd3ac71` for the rest.
 Each result is one run, counted over a measured window after a warm-up.
 
-One tenant flooded a limit of 240 requests a minute by tenant, while three other tenants each asked 119 to 136 a minute.
+One tenant flooded its budget of 240 requests a minute, while three other tenants each asked 119 to 136 a minute.
 
-- One gateway, `enforce`: the flooding tenant got 240 answers in each of four whole minutes.
-  Each of its 1,511 refusals in those minutes was a 429 under `policy_rate_limit_exceeded` with a `Retry-After` of 1 second, and no other tenant was refused.
+- With one gateway, the flooding tenant got 240 answers in each of four whole minutes.
+  Each of its 1,511 refusals in those minutes was a 429 under `policy_rate_limit_exceeded` with a `Retry-After` of 1 second.
+  No other tenant was refused.
   Between the controller's first and last read of those minutes, 239 seconds apart, its counters moved by 2,384 passed and 1,501 refused.
   The clients' rows of the same seconds count the same.
-- One gateway, `count-only`: nobody was refused, the flooding tenant got 1,298.2 answers a minute, and the controller counted 4,214 requests under `would-refuse`.
-- Three gateways, `enforce`: the tenant got 240 answers across the three in each of three whole minutes: one limit for all three, not one each.
+- With three gateways, the tenant got 240 answers across all three in each of three whole minutes.
   With a `share` of 0.333 written it got 240, 241 and 240: the controller's count reads no `share`.
-- Three gateways, `enforce`, the `share` of 0.333, and the controller's pod deleted under the load: every answer of the run was a 200 or the limit's 429.
-  Each gateway decided by its own engine for 18 to 19 seconds, and its own counter passed 143 to 148 requests and refused 13 to 15.
-  The tenant got 653 answers in the whole minute of the change, against 240 in the minute before it and 239 and 241 in the two after it.
-  Three counters passed its requests in that minute: the old controller's, then the gateways' own, then the new controller's, and a counter starts full.
+- With three gateways and a `share` of 0.333, the controller's pod was deleted under load.
+  Every answer of the run was a 200 or the limit's 429.
+  Each gateway decided by its own engine for 18 to 19 seconds.
+  Its own counter passed 143 to 148 requests and refused 13 to 15.
+  The tenant got 653 answers in the whole minute of the change.
+  It got 240 in the minute before and 239 and 241 in the two after.
+  The tenant drew on the first controller's budget, then each gateway's own budget, then the new controller's.
+  Each budget starts full.
 - A limit of 60 requests a minute, one client: 60 answers in each of two whole minutes.
   Each of its 118 refusals carried a `Retry-After` of 1 second, and each of the 118 requests it sent after that wait was answered.
-- A limit of 120,000 tokens a minute, eight clients that each asked 2,000 prompt tokens a request: 45 and 47 answers in two whole minutes, and 952 refusals.
-  That is fewer than the 60 a minute that 2,000 tokens a request would give: the run kept no token count, so what a request was charged was not read.
+- Eight clients each sent 2,000 prompt tokens a request under a limit of 120,000 tokens a minute.
+  They got 45 and 47 answers in two whole minutes, and 952 refusals.
+  At 2,000 tokens a request, one budget refills at 60 requests a minute.
+  The run kept no token count to show what each request was charged.
 
 A hold ran over six mock workers that each ran eight requests at a time; the controller read their load every ten seconds.
 One admission held the bands below 0 at a capacity of 8 a worker, over the workers' running and queued requests and the controller's own sends.
@@ -249,7 +255,7 @@ The gateways' own engines decided 646 of the window's 4,060,620 selections; in a
 The controller's `smg_grand_central_decide_busy_total` and `smg_grand_central_decide_budget_outlasted_total` stayed at 0 through both runs, and a gateway keeps no count of why it decided by itself.
 The runs give no cause for those selections.
 
-A limit by tenant of 1,000,000 requests a minute, over 1,024 tenants, was compared with no limit.
+The controller ran with 1,024 tenants, with and without a limit of 1,000,000 requests a minute per tenant.
 Each side ran two steps at 31,998 requests a second, and no request failed.
 Each cell below holds the two steps.
 The CPU and the bytes are a request's, with the controller's idle use taken off; the bytes are what its network interfaces received and sent.

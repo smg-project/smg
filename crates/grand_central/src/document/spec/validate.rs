@@ -363,7 +363,8 @@ fn resolve_signals(signals: &BTreeMap<String, SignalSpec>) -> Arc<[SignalColumn]
 /// engine would cut by a fact it is not told. It is noted in a build
 /// without the engine over worker lists too: that engine is the one that
 /// cuts a request's band. An entry that states no band only lists its
-/// tenant ([`check_tenants_listed`]), and every host takes it.
+/// tenant, for a binding or a rate limit to name ([`check_tenants_listed`],
+/// [`check_limits`](admission::check_limits)), and every host takes it.
 fn check_tenants(spec: &PolicySpec, told: bool, deferred: &mut Deferred) -> Result<(), SpecError> {
     let tenants = &spec.tenants;
     if tenants.contains_key("") {

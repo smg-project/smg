@@ -150,33 +150,31 @@ impl InProcess {
     ///   `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}`,
     ///   a counter: the requests at their first decision by the limit's
     ///   answer, a count of zero too. `rate_limit` is the limit's place in
-    ///   its admission's list, from zero. `result` is `passed`, `refused`,
-    ///   `would-refuse`, `no-tenant` or `past-bound`. No limit refuses a
-    ///   request under `count-only`, so `refused` reads zero. A count goes on
-    ///   across an applied document where the limit at that place of the
-    ///   admission's list counts by the same key, and states a kind of
-    ///   token as it did or none as it did. A limit that gains its first
-    ///   kind, or loses its last, counts from zero.
+    ///   its admission's list, from zero. `result` is `passed`, `refused`
+    ///   or `past-bound`. A count goes on across an applied document, for
+    ///   the limit at the same place of the admission's list. Where that
+    ///   document turns the limit's budget of output tokens on or off,
+    ///   the limit's rows start from zero, as a new limit's do, and a
+    ///   scrape reads that as a counter reset. Each tenant keeps what it
+    ///   has spent.
     ///
     ///   `amount` names the first amount that had no room for the
-    ///   request, under `refused` and `would-refuse`: `requests`,
-    ///   `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`,
-    ///   a row for each amount the limit states, and for one that it
-    ///   counted under a document before. Their sum is the
+    ///   request, under `refused`: `requests`, `tokens` or
+    ///   `output_tokens`, a row for each amount the limit states, and for
+    ///   one that it counted under a document before. Their sum is the
     ///   result's count. A row of another result bears no such label.
     /// - `smg_policy_admission_rate_limit_counters{admission,rate_limit}`,
-    ///   a gauge: the counters the limit holds now. A limit by admission
-    ///   holds one, and a limit by tenant one for each tenant whose budget
-    ///   is not full again, 65,536 at the most.
+    ///   a gauge: the counters the limit holds now, one for each tenant
+    ///   whose budget is not full again, 65,536 at the most. The one
+    ///   budget that the requests of no tenant share is not among them.
     /// -
     ///   `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}`,
-    ///   a counter: the tokens of the requests the limit charged, as their
-    ///   good ends told them. `kind` is `uncached`, `cached` or `output`. A
-    ///   limit that states a kind of token has the three rows, a count of
-    ///   zero too, and a limit that states none has no row. An end that
-    ///   states no count adds nothing, and an end that states its output
-    ///   alone adds to `output`. A count goes on across an applied document
-    ///   as the limit's counters do.
+    ///   a counter: the output tokens of the requests the limit charged,
+    ///   as their good ends told them. `kind` is `output`. A limit with a
+    ///   budget of output tokens, its own or a named tenant's, has the
+    ///   row, a count of zero too, and a limit with none has no row. An
+    ///   end that states no output adds nothing. A count goes on across an
+    ///   applied document under which the limit keeps such a budget.
     ///
     /// One more, under a document that states a tenant's highest band
     /// (`tenants`), with an admission or with none:

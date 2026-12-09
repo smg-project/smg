@@ -962,7 +962,7 @@ pub(super) fn runs(run: &Run) -> bool {
     );
     assert!(
         !super::admitted::refuses(run),
-        "--limit-mode refused takes a single request's cell: a pair's turn counts no limit's shed"
+        "--limit-refused takes a single request's cell: a pair's turn counts no limit's shed"
     );
     super::admitted::named(run, &mut document);
     let spec = super::admitted::applied(run, validated, &document);

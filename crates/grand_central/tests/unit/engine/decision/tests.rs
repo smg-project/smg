@@ -203,8 +203,6 @@ fn the_amount_of_a_limits_refusal_costs_the_refusal_no_byte() {
         (LimitAmount::Requests, "requests"),
         (LimitAmount::Tokens, "tokens"),
         (LimitAmount::OutputTokens, "output_tokens"),
-        (LimitAmount::UncachedTokens, "uncached_tokens"),
-        (LimitAmount::CachedTokens, "cached_tokens"),
     ];
     for pair in order.windows(2) {
         assert!(pair[0].0 < pair[1].0, "{pair:?}");

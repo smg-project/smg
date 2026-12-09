@@ -496,8 +496,8 @@ gateway                                           controller (leader)
   It runs no discovery, no health checker and no load monitor.
 
 - The gateway's own rate limiter is no part of this design: the gateway keeps it.
-  Its later home stands in the schema: the list `rate_limits` of an admission, which a document may write (section 14).
-  The engine counts such a limit at a request's first decision, and one in `enforce` refuses a request over its budget there, decided with the placement.
+  A policy spec sets its own limits in an admission's `rate_limits` list.
+  The engine checks each limit at the request's first decision and refuses the request if a budget has no room.
   It stands on three things.
   A decision can already refuse a request, with a reason and a time to retry.
   A lease's events say when a request starts and ends.

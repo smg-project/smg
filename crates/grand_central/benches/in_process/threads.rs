@@ -15,10 +15,11 @@
 //! under a switch that adds a word of its own to a counted run's line
 //! ([`fits`]).
 //!
-//! `--tenants N` has the requests of such a run under a limit by tenant
-//! take turns among `N` tenants, where they take turns among 1,024. Under
-//! `1` every request charges one counter: the most that callers can stand
-//! in each other's way at a limit. The line says the number (`tenants`).
+//! `--tenants N` has the requests of such a run under a limit, where each
+//! states a tenant, take turns among `N` tenants: they take turns among
+//! 1,024 with no such switch. Under `1` every request charges one counter:
+//! the most that callers can stand in each other's way at a limit. The
+//! line says the number (`tenants`).
 //!
 //! `--admission enforced-mix`: the callers take the tickets of one load
 //! limit ([`Mixed`]; the bench's `admitted` file says the admission). The
@@ -95,8 +96,8 @@ const CLOCK_TURNS: u64 = 1_000_000;
 
 /// Stops a run that states its tenants where its line would not say them
 /// or its requests would not state them: anywhere but by the clock, at
-/// the entry `place`, with no ticket, under a limit by tenant that passes,
-/// or in a queue of tickets (`enforced-queue`).
+/// the entry `place`, with no ticket, under a limit that passes requests
+/// which each state a tenant, or in a queue of tickets (`enforced-queue`).
 /// And a run by the clock that this file cannot make: on a cell whose
 /// callers make turns of their own or whose run is another file's, or
 /// under a switch whose word a counted run's line says and this one's
@@ -110,7 +111,7 @@ pub(super) fn fits(run: &Run) {
         && !admitted::refuses(run);
     assert!(
         run.tenants == 0 || states || run.ticketed == Ticketed::Queue,
-        "--tenants: a run by the clock (--seconds) at the entry `place`: with no ticket, under --limit tenant or both in a mode that passes, or a run of enforced-queue"
+        "--tenants: a run by the clock (--seconds) at the entry `place`: with no ticket, under --limit tenant or two with no --limit-refused, or a run of enforced-queue"
     );
     if run.seconds == 0 {
         return;
@@ -123,7 +124,6 @@ pub(super) fn fits(run: &Run) {
         && run.cold_kb == 0
         && run.publish_ms == 0
         && !run.new_keys
-        && !run.key_body
         && run.other_models == 0
         && run.labels == 0
         && run.lists == 1
@@ -131,7 +131,7 @@ pub(super) fn fits(run: &Run) {
         && !run.overloaded;
     assert!(
         plain,
-        "--seconds: a single request's cell whose callers ask the run's turn, with none of --cold-kb, --publish-ms, --new-keys, --key-body, --other-models, --labels, --lists, --unready and --overloaded"
+        "--seconds: a single request's cell whose callers ask the run's turn, with none of --cold-kb, --publish-ms, --new-keys, --other-models, --labels, --lists, --unready and --overloaded"
     );
     assert!(
         run.engines == 1 || !run.ticketed.by_many(),
@@ -575,8 +575,8 @@ pub(super) fn measured<'h>(
             stretch::<true, _>(run, &|| (), &turn),
         )
     };
-    assert_eq!(rate.placed, rate.turns, "a worker takes it");
-    assert_eq!(times.placed, times.turns, "a worker takes it");
+    assert_eq!(rate.placed, rate.turns, "{}", admitted::unplaced(run));
+    assert_eq!(times.placed, times.turns, "{}", admitted::unplaced(run));
     print!(
         "cell={} workers={} callers={} seconds={} decisions={} decisions_per_s={:.0} ns_per_decision={:.1} allocations_per_decision={:.4} spans={} p50_ns={} p99_ns={} clock_ns={}",
         run.cell.name,

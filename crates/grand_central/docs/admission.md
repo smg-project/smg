@@ -21,8 +21,7 @@ None of it is built, so this page still states the step as main has it.
 | The same section, on its answers | A full queue and a wait that ran out answer 503 by default, and a block `refusal` may state another status. |
 | [The road for the gateway's flags](#the-road-for-the-gateways-flags) | Rows 42 and 43 are replaced: a load limit bounds one worker, the scheduler's queue is the one wait, and a gateway refuses the five flags beside a spec. |
 | The same section, row 44 | The block `overload` leaves a binding, and `refuse_when_all_overloaded` stands on the filter `has-capacity`. |
-| The same section, row 40 | A limit `by: admission` goes with the word `by`. What caps all tenants together is an open question of the target design. |
-| [Count-only](#count-only) | The key `mode` goes from a scheduler and from a rate limit: what is written is enforced. |
+| [Count-only](#count-only) | The key `mode` goes from a scheduler: what is written is enforced. |
 | [What can go wrong](#what-can-go-wrong) | The second wait, for a prefill slot, goes with those flags. |
 | [Decisions for the maintainer](#decisions-for-the-maintainer) | The rows above turn decisions of that list, among them 2, 12, 13, 14, 26, 29, 31, 34, 42, 43, 44 and 57. |
 
@@ -43,7 +42,7 @@ It could not make it wait.
 This design changes four things that the crate stated.
 All four are on main.
 A section at the top holds each admission by name, where a spec reserved the block on a binding.
-Section 11 of [the design](design.md) reserved that block for a rate limit: it now names the list `rate_limits` in it, and [a limit comes beside the gateway's own](#where-a-rate-limit-fits).
+The admission's `rate_limits` list sets budgets [beside the gateway's own limiter](#where-a-rate-limit-fits).
 The plugin contract said a band is 0 without the gateway's priority scheduler: a gateway states one without it, and the contract now says 0 where the host states none.
 
 [Decision 6](design-decisions.md#decision-6-a-gateway-under-a-controller-that-gets-no-answer-in-time) of that design lets a gateway decide by itself when its controller is late: here that gateway places no request of a held band.
@@ -54,7 +53,7 @@ The plugin contract said a band is 0 without the gateway's priority scheduler: a
 [The road for the gateway's flags](#the-road-for-the-gateways-flags) proposes how a spec takes over the gateway's own admission.
 
 [A request's size](#a-requests-size) proposes a term by which a load limit sizes a request at the tokens its worker must compute.
-[One fact, three readers](#one-fact-three-readers) makes that estimate a fact of the request, which a match can read.
+[One fact, two readers](#one-fact-two-readers) makes that estimate a fact of the request, which a match can read.
 [Two labelled pools](#two-labelled-pools) notes what a spec states of two pools today, and [A word for lines](#a-word-for-lines) says why a spec writes `load_limits` and `rate_limits`.
 
 Built: both words, the fact, its match, a `single` load limit's term, a band's own queue, reserve and ageing, and a tenant's highest band, as far as [Build order](#build-order) says.
@@ -218,7 +217,7 @@ Those two sides at a controller are still to come: every other load limit refuse
 The deepest holder need not be the pick: a load scorer, the spill rule or the KV gate can choose another worker.
 The send then counts by what the picked worker holds.
 Past the read depth the estimate reads high instead: what lies deeper counts as uncached.
-The request's end is counted by its worker's own numbers, which [a limit](rate-limit.md) reads.
+At a good end, [a rate limit](rate-limit.md) reads the reported counts for its token budgets.
 
 **Where the estimate is taken, and how deep it reads.**
 Built, for a match: the model's index of cache events alone, in a host's own process and, on a `single` binding, at a controller.
@@ -244,7 +243,7 @@ No match takes an estimate from a tree or from the record of sent prefixes.
 
 - Past the depth the estimate overstates the uncached part.
   That is the safe side for a load limit, which holds the request longer than it must.
-  It is the wrong side for a match: [One fact, three readers](#one-fact-three-readers).
+  It is the wrong side for a match: [One fact, two readers](#one-fact-two-readers).
 
 - A spec that sizes long warm prompts raises the depth.
   At the bound a block of 16 tokens reads 131,040 tokens deep, and a larger block reads deeper.
@@ -333,7 +332,7 @@ On a load limit of `sent.requests` or `sent.tokens` it judges its load limits ne
 - No load limit reads output tokens.
   Nobody knows an answer's length at a decision, and the request's own bound, `request.max_output_tokens`, would hold a pool idle.
 
-- Output is counted at a request's end, where a limit reads it.
+- A rate limit counts reported output tokens at a request's good end.
 
 - **A pair.**
   The estimate is its prefill side's, from the naming of the prefills alone.
@@ -398,7 +397,7 @@ Each names a pool, a sum of named values (`used`) and one worker's capacity (`ca
 - **An encode request with an item, under a `single` or `pd-pair` binding.**
   The engine declines it under `binding`.
   Its binding's admission is asked first: rate limits charge it, `count-only` load limits count it, and no hold takes it.
-  A limit under `enforce` with no room sheds it under `admission-limit` instead.
+  A rate limit with no room sheds it under `admission-limit`.
 
 - **An encode request under a hold.**
   A held request has no decision: no encoder works ahead of its turn.
@@ -791,8 +790,9 @@ A host states that ticket with the wait left to it, as `RequestHold` does: one h
 No public name goes: `Unplaced::Queued` stays the answer to a queue that reaches a host which holds no request.
 Neither `Unplaced::Held` nor the new field stops a host's build: both types bear `#[non_exhaustive]` on main.
 
-Three shed names become public constants among the names the engine keeps, as `binding` is: `admission`, `admission-closed`, and `admission-limit`, which a limit in `enforce` sheds under.
-So a spec that names a host's own stage so is refused from then on.
+The engine keeps three shed names as public constants alongside `binding`.
+The hold sheds under `admission` or `admission-closed`, and a rate limit sheds under `admission-limit`.
+A spec that gives a host's own stage one of those names is refused.
 That is this design's fourth break, beside the oldest protocol number, the frame's new case and `DecideRequest`'s new fields.
 Main's doc of `refuses_under` already says that a later release may keep more names.
 A shed reason of the hold's own would need no kept name, but `ShedReason` is closed, and every host that answers each reason would break.
@@ -888,6 +888,7 @@ Decision 57 gave the block these three parts.
 
 - **Who is bound.**
   `"*"` bounds every request that no id names, one of no tenant too: a caller lifts no bound by leaving a fact out.
+  Every host takes a list of tenant ids with empty entries.
   A `max_priority` needs a host that states tenants and bands.
   The gateway's own bound stays, so the lower of the two holds.
 
@@ -1194,7 +1195,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 
 - Under a controller the ring is the fleet's: an ask states its tenant already.
   With no controller each gateway keeps a ring of its own.
-  A host that states no tenant refuses the order in an admission that is on, as it refuses a limit by tenant.
+  A host that states no tenant refuses the order in an admission that is on.
 
 - A ticket filed while its entry said another order stands in no line.
   Nor does an older leader's ticket filed ahead of a ticket of its band.
@@ -1217,14 +1218,13 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   The counts by band and the wait's series say which order a band needs.
   The gateway's scheduler builds first come, first served alone, in a form that a fair order by tenant can later replace.
 
-## One fact, three readers
+## One fact, two readers
 
-**The estimate is one fact of the request, and a load limit, a match and a rate limit read it by one rule.**
+**The estimate is one fact of the request, and a load limit and a match read it by one rule.**
 Built: the fact, the match that reads it and a `single` load limit's reading, as far as [Build order](#build-order) says.
 Built too: the reading of the two sides' load limits, for a pair and for an encode request, in a host's own process.
 
-A rate limit's reading is built for a single request in a host's own process: [the rate limit](rate-limit.md#build-order) says how far.
-Proposed and not built: those two sides' reading at a controller, and a rate limit's for a pair, an encode request and a controller's ask.
+Proposed and not built: those two sides' reading at a controller.
 
 The fact is the request's estimated uncached tokens: its prompt's tokens, less the deepest prefix that the host's record says a worker holds.
 Each reader takes it over the workers that it can send to.
@@ -1234,7 +1234,6 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 |---|---|---|
 | A load limit | Its binding's: the naming that the binding's profile makes. | It sizes a held request's part, on the term `sent.uncached_tokens`. |
 | A match, by `match.uncached_tokens` | The model's, and for a pair or an encode request its prefills alone: a match stands ahead of its binding. | It chooses the binding: a range from `min` to `max`, as `match.prompt_tokens` is. |
-| A limit | Its binding's, as a load limit's. | Where a limit counts tokens by kind, it charges its cached and its uncached budget by the fact, at the first decision. |
 
 - The fact is an estimate wherever it is read.
   A count comes at the request's end alone.
@@ -1255,7 +1254,6 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 |---|---|
 | Neither the match nor a load limit that reads the new term | In the crate's bench a single request 4 instructions at the most, a pair 10, an encode request 15, or 23 under a lent ring. [Cost](#cost) names the causes. |
 | Neither, under a profile that credits | 10.0 instructions more a decision, at 8 workers and at 64, on top of the row above: each send tests for a request of text. |
-| Neither, for a pair under an admission beside a limit that states tokens | 16 instructions more a decision at 8 workers and 17 at 64. Every other pair under an admission reads 16 to 54 fewer. |
 | Neither, for an encode request under no admission | 2 instructions more a decision, on top of the first row, by the placing call and by the engine's own entry. |
 | Neither, for an encode request that no admission holds, beside a binding that names one | 12 instructions more a decision by the placing call, and 7 by the engine's own entry. [Cost](#cost) has the classes. |
 | The match, on the index's road, under a profile that reads holders | One lookup more: about 3,180 instructions at 8 workers and about 5,420 at 64, for prompts of 1,024 to 2,048 tokens. |
@@ -1264,7 +1262,6 @@ No rule of a profile reads it, so the fact takes no name of its own in a spec.
 | The match, under the record of sent prefixes or a tree that the host lends | Proposed. One probe or one read-only descent more. A tree's walk is not counted yet: between 4,000 and 10,000. |
 | The load limit's new term alone | A held band's request: its binding's naming, earlier, and 365 to 1,111 instructions more than on a load limit of `sent.tokens`. A request that is not held takes no estimate. |
 | The load limit's new term, at each send | On top of the row above: 18.0 instructions a decision, and 372.9 to 389.5 under a profile that credits, where a send is written to two counts. |
-| The load limit's new term, since a limit reads the same naming | 8.9 to 63.1 instructions more a held band's request, on top of the term's rows above, with no rate limit written too. |
 | The load limit's new term, for a pinned key's request of a held band | Its pin by its one worker's record, behind its naming and its step: 1,091 instructions more at 8 workers and 1,093 at 64. |
 | The load limit's new term on a pair's two load limits | A held pair: 927 to 1,913 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
 | The load limit's new term on an encode request's two load limits | A held encode request: 875 to 2,352 instructions more than on load limits of `sent.tokens`. [Cost](#cost) has the cells. |
@@ -1578,8 +1575,8 @@ A flag passes three steps, each in a release of its own:
 | 37 | The priority scheduler: `--priority-scheduler-enabled` and its three other flags. | An admission whose `scheduler` holds every band by its `queues`, and the section `tenants`. | A floor. Preemption of [some kinds of request](hold-low-priority-requests.md#which-requests-it-holds); no case yet on `epd` or under a controller. A request parked with its body unread. More than 1,024 tenant ids. | Step 1 with piece 5, by decision 18. Step 2 once pieces 5 and 8 have run in a cluster. Step 3 once no engine-off gateway needs it. |
 | 38 | The request queue: `--queue-size`, and the first job of `--queue-timeout-secs`. | None. The queue waits for a permit of one process. | | It stays, beside `--max-concurrent-requests`. |
 | 39 | The bound ahead of selection: the second job of `--queue-timeout-secs`, in the gRPC router alone. | None. A queue's `timeout_ms` bounds a ticket's wait, which is another clock. | See a gateway's own lag: no load limit reads tokenization, or a wait for a controller's answer. | It stays the gateway's own, under a flag name of its own whose default is the old flag's value. |
-| 40 | A process's rate: `--rate-limit-tokens-per-second`. | The nearest is a limit `by: admission`, from [the rate limit's page](rate-limit.md): a minute's budget, with `burst_s` for what passes at once. | A second's rate whose burst is a bound on requests in flight, for one process. | It stays. |
-| 41 | The tenant rate limiter: `--tenant-rate-limit-enabled` and `--tenant-rate-limit-config`. | An admission's `rate_limits`. | Amounts of their own for any number of tenants. A model's rule on a tenant's budget. | It stays. The row is put again once the spec's limit has run beside it. |
+| 40 | A process's rate: `--rate-limit-tokens-per-second`. | A [rate limit](rate-limit.md) gives each tenant its own minute's budget, with `burst_s` for what passes at once. | A second's rate whose burst is a bound on requests in flight, for one process. | It stays. |
+| 41 | The tenant rate limiter: `--tenant-rate-limit-enabled` and `--tenant-rate-limit-config`. | An admission's `rate_limits`. A limit may set amounts for any tenant listed in the spec. | Amounts of their own for more than 1,024 named tenants. A model's rule within a tenant's entry. | It stays. The row is put again once the spec's limit has run beside it. |
 | 42 | The prefill admission: `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`. | The filter `has-capacity` reads it, and a load limit bounds the pool. | Bound each worker: a load limit sums a pool. Hold a request for one worker's slot. | It stays until a load limit can bound one worker, which is a design of its own. |
 | 43 | A decode worker's rooms: `--pd-admission-wait-secs`, and `--disable-pd-admission`, which leaves admission to the decode engine. | The filter `has-room` reads them. | Claim a room, and wait for one. | They stay, with the row above. |
 | 44 | The overload switches: `--worker-overload-protection`, `--disable-worker-overload-protection` and `--worker-overload-shed`. | A binding's `overload.enabled` and `overload.shed_when_all_vetoed`, built. | Nothing. Under a supplied spec its words are in force today. With none, the flags set the two words of the spec that the gateway builds. | Step 1 is on main beside `--policy-spec`. Step 2 once the row is decided. Step 3 once no engine-off gateway needs them. The threshold flags stay: no spec states one. |
@@ -1974,7 +1971,7 @@ Log lines come at an edge, and none at a request:
 
 - **A request's size, as built on a `single` load limit.**
   A held band's request takes its binding's naming of holders ahead of the load limits, where one reads the new term.
-  [One fact, three readers](#one-fact-three-readers) counts that cost.
+  [One fact, two readers](#one-fact-two-readers) counts that cost.
 
 - **A send counted at the prompt left to prefill tests for a request of text.**
   Under a load limit of the term, the `cache_aware` preset over an index that names holders pays 18.0 instructions more a decision, at 8 workers and at 64.
@@ -1997,8 +1994,6 @@ Log lines come at an edge, and none at a request:
 - **A pair of a spec without the term pays nothing for it by count**: under an admission it reads 16 to 54 fewer.
   With no admission a pair moves by 18 at the most, a single request under an admission by 6, and main's six cells by 3.
 
-- **The exception is a pair beside a limit that states tokens**: 16 instructions more at 8 workers and 17 at 64.
-
 - **Those counts are one reading a side, on one lock file, and older than ageing**, which turned the tickets and bookings that their cells run.
 
 - **An encode request's two load limits, as built.**
@@ -2020,7 +2015,7 @@ Log lines come at an edge, and none at a request:
 
 - **A match by the estimate, as built.**
   A spec that states the field builds every request whole, hashes its prompt and looks its deepest holder up, once a call.
-  [One fact, three readers](#one-fact-three-readers) counts what that costs.
+  [One fact, two readers](#one-fact-two-readers) counts what that costs.
 
 - **A pair's match** takes that lookup over its prefills alone, once a call.
   No cell counts it over an index that names holders, and none counts a pair's decode decided again.
@@ -2276,11 +2271,10 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
     The limiter stays ahead of the hold, and the charge bounds a client that retries against a full hold.
     The cost: a tenant pays for a request that no worker served.
 
-28. The word `rate_limits`, reserved beside `load_limits` for [a rate limit](#where-a-rate-limit-fits).
-    Recommended: reserve it now and refuse it when written.
-    Bindings that share one budget name one admission.
-    The limit's design is a page of its own, and the gateway's own limiter stays.
-    [That page](rate-limit.md) since gave the word a shape.
+28. The list `rate_limits` stands beside `load_limits` in an admission.
+    Bindings that name one admission share its limits, with a separate budget for each tenant.
+    Requests that state no tenant share one budget per limit.
+    [Where a rate limit fits](#where-a-rate-limit-fits) places it beside the gateway's own limiter.
 
 29. A scheduler's list `queues`: at most four queues, each for a range of bands.
     Recommended: yes.
@@ -2340,9 +2334,9 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
 
 49. A decode pool's load limit sizes a request at its whole prompt, and no load limit reads output tokens.
     Recommended: yes.
-    Output is counted at a request's end, by a limit.
+    A rate limit counts reported output tokens at a request's good end.
 
-50. One fact of the request, its estimated uncached tokens, read by a load limit, a match and a rate limit under one rule.
+50. One fact of the request, its estimated uncached tokens, read by a load limit and a match.
     Recommended: yes, and with no name in a profile's rule.
     `has-room` judges one worker, and the fact is the deepest holder's.
 

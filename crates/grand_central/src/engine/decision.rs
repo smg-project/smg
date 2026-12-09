@@ -434,14 +434,8 @@ pub enum LimitAmount {
     Requests,
     /// The tokens of every kind together: `tokens_per_minute`.
     Tokens,
-    /// The tokens of the answers: a budget of output tokens.
+    /// The tokens of the answers: `output_tokens_per_minute`.
     OutputTokens,
-    /// The part of the prompts that a worker computes: a budget of
-    /// uncached input tokens.
-    UncachedTokens,
-    /// The part of the prompts that a worker takes from a cache: a budget
-    /// of cached input tokens.
-    CachedTokens,
 }
 
 impl LimitAmount {
@@ -453,8 +447,6 @@ impl LimitAmount {
             Self::Requests => "requests",
             Self::Tokens => "tokens",
             Self::OutputTokens => "output_tokens",
-            Self::UncachedTokens => "uncached_tokens",
-            Self::CachedTokens => "cached_tokens",
         }
     }
 }

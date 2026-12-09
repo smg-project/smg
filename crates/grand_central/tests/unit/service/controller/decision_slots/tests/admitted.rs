@@ -140,7 +140,7 @@ async fn a_pair_of_a_held_band_is_judged_at_a_controllers_decider() {
 
 /// A document of generation 1 whose pair binding names the admission
 /// `batch`: on with no load limit, under one limit of sixty tokens a
-/// minute by admission, in `enforce`. It is validated over the catalog a
+/// minute. It is validated over the catalog a
 /// controller serves.
 fn limiting_pairs() -> AppliedSpec {
     let document = r#"{
@@ -149,7 +149,7 @@ fn limiting_pairs() -> AppliedSpec {
           "view": { "max_report_age_ms": 60000 },
           "profiles": { "p": { "pick": "random" } },
           "admissions": { "batch": {
-            "rate_limits": [{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]
+            "rate_limits": [{ "tokens_per_minute": 60 }]
           } },
           "bindings": [
             { "plan": "pd-pair",

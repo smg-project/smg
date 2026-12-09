@@ -10077,6 +10077,14 @@ impl Engine {
     /// one, with its ended sends. That count hands the copy each word the
     /// standing engine tells it from the copy's read on, a rank's first
     /// send too (`DispatchCredit::copy_told`).
+    ///
+    /// An admission's rate limits take no part in this call. A limit's
+    /// counters are dated on the clock of the engine that charges them,
+    /// the one in its host's process, and this call reads no clock: a
+    /// counter taken over here would be filled again by another clock's
+    /// time. That engine's apply has them take over, settled, on its one
+    /// clock (`Admitted::succeed_limits`). Under an engine made anew a
+    /// limit starts full.
     pub fn succeed(&self, standing: &Engine) {
         self.succeed_counts(standing);
         #[cfg(feature = "in-process")]

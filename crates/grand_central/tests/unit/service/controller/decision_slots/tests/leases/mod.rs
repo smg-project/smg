@@ -27,7 +27,6 @@ async fn a_decision_is_handed_to_its_stream_as_it_was_made_and_a_busy_as_its_fra
         lease: Some(leased),
         encode: None,
         minted: None,
-        would_refuse: None,
     })) = handed
     else {
         panic!("a decision as it was made, with its lease: {handed:?}");

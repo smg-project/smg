@@ -17,7 +17,6 @@ It turns these words of [The spec](#the-spec), which stand below as main has the
 | `scheduler.queues`: 1 to 4, each a range of bands | 1 to 8, each of one priority value. |
 | `scheduler.mode` | Removed: a scheduler that is written holds requests. |
 | `share: auto` in a gateway, which states no count of gateways: `auto` reads the whole | A gateway takes one part in as many as there are gateways. A number still states the part. |
-| `rate_limits`, whose words stand on [The rate limit](rate-limit.md#the-spec) | `by`, `mode` and the two kinds of input tokens go. A limit is each tenant's own budget. |
 | The two example specs | Their filter `not-overloaded`, their `used` maps, their ranges of bands and their `mode` are main's. |
 
 The target design also adds words that this page does not have: a block `refusal`, a queue's `limit_percent` and `preemptible`, and a table `view.priority`.
@@ -43,12 +42,15 @@ An admission's fields:
 | `scheduler.size` | The most tickets the scheduler holds in one host, over all its queues. | 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
 | `scheduler.queues` | The queues, each a range of bands with a size and a longest wait of its own. [A scheduler by band](admission.md#a-scheduler-by-band) lists a queue's words. | 1 to 4. | Required |
 | `share` | The part of a load limit's room one host may use, where several hosts decide alone. Below 1, or where `auto` follows a count, a `count-only` pass stays booked. | Above 0, at most 1, or `auto`: one part of as many as the host counts, and the whole in a host that states no count. | `auto` |
-| `rate_limits` | The limits, each a budget for a minute. [The rate limit](rate-limit.md#the-spec) lists a limit's words. | At most 4. | None |
+| `rate_limits` | Each limit gives each tenant its own budget for a minute. [The rate limit](rate-limit.md#the-spec) lists a limit's words. | At most 4. | None |
 
 **An admission states `load_limits`, `rate_limits` or both.**
 With no load limit it holds no request, and it writes no `scheduler`.
 With a load limit it writes one: the two come together.
-A limit of an admission that is on counts under `count-only` and refuses under `enforce`, and [the rate limit](rate-limit.md) says where.
+
+A rate limit of an admission that is on refuses a request that has no room in its budget.
+Requests that state no tenant share one budget of the limit's own amounts.
+A limit's `tenants` can give a listed tenant amounts of its own.
 
 **A binding's `admission` takes a name of that section, and an admission that a binding names is on.**
 One that no binding names is checked for its shape and does nothing: no series, no judging and no cost.
@@ -67,10 +69,11 @@ It also refuses these:
 | The seven words of the old layout | Each where it is written, in a text that names its new place: [the field reference](spec-field-reference.md#the-seven-words-of-the-old-layout) lists them, and an eighth of a `has-room` rule. |
 | `admissions.NAME` | An admission that is on with no load limit and no rate limit. |
 | `admissions.NAME.rate_limits` | A fifth limit, and a limit of an admission that is on in a build that counts none: one without the `in-process` feature. |
-| `admissions.NAME.rate_limits[N]` | A limit that states no amount. |
-| `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. |
+| `admissions.NAME.rate_limits[N]`, `admissions.NAME.rate_limits[N].tenants.ID` | A limit or tenant entry that states no amount. |
+| `admissions.NAME.rate_limits[N].tenants` | An id outside the document's `tenants`, or `*`. |
+| `admissions.NAME.rate_limits[N].tenants` | Tenant entries in an admission that is on, under a host that states no tenant. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. |
-| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount times a `share` written as a number is under 1. |
+| `admissions.NAME.rate_limits[N].AMOUNT`, `admissions.NAME.rate_limits[N].tenants.ID.AMOUNT` | An amount of zero, or an amount that a `share` written as a number brings under 1 in an admission that is on. |
 | `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a load limit reads a `load.` name, or that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
 | `bindings[N].admission` | A load limit's side that the binding's plan does not have, and a pair's load limit that names none. |

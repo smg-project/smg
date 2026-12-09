@@ -262,7 +262,6 @@ fn pick_of(rows: &[WorkerId]) -> Answer {
             targets: rows.iter().map(target).collect(),
         })),
         trace: None,
-        would_refuse: 0,
     })
 }
 
@@ -1014,7 +1013,7 @@ async fn the_host_decides_where_its_controller_gives_no_answer() {
 }
 
 /// A host's engine that decides by turns under an admission of one limit:
-/// two requests a minute in `enforce`, at a share of a half. The host's own
+/// two requests a minute at a share of a half. The host's own
 /// budget is one request a minute.
 fn limited() -> InProcess {
     let written = r#"{
@@ -1023,7 +1022,7 @@ fn limited() -> InProcess {
         "profiles": { "round_robin": { "filter": ["healthy"], "pick": "round-robin" } },
         "admissions": { "batch": {
             "share": 0.5,
-            "rate_limits": [{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]
+            "rate_limits": [{ "requests_per_minute": 2 }]
         } },
         "bindings": [{ "match": { "model": "*" }, "profile": "round_robin", "admission": "batch" }]
     }"#;
@@ -1564,7 +1563,6 @@ fn pairs_under(rows: &[(WorkerId, WorkerId)], sides: &[proto::Side]) -> Answer {
             targets: rows.iter().map(target).collect(),
         })),
         trace: None,
-        would_refuse: 0,
     })
 }
 

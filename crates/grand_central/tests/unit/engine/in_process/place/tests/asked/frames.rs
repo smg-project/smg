@@ -226,8 +226,7 @@ async fn the_frame_states_the_size_a_request_states_of_its_body() {
 }
 
 /// The frame states the tenant its request states, and none for a request
-/// that states none: its controller passes such a frame through a limit
-/// by tenant uncounted.
+/// that states none. A limit charges the latter to its shared budget.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_no_tenant_for_a_request_that_states_none() {
     let mut peer = Peer::new(2);

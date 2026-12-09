@@ -397,10 +397,6 @@ fn decision(d: &Decision, l: &Lease, exposure: &Exposure) -> proto::Decision {
                     Some(decision::LimitAmount::Requests) => proto::LimitAmount::Requests,
                     Some(decision::LimitAmount::Tokens) => proto::LimitAmount::Tokens,
                     Some(decision::LimitAmount::OutputTokens) => proto::LimitAmount::OutputTokens,
-                    Some(decision::LimitAmount::UncachedTokens) => {
-                        proto::LimitAmount::UncachedTokens
-                    }
-                    Some(decision::LimitAmount::CachedTokens) => proto::LimitAmount::CachedTokens,
                 }) as i32,
             }),
             &shed.trace,
@@ -417,8 +413,6 @@ fn decision(d: &Decision, l: &Lease, exposure: &Exposure) -> proto::Decision {
         leases: vec![lease(l, exposure)],
         outcome: Some(outcome),
         trace: Some(t.wire()),
-        // A controller's answer states it: the lifecycle shows none.
-        would_refuse: proto::LimitAmount::Unspecified as i32,
     }
 }
 

@@ -231,7 +231,7 @@ use crate::{
         decision_slot::DecisionSlot,
         explain::{DecisionRecord, SampleCount, Samples},
         framework::{release, Engine, Issuing},
-        in_process::{self, Asker},
+        in_process::Asker,
         view::{fingerprint, Phase},
     },
     service::{
@@ -998,13 +998,6 @@ impl Deciding {
         let decided = catch_unwind(AssertUnwindSafe(|| {
             self.decide(&request, gateway, received)
         }));
-        // The amount that a rate limit under `count-only` had no room for,
-        // as the request's charge left it with this thread: taken behind
-        // each frame's decision, whatever became of it, so the next frame
-        // finds none. A decision that leaves states it. The word of a
-        // frame that is answered `Busy`, or whose decision panicked, ends
-        // here.
-        let would_refuse = in_process::take_would_refuse();
         let caught = mem::take(&mut self.caught);
         let faulted = decided.is_err() || caught;
         let answer = match decided {
@@ -1035,7 +1028,6 @@ impl Deciding {
                     lease,
                     encode,
                     minted,
-                    would_refuse,
                 }
             }
             Ok(Err(reason)) => {

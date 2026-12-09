@@ -434,7 +434,7 @@ impl<S> Answers<S> {
     /// each under the reasons a decider gives where its own last read
     /// finds the same.
     fn fenced(&self, decided: wire::Decided) -> proto::DecideAnswer {
-        let (id, term, decision, lease, encode, minted, would_refuse) = match decided {
+        let (id, term, decision, lease, encode, minted) = match decided {
             wire::Decided::Decision {
                 id,
                 term,
@@ -442,8 +442,7 @@ impl<S> Answers<S> {
                 lease,
                 encode,
                 minted,
-                would_refuse,
-            } => (id, term, decision, lease, encode, minted, would_refuse),
+            } => (id, term, decision, lease, encode, minted),
             wire::Decided::Frame(frame) => return frame,
         };
         let deciders = &self.shared.deciders;
@@ -457,7 +456,7 @@ impl<S> Answers<S> {
             None
         };
         let Some((reason, release)) = stopped else {
-            return wire::decided(id, term, &decision, lease.as_ref(), encode, would_refuse);
+            return wire::decided(id, term, &decision, lease.as_ref(), encode);
         };
         if let Some(leased) = lease {
             self.hand.given_up(&leased, release);

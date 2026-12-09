@@ -319,8 +319,7 @@ fn a_queues_order_but_fifo_needs_its_threshold() {
 
 /// `tenant-fair` files a ticket by its request's tenant. Under a host that
 /// states no tenant, an admission that a binding names is refused at its
-/// first queue that says the word, as not in this build, as a rate limit
-/// by tenant is refused there. A host that states tenants takes it, and
+/// first queue that says the word. A host that states tenants takes it, and
 /// every host takes the same admission where no binding names it.
 #[test]
 fn a_host_that_states_no_tenant_refuses_the_tenant_fair_order() {
@@ -359,7 +358,7 @@ fn a_word_that_is_no_order_is_the_readers_refusal() {
 #[test]
 fn an_admission_with_no_load_limit_that_lists_a_queue_is_refused() {
     let limited = json!({
-        "rate_limits": [{ "by": "admission", "requests_per_minute": 60 }],
+        "rate_limits": [{ "requests_per_minute": 60 }],
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [queue(json!({ "max": -1 }))]

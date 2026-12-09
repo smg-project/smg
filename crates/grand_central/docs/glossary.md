@@ -188,8 +188,8 @@ Every word here is one the crate's own pages use.
 | `reopen` | The share of a load limit's ceiling at which a crossed load limit clears; 0.9 by default. | |
 | ticket | A held request's place in the queue. | |
 | turn | The moment a held request may go on to its profile. | A step of a `round-robin` rotation, and a suffix that `strip_lineage` takes off a key. |
-| `count-only` | The mode of a scheduler or of a rate limit that judges and counts, and holds or refuses nothing; no log line comes at a request. | |
-| `enforce` | The mode in which a scheduler also holds, and a rate limit also refuses. | The apply mode `ENFORCE`. |
+| `count-only` | The mode of a scheduler that judges and counts, and holds or refuses nothing. No log line comes at a request. | |
+| `enforce` | The mode in which a scheduler also holds. | The apply mode `ENFORCE`. |
 | `would-hold` | A count under `count-only`: a request of a held band that the load limits would hold. | |
 | `share` | The part of a load limit's room and of a rate limit's budget that one host may use. | The `share` of `warmup-slice`, its part of the cache misses, and a canary's share of a binding's requests. |
 
@@ -199,10 +199,8 @@ Every word here is one the crate's own pages use.
 
 | Term | What it means | Not to be confused with |
 |---|---|---|
-| rate limit | A budget of requests or tokens a minute, for each tenant or for the admission as a whole. | A load limit's ceiling: the use at which the load limit is crossed. |
+| rate limit | Each tenant's own budget of requests, total tokens or output tokens a minute. Requests that state no tenant share one budget. | A load limit's ceiling: the use at which the load limit is crossed. |
 | budget | The amount a rate limit allows; it refills evenly, the whole amount in a minute. | At the service, a request's budget: the time the service is given to decide it. |
-| kind of token | One of the three parts of a request's tokens that a rate limit can budget by itself: uncached input, cached input or output. | An index's `kind`: `tree` or `hash`. |
-| `by: admission` | A limit's setting for one budget that every request of the admission draws on; `by: tenant`, the default, keeps a budget for each tenant. | |
 | true up | To correct a request's charge when the request succeeds: the prompt's true count, plus the answer's tokens. The page on rate limit tenants says that the charge is corrected. | |
 | fingerprint | An eight-byte stand-in for a text, such as a tenant's key: Grand Central gets the fingerprint and no text of the key. | |
 

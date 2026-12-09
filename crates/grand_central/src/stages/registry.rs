@@ -609,15 +609,18 @@ impl StageRegistry {
     /// catalog, and a binding's canary by `tenants`. Over any other it
     /// refuses each field as not in this build: under a host that states
     /// no tenant such a binding, or such a canary, would take no request.
-    /// Over any other it also refuses a limit by tenant of an admission
-    /// that is on, at the limit's `by`: such a limit would count nobody.
+    /// Over any other it also refuses the amounts that a rate limit of an
+    /// admission that is on states for a tenant, at the limit's `tenants`:
+    /// they would be nobody's. Every request of such a host counts under
+    /// the limit's one budget of the requests of no tenant.
     /// So it refuses a queue's order by tenant of such an admission
     /// (`order: tenant-fair`), at the queue's `order`: every ticket would
     /// stand in one line.
-    /// A document's `tenants`, which states a tenant's highest priority
-    /// band, is taken over a catalog that says this word and the band's
-    /// ([`Self::stating_priorities`]). Over any other the section is
-    /// refused as not in this build: no band would be cut.
+    /// A document's `tenants` that states a tenant's highest priority
+    /// band is taken over a catalog that says this word and the band's
+    /// ([`Self::stating_priorities`]). Over any other such a section is
+    /// refused as not in this build: no band would be cut. A section that
+    /// states no band lists its tenants alone, and every catalog takes it.
     /// The word is said of every plan the host places: a pair's request
     /// and an encode request state their tenant as a single request does,
     /// and a `pd-pair` or an `epd` binding matches by it.
@@ -647,8 +650,9 @@ impl StageRegistry {
     /// The validator takes a binding that states `match.priority` over
     /// this catalog. Over any other it refuses the field as not in this
     /// build: under a host that states no band every request is in band
-    /// zero. A document's `tenants` needs this word beside the tenant's
-    /// ([`Self::stating_tenants`]). The word is said of every plan the
+    /// zero. A document's `tenants` that states a highest band needs this
+    /// word beside the tenant's ([`Self::stating_tenants`]). The word is
+    /// said of every plan the
     /// host places, a pair's request and an encode request too: a
     /// `pd-pair` or an `epd` binding matches by the band.
     ///

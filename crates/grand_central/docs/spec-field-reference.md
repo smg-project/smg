@@ -219,16 +219,41 @@ A queue that states its `size` and `timeout_ms` alone reserves nothing, does not
 
 ### `admissions.<name>.rate_limits[]`
 
+A rate limit gives each tenant its own budget and states at least one amount of its own.
+When a binding names the admission, the engine over worker lists refuses requests that have no room.
+Requests that state no tenant share one budget of the limit's own amounts.
+
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `by` | string | `tenant` or `admission` | `tenant` | Whose budget the limit is. |
 | `requests_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in requests a minute. |
 | `tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget | The budget in tokens of every kind together a minute. |
-| `uncached_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in uncached input tokens a minute: the part of a prompt that the worker computes. |
-| `cached_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in cached input tokens a minute: the part of a prompt that the worker takes from its cache. |
 | `output_tokens_per_minute` | integer | 1 to 4294967295 | Unset: no budget of its own | The budget in output tokens a minute: the tokens of the answer. |
 | `burst_s` | integer | 1 to 60 | `60` | The seconds of each amount that a limit's counter holds: what bounds a burst. |
-| `mode` | string | `count-only` or `enforce` | `count-only` | Whether the limit refuses, or only judges and counts. |
+| `tenants` | map of tenant id to amounts | Each id listed in the document's `tenants`, except `*` | Empty | The amounts a named tenant has in place of the limit's. |
+
+`tokens_per_minute` charges the whole stated prompt at the decision.
+A good end corrects that charge if the request reports its true prompt count.
+Each token budget that applies charges the reported answer tokens at that end.
+
+#### `admissions.<name>.rate_limits[].tenants.<id>`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `requests_per_minute` | integer | 1 to 4294967295 | The limit's amount | The tenant's budget in requests a minute. |
+| `tokens_per_minute` | integer | 1 to 4294967295 | The limit's amount | The tenant's budget in tokens of every kind together a minute. |
+| `output_tokens_per_minute` | integer | 1 to 4294967295 | The limit's amount | The tenant's budget in answer tokens a minute. |
+
+The limit's `burst_s` and the admission's `share` apply to every tenant.
+Where the host states no tenant, a limit without tenant entries counts every request under the shared budget.
+
+| Where the refusal points | What it says |
+|---|---|
+| An unknown key in a limit or a tenant entry, including `by`, `mode`, `uncached_tokens_per_minute` or `cached_tokens_per_minute` | “unknown field” and the key |
+| A limit or tenant entry with no amount | “one amount at least: `requests_per_minute`, `tokens_per_minute` or `output_tokens_per_minute`” |
+| An amount of zero in either | “a whole number from 1 to 4294967295” |
+| The limit's `tenants`, for an unlisted id or `*` | “the id of a tenant that the document's `tenants` lists, and not `*`” |
+| The amount's own path in an admission that is on, checking each limit's amounts before its tenants' | “a rate limit's amount that times `share` is under 1” |
+| A limit's `tenants` with an entry in an admission that is on, under a host that states no tenant | “a rate limit's amounts for a tenant, under a host that states no tenant” |
 
 ### The seven words of the old layout
 
@@ -258,7 +283,10 @@ The reader refuses `enabled` on an admission as an unknown field.
 | `max_priority` | integer | A signed 32-bit integer | Unset: no bound | The tenant's highest priority band: the engine cuts the band a request of the tenant states to it. |
 
 The key `"*"` is every request that no id names, and a request of no tenant too.
-A binding's `match.tenant` and each of its `canary.tenants` must be listed by their own ids.
+A binding's `match.tenant`, each of its `canary.tenants` and each id under a rate limit's `tenants` must be listed by their own ids.
+Every host accepts a list of tenant ids with empty entries.
+A `max_priority` needs a host that states tenants and priority bands and a build with the `in-process` feature.
+Otherwise the refusal at `tenants` says “a tenant's highest band”.
 
 ## `plans.pd-pair`
 

@@ -456,7 +456,7 @@ fn three_lists_with_no_item_are_estimated_over_their_prefill_list_under_a_pair_b
 #[test]
 fn a_declined_request_with_an_item_is_charged_by_the_binding_its_estimate_names() {
     let mut document = cold_pairs_document();
-    let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
+    let limits = json!([{ "requests_per_minute": 1 }]);
     let admission = serde_json::from_value(json!({ "rate_limits": limits }));
     let admission = admission.expect("a well-formed admission");
     document.admissions.insert("cold".to_owned(), admission);

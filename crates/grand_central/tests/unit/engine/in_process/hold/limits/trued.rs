@@ -13,18 +13,17 @@ use crate::{
     document::spec::AppliedSpec,
     engine::framework::{
         admission::booked::tests::charged as kept_words,
-        limits::{Answer, TENANTS},
+        limits::{judge, TENANTS},
     },
     stages::registry::StageRegistry,
-    tracking::lease::{Outcome, TransportClass},
+    tracking::lease::{Outcome, ReleaseReason, TransportClass},
 };
 
 /// `document` as [`holding`] makes it, whose admission states one limit
-/// too: sixty tokens a minute by admission, in `enforce`. A token fills
-/// again in a second.
+/// too: sixty tokens a minute. A token fills again in a second.
 fn sixty(document: PolicySpec, load_limits: Value, queue_size: u16) -> PolicySpec {
     let mut document = holding(document, 1, load_limits, queue_size);
-    let limits = json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]);
+    let limits = json!([{ "tokens_per_minute": 60 }]);
     for admission in document.admissions.values_mut() {
         admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
@@ -50,7 +49,7 @@ fn spent(engine: &InProcess, tokens: f64) {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
     let limits = admitted.expect("an admission is on").limits_of(0);
-    let spent = limits[0].spent(0).expect("a limit by admission");
+    let spent = limits[0].spent(0).expect("the shared counter");
     let stands = (tokens - 5.0..=tokens).contains(&spent);
     assert!(stands, "{spent} tokens are spent, not about {tokens}");
 }
@@ -202,6 +201,36 @@ async fn turned_and_ended(pushed: bool, end: Outcome) -> &'static InProcess {
     engine
 }
 
+/// Giving up a ticket keeps the charge from its first ask. Only the
+/// requests that took a lease keep a word for their ends.
+#[test]
+fn a_hold_that_ends_with_no_turn_keeps_its_charge() {
+    let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let engine = hosted(&sixty(stock("round_robin"), load_limits, 1));
+    let members = PublishedList::new(pool(2));
+    let place = |body_tokens| {
+        engine.place(&PlaceRequest {
+            body_tokens,
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+    };
+    let fitted: Vec<_> = (0..2).map(|_| place(5).expect("room")).collect();
+    let waits = place(20).map(drop);
+    let Err(Unplaced::Held(ticket)) = waits else {
+        panic!("the load limit is full: {waits:?}");
+    };
+    assert_eq!(kept(engine), (2, 2));
+    engine.give_up(ticket, ReleaseReason::ClientGone);
+    spent(engine, 30.0);
+    assert_eq!(kept(engine), (2, 2), "a ticket leaves no word");
+    drop(fitted);
+    engine.sweep(Instant::now());
+    let again = place(20).expect("room on the load limit");
+    assert_eq!(charged(engine), 4, "a new arrival");
+    spent(engine, 50.0);
+    drop(again);
+}
+
 /// A ticket's turn gives back where the document that issued the ticket
 /// is the one in force: its limits charged the request. A ticket that
 /// waited across a pushed document takes the word that takes alone, for a
@@ -219,7 +248,7 @@ async fn a_ticket_that_waited_across_a_push_is_given_nothing_back() {
 }
 
 /// A ticket's turn behind an uncounted pass gives back nothing that
-/// another request of its tenant took. The table of a rate limit by tenant is
+/// another request of its tenant took. The table of tenants is
 /// full, so a new tenant's request passes uncounted, and it takes a
 /// ticket: its load limit is full. The upkeep drops the counters that have
 /// filled again, and another request of the tenant, of a band the
@@ -234,7 +263,7 @@ async fn a_tickets_turn_behind_an_uncounted_pass_gives_back_nothing_of_another_r
     // Two workers of one send each: the load limit's ceiling is two.
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
     let mut document = holding(stock("round_robin"), 1, load_limits, 1);
-    let limits = json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]);
+    let limits = json!([{ "tokens_per_minute": 60 }]);
     for admission in document.admissions.values_mut() {
         admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
@@ -248,45 +277,43 @@ async fn a_tickets_turn_behind_an_uncounted_pass_gives_back_nothing_of_another_r
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
-    // One request of forty tokens, of `tenant` and of the band `priority`.
-    let place = |tenant: Option<&'static str>, priority: i32, ticket: Option<Ticket>| {
+    let place = |tenant: Option<&'static str>, body_tokens, priority, ticket| {
         engine.place(&PlaceRequest {
             tenant,
-            body_tokens: 40,
+            body_tokens,
             ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
         })
     };
-    // Two requests of no tenant fill the load limit: no rate limit by
-    // tenant reads one.
+    // Two requests share ten tokens and fill the load limit.
     let fitted: Vec<_> = (0..2)
-        .map(|_| place(None, -100, None).expect("room"))
+        .map(|_| place(None, 5, -100, None).expect("room"))
         .collect();
     // As many other tenants as the table counts took one token each, at
     // the clock's zero.
     {
         let in_force = engine.in_force();
         let admitted = in_force.spec.engine().admitted();
-        let limit = &admitted.expect("an admission is on").limits_of(0)[0];
+        let limits = admitted.expect("an admission is on").limits_of(0);
         for other in 1..=u64::try_from(TENANTS).expect("a count that fits") {
             let other = other.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            assert_eq!(limit.charge(other, 1, 0, |_| ()), Answer::Passed);
+            assert_eq!(judge(limits, other, 1, 0), None);
         }
     }
-    let waits = place(Some("late"), -100, None).map(|_| ());
+    let waits = place(Some("late"), 40, -100, None).map(|_| ());
     let Err(Unplaced::Held(ticket)) = waits else {
         panic!("a full table judges no new tenant, and the load limit is full: {waits:?}");
     };
     engine.admitted_swept(Instant::now() + Duration::from_secs(120));
-    let other = place(Some("late"), 0, None);
+    let other = place(Some("late"), 40, 0, None);
     let _other = other.expect("the tenant's budget, in a band that is not held");
     drop(fitted);
     engine.sweep(Instant::now());
     let turned = tokio::time::timeout(Duration::from_secs(5), engine.turn(ticket));
     assert_eq!(turned.await.ok(), Some(Turn::Now), "its turn came");
-    let mut placed = place(Some("late"), -100, Some(ticket)).expect("its turn came");
+    let mut placed = place(Some("late"), 40, -100, Some(ticket)).expect("its turn came");
     placed.sent(Side::Single);
     placed.ended(Side::Single, good(10, 5));
-    let refused = place(Some("late"), 0, None).map(|_| ());
+    let refused = place(Some("late"), 40, 0, None).map(|_| ());
     assert!(refused.is_err(), "forty of the sixty stand: {refused:?}");
 }
 

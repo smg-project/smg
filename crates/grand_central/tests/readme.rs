@@ -24,9 +24,8 @@
 //! - every fenced `yaml` block of a page is a whole policy document: it
 //!   parses, and the stock catalog validates it (a fragment is fenced as
 //!   text). A block under the mark `<!-- a host that states tenants -->`
-//!   turns on a limit by tenant: it runs over a catalog that states each
-//!   request's tenant, as an SMG gateway's does, and the stock catalog
-//!   refuses it at the limit's `by`. A block under the mark
+//!   shows tenant budgets under a catalog that states each request's tenant
+//!   and priority band, as an SMG gateway's does. A block under the mark
 //!   `<!-- a host that holds requests -->` turns on a hold: it runs over a
 //!   catalog that states each request's priority band and holds requests,
 //!   as an SMG gateway's does with its priority scheduler off, and the
@@ -247,9 +246,8 @@ fn design() -> Vec<(&'static str, PathBuf)> {
 /// shows running, up to the count. A page without the mark shows none.
 const SHOWS: &str = "<!-- documents: ";
 
-/// The mark on the line before a document that turns on a limit by tenant.
-/// It runs under a host that states each request's tenant, as an SMG
-/// gateway does, and the stock catalog refuses it at the limit's `by`.
+/// The mark before a document that shows rate limits under a host that
+/// states each request's tenant and band.
 const TENANTS: &str = "<!-- a host that states tenants -->";
 
 /// The documents the pages show under that mark: the two worked examples of
@@ -603,9 +601,10 @@ fn every_document_of_the_page_runs_over_the_stock_catalog() {
 }
 
 #[test]
-fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
-    // A catalog that states each request's tenant, as an SMG gateway's does.
-    let stating = StageRegistry::builtin().stating_tenants();
+fn the_rate_limit_examples_run_under_a_host_that_states_tenants() {
+    let stating = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities();
     let mut shown = 0;
     for (name, path, _) in pages() {
         let page = fs::read_to_string(path).expect("the page is readable");
@@ -614,36 +613,77 @@ fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
                 continue;
             }
             shown += 1;
-            // The stock catalog states no tenant: it refuses the limit at
-            // its `by`.
-            let words = refusal(&block.body);
-            assert!(
-                words.as_deref().is_some_and(|words| words.ends_with(
-                    ".by: a rate limit by tenant, under a host that states no tenant is not in this build"
-                )),
-                "the stock catalog on a document by tenant of the {name} says {words:?}"
-            );
             let spec: PolicySpec =
-                serde_yaml::from_str(&block.body).expect("a document by tenant parses");
+                serde_yaml::from_str(&block.body).expect("a document of rate limits parses");
+            let named = spec.admissions.iter().find(|(name, admission)| {
+                spec.names_admission(name) && !admission.rate_limits.is_empty()
+            });
+            let (admission, limited) =
+                named.expect("a binding names an admission with rate limits");
+            let stock = spec.validate().err().map(|error| error.to_string());
             let refused = spec
                 .validate_in(&stating, &[])
                 .err()
                 .map(|error| error.to_string());
+            // A named tenant's amounts need a host that states each
+            // request's tenant: the stock catalog refuses them at the
+            // limit's `tenants`, ahead of every other word of a build.
+            let named = limited
+                .rate_limits
+                .iter()
+                .position(|limit| !limit.tenants.is_empty());
+            let entries = named.map(|at| {
+                format!(
+                    "admissions.{admission}.rate_limits[{at}].tenants: a rate limit's amounts for a tenant, under a host that states no tenant is not in this build"
+                )
+            });
             // The engine over worker lists counts a limit. A build without
             // it refuses a limit of an admission that a binding names, at
             // its `rate_limits`.
             #[cfg(feature = "in-process")]
-            assert_eq!(
-                refused, None,
-                "a document by tenant of the {name}, under a host that states each request's tenant"
-            );
+            {
+                let bands = spec
+                    .tenants
+                    .values()
+                    .any(|tenant| tenant.max_priority.is_some());
+                let matched = spec
+                    .bindings
+                    .iter()
+                    .position(|binding| binding.matcher.tenant.is_some());
+                let expected = entries
+                    .or_else(|| {
+                        bands.then(|| {
+                            "tenants: a tenant's highest band is not in this build".to_owned()
+                        })
+                    })
+                    .or_else(|| {
+                        matched.map(|at| {
+                            format!(
+                                "bindings[{at}].match.tenant: the tenant matcher is not in this build"
+                            )
+                        })
+                    });
+                assert_eq!(
+                    stock, expected,
+                    "the stock catalog on {admission} of the {name}"
+                );
+                assert_eq!(
+                    refused, None,
+                    "the catalog that states tenants on the {name}"
+                );
+            }
             #[cfg(not(feature = "in-process"))]
-            assert!(
-                refused.as_deref().is_some_and(|words| words.ends_with(
-                    ".rate_limits: a rate limit of an admission that a binding names is not in this build"
-                )),
-                "a document by tenant of the {name}, in a build without the engine over worker lists, says {refused:?}"
-            );
+            {
+                let expected = format!(
+                    "admissions.{admission}.rate_limits: a rate limit of an admission that a binding names is not in this build"
+                );
+                assert_eq!(refused.as_deref(), Some(expected.as_str()), "{name}");
+                assert_eq!(
+                    stock,
+                    entries.or(refused),
+                    "the stock catalog on the {name}"
+                );
+            }
         }
     }
     assert_eq!(

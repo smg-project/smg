@@ -1605,17 +1605,15 @@ impl<'de> Deserialize<'de> for Written {
     }
 }
 
-/// How an admission treats a request of a band it may hold, and how one of
-/// its limits treats a request over its budget.
+/// How an admission treats a request of a band it may hold.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum AdmissionMode {
-    /// The admission judges each request and counts what it would hold. A
-    /// limit judges each request and counts what it would refuse.
+    /// The admission judges each request and counts what it would hold.
     #[default]
     CountOnly,
-    /// The admission also holds. A limit also refuses.
+    /// The admission also holds.
     Enforce,
 }
 
@@ -1705,31 +1703,64 @@ impl AdmissionLoadLimit {
     }
 }
 
-/// Whose budget a rate limit of an admission is.
+/// The amounts of its own that one tenant has under a rate limit: an entry
+/// of the limit's `tenants`. An amount that the entry states is the
+/// tenant's in the place of the limit's own, and one that it leaves out is
+/// the limit's. The entry states one amount at least.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
-pub enum RateLimitBy {
-    /// Each tenant's own: one budget for each tenant a request states.
-    #[default]
-    Tenant,
-    /// The admission's: one budget for every request of the bindings that
-    /// name the admission.
-    Admission,
+pub struct TenantRateLimit {
+    /// The tenant's budget in requests a minute: from 1 to 4294967295.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("minimum" = 1))]
+    pub requests_per_minute: Option<u32>,
+    /// The tenant's budget in tokens a minute, of every kind together:
+    /// from 1 to 4294967295.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("minimum" = 1))]
+    pub tokens_per_minute: Option<u32>,
+    /// The tenant's budget in output tokens a minute, the tokens of an
+    /// answer: from 1 to 4294967295.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("minimum" = 1))]
+    pub output_tokens_per_minute: Option<u32>,
 }
 
-/// One limit of an admission's `rate_limits`: a budget for a minute, in
-/// requests, in tokens, in the tokens of one kind, or in several of them.
-/// The validator holds its shape. The engine over worker lists runs a
-/// limit of an admission that is on: it counts each request, and refuses
-/// one over a budget in `enforce`.
+impl TenantRateLimit {
+    /// The entry's three amounts by their names, in the order of a
+    /// limit's own ([`AdmissionRateLimit::amounts`]).
+    pub(crate) const fn amounts(&self) -> [(&'static str, Option<u32>); 3] {
+        amounts_named([
+            self.requests_per_minute,
+            self.tokens_per_minute,
+            self.output_tokens_per_minute,
+        ])
+    }
+}
+
+/// Three amounts of a budget by their names, in the order a refusal names
+/// them: the requests, the tokens of every kind together, then the
+/// output's.
+const fn amounts_named(amounts: [Option<u32>; 3]) -> [(&'static str, Option<u32>); 3] {
+    [
+        ("requests_per_minute", amounts[0]),
+        ("tokens_per_minute", amounts[1]),
+        ("output_tokens_per_minute", amounts[2]),
+    ]
+}
+
+/// One limit of an admission's `rate_limits`: each tenant's own budget for
+/// a minute, in requests, in tokens, in the tokens of the answers, or in
+/// several of them. The requests that state no tenant share one budget of
+/// the same amounts. A tenant that the limit names under `tenants` has
+/// amounts of its own. The validator holds its shape. The engine over
+/// worker lists runs a limit of an admission that is on: it counts each
+/// request, and refuses one over a budget.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct AdmissionRateLimit {
-    /// Whose budget the limit is (default `tenant`).
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub by: RateLimitBy,
     /// The budget in requests a minute: from 1 to 4294967295. Left out,
     /// requests have no budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1740,20 +1771,8 @@ pub struct AdmissionRateLimit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1))]
     pub tokens_per_minute: Option<u32>,
-    /// The budget in uncached input tokens a minute, the part of a prompt
-    /// that its worker computes: from 1 to 4294967295. Left out, that
-    /// kind has no budget of its own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
-    pub uncached_tokens_per_minute: Option<u32>,
-    /// The budget in cached input tokens a minute, the part of a prompt
-    /// that its worker takes from a cache: from 1 to 4294967295. Left
-    /// out, that kind has no budget of its own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
-    pub cached_tokens_per_minute: Option<u32>,
     /// The budget in output tokens a minute, the tokens of an answer:
-    /// from 1 to 4294967295. Left out, that kind has no budget of its
+    /// from 1 to 4294967295. Left out, the output has no budget of its
     /// own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1))]
@@ -1769,10 +1788,16 @@ pub struct AdmissionRateLimit {
     )]
     #[schemars(extend("minimum" = 1, "maximum" = AdmissionRateLimit::MOST_BURST_SECONDS))]
     pub burst_s: u32,
-    /// Whether the limit refuses a request over its budget, or judges and
-    /// counts alone (default `count-only`).
-    #[serde(default, skip_serializing_if = "is_default")]
-    pub mode: AdmissionMode,
+    /// The amounts of their own that named tenants have under the limit,
+    /// by the tenant's id as the document's `tenants` lists it, never
+    /// `*`. Every other tenant has the limit's own amounts.
+    #[serde(
+        default,
+        deserialize_with = "keyed_once",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    #[schemars(extend("propertyNames" = { "minLength": 1, "not": { "const": EVERY_OTHER_TENANT } }))]
+    pub tenants: BTreeMap<String, TenantRateLimit>,
 }
 
 impl AdmissionRateLimit {
@@ -1800,27 +1825,26 @@ impl AdmissionRateLimit {
         *seconds == Self::BURST_SECONDS_UNSTATED
     }
 
-    /// The limit's five amounts by their names, in the order a refusal
+    /// The limit's three amounts by their names, in the order a refusal
     /// names them: the requests, the tokens of every kind together, then
-    /// the output's, the uncached input's and the cached input's.
-    pub(crate) const fn amounts(&self) -> [(&'static str, Option<u32>); 5] {
-        [
-            ("requests_per_minute", self.requests_per_minute),
-            ("tokens_per_minute", self.tokens_per_minute),
-            ("output_tokens_per_minute", self.output_tokens_per_minute),
-            (
-                "uncached_tokens_per_minute",
-                self.uncached_tokens_per_minute,
-            ),
-            ("cached_tokens_per_minute", self.cached_tokens_per_minute),
-        ]
+    /// the output's.
+    pub(crate) const fn amounts(&self) -> [(&'static str, Option<u32>); 3] {
+        amounts_named([
+            self.requests_per_minute,
+            self.tokens_per_minute,
+            self.output_tokens_per_minute,
+        ])
     }
 
-    /// Whether the limit states an amount of tokens: of every kind
-    /// together, or of one kind.
+    /// Whether the limit states an amount of tokens, of every kind
+    /// together or of the output: for every tenant, or for one that it
+    /// names.
     pub(crate) fn counts_tokens(&self) -> bool {
-        let mut of_tokens = self.amounts().into_iter().skip(1);
-        of_tokens.any(|(_, amount)| amount.is_some())
+        let of_tokens = |amounts: [(&str, Option<u32>); 3]| {
+            let mut of_tokens = amounts.into_iter().skip(1);
+            of_tokens.any(|(_, amount)| amount.is_some())
+        };
+        of_tokens(self.amounts()) || self.tenants.values().any(|own| of_tokens(own.amounts()))
     }
 }
 

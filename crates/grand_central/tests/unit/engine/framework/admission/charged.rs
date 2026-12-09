@@ -14,7 +14,6 @@ use std::thread;
 
 use super::Admitted;
 use crate::{
-    document::spec::RateLimitBy,
     engine::{
         decision::{Decision, Pick, Target, Targets, Trace},
         decision_engine::{HeldDecision, HeldDecode},
@@ -35,10 +34,10 @@ use crate::{
 const MINUTE: u64 = 60_000_000;
 
 /// An engine's admissions with one limit on for its one binding: `tokens`
-/// tokens a minute by admission, counted alone.
+/// tokens a minute.
 fn limited(tokens: u32) -> Admitted {
     let mut admitted = Admitted::new(1, u64::MAX);
-    let limit = Limit::new(RateLimitBy::Admission, None, Some(tokens), 1.0);
+    let limit = Limit::new([None, Some(tokens), None], 1.0);
     admitted.limit("budget", vec![limit], [0]);
     admitted
 }
@@ -47,8 +46,8 @@ fn limited(tokens: u32) -> Admitted {
 /// charges at its first decision, a minute on the clock.
 fn charged(admitted: &Admitted, tokens: u32) -> Charged {
     let limits = admitted.limits_of(0);
-    let passed = limits::judge_marking(limits, 0, tokens, MINUTE, |_| ());
-    let passed = passed.expect("the limit refuses nothing");
+    let passed = limits::judge_marking(limits, 0, tokens, MINUTE);
+    let passed = passed.expect("the limit has room");
     let place = admitted.limited_place_of(0).expect("a limit is on");
     Charged::first(limits, place, passed, 0, tokens)
 }
@@ -157,7 +156,7 @@ fn a_failed_end_and_a_release_take_the_word_untrued() {
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(100.0), 0));
 
     admitted.charged(Key::Seed(8), charged(&admitted, 100));
-    lent(8, &single, |held| admitted.given_up(held, || MINUTE));
+    lent(8, &single, |held| admitted.given_up(held));
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(200.0), 0));
     let late = good(Side::Single, 120, 30);
     lent(8, &single, |held| admitted.settled(held, &late, || MINUTE));
@@ -198,7 +197,7 @@ fn a_pairs_charge_is_taken_by_its_decodes_end() {
 
     let both = leased(Side::Prefill, 43);
     admitted.charged(Key::Lease(43), charged(&admitted, 100));
-    lent(7, &both, |held| admitted.given_up(held, || MINUTE));
+    lent(7, &both, |held| admitted.given_up(held));
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(350.0), 0));
 }
 
@@ -234,7 +233,7 @@ fn a_chosen_decodes_word_leaves_with_its_prefill_unless_the_side_went() {
     let released = leased(Side::Prefill, 53);
     admitted.charged(Key::Lease(53), charged(&admitted, 100));
     admitted.stands_chosen(Key::Lease(53));
-    lent(7, &released, |held| admitted.given_up(held, || MINUTE));
+    lent(7, &released, |held| admitted.given_up(held));
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(350.0), 0));
 
     admitted.stands_chosen(Key::Lease(54));
@@ -393,7 +392,7 @@ fn a_word_ends_untrued_under_the_key_it_stands_under() {
 #[test]
 fn an_engine_with_no_limit_of_tokens_keeps_no_word() {
     let mut admitted = Admitted::new(1, u64::MAX);
-    let requests = Limit::new(RateLimitBy::Admission, Some(10), None, 1.0);
+    let requests = Limit::new([Some(10), None, None], 1.0);
     admitted.limit("budget", vec![requests], [0]);
     assert!(!admitted.trues_up());
     let word = charged(&admitted, 100);

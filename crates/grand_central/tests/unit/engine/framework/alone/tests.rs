@@ -1077,7 +1077,7 @@ fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
             },
         });
         let limit = serde_json::json!({
-            "rate_limits": [{ "by": "admission", "requests_per_minute": 3 }],
+            "rate_limits": [{ "requests_per_minute": 3 }],
         });
         for (what, written) in [
             ("an admission's load limit", load_limit),

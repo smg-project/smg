@@ -66,10 +66,10 @@
 //!   `hashed-text` is that cell with each prompt hashed by windows of its
 //!   text, a window of 64 bytes. The mode `limited` is the `stream` cell
 //!   under a limit of tokens: the document's one admission states a budget
-//!   of tokens a minute in `enforce` that no run spends. Each request
-//!   states its body's 64 tokens, and its lease ends by a good end with
-//!   its worker's counts, 64 tokens in and 16 out, so each end takes the
-//!   answer's tokens in the limit's counter: the cell reads what a
+//!   of tokens a minute that no run spends. Each request states its
+//!   body's 64 tokens, and its lease ends by a good end with its worker's
+//!   counts, 64 tokens in and 16 out, so each end takes the answer's
+//!   tokens in the limit's counter: the cell reads what a
 //!   request pays where a limit counts it, from its charge to its end. The
 //!   mode `pair-limited` is the `pair` cell under that limit: each pair
 //!   states its body's 64 tokens at its prefill, and its lease ends by its
@@ -362,9 +362,9 @@ enum Road {
     /// window of as many bytes as a block's tokens stand for.
     HashedText,
     /// [`Self::Single`] under a limit of tokens: the document's one
-    /// admission states a budget of tokens a minute in `enforce` that no
-    /// run spends. Each request states the size of its body, and its lease
-    /// ends by a good end that states its worker's counts.
+    /// admission states a budget of tokens a minute that no run spends.
+    /// Each request states the size of its body, and its lease ends by a
+    /// good end that states its worker's counts.
     Limited,
     /// [`Self::Pair`] under the limit of [`Self::Limited`]: each pair states
     /// the size of its body at its prefill, and its lease ends by its two

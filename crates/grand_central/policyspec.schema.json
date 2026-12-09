@@ -1561,13 +1561,9 @@
       "additionalProperties": false
     },
     "AdmissionRateLimit": {
-      "description": "One limit of an admission's `rate_limits`: a budget for a minute, in\nrequests, in tokens, in the tokens of one kind, or in several of them.\nThe validator holds its shape. The engine over worker lists runs a\nlimit of an admission that is on: it counts each request, and refuses\none over a budget in `enforce`.",
+      "description": "One limit of an admission's `rate_limits`: each tenant's own budget for\na minute, in requests, in tokens, in the tokens of the answers, or in\nseveral of them. The requests that state no tenant share one budget of\nthe same amounts. A tenant that the limit names under `tenants` has\namounts of its own. The validator holds its shape. The engine over\nworker lists runs a limit of an admission that is on: it counts each\nrequest, and refuses one over a budget.",
       "type": "object",
       "properties": {
-        "by": {
-          "description": "Whose budget the limit is (default `tenant`).",
-          "$ref": "#/$defs/RateLimitBy"
-        },
         "requests_per_minute": {
           "description": "The budget in requests a minute: from 1 to 4294967295. Left out,\nrequests have no budget.",
           "type": [
@@ -1586,26 +1582,8 @@
           "format": "uint32",
           "minimum": 1
         },
-        "uncached_tokens_per_minute": {
-          "description": "The budget in uncached input tokens a minute, the part of a prompt\nthat its worker computes: from 1 to 4294967295. Left out, that\nkind has no budget of its own.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 1
-        },
-        "cached_tokens_per_minute": {
-          "description": "The budget in cached input tokens a minute, the part of a prompt\nthat its worker takes from a cache: from 1 to 4294967295. Left\nout, that kind has no budget of its own.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 1
-        },
         "output_tokens_per_minute": {
-          "description": "The budget in output tokens a minute, the tokens of an answer:\nfrom 1 to 4294967295. Left out, that kind has no budget of its\nown.",
+          "description": "The budget in output tokens a minute, the tokens of an answer:\nfrom 1 to 4294967295. Left out, the output has no budget of its\nown.",
           "type": [
             "integer",
             "null"
@@ -1620,42 +1598,55 @@
           "minimum": 1,
           "maximum": 60
         },
-        "mode": {
-          "description": "Whether the limit refuses a request over its budget, or judges and\ncounts alone (default `count-only`).",
-          "$ref": "#/$defs/AdmissionMode"
+        "tenants": {
+          "description": "The amounts of their own that named tenants have under the limit,\nby the tenant's id as the document's `tenants` lists it, never\n`*`. Every other tenant has the limit's own amounts.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/TenantRateLimit"
+          },
+          "propertyNames": {
+            "minLength": 1,
+            "not": {
+              "const": "*"
+            }
+          }
         }
       },
       "additionalProperties": false
     },
-    "RateLimitBy": {
-      "description": "Whose budget a rate limit of an admission is.",
-      "oneOf": [
-        {
-          "description": "Each tenant's own: one budget for each tenant a request states.",
-          "type": "string",
-          "const": "tenant"
+    "TenantRateLimit": {
+      "description": "The amounts of its own that one tenant has under a rate limit: an entry\nof the limit's `tenants`. An amount that the entry states is the\ntenant's in the place of the limit's own, and one that it leaves out is\nthe limit's. The entry states one amount at least.",
+      "type": "object",
+      "properties": {
+        "requests_per_minute": {
+          "description": "The tenant's budget in requests a minute: from 1 to 4294967295.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
         },
-        {
-          "description": "The admission's: one budget for every request of the bindings that\nname the admission.",
-          "type": "string",
-          "const": "admission"
-        }
-      ]
-    },
-    "AdmissionMode": {
-      "description": "How an admission treats a request of a band it may hold, and how one of\nits limits treats a request over its budget.",
-      "oneOf": [
-        {
-          "description": "The admission judges each request and counts what it would hold. A\nlimit judges each request and counts what it would refuse.",
-          "type": "string",
-          "const": "count-only"
+        "tokens_per_minute": {
+          "description": "The tenant's budget in tokens a minute, of every kind together:\nfrom 1 to 4294967295.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
         },
-        {
-          "description": "The admission also holds. A limit also refuses.",
-          "type": "string",
-          "const": "enforce"
+        "output_tokens_per_minute": {
+          "description": "The tenant's budget in output tokens a minute, the tokens of an\nanswer: from 1 to 4294967295.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
         }
-      ]
+      },
+      "additionalProperties": false
     },
     "AdmissionLoadLimit": {
       "description": "One load limit of an admission: what one side's pool holds against what\nit can hold. The load limit's ceiling is the capacity less the headroom,\nsummed over the pool's workers. A crossed load limit clears where the\npool's use is back at `reopen` of that ceiling.",
@@ -1749,6 +1740,21 @@
         }
       },
       "additionalProperties": false
+    },
+    "AdmissionMode": {
+      "description": "How an admission treats a request of a band it may hold.",
+      "oneOf": [
+        {
+          "description": "The admission judges each request and counts what it would hold.",
+          "type": "string",
+          "const": "count-only"
+        },
+        {
+          "description": "The admission also holds.",
+          "type": "string",
+          "const": "enforce"
+        }
+      ]
     },
     "Bounds_for_uint16": {
       "description": "A closed range with one or both bounds.",

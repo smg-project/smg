@@ -97,7 +97,7 @@ fn decided_on(
         decided.expect("the engine decides").0
     };
     let (id, placed) = frames.answered(request, &decision);
-    let answer = wire::decided(id, 1, &decision, None, placed, None);
+    let answer = wire::decided(id, 1, &decision, None, placed);
     (decision, answer.encode)
 }
 
@@ -941,7 +941,7 @@ fn the_encoders_a_gateways_wires_take_are_counted_for_a_request_with_a_key() {
             decided.expect("the engine decides").0
         };
         let (id, placed) = frames.answered(request, &decision);
-        let answer = wire::decided(id, 1, &decision, None, placed, None);
+        let answer = wire::decided(id, 1, &decision, None, placed);
         (
             encoders_of(answer.encode.as_ref()),
             own.undialed.load(Ordering::Relaxed),

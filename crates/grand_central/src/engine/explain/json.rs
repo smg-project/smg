@@ -31,8 +31,6 @@ const fn limit_amount(amount: LimitAmount) -> &'static str {
         LimitAmount::Requests => "LIMIT_AMOUNT_REQUESTS",
         LimitAmount::Tokens => "LIMIT_AMOUNT_TOKENS",
         LimitAmount::OutputTokens => "LIMIT_AMOUNT_OUTPUT_TOKENS",
-        LimitAmount::UncachedTokens => "LIMIT_AMOUNT_UNCACHED_TOKENS",
-        LimitAmount::CachedTokens => "LIMIT_AMOUNT_CACHED_TOKENS",
     }
 }
 

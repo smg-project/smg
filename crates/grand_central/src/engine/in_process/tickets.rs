@@ -997,12 +997,6 @@ struct Ticket {
     /// The ask that hands the ticket back reads it
     /// ([`Tickets::held_blocks`]), and it leaves the file with the ticket.
     held_blocks: u16,
-    /// The tokens that the limits charged its request as cached, at the
-    /// decision that issued it ([`Tickets::charged_cached`]): nothing
-    /// where that decision took no estimate. The request's turn reads it
-    /// ([`Tickets::turned_charged`]), and it leaves the file with the
-    /// ticket.
-    charged_cached: u32,
     waiter: Arc<Waiter>,
 }
 
@@ -2638,7 +2632,6 @@ impl Tickets {
                 under: rooms.number(),
                 counts: Counts::End,
                 held_blocks: asked.held_blocks,
-                charged_cached: 0,
                 waiter,
             },
         );
@@ -2869,32 +2862,6 @@ impl Tickets {
             && *ticket.model == *model
             && ticket.pools == pools;
         own.then_some(ticket.under)
-    }
-
-    /// [`Self::turned_under`], with the tokens that the limits charged the
-    /// ticket's request as cached ([`Self::charged_cached`]): the limits'
-    /// step asks it under a list that takes an estimate, and the word made
-    /// again for the turn keeps that part. So the turn's end corrects each
-    /// input budget by what the ticket's request was charged.
-    pub(crate) fn turned_charged(&self, id: u64, model: &str, pools: u8) -> Option<(u64, u32)> {
-        let file = self.file.lock();
-        let ticket = file.tickets.get(&id)?;
-        let own = matches!(ticket.stands, Stands::Turned(..))
-            && *ticket.model == *model
-            && ticket.pools == pools;
-        own.then_some((ticket.under, ticket.charged_cached))
-    }
-
-    /// Keeps on ticket `id` the tokens that the limits charged its request
-    /// as cached, `cached` of them: said by the decision that issued the
-    /// ticket, behind its issue, where that decision charged by an
-    /// estimate. The request's turn reads it ([`Self::turned_charged`]).
-    /// Nothing is kept for a ticket on file no more.
-    pub(crate) fn charged_cached(&self, id: u64, cached: u32) {
-        let mut file = self.file.lock();
-        if let Some(ticket) = file.tickets.get_mut(&id) {
-            ticket.charged_cached = cached;
-        }
     }
 
     /// Whether ticket `id` is the own ticket of a request that `gateway`

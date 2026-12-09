@@ -40,7 +40,6 @@ mod own_ticket;
 mod pauses;
 mod room;
 mod waits;
-mod would_refuse;
 
 /// The number a case's controller queues its request under: one of the
 /// term 3, as a controller mints them.

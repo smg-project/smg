@@ -8,30 +8,31 @@ use std::time::{Duration, Instant};
 
 use super::Admitted;
 use crate::{
-    document::spec::RateLimitBy,
+    document::spec::PolicySpec,
     engine::{
-        framework::limits::{Answer, Limit},
+        framework::{
+            limits::{judge, Limit},
+            Engine,
+        },
         records::DecisionClock,
     },
 };
 
-/// A limit of `requests` requests a minute by `by`, in a host that holds
-/// the whole budget.
-fn requests(by: RateLimitBy, requests: u32) -> Limit {
-    Limit::new(by, Some(requests), None, 1.0)
+/// A limit of `requests` requests a minute, in a host that holds the whole budget.
+fn requests(requests: u32) -> Limit {
+    Limit::new([Some(requests), None, None], 1.0)
 }
 
 /// What the limits of the admission `name` counted under `admitted`, in
-/// their list's order: the requests each passed and those it would refuse,
+/// their list's order: the requests each passed and those it refused,
 /// and the counters it holds.
 fn counted(admitted: &Admitted, name: &str) -> Vec<(u64, u64, usize)> {
     let mut limits = Vec::new();
     admitted.limit_counts(|admission, place, counts| {
         if admission == name {
             assert_eq!(place, limits.len(), "the limits in the list's order");
-            let [passed, would_refuse] =
-                [Answer::Passed, Answer::WouldRefuse].map(|answer| counts.results[answer as usize]);
-            limits.push((passed, would_refuse, counts.counters));
+            let [passed, refused, _] = counts.results;
+            limits.push((passed, refused, counts.counters));
         }
     });
     limits
@@ -44,146 +45,133 @@ fn counted(admitted: &Admitted, name: &str) -> Vec<(u64, u64, usize)> {
 /// names it still names an admission that is on.
 #[test]
 fn a_bindings_limits_are_those_of_the_admission_it_names() {
-    let mut admitted = Admitted::new(3, u64::MAX);
+    let mut admitted = Admitted::new(4, u64::MAX);
     assert!(!admitted.has_limits() && !admitted.has_load_limits());
-    let two = vec![
-        requests(RateLimitBy::Admission, 3),
-        requests(RateLimitBy::Admission, 9),
-    ];
+    let two = vec![requests(3), requests(9)];
     admitted.limit("first", two, [0, 2]);
-    admitted.limit("second", vec![requests(RateLimitBy::Admission, 1)], [1]);
+    admitted.limit("second", vec![requests(1)], [1]);
     assert!(admitted.has_limits() && !admitted.has_load_limits());
-    assert_eq!(admitted.limits_of(0).len(), 2);
-    assert_eq!(admitted.limits_of(1).len(), 1);
-    assert_eq!(
-        admitted.limits_of(2).len(),
-        2,
-        "one admission, two bindings"
-    );
-    assert!(admitted.limits_of(3).is_empty(), "past the bindings");
+    let list = |at| {
+        admitted
+            .limited_of(at)
+            .map(|(limits, name)| (limits.len(), name))
+    };
+    assert_eq!(list(0), Some((2, "first")));
+    assert_eq!(list(1), Some((1, "second")));
+    assert_eq!(list(2), list(0), "one admission, two bindings");
+    assert_eq!(list(3), None, "a binding with no admission");
+    assert_eq!(list(4), None, "past the bindings");
     for at in 0..3 {
         assert!(admitted.named_at(at), "binding {at}");
         assert_eq!(admitted.of_binding(at), None, "no load limit, no hold");
     }
     assert!(!admitted.named_at(3));
-    // The two bindings of one admission spend one budget.
-    let charge = |at: u32| admitted.limits_of(at)[0].charge(0, 0, 0, |_| ());
+    // The two bindings of one admission spend a tenant's one budget.
+    let charge =
+        |at| judge(admitted.limits_of(at), 7, 0, 0).map(|no_room| no_room.retry_after_secs);
     assert_eq!(
         [charge(0), charge(2), charge(0)],
-        [Answer::Passed; 3],
+        [None; 3],
         "three requests a minute"
     );
-    assert_eq!(charge(2), Answer::WouldRefuse);
-    assert_eq!(
-        charge(1),
-        Answer::Passed,
-        "the other admission's own budget"
-    );
-    assert_eq!(counted(&admitted, "first"), [(3, 1, 1), (0, 0, 1)]);
+    assert_eq!(charge(2), Some(20));
+    assert_eq!(charge(1), None, "the other admission's own budget");
+    assert_eq!(counted(&admitted, "first"), [(3, 1, 1), (3, 0, 1)]);
     assert_eq!(counted(&admitted, "second"), [(1, 0, 1)]);
 }
 
-/// A list says in one word whether a limit of it enforces, and a binding
-/// reads the word of the admission it names: a request under a list where
-/// none does is charged limit by limit. One limit that enforces turns the
-/// word for its whole list, wherever it stands there. The list comes with
-/// its admission's name, in the one read. A binding that names no
-/// admission of limits reads no list.
+/// Each rate limit asks for the tenant. A limit of tokens asks for the
+/// request's size too. Neither limit reads load reports.
 #[test]
-fn a_lists_word_says_whether_a_limit_of_it_enforces() {
-    let mut admitted = Admitted::new(4, u64::MAX);
-    let counts = || requests(RateLimitBy::Admission, 3);
-    let refuses = |by: RateLimitBy| requests(by, 3).enforcing(true);
-    admitted.limit("counting", vec![counts(), counts()], [0]);
-    admitted.limit("last", vec![counts(), refuses(RateLimitBy::Admission)], [1]);
-    admitted.limit("first", vec![refuses(RateLimitBy::Tenant), counts()], [2]);
-    let word = |at: u32| {
-        let limited = admitted.limited_of(at);
-        limited.map(|(limits, enforces, name)| (limits.len(), enforces, name))
-    };
-    let counting = Some((2, false, "counting"));
-    assert_eq!(word(0), counting, "no limit of the list enforces");
-    assert_eq!(word(1), Some((2, true, "last")), "its last limit enforces");
-    assert_eq!(
-        word(2),
-        Some((2, true, "first")),
-        "its first limit enforces"
-    );
-    assert_eq!(word(3), None, "it names no admission of limits");
-    assert_eq!(word(4), None, "past the bindings");
-}
-
-/// The limits ask a host two things. A limit of tokens charges each
-/// request's size, so the size is counted for it. A limit by tenant counts
-/// by each request's tenant. A limit of requests by admission asks
-/// neither, and no limit asks a load report.
-#[test]
-fn a_limit_of_tokens_asks_each_size_and_a_limit_by_tenant_each_tenant() {
-    let asked = |limit: Limit| {
+fn every_limit_asks_for_the_tenant_and_a_limit_of_tokens_asks_for_the_size() {
+    let preset = PolicySpec::preset("round_robin").expect("a built-in preset");
+    let mut engine = preset.validate().expect("the preset validates");
+    let mut asked = |limit: Limit| {
         let mut admitted = Admitted::new(1, u64::MAX);
         admitted.limit("budget", vec![limit], [0]);
-        (admitted.needs(), admitted.limits_by_tenant())
+        let needs = admitted.needs();
+        engine.admit(admitted);
+        (needs, engine.asks_of_callers())
     };
-    let plain = requests(RateLimitBy::Admission, 600);
-    assert_eq!(asked(plain), ((false, false), false));
-    let sized = Limit::new(RateLimitBy::Admission, None, Some(1000), 1.0);
-    assert_eq!(asked(sized), ((false, true), false));
-    let by_tenant = requests(RateLimitBy::Tenant, 600);
-    assert_eq!(asked(by_tenant), ((false, false), true));
+    assert_eq!(asked(requests(600)), ((false, false), (true, false)));
+    let sized = Limit::new([None, Some(1000), None], 1.0);
+    assert_eq!(asked(sized), ((false, true), (true, false)));
 }
 
-/// A limit goes on across a document by its admission's name and its place
-/// in the list, where that place keeps its key: what was spent under the
-/// standing document is spent under the next, against the next one's
-/// amount, and the counts go on. A place whose key changed starts full,
-/// and so does a limit past the standing list and an admission of a new
-/// name.
+/// A limit goes on at its admission's name and place in the list. One that
+/// gains an output budget keeps what was spent of its requests. A new
+/// place or a new admission starts full.
 #[test]
 fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
     let mut standing = Admitted::new(1, u64::MAX);
-    let stood = vec![
-        requests(RateLimitBy::Admission, 3),
-        requests(RateLimitBy::Admission, 3),
-    ];
+    let stood = vec![requests(3), requests(3)];
     standing.limit("budget", stood, [0]);
     for limit in standing.limits_of(0) {
-        let passed = (0..4).filter(|_| limit.charge(0, 0, 0, |_| ()) == Answer::Passed);
-        assert_eq!(passed.count(), 3, "three of four find room");
+        assert_eq!(limit.passes(4, 0), 3, "three of four find room");
     }
 
     let mut next = Admitted::new(2, u64::MAX);
     let kept = vec![
-        requests(RateLimitBy::Admission, 5),
-        requests(RateLimitBy::Tenant, 3),
-        requests(RateLimitBy::Admission, 3),
+        requests(5),
+        Limit::new([Some(3), None, Some(30)], 1.0),
+        requests(3),
     ];
     next.limit("budget", kept, [0]);
-    next.limit("other", vec![requests(RateLimitBy::Admission, 3)], [1]);
-    next.succeed(&standing);
+    next.limit("other", vec![requests(3)], [1]);
+    next.succeed_limits(&standing);
     assert_eq!(
         counted(&next, "budget"),
-        [(3, 1, 1), (0, 0, 0), (0, 0, 1)],
-        "the first place keeps its key and its counts"
+        [(3, 1, 0), (0, 0, 0), (0, 0, 0)],
+        "the first place keeps its counts"
     );
     let limits = next.limits_of(0);
-    let passes = |limit: &Limit, tenant: u64| {
-        let passed = |_: &u32| limit.charge(tenant, 0, 0, |_| ()) == Answer::Passed;
-        (0..4).filter(passed).count()
-    };
-    assert_eq!(passes(&limits[0], 0), 2, "three of the new five were spent");
-    assert_eq!(passes(&limits[1], 7), 3, "another key: a full budget");
-    assert_eq!(passes(&limits[2], 0), 3, "a new place: a full budget");
-    assert_eq!(passes(&next.limits_of(1)[0], 0), 3, "a new name");
+    assert_eq!(
+        limits[0].passes(4, 0),
+        2,
+        "three of the new five were spent"
+    );
+    assert_eq!(
+        limits[1].passes(4, 0),
+        0,
+        "the three stay spent beside an output budget"
+    );
+    assert_eq!(limits[2].passes(4, 0), 3, "a new place: a full budget");
+    assert_eq!(next.limits_of(1)[0].passes(4, 0), 3, "a new name");
     // A request under the standing document is charged in the same counter.
     assert_eq!(
-        standing.limits_of(0)[0].charge(0, 0, 0, |_| ()),
-        Answer::WouldRefuse,
+        judge(&standing.limits_of(0)[..1], 0, 0, 0).map(|refusal| refusal.retry_after_secs),
+        Some(60),
         "one counter under both documents"
     );
-    assert_eq!(counted(&next, "budget")[0], (5, 4, 1));
+    assert_eq!(counted(&next, "budget")[0], (5, 4, 0));
 }
 
-/// The upkeep's pass drops each counter of a limit by tenant that has
+/// The engines' own take-over reads no clock, and a limit's counters are
+/// dated on the clock of the engine that charges them. So that call
+/// leaves the limits alone: under an engine made anew a limit starts
+/// full. The apply's own step carries them (`Admitted::succeed_limits`).
+#[test]
+fn the_engines_own_take_over_leaves_a_limit_its_counters() {
+    let limited = |amount: u32| {
+        let preset = PolicySpec::preset("round_robin").expect("a built-in preset");
+        let mut engine = preset.validate().expect("the preset validates");
+        let mut admitted = Admitted::new(1, u64::MAX);
+        admitted.limit("budget", vec![requests(amount)], [0]);
+        engine.admit(admitted);
+        engine
+    };
+    let limit_of = |engine: &Engine| {
+        let admitted = engine.admitted().expect("an admission");
+        admitted.limits_of(0)[0].passes(4, 0)
+    };
+    let standing = limited(3);
+    assert_eq!(limit_of(&standing), 3, "three of four find room");
+    let next = limited(5);
+    next.succeed(&standing);
+    assert_eq!(limit_of(&next), 4, "the next engine's limit starts full");
+}
+
+/// The upkeep's pass drops each tenant's counter once it has
 /// filled again, so a limit holds the tenants that spent within the last
 /// minute. A counter that has not filled stays.
 #[test]
@@ -191,11 +179,11 @@ fn the_upkeeps_pass_drops_the_counters_that_have_filled_again() {
     let clock = DecisionClock::new();
     let start = Instant::now();
     let mut admitted = Admitted::new(1, u64::MAX);
-    admitted.limit("budget", vec![requests(RateLimitBy::Tenant, 60)], [0]);
-    let limit = &admitted.limits_of(0)[0];
+    admitted.limit("budget", vec![requests(60)], [0]);
+    let limits = admitted.limits_of(0);
     let at = |seconds: u64| start + Duration::from_secs(seconds);
     for tenant in 1..=3 {
-        limit.charge(tenant, 0, clock.micros(at(0)), |_| ());
+        assert_eq!(judge(limits, tenant, 0, clock.micros(at(0))), None);
     }
     admitted.swept(&clock, at(0));
     assert_eq!(
@@ -205,7 +193,7 @@ fn the_upkeeps_pass_drops_the_counters_that_have_filled_again() {
     );
     // The third tenant spends forty more half a minute on.
     for _ in 0..40 {
-        limit.charge(3, 0, clock.micros(at(30)), |_| ());
+        assert_eq!(judge(limits, 3, 0, clock.micros(at(30))), None);
     }
     admitted.swept(&clock, at(31));
     assert_eq!(

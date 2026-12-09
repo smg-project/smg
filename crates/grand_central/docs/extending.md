@@ -73,7 +73,7 @@ Over any other it refuses the field as not in this build.
 |---|---|---|
 | `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, or asks its controller with `InProcess::place_asked_overriding`, and hands that call the name. | `override: allowed` on a binding. |
 | `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
-| `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, and a canary by `tenants`. With `stating_priorities`, a tenant's `max_priority`. |
+| `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, a canary by `tenants`, and a rate limit's amounts for named tenants. With `stating_priorities`, a tenant's `max_priority`. |
 | `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. With `stating_tenants`, a tenant's `max_priority`. |
 | `stating_hosts` | It states how many hosts decide alone under the spec, itself among them, with `InProcess::set_hosts`: ahead of its first request, and again as the count moves. | No field. `share: auto` follows the count there, and hands out nothing until a first count. Without `stating_hosts` a host is one host alone and takes the whole. |
 | `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
@@ -92,6 +92,7 @@ Its clients' frames state both facts and each request's key, and it decides ever
 `stating_tenants` and `stating_priorities` are said of every request the host places, under any plan.
 A pair's request and an encode request state their tenant and their band too, and a `pd-pair` or an `epd` binding matches by them.
 Neither the SMG gateway nor the standalone service says `stating_hosts` in this build.
+Every catalog accepts a top-level `tenants` table that only lists ids.
 
 `asking_by_placing_calls` is a sum.
 It says each word the placing calls keep with nothing more asked of their host.
@@ -112,16 +113,23 @@ This holds there in this build:
   A stage may place a request, or ask a decision, from inside a decision of its thread.
   Such a request is judged at the first ask of its own call.
 
+- A rate limit gives each tenant its own budget.
+  Requests that state no tenant share one budget of the limit's own amounts.
+  `AdmissionRateLimit::tenants` maps a listed tenant's id to a `TenantRateLimit`.
+  Each entry uses the limit's amounts for any fields it leaves out.
+
 - A limit charges a request ahead of its admission's judge and hold, in the same call and once.
   `InProcess::render_series` writes a limit's three families beside the others.
-  The engine's sweep drops the counters that have filled again, and says a limit's warnings.
+  The engine's sweep drops the tenants' counters that have filled again, and says a limit's warning.
 
-- A limit of tokens charges the size that the host states of a request's body, `PlaceRequest::body_tokens`.
-  A request that states none is charged one request and no token.
+- `tokens_per_minute` charges the whole size the host states for the request's body, `PlaceRequest::body_tokens`.
+  With no stated size, the charge at the decision is one request and no token.
 
 - A limit of tokens trues a request up at its lease's end, so the pick of a request that it charges takes a lease.
   A good end, `TransportClass::Ok`, that states `Outcome::tokens_in` or `Outcome::tokens_out` settles each limit that charged the request.
   A pair settles at its decode's end.
+
+- A budget of output tokens, `output_tokens_per_minute`, is charged the answer's tokens at that end, and nothing at the decision.
 
 - Under such a spec a placement that holds a lease asks its host for the request's end.
   `Placement::owes_events` answers `true`, and the handle of `RequestEnd::of` is not empty.
@@ -134,16 +142,15 @@ This holds there in this build:
 - A retry is given no tokens back, and pays what it used beyond the size it states.
   So do a ticket's turn behind a pushed spec and an ask that states `PlaceRequest::asked_again`.
 
-- A request that no limit of tokens charges is placed and leased as under a spec that states none.
-  Its binding names no admission, or one whose limits count no token.
-  It keeps its pick or its draw ahead of a request's making, and holds no lease for the limit.
+- Requests whose binding names no admission with a token budget need no lease for a rate limit.
+  The engine can still pick or draw before it makes such a request.
 
 - A request that follows its key's settled pin ahead of its making is one of them: its binding names no admission that is on.
 
 - The charge of a single request is kept under its seed until that end.
   A host that makes its own requests states a seed of its own for each, `RequestFacts::seed`: two requests under one seed at once share one record.
 
-- A request over a budget in `enforce` is refused at that charge, ahead of the hold: it takes no ticket.
+- A request over a budget is refused ahead of the hold and takes no ticket.
   The placing call answers `Unplaced::Shed` with the reason `FlowLimit`, under the name `admission-limit`.
   Its retry hint is the wait in seconds, and zero says that no retry helps.
 
@@ -157,7 +164,6 @@ This holds there in this build:
 
 - A pair that `PairLists::decide` decides is never trued up: no lease tells its end.
   Nor is it charged a token at its decision: that call states no size of its body.
-  So no budget of tokens takes anything of it, of every kind or of one.
 
 - A host that places a request again at one attempt, with no ticket, states `PlaceRequest::asked_again`.
   That ask is charged, judged, counted and held nowhere, and without the word the request is judged and charged again.

@@ -703,8 +703,6 @@ fn the_plugin_decision_carries_the_amount_with_no_room() {
         (Some(LimitAmount::Requests), 1),
         (Some(LimitAmount::Tokens), 2),
         (Some(LimitAmount::OutputTokens), 3),
-        (Some(LimitAmount::UncachedTokens), 4),
-        (Some(LimitAmount::CachedTokens), 5),
     ] {
         let limited = Decision::Shed(Shed {
             reason: ShedReason::FlowLimit,

@@ -587,10 +587,7 @@ impl<'a> Settles<'a> {
                 let clock = || world.front().clock().micros(Instant::now());
                 self.admitted.settled_under(key, &outcome, clock);
             }
-            Said::Released(..) => {
-                // A controller's word holds no estimate: nothing moves.
-                self.admitted.given_up_under(key);
-            }
+            Said::Released(..) => self.admitted.given_up_under(key),
             Said::Dispatched(..) => {}
         }
     }
@@ -629,9 +626,7 @@ impl<'a> Settles<'a> {
             Said::Released(Some(Side::Prefill), _) => admitted.never_went_under(key),
             Said::Released(Some(Side::Decode), _) => admitted.decode_given_up_under(key),
             Said::Released(Some(Side::Single | Side::Encode), _) => {}
-            Said::Released(None, _) => {
-                admitted.given_up_under(key);
-            }
+            Said::Released(None, _) => admitted.given_up_under(key),
         }
     }
 }

@@ -1432,11 +1432,10 @@ fn a_share_under_one_books_a_pass_at_its_estimate() {
     assert_eq!(held(engine), (vec![f64::from(PROMPT)], 0), "the send");
 }
 
-/// `document`, whose admissions each state a limit of tokens too, by
-/// admission and of an amount no case reaches: a host keeps the word of
-/// each request's charge until the end of its lease.
+/// Each admission in `document` also limits tokens. Its budget covers all
+/// the requests here. The host keeps each charge until its lease ends.
 fn charging(mut document: PolicySpec) -> PolicySpec {
-    let limits = json!([{ "by": "admission", "tokens_per_minute": 1_000_000 }]);
+    let limits = json!([{ "tokens_per_minute": 1_000_000 }]);
     for admission in document.admissions.values_mut() {
         admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }

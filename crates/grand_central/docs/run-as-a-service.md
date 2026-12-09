@@ -271,13 +271,13 @@ Each of the two keeps decisions only under a spec that sets `explain.sample`: un
 
 ## Rate limits under the controller
 
-A policy spec can set *rate limits*: budgets of requests or tokens a minute, for each tenant or for all tenants together.
+A policy spec can set *rate limits*: budgets of requests or tokens a minute, each tenant's own, and one more that requests of no tenant share.
 They work in remote mode.
 The controller keeps one count for all its gateways together, and charges each request that it decides.
 A gateway's own engine charges the requests that the gateway decides by itself.
-A limit by tenant counts each request under the tenant id that its gateway states, so give every gateway the same API keys, `--trust-tenant-header` and `--tenant-header-name`.
+A limit counts each request under the tenant id that its gateway states, so give every gateway the same API keys, `--trust-tenant-header` and `--tenant-header-name`.
 
-A budget for one kind of token works there too, for each request that the controller decides.
+A budget of output tokens works there too, for each request that the controller decides.
 
 The spec's `share` is the part of each budget that one gateway may hand out by itself.
 The controller ignores `share`: its budget is the limit's full amount.

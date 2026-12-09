@@ -406,7 +406,7 @@ async fn a_limits_refusal_under_a_number_of_the_mint_names_its_amount_in_the_hos
     peer.read_hello().await;
     // One request a minute, enforced: the first arrival takes it.
     let mut limited = admitting("enforce");
-    let limit = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
+    let limit = json!([{ "requests_per_minute": 1 }]);
     let batch = limited.admissions.get_mut("batch").expect("the admission");
     batch.rate_limits = serde_json::from_value(limit).expect("a limit");
     let host = Host::of(holds(limited), 2, &peer);

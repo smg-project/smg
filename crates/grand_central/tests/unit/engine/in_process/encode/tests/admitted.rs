@@ -23,8 +23,7 @@ use crate::{
 /// A host of two prefills, two decodes and two encoders under the stock
 /// encode document, whose first binding names the admission `batch`. The
 /// admission is on under `count-only`, with one load limit of its prefills
-/// that no case fills, and one rate limit of `requests` a minute in
-/// `enforce`.
+/// that no case fills, and one rate limit of `requests` a minute.
 fn admitting(requests: u32) -> Host {
     admitting_at(requests, 100, 1.0)
 }
@@ -112,7 +111,7 @@ fn applied(
 ) -> AppliedSpec {
     let written = json!({
         "load_limits": load_limits,
-        "rate_limits": [{ "by": "admission", "requests_per_minute": requests, "mode": "enforce" }],
+        "rate_limits": [{ "requests_per_minute": requests }],
         "scheduler": {
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
@@ -181,14 +180,14 @@ fn judged(engine: &InProcess) -> (u64, u64) {
 fn charged(engine: &InProcess) -> (u64, u64) {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
-    let mut counts = [0; 5];
+    let mut counts = [0; 3];
     admitted
         .expect("an admission is on")
         .limit_counts(|_, _, of_the_limit| counts = of_the_limit.results);
     (counts[0], counts[1])
 }
 
-/// Whether `decision` is the shed of a limit in `enforce`.
+/// Whether `decision` is the shed of a limit.
 fn shed_by_its_limit(decision: &Decision) -> bool {
     matches!(decision, Decision::Shed(shed) if shed.emptied_by == ADMISSION_LIMIT)
 }
@@ -199,7 +198,7 @@ fn shed_by_its_limit(decision: &Decision) -> bool {
 /// ([`Loaded::decide_encode_without_lease`]) and the one that issues a
 /// lease ([`InProcess::decide_encode_at`]). No call says at the first two
 /// that it decides again, so each call is charged and judged, once. A
-/// limit in `enforce` with no room is the answer at each: the limits'
+/// limit with no room is the answer at each: the limits'
 /// shed, with no key placed and nothing judged.
 #[test]
 fn an_encode_request_is_asked_once_at_each_entry_of_its_decision() {
@@ -431,7 +430,7 @@ fn an_encode_request_declined_ahead_of_its_pass_is_asked_nothing() {
 /// single's binding is. The ask reads the admission by the request's model
 /// and phase, whatever plan its binding states. At each entry the request
 /// is charged in the rate limit and judged over the load limit, and its
-/// decision then declines it under the binding's name. A limit in `enforce`
+/// decision then declines it under the binding's name. A limit
 /// with no room answers it the limits' shed ahead of that decline. Load
 /// limits that keep a booking hold no such request: at a `share` under 1 it
 /// is counted, and books nothing.

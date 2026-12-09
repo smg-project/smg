@@ -73,7 +73,6 @@ use crate::{
 mod leases;
 mod tickets;
 mod wakes;
-mod would_refuse;
 
 const ID: &str = "controller-0";
 const ADDRESS: &str = "10.0.0.7:30100";

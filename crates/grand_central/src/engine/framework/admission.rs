@@ -324,7 +324,6 @@ use super::{
     Engine, ADMISSIONS, PUTS_OUT,
 };
 use crate::{
-    document::spec::RateLimitBy,
     engine::{
         records::{
             object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
@@ -1620,18 +1619,12 @@ struct Admission {
 struct Limited {
     name: Box<str>,
     limits: Box<[Limit]>,
-    /// Whether a limit of the list enforces ([`Limit::enforces`]): said
-    /// once, where the list is turned on.
-    enforces: bool,
     /// Whether a limit of the list states an amount of tokens
     /// ([`Limit::counts_tokens`]): said once, where the list is turned on.
     trues: bool,
-    /// Whether a limit of the list states a kind's budget
-    /// ([`Limit::counts_by_kind`]): said once, as the word above is.
-    by_kind: bool,
-    /// Whether a limit of the list states the budget of an input kind
-    /// ([`Limit::takes_estimate`]): said once, as the words above are.
-    estimates: bool,
+    /// Whether a limit of the list states the output's budget
+    /// ([`Limit::counts_output`]): said once, as the word above is.
+    with_output: bool,
 }
 
 /// The admissions of a document that are on, and what the engine keeps of
@@ -1814,44 +1807,20 @@ impl Admitted {
         self.follows |= limits.iter().any(Limit::follows);
         self.limited.push(Limited {
             name: name.into(),
-            enforces: limits.iter().any(Limit::enforces),
             trues,
-            by_kind: limits.iter().any(Limit::counts_by_kind),
-            estimates: limits.iter().any(Limit::takes_estimate),
+            with_output: limits.iter().any(Limit::counts_output),
             limits: limits.into(),
         });
     }
 
-    /// Whether a limit of an admission that is on states the budget of an
-    /// input kind ([`Limit::takes_estimate`]). A request of such a list is
-    /// charged by the estimate of its cached part, where its decision
-    /// takes one ([`Self::estimates_at`]).
-    pub(crate) fn takes_estimates(&self) -> bool {
-        self.limited.iter().any(|limited| limited.estimates)
-    }
-
-    /// Whether a limit of the admission at `place`, among those that state
-    /// a limit ([`Self::limited_place_of`]), states the budget of an input
-    /// kind ([`Limit::takes_estimate`]): what the limits' step reads of a
-    /// list under a document that takes estimates, beside what it reads
-    /// of every list ([`Self::kept_of`]). A list with no such limit
-    /// charges a request's whole body as it did.
-    pub(crate) fn estimates_at(&self, place: usize) -> bool {
-        let limited = self.limited.get(place);
-        limited.is_some_and(|limited| limited.estimates)
-    }
-
     /// The limits of the admission the binding at `at` names, where that
-    /// one is on and states a limit, whether one of them enforces
-    /// ([`Limit::enforces`]), and the admission's name. The judge is
-    /// handed that word ([`limits::judge`]): under a list where no limit
-    /// enforces it skips the walk of the limits that enforce. The limits'
+    /// one is on and states a limit, and the admission's name. The limits'
     /// step asks the file of tickets by the name, of a ticket that still
     /// waits (`Tickets::own_for`).
-    pub(crate) fn limited_of(&self, at: u32) -> Option<(&[Limit], bool, &str)> {
+    pub(crate) fn limited_of(&self, at: u32) -> Option<(&[Limit], &str)> {
         let limited = self.limited_of_binding.get(at as usize).copied();
         let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
-        Some((&limited.limits, limited.enforces, &limited.name))
+        Some((&limited.limits, &limited.name))
     }
 
     /// The limits of the admission the binding at `at` names, where that
@@ -1869,29 +1838,28 @@ impl Admitted {
 
     /// The limits of the admission at `place` among those that state a
     /// limit ([`Self::limited_place_of`]), none past the last of them, and
-    /// whether one of them states a kind's budget: what a lease's end
+    /// whether one of them states the output's budget: what a lease's end
     /// trues a request up by ([`limits::true_up`]). A list with no such
     /// limit reads the one number its limits count.
     pub(crate) fn trued_at(&self, place: usize) -> (&[Limit], bool) {
         match self.limited.get(place) {
-            Some(limited) => (&limited.limits, limited.by_kind),
+            Some(limited) => (&limited.limits, limited.with_output),
             None => (&[], false),
         }
     }
 
     /// What the limits' step that keeps the word of a charge reads of the
     /// admission the binding at `at` names, where that one is on and states
-    /// a limit: its limits, whether one of them enforces
-    /// ([`Self::limited_of`]), and its place among the admissions that
-    /// state a limit ([`Self::limited_place_of`]) where it states a limit
-    /// of tokens ([`Self::trues_at`]). An admission that states none has no
+    /// a limit: its limits, and its place among the admissions that state
+    /// a limit ([`Self::limited_place_of`]) where it states a limit of
+    /// tokens ([`Self::trues_at`]). An admission that states none has no
     /// place here: no limit charges its request a token, and the step
     /// keeps no word of it.
-    pub(crate) fn kept_of(&self, at: u32) -> Option<(&[Limit], bool, Option<usize>)> {
+    pub(crate) fn kept_of(&self, at: u32) -> Option<(&[Limit], Option<usize>)> {
         let place = self.limited_place_of(at)?;
         let limited = self.limited.get(place)?;
         let kept = limited.trues.then_some(place);
-        Some((&limited.limits, limited.enforces, kept))
+        Some((&limited.limits, kept))
     }
 
     /// Whether a limit states an amount of tokens. Such a document trues a
@@ -1981,13 +1949,6 @@ impl Admitted {
     pub(crate) fn reads_encoders(&self) -> bool {
         let mut rules = self.admissions.iter().flat_map(|of| &*of.rules);
         rules.any(|rule| rule.pool == LoadLimits::ENCODERS)
-    }
-
-    /// Whether a limit counts by tenant: the document then reads each
-    /// request's tenant.
-    pub(crate) fn limits_by_tenant(&self) -> bool {
-        let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
-        limits.any(|limit| limit.by() == RateLimitBy::Tenant)
     }
 
     /// The admissions' own count of the sends of `pool` beside `sent`, that
@@ -2261,7 +2222,7 @@ impl Admitted {
     ///
     /// The limits' pass follows, outside the restates' lock: each limit
     /// drops the counters that have filled again, and says once why it
-    /// passed a request uncounted ([`Limit::sweep`], [`Limit::say`]).
+    /// passed a request uncounted ([`Limit::settle`], [`Limit::say`]).
     ///
     /// Each list of the requests that an arrival may put out drops its
     /// ended entries behind the restates ([`put_out::List::sweep`]): a
@@ -2277,7 +2238,7 @@ impl Admitted {
         let now_micros = clock.micros(now);
         for limited in &self.limited {
             for (place, limit) in limited.limits.iter().enumerate() {
-                limit.sweep(now_micros);
+                limit.settle(now_micros);
                 limit.say(&limited.name, place);
             }
         }
@@ -2384,21 +2345,6 @@ impl Admitted {
     #[cfg(test)]
     pub(crate) fn hosts(&self) -> u32 {
         self.hosts.load(Relaxed)
-    }
-
-    /// Settles the counters of every limit at `now`, each by its limit's
-    /// own amounts ([`Limit::settle`]). The engine calls it on the
-    /// standing document's admissions where it applies the next document,
-    /// as its last step ahead of the swap: the next document's limits
-    /// take these counters over ([`Self::succeed`]), and their amounts
-    /// pay the time behind `now` alone.
-    pub(crate) fn settle(&self, clock: &DecisionClock, now: Instant) {
-        let now_micros = clock.micros(now);
-        for limited in &self.limited {
-            for limit in &limited.limits {
-                limit.settle(now_micros);
-            }
-        }
     }
 
     /// Restates the workers: each whose report is new in `loads`, and
@@ -2729,15 +2675,11 @@ impl Admitted {
     /// count, and no read of it goes down. Called ahead of this engine's
     /// first decision: its load limits take the cells at their making.
     ///
-    /// A limit goes on from the limit at its place in the list of the
-    /// admission of its name, where that one counts by the same key
-    /// ([`Limit::succeed`]): what a tenant spent under the standing
-    /// document is spent under this one, as the standing limits settled
-    /// it at the push ([`Self::settle`]).
-    ///
-    /// The admissions' own counts of sends go on apart, at the
-    /// engine's own call ([`Self::succeed_untold`]): they go on behind
-    /// an engine that holds no admission too.
+    /// The limits go on apart, behind the last word that the engine's
+    /// apply tells a stage ([`Self::succeed_limits`]). The admissions' own
+    /// counts of sends go on apart too, at the engine's own call
+    /// ([`Self::succeed_untold`]): they go on behind an engine that holds
+    /// no admission too.
     pub(crate) fn succeed(&self, standing: &Self) {
         for own in &self.admissions {
             let mut stood = standing.admissions.iter();
@@ -2745,15 +2687,6 @@ impl Admitted {
                 continue;
             };
             own.counts.store(stood.counts.load_full());
-        }
-        for own in &self.limited {
-            let mut stood = standing.limited.iter();
-            let Some(stood) = stood.find(|stood| stood.name == own.name) else {
-                continue;
-            };
-            for (own, stood) in own.limits.iter().zip(stood.limits.iter()) {
-                own.succeed(stood);
-            }
         }
         // The workers the standing pools took go on too, as the counts of
         // sends do: a pushed document that names the same pools enters
@@ -2765,6 +2698,45 @@ impl Admitted {
         if !stood.is_empty() {
             let _kept = self.kept.lock();
             self.relist(FxHashSet::clone(&stood));
+        }
+    }
+
+    /// Settles the counters of every limit at `now`, the engine's clock in
+    /// microseconds, each by its limit's own amounts ([`Limit::settle`]).
+    /// The engine calls it on the standing document's admissions where it
+    /// applies the next document, right ahead of the limits' take-over
+    /// ([`Self::succeed_limits`]): the standing amounts pay the time a
+    /// counter idled under them, the next document's amounts pay the time
+    /// behind `now` alone, and a limit that takes a copy of its counters
+    /// takes them settled.
+    pub(crate) fn settle(&self, now: u64) {
+        for limited in &self.limited {
+            for limit in &limited.limits {
+                limit.settle(now);
+            }
+        }
+    }
+
+    /// The limits' part of a take-over. A limit goes on from the limit at
+    /// its place in the list of the admission of its name
+    /// ([`Limit::succeed`]): what a tenant spent under the standing
+    /// document is spent under this one.
+    ///
+    /// The engine's apply calls it behind the last word it tells a stage,
+    /// with the standing limits settled right ahead ([`Self::settle`]): the
+    /// time a stage takes over a word is paid by the standing amounts. No
+    /// other call takes a limit over: the counters are dated on that
+    /// engine's clock, which the engines' own take-over reads nothing of
+    /// (`Engine::succeed`).
+    pub(crate) fn succeed_limits(&self, standing: &Self) {
+        for own in &self.limited {
+            let mut stood = standing.limited.iter();
+            let Some(stood) = stood.find(|stood| stood.name == own.name) else {
+                continue;
+            };
+            for (own, stood) in own.limits.iter().zip(stood.limits.iter()) {
+                own.succeed(stood);
+            }
         }
     }
 
@@ -2819,9 +2791,9 @@ impl Admitted {
     /// Tells `each` every limit of each admission that states one: the
     /// admission's name, the limit's place in its list, and what it has
     /// counted ([`limits::Counts`]): its counts in the order of
-    /// [`limits::RESULTS`], a count of zero too, a refusal's two by the
-    /// first amount with no room, the counters it holds now, and under a
-    /// limit that states a kind the tokens its ends told, by kind.
+    /// [`limits::RESULTS`], a count of zero too, a refusal's by the first
+    /// amount with no room, the counters it holds now, and under a limit
+    /// that states the output's budget the output tokens its ends told.
     pub(crate) fn limit_counts(&self, mut each: impl FnMut(&str, usize, &limits::Counts)) {
         for limited in &self.limited {
             for (place, limit) in limited.limits.iter().enumerate() {
@@ -3085,12 +3057,12 @@ impl Engine {
         takers.any(|(taker, _)| at_of(taker).is_some_and(named))
     }
 
-    /// Whether an admission that is on states a limit by tenant: the
-    /// limit counts a request by its tenant, so the document reads one
+    /// Whether an admission that is on states a rate limit: a limit counts
+    /// a request under its tenant's own budget, so the document reads one
     /// ([`Self::asks_of_callers`]).
-    pub(crate) fn limits_by_tenant(&self) -> bool {
+    pub(crate) fn has_limits(&self) -> bool {
         let admitted = self.admitted.as_ref();
-        admitted.is_some_and(|admitted| admitted.limits_by_tenant())
+        admitted.is_some_and(|admitted| admitted.has_limits())
     }
 
     /// Whether an admission that is on orders a queue's tickets by tenant

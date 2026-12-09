@@ -3,19 +3,16 @@
 //! larger than the bucket and the debt it leaves, and a request over a
 //! whole minute's amount.
 
-use super::{at_default::hint, kinds::A_MICRO, *};
+use super::{
+    at_default::hint,
+    trued::{charged, spent, true_up},
+    *,
+};
 
-/// A limit by admission in `enforce` of `requests` requests and `tokens`
-/// tokens a minute, whose buckets hold `seconds` of them.
+/// A limit of `requests` requests and `tokens` tokens a minute. Its buckets
+/// hold `seconds` of those amounts.
 fn bursting(requests: Option<u32>, tokens: Option<u32>, seconds: u32) -> Limit {
-    let limit = Limit::new(RateLimitBy::Admission, requests, tokens, 1.0);
-    limit.bursting(seconds).enforcing(true)
-}
-
-/// How many of `asks` requests of no token `limit` charges at `now`, asked
-/// one behind the other.
-fn through(limit: &Limit, asks: usize, now: u64) -> usize {
-    (0..asks).filter(|_| hint(limit, 0, now).is_none()).count()
+    Limit::new([requests, tokens, None], 1.0).bursting(seconds)
 }
 
 /// A wave behind a quiet spell passes what the bucket holds and no more:
@@ -26,20 +23,20 @@ fn through(limit: &Limit, asks: usize, now: u64) -> usize {
 #[test]
 fn a_wave_behind_a_quiet_spell_passes_what_the_bucket_holds_and_no_more() {
     let short = bursting(Some(600), None, 1);
-    assert_eq!(through(&short, 1_000, MINUTE), 10, "a full bucket of ten");
+    assert_eq!(short.passes(1_000, MINUTE), 10, "a full bucket of ten");
     assert_eq!(hint(&short, 0, MINUTE), Some(1), "the next waits a second");
-    assert_eq!(through(&short, 1_000, MINUTE + SECOND), 10);
+    assert_eq!(short.passes(1_000, MINUTE + SECOND), 10);
     assert_eq!(
-        through(&short, 1_000, MINUTE + 31 * SECOND),
+        short.passes(1_000, MINUTE + 31 * SECOND),
         10,
         "half a minute of quiet fills the bucket and no more"
     );
-    let waves = (32..92).map(|second| through(&short, 1_000, MINUTE + second * SECOND));
+    let waves = (32..92).map(|second| short.passes(1_000, MINUTE + second * SECOND));
     assert_eq!(waves.sum::<usize>(), 600, "a minute's amount in a minute");
-    let stated_none = Limit::new(RateLimitBy::Admission, Some(600), None, 1.0).enforcing(true);
+    let stated_none = Limit::new([Some(600), None, None], 1.0);
     for whole in [bursting(Some(600), None, 60), stated_none] {
-        assert_eq!(through(&whole, 1_000, MINUTE), 600);
-        assert_eq!(through(&whole, 1_000, MINUTE + SECOND), 10);
+        assert_eq!(whole.passes(1_000, MINUTE), 600);
+        assert_eq!(whole.passes(1_000, MINUTE + SECOND), 10);
     }
 }
 
@@ -70,7 +67,7 @@ fn a_prompt_larger_than_the_bucket_passes_a_full_bucket_and_leaves_a_debt() {
     let full = later + SECOND;
     assert_eq!(hint(&limit, 100, full), None);
     assert_eq!(hint(&limit, 1, full), Some(1));
-    assert_eq!(limit.tally(), ([3, 5, 0, 0, 0], 1));
+    assert_eq!(limit.tally(), ([3, 5, 0], 0));
 }
 
 /// A request that asks more than a whole minute's amount is refused under
@@ -91,35 +88,14 @@ fn a_request_over_a_minutes_amount_is_refused_under_a_short_bucket_too() {
         "the bucket's own hundred are still spent"
     );
     assert_eq!(hint(&limit, 1, 2 * MINUTE), None);
-    assert_eq!(limit.tally(), ([2, 3, 0, 0, 0], 1));
-}
-
-/// A limit that counts alone judges by the same bucket. It counts the
-/// wave past the bucket as requests it would refuse, passes a request
-/// larger than the bucket from a full one, and would refuse one over a
-/// minute's amount.
-#[test]
-fn a_limit_that_counts_alone_judges_by_the_same_bucket() {
-    let limit = Limit::new(RateLimitBy::Admission, Some(600), Some(6_000), 1.0).bursting(1);
-    assert_eq!(limit.passes(1_000, MINUTE), 10);
-    assert_eq!(limit.tally(), ([10, 0, 990, 0, 0], 1));
-    let later = MINUTE + 2 * SECOND;
-    assert_eq!(limit.charge(NOBODY, 800, later, |_| ()), Answer::Passed);
-    assert_eq!(limit.charge(NOBODY, 1, later, |_| ()), Answer::WouldRefuse);
-    let full = 2 * MINUTE;
-    assert_eq!(
-        limit.charge(NOBODY, 6_001, full, |_| ()),
-        Answer::WouldRefuse,
-        "over a minute's amount, at a full bucket"
-    );
-    assert_eq!(limit.charge(NOBODY, 6_000, full, |_| ()), Answer::Passed);
+    assert_eq!(limit.tally(), ([2, 3, 0], 0));
 }
 
 /// A host's share scales the bucket with its amount: half of six hundred
 /// a minute under two seconds of burst holds ten, and fills five a second.
 #[test]
 fn a_share_scales_the_bucket_with_its_amount() {
-    let limit = Limit::new(RateLimitBy::Admission, Some(600), None, 0.5).bursting(2);
+    let limit = Limit::new([Some(600), None, None], 0.5).bursting(2);
     assert_eq!(limit.passes(1_000, MINUTE), 10);
     assert_eq!(limit.passes(1_000, MINUTE + SECOND), 5);
 }
@@ -133,27 +109,30 @@ fn a_bucket_of_a_whole_count_holds_it_and_sixty_seconds_are_the_amount_to_the_bi
     for held in 1..=60_u8 {
         let (seconds, held) = (u32::from(held), usize::from(held));
         let a_second = bursting(Some(60), None, seconds);
-        assert_eq!(through(&a_second, 100, MINUTE), held, "{seconds}");
+        assert_eq!(a_second.passes(100, MINUTE), held, "{seconds}");
         let ten_a_second = bursting(Some(600), None, seconds);
-        assert_eq!(
-            through(&ten_a_second, 1_000, MINUTE),
-            10 * held,
-            "{seconds}"
-        );
+        assert_eq!(ten_a_second.passes(1_000, MINUTE), 10 * held, "{seconds}");
     }
     // Three requests a minute at a share of a hundredth are one such amount:
     // their product with sixty, over sixty, is another number.
     for stated in 1..=2_000 {
         for share in [0.01, 0.1, 0.3, 0.7, 1.0] {
-            let whole = || Budget::of([Some(stated), None, None, None, None], share);
-            let [amount, ..] = whole().0;
-            let [sixty, ..] = whole().bursting(60).0;
+            // The first amount of the budget, as built or under `seconds`
+            // of burst.
+            let first = |seconds: Option<u32>| {
+                let budget = Budget::of([Some(stated), None, None], share);
+                if let Some(seconds) = seconds {
+                    budget.bursting(seconds);
+                }
+                let [amount, ..] = budget.0;
+                amount
+            };
+            let (amount, sixty, one) = (first(None), first(Some(60)), first(Some(1)));
             assert_eq!(
                 sixty.bucket.get().to_bits(),
                 amount.whole.get().to_bits(),
                 "{stated} at a share of {share}"
             );
-            let [one, ..] = whole().bursting(1).0;
             assert!(one.bucket.get() < amount.whole.get(), "{stated} at {share}");
             assert_eq!(one.a_micro.get().to_bits(), amount.a_micro.get().to_bits());
         }
@@ -183,4 +162,54 @@ fn a_pushed_limit_takes_its_own_bucket_and_keeps_what_was_spent() {
     whole.succeed(&short);
     assert_eq!(hint(&whole, A_MICRO - 1_000_000, paid), None);
     assert_eq!(hint(&whole, 1, paid), Some(1));
+}
+
+/// The output bucket holds its seconds of burst. A request waits until
+/// the refill brings the output spent down to that bucket.
+#[test]
+fn the_output_bucket_holds_its_seconds_and_a_debt_is_paid_down_to_it() {
+    let output = |seconds| [Limit::new([None, None, Some(A_MICRO)], 1.0).bursting(seconds)];
+    let limits = output(6);
+    let word = charged(&limits, NOBODY, 0, MINUTE);
+    true_up(&limits, word, 0, A_MICRO / 2, || MINUTE);
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 0, MINUTE),
+        Err(out_of(LimitAmount::OutputTokens, 24))
+    );
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 0, MINUTE + 23 * SECOND),
+        Err(out_of(LimitAmount::OutputTokens, 1))
+    );
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 0, MINUTE + 24 * SECOND),
+        Ok(1)
+    );
+    assert_eq!(
+        limits[0].spent_of(NOBODY, LimitAmount::OutputTokens),
+        Some(f64::from(A_MICRO / 10)),
+        "the bucket's six million"
+    );
+
+    let whole = output(60);
+    let word = charged(&whole, NOBODY, 0, MINUTE);
+    true_up(&whole, word, 0, A_MICRO / 2, || MINUTE);
+    assert_eq!(judge_marking(&whole, NOBODY, 0, MINUTE), Ok(1));
+}
+
+/// A request over a minute's tokens names that amount, even where the
+/// output has room. A request at the bound spends the whole amount.
+#[test]
+fn a_request_over_a_minutes_amount_names_its_budget_under_a_short_bucket() {
+    let limits = [Limit::new([None, Some(6_000), Some(1_000_000)], 1.0).bursting(1)];
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 6_001, MINUTE),
+        Err(out_of(LimitAmount::Tokens, 0))
+    );
+    assert_eq!(spent(&limits[0]), [0.0; EVERY], "nothing taken");
+    assert_eq!(judge_marking(&limits, NOBODY, 6_000, MINUTE), Ok(1));
+    assert_eq!(
+        judge_marking(&limits, NOBODY, 10, MINUTE),
+        Err(out_of(LimitAmount::Tokens, 60))
+    );
+    assert_eq!(limits[0].read().refused, [0, 2, 0]);
 }

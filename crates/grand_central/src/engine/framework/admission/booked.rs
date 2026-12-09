@@ -1848,43 +1848,24 @@ impl Admitted {
     /// given up with no outcome: a single's one side, or a pair's two
     /// sides in one word. The word of the request's charge ends here,
     /// untrued, wherever it stands: a request that is given up keeps its
-    /// charge. A part of it that was charged as cached by an estimate
-    /// moves to the uncached budget, at the instant `now` reads
-    /// ([`Self::untrued`]).
+    /// charge.
     #[cold]
     #[inline(never)]
-    pub(crate) fn given_up(&self, held: &HeldDecision<'_>, now: impl FnOnce() -> u64) {
+    pub(crate) fn given_up(&self, held: &HeldDecision<'_>) {
         if let Some(key) = key(held.decision, held.lease) {
-            if let Some(charged) = self.given_up_under(key) {
-                self.untrued(charged, now);
-            }
+            self.given_up_under(key);
         }
     }
 
     /// [`Self::given_up`] by the key that the word stands under: the word
     /// of a request's charge ends untrued, wherever it stands. A
     /// controller's file tells a lease's words under no seed, so it names
-    /// the key itself: the number of the lease that it filed. The answer
-    /// is the word that stood with the requests that are out: a single's,
-    /// which alone may hold an estimate, and never does at a controller.
-    pub(crate) fn given_up_under(&self, key: Key) -> Option<Charged> {
+    /// the key itself: the number of the lease that it filed.
+    pub(crate) fn given_up_under(&self, key: Key) {
         let mut kept = self.bookings.of(key).lock();
         kept.chosen.remove(&key);
         kept.asked.remove(&key);
-        kept.charged.remove(&key)
-    }
-
-    /// The limits' part of a word that ends untrued, `charged`: an end
-    /// that failed, and a request that is given up. The part that its
-    /// decision charged as cached by an estimate moves to the uncached
-    /// budget ([`limits::untrued`]): no count confirmed it, and a retry or
-    /// a later ask of the request is handed no word of it. Out of line: a
-    /// good end runs none of it.
-    #[cold]
-    #[inline(never)]
-    fn untrued(&self, charged: Charged, now: impl FnOnce() -> u64) {
-        let (limits, _) = self.trued_at(charged.admission());
-        limits::untrued(limits, charged, now);
+        kept.charged.remove(&key);
     }
 
     /// The limits' part of a lease's end: a side of the request `held`
@@ -1895,13 +1876,10 @@ impl Admitted {
     /// ([`limits::true_up`]). Where that side states the request's tokens, a
     /// single's one and a pair's decode, the charge kept under the
     /// request's key is taken, once, and a good end trues its limits up by
-    /// the counts the outcome states ([`limits::true_up`]): its two, and
-    /// under a limit that states a kind the cached part of its input. An
-    /// end that failed keeps its charge: the word is dropped untrued, and
-    /// an estimate's part of it moves to the uncached budget
-    /// ([`Self::untrued`]). A key that keeps no charge settles nothing: a
-    /// request that no limit of tokens charged, and a lease of an earlier
-    /// document's engine.
+    /// the two counts the outcome states ([`limits::true_up`]). An end
+    /// that failed keeps its charge: the word is dropped untrued. A key
+    /// that keeps no charge settles nothing: a request that no limit of
+    /// tokens charged, and a lease of an earlier document's engine.
     ///
     /// The word of a decode that a decode call issued is taken where it
     /// waits ([`Self::asked`]): that side ended ahead of its prefill.
@@ -1929,8 +1907,7 @@ impl Admitted {
     /// end of the side that states the request's tokens: the charge kept
     /// under `key` is taken, once, and a good end trues its limits up by
     /// the counts that `outcome` states. An end that failed keeps its
-    /// charge, less an estimate's part that moves to the uncached budget
-    /// ([`Self::untrued`]), and a key that keeps no word settles nothing.
+    /// charge, and a key that keeps no word settles nothing.
     ///
     /// A controller's file tells a lease's words under no seed, so it
     /// names the key itself: the number of the lease that it filed
@@ -1943,18 +1920,16 @@ impl Admitted {
             let out = kept.charged.remove(&key);
             out.or_else(|| kept.asked.remove(&key))
         };
-        match taken {
-            Some(charged) if outcome.class == TransportClass::Ok => {
-                let (limits, by_kind) = self.trued_at(charged.admission());
-                let counts = limits::EndCounts {
-                    tokens_in: outcome.tokens_in,
-                    tokens_out: outcome.tokens_out,
-                    tokens_cached: outcome.tokens_cached,
-                };
-                limits::true_up(limits, by_kind, charged, counts, now);
-            }
-            Some(charged) => self.untrued(charged, now),
-            None => {}
+        let Some(charged) = taken else {
+            return;
+        };
+        if outcome.class == TransportClass::Ok {
+            let (limits, with_output) = self.trued_at(charged.admission());
+            let counts = limits::EndCounts {
+                tokens_in: outcome.tokens_in,
+                tokens_out: outcome.tokens_out,
+            };
+            limits::true_up(limits, with_output, charged, counts, now);
         }
     }
 

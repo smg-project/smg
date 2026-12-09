@@ -31,7 +31,7 @@ fn limited(mode: &str, load_limits: serde_json::Value) -> PolicySpec {
 /// `document` with one request a minute as its admission's rate limit,
 /// enforced: the request that takes it shows the next arrival refused.
 fn charging(mut document: PolicySpec) -> PolicySpec {
-    let rate = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
+    let rate = json!([{ "requests_per_minute": 1 }]);
     let batch = document.admissions.get_mut("batch").expect("the admission");
     batch.rate_limits = serde_json::from_value(rate).expect("a limit");
     document

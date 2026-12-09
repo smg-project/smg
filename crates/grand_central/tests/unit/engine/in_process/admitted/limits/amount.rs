@@ -18,80 +18,74 @@ fn refusal_of(engine: &'static InProcess, request: &PlaceRequest<'_>) -> Option<
 /// where several limits refuse. A request that is placed reads none.
 #[test]
 fn a_refused_request_reads_the_first_amount_with_no_room() {
-    // Two requests a minute for the admission, and four tokens a tenant:
+    // Two requests a minute and four tokens:
     // one request of the cases' body.
     let limits = json!([
-        { "by": "tenant", "tokens_per_minute": 4, "mode": "enforce" },
-        { "by": "admission", "requests_per_minute": 2, "mode": "enforce" },
+        { "tokens_per_minute": 4 },
+        { "requests_per_minute": 2 },
     ]);
     let engine = hosted(&limiting(stock("round_robin"), 1, limits));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
-    let bare = |tenant: &'static str| asked(Some(tenant), 0, WorkerLists::Single(members.lent()));
+    let bare = |body_tokens| PlaceRequest {
+        body_tokens,
+        ..asked(None, 0, WorkerLists::Single(members.lent()))
+    };
     // A cell a request: nothing clears one.
     let kept: [Cell<Option<LimitAmount>>; 4] = Default::default();
-    let request = |tenant: &'static str, cell: usize| PlaceRequest {
+    let request = |body_tokens, cell: usize| PlaceRequest {
         refusal_amount_kept: Some(&kept[cell]),
-        ..bare(tenant)
+        ..bare(body_tokens)
     };
-    let placed = request("a", 0);
+    let placed = request(4, 0);
     assert_eq!(placed.refusal_amount(), None, "a request as it is made");
     drop(engine.place(&placed).expect("a placement"));
     assert_eq!(placed.refusal_amount(), None, "no limit refused it");
-    // The tenant's four tokens are spent, and the admission has a request
-    // left.
-    let over = request("a", 1);
+    // The four tokens are spent. One request remains.
+    let over = request(4, 1);
     let refusal = refusal_of(engine, &over);
     assert!(
         matches!(refusal, Some(Refusal::Limit { .. })),
         "{refusal:?}"
     );
     assert_eq!(over.refusal_amount(), Some(LimitAmount::Tokens));
-    // Another tenant takes the admission's second request. A third
-    // tenant's request then lacks a request alone, and the first tenant's
-    // lacks both: the requests stand first in a refusal's order, though
-    // their limit stands second in the list.
-    drop(engine.place(&bare("b")).expect("a placement"));
-    let third = request("c", 2);
+    // A request of no tokens takes the last request. The next such
+    // request lacks a request alone. A body of four lacks both amounts.
+    drop(engine.place(&bare(0)).expect("a placement"));
+    let third = request(0, 2);
     assert!(refusal_of(engine, &third).is_some());
     assert_eq!(third.refusal_amount(), Some(LimitAmount::Requests));
-    let both = request("a", 3);
+    let both = request(4, 3);
     assert!(refusal_of(engine, &both).is_some());
     assert_eq!(both.refusal_amount(), Some(LimitAmount::Requests));
     assert_eq!(
         limits_of(engine),
-        [([2, 2, 0, 0, 0], 2), ([2, 2, 0, 0, 0], 1)],
+        [([2, 2, 0], 0), ([2, 2, 0], 0)],
         "each limit counts the requests it had no room for"
     );
 }
 
-/// A document that states no limit of tokens charges by the step that
-/// keeps no word of the charge, and that step writes the amount as the
-/// other does. A limit that does not enforce refuses nothing: its request
-/// is placed and reads no amount, though the limit had no room. A request
-/// that lends no cell is judged alike and reads no amount.
+/// A limit of requests alone names its amount in the cell the host
+/// lends. A request with no cell reads no amount.
 #[test]
-fn a_limit_of_requests_alone_names_its_requests_and_a_counted_one_names_nothing() {
-    for (mode, refuses) in [("enforce", true), ("count-only", false)] {
-        let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": mode }]);
-        let engine = hosted(&limiting(stock("round_robin"), 1, limits));
-        let list = pool(2);
-        let members = PublishedList::new(Arc::clone(&list));
-        let kept = Cell::new(None);
-        let request = || PlaceRequest {
-            refusal_amount_kept: Some(&kept),
-            ..asked(None, 0, WorkerLists::Single(members.lent()))
-        };
-        drop(engine.place(&request()).expect("a placement"));
-        let second = request();
-        let placed = engine.place(&second).map(drop);
-        assert_eq!(placed.is_err(), refuses, "{mode}");
-        let named = refuses.then_some(LimitAmount::Requests);
-        assert_eq!(second.refusal_amount(), named, "{mode}");
-        let unlent = asked(None, 0, WorkerLists::Single(members.lent()));
-        assert_eq!(engine.place(&unlent).map(drop).is_err(), refuses, "{mode}");
-        assert_eq!(unlent.refusal_amount(), None, "{mode}: no cell");
-    }
+fn a_limit_of_requests_alone_names_its_amount_in_a_lent_cell() {
+    let limits = json!([{ "requests_per_minute": 1 }]);
+    let engine = hosted(&limiting(stock("round_robin"), 1, limits));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let kept = Cell::new(None);
+    let request = || PlaceRequest {
+        refusal_amount_kept: Some(&kept),
+        ..asked(None, 0, WorkerLists::Single(members.lent()))
+    };
+    drop(engine.place(&request()).expect("a placement"));
+    let second = request();
+    let placed = engine.place(&second).map(drop);
+    assert!(placed.is_err());
+    assert_eq!(second.refusal_amount(), Some(LimitAmount::Requests));
+    let unlent = asked(None, 0, WorkerLists::Single(members.lent()));
+    assert!(engine.place(&unlent).is_err());
+    assert_eq!(unlent.refusal_amount(), None, "no cell");
 }
 
 /// A pair's request that a limit refuses ahead of its two sides reads its
@@ -99,7 +93,7 @@ fn a_limit_of_requests_alone_names_its_requests_and_a_counted_one_names_nothing(
 #[test]
 fn a_refused_pair_reads_the_amount_that_had_no_room() {
     // Three tokens a tenant: less than the cases' body.
-    let limits = json!([{ "by": "tenant", "tokens_per_minute": 3, "mode": "enforce" }]);
+    let limits = json!([{ "tokens_per_minute": 3 }]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&limiting(presets, 1, limits));
     let prefills = side("prefill", WorkerType::Prefill, 2);

@@ -585,7 +585,7 @@ fn a_lists_word_is_of_the_phase_it_was_first_asked_for() {
 /// under one rate limit of its own.
 fn admitted_pair(signals: &str, prefill: &str, decode: &str) -> String {
     let named = r#""admissions":{"batch":{"rate_limits":[
-            {"by":"admission","requests_per_minute":600}]}},
+            {"requests_per_minute":600}]}},
             "bindings":[{"admission":"batch","#;
     pair(signals, prefill, decode).replacen(r#""bindings":[{"#, named, 1)
 }

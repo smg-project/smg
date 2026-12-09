@@ -1,4 +1,4 @@
-//! The limits in `enforce` ahead of the hold: a request over a budget is
+//! The limits ahead of the hold: a request over a budget is
 //! refused before the hold is asked, on a single request's road and on a
 //! pair's, and a ticket's turn is known by the file's own test.
 
@@ -11,8 +11,8 @@ use crate::engine::{
     framework::admission::AdmissionResult,
 };
 
-/// `document` as [`holding`] makes it, whose admission states one limit by
-/// admission too, in `enforce`, of `requests` a minute.
+/// `document` as [`holding`] makes it, whose admission also allows
+/// `requests` a minute.
 fn enforcing(
     document: PolicySpec,
     load_limits: Value,
@@ -21,7 +21,7 @@ fn enforcing(
 ) -> PolicySpec {
     let mut document = holding(document, 1, load_limits, queue_size);
     let limits = json!([
-        { "by": "admission", "requests_per_minute": requests, "mode": "enforce" },
+        { "requests_per_minute": requests },
     ]);
     for admission in document.admissions.values_mut() {
         admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
@@ -55,7 +55,7 @@ fn over_a_budget(answer: &Result<(), Unplaced>) -> bool {
 }
 
 /// The budget comes ahead of the hold on a single request's road. A
-/// request of a held band that a limit in `enforce` refuses takes no
+/// request of a held band that a limit refuses takes no
 /// ticket and books no part, where the hold would have held it: it is
 /// shed under the limits' name. A request of a band the admission does
 /// not hold is refused the same way.
@@ -306,7 +306,7 @@ async fn a_turn_behind_an_apply_that_renames_the_admission_is_charged_once() {
     drop((unheld, placed));
 }
 
-/// A pair that a controller asks for and a limit in `enforce` refuses
+/// A pair that a controller asks for and a limit refuses
 /// takes no ticket. The entry that takes no lease judges the pair ahead
 /// of the step that the controller's word of the ask opens. It answers
 /// the limits' shed in the place of that step, where the hold would have

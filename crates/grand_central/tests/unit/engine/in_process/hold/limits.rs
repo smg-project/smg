@@ -21,14 +21,13 @@ use crate::{
 };
 
 mod enforced;
-mod estimated;
 mod trued;
 
-/// `document` as [`holding`] makes it, whose admission states one limit
-/// by admission too, of an amount no case reaches.
+/// `document` as [`holding`] makes it, whose admission also limits requests
+/// to an amount no case reaches.
 fn limited(document: PolicySpec, number: u64, load_limits: Value, queue_size: u16) -> PolicySpec {
     let mut document = holding(document, number, load_limits, queue_size);
-    let limits = json!([{ "by": "admission", "requests_per_minute": 1_000_000 }]);
+    let limits = json!([{ "requests_per_minute": 1_000_000 }]);
     for admission in document.admissions.values_mut() {
         admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
@@ -290,7 +289,7 @@ fn a_pair_is_charged_by_every_call_under_a_document_that_holds_its_band() {
     elsewhere.matcher.model = "elsewhere".into();
     document.bindings.insert(0, elsewhere);
     let limits = json!({
-        "rate_limits": [{ "by": "admission", "requests_per_minute": 1_000_000 }],
+        "rate_limits": [{ "requests_per_minute": 1_000_000 }],
     });
     let limits: Admission = serde_json::from_value(limits).expect("a well-formed admission");
     document.admissions.insert("rate_limits".to_owned(), limits);

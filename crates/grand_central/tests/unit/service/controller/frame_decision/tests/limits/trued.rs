@@ -36,7 +36,6 @@ use crate::{
 };
 
 mod encode_request;
-mod kinds;
 mod pair;
 
 /// A case's store, and the holder of its worker objects.
@@ -45,10 +44,10 @@ type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 /// A second model, whose requests another deciding thread may decide.
 const SECOND: &str = "model-b";
 
-/// One limit by admission in `enforce`: sixty tokens a minute, so a token
+/// One limit of sixty tokens a minute. A token
 /// fills again in a second.
 fn sixty() -> Value {
-    json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }])
+    json!([{ "tokens_per_minute": 60 }])
 }
 
 /// A store under `spec` as a controller's store applies it, with two ready
@@ -107,8 +106,8 @@ fn leased(bed: &Bed, frame: proto::DecideRequest, gateway: GatewayId) -> Lease {
 }
 
 /// The tokens that the counter of `tenant` has spent in the first limit of
-/// the admission `batch`, under the spec in force at `store`. A limit by
-/// admission keeps one counter, which reads under any tenant.
+/// the admission `batch`, under the spec in force at `store`. The shared counter
+/// reads under zero.
 fn spent_of(store: &MemoryStore, tenant: u64) -> f64 {
     store.with_snapshot(|world| {
         let admitted = world.spec().engine().admitted();
@@ -126,7 +125,7 @@ fn kept(store: &MemoryStore) -> usize {
     })
 }
 
-/// What stands under a limit by admission: the tokens it has spent
+/// What stands under the shared budget: the tokens it has spent
 /// ([`spent_of`]), and the words kept ([`kept`]).
 fn stands(store: &MemoryStore) -> (f64, usize) {
     (spent_of(store, 0), kept(store))
@@ -428,12 +427,12 @@ fn a_tickets_turn_settles_under_the_spec_that_issued_its_ticket() {
     assert_eq!([at_filing, at_end], [1, 0], "the word that takes alone");
 }
 
-/// A limit by tenant corrects its tenant's counter alone: what a request
+/// A limit corrects its tenant's counter alone: what a request
 /// gives back is room for that tenant's next one. A frame that states no
-/// tenant passes the limit uncounted, and keeps no word.
+/// tenant charges the shared budget and keeps its own word.
 #[test]
-fn a_limit_by_tenant_corrects_its_tenants_counter_alone() {
-    let limits = json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]);
+fn a_limit_corrects_its_tenants_counter_alone() {
+    let limits = json!([{ "tokens_per_minute": 60 }]);
     let bed = bed(&limits);
     let store = &bed.0;
     let hand = open(store, GATEWAY);
@@ -458,10 +457,11 @@ fn a_limit_by_tenant_corrects_its_tenants_counter_alone() {
     about(spent("zeta"), 40.0);
     let _of_no_tenant = leased(&bed, asking(3, 40), GATEWAY);
     let unnamed = kept(store);
+    about(spent_of(store, 0), 40.0);
     assert_eq!(
         [both, one, unnamed],
-        [2, 1, 1],
-        "a word a tenant's frame, and none for a frame of no tenant"
+        [2, 1, 2],
+        "one word for each outstanding frame"
     );
 }
 
@@ -522,7 +522,7 @@ fn an_end_under_a_gateways_own_id_trues_nothing_at_its_controller() {
 /// limit up by its own request's counts, and takes its own word.
 #[test]
 fn two_gateways_that_state_one_seed_keep_a_word_each_under_their_leases() {
-    let limits = json!([{ "by": "admission", "tokens_per_minute": 100, "mode": "enforce" }]);
+    let limits = json!([{ "tokens_per_minute": 100 }]);
     let bed = bed(&limits);
     let store = &bed.0;
     // One id and one seed, of twenty tokens, from each gateway.
@@ -582,12 +582,11 @@ fn of_tenant(mut frame: proto::DecideRequest, tenant: &str) -> proto::DecideRequ
 
 /// A frame that faults between its decision and its filing leaves the
 /// word of its charge with its thread. The thread takes it where it counts
-/// the fault ([`faulted`]), and the request keeps its charge. The thread's
-/// next frame, whose decision leaves no word, files a lease that keeps
-/// none.
+/// the fault ([`faulted`]), and the request keeps its charge. The next frame
+/// files its own charge and settles its own budget.
 #[test]
 fn a_frame_that_faults_ahead_of_its_filing_leaves_no_word_for_the_next() {
-    let limits = json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]);
+    let limits = json!([{ "tokens_per_minute": 60 }]);
     let bed = bed(&limits);
     let (store, objects) = &bed;
     // The decision of forty tokens of `acme`, and no filing behind it.
@@ -602,10 +601,12 @@ fn a_frame_that_faults_ahead_of_its_filing_leaves_no_word_for_the_next() {
     let (decision, _unfiled) = decided.expect("the engine decides");
     assert!(decision.pick().is_some(), "{decision:?}");
     faulted();
-    // A frame that states no tenant passes the limit uncounted: its
-    // decision leaves no word, and its filing finds none.
-    let _of_no_tenant = leased(&bed, asking(3, 40), GATEWAY);
-    assert_eq!(kept(store), 0, "the fault took the word");
+    assert!(!take_unfiled().any(), "the fault took the word");
+    let next = leased(&bed, asking(3, 40), GATEWAY);
+    assert_eq!(kept(store), 1, "the next frame filed its own word");
+    say_ended(store, &open(store, GATEWAY), &good(&next, 10, 5));
+    assert_eq!(kept(store), 0);
+    about(spent_of(store, 0), 15.0);
     about(spent_of(store, fingerprint(b"acme")), 40.0);
 }
 
@@ -617,7 +618,7 @@ fn a_frame_that_faults_ahead_of_its_filing_leaves_no_word_for_the_next() {
 /// counter by its own request's counts.
 #[test]
 fn two_requests_of_one_seed_filed_crossed_each_true_up_their_own_tenant() {
-    let limits = json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]);
+    let limits = json!([{ "tokens_per_minute": 60 }]);
     let bed = bed(&limits);
     let (store, objects) = &bed;
     for name in ["x0", "x1"] {
@@ -690,7 +691,7 @@ fn two_requests_of_one_seed_filed_crossed_each_true_up_their_own_tenant() {
 /// kept at any step, and its end moves no count.
 #[test]
 fn a_spec_that_states_no_limit_of_tokens_keeps_no_word() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 100 }]);
+    let limits = json!([{ "requests_per_minute": 100 }]);
     let bed = bed(&limits);
     let store = &bed.0;
     let hand = open(store, GATEWAY);
@@ -703,4 +704,66 @@ fn a_spec_that_states_no_limit_of_tokens_keeps_no_word() {
     assert_eq!([at_filing.0, at_dispatch, at_end.0], [0, 0, 0]);
     assert_eq!(at_filing.1, [1, 0], "one request, charged at its ask");
     assert_eq!(at_end.1, [1, 0], "the end moves no count");
+}
+
+/// Thirty output tokens a minute.
+fn output() -> Value {
+    json!([{ "output_tokens_per_minute": 30 }])
+}
+
+/// The passed frames, output refusals and output tokens on the controller's page.
+#[track_caller]
+fn told_once(store: &MemoryStore, passed: u64, refused: u64, output: u64) {
+    let page = series_of(store);
+    let requests = "smg_policy_admission_rate_limit_requests_total";
+    let tokens = "smg_policy_admission_rate_limit_tokens_total";
+    let of = r#"admission="batch",rate_limit="0""#;
+    for row in [
+        format!(r#"{requests}{{{of},result="passed"}} {passed}"#),
+        format!(r#"{requests}{{{of},result="refused",amount="output_tokens"}} {refused}"#),
+        format!(r#"{tokens}{{{of},kind="output"}} {output}"#),
+    ] {
+        let times = page.lines().filter(|line| **line == row).count();
+        assert_eq!(times, 1, "{row}: {page}");
+    }
+    let rows = page.lines().filter(|line| line.starts_with(tokens));
+    assert_eq!(rows.count(), 1, "{page}");
+    assert!(
+        page.contains(&format!("# TYPE {tokens} counter\n")),
+        "{page}"
+    );
+}
+
+/// The answers of two filed leases spend the output budget. The next
+/// frame is refused and its shed names the output amount.
+#[test]
+fn a_controller_charges_the_output_budget_at_a_filed_leases_end() {
+    let bed = bed(&output());
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let first = leased(&bed, asking(1, 60), GATEWAY);
+    say_sent(store, &hand, &first);
+    let end = proto::Completed {
+        tokens_cached: 55,
+        ..good(&first, 60, 5)
+    };
+    say_ended(store, &hand, &end);
+    let second = leased(&bed, asking(2, 60), GATEWAY);
+    say_sent(store, &hand, &second);
+    say_ended(store, &hand, &good(&second, 60, 100));
+    let after = filed(&bed, asking(3, 1), GATEWAY).0;
+    assert_eq!(lacking(&after), Some(LimitAmount::OutputTokens));
+    assert_eq!(kept(store), 0, "each end took the word of its charge");
+    told_once(store, 2, 1, 105);
+}
+
+/// A controller takes an output budget under each plan.
+#[test]
+fn a_controllers_catalog_takes_an_output_budget_under_each_plan() {
+    for pair in [false, true] {
+        let taken = judged(&limiting(pair, 1, 1.0, &output()));
+        assert!(taken.is_ok(), "of pairs, {pair}: {:?}", taken.err());
+    }
+    let taken = judged(&encoding(1, &output()));
+    assert!(taken.is_ok(), "of encode requests: {:?}", taken.err());
 }

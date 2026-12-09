@@ -100,26 +100,3 @@ fn a_gateways_ticket_reads_as_its_requests_own_waiting_and_turned() {
     let wider = tickets.own_for(id, north, ADMISSION, MODEL, 3);
     assert!(!wider, "other pools");
 }
-
-/// A ticket keeps the tokens that the limits charged its request as
-/// cached, said behind its issue, and the read of its turn hands them with
-/// the number of the document that issued it. That read says a turn
-/// exactly where the plain read does. A number the file never issued is
-/// said nothing, and keeps nothing.
-#[test]
-fn a_ticket_keeps_what_its_request_was_charged_as_cached_for_its_turn() {
-    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
-    let id = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
-    tickets.charged_cached(id, 4_096);
-    tickets.charged_cached(id + 1, 7);
-    let reads = |model: &str, pools: u8| tickets.turned_charged(id, model, pools);
-    assert_eq!(reads(MODEL, 1), None, "its turn has not come");
-
-    spec.pool().free.set(1);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
-    let under = tickets.turned_under(id, MODEL, 1).expect("its own turn");
-    assert_eq!(reads(MODEL, 1), Some((under, 4_096)));
-    assert_eq!(reads("model-b", 1), None, "another model");
-    assert_eq!(reads(MODEL, 3), None, "other pools");
-    assert_eq!(tickets.turned_charged(id + 1, MODEL, 1), None);
-}

@@ -21,7 +21,7 @@ fn judged(engine: &'static InProcess, members: &PublishedList) -> bool {
 /// request, and no draw decides its place.
 #[test]
 fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 3 }]);
+    let limits = json!([{ "requests_per_minute": 3 }]);
     let way = |engine: &InProcess| {
         let document = engine.in_force();
         let place = document.spec.engine().place_for(MODEL, Phase::Single);
@@ -78,8 +78,8 @@ fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
 #[test]
 fn a_plain_request_under_a_limit_alone_is_charged_and_drawn() {
     let limits = json!([
-        { "by": "admission", "requests_per_minute": 600 },
-        { "by": "tenant", "requests_per_minute": 600 },
+        { "requests_per_minute": 600 },
+        { "requests_per_minute": 600 },
     ]);
     let engine = hosted(&limiting(stock("power_of_two"), 1, limits));
     assert_eq!(engine.in_force().single_first, SingleFirst::Drawn);
@@ -94,7 +94,7 @@ fn a_plain_request_under_a_limit_alone_is_charged_and_drawn() {
     for _ in 0..6 {
         place(&asked(Some("a"), 0, lists));
     }
-    let six = [([6, 0, 0, 0, 0], 1), ([6, 0, 0, 0, 0], 1)];
+    let six = [([6, 0, 0], 1), ([6, 0, 0], 1)];
     assert_eq!(limits_of(engine), six, "one charge a draw in each limit");
     assert!(!judged(engine, &members), "no whole decision ran");
     let again = PlaceRequest {
@@ -114,7 +114,7 @@ fn a_plain_request_under_a_limit_alone_is_charged_and_drawn() {
         ..asked(None, 0, lists)
     };
     place(&hashed);
-    let seven = [([7, 0, 0, 0, 0], 1), ([7, 0, 0, 0, 0], 2)];
+    let seven = [([7, 0, 0], 2), ([7, 0, 0], 2)];
     assert_eq!(limits_of(engine), seven);
 }
 
@@ -123,7 +123,7 @@ fn a_plain_request_under_a_limit_alone_is_charged_and_drawn() {
 /// nothing more, and no request is made for it.
 #[test]
 fn a_request_whose_draw_names_nobody_is_charged_once() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let limits = json!([{ "requests_per_minute": 600 }]);
     let engine = hosted(&limiting(stock("power_of_two"), 1, limits));
     assert_eq!(engine.in_force().single_first, SingleFirst::Drawn);
     let list = pool(2);
@@ -133,7 +133,7 @@ fn a_request_whose_draw_names_nobody_is_charged_once() {
     let members = PublishedList::new(Arc::clone(&list));
     let request = asked(Some("a"), 0, WorkerLists::Single(members.lent()));
     assert!(engine.place(&request).is_err(), "no worker can be sent to");
-    assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "one charge");
+    assert_eq!(limits_of(engine), [([1, 0, 0], 1)], "one charge");
     assert!(!judged(engine, &members), "no request was made");
 }
 
@@ -142,7 +142,7 @@ fn a_request_whose_draw_names_nobody_is_charged_once() {
 /// drawn, and a request of the other is drawn and charged nothing.
 #[test]
 fn a_draw_charges_the_binding_that_names_the_limit_alone() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let limits = json!([{ "requests_per_minute": 600 }]);
     let mut document = limiting(stock("power_of_two"), 1, limits);
     let mut free = document.bindings[0].clone();
     free.matcher.model = "free".to_owned();
@@ -166,7 +166,7 @@ fn a_draw_charges_the_binding_that_names_the_limit_alone() {
         let request = PlaceRequest::of(model, lists);
         drop(engine.place(&request).expect("a placement"));
     }
-    assert_eq!(limits_of(engine), [([2, 0, 0, 0, 0], 1)]);
+    assert_eq!(limits_of(engine), [([2, 0, 0], 0)]);
     assert!(!judged(engine, &members), "no whole decision ran");
 }
 
@@ -175,7 +175,7 @@ fn a_draw_charges_the_binding_that_names_the_limit_alone() {
 /// place is made, and its decision charges it once.
 #[test]
 fn a_spec_that_mixes_a_charged_draw_with_a_whole_decision_stays_whole() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let limits = json!([{ "requests_per_minute": 600 }]);
     let mut document = limiting(stock("power_of_two"), 1, limits);
     let whole = stock("least_load");
     let (name, profile) = whole.profiles.iter().next().expect("the preset's profile");
@@ -194,28 +194,28 @@ fn a_spec_that_mixes_a_charged_draw_with_a_whole_decision_stays_whole() {
         let request = asked(Some("a"), 0, lists);
         drop(engine.place(&request).expect("a placement"));
     }
-    assert_eq!(limits_of(engine), [([3, 0, 0, 0, 0], 1)]);
+    assert_eq!(limits_of(engine), [([3, 0, 0], 1)]);
     assert!(judged(engine, &members), "each is a request made");
 }
 
-/// A plain request that a limit in `enforce` refuses at a place a draw
+/// A plain request that a limit refuses at a place a draw
 /// decides but for the charge is shed with no request made: under the
 /// limits' name, with the seconds until the budget has room for it. A
 /// request that its host says it asks again is drawn, and judged by no
 /// limit.
 #[test]
 fn a_request_that_a_limit_refuses_ahead_of_its_draw_is_shed_with_none_made() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
+    let limits = json!([{ "requests_per_minute": 2 }]);
     let engine = hosted(&limiting(stock("power_of_two"), 1, limits));
     assert_eq!(engine.in_force().single_first, SingleFirst::Drawn);
     let list = pool(3);
     let members = PublishedList::new(Arc::clone(&list));
     let lists = WorkerLists::Single(members.lent());
     for _ in 0..2 {
-        let request = asked(Some("a"), 0, lists);
+        let request = asked(None, 0, lists);
         drop(engine.place(&request).expect("a placement"));
     }
-    let refused = engine.place(&asked(Some("a"), 0, lists)).err();
+    let refused = engine.place(&asked(None, 0, lists)).err();
     let Some(Unplaced::Shed {
         reason,
         emptied_by,
@@ -233,13 +233,13 @@ fn a_request_that_a_limit_refuses_ahead_of_its_draw_is_shed_with_none_made() {
         (1..=30).contains(&retry_after_secs),
         "{retry_after_secs} seconds"
     );
-    assert_eq!(limits_of(engine), [([2, 1, 0, 0, 0], 1)]);
+    assert_eq!(limits_of(engine), [([2, 1, 0], 0)]);
     assert!(!judged(engine, &members), "no whole decision ran");
     let again = PlaceRequest {
         asked_again: true,
-        ..asked(Some("a"), 0, lists)
+        ..asked(None, 0, lists)
     };
     drop(engine.place(&again).expect("a placement"));
-    assert_eq!(limits_of(engine), [([2, 1, 0, 0, 0], 1)]);
+    assert_eq!(limits_of(engine), [([2, 1, 0], 0)]);
     assert!(!judged(engine, &members), "and it is drawn all the same");
 }

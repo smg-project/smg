@@ -373,17 +373,6 @@ pub(in crate::engine) struct InForce {
     /// admission on runs no instruction of a limit, and one whose
     /// admissions state none runs this test alone.
     pub(super) charges: bool,
-    /// Whether a limit of an admission of the document that is on states
-    /// the budget of an input kind
-    /// ([`Admitted::takes_estimates`](crate::engine::framework::admission::Admitted::takes_estimates)),
-    /// read once, here. A made single request of a host's own process is
-    /// then charged by the estimate of its cached part, inside its
-    /// decision ([`super::admitted::charge_looking`]). The road that keeps
-    /// the word of a charge reads it, once ([`super::signals::decide`]):
-    /// a document whose limits state no input kind pays that test and
-    /// nothing else, and one that states no limit of tokens tests it
-    /// nowhere.
-    pub(super) limits_estimate: bool,
     /// Whether a load limit of an admission of the document that is on
     /// reads the tokens left to prefill
     /// ([`Admitted::sized`](crate::engine::framework::admission::Admitted::sized)),
@@ -872,7 +861,6 @@ impl InForce {
             any_second,
             admits,
             charges,
-            limits_estimate: on.is_some_and(|on| on.takes_estimates()),
             sizes,
             sizes_encode,
             load_limits_encoders,
@@ -1655,10 +1643,13 @@ impl InProcess {
         if let Some(ids) = &ids {
             self.told(&new, &Membership::Snapshot(ids));
         }
-        // The standing document's limits settle their counters, the last
-        // step ahead of the swap: its amounts pay the time a counter
-        // idled under it, and the next document's amounts pay the time
-        // behind this instant alone.
+        // The limits take over here, behind the last word this call tells
+        // a stage, and the standing limits settle their counters first:
+        // the standing amounts pay the time a counter idled under them,
+        // the stages' words above too, and the next document's amounts
+        // pay the time behind this instant alone. A limit that takes a
+        // copy of its counters takes them settled. What stands between
+        // this step and the store is the engine's own work.
         //
         // One instant serves the settle and the follow behind it. A limit
         // of this document that follows the count of hosts settles the
@@ -1666,10 +1657,13 @@ impl InProcess {
         // of its own that are nothing yet: at the settle's own instant
         // that pays nothing and drops nothing, and at a later one it
         // would drop the refill of the time between the two.
+        let engine = next.spec.engine();
         let turned = Instant::now();
         if standing.charges {
-            if let Some(admitted) = standing.spec.engine().admitted() {
-                admitted.settle(&self.clock, turned);
+            let stood = standing.spec.engine().admitted();
+            if let (Some(own), Some(stood)) = (engine.admitted(), stood) {
+                stood.settle(self.clock.micros(turned));
+                own.succeed_limits(stood);
             }
         }
         // The count of hosts is the engine's, and no document's: the
@@ -1701,7 +1695,6 @@ impl InProcess {
         // ([`Engine::succeed_again`]). A count kept is the standing one
         // itself: it heard each of those words.
         let list = ids.as_deref().map(Membership::Snapshot);
-        let engine = next.spec.engine();
         engine.succeed_again(standing.spec.engine(), list.as_ref());
         // A host that asks a controller hears no load report under this
         // document either. The document is told ahead of its store, so no

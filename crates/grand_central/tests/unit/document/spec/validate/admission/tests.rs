@@ -1,14 +1,15 @@
 //! The cases of a document's `admissions` and of a binding's `admission`:
 //! the forms a binding writes, each field at an edge of its range, a
-//! limit's four words and their bounds, the refusals the policy spec page
+//! rate limit's amounts and their bounds, the refusals the policy spec page
 //! lists and the three words the bindings of one model state alike.
 
 use serde_json::{json, Value};
 
 use super::*;
-use crate::stages::registry::StageRegistry;
+use crate::{document::spec::AdmissionMode, stages::registry::StageRegistry};
 
 mod bands;
+mod tenants;
 
 /// The least admission as a document writes it: one load limit that counts
 /// sends, and a scheduler with the retry range and one queue of the bands
@@ -552,45 +553,6 @@ fn an_empty_list_of_limits_reads_as_left_out() {
     }
 }
 
-/// A limit states four words: whose budget it is, an amount of requests, an
-/// amount of tokens and its mode. An admission that is off validates with
-/// its rate limits, beside its load limits or alone, and the document
-/// writes each rate limit back as it was written: a word left out where it
-/// is the default stays out.
-#[test]
-fn a_limit_states_four_words_and_is_written_back_as_written() {
-    let limits = json!([
-        { "requests_per_minute": 600, "tokens_per_minute": 2_000_000, "mode": "enforce" },
-        { "by": "admission", "tokens_per_minute": 30_000_000 }
-    ]);
-    let both = listing(admission(json!({ "rate_limits": limits })));
-    assert!(both.validate().is_ok());
-    let alone = listing(json!({ "rate_limits": limits }));
-    assert!(alone.validate().is_ok());
-    let held = &alone.admissions["held"];
-    assert!(held.load_limits.is_empty() && held.scheduler.is_none());
-    assert_eq!(held.rate_limits.len(), 2);
-    let (by_tenant, by_admission) = (&held.rate_limits[0], &held.rate_limits[1]);
-    assert_eq!(by_tenant.by, RateLimitBy::Tenant);
-    assert_eq!(by_tenant.requests_per_minute, Some(600));
-    assert_eq!(by_tenant.tokens_per_minute, Some(2_000_000));
-    assert_eq!(by_tenant.mode, AdmissionMode::Enforce);
-    assert_eq!(by_admission.by, RateLimitBy::Admission);
-    assert_eq!(by_admission.requests_per_minute, None);
-    assert_eq!(by_admission.mode, AdmissionMode::CountOnly);
-    let back = serde_json::to_value(held).expect("JSON");
-    assert_eq!(back, json!({ "rate_limits": limits }));
-    // Each default, written out, reads as the same limit.
-    let written = json!({ "rate_limits": [
-        { "by": "tenant", "requests_per_minute": 600, "tokens_per_minute": 2_000_000, "mode": "enforce" },
-        { "by": "admission", "tokens_per_minute": 30_000_000, "mode": "count-only" }
-    ]});
-    assert_eq!(&listing(written).admissions["held"], held);
-    // A word no limit has is refused where the document is read.
-    let unknown = json!({ "rate_limits": [{ "requests_per_minute": 1, "per": "tenant" }] });
-    assert!(serde_json::from_value::<Admission>(unknown).is_err());
-}
-
 /// Each bound of a limit is the validator's: a fifth limit is refused at
 /// the list, a limit with no amount at its place, and an amount of zero at
 /// its own path. The largest amount is taken, and one above it is refused
@@ -598,7 +560,7 @@ fn a_limit_states_four_words_and_is_written_back_as_written() {
 #[test]
 fn each_bound_of_a_limit_is_held_at_its_path() {
     let limit = |written: Value| listing(json!({ "rate_limits": [written] }));
-    let one = json!({ "by": "admission", "requests_per_minute": 1 });
+    let one = json!({ "requests_per_minute": 1 });
     let four = listing(json!({ "rate_limits": vec![one.clone(); 4] }));
     assert!(four.validate().is_ok());
     let five = listing(json!({ "rate_limits": vec![one; 5] }));
@@ -606,15 +568,17 @@ fn each_bound_of_a_limit_is_held_at_its_path() {
         refused_field(&five),
         bad("admissions.held.rate_limits", "5 rate limits")
     );
-    for empty in [json!({}), json!({ "by": "admission", "mode": "enforce" })] {
-        let told = bad("admissions.held.rate_limits[0]", "no amount");
-        assert_eq!(refused_field(&limit(empty.clone())), told, "{empty}");
-    }
-    for amount in ["requests_per_minute", "tokens_per_minute"] {
-        let zero = limit(json!({ "by": "admission", amount: 0 }));
+    let told = bad("admissions.held.rate_limits[0]", "no amount");
+    assert_eq!(refused_field(&limit(json!({}))), told);
+    for amount in [
+        "requests_per_minute",
+        "tokens_per_minute",
+        "output_tokens_per_minute",
+    ] {
+        let zero = limit(json!({ amount: 0 }));
         let path = format!("admissions.held.rate_limits[0].{amount}");
         assert_eq!(refused_field(&zero), bad(&path, "0"), "{amount}");
-        let most = limit(json!({ "by": "admission", amount: u32::MAX }));
+        let most = limit(json!({ amount: u32::MAX }));
         assert!(most.validate().is_ok(), "{amount}");
         let over = json!({ "rate_limits": [{ amount: u64::from(u32::MAX) + 1 }] });
         assert!(
@@ -624,11 +588,13 @@ fn each_bound_of_a_limit_is_held_at_its_path() {
     }
     // The second limit's fault is named at its own place.
     let second = listing(json!({ "rate_limits": [
-        { "by": "admission", "tokens_per_minute": 1 },
-        { "by": "admission", "tokens_per_minute": 0 }
+        { "tokens_per_minute": 1 },
+        { "tokens_per_minute": 0 }
     ]}));
     let told = bad("admissions.held.rate_limits[1].tokens_per_minute", "0");
     assert_eq!(refused_field(&second), told);
+    let unknown = json!({ "rate_limits": [{ "requests_per_minute": 1, "per": "tenant" }] });
+    assert!(serde_json::from_value::<Admission>(unknown).is_err());
 }
 
 /// A limit may state its seconds of burst, from 1 to 60: what each of its
@@ -641,9 +607,9 @@ fn each_bound_of_a_limit_is_held_at_its_path() {
 fn a_limits_seconds_of_burst_are_held_from_one_to_sixty_at_their_path() {
     // No binding names the admission: the word's shape is checked in every
     // build, also in one that runs no limit.
-    let stating = |seconds: Value| json!({ "by": "admission", "requests_per_minute": 600, "burst_s": seconds });
+    let stating = |seconds: Value| json!({ "requests_per_minute": 600, "burst_s": seconds });
     let limit = |written: Value| listing(json!({ "rate_limits": [written] }));
-    let none = limit(json!({ "by": "admission", "requests_per_minute": 600 }));
+    let none = limit(json!({ "requests_per_minute": 600 }));
     assert!(none.validate().is_ok());
     let unstated = &none.admissions["held"].rate_limits[0];
     assert_eq!(unstated.burst_s, 60);
@@ -692,67 +658,10 @@ fn a_limits_seconds_of_burst_are_held_from_one_to_sixty_at_their_path() {
     assert_eq!(refused_field(&second), told);
 }
 
-/// A limit may state a budget for each kind of token, alone or beside its
-/// two amounts: the uncached input's, the cached input's and the output's.
-/// Each is an amount: a limit of one kind alone states one, and the
-/// document writes the limit back as it was written. Each is held to the
-/// bounds of an amount, at its own path.
+/// An output budget runs under each host that can run a rate limit.
+/// A share that brings the budget under one token is refused at the amount.
 #[test]
-fn a_limit_states_a_budget_for_each_kind_of_token() {
-    let limits = json!([
-        {
-            "requests_per_minute": 600,
-            "uncached_tokens_per_minute": 3_000_000,
-            "cached_tokens_per_minute": 30_000_000,
-            "output_tokens_per_minute": 400_000,
-            "mode": "enforce"
-        },
-        { "by": "admission", "output_tokens_per_minute": 9 }
-    ]);
-    let alone = listing(json!({ "rate_limits": limits }));
-    assert!(alone.validate().is_ok());
-    let held = &alone.admissions["held"];
-    let (by_tenant, by_admission) = (&held.rate_limits[0], &held.rate_limits[1]);
-    assert_eq!(by_tenant.uncached_tokens_per_minute, Some(3_000_000));
-    assert_eq!(by_tenant.cached_tokens_per_minute, Some(30_000_000));
-    assert_eq!(by_tenant.output_tokens_per_minute, Some(400_000));
-    assert_eq!(by_tenant.tokens_per_minute, None);
-    assert_eq!(by_admission.output_tokens_per_minute, Some(9));
-    assert!(by_tenant.counts_tokens() && by_admission.counts_tokens());
-    let of_requests: AdmissionRateLimit =
-        serde_json::from_value(json!({ "requests_per_minute": 1 })).expect("a limit");
-    assert!(!of_requests.counts_tokens());
-    let back = serde_json::to_value(held).expect("JSON");
-    assert_eq!(back, json!({ "rate_limits": limits }));
-
-    let limit = |written: Value| listing(json!({ "rate_limits": [written] }));
-    for amount in [
-        "uncached_tokens_per_minute",
-        "cached_tokens_per_minute",
-        "output_tokens_per_minute",
-    ] {
-        let zero = limit(json!({ "by": "admission", amount: 0 }));
-        let path = format!("admissions.held.rate_limits[0].{amount}");
-        assert_eq!(refused_field(&zero), bad(&path, "0"), "{amount}");
-        let most = limit(json!({ "by": "admission", amount: u32::MAX }));
-        assert!(most.validate().is_ok(), "{amount}");
-        let over = json!({ "rate_limits": [{ amount: u64::from(u32::MAX) + 1 }] });
-        assert!(
-            serde_json::from_value::<Admission>(over).is_err(),
-            "{amount}"
-        );
-    }
-}
-
-/// A kind's budget of a limit that is on is counted where the engine over
-/// worker lists is built. In `enforce` it is held to the rule of every
-/// amount: one that the admission's `share`, written as a number, brings
-/// under 1 is told at the limit's `mode`. A host whose requests are made
-/// of frames counts it too:
-/// the end that states a request's tokens corrects each kind there. A
-/// limit with no kind is counted there as it was.
-#[test]
-fn a_kinds_budget_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
+fn an_output_budget_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     let on = |share: f64, limits: &Value| holding(json!({ "share": share, "rate_limits": limits }));
     let refused = |document: &PolicySpec, catalog: &StageRegistry| {
         let checked = document.validate_in(catalog, &[]);
@@ -763,51 +672,44 @@ fn a_kinds_budget_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
         what,
     };
     let limits = json!([
-        { "by": "admission", "requests_per_minute": 600 },
+        { "requests_per_minute": 600 },
         {
-            "by": "admission",
             "tokens_per_minute": 1000,
-            "cached_tokens_per_minute": 9,
-            "output_tokens_per_minute": 50,
-            "mode": "enforce"
+            "output_tokens_per_minute": 9
         }
     ]);
     let stock = StageRegistry::builtin();
     #[cfg(feature = "in-process")]
     assert!(on(1.0, &limits).validate_in(&stock, &[]).is_ok());
-    // At a tenth of the share nine cached tokens are under one.
-    let told = lacks("admissions.held.rate_limits[1].mode", ENFORCED_UNDER_ONE);
+    // A tenth of nine output tokens is under one.
+    let told = lacks(
+        "admissions.held.rate_limits[1].output_tokens_per_minute",
+        AMOUNT_UNDER_ONE,
+    );
     assert_eq!(refused(&on(0.1, &limits), &stock), told);
     #[cfg(feature = "controller")]
     {
         let frames = StageRegistry::builtin().stating_places_by_frames();
-        let plain = json!([{ "by": "admission", "tokens_per_minute": 1000 }]);
+        let plain = json!([{ "tokens_per_minute": 1000 }]);
         for written in [&limits, &plain] {
             assert!(on(1.0, written).validate_in(&frames, &[]).is_ok());
         }
     }
-    // An admission that is off states a kind under any host.
+    // An admission that is off may state an output budget under any host.
     assert!(listing(json!({ "rate_limits": limits })).validate().is_ok());
 }
 
-/// Each host trues up a request with an item to encode at the end of its
-/// pair's decode, so each takes a kind's budget in an admission that is on
-/// and that a binding of the plan `epd` names, beside a binding of another
-/// plan too: a host's own process, and a host whose requests are made of
-/// frames. A limit with no kind is counted under such a binding as it was.
-///
-/// An admission that bindings of other plans alone name states a kind
-/// under each host too: the good end of a pair's decode corrects each
-/// kind.
+/// A pair's decode reports its output, including for a request with an
+/// item to encode. Each host accepts an output budget under those plans.
 #[cfg(feature = "in-process")]
 #[test]
-fn a_kinds_budget_under_an_epd_binding_is_counted_under_each_host() {
+fn an_output_budget_under_an_epd_binding_is_counted_under_each_host() {
     let stock = StageRegistry::builtin();
     #[cfg(feature = "controller")]
     let frames = StageRegistry::builtin().stating_places_by_frames();
-    let by_kind = json!([
-        { "by": "admission", "requests_per_minute": 600 },
-        { "by": "admission", "output_tokens_per_minute": 50 }
+    let output = json!([
+        { "requests_per_minute": 600 },
+        { "output_tokens_per_minute": 50 }
     ]);
     let held = |limits: &Value| json!({ "held": { "rate_limits": limits } });
     let epd = json!({
@@ -823,7 +725,7 @@ fn a_kinds_budget_under_an_epd_binding_is_counted_under_each_host() {
         "admission": "held"
     });
     let single = json!({ "profile": "p", "admission": "held" });
-    let plain = json!([{ "by": "admission", "tokens_per_minute": 1000 }]);
+    let plain = json!([{ "tokens_per_minute": 1000 }]);
     // Under an `epd` binding, then under bindings of other plans alone.
     for bindings in [
         json!([epd]),
@@ -833,7 +735,7 @@ fn a_kinds_budget_under_an_epd_binding_is_counted_under_each_host() {
         json!([pair]),
         json!([pair, single]),
     ] {
-        for limits in [&by_kind, &plain] {
+        for limits in [&output, &plain] {
             let written = document(held(limits), bindings.clone());
             let own = written.validate_in(&stock, &[]);
             assert!(own.is_ok(), "{bindings} under {limits}: {:?}", own.err());
@@ -848,9 +750,8 @@ fn a_kinds_budget_under_an_epd_binding_is_counted_under_each_host() {
             }
         }
     }
-    // An admission that no binding names is off: it states a kind beside
-    // such a binding too.
-    let off = json!({ "held": { "rate_limits": by_kind } });
+    // An unbound admission may state an output budget beside these bindings.
+    let off = json!({ "held": { "rate_limits": output } });
     let unnamed = |mut binding: Value| {
         let fields = binding.as_object_mut().expect("a binding's fields");
         fields.remove("admission");
@@ -867,7 +768,7 @@ fn a_kinds_budget_under_an_epd_binding_is_counted_under_each_host() {
 /// name.
 #[test]
 fn an_admission_states_load_limits_rate_limits_or_both() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let limits = json!([{ "requests_per_minute": 600 }]);
     for written in [
         json!({ "rate_limits": limits }),
         admission(json!({ "rate_limits": limits })),
@@ -896,7 +797,7 @@ fn an_admission_states_load_limits_rate_limits_or_both() {
 fn a_load_limit_and_a_scheduler_come_together() {
     let alone = |scheduler: Value| {
         listing(json!({
-            "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }],
+            "rate_limits": [{ "requests_per_minute": 600 }],
             "scheduler": scheduler
         }))
     };
@@ -1052,33 +953,34 @@ fn the_old_caps_refusal_names_the_range_that_holds_the_old_bands() {
     assert_eq!(bands_of(&queue("")), (i32::MIN, i32::MAX));
 }
 
-/// A named admission with only rate limits needs a host that states tenants
-/// for a limit by tenant. If no binding names it, the host can omit that fact.
+/// A named admission runs its rate limits under a host that states no
+/// tenant. An unbound admission asks nothing of the host.
 #[test]
 fn an_admission_of_rate_limits_alone_that_a_binding_names_is_on() {
     let limits = json!({ "rate_limits": [{ "tokens_per_minute": 2_000_000 }] });
     let stock = StageRegistry::builtin();
-    let told = SpecError::NotInBuild {
-        path: "admissions.held.rate_limits[0].by".to_owned(),
-        what: BY_TENANT_WITH_NO_TENANT,
-    };
     let named = holding(limits.clone()).validate_in(&stock, &[]);
-    assert_eq!(named.expect_err("a refused document"), told);
-    assert!(listing(limits).validate_in(&stock, &[]).is_ok());
+    #[cfg(feature = "in-process")]
+    assert!(named.expect("the document validates").has_limits());
+    #[cfg(not(feature = "in-process"))]
+    assert_eq!(
+        named.expect_err("this build runs no rate limit"),
+        SpecError::NotInBuild {
+            path: "admissions.held.rate_limits".to_owned(),
+            what: LIMIT_ON,
+        }
+    );
+    let off = listing(limits).validate_in(&stock, &[]);
+    #[cfg(feature = "in-process")]
+    assert!(!off.expect("the admission is off").has_limits());
+    #[cfg(not(feature = "in-process"))]
+    assert!(off.is_ok());
 }
 
-/// The engine over worker lists counts a limit of an admission that is
-/// on, in either mode. A build without that engine counts none, and is
-/// told so at `rate_limits`, as not in this build, behind every check of the
-/// limit's shape. A host that reads no `share` counts a rate limit as every
-/// other does, alone and beside a load limit: the standalone controller is such
-/// a host. A limit in `enforce` is taken,
-/// but for one with an amount that the admission's `share`, written as a
-/// number, brings under 1:
-/// it is told so at its own `mode`, by a host that reads no `share` as by
-/// every other. A limit by tenant under a host that states no tenant is
-/// told so first, at its `by`. The band is the hold's word, so an admission
-/// with no load limit asks no host for one.
+/// The engine over worker lists runs a named admission's rate limits.
+/// Other builds report the list at `rate_limits`. Every host checks a
+/// share that the admission writes as a number at each amount, including a
+/// host that reads no share. Only a load limit asks for a band.
 #[test]
 fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     let on = |limits: Value| holding(json!({ "rate_limits": limits }));
@@ -1090,80 +992,66 @@ fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
         path: path.to_owned(),
         what,
     };
-    let by_admission = on(json!([{ "by": "admission", "requests_per_minute": 600 }]));
-    let by_tenant = on(json!([
-        { "by": "admission", "requests_per_minute": 600 },
+    let requests = on(json!([{ "requests_per_minute": 600 }]));
+    let both_amounts = on(json!([
+        { "requests_per_minute": 600 },
         { "tokens_per_minute": 2_000_000 }
     ]));
     // The stock catalog states no band and no tenant.
     let stock = StageRegistry::builtin();
+    let tenants = StageRegistry::builtin().stating_tenants();
+    let served = StageRegistry::builtin()
+        .stating_tenants()
+        .reading_no_share();
     #[cfg(not(feature = "in-process"))]
     let uncounted = || lacks("admissions.held.rate_limits", LIMIT_ON);
-    #[cfg(feature = "in-process")]
-    assert!(by_admission.validate_in(&stock, &[]).is_ok());
-    #[cfg(not(feature = "in-process"))]
-    assert_eq!(refused(&by_admission, &stock), uncounted());
-    let unstated = lacks(
-        "admissions.held.rate_limits[1].by",
-        BY_TENANT_WITH_NO_TENANT,
-    );
-    assert_eq!(refused(&by_tenant, &stock), unstated);
-    let tenants = || StageRegistry::builtin().stating_tenants();
-    #[cfg(feature = "in-process")]
-    assert!(by_tenant.validate_in(&tenants(), &[]).is_ok());
-    #[cfg(not(feature = "in-process"))]
-    assert_eq!(refused(&by_tenant, &tenants()), uncounted());
-    // A host that reads no `share` counts a limit too, as the standalone
-    // controller does.
-    let served = tenants().reading_no_share();
-    for limited in [&by_admission, &by_tenant] {
-        #[cfg(feature = "in-process")]
-        assert!(limited.validate_in(&served, &[]).is_ok());
-        #[cfg(not(feature = "in-process"))]
-        assert_eq!(refused(limited, &served), uncounted());
+    for host in [&stock, &tenants, &served] {
+        for limited in [&requests, &both_amounts] {
+            #[cfg(feature = "in-process")]
+            assert!(limited.validate_in(host, &[]).is_ok());
+            #[cfg(not(feature = "in-process"))]
+            assert_eq!(refused(limited, host), uncounted());
+        }
     }
-    // A limit in `enforce` is taken as one in `count-only` is, under either
-    // host.
-    let enforced = |share: f64| {
+    let shared = |share: f64| {
         let limits = json!([
-            { "by": "admission", "requests_per_minute": 600 },
-            { "by": "admission", "tokens_per_minute": 9, "mode": "enforce" },
-            { "by": "admission", "requests_per_minute": 2, "mode": "enforce" }
+            { "requests_per_minute": 600 },
+            { "tokens_per_minute": 9 },
+            { "requests_per_minute": 2 }
         ]);
         holding(json!({ "share": share, "rate_limits": limits }))
     };
+    for host in [&stock, &served] {
+        #[cfg(feature = "in-process")]
+        assert!(shared(1.0).validate_in(host, &[]).is_ok());
+        #[cfg(not(feature = "in-process"))]
+        assert_eq!(refused(&shared(1.0), host), uncounted());
+    }
+    // At half the share, both amounts reach one. At a tenth, both fall
+    // short and the validator names the first one.
     #[cfg(feature = "in-process")]
-    assert!(enforced(1.0).validate_in(&stock, &[]).is_ok());
-    #[cfg(not(feature = "in-process"))]
-    assert_eq!(refused(&enforced(1.0), &stock), uncounted());
-    #[cfg(feature = "in-process")]
-    assert!(enforced(1.0).validate_in(&served, &[]).is_ok());
-    #[cfg(not(feature = "in-process"))]
-    assert_eq!(refused(&enforced(1.0), &served), uncounted());
-    // At a share of a half, two requests are one and nine tokens are four
-    // and a half: taken. At a share of a tenth nine tokens are under one:
-    // that limit is told so at its own `mode` under either host, the first
-    // of them where two are: a host that reads no `share` keeps that
-    // refusal. A limit in `count-only` of such an amount is counted.
-    #[cfg(feature = "in-process")]
-    assert!(enforced(0.5).validate_in(&stock, &[]).is_ok());
-    let told = lacks("admissions.held.rate_limits[1].mode", ENFORCED_UNDER_ONE);
-    assert_eq!(refused(&enforced(0.1), &stock), told);
-    assert_eq!(refused(&enforced(0.1), &served), told);
-    let in_count_only = holding(json!({
+    assert!(shared(0.5).validate_in(&stock, &[]).is_ok());
+    let told = lacks(
+        "admissions.held.rate_limits[1].tokens_per_minute",
+        AMOUNT_UNDER_ONE,
+    );
+    assert_eq!(refused(&shared(0.1), &stock), told);
+    assert_eq!(refused(&shared(0.1), &served), told);
+    let small = holding(json!({
         "share": 0.1,
-        "rate_limits": [{ "by": "admission", "requests_per_minute": 2 }],
+        "rate_limits": [{ "requests_per_minute": 2 }],
     }));
-    #[cfg(feature = "in-process")]
-    assert!(in_count_only.validate_in(&stock, &[]).is_ok());
-    #[cfg(not(feature = "in-process"))]
-    assert_eq!(refused(&in_count_only, &stock), uncounted());
-    // An admission that is off states a limit by tenant under either host.
+    let told = lacks(
+        "admissions.held.rate_limits[0].requests_per_minute",
+        AMOUNT_UNDER_ONE,
+    );
+    assert_eq!(refused(&small, &stock), told);
+    // An admission that is off states a limit under either host.
     let off = listing(json!({ "rate_limits": [{ "tokens_per_minute": 2_000_000 }] }));
     assert!(off.validate().is_ok());
     // With a load limit the hold's own words come first, then the rate limit's.
     let held = |catalog: &StageRegistry| {
-        let limits = json!([{ "by": "admission", "requests_per_minute": 1 }]);
+        let limits = json!([{ "requests_per_minute": 1 }]);
         let both = admission(json!({ "rate_limits": limits }));
         refused(&holding(both), catalog)
     };
@@ -1174,7 +1062,7 @@ fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     assert_eq!(held(&bands()), uncounted());
     #[cfg(feature = "in-process")]
     {
-        let limits = json!([{ "by": "admission", "requests_per_minute": 1 }]);
+        let limits = json!([{ "requests_per_minute": 1 }]);
         let both = holding(admission(json!({ "rate_limits": limits })));
         assert!(both.validate_in(&bands(), &[]).is_ok());
         // A host that reads no `share` takes the rate limit beside the load
@@ -1182,7 +1070,7 @@ fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
         assert!(both.validate_in(&bands().reading_no_share(), &[]).is_ok());
     }
     // A fault of shape outranks what the build lacks.
-    let misshapen = on(json!([{ "by": "admission" }]));
+    let misshapen = on(json!([{}]));
     let told = bad("admissions.held.rate_limits[0]", "no amount");
     assert_eq!(refused_field(&misshapen), told);
 }
@@ -1193,7 +1081,7 @@ fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
 /// with a load limit and a rate limit keeps its order, as any hold does.
 #[test]
 fn an_admission_with_no_load_limit_keeps_no_order() {
-    let limit = json!({ "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }] });
+    let limit = json!({ "rate_limits": [{ "requests_per_minute": 600 }] });
     let limited = admission(json!({ "rate_limits": limit["rate_limits"] }));
     let listed = json!({ "first": limit, "second": limit, "held": least(), "both": limited });
     let bound = |matcher: Value, admission: &str| json!({ "match": matcher, "profile": "p", "admission": admission });
@@ -1241,7 +1129,7 @@ fn an_admission_with_no_load_limit_keeps_no_order() {
 #[test]
 fn the_bindings_of_an_admission_with_no_load_limit_state_other_labels() {
     let catalog = StageRegistry::builtin().holding_labels();
-    let limit = json!({ "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }] });
+    let limit = json!({ "rate_limits": [{ "requests_per_minute": 600 }] });
     let written = json!({
         "apiVersion": "smg.policy/v1",
         "view": { "labels": ["tier", "zone"] },
@@ -1682,7 +1570,7 @@ fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefil
 /// takes no other word, and no written 0, which would read as the word.
 #[test]
 fn a_share_is_a_number_or_auto_which_a_share_left_out_is_too() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let limits = json!([{ "requests_per_minute": 600 }]);
     let sharing = |share: Value| holding(json!({ "share": share, "rate_limits": limits }));
     let left_out = holding(json!({ "rate_limits": limits }));
     for auto in [&sharing(json!("auto")), &left_out] {
@@ -1750,7 +1638,7 @@ fn a_share_is_a_number_or_auto_which_a_share_left_out_is_too() {
 #[cfg(feature = "in-process")]
 #[test]
 fn no_host_refuses_auto_and_a_host_that_states_no_count_is_alone() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let limits = json!([{ "requests_per_minute": 600 }]);
     let written = holding(json!({ "share": "auto", "rate_limits": limits }));
     let left_out = holding(json!({ "rate_limits": limits }));
     let held = holding(admission(json!({ "share": "auto" })));
@@ -1779,22 +1667,21 @@ fn no_host_refuses_auto_and_a_host_that_states_no_count_is_alone() {
     assert!(off.validate().is_ok());
 }
 
-/// The check of a limit in `enforce` whose amount times `share` is under 1
-/// reads a number alone. Under `auto`, written or left out, no count is
-/// known where a document is checked: such a limit is taken, and passes
-/// one request on each full counter where the count brings its part under
-/// one.
+/// The check of a limit whose amount times `share` is under 1 reads a
+/// number alone. Under `auto`, written or left out, no count is known
+/// where a document is checked: such a limit is taken, and passes one
+/// request on each full counter where the count brings its part under one.
 #[test]
-fn a_limit_in_enforce_under_auto_is_not_held_to_one_request_a_host() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
+fn a_limit_under_auto_is_not_held_to_one_request_a_host() {
+    let limits = json!([{ "requests_per_minute": 2 }]);
     let sharing = |share: Value| holding(json!({ "share": share, "rate_limits": limits }));
     let stating = StageRegistry::builtin().stating_hosts();
     assert!(taken_where_built(&sharing(json!("auto")), &stating));
     let left_out = holding(json!({ "rate_limits": limits }));
     assert!(taken_where_built(&left_out, &stating));
     let told = SpecError::NotInBuild {
-        path: "admissions.held.rate_limits[0].mode".to_owned(),
-        what: ENFORCED_UNDER_ONE,
+        path: "admissions.held.rate_limits[0].requests_per_minute".to_owned(),
+        what: AMOUNT_UNDER_ONE,
     };
     let refused = sharing(json!(0.25)).validate_in(&stating, &[]);
     assert_eq!(refused.expect_err("under one request a host"), told);

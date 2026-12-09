@@ -1,19 +1,18 @@
 //! The cases of a host that holds a share of a limit. A request that asks
 //! more than the host's part of an amount, and no more than the amount as
 //! the limit states it, passes a full counter and leaves a debt. One that
-//! asks more than the stated amount is refused with no retry, as before.
+//! asks more than the stated amount is refused with no retry.
 
 use super::{at_default::hint, *};
 
-/// A limit by admission in `enforce` of `tokens` tokens a minute, in a
+/// A limit of `tokens` tokens a minute, in a
 /// host that holds `share` of it.
 fn shared(tokens: u32, share: f64) -> Limit {
-    Limit::new(RateLimitBy::Admission, None, Some(tokens), share).enforcing(true)
+    Limit::new([None, Some(tokens), None], share)
 }
 
 /// Eight hosts share sixty thousand tokens a minute: 7,500 each. A request
-/// of 8,000 asks more than its host's part, and was refused each time with
-/// the hint that no retry helps. It passes a full counter, taken whole,
+/// of 8,000 asks more than its host's part. It passes a full counter,
 /// and the counter owes five hundred over its bucket. A request of five
 /// hundred then waits eight seconds, and a second one of 8,000 waits for
 /// the counter full, sixty-four. With one token spent, the request waits
@@ -32,11 +31,11 @@ fn a_request_over_its_hosts_share_passes_a_full_counter_and_leaves_a_debt() {
     assert_eq!(hint(&other, 8_000, MINUTE), Some(1), "one token spent");
 }
 
-/// The edges at that share. The host's part fits as before. One token
+/// The edges at that share. The host's part fits. One token
 /// more, and the whole stated amount, pass a full counter. One token over
 /// the stated amount is refused with the hint that no retry helps, and
 /// takes nothing. At the whole share the stated amount is the host's own
-/// budget, so nothing turns there.
+/// budget, so a larger request has no room.
 #[test]
 fn the_stated_amount_bounds_what_a_full_counter_passes() {
     for (tokens, passed) in [
@@ -67,41 +66,21 @@ fn the_stated_amount_bounds_what_a_full_counter_passes() {
 /// ten seconds of burst is a budget of 15,000 and a bucket of 2,500. A
 /// request of 20,000 asks more than both and no more than the stated
 /// amount: it passes a full counter. At the whole share, ten seconds of
-/// burst hold 10,000, and a request of 30,000 passes a full counter as
-/// before, while one over the stated amount is still refused for good.
+/// burst hold 10,000, and a request of 30,000 passes a full counter.
+/// One over the stated amount is refused for good.
 #[test]
 fn a_share_under_a_short_bucket_is_bounded_by_the_stated_amount_too() {
-    let part = Limit::new(RateLimitBy::Admission, None, Some(60_000), 0.25);
-    let part = part.bursting(10).enforcing(true);
+    let part = Limit::new([None, Some(60_000), None], 0.25);
+    let part = part.bursting(10);
     assert_eq!(hint(&part, 20_000, MINUTE), None);
     assert_eq!(part.spent(NOBODY), Some(20_000.0), "taken whole");
     // 17,501 are owed for one token more: seventy seconds and a part.
     assert_eq!(hint(&part, 1, MINUTE), Some(71));
 
-    let whole = Limit::new(RateLimitBy::Admission, None, Some(60_000), 1.0);
-    let whole = whole.bursting(10).enforcing(true);
+    let whole = Limit::new([None, Some(60_000), None], 1.0);
+    let whole = whole.bursting(10);
     assert_eq!(hint(&whole, 30_000, MINUTE), None);
     assert_eq!(hint(&whole, 60_001, MINUTE), Some(0));
-}
-
-/// A limit that counts alone judges by the same rule: the request over its
-/// host's share counts as passed and is charged, the one behind its debt
-/// counts as one the limit would refuse, and so does a request over the
-/// stated amount at a full counter.
-#[test]
-fn a_limit_that_counts_alone_judges_a_request_over_its_share_the_same() {
-    let limit = Limit::new(RateLimitBy::Admission, None, Some(60_000), 0.125);
-    assert_eq!(limit.charge(NOBODY, 8_000, MINUTE, |_| ()), Answer::Passed);
-    assert_eq!(limit.spent(NOBODY), Some(8_000.0));
-    assert_eq!(
-        limit.charge(NOBODY, 500, MINUTE, |_| ()),
-        Answer::WouldRefuse
-    );
-    let full = 3 * MINUTE;
-    assert_eq!(
-        limit.charge(NOBODY, 60_001, full, |_| ()),
-        Answer::WouldRefuse
-    );
 }
 
 /// Four hosts hold a quarter of the limit each. Each passes one request of
@@ -146,8 +125,8 @@ fn one_minute_hands_out_one_amount_more_than_the_hosts() {
         assert_eq!(hint(&host, 60_000, early), Some(2), "not full yet");
         whole_minute += passed(&host, 60_000, 2 * MINUTE);
 
-        let host = Limit::new(RateLimitBy::Admission, None, Some(60_000), 0.25);
-        let host = host.bursting(10).enforcing(true);
+        let host = Limit::new([None, Some(60_000), None], 0.25);
+        let host = host.bursting(10);
         inside += passed(&host, 2_500, MINUTE);
         for second in 1..=49 {
             inside += passed(&host, 250, MINUTE + second * SECOND);
@@ -168,10 +147,7 @@ fn one_minute_hands_out_one_amount_more_than_the_hosts() {
 /// requests spent it takes no token from a full counter.
 #[test]
 fn a_limit_of_two_amounts_charges_a_request_over_its_share_whole_or_not() {
-    let both = |requests| {
-        let limit = Limit::new(RateLimitBy::Admission, Some(requests), Some(60_000), 0.125);
-        limit.enforcing(true)
-    };
+    let both = |requests| Limit::new([Some(requests), Some(60_000), None], 0.125);
     let spent = |limit: &Limit| {
         let requests = limit.spent_of(NOBODY, LimitAmount::Requests);
         (requests, limit.spent(NOBODY))
@@ -194,7 +170,7 @@ fn a_limit_of_two_amounts_charges_a_request_over_its_share_whole_or_not() {
     assert_eq!(limit.spent(NOBODY), Some(0.0), "no token taken");
 }
 
-/// Two limits of one admission that both enforce. A request that one of
+/// Two limits of one admission answer together. A request that one of
 /// them refuses charges neither. The second refuses for good a request
 /// that the first would pass from its full counter. With one token spent
 /// the first refuses a request that the second has room for. A second
@@ -202,7 +178,7 @@ fn a_limit_of_two_amounts_charges_a_request_over_its_share_whole_or_not() {
 #[test]
 fn a_request_over_its_share_that_a_second_limit_refuses_charges_neither() {
     let refused = |limits: &[Limit], tokens, now| {
-        let refused = judge(limits, true, NOBODY, tokens, now, |_| ());
+        let refused = judge(limits, NOBODY, tokens, now);
         refused.map(|no_room| no_room.retry_after_secs)
     };
     let spent = |limits: &[Limit]| (limits[0].spent(NOBODY), limits[1].spent(NOBODY));

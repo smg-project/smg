@@ -18,14 +18,14 @@
 //!   over that many workers. Every request is asked, answered and placed,
 //!   then every request is ended. The line names the requests.
 //! - `policy_asked_placing/counted/<workers>` (`--limit counted`): the
-//!   same under a spec whose admission states a limit of tokens in
-//!   `count-only`, with a budget no run spends. Each request states the size
-//!   of its body, and the controller charges it where it decides the ask.
+//!   same under a spec whose admission states a limit of tokens, with a
+//!   budget no run spends. Each request states the size of its body, and
+//!   the controller charges it where it decides the ask.
 //! - `policy_asked_placing/refused/<workers>` (`--limit refused`): under a
-//!   limit of one token a minute in `enforce`. Each request states a
-//!   larger body, so the controller refuses every ask, and the host reads
-//!   a limit's refusal that no retry helps (`Unplaced::refusal`). Nothing
-//!   is placed, and nothing is ended.
+//!   limit of one token a minute. Each request states a larger body, so
+//!   the controller refuses every ask, and the host reads a limit's
+//!   refusal that no retry helps (`Unplaced::refusal`). Nothing is placed,
+//!   and nothing is ended.
 //!
 //! ```text
 //! asked_answered --requests <n> --workers <n> [--limit counted|refused] --bench
@@ -76,19 +76,14 @@ const BODY: u32 = 64;
 
 /// The controller's document of a cell under a limit: the preset's, whose
 /// first binding names an admission of one limit of tokens. Where it
-/// `refuses`, the limit is one token a minute in `enforce`, which no body
-/// of [`BODY`] tokens fits. Else it is in `count-only`, with a budget no run
-/// spends.
+/// `refuses`, the limit is one token a minute, which no body of [`BODY`]
+/// tokens fits. Else its budget is one no run spends.
 fn limited(refuses: bool) -> AppliedSpec {
-    let (amount, mode) = if refuses {
-        (1, "enforce")
-    } else {
-        (u32::MAX, "count-only")
-    };
+    let amount = if refuses { 1 } else { u32::MAX };
     let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
     document.generation = 1;
     let mut written = serde_json::to_value(&document).expect("the document serializes");
-    let limit = serde_json::json!({ "by": "admission", "tokens_per_minute": amount, "mode": mode });
+    let limit = serde_json::json!({ "tokens_per_minute": amount });
     written["admissions"] = serde_json::json!({ "batch": { "rate_limits": [limit] } });
     written["bindings"][0]["admission"] = "batch".into();
     let document: PolicySpec = serde_json::from_value(written).expect("a well-formed document");

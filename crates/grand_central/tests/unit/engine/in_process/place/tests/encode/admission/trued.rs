@@ -25,10 +25,9 @@ const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 /// What the caller says of its one encoder and of its two prefills.
 const SAID: Said<'static> = (&[PLAIN; 1], &[1; 2]);
 
-/// An admission that is on, with one limit by admission in `enforce`: sixty
-/// tokens a minute, so a token fills again in a second.
+/// An admission with one limit of sixty tokens a minute.
 fn sixty() -> Value {
-    let limits = json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]);
+    let limits = json!([{ "tokens_per_minute": 60 }]);
     json!({ "rate_limits": limits })
 }
 
@@ -74,7 +73,7 @@ fn stands(engine: &InProcess) -> (f64, usize, usize) {
     let admitted = document.spec.engine().admitted();
     let admitted = admitted.expect("an admission is on");
     let spent = admitted.limits_of(0)[0].spent(0);
-    let spent = spent.expect("a limit by admission");
+    let spent = spent.expect("the shared counter");
     (spent, charged(admitted), booked(admitted))
 }
 
@@ -191,8 +190,7 @@ fn a_booked_encode_request_keeps_its_word_with_its_booking() {
     let mut written = load_limited(load_limits);
     written["share"] = json!(0.5);
     // A hundred and twenty tokens a minute: this host's half is sixty.
-    written["rate_limits"] =
-        json!([{ "by": "admission", "tokens_per_minute": 120, "mode": "enforce" }]);
+    written["rate_limits"] = json!([{ "tokens_per_minute": 120 }]);
     let engine = admitting(by_turns(), written);
     let three = Three::of([2, 2, 1], |_, _| false);
     let request = sized(&three, 40, Some(item()));
@@ -209,24 +207,11 @@ fn a_booked_encode_request_keeps_its_word_with_its_booking() {
     assert_eq!((kept, booked), (0, 0));
 }
 
-/// A kind's budget of an admission that an `epd` binding names is corrected
-/// at an encode request's end, by the three counts that end states. The
-/// body is charged to the uncached budget whole, and a second body has no
-/// room. The first end states that most of its prompt came from a cache:
-/// the uncached budget gets that part back, and the same body is placed. A
-/// long answer then takes the output's budget into debt, and the next
-/// request is refused.
+/// A long answer at the decode's end takes the output budget into debt.
+/// The next encode request is refused.
 #[test]
-fn a_kinds_budget_is_corrected_at_an_encode_requests_end() {
-    // A minute's budgets: a hundred uncached tokens, a thousand cached,
-    // thirty of output.
-    let limits = json!([{
-        "by": "admission",
-        "uncached_tokens_per_minute": 100,
-        "cached_tokens_per_minute": 1000,
-        "output_tokens_per_minute": 30,
-        "mode": "enforce"
-    }]);
+fn the_output_budget_is_charged_at_an_encode_requests_end() {
+    let limits = json!([{ "output_tokens_per_minute": 30 }]);
     let engine = admitting(by_turns(), json!({ "rate_limits": limits }));
     let three = Three::of([2, 2, 1], |_, _| false);
     let place = |body_tokens: u32| engine.place(&sized(&three, body_tokens, Some(item())));
@@ -236,13 +221,8 @@ fn a_kinds_budget_is_corrected_at_an_encode_requests_end() {
         placed.ended(Side::Decode, outcome);
     };
     let first = place(60).expect("room");
-    // Forty uncached tokens are left: a second body of sixty has none.
-    assert!(limited(place(60)), "the uncached budget has no room");
-    // Fifty-five of the first prompt's sixty tokens were cached.
     ends(first, good(60, 55, 5));
-    let second = place(60).expect("the cached part came back");
-    // An answer of a hundred tokens: over seventy of debt, on thirty a
-    // minute.
+    let second = place(60).expect("the first answer fits");
     ends(second, good(60, 0, 100));
     assert!(limited(place(1)), "the output budget is in debt");
 }

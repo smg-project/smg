@@ -332,7 +332,7 @@ fn a_charged_encode_request_is_judged_once_behind_its_charge() {
 /// its own tenant's counter by its own request's counts.
 #[test]
 fn two_encode_requests_of_one_seed_filed_crossed_each_true_up_their_own_tenant() {
-    let limits = json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]);
+    let limits = json!([{ "tokens_per_minute": 60 }]);
     let bed = encode_bed(&limits);
     let (store, objects) = (&bed.0, &bed.1);
     for (name, role) in [
@@ -401,4 +401,45 @@ fn two_encode_requests_of_one_seed_filed_crossed_each_true_up_their_own_tenant()
         [0, 2, 1, 0],
         "no word under the seed, and a word a lease"
     );
+}
+
+/// The prefill's end leaves the output count alone. The decodes' ends
+/// spend the budget, and the next request reads an output refusal.
+#[test]
+fn an_encode_requests_decode_charges_the_output_budget_at_its_end() {
+    let bed = encode_bed(&output());
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    // The `n`th encode request, of one item and sixty tokens, decided and
+    // filed, and both its sides said sent: its prefill side's lease and
+    // its decode's worker.
+    let out = |n: u8| {
+        let (prefill, decode) = filed_encode(&bed, encode_asking(n, 1, 60, false));
+        let decode = decode.expect("issued with its prefill").booked;
+        side_sent(store, &hand, &prefill, proto::Side::Prefill);
+        side_sent(store, &hand, &prefill, proto::Side::Decode);
+        (prefill, decode)
+    };
+    // The amount that refuses the `n`th encode request, of `size` tokens.
+    let lacks = |n: u8, size: u32| {
+        let (decision, filed) = asked_encode(&bed, encode_asking(n, 1, size, false), 1, &|| ());
+        assert!(matches!(filed, Ok(None)), "a refusal files no lease");
+        lacking(&decision)
+    };
+    let (first, decode) = out(1);
+    let ended = (&first, proto::Side::Prefill);
+    side_ended(store, &hand, ended, first.booked, (60, 100));
+    told_once(store, 1, 0, 0);
+    side_ended(store, &hand, (&first, proto::Side::Decode), decode, (60, 5));
+    let (second, decode) = out(2);
+    side_ended(
+        store,
+        &hand,
+        (&second, proto::Side::Decode),
+        decode,
+        (60, 100),
+    );
+    assert_eq!(lacks(3, 1), Some(LimitAmount::OutputTokens));
+    assert_eq!(kept(store), 0, "each decode's end took its request's word");
+    told_once(store, 2, 1, 105);
 }

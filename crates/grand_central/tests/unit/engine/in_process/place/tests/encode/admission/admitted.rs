@@ -240,12 +240,12 @@ fn an_encode_requests_call_that_decides_again_judges_it_once() {
 
 /// An encode request is charged once in each limit of its admission, at
 /// its call's first decision, with an item as with none: three lists with
-/// no item are charged on the pair's road. A limit in `enforce` that has
+/// no item are charged on the pair's road. A limit that has
 /// no room refuses the request: the limits' shed is its answer, and it is
 /// placed nowhere.
 #[test]
 fn an_encode_request_is_charged_at_its_first_decision() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
+    let limits = json!([{ "requests_per_minute": 2 }]);
     let engine = admitting(by_turns(), json!({ "rate_limits": limits }));
     let three = Three::of([2, 2, 1], |_, _| false);
     let item = EncodeItems {
@@ -269,53 +269,6 @@ fn an_encode_request_is_charged_at_its_first_decision() {
         };
         assert_eq!(emptied_by, ADMISSION_LIMIT);
     }
-}
-
-/// A limit under `count-only` charges an encode request too, and refuses
-/// none. One with no room counts the request as one it would refuse, and
-/// the request is placed all the same, with an item as with none.
-#[test]
-fn a_limit_under_count_only_counts_an_encode_request_and_places_it() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 2 }]);
-    let engine = admitting(by_turns(), json!({ "rate_limits": limits }));
-    let three = Three::of([2, 2, 1], |_, _| false);
-    let item = EncodeItems {
-        keys: &KEYS,
-        ..EncodeItems::default()
-    };
-    let place = |encode: Option<EncodeItems<'static>>| {
-        let lists = three.lists((&[PLAIN; 1], &[1; 2]));
-        let request = PlaceRequest {
-            encode,
-            ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
-        };
-        drop(engine.place(&request).expect("a placement"));
-    };
-    // What the limit counted: the requests it passed, then those it
-    // would refuse.
-    let charged = || {
-        let document = engine.in_force();
-        let admitted = document.spec.engine().admitted();
-        let mut counts = [0; 5];
-        admitted
-            .expect("an admission is on")
-            .limit_counts(|_, _, of_the_limit| counts = of_the_limit.results);
-        (counts[0], counts[2])
-    };
-    place(Some(item));
-    place(None);
-    assert_eq!(
-        charged(),
-        (2, 0),
-        "one charge a request, with an item as with none"
-    );
-    place(Some(item));
-    place(None);
-    assert_eq!(
-        charged(),
-        (2, 2),
-        "no room: counted, and placed all the same"
-    );
 }
 
 /// At a `share` under 1 an admission under `count-only` keeps a booking. An

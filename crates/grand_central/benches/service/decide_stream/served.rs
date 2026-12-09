@@ -351,16 +351,12 @@ fn fill(store: &MemoryStore, objects: &Objects<Members>, catalog: &StageRegistry
 }
 
 /// `document` under a limit of tokens: its first binding names an admission
-/// that is on, with one limit of [`BUDGET`] tokens a minute for the
-/// admission, in `enforce`. The admission states no load limit, so it holds no
-/// request: every decision of the row is charged and placed.
+/// that is on, with one limit of [`BUDGET`] tokens a minute. The admission
+/// states no load limit, so it holds no request: every decision of the row
+/// is charged and placed.
 fn limited(document: &PolicySpec) -> PolicySpec {
     let mut written = serde_json::to_value(document).expect("the document serializes");
-    let limit = serde_json::json!({
-        "by": "admission",
-        "tokens_per_minute": BUDGET,
-        "mode": "enforce",
-    });
+    let limit = serde_json::json!({ "tokens_per_minute": BUDGET });
     written["admissions"] = serde_json::json!({ "batch": { "rate_limits": [limit] } });
     written["bindings"][0]["admission"] = "batch".into();
     serde_json::from_value(written).expect("a well-formed document")

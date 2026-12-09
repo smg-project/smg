@@ -200,25 +200,24 @@
 //! reads no holder is sized whole, ahead of its decision. A run that times a
 //! ticket keeps its load limit of requests.
 //!
-//! `--limit admission|tenant|no-tenant`: the cell's admission states one
-//! limit, of requests and of tokens. Each request takes its whole decision
-//! and is charged at it: in the admission's one counter, in its tenant's
-//! among the 1,024 the requests of the placing call take turns among, or in
-//! none where the limit counts by tenant and the requests state none. No
-//! request states a size of its body, so each is charged one request and no
-//! token. The limit states tokens, so each request takes a lease, and a
-//! limit that charged it trues it up at its end by the 1,024 tokens that
-//! end states: the word of the charge is kept from the decision to the end.
-//! Each amount is 4,000,000,000 a minute. No run reaches the requests', and
-//! a run reaches the tokens' behind 3,906,250 requests in one minute, far
-//! past a counted run. With no `--admission` the admission states the rate
-//! limit and no load limit, and holds no request. The count beside the same
-//! run without the switch is what a count-only limit costs the requests of
-//! its binding. The admission stands at the cell's own binding, behind the
-//! other models' where the run states some: under `--other-models 1
-//! --labels N --labels-at 0` the other model's binding lists a label, so
-//! the document mixes the cell's charged place with a place of another
-//! kind.
+//! `--limit tenant|no-tenant`: the cell's admission states one limit, of
+//! requests and of tokens. Each request takes its whole decision and is
+//! charged at it: in its tenant's counter among the 1,024 the requests of
+//! the placing call take turns among, or under `no-tenant` in the one
+//! counter that the requests of no tenant share. No request states a size
+//! of its body, so each is charged one request and no token. The limit
+//! states tokens, so each request takes a lease, and a limit that charged
+//! it trues it up at its end by the 1,024 tokens that end states: the word
+//! of the charge is kept from the decision to the end. Each amount is
+//! 4,000,000,000 a minute. No run reaches the requests', and a run reaches
+//! the tokens' behind 3,906,250 requests in one minute, far past a counted
+//! run. With no `--admission` the admission states the rate limit and no
+//! load limit, and holds no request. The count beside the same run without
+//! the switch is what a limit costs the requests of its binding. The
+//! admission stands at the cell's own binding, behind the other models'
+//! where the run states some: under `--other-models 1 --labels N
+//! --labels-at 0` the other model's binding lists a label, so the document
+//! mixes the cell's charged place with a place of another kind.
 //!
 //! `--limit-tokens 0`: each limit states its requests alone. No request
 //! takes a lease for a limit and none is trued up. With no `--admission`
@@ -230,14 +229,19 @@
 //! or a draw decided, the lease, the word of the charge, and the end that
 //! takes it.
 //!
-//! `--limit-kinds 1`: each limit states a budget for the output's tokens,
-//! the uncached input's and the cached input's too. Its counters keep five
-//! numbers, and each end corrects the three kinds. The count beside the
-//! same run without the switch is what a limit by kind costs a request.
-//! A request that states no size of its body takes no estimate of a
-//! cached part under such a limit. The turns of the `cache_aware_body`
-//! cell state theirs: each is charged inside its decision, by the part of
-//! its prompt that its deepest holder holds.
+//! `--limit-output 1`: each limit states a budget for the output's tokens
+//! too. Its counters keep three numbers, and a good end that states its
+//! output charges it. The count beside the same run without the switch is
+//! what an output budget costs a request.
+//!
+//! `--limit-entries N`: each limit names `N` tenants with a requests
+//! amount of their own, the ids `t0` to `tN-1`, which the document's
+//! `tenants` lists: 1,024 at the most. Each request then states the
+//! fingerprint of one of the ids `t0` to `t1023`, by its seed. So a request
+//! of the first `N` ids reads its own amounts, and any other the limit's.
+//! Under `0` the document names no tenant and the requests state the same
+//! fingerprints: the count beside that run is what the entries cost a
+//! request.
 //!
 //! `--limit-elsewhere 1`: a copy of the cell's binding under another
 //! model's name states the limit's admission, ahead of the cell's own
@@ -250,18 +254,14 @@
 //! the same run under `--limit-tokens 0` is what a limit of tokens costs a
 //! request under an admission that states none.
 //!
-//! `--limit both`: the admission states two such limits, one by admission
-//! and one by tenant, and each request states a tenant.
+//! `--limit two`: the admission states two such limits, and each request
+//! states a tenant. A request is looked at in each limit, under their
+//! locks held together, and charged in both.
 //!
-//! `--limit-mode enforce|refused`: each limit is written in `enforce`.
-//! Under `enforce` the amounts are the same, so every request passes
-//! while the budget of tokens lasts: it
-//! is looked at in each limit, under their locks held together, and
-//! charged. The count beside the same run without the switch is what the
-//! mode costs a request that passes. Under `refused` a limit holds one
-//! request a minute: every request behind a budget's first is shed under
-//! the limits' name. The count beside the run under `enforce` sets a
-//! refused request against a passed one.
+//! `--limit-refused 1`: a limit holds one request a minute, so every
+//! request behind a budget's first is shed under the limits' name. The
+//! count beside the same run without the switch sets a refused request
+//! against a passed one.
 //!
 //! `--hosts N`: the run's host says that it states the count of hosts,
 //! states `N` to each engine ahead of the run, and runs one upkeep behind
@@ -366,8 +366,7 @@ fn standing(run: &Run) -> usize {
 /// does not hold the requests' band. A run of `enforced-mix` takes any
 /// number of callers, at the one call of a single request's cell and by
 /// the clock (`--seconds`): its load limit holds a request a caller. It
-/// takes no `--limit`: its requests state no tenant, so a limit by tenant
-/// would count none of them, and a refused request is none of its kinds.
+/// takes no `--limit`: a refused request is none of its kinds.
 /// A run of `enforced-queue` takes none either, whatever tenant its
 /// requests state (`--tenants`): a refused request is none of its kinds.
 /// Its load limit holds fewer requests than the run has callers, or the
@@ -510,94 +509,79 @@ const fn line(run: &Run) -> Term {
     }
 }
 
-/// The limit a run's admission states: whose budget it is, and whether
-/// the run's requests state a tenant.
+/// The limits a run's admission states, and whether the run's requests
+/// state a tenant. Every limit is each tenant's own budget, and the
+/// requests of no tenant share one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Limit {
-    /// One budget for every request of the binding.
-    Admission,
-    /// One budget a tenant, over requests that each state one.
+    /// One limit, over requests that each state a tenant.
     Tenant,
-    /// One budget a tenant, over requests that state none.
+    /// One limit, over requests that state none: each is charged in the
+    /// one counter such requests share.
     NoTenant,
-    /// Two limits: one budget for every request of the binding, and one a
-    /// tenant, over requests that each state one.
-    Both,
-}
-
-/// The mode a run's admission writes each limit in.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Mode {
-    /// `count-only`: a limit counts, and refuses no request.
-    Counted,
-    /// `enforce`, in amounts no counted run reaches: every request passes.
-    Enforced,
-    /// `enforce`, with one request a minute: every request behind a
-    /// budget's first is refused.
-    Refused,
-}
-
-impl Mode {
-    /// The mode `value` names.
-    pub(super) fn named(value: &str) -> Self {
-        match value {
-            "count-only" => Self::Counted,
-            "enforce" => Self::Enforced,
-            "refused" => Self::Refused,
-            other => panic!("no limit mode {other}"),
-        }
-    }
-
-    /// The mode, as a document writes it.
-    const fn word(self) -> &'static str {
-        match self {
-            Self::Counted => "count-only",
-            Self::Enforced | Self::Refused => "enforce",
-        }
-    }
+    /// Two limits, over requests that each state a tenant.
+    Two,
 }
 
 impl Limit {
     /// The limit `value` names.
     pub(super) fn named(value: &str) -> Self {
         match value {
-            "admission" => Self::Admission,
             "tenant" => Self::Tenant,
             "no-tenant" => Self::NoTenant,
-            "both" => Self::Both,
+            "two" => Self::Two,
             other => panic!("no limit {other}"),
         }
     }
 
-    /// The key of each limit the run's admission states, as a document
-    /// writes it.
-    const fn keys(self) -> &'static [&'static str] {
+    /// How many limits the run's admission states.
+    const fn count(self) -> usize {
         match self {
-            Self::Admission => &["admission"],
-            Self::Tenant | Self::NoTenant => &["tenant"],
-            Self::Both => &["admission", "tenant"],
+            Self::Tenant | Self::NoTenant => 1,
+            Self::Two => 2,
         }
     }
 }
 
-/// The three kinds' budgets as a limit writes them under `--limit-kinds
-/// 1`: of the amount of the limit's tokens, which no counted run reaches.
-const KINDS: &str = concat!(
-    r#""output_tokens_per_minute":4000000000,"#,
-    r#""uncached_tokens_per_minute":4000000000,"#,
-    r#""cached_tokens_per_minute":4000000000,"#,
-);
+/// The most tenants a run's limits name (`--limit-entries`): the ids a
+/// document's `tenants` lists, and the ids the run's requests take turns
+/// among.
+pub(super) const ENTRIES: u64 = 1_024;
 
-/// Whether the run's requests each state a tenant: under `--limit tenant`
-/// and `--limit both`.
-pub(super) fn states_tenants(run: &Run) -> bool {
-    matches!(run.limit, Some(Limit::Tenant | Limit::Both))
+/// The id of the tenant at `place` among those a run's requests state
+/// under `--limit-entries`, and its limits name where the place is under
+/// the switch's number.
+pub(super) fn entry_id(place: u64) -> String {
+    format!("t{place}")
 }
 
-/// Whether a limit refuses the run's requests: under `--limit-mode
-/// refused`, where the run states a limit.
+/// Whether the run's requests each state a tenant: under `--limit tenant`
+/// and `--limit two`.
+pub(super) fn states_tenants(run: &Run) -> bool {
+    matches!(run.limit, Some(Limit::Tenant | Limit::Two))
+}
+
+/// Whether a limit refuses the run's requests: under `--limit-refused 1`,
+/// where the run states a limit.
 pub(super) fn refuses(run: &Run) -> bool {
-    run.limit.is_some() && run.limit_mode == Mode::Refused
+    run.limit.is_some() && run.limit_refused
+}
+
+/// Each amount a minute that a limit of the bench states where it is to
+/// pass every request: its requests, its tokens and its output's tokens.
+const BUDGET: u64 = 4_000_000_000;
+
+/// What a run says of a request that no worker took, where it stops on
+/// one. Under a limit that is to pass every request, the limit refused
+/// it: the run's requests spent a budget, which one counter holds for
+/// every request of no tenant and for every request of one tenant. The
+/// words then name the limit and the switches that keep a run inside.
+pub(super) fn unplaced(run: &Run) -> &'static str {
+    if run.limit.is_some() && !refuses(run) {
+        "a worker takes it: under --limit, a request that no worker took was refused by a budget the run spent (fewer --decisions or --callers, or a smaller --end-tokens)"
+    } else {
+        "a worker takes it"
+    }
 }
 
 /// Writes the run's admission into `document` and names it at the cell's
@@ -780,20 +764,33 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // Amounts no counted run reaches, but for a run that a limit
         // refuses: one request a minute. The tokens are left out where the
         // run states its limits of requests alone.
-        let requests: u64 = if refuses(run) { 1 } else { 4_000_000_000 };
-        let mode = run.limit_mode.word();
-        let tokens = if run.limit_tokens {
-            r#""tokens_per_minute":4000000000,"#
-        } else {
-            ""
-        };
-        let kinds = if run.limit_kinds { KINDS } else { "" };
-        let one = |by: &&str| {
-            format!(
-                r#"{{"by":"{by}","requests_per_minute":{requests},{tokens}{kinds}"mode":"{mode}"}}"#
-            )
-        };
-        let limits: Vec<_> = limit.keys().iter().map(one).collect();
+        let requests: u64 = if refuses(run) { 1 } else { BUDGET };
+        let mut amounts = vec![format!(r#""requests_per_minute":{requests}"#)];
+        if run.limit_tokens {
+            amounts.push(format!(r#""tokens_per_minute":{BUDGET}"#));
+        }
+        if run.limit_output {
+            amounts.push(format!(r#""output_tokens_per_minute":{BUDGET}"#));
+        }
+        // The tenants a limit names (`--limit-entries`), each with the
+        // limit's own amount of requests: an entry changes no answer, and
+        // a request of its tenant reads its amounts through the entry.
+        let entries = run.limit_entries.unwrap_or(0);
+        if entries > 0 {
+            let entry = |place| {
+                format!(
+                    r#""{}":{{"requests_per_minute":{requests}}}"#,
+                    entry_id(place)
+                )
+            };
+            let named: Vec<_> = (0..entries).map(entry).collect();
+            amounts.push(format!(r#""tenants":{{{}}}"#, named.join(",")));
+            for place in 0..entries {
+                document.tenants.entry(entry_id(place)).or_default();
+            }
+        }
+        let one = format!("{{{}}}", amounts.join(","));
+        let limits = vec![one; limit.count()];
         let limits = format!(r#""rate_limits":[{}]"#, limits.join(","));
         if run.limit_elsewhere && !run.elsewhere {
             apart = Some(limits);
@@ -870,7 +867,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
 /// `document` as the run's host applies it: by the cell's own validator,
 /// and under a run that names an admission by the stock catalog of a host
 /// that states each request's priority band, as an admission's load limits ask,
-/// and each request's tenant, as a rate limit by tenant asks.
+/// and each request's tenant, as a rate limit asks.
 pub(super) fn applied(
     run: &Run,
     validated: fn(&PolicySpec) -> AppliedSpec,
@@ -1135,24 +1132,23 @@ pub(super) fn word(run: &Run) -> String {
         (Some(_), Term::Requests) | (None, _) => "",
     };
     let limit = match run.limit {
-        Some(Limit::Admission) => " limit=admission",
         Some(Limit::Tenant) => " limit=tenant",
         Some(Limit::NoTenant) => " limit=no-tenant",
-        Some(Limit::Both) => " limit=both",
+        Some(Limit::Two) => " limit=two",
         None => "",
     };
-    let mode = match (run.limit, run.limit_mode) {
-        (Some(_), Mode::Enforced) => " limit_mode=enforce",
-        (Some(_), Mode::Refused) => " limit_mode=refused",
-        (Some(_), Mode::Counted) | (None, _) => "",
-    };
+    let refused = if refuses(run) { " limit_refused=1" } else { "" };
     let tokens = match run.limit {
         Some(_) if !run.limit_tokens => " limit_tokens=0",
         _ => "",
     };
-    let kinds = match run.limit {
-        Some(_) if run.limit_kinds => " limit_kinds=1",
+    let output = match run.limit {
+        Some(_) if run.limit_output => " limit_output=1",
         _ => "",
+    };
+    let entries = match (run.limit, run.limit_entries) {
+        (Some(_), Some(entries)) => format!(" limit_entries={entries}"),
+        _ => String::new(),
     };
     let at = match run.limit {
         Some(_) if run.limit_elsewhere => " limit_elsewhere=1",
@@ -1175,6 +1171,6 @@ pub(super) fn word(run: &Run) -> String {
         hosts => format!(" hosts={hosts}"),
     };
     format!(
-        "{admission}{room}{sizes}{bands}{order}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}{hosts}"
+        "{admission}{room}{sizes}{bands}{order}{reserve}{load_limit}{limit}{refused}{tokens}{output}{entries}{at}{hosts}"
     )
 }

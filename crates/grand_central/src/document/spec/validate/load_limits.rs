@@ -17,9 +17,10 @@
 //! the `encode` pool whose sum names a `sent.` term, and an admission
 //! whose bindings keep two counts of sends on one side.
 //!
-//! An admission's limits are built here too, each with its budget by the
-//! admission's `share` and in its own mode. The words of a load limit are asked
-//! of an admission that states one: an admission with no load limit holds no
+//! An admission's rate limits are built here too, each with its budgets by
+//! the admission's `share`: the limit's own amounts, and those of each
+//! tenant that it names. The words of a load limit are asked of an
+//! admission that states one: an admission with no load limit holds no
 //! request, reads no pool, and keeps no count of sends.
 
 use std::sync::Arc;
@@ -36,9 +37,12 @@ use crate::{
         BindingSpec, PolicySpec, QueueOrder, SpecError, MAX_ADMISSION_LOAD_LIMITS,
         MAX_ADMISSION_QUEUES,
     },
-    engine::framework::{
-        admission::{put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule},
-        limits::Limit,
+    engine::{
+        framework::{
+            admission::{put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule},
+            limits::Limit,
+        },
+        view::fingerprint,
     },
     load::signals::SignalColumn,
     stages::cost_terms::{Coefficients, CostTerm},
@@ -261,14 +265,20 @@ pub(super) fn admitted_of(
         };
         if !admission.rate_limits.is_empty() {
             let built = |limit: &AdmissionRateLimit| {
-                let [(_, requests), (_, tokens), kinds @ ..] = limit.amounts();
-                let kinds = kinds.map(|(_, amount)| amount);
-                let enforces = limit.mode == AdmissionMode::Enforce;
-                let seconds = limit.burst_s;
-                let limit = Limit::new(limit.by, requests, tokens, share);
-                let limit = limit.with_kinds(kinds, share).bursting(seconds);
-                let limit = if follows { limit.following() } else { limit };
-                limit.enforcing(enforces)
+                let stated = limit.amounts().map(|(_, amount)| amount);
+                // A tenant that the limit names is keyed as a request's
+                // tenant is: by the fingerprint of its id.
+                let own = limit.tenants.iter().map(|(id, own)| {
+                    let amounts = own.amounts().map(|(_, amount)| amount);
+                    (fingerprint(id.as_bytes()), amounts)
+                });
+                let built = Limit::new(stated, share).with_tenants(own, share);
+                let built = built.bursting(limit.burst_s);
+                if follows {
+                    built.following()
+                } else {
+                    built
+                }
             };
             admitted.limit(
                 name,

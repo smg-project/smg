@@ -1570,16 +1570,6 @@ impl<G: Generation> Asked<'_, G> {
                 };
             }
         };
-        // A rate limit under `count-only` that had no room for the request
-        // at its controller: the answer states the amount beside its
-        // decision, a pick, a queue or a shed, and the request's host reads
-        // it in the cell the request lends, as of a request its own engine
-        // charges. It is written whatever becomes of the answer here, and
-        // never cleared: a later ask of a ticket's request is charged no
-        // more, and its answer states none.
-        if let Some(amount) = held.would_refuse() {
-            request.would_refuse(amount);
-        }
         // An answer that is no queue ended the ticket the request states,
         // and the host gives it up by name. Its controller reads a stated
         // ticket at its hold alone. An answer made ahead of that step, or

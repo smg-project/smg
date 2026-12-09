@@ -39,8 +39,12 @@ A spec with one profile and no bindings sends every request that one worker answ
 
 An *admission* is a named block of the spec that a binding can point to.
 It can hold rate limits, a hold, or both.
-Rate limits are checked first, and once: the first time a worker is sought for the request, and not at the gateway's own retry of it.
-A request over an enforced limit is refused at once, with a retry hint.
+Each limit gives each tenant its own budget.
+Requests that state no tenant share one budget under that limit.
+
+The engine checks the limits together, and once: the first time a worker is sought for the request, and not at the gateway's own retry of it.
+A request that any limit refuses spends nothing at any limit and takes no ticket or worker.
+The refusal gives a retry hint when a wait can help.
 
 ### 3. The hold, where the admission has one
 

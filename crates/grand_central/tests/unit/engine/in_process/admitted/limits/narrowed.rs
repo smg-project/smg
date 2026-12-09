@@ -15,7 +15,7 @@ use crate::engine::framework::admission::booked::tests::charged;
 /// same profiles. That binding names the admission `counted`, of `limits`,
 /// where a case states any, and no admission otherwise.
 fn beside(document: PolicySpec, limits: Option<Value>) -> PolicySpec {
-    let tokens = json!([{ "by": "admission", "tokens_per_minute": 600 }]);
+    let tokens = json!([{ "tokens_per_minute": 600 }]);
     let mut document = limiting(document, 1, tokens);
     let mut free = document.bindings[0].clone();
     free.matcher.model = "free".into();
@@ -30,9 +30,9 @@ fn beside(document: PolicySpec, limits: Option<Value>) -> PolicySpec {
     document
 }
 
-/// One limit of requests by admission, which refuses nobody here.
+/// One limit of requests, which refuses nobody here.
 fn requests() -> Value {
-    json!([{ "by": "admission", "requests_per_minute": 600 }])
+    json!([{ "requests_per_minute": 600 }])
 }
 
 /// Where `engine`'s count of lease ids stands: it moves at each lease
@@ -202,9 +202,9 @@ fn a_labelled_place_keeps_its_charged_pick_beside_a_limit_of_tokens() {
           "pick":"round-robin"}},
         "admissions":{
           "counted":{
-            "rate_limits":[{"by":"admission","requests_per_minute":600}]},
+            "rate_limits":[{"requests_per_minute":600}]},
           "batch":{
-            "rate_limits":[{"by":"admission","tokens_per_minute":600}]}},
+            "rate_limits":[{"tokens_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"free"},"labels":["tier=gold"],"profile":"gold",
            "admission":"counted"},
@@ -251,7 +251,7 @@ fn a_labelled_place_keeps_its_charged_pick_beside_a_limit_of_tokens() {
 /// draw to be asked.
 #[test]
 fn a_draw_is_asked_first_where_a_place_of_the_spec_takes_one() {
-    let tokens = json!([{ "by": "admission", "tokens_per_minute": 600 }]);
+    let tokens = json!([{ "tokens_per_minute": 600 }]);
     let alone = hosted(&limiting(stock("power_of_two"), 1, tokens));
     let in_force = alone.in_force();
     assert!(in_force.settles && !in_force.spec.engine().singles_drawn());
@@ -297,7 +297,7 @@ fn a_request_made_under_a_limit_of_tokens_is_asked_no_labelled_pick() {
           "pick":"round-robin"}},
         "admissions":{
           "batch":{
-            "rate_limits":[{"by":"admission","tokens_per_minute":600}]}},
+            "rate_limits":[{"tokens_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"free"},"labels":["tier=gold"],"profile":"gold"},
           {"match":{"model":"*"},"profile":"gold","admission":"batch"}]}"#;

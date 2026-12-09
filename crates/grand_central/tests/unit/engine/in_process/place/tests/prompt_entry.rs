@@ -13,12 +13,13 @@ use std::{
 use kv_index::{
     ChainBlockMap, ChainIndex, ContentHash, StoredBlock, TokenTree, Tree as StringTree,
 };
+use serde_json::{json, Value};
 
 use super::*;
 use crate::{
-    document::spec::{RulePlaced, WarmupSliceParams},
+    document::spec::{BindingAdmission, RulePlaced, WarmupSliceParams},
     engine::{
-        decision::{Overlap, OverlapSource},
+        decision::{LimitAmount, Overlap, OverlapSource},
         decision_engine::{TextKey, TokenKey},
         in_process::single::tests::{
             handed_whole_of, keyed_under_sessions, lending, lending_text, lent, Also,
@@ -339,6 +340,121 @@ fn a_call_whose_decision_reads_no_tree_never_asks_the_entry() {
     assert_eq!(asked_of("least_load", true), 0);
     assert_eq!(asked_of("cache_aware", true), 1);
     assert_eq!(asked_of("cache_aware", false), 0);
+}
+
+/// The cache-aware preset with one rate limit, under a host that lends its tree.
+fn limiting(limit: Value) -> (&'static InProcess, Arc<TokenTree>) {
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let written = json!({ "rate_limits": [limit] });
+    let admission = serde_json::from_value(written).expect("a rate limit");
+    document.admissions.insert("batch".into(), admission);
+    document.bindings[0].admission = Some(BindingAdmission::Named("batch".into()));
+    let applied = AppliedSpec::validate(&document).expect("the document validates");
+    let (engine, tree) = lending(applied);
+    (hosted(engine), tree)
+}
+
+/// A request over its budget is refused before the decision asks for its prompt.
+#[test]
+fn a_request_that_the_count_of_requests_refuses_is_never_named() {
+    let (engine, _) = limiting(json!({ "requests_per_minute": 1 }));
+    let members = PublishedList::new(pool(2));
+    let (first, second) = (Entry::of(&[7; 64]), Entry::of(&[8; 64]));
+    let placed = engine.place(&stating(&members, &first, None));
+    let placed = placed.expect("the minute's one request");
+    assert!(first.asked.get() > 0);
+    let amount = Cell::new(None);
+    let request = PlaceRequest {
+        refusal_amount_kept: Some(&amount),
+        ..stating(&members, &second, None)
+    };
+    let refused = engine.place(&request).map(drop);
+    let refused = refused.expect_err("the request budget is spent");
+    let Unplaced::Shed {
+        emptied_by,
+        retry_after_secs,
+        ..
+    } = refused
+    else {
+        panic!("a limit sheds it: {refused:?}");
+    };
+    assert_eq!(emptied_by, ADMISSION_LIMIT);
+    assert_eq!(request.refusal_amount(), Some(LimitAmount::Requests));
+    assert!(
+        (55..=60).contains(&retry_after_secs),
+        "{retry_after_secs} seconds"
+    );
+    assert_eq!(second.asked.get(), 0);
+    drop(placed);
+}
+
+/// A request declined on its demands spends its whole body in the limit.
+#[test]
+fn a_decision_declined_ahead_of_its_rows_charges_the_whole_body() {
+    let (engine, tree) = limiting(json!({ "tokens_per_minute": 120 }));
+    let members = PublishedList::new(pool(2));
+    let tokens = [7; 64];
+    let entry = Entry::of(&tokens);
+    let request = PlaceRequest {
+        body_tokens: 40,
+        ..stating(&members, &entry, None)
+    };
+    let mut warm = engine.place(&request).expect("room");
+    warm.sent(Side::Single);
+    assert_eq!(holders(&tree, &tokens), [warm.id()]);
+    let unmet = PlaceRequest {
+        demands: Demands {
+            vision: true,
+            ..Demands::default()
+        },
+        ..request
+    };
+    assert!(engine.place(&unmet).is_err(), "no worker takes images");
+    let document = engine.in_force();
+    let admitted = document.spec.engine().admitted();
+    let limit = &admitted.expect("an admission is on").limits_of(0)[0];
+    assert_eq!(
+        limit.read().results,
+        [2, 0, 0],
+        "one charge for the decline"
+    );
+    let spent = limit.spent(0).expect("the shared counter");
+    assert!((70.0..=80.0).contains(&spent), "{spent} tokens are spent");
+    let placed = engine.place(&request).expect("room for a third body");
+    assert_eq!(limit.read().results, [3, 0, 0]);
+    let spent = limit.spent(0).expect("the shared counter");
+    assert!((110.0..=120.0).contains(&spent), "{spent} tokens are spent");
+    drop((warm, placed));
+}
+
+/// A tenant pays the whole body even when a worker holds the prompt.
+/// An output budget charges nothing for that prompt.
+#[test]
+fn a_limit_charges_the_whole_body_when_a_worker_holds_the_prompt() {
+    let plain = json!({ "tokens_per_minute": 120 });
+    let output = json!({ "tokens_per_minute": 120, "output_tokens_per_minute": 10 });
+    for (limit, told) in [(plain, None), (output, Some(0))] {
+        let (engine, tree) = limiting(limit);
+        let members = PublishedList::new(pool(2));
+        let tokens = [7; 64];
+        let entry = Entry::of(&tokens);
+        let request = PlaceRequest {
+            body_tokens: 40,
+            ..stating(&members, &entry, None)
+        };
+        let mut first = engine.place(&request).expect("room");
+        first.sent(Side::Single);
+        assert_eq!(holders(&tree, &tokens), [first.id()]);
+        let second = engine.place(&request).expect("room for two whole bodies");
+        let document = engine.in_force();
+        let admitted = document.spec.engine().admitted();
+        let limit = &admitted.expect("an admission is on").limits_of(0)[0];
+        let spent = limit.spent(0).expect("the shared counter");
+        assert!((70.0..=80.0).contains(&spent), "{spent} tokens are spent");
+        assert_eq!(limit.read().told, told);
+        drop((first, second));
+    }
 }
 
 /// A request that states no entry is named no holder, though its host

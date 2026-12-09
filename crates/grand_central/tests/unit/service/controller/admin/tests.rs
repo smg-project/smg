@@ -286,7 +286,7 @@ async fn the_scrape_shows_the_limits_the_stores_engine_counts() {
         "generation": 1,
         "profiles": { "turns": { "filter": ["healthy"], "pick": "round-robin" } },
         "admissions": { "batch": {
-            "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }]
+            "rate_limits": [{ "requests_per_minute": 600 }]
         } },
         "bindings": [{ "match": { "model": "*" }, "profile": "turns", "admission": "batch" }]
     }"#;
@@ -302,6 +302,6 @@ async fn the_scrape_shows_the_limits_the_stores_engine_counts() {
     let passed = format!("{family}{{admission=\"batch\",rate_limit=\"0\",result=\"passed\"}} 0\n");
     assert!(scrape.contains(&passed), "{scrape}");
     let counters =
-        "smg_policy_admission_rate_limit_counters{admission=\"batch\",rate_limit=\"0\"} 1\n";
+        "smg_policy_admission_rate_limit_counters{admission=\"batch\",rate_limit=\"0\"} 0\n";
     assert!(scrape.contains(counters), "{scrape}");
 }

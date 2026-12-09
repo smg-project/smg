@@ -29,7 +29,7 @@ use super::{
     admission::{
         self, AdmissionCount, AdmissionResult, PutOutCount, TicketCounts, WAIT_BOUNDS_MICROS,
     },
-    limits::{Counts, KINDS, RESULTS},
+    limits::{Counts, RESULTS},
     Engine,
 };
 use crate::engine::decision::ShedReason;
@@ -83,7 +83,7 @@ const LOAD_LIMIT_WORKERS: Family = Family {
     help: "The workers a load limit counts. Zero says its reports are stale.",
 };
 /// Requests at their first decision by a limit's answer, by `admission`,
-/// `rate_limit` and `result`, and under a refusal's two results by `amount`
+/// `rate_limit` and `result`, and under a refusal's result by `amount`
 /// too: the first amount that had no room.
 const LIMIT_REQUESTS: Family = Family {
     name: "smg_policy_admission_rate_limit_requests_total",
@@ -96,9 +96,9 @@ const LIMIT_COUNTERS: Family = Family {
     kind: "gauge",
     help: "The counters a rate limit holds now.",
 };
-/// The tokens of the requests a limit charged, as their good ends told
-/// them, by `admission`, `rate_limit` and `kind`: under a limit that states a
-/// kind of token.
+/// The output tokens of the requests a limit charged, as their good ends
+/// told them, by `admission`, `rate_limit` and `kind`: under a limit with
+/// a budget of output tokens.
 const LIMIT_TOKENS: Family = Family {
     name: "smg_policy_admission_rate_limit_tokens_total",
     kind: "counter",
@@ -426,16 +426,15 @@ impl Text {
     /// one's list: a row of the requests for each result a limit counts,
     /// a count of zero too, and the counters it holds.
     ///
-    /// A refusal's two results, `refused` and `would-refuse`, are told by
-    /// the first amount that had no room: a row for each amount the limit
-    /// states or holds a count under, under the label `amount`
-    /// ([`Counts::by_amount`]). Every other result names no amount, and
-    /// its row bears no such label: a scrape reads a label that is not
-    /// written as an empty one.
+    /// A refusal's result, `refused`, is told by the first amount that had
+    /// no room: a row for each amount the limit states or holds a count
+    /// under, under the label `amount` ([`Counts::by_amount`]). Every
+    /// other result names no amount, and its row bears no such label: a
+    /// scrape reads a label that is not written as an empty one.
     ///
-    /// A limit that states a kind of token has three rows more: the tokens
-    /// its ends told, by `kind` ([`Counts::told`]). A limit that states
-    /// none counts no token by kind, and has no such row.
+    /// A limit with a budget of output tokens has one row more: the output
+    /// tokens its ends told, under the `kind` of `output`
+    /// ([`Counts::told`]). A limit with no such budget has no such row.
     fn limit(&mut self, (admission, limit): (&str, usize), counts: &Counts) {
         let admission = escaped(admission);
         let (requests, held) = (LIMIT_REQUESTS.name, LIMIT_COUNTERS.name);
@@ -457,11 +456,11 @@ impl Text {
             self.limit_counters,
             "{held}{{admission=\"{admission}\",rate_limit=\"{limit}\"}} {counters}"
         );
-        let tokens = LIMIT_TOKENS.name;
-        for (kind, count) in KINDS.into_iter().zip(counts.told.into_iter().flatten()) {
+        if let Some(count) = counts.told {
+            let tokens = LIMIT_TOKENS.name;
             let _ = writeln!(
                 self.limit_tokens,
-                "{tokens}{{admission=\"{admission}\",rate_limit=\"{limit}\",kind=\"{kind}\"}} {count}"
+                "{tokens}{{admission=\"{admission}\",rate_limit=\"{limit}\",kind=\"output\"}} {count}"
             );
         }
     }

@@ -148,17 +148,59 @@ An ask that says its host holds requests takes a ticket there, and any other ask
 The service holds an encode request of an `epd` binding so too.
 
 Every host runs each rate limit of an admission that is on, once for each request at its first decision.
-A limit in `enforce` refuses a request over its budget, and one in `count-only` counts it.
+Each tenant has its own budget.
+Requests that state no tenant share one budget of the limit's own amounts.
+If any limit has no room, the request is refused and spends nothing in any limit.
+It takes no ticket or worker.
+The gateway answers HTTP 429 under `policy_rate_limit_exceeded` and names the amount that had no room.
+Where a retry can help, `Retry-After` gives the wait in seconds.
+
 The standalone service charges a request at the ask it decides, by the size the ask states of the request's body.
-It counts each limit's whole amount, once for every gateway, and reads no `share`.
+It counts each tenant's whole budget across all its gateways and reads no `share`.
 A gateway under it still counts what it decides alone, by its `share`.
-A limit of tokens counts a response's tokens where a host decides the request in its own process: the request's end settles them, with the prompt's true count.
+
+`tokens_per_minute` charges the whole stated prompt at the decision.
+A good end settles that charge with the reported prompt and answer counts.
 The standalone service settles them for each request that it decides, at the end that the request's gateway reports of its lease.
 A pair's is its decode's end, and so is an `epd` request's.
-A limit may state a budget for each kind of token: a host's own process runs it, and the standalone service runs it for each request that it decides.
-A limit's `burst_s` bounds its burst: a counter holds that many seconds of each amount, and 60 where the word is left out.
 
 A document lists an admission's limits under `rate_limits`, and each is checked for its shape.
+Each limit states at least one amount of its own.
+
+| Field | What it holds | Default |
+|---|---|---|
+| `requests_per_minute` | Requests a minute, from 1 to 4294967295. | No budget |
+| `tokens_per_minute` | Tokens of every kind together a minute, from 1 to 4294967295. | No budget |
+| `output_tokens_per_minute` | Answer tokens a minute, from 1 to 4294967295. A good end charges the reported answer tokens. | No budget of its own |
+| `burst_s` | The seconds of each rate that its bucket holds, from 1 to 60. | `60` |
+| `tenants` | Amounts for named tenants, by listed tenant id. Each entry takes one or more of the three amounts above, with the same bounds. | Empty |
+
+An amount the entry leaves out is the limit's.
+Every tenant uses the limit's `burst_s` and the admission's `share`.
+A host that states no tenant runs a limit without tenant entries and counts every request under the shared budget.
+
+- In a limit or a tenant entry, the reader reports “unknown field” for `by`, `mode`, `uncached_tokens_per_minute` or `cached_tokens_per_minute`.
+- At a limit or tenant entry with no amount, the refusal asks for “one amount at least: `requests_per_minute`, `tokens_per_minute` or `output_tokens_per_minute`”.
+- At an amount of zero, it asks for “a whole number from 1 to 4294967295”.
+- An unlisted id or `*` is refused at `admissions.NAME.rate_limits[N].tenants`.
+  The refusal asks for “the id of a tenant that the document's `tenants` lists, and not `*`”.
+
+| Series | What it counts |
+|---|---|
+| `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` | The results `passed`, `refused` and `past-bound`. Only `refused` has an `amount` label (`requests`, `tokens` or `output_tokens`). |
+| `smg_policy_admission_rate_limit_counters{admission,rate_limit}` | The number of tenant counters held, up to 65,536. The shared budget takes no place in this gauge. |
+| `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | Answer tokens reported at good ends, under the `kind` `output`. One row if the limit or any tenant entry sets an output budget. |
+
+A new tenant past the table's bound passes this limit uncounted (`past-bound`).
+The limit logs this once per document.
+
+A limit keeps its counters and counts across an applied document by its admission's name and place in the list.
+The new amounts apply at once.
+A list position with no earlier limit or an admission with a new name starts with full budgets.
+When the limit gains its first output budget or loses its last, each tenant keeps what it spent of requests and tokens.
+A new output budget starts full.
+The limit's rows start from zero there, as a new limit's do, and a scrape reads that as a counter reset.
+
 A binding names an entry of `admissions` or leaves `admission` out.
 The policy spec has [the section's fields](docs/policy-spec.md#admissions).
 [The admission step](docs/admission.md) and [the rate limit](docs/rate-limit.md) are the designs.
@@ -465,6 +507,7 @@ Each refusal that prints "is not in this build" has an item here.
   A Rust program that links the crate declares each ability by a call on its catalog, and the validator refuses a field whose call is missing, by the field's path.
   [What works where](docs/what-works-where.md) says what an SMG gateway and the standalone service take.
   Three matchers have items of their own above, and print "the tenant matcher", "the priority matcher" and "the uncached-tokens matcher".
+  Every host accepts a list of tenant ids with empty entries in the document's `tenants`.
   A tenant's `max_priority` needs `StageRegistry::stating_tenants`, `StageRegistry::stating_priorities` and a build with the `in-process` Cargo feature.
   Its refusal at `tenants` prints "a tenant's highest band".
   Without `StageRegistry::holding_labels`, a binding's `labels` prints "holding a binding's workers to labels".
@@ -472,14 +515,16 @@ Each refusal that prints "is not in this build" has an item here.
   A sessions rule's `issue_session_id` prints "issuing a session id": it needs `StageRegistry::issuing_session_ids`.
   An admission with a load limit prints "an admission that a binding names, under a host that states no priority band": it needs `StageRegistry::stating_priorities`.
   That admission's `mode: enforce` prints "an admission in `enforce`, under a host that holds no request": it needs `StageRegistry::holding_requests`.
-  A rate limit `by: tenant` prints "a rate limit by tenant, under a host that states no tenant": it needs `StageRegistry::stating_tenants`.
+  A limit with tenant entries in an admission that is on needs `StageRegistry::stating_tenants`.
+  The refusal prints "a rate limit's amounts for a tenant, under a host that states no tenant" at `admissions.NAME.rate_limits[N].tenants`.
   A queue's `order: tenant-fair` prints "an order by tenant, under a host that states no tenant": it needs `StageRegistry::stating_tenants`.
 
 - A plugin at two places of one profile: a profile names a plugin once, as a filter, as a scorer or as its picker.
   The refusal prints "a plugin at two places of one profile" at the second place's path.
 
-- A rate limit in `enforce` whose amount times its admission's `share`, written as a number, is under 1, in an admission that a binding names.
-  The refusal prints "a rate limit in `enforce` whose amount times `share` is under 1" at `admissions.NAME.rate_limits[N].mode`.
+- A rate limit's amount that a `share` written as a number brings under 1, in an admission that a binding names.
+  The refusal prints "a rate limit's amount that times `share` is under 1" at the amount's own path.
+  The validator checks `admissions.NAME.rate_limits[N].AMOUNT` before `admissions.NAME.rate_limits[N].tenants.ID.AMOUNT` for each limit.
 
 - A count of hosts on an SMG gateway: the gateway states none in this build.
   An admission's `share: auto`, written or left out, reads the whole there: the gateway is one host alone, and says so in one line at a document's start.

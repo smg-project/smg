@@ -209,31 +209,6 @@ pub(super) fn held(run: &Run, engine: &InProcess) {
 /// turn, or by the one call where the run asks it ([`place::turn`]). Timed
 /// as every caller's turns are ([`stretch`]).
 pub(super) fn caller(host: &Host, start: &Barrier, decisions: u64, caller: u64) -> (u64, u64, u64) {
-    turns::<false>(host, start, decisions, caller)
-}
-
-/// [`caller`] for a cell whose turns each state the size of their body
-/// ([`place::turn_sized`]): the one call alone takes that word, so the
-/// cell's runs ask it.
-pub(super) fn caller_sized(
-    host: &Host,
-    start: &Barrier,
-    decisions: u64,
-    caller: u64,
-) -> (u64, u64, u64) {
-    turns::<true>(host, start, decisions, caller)
-}
-
-/// The one body of a caller's turns ([`caller`], [`caller_sized`]): under
-/// `SIZED` a turn by the one call states its body's size. In line at both,
-/// each compiled with its own word.
-#[inline(always)]
-fn turns<const SIZED: bool>(
-    host: &Host,
-    start: &Barrier,
-    decisions: u64,
-    caller: u64,
-) -> (u64, u64, u64) {
     let said = Said::by(host.engine, caller, CALLER_WARM + decisions);
     let by_call = place::asks();
     let (mut carried, mut returned, mut last) = (0u64, 0u64, None);
@@ -241,7 +216,6 @@ fn turns<const SIZED: bool>(
         let (prompt, carries) = said.turn(turn);
         let seed = mix(caller << 40 | turn);
         let place = match by_call {
-            Some(rule) if SIZED => place::turn_sized(host, black_box(&prompt), rule),
             Some(rule) => place::turn(host, black_box(&prompt), rule),
             None => host.place(black_box(seed), Some(&prompt)),
         };

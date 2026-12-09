@@ -101,7 +101,7 @@ The `in_process` program runs its callers by the clock under `--seconds`.
 Every caller asks its requests back to back until one deadline, so all of them stand in each other's way to the end.
 
 ```sh
-cargo bench -p smg-grand-central --locked --features in-process --bench in_process -- --cell random --entry place --callers 32 --seconds 3 --limit tenant --tenants 1 --limit-mode enforce --end-tokens 1
+cargo bench -p smg-grand-central --locked --features in-process --bench in_process -- --cell random --entry place --callers 32 --seconds 3 --limit tenant --tenants 1 --end-tokens 1
 ```
 
 - `--callers` is the number of threads.
@@ -109,6 +109,9 @@ cargo bench -p smg-grand-central --locked --features in-process --bench in_proce
 
 - `--limit tenant --tenants 1` has every request charge one tenant's counter, and `--tenants 1024` spreads them over as many.
   `--end-tokens 1` keeps a run inside its budget of tokens.
+
+- `--limit-entries 16` has the limit name 16 tenants with a requests amount of their own, where `--tenants` is not stated.
+  Each request then states one of 1,024 ids that the limit can name, and `--limit-entries 0` is the control.
 
 - `--admission enforced` holds the requests' band behind a gate that stands open.
   `--admission enforced-mix` has the callers take tickets and turns of one load limit, in one band.

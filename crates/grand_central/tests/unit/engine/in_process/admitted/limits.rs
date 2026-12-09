@@ -9,8 +9,9 @@
 //! (tests/unit/engine/framework/admission).
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
+    rc::Rc,
     sync::{atomic::Ordering, Arc},
     thread,
     time::{Duration, Instant},
@@ -31,24 +32,29 @@ use super::{admitting, counted, pool, side, stock, Open};
 use crate::{
     document::spec::{Admission, AppliedSpec, FilterSpec, PolicySpec},
     engine::{
-        framework::{AloneAsks, InTheWay, Place, ADMISSIONS},
+        decision::Targets,
+        framework::{AloneAsks, InTheWay, Picker, Place, TieBand, ADMISSIONS},
         in_process::{
-            document::SingleFirst, lists::PublishedList, task::tests::MODEL, InProcess, WorkerLists,
+            document::SingleFirst,
+            lists::PublishedList,
+            membership::tests::{handed, registry},
+            task::tests::MODEL,
+            InProcess, WorkerLists,
         },
-        view::Phase,
+        view::{Candidate, Phase, RequestFacts},
         PairAdmission, PairLists, PartnerClasses, PlaceRequest, Prompt, Unplaced,
     },
-    stages::registry::StageRegistry,
-    tracking::lease::Side,
+    policies::random::Random,
+    stages::{registry::StageRegistry, Lifecycle},
+    tracking::lease::{Membership, Side},
 };
 
 mod amount;
 mod drawn;
 mod enforced;
-mod kinds;
+mod entries;
 mod narrowed;
 mod trued;
-mod would_refuse;
 
 /// The prompt of each request of these cases: four token ids.
 const PROMPT: [u32; 4] = [7; 4];
@@ -114,10 +120,9 @@ fn hosted_as(applied: AppliedSpec) -> &'static InProcess {
 }
 
 /// What each limit of the admission `batch` counted under the document
-/// `engine` runs, in its list's order: its counts by the series' five
-/// results (`passed`, `refused`, `would-refuse`, `no-tenant`,
-/// `past-bound`), and the counters it holds.
-fn limits_of(engine: &InProcess) -> Vec<([u64; 5], usize)> {
+/// `engine` runs, in list order. The counts are passed, refused and
+/// past-bound requests, followed by the number of counters.
+fn limits_of(engine: &InProcess) -> Vec<([u64; 3], usize)> {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
     let mut limits = Vec::new();
@@ -146,63 +151,34 @@ fn asked<'a>(tenant: Option<&'a str>, attempt: u8, lists: WorkerLists<'a>) -> Pl
     }
 }
 
-/// A request is charged at its first decision in each limit of its
-/// binding's admission: one request, and its body's tokens. Each limit
-/// judges alone: one with no room takes nothing and counts the request as
-/// one it would refuse, and the request is placed all the same. A request
-/// that states no tenant passes a limit by tenant uncounted. A retry
-/// charges nothing: its first attempt was charged.
+/// Each limit charges a request at its first decision. A refusal charges
+/// neither limit. Requests without a tenant share their own budget.
 #[test]
 fn a_request_is_charged_at_its_first_decision_in_each_limit_of_its_admission() {
-    // Three requests a minute for the admission, and ten tokens a tenant.
     let limits = json!([
-        { "by": "admission", "requests_per_minute": 3 },
-        { "by": "tenant", "tokens_per_minute": 10 },
+        { "requests_per_minute": 3 },
+        { "tokens_per_minute": 10 },
     ]);
     let engine = hosted(&limiting(stock("round_robin"), 1, limits));
-    let list = pool(2);
-    let members = PublishedList::new(Arc::clone(&list));
+    let members = PublishedList::new(pool(2));
     let place = |tenant: Option<&'static str>, attempt: u8| {
         let request = asked(tenant, attempt, WorkerLists::Single(members.lent()));
-        drop(engine.place(&request).expect("a placement"));
+        engine.place(&request).map(drop)
     };
-    assert_eq!(
-        limits_of(engine),
-        [([0; 5], 1), ([0; 5], 0)],
-        "nothing charged yet"
-    );
-    place(Some("a"), 0);
-    place(Some("a"), 0);
-    assert_eq!(
-        limits_of(engine),
-        [([2, 0, 0, 0, 0], 1), ([2, 0, 0, 0, 0], 1)],
-        "each limit charged each request: eight of the tenant's ten tokens"
-    );
-    // The tenant's third request asks four tokens of the two it has left.
-    place(Some("a"), 0);
-    assert_eq!(
-        limits_of(engine),
-        [([3, 0, 0, 0, 0], 1), ([2, 0, 1, 0, 0], 1)],
-        "each limit judges alone"
-    );
-    // The admission's three are spent: another tenant's own budget has room.
-    place(Some("b"), 0);
-    assert_eq!(
-        limits_of(engine),
-        [([3, 0, 1, 0, 0], 1), ([3, 0, 1, 0, 0], 2)]
-    );
-    place(None, 0);
-    assert_eq!(
-        limits_of(engine),
-        [([3, 0, 2, 0, 0], 1), ([3, 0, 1, 1, 0], 2)],
-        "no tenant stated: the limit by tenant passes it uncounted"
-    );
-    place(Some("b"), 1);
-    assert_eq!(
-        limits_of(engine),
-        [([3, 0, 2, 0, 0], 1), ([3, 0, 1, 1, 0], 2)],
-        "a retry charges nothing"
-    );
+    assert_eq!(limits_of(engine), [([0; 3], 0), ([0; 3], 0)]);
+    assert_eq!(place(Some("a"), 0), Ok(()));
+    assert_eq!(place(Some("a"), 0), Ok(()));
+    assert_eq!(limits_of(engine), [([2, 0, 0], 1), ([2, 0, 0], 1)]);
+    // Four tokens do not fit the two left to this tenant.
+    assert!(place(Some("a"), 0).is_err());
+    assert_eq!(limits_of(engine), [([2, 0, 0], 1), ([2, 1, 0], 1)]);
+    assert_eq!(place(Some("b"), 0), Ok(()));
+    assert_eq!(limits_of(engine), [([3, 0, 0], 2), ([3, 1, 0], 2)]);
+    assert_eq!(place(None, 0), Ok(()));
+    let charged = [([4, 0, 0], 2), ([4, 1, 0], 2)];
+    assert_eq!(limits_of(engine), charged);
+    assert_eq!(place(Some("b"), 1), Ok(()));
+    assert_eq!(limits_of(engine), charged, "a retry charges nothing");
 }
 
 /// A limit of tokens charges the size that a request's host states of its
@@ -210,9 +186,9 @@ fn a_request_is_charged_at_its_first_decision_in_each_limit_of_its_admission() {
 /// size is charged one request and no token.
 #[test]
 fn a_request_that_states_no_size_of_its_body_is_charged_no_token() {
-    // One token a minute for the tenant: no stated size has room.
+    // A zero-sized body fits the tenant's one token. A body of two does not.
     let limits = json!([
-        { "by": "tenant", "requests_per_minute": 100, "tokens_per_minute": 1 },
+        { "requests_per_minute": 100, "tokens_per_minute": 1 },
     ]);
     let engine = hosted(&limiting(stock("round_robin"), 1, limits));
     let list = pool(2);
@@ -222,19 +198,19 @@ fn a_request_that_states_no_size_of_its_body_is_charged_no_token() {
             body_tokens,
             ..asked(Some("a"), 0, WorkerLists::Single(members.lent()))
         };
-        drop(engine.place(&request).expect("a placement"));
+        engine.place(&request).map(drop)
     };
-    place(0);
-    place(0);
+    assert_eq!(place(0), Ok(()));
+    assert_eq!(place(0), Ok(()));
     assert_eq!(
         limits_of(engine),
-        [([2, 0, 0, 0, 0], 1)],
+        [([2, 0, 0], 1)],
         "a prompt of four ids and no size stated: two requests, no token"
     );
-    place(2);
+    assert!(place(2).is_err());
     assert_eq!(
         limits_of(engine),
-        [([2, 0, 1, 0, 0], 1)],
+        [([2, 1, 0], 1)],
         "two stated tokens of the one the tenant has"
     );
 }
@@ -245,17 +221,14 @@ fn a_request_that_states_no_size_of_its_body_is_charged_no_token() {
 /// charges it in each limit: no limit asks a size of its own, and none
 /// reads the prompt.
 ///
-/// Here a body of five tokens beside a prompt of four ids stands under
-/// twelve tokens a minute for the admission and six for its tenant. The
-/// admission's budget takes two such bodies and no third, and the
-/// tenant's takes one: each holds the stated size once a request it
-/// passed. A request that states no size passes both limits, which have
-/// no room for its prompt's four ids: it is charged no token.
+/// A body of five tokens fits both budgets once. A second body that one
+/// limit refuses spends nothing in the other. A body with no stated size
+/// takes no tokens in either limit.
 #[test]
 fn two_limits_of_tokens_charge_the_one_size_a_request_states() {
     let limits = json!([
-        { "by": "admission", "tokens_per_minute": 12 },
-        { "by": "tenant", "tokens_per_minute": 6 },
+        { "tokens_per_minute": 12 },
+        { "tokens_per_minute": 6 },
     ]);
     let engine = hosted(&limiting(stock("round_robin"), 1, limits));
     let list = pool(2);
@@ -263,34 +236,18 @@ fn two_limits_of_tokens_charge_the_one_size_a_request_states() {
     let place = |body_tokens: u32| {
         let request = PlaceRequest {
             body_tokens,
-            ..asked(Some("a"), 0, WorkerLists::Single(members.lent()))
+            ..asked(None, 0, WorkerLists::Single(members.lent()))
         };
-        drop(engine.place(&request).expect("a placement"));
+        engine.place(&request).map(drop)
     };
-    place(5);
-    assert_eq!(
-        limits_of(engine),
-        [([1, 0, 0, 0, 0], 1), ([1, 0, 0, 0, 0], 1)],
-        "five of the admission's twelve, and five of the tenant's six"
-    );
-    place(5);
-    assert_eq!(
-        limits_of(engine),
-        [([2, 0, 0, 0, 0], 1), ([1, 0, 1, 0, 0], 1)],
-        "ten of twelve, and the tenant's six hold one body"
-    );
-    place(5);
-    assert_eq!(
-        limits_of(engine),
-        [([2, 0, 1, 0, 0], 1), ([1, 0, 2, 0, 0], 1)],
-        "the admission's twelve hold two bodies of five, and no third"
-    );
-    place(0);
-    assert_eq!(
-        limits_of(engine),
-        [([3, 0, 1, 0, 0], 1), ([2, 0, 2, 0, 0], 1)],
-        "no size stated: a request in each limit, and no token of its prompt"
-    );
+    assert_eq!(place(5), Ok(()));
+    assert_eq!(limits_of(engine), [([1, 0, 0], 0), ([1, 0, 0], 0)]);
+    assert!(place(5).is_err());
+    assert_eq!(limits_of(engine), [([1, 0, 0], 0), ([1, 1, 0], 0)]);
+    assert!(place(8).is_err());
+    assert_eq!(limits_of(engine), [([1, 1, 0], 0), ([1, 2, 0], 0)]);
+    assert_eq!(place(0), Ok(()));
+    assert_eq!(limits_of(engine), [([2, 1, 0], 0), ([2, 2, 0], 0)]);
 }
 
 /// A document that validates with a limit of tokens says so
@@ -298,8 +255,8 @@ fn two_limits_of_tokens_charge_the_one_size_a_request_states() {
 /// each request's body. A limit of requests alone asks no size.
 #[test]
 fn a_validated_document_says_whether_it_limits_tokens() {
-    let of_tokens = json!([{ "by": "admission", "tokens_per_minute": 9000 }]);
-    let of_requests = json!([{ "by": "admission", "requests_per_minute": 5 }]);
+    let of_tokens = json!([{ "tokens_per_minute": 9000 }]);
+    let of_requests = json!([{ "requests_per_minute": 5 }]);
     let limits = |limits: Value| applied(&limiting(stock("round_robin"), 1, limits));
     assert!(limits(of_tokens).limits_tokens());
     assert!(!limits(of_requests).limits_tokens());
@@ -313,7 +270,7 @@ fn a_validated_document_says_whether_it_limits_tokens() {
 #[test]
 fn a_single_request_is_charged_under_each_stock_profile() {
     for name in ["round_robin", "random", "power_of_two", "least_load"] {
-        let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+        let limits = json!([{ "requests_per_minute": 600 }]);
         let engine = hosted(&limiting(stock(name), 1, limits));
         let list = pool(3);
         let members = PublishedList::new(Arc::clone(&list));
@@ -321,7 +278,7 @@ fn a_single_request_is_charged_under_each_stock_profile() {
             let request = asked(Some("a"), 0, WorkerLists::Single(members.lent()));
             drop(engine.place(&request).expect("a placement"));
         }
-        assert_eq!(limits_of(engine), [([5, 0, 0, 0, 0], 1)], "{name}");
+        assert_eq!(limits_of(engine), [([5, 0, 0], 1)], "{name}");
     }
 }
 
@@ -330,7 +287,7 @@ fn a_single_request_is_charged_under_each_stock_profile() {
 /// its request is charged once.
 #[test]
 fn a_call_that_decides_again_charges_its_request_once() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let limits = json!([{ "requests_per_minute": 600 }]);
     let mut document = stock("round_robin");
     let profile = document.profiles.get_mut("round_robin");
     let filters = &mut profile.expect("the preset's profile").filter;
@@ -345,7 +302,7 @@ fn a_call_that_decides_again_charges_its_request_once() {
     assert!(engine.place(&request).is_err(), "no worker can be sent to");
     assert_eq!(
         limits_of(engine),
-        [([1, 0, 0, 0, 0], 1)],
+        [([1, 0, 0], 1)],
         "three decisions, one charge"
     );
 }
@@ -355,8 +312,8 @@ fn a_call_that_decides_again_charges_its_request_once() {
 #[test]
 fn a_pair_is_charged_once_ahead_of_its_two_sides() {
     let limits = json!([
-        { "by": "admission", "requests_per_minute": 2 },
-        { "by": "tenant", "tokens_per_minute": 600 },
+        { "requests_per_minute": 3 },
+        { "tokens_per_minute": 600 },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&limiting(presets, 1, limits));
@@ -384,14 +341,14 @@ fn a_pair_is_charged_once_ahead_of_its_two_sides() {
     place();
     assert_eq!(
         limits_of(engine),
-        [([2, 0, 0, 0, 0], 1), ([2, 0, 0, 0, 0], 1)],
+        [([2, 0, 0], 1), ([2, 0, 0], 1)],
         "one charge a pair: one request, and its body's four tokens"
     );
     place();
     assert_eq!(
         limits_of(engine),
-        [([2, 0, 1, 0, 0], 1), ([3, 0, 0, 0, 0], 1)],
-        "the admission's two are spent, and the pair is placed all the same"
+        [([3, 0, 0], 1), ([3, 0, 0], 1)],
+        "the third pair takes the last request"
     );
 }
 
@@ -418,7 +375,7 @@ impl PairAdmission for Room {
 /// so is a new request's.
 #[test]
 fn a_pair_that_waits_for_a_prefills_room_is_charged_once() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let limits = json!([{ "requests_per_minute": 600 }]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&limiting(presets, 1, limits));
     let prefills = side("prefill", WorkerType::Prefill, 1);
@@ -452,7 +409,7 @@ fn a_pair_that_waits_for_a_prefills_room_is_charged_once() {
     );
     assert_eq!(
         limits_of(engine),
-        [([1, 0, 0, 0, 0], 1)],
+        [([1, 0, 0], 1)],
         "charged at its first ask"
     );
     let waits = ask(true);
@@ -464,13 +421,13 @@ fn a_pair_that_waits_for_a_prefills_room_is_charged_once() {
     ask(true).expect("the prefill has room");
     assert_eq!(
         limits_of(engine),
-        [([1, 0, 0, 0, 0], 1)],
+        [([1, 0, 0], 1)],
         "the same request, asked again at one attempt: one charge"
     );
     ask(false).expect("the prefill has room");
     assert_eq!(
         limits_of(engine),
-        [([2, 0, 0, 0, 0], 1)],
+        [([2, 0, 0], 1)],
         "an ask that does not say so is a new request's"
     );
 }
@@ -482,7 +439,7 @@ fn a_pair_that_waits_for_a_prefills_room_is_charged_once() {
 fn a_single_request_asked_again_is_neither_charged_nor_judged_again() {
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
     let mut document = admitting(stock("round_robin"), 1, load_limits);
-    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let limits = json!([{ "requests_per_minute": 600 }]);
     for admission in document.admissions.values_mut() {
         admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
@@ -499,7 +456,7 @@ fn a_single_request_asked_again_is_neither_charged_nor_judged_again() {
     };
     place(false);
     place(true);
-    assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "one charge");
+    assert_eq!(limits_of(engine), [([1, 0, 0], 1)], "one charge");
     assert_eq!(counted(engine, Some(-100)), (1, 0), "and one judgement");
 }
 
@@ -511,7 +468,7 @@ fn a_single_request_asked_again_is_neither_charged_nor_judged_again() {
 fn a_rate_limit_counts_a_request_of_every_band_and_the_load_limits_judge_their_own() {
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
     let mut document = admitting(stock("round_robin"), 1, load_limits);
-    let limits = json!([{ "by": "admission", "requests_per_minute": 2 }]);
+    let limits = json!([{ "requests_per_minute": 3 }]);
     for admission in document.admissions.values_mut() {
         admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
@@ -526,7 +483,7 @@ fn a_rate_limit_counts_a_request_of_every_band_and_the_load_limits_judge_their_o
         drop(engine.place(&request).expect("a placement"));
     };
     place(0);
-    assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)]);
+    assert_eq!(limits_of(engine), [([1, 0, 0], 1)]);
     assert_eq!(
         counted(engine, Some(0)),
         (0, 0),
@@ -536,65 +493,66 @@ fn a_rate_limit_counts_a_request_of_every_band_and_the_load_limits_judge_their_o
     place(-100);
     assert_eq!(
         limits_of(engine),
-        [([2, 0, 1, 0, 0], 1)],
-        "the third finds no room in the budget"
+        [([3, 0, 0], 1)],
+        "the rate limit charged all three requests"
     );
     assert_eq!(
         counted(engine, Some(-100)),
         (2, 0),
-        "and the load limit judges it as it judges any request of its band"
+        "the load limit judged the two requests of its band"
     );
 }
 
-/// A limit goes on under a later document by its admission's name and its
-/// place in the list, where that place keeps its key: what was spent is
-/// spent, the counts go on, and the later document's amount applies at
-/// once. A place whose key changed starts full, at zero. A document that
-/// names no admission charges nothing.
+/// A limit at the same place keeps its counts and uses the new amount.
+/// One that gains an output budget keeps what was spent, and its counts
+/// start from zero. A document with no admission charges nothing.
 #[test]
-fn a_limit_goes_on_under_a_later_document_where_its_place_keeps_its_key() {
-    let by_admission = |amount: u32| json!([{ "by": "admission", "requests_per_minute": amount }]);
-    let engine = hosted(&limiting(stock("round_robin"), 1, by_admission(3)));
+fn a_limit_goes_on_under_a_later_document_at_the_same_place() {
+    let requests = |amount: u32| json!([{ "requests_per_minute": amount }]);
+    let engine = hosted(&limiting(stock("round_robin"), 1, requests(3)));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let place = || {
-        let request = asked(Some("a"), 0, WorkerLists::Single(members.lent()));
-        drop(engine.place(&request).expect("a placement"));
+        let request = asked(None, 0, WorkerLists::Single(members.lent()));
+        engine.place(&request).map(drop)
     };
-    (0..4).for_each(|_| place());
-    assert_eq!(limits_of(engine), [([3, 0, 1, 0, 0], 1)]);
+    for _ in 0..3 {
+        assert_eq!(place(), Ok(()));
+    }
+    assert!(place().is_err());
+    assert_eq!(limits_of(engine), [([3, 1, 0], 0)]);
 
-    let wider = applied(&limiting(stock("random"), 2, by_admission(5)));
+    let wider = applied(&limiting(stock("random"), 2, requests(5)));
     engine
         .apply(wider)
         .expect("a number above the standing one");
+    assert_eq!(limits_of(engine), [([3, 1, 0], 0)], "the counts go on");
+    assert_eq!(place(), Ok(()));
+    assert_eq!(place(), Ok(()));
+    assert!(place().is_err());
     assert_eq!(
         limits_of(engine),
-        [([3, 0, 1, 0, 0], 1)],
-        "the counts go on"
-    );
-    (0..3).for_each(|_| place());
-    assert_eq!(
-        limits_of(engine),
-        [([5, 0, 2, 0, 0], 1)],
+        [([5, 2, 0], 0)],
         "three of the five were spent"
     );
 
-    let by_tenant = json!([{ "by": "tenant", "requests_per_minute": 5 }]);
-    let keyed = applied(&limiting(stock("round_robin"), 3, by_tenant));
-    engine
-        .apply(keyed)
-        .expect("a number above the standing one");
-    assert_eq!(limits_of(engine), [([0; 5], 0)], "another key starts anew");
-    place();
-    assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)]);
+    let output = json!([{ "requests_per_minute": 5, "output_tokens_per_minute": 10 }]);
+    let next = applied(&limiting(stock("round_robin"), 3, output));
+    engine.apply(next).expect("a number above the standing one");
+    assert_eq!(
+        limits_of(engine),
+        [([0; 3], 0)],
+        "the counts start from zero beside the output budget"
+    );
+    assert!(place().is_err(), "the five stay spent");
+    assert_eq!(limits_of(engine), [([0, 1, 0], 0)]);
 
     let mut none = stock("round_robin");
     none.generation = 4;
     engine
         .apply(applied(&none))
         .expect("a number above the standing one");
-    place();
+    assert_eq!(place(), Ok(()));
     let document = engine.in_force();
     assert!(document.spec.engine().admitted().is_none());
 }
@@ -604,46 +562,170 @@ fn a_limit_goes_on_under_a_later_document_where_its_place_keeps_its_key() {
 /// was spent under, where the push settles it. Here three requests are
 /// spent of an amount that fills ten again in a microsecond, and a
 /// document of one request a minute is pushed two milliseconds behind
-/// them. The counter is full again under the pushed document, by
-/// admission and by tenant, and a limit by tenant holds no counter for
-/// the tenant until its next request. Paid by the pushed amount, the two
-/// milliseconds give nothing back, and the tenant's next request counts as
-/// one the limit would refuse.
+/// them. Both the shared counter and a named tenant's counter fill
+/// before the new amount takes effect. So they do where the pushed
+/// document gives the limit a budget of output tokens: the limit copies
+/// its counters as the push settled them, and its counts start from zero.
 #[test]
 fn a_pushed_amount_pays_no_time_its_counter_idled_ahead_of_the_push() {
-    for by in ["admission", "tenant"] {
-        let limits = |amount: u32| json!([{ "by": by, "requests_per_minute": amount }]);
-        let engine = hosted(&limiting(stock("round_robin"), 1, limits(600_000_000)));
+    let plain = json!({ "requests_per_minute": 1 });
+    let with_output = json!({ "requests_per_minute": 1, "output_tokens_per_minute": 10 });
+    // The requests that the limit counted ahead of the push go on in its
+    // count where its counters stay as they are.
+    let cases = [
+        (None, &plain, 3),
+        (Some("a"), &plain, 3),
+        (None, &with_output, 0),
+        (Some("a"), &with_output, 0),
+    ];
+    for (tenant, pushed, counted) in cases {
+        let wide = json!([{ "requests_per_minute": 600_000_000 }]);
+        let engine = hosted(&limiting(stock("round_robin"), 1, wide));
         let list = pool(2);
         let members = PublishedList::new(Arc::clone(&list));
         let place = || {
-            let request = asked(Some("a"), 0, WorkerLists::Single(members.lent()));
-            drop(engine.place(&request).expect("a placement"));
+            let request = asked(tenant, 0, WorkerLists::Single(members.lent()));
+            engine.place(&request).map(drop)
         };
-        (0..3).for_each(|_| place());
-        assert_eq!(limits_of(engine), [([3, 0, 0, 0, 0], 1)], "{by}");
+        for _ in 0..3 {
+            assert_eq!(place(), Ok(()));
+        }
+        // The shared counter is none of the table's.
+        let held = usize::from(tenant.is_some());
+        assert_eq!(limits_of(engine), [([3, 0, 0], held)], "{tenant:?}");
         thread::sleep(Duration::from_millis(2));
-        let narrower = applied(&limiting(stock("round_robin"), 2, limits(1)));
+        let narrower = applied(&limiting(stock("round_robin"), 2, json!([pushed])));
         engine
             .apply(narrower)
             .expect("a number above the standing one");
-        let held = usize::from(by == "admission");
         assert_eq!(
             limits_of(engine),
-            [([3, 0, 0, 0, 0], held)],
-            "{by}: the counts go on, and a counter by tenant that filled again is dropped"
+            [([counted, 0, 0], 0)],
+            "{tenant:?} under {pushed}: the counter is full"
         );
-        place();
+        assert_eq!(place(), Ok(()));
         assert_eq!(
             limits_of(engine),
-            [([4, 0, 0, 0, 0], 1)],
-            "{by}: the standing amount paid the two milliseconds"
+            [([counted + 1, 0, 0], held)],
+            "{tenant:?} under {pushed}: the standing amount paid the two milliseconds"
         );
-        place();
+        assert!(place().is_err());
         assert_eq!(
             limits_of(engine),
-            [([4, 0, 1, 0, 0], 1)],
-            "{by}: one request a minute behind the push"
+            [([counted + 1, 1, 0], held)],
+            "{tenant:?} under {pushed}: one request a minute behind the push"
+        );
+    }
+}
+
+/// How long [`SpendsAtTheList`] waits at the word of the workers that
+/// stand, behind its step.
+const LIST_WORD: Duration = Duration::from_millis(20);
+
+thread_local! {
+    /// What [`SpendsAtTheList`] runs at the word of the workers that
+    /// stand, ahead of its wait: a case's step, on the thread that applies.
+    static AT_THE_LIST: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// A picker of a host's own build, the stock random pick. At the word of
+/// the workers that stand it runs the case's step ([`AT_THE_LIST`]) and
+/// then waits [`LIST_WORD`].
+#[derive(Debug)]
+struct SpendsAtTheList;
+
+impl Lifecycle for SpendsAtTheList {
+    fn on_membership(&self, change: &Membership<'_>) {
+        if matches!(change, Membership::Snapshot(_)) {
+            AT_THE_LIST.with(|step| {
+                if let Some(step) = &*step.borrow() {
+                    step();
+                }
+            });
+            thread::sleep(LIST_WORD);
+        }
+    }
+}
+
+impl Picker for SpendsAtTheList {
+    fn name(&self) -> &'static str {
+        "spends-at-the-list"
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        Random.pick(facts, candidates, kept, scores, band, out);
+    }
+}
+
+/// A push settles its limits behind the last word it tells a stage: the
+/// time a stage takes over a word is paid by the standing amounts. Here
+/// the pushed document, of one request a minute, builds a picker that
+/// spends three requests under the standing document at the word of the
+/// workers that stand, and then waits twenty milliseconds. The standing
+/// amount fills three again in ten. The first request under the pushed
+/// document finds its counter full.
+#[test]
+fn a_push_settles_its_limits_behind_its_last_word_to_a_stage() {
+    for tenant in [None, Some("a")] {
+        let standing = json!([{ "requests_per_minute": 18_000 }]);
+        let engine = hosted(&limiting(stock("round_robin"), 1, standing));
+        engine.set_registry(handed(&registry(2)));
+        let members: &'static PublishedList = Box::leak(Box::new(PublishedList::new(pool(2))));
+        let place = move || {
+            let request = asked(tenant, 0, WorkerLists::Single(members.lent()));
+            engine.place(&request).map(drop)
+        };
+
+        let mut catalog = StageRegistry::builtin()
+            .stating_tenants()
+            .stating_priorities();
+        let make = || -> Box<dyn Picker> { Box::new(SpendsAtTheList) };
+        catalog
+            .picker("spends-at-the-list", make)
+            .expect("a free name");
+        let pushed = json!([{ "requests_per_minute": 1 }]);
+        let mut narrower = limiting(stock("round_robin"), 2, pushed);
+        for profile in narrower.profiles.values_mut() {
+            profile.pick = "spends-at-the-list".into();
+        }
+        let narrower = AppliedSpec::validate_in(&narrower, &catalog, &[]);
+        let narrower = narrower.expect("the stages hold the picker");
+
+        // The stage's word holds a panic of its step, so the step counts
+        // what it spent and the case reads the count behind the push.
+        let spent = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&spent);
+        let spend = move || {
+            for _ in 0..3 {
+                counted.set(counted.get() + u32::from(place().is_ok()));
+            }
+        };
+        AT_THE_LIST.with(|step| *step.borrow_mut() = Some(Box::new(spend)));
+        engine
+            .apply(narrower)
+            .expect("a number above the standing one");
+        AT_THE_LIST.with(|step| *step.borrow_mut() = None);
+        assert_eq!(
+            spent.get(),
+            3,
+            "{tenant:?}: three were spent under the standing document"
+        );
+        assert_eq!(
+            place(),
+            Ok(()),
+            "{tenant:?}: the standing amount paid the stage's word"
+        );
+        assert!(
+            place().is_err(),
+            "{tenant:?}: one request a minute behind the push"
         );
     }
 }
@@ -655,7 +737,7 @@ fn a_pushed_amount_pays_no_time_its_counter_idled_ahead_of_the_push() {
 #[test]
 fn a_document_says_whether_an_admission_that_is_on_states_a_limit() {
     let charges = |document: &PolicySpec| hosted(document).in_force().charges;
-    let limits = json!([{ "by": "admission", "requests_per_minute": 3 }]);
+    let limits = json!([{ "requests_per_minute": 3 }]);
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let limited = limiting(stock("round_robin"), 1, limits.clone());
     assert!(charges(&limited), "limits alone");
@@ -682,11 +764,11 @@ fn a_document_says_whether_an_admission_that_is_on_states_a_limit() {
 /// first. An admission that states a load limit
 /// beside its rate limits judges a request, and no pick decides its place.
 /// A document of rate limits alone reads no band, and leases no send for a
-/// load limit. It reads each request's tenant where a limit counts by it.
+/// load limit. It reads each request's tenant for the rate limit.
 #[test]
 fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
-    let by = |key: &str| json!([{ "by": key, "requests_per_minute": 3 }]);
-    let engine = hosted(&limiting(stock("round_robin"), 1, by("admission")));
+    let limits = json!([{ "requests_per_minute": 3 }]);
+    let engine = hosted(&limiting(stock("round_robin"), 1, limits.clone()));
     let document = engine.in_force();
     let asked = document.spec.engine();
     let Place::NotAlone { in_the_way, .. } = asked.place_for(MODEL, Phase::Single) else {
@@ -699,17 +781,13 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     assert!(document.first_ask.picks_charged);
     assert_eq!(document.single_first, SingleFirst::Place);
     assert_eq!(asked.seat_flags() & ADMISSIONS, 0, "no load limit");
-    assert_eq!(asked.asks_of_callers(), (false, false));
-    let engine = hosted(&limiting(stock("round_robin"), 1, by("tenant")));
-    let document = engine.in_force();
-    assert_eq!(document.spec.engine().asks_of_callers(), (true, false));
+    assert_eq!(asked.asks_of_callers(), (true, false));
     // A load limit beside the rate limit: the admission judges, and no pick
     // decides.
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
     let mut both = admitting(stock("round_robin"), 1, load_limits);
     for admission in both.admissions.values_mut() {
-        admission.rate_limits =
-            serde_json::from_value(by("admission")).expect("well-formed limits");
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
     let engine = hosted(&both);
     let document = engine.in_force();
@@ -720,7 +798,7 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
     assert_eq!(document.single_first, SingleFirst::Decision);
     // A place of another kind beside the charged one: the call asks a
     // decision first, and the list's word names the charged place.
-    let engine = hosted(&mixed(by("admission")));
+    let engine = hosted(&mixed(limits.clone()));
     let document = engine.in_force();
     let asked = document.spec.engine();
     let word = |model| asked.alone_for(model, Phase::Single).map(|word| word.1);
@@ -740,10 +818,10 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
             document.first_ask.notes_charged,
         )
     };
-    assert_eq!(words(&heard(by("admission"))), (false, true));
-    let bucket = limiting(stock("bucket"), 1, by("admission"));
+    assert_eq!(words(&heard(limits.clone())), (false, true));
+    let bucket = limiting(stock("bucket"), 1, limits.clone());
     assert_eq!(words(&bucket), (false, true));
-    let mut sampled = heard(by("admission"));
+    let mut sampled = heard(limits);
     sampled.explain.sample = 1;
     assert_eq!(words(&sampled), (false, false));
 }
@@ -775,8 +853,8 @@ fn a_place_under_a_limit_alone_is_not_one_pick_and_asks_no_band() {
 #[test]
 fn a_plain_request_under_a_limit_alone_is_picked_and_charged() {
     let limits = json!([
-        { "by": "admission", "requests_per_minute": 600 },
-        { "by": "tenant", "requests_per_minute": 600 },
+        { "requests_per_minute": 600 },
+        { "requests_per_minute": 600 },
     ]);
     let alone = limiting(stock("round_robin"), 1, limits.clone());
     picked_and_charged(&alone, SingleFirst::Place);
@@ -803,7 +881,7 @@ fn picked_and_charged(document: &PolicySpec, first: SingleFirst) {
         let turns = BTreeSet::from_iter(turns.iter().copied());
         assert_eq!(turns, BTreeSet::from([0, 1, 2]), "{took:?}");
     }
-    let six = [([6, 0, 0, 0, 0], 1), ([6, 0, 0, 0, 0], 1)];
+    let six = [([6, 0, 0], 1), ([6, 0, 0], 1)];
     assert_eq!(limits_of(engine), six, "one charge a pick in each limit");
     let judged = || {
         let own = engine.loaded().members_of(members.lent());
@@ -827,7 +905,7 @@ fn picked_and_charged(document: &PolicySpec, first: SingleFirst) {
         ..asked(None, 0, lists)
     };
     turn(&hashed);
-    let seven = [([7, 0, 0, 0, 0], 1), ([7, 0, 0, 0, 0], 2)];
+    let seven = [([7, 0, 0], 2), ([7, 0, 0], 2)];
     assert_eq!(limits_of(engine), seven);
 }
 
@@ -838,7 +916,7 @@ fn picked_and_charged(document: &PolicySpec, first: SingleFirst) {
 /// a lease.
 #[test]
 fn a_request_whose_pick_keeps_nobody_is_charged_once() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let limits = json!([{ "requests_per_minute": 600 }]);
     charged_once(&limiting(stock("round_robin"), 1, limits.clone()), None);
     charged_once(&mixed(limits.clone()), Some("whole"));
     charged_once(&heard(limits), Some("whole"));
@@ -850,7 +928,7 @@ fn a_request_whose_pick_keeps_nobody_is_charged_once() {
 /// words, and no whole decision ran over the list.
 #[test]
 fn a_charged_pick_is_noted_where_its_own_stage_takes_a_lease() {
-    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    let limits = json!([{ "requests_per_minute": 600 }]);
     let engine = hosted(&limiting(stock("bucket"), 1, limits));
     assert_eq!(engine.in_force().single_first, SingleFirst::Decision);
     let list = pool(3);
@@ -861,7 +939,7 @@ fn a_charged_pick_is_noted_where_its_own_stage_takes_a_lease() {
         let placed = placed.expect("a placement");
         assert!(placed.owes_events(), "the pick's lease is the placement's");
     }
-    assert_eq!(limits_of(engine), [([3, 0, 0, 0, 0], 1)], "one charge");
+    assert_eq!(limits_of(engine), [([3, 0, 0], 1)], "one charge");
     let own = engine.loaded().members_of(members.lent());
     assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
 }
@@ -911,7 +989,7 @@ fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_
     assert_eq!(ids(), before, "neither takes an id");
     let own = engine.loaded().members_of(members.lent());
     assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
-    let twice = [("capped".to_owned(), 0, [2, 0, 0, 0, 0], 1)];
+    let twice = [("capped".to_owned(), 0, [2, 0, 0], 0)];
     assert_eq!(capped_of(engine), twice, "one charge a pick");
     // A request of the load-limited binding is judged: its list staffs the load
     // limits.
@@ -923,7 +1001,7 @@ fn a_charged_pick_beside_a_load_limit_over_sends_holds_no_lease_and_its_send_is_
     // From there a pick over the list owes its send, and holds no lease.
     let mut later = [plain(true), plain(true)];
     assert_eq!(ids(), leased, "neither takes an id");
-    let four = [("capped".to_owned(), 0, [4, 0, 0, 0, 0], 1)];
+    let four = [("capped".to_owned(), 0, [4, 0, 0], 0)];
     assert_eq!(capped_of(engine), four, "one charge a pick");
     let mut sent = 0.0;
     for placement in &mut later {
@@ -953,7 +1031,7 @@ fn capped_beside_a_load_limit() -> PolicySpec {
     let load_limited = admitting(stock("round_robin"), 1, load_limits);
     let mut document = super::beside_a_plain_model(load_limited);
     let capped = json!({
-        "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }],
+        "rate_limits": [{ "requests_per_minute": 600 }],
     });
     let capped: Admission = serde_json::from_value(capped).expect("a well-formed admission");
     document.admissions.insert("capped".to_owned(), capped);
@@ -963,8 +1041,8 @@ fn capped_beside_a_load_limit() -> PolicySpec {
 
 /// What each limit counted under the document `engine` runs: its
 /// admission, its place in that admission's list, its counts by the
-/// series' five results, and the counters it holds.
-fn capped_of(engine: &InProcess) -> Vec<(String, usize, [u64; 5], usize)> {
+/// series' three results, and the counters it holds.
+fn capped_of(engine: &InProcess) -> Vec<(String, usize, [u64; 3], usize)> {
     let standing = engine.in_force();
     let admitted = standing.spec.engine().admitted();
     let mut charged = Vec::new();
@@ -1007,7 +1085,7 @@ fn a_charged_request_is_made_where_the_call_asks_first_for_a_place_that_owes_its
     let picked = engine.place(&request).expect("a placement");
     assert!(!picked.owes_events(), "no pool names a worker of its list");
     assert_eq!(ids(), before, "the pick takes no id");
-    let none = [("capped".to_owned(), 0, [0; 5], 1)];
+    let none = [("capped".to_owned(), 0, [0; 3], 0)];
     assert_eq!(capped_of(engine), none, "no charge");
     // The first request finds the list's word, and the second reads it.
     let capped = PublishedList::new(Arc::clone(&list));
@@ -1015,7 +1093,7 @@ fn a_charged_request_is_made_where_the_call_asks_first_for_a_place_that_owes_its
         let request = PlaceRequest::of("plain", WorkerLists::Single(capped.lent()));
         let placed = engine.place(&request).expect("a placement");
         assert!(placed.owes_events(), "its lease's words are owed");
-        let once = [("capped".to_owned(), 0, [requests, 0, 0, 0, 0], 1)];
+        let once = [("capped".to_owned(), 0, [requests, 0, 0], 0)];
         assert_eq!(capped_of(engine), once, "one charge a request");
     }
     assert!(ids() > before, "each decision is leased");
@@ -1032,14 +1110,14 @@ fn charged_once(document: &PolicySpec, other: Option<&str>) {
     if let Some(model) = other {
         let request = PlaceRequest::of(model, WorkerLists::Single(members.lent()));
         drop(engine.place(&request).expect("a placement"));
-        assert_eq!(limits_of(engine), [([0; 5], 1)], "no charge");
+        assert_eq!(limits_of(engine), [([0; 3], 0)], "no charge");
     }
     for worker in list.iter() {
         worker.set_status(WorkerStatus::NotReady);
     }
     let request = asked(Some("a"), 0, WorkerLists::Single(members.lent()));
     assert!(engine.place(&request).is_err(), "no worker can be sent to");
-    assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "one charge");
+    assert_eq!(limits_of(engine), [([1, 0, 0], 1)], "one charge");
 }
 
 /// The charge is the binding's: under a spec of two bindings that one
@@ -1051,7 +1129,7 @@ fn a_pick_charges_the_binding_that_names_the_limit_alone() {
         "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
         "admissions":{"batch":{
-          "rate_limits":[{"by":"admission","requests_per_minute":600}]}},
+          "rate_limits":[{"requests_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"free"},"profile":"turns"},
           {"match":{"model":"*"},"profile":"turns","admission":"batch"}]}"#;
@@ -1065,7 +1143,7 @@ fn a_pick_charges_the_binding_that_names_the_limit_alone() {
         let request = PlaceRequest::of(model, lists);
         drop(engine.place(&request).expect("a placement"));
     }
-    assert_eq!(limits_of(engine), [([2, 0, 0, 0, 0], 1)]);
+    assert_eq!(limits_of(engine), [([2, 0, 0], 0)]);
 }
 
 /// A limit beside a place that a fact of the request finds: under a spec
@@ -1082,7 +1160,7 @@ fn a_limit_beside_a_matched_place_is_charged_by_its_decision() {
         "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
         "admissions":{"batch":{
-          "rate_limits":[{"by":"admission","requests_per_minute":600}]}},
+          "rate_limits":[{"requests_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"*"},"profile":"turns"},
           {"match":{"model":"*"},"profile":"turns","admission":"batch"}]}"#;
@@ -1107,7 +1185,7 @@ fn a_limit_beside_a_matched_place_is_charged_by_its_decision() {
     for _ in 0..3 {
         drop(engine.place(&short).expect("a placement"));
     }
-    assert_eq!(limits_of(engine), [([3, 0, 0, 0, 0], 1)], "one charge each");
+    assert_eq!(limits_of(engine), [([3, 0, 0], 1)], "one charge each");
     let long = PlaceRequest {
         prompt: Prompt {
             tokens: Some(&LONG),
@@ -1118,14 +1196,14 @@ fn a_limit_beside_a_matched_place_is_charged_by_its_decision() {
     for _ in 0..2 {
         drop(engine.place(&long).expect("a placement"));
     }
-    assert_eq!(limits_of(engine), [([3, 0, 0, 0, 0], 1)], "none more");
+    assert_eq!(limits_of(engine), [([3, 0, 0], 1)], "none more");
 }
 
 /// The upkeep's pass drops the counters that have filled again: behind a
-/// minute with no request, a limit by tenant holds no counter.
+/// minute with no request, the limit holds no counter.
 #[test]
 fn the_engines_upkeep_drops_the_counters_that_have_filled_again() {
-    let limits = json!([{ "by": "tenant", "requests_per_minute": 60 }]);
+    let limits = json!([{ "requests_per_minute": 60 }]);
     let engine = hosted(&limiting(stock("round_robin"), 1, limits));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -1133,15 +1211,15 @@ fn the_engines_upkeep_drops_the_counters_that_have_filled_again() {
         let request = asked(Some(tenant), 0, WorkerLists::Single(members.lent()));
         drop(engine.place(&request).expect("a placement"));
     }
-    assert_eq!(limits_of(engine), [([3, 0, 0, 0, 0], 3)]);
+    assert_eq!(limits_of(engine), [([3, 0, 0], 3)]);
     engine.admitted_swept(Instant::now());
     assert_eq!(
         limits_of(engine),
-        [([3, 0, 0, 0, 0], 3)],
+        [([3, 0, 0], 3)],
         "a request fills again in a second"
     );
     engine.admitted_swept(Instant::now() + Duration::from_secs(61));
-    assert_eq!(limits_of(engine), [([3, 0, 0, 0, 0], 0)]);
+    assert_eq!(limits_of(engine), [([3, 0, 0], 0)]);
 }
 
 /// The page shows what each limit counted, under a limit's two families:
@@ -1150,42 +1228,45 @@ fn the_engines_upkeep_drops_the_counters_that_have_filled_again() {
 #[test]
 fn a_page_shows_what_each_limit_counted() {
     let limits = json!([
-        { "by": "admission", "requests_per_minute": 1 },
-        { "by": "tenant", "requests_per_minute": 600 },
+        { "requests_per_minute": 1 },
+        { "requests_per_minute": 600 },
     ]);
     let engine = hosted(&limiting(stock("round_robin"), 1, limits));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
-    for tenant in [Some("a"), Some("b"), None] {
+    for (tenant, passes) in [(Some("a"), true), (Some("a"), false), (None, true)] {
         let request = asked(tenant, 0, WorkerLists::Single(members.lent()));
-        drop(engine.place(&request).expect("a placement"));
+        assert_eq!(engine.place(&request).is_ok(), passes);
     }
     let mut page = String::new();
     engine.render_series(&mut page);
     let requests = "smg_policy_admission_rate_limit_requests_total";
     let counters = "smg_policy_admission_rate_limit_counters";
     for row in [
-        format!(r#"{requests}{{admission="batch",rate_limit="0",result="passed"}} 1"#),
+        format!(r#"{requests}{{admission="batch",rate_limit="0",result="passed"}} 2"#),
         format!(
-            r#"{requests}{{admission="batch",rate_limit="0",result="refused",amount="requests"}} 0"#
+            r#"{requests}{{admission="batch",rate_limit="0",result="refused",amount="requests"}} 1"#
         ),
-        format!(
-            r#"{requests}{{admission="batch",rate_limit="0",result="would-refuse",amount="requests"}} 2"#
-        ),
+        format!(r#"{requests}{{admission="batch",rate_limit="0",result="past-bound"}} 0"#),
         format!(r#"{requests}{{admission="batch",rate_limit="1",result="passed"}} 2"#),
-        format!(r#"{requests}{{admission="batch",rate_limit="1",result="no-tenant"}} 1"#),
+        format!(
+            r#"{requests}{{admission="batch",rate_limit="1",result="refused",amount="requests"}} 0"#
+        ),
         format!(r#"{requests}{{admission="batch",rate_limit="1",result="past-bound"}} 0"#),
+        // The tenant's counter: the shared budget is none of the table's.
         format!(r#"{counters}{{admission="batch",rate_limit="0"}} 1"#),
-        format!(r#"{counters}{{admission="batch",rate_limit="1"}} 2"#),
+        format!(r#"{counters}{{admission="batch",rate_limit="1"}} 1"#),
     ] {
         let times = page.lines().filter(|line| **line == row).count();
         assert_eq!(times, 1, "{row}: {page}");
     }
-    // The limit's two, then the count of hosts and the spec's two.
-    assert_eq!(page.matches("# TYPE ").count(), 5, "{page}");
-    // The count's head of two lines and its row, then the spec's two
-    // heads of two lines, its gauge's row and its two counts.
-    assert_eq!(page.lines().count(), 2 * 2 + 2 * 5 + 2 + 3 + 7, "{page}");
+    // Two limit families, the shed, the count of hosts and the two spec
+    // families.
+    assert_eq!(page.matches("# TYPE ").count(), 6, "{page}");
+    // The shed's head of two lines and its row, the count's head of two
+    // lines and its row, then the spec's two heads of two lines, its
+    // gauge's row and its two counts.
+    assert_eq!(page.lines().count(), 2 * 2 + 2 * 3 + 2 + 3 + 3 + 7, "{page}");
 }
 
 /// A ready worker at `place` of a case's list whose registration carries
@@ -1242,7 +1323,7 @@ fn labelled_picked(pick: &str, limits: &str) -> (&'static InProcess, Arc<[Arc<dy
 /// call charges the request, and then picks among the labelled workers.
 #[test]
 fn a_binding_that_lists_labels_is_charged_under_an_admission_of_limits_alone() {
-    let (engine, list) = labelled_under(r#"{"by":"admission","requests_per_minute":2}"#);
+    let (engine, list) = labelled_under(r#"{"requests_per_minute":3}"#);
     let members = PublishedList::new(Arc::clone(&list));
     for _ in 0..3 {
         let request = asked(None, 0, WorkerLists::Single(members.lent()));
@@ -1252,7 +1333,7 @@ fn a_binding_that_lists_labels_is_charged_under_an_admission_of_limits_alone() {
     }
     assert_eq!(
         limits_of(engine),
-        [([2, 0, 1, 0, 0], 1)],
+        [([3, 0, 0], 0)],
         "each request is charged once"
     );
     // The labels stand beside the charge, and no pick decides every worker.
@@ -1267,12 +1348,12 @@ fn a_binding_that_lists_labels_is_charged_under_an_admission_of_limits_alone() {
     assert!(word.is_some(), "charged ahead of its pick");
 }
 
-/// A limit in `enforce` refuses a request of a labelled place ahead of its
+/// A limit refuses a request of a labelled place ahead of its
 /// pick, by the limit's shed. A request whose pick keeps nobody is made:
 /// its whole decision names its shed and charges nothing more.
 #[test]
 fn a_labelled_request_is_refused_ahead_of_its_pick_and_charged_once() {
-    let limit = r#"{"by":"admission","requests_per_minute":1,"mode":"enforce"}"#;
+    let limit = r#"{"requests_per_minute":1}"#;
     let (engine, list) = labelled_under(limit);
     let members = PublishedList::new(Arc::clone(&list));
     let lists = WorkerLists::Single(members.lent());
@@ -1282,16 +1363,16 @@ fn a_labelled_request_is_refused_ahead_of_its_pick_and_charged_once() {
         matches!(refused, Some(Unplaced::Shed { .. })),
         "{refused:?}"
     );
-    assert_eq!(limits_of(engine), [([1, 1, 0, 0, 0], 1)]);
+    assert_eq!(limits_of(engine), [([1, 1, 0], 0)]);
     let own = engine.loaded().members_of(members.lent());
     assert!(own.load_limits[0].get().is_none(), "no whole decision ran");
 
-    let (engine, list) = labelled_under(r#"{"by":"admission","requests_per_minute":9}"#);
+    let (engine, list) = labelled_under(r#"{"requests_per_minute":9}"#);
     let members = PublishedList::new(Arc::clone(&list));
     list[1].set_status(WorkerStatus::NotReady);
     let request = asked(None, 0, WorkerLists::Single(members.lent()));
     assert!(engine.place(&request).is_err(), "no worker can be sent to");
-    assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "one charge");
+    assert_eq!(limits_of(engine), [([1, 0, 0], 0)], "one charge");
 }
 
 /// Each of the crate's own pickers that pick among a part of a list
@@ -1302,7 +1383,7 @@ fn a_labelled_request_is_refused_ahead_of_its_pick_and_charged_once() {
 fn a_labelled_place_is_charged_ahead_of_its_pick_under_each_own_picker() {
     for pick in ["round-robin", "random", "passthrough"] {
         let picked = format!(r#""pick":"{pick}""#);
-        let limit = r#"{"by":"admission","requests_per_minute":2}"#;
+        let limit = r#"{"requests_per_minute":3}"#;
         let (engine, list) = labelled_picked(&picked, limit);
         let members = PublishedList::new(Arc::clone(&list));
         for _ in 0..3 {
@@ -1311,7 +1392,7 @@ fn a_labelled_place_is_charged_ahead_of_its_pick_under_each_own_picker() {
             let carries = Arc::ptr_eq(&placement.worker, &list[1]);
             assert!(carries, "{pick}: the worker that carries the label");
         }
-        assert_eq!(limits_of(engine), [([2, 0, 1, 0, 0], 1)], "{pick}");
+        assert_eq!(limits_of(engine), [([3, 0, 0], 0)], "{pick}");
         let document = engine.in_force();
         assert!(document.picks_labelled && document.first_ask.charges_labelled);
         let own = engine.loaded().members_of(members.lent());
@@ -1321,13 +1402,13 @@ fn a_labelled_place_is_charged_ahead_of_its_pick_under_each_own_picker() {
         let word = own.labelled_charged(&document.spec, MODEL);
         assert!(word.is_some(), "{pick}: charged ahead of its pick");
 
-        let limit = r#"{"by":"admission","requests_per_minute":9}"#;
+        let limit = r#"{"requests_per_minute":9}"#;
         let (engine, list) = labelled_picked(&picked, limit);
         let members = PublishedList::new(Arc::clone(&list));
         list[1].set_status(WorkerStatus::NotReady);
         let request = asked(None, 0, WorkerLists::Single(members.lent()));
         assert!(engine.place(&request).is_err(), "{pick}: nobody to send to");
-        assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "{pick}");
+        assert_eq!(limits_of(engine), [([1, 0, 0], 0)], "{pick}");
     }
 }
 
@@ -1335,7 +1416,7 @@ fn a_labelled_place_is_charged_ahead_of_its_pick_under_each_own_picker() {
 /// three keeps its whole decision, which charges its request once.
 #[test]
 fn a_labelled_place_under_another_picker_is_decided_whole_under_a_limit() {
-    let limit = r#"{"by":"admission","requests_per_minute":2}"#;
+    let limit = r#"{"requests_per_minute":2}"#;
     let ranked = r#""score":["least-requests"],"pick":"best""#;
     let (engine, list) = labelled_picked(ranked, limit);
     let members = PublishedList::new(Arc::clone(&list));
@@ -1343,7 +1424,7 @@ fn a_labelled_place_under_another_picker_is_decided_whole_under_a_limit() {
     let placement = engine.place(&request).expect("a placement");
     let carries = Arc::ptr_eq(&placement.worker, &list[1]);
     assert!(carries, "the worker that carries the label");
-    assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)], "one charge");
+    assert_eq!(limits_of(engine), [([1, 0, 0], 0)], "one charge");
     let document = engine.in_force();
     assert!(!document.spec.engine().charges_labelled());
     assert!(!document.first_ask.charges_labelled);

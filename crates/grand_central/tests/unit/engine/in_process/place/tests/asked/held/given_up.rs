@@ -142,7 +142,7 @@ async fn a_pick_given_up_is_placed_over_the_hosts_full_load_limit() {
 async fn a_pick_given_up_is_charged_no_second_time_by_the_hosts_rate_limits() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
+    let limits = json!([{ "requests_per_minute": 1 }]);
     let host = Host::of(limited(limits), 2, &peer);
     let request = host.request();
     let first = placed_behind_a_pick_given_up(&host, &mut peer, &request).await;
@@ -162,24 +162,6 @@ async fn a_pick_given_up_is_charged_no_second_time_by_the_hosts_rate_limits() {
 /// runs under `enforce` and states the rate limits `limits`.
 fn limited(limits: serde_json::Value) -> InProcess {
     let mut document = admitting("enforce");
-    let batch = document.admissions.get_mut("batch").expect("the admission");
-    batch.rate_limits = serde_json::from_value(limits).expect("well-formed limits");
-    holds(document)
-}
-
-/// [`limited`] with the stages of the preset `cache_aware` under the
-/// document's one profile, which then reads the workers that hold a
-/// prompt. Where a limit of `limits` states an input kind, a request of
-/// the host's own that states its size is charged inside its decision
-/// there, by an estimate.
-fn limited_reading(limits: serde_json::Value) -> InProcess {
-    let mut document = admitting("enforce");
-    let reading = PolicySpec::preset("cache_aware").expect("a built-in preset");
-    let stages = reading.profiles.into_values().next();
-    let stages = stages.expect("the preset's one profile");
-    for profile in document.profiles.values_mut() {
-        profile.clone_from(&stages);
-    }
     let batch = document.admissions.get_mut("batch").expect("the admission");
     batch.rate_limits = serde_json::from_value(limits).expect("well-formed limits");
     holds(document)
@@ -211,22 +193,15 @@ fn long_answer() -> Outcome {
 /// end that states a long answer leaves the limit as it stood, for a
 /// request that states its size and for one that states none. The link
 /// tells its controller each end. The host's page counts neither request
-/// by a limit's series: a second limit states each kind of token, so the
-/// page tells the tokens of its ends too. An arrival of this host's is
-/// charged its size, as it was.
+/// by a limit's series. A second limit counts output tokens. An arrival
+/// of this host's is charged its size.
 #[tokio::test(start_paused = true)]
 async fn a_pick_given_up_is_trued_up_by_no_limit_of_tokens_of_the_hosts() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     let limits = json!([
-        { "by": "admission", "tokens_per_minute": 60, "mode": "enforce" },
-        {
-            "by": "admission",
-            "uncached_tokens_per_minute": 1000,
-            "cached_tokens_per_minute": 1000,
-            "output_tokens_per_minute": 1000,
-            "mode": "enforce"
-        }
+        { "tokens_per_minute": 60 },
+        { "output_tokens_per_minute": 1000 }
     ]);
     let host = Host::of(limited(limits), 2, &peer);
     for body_tokens in [40, 0] {
@@ -267,58 +242,6 @@ async fn a_pick_given_up_is_trued_up_by_no_limit_of_tokens_of_the_hosts() {
     drop(arrival);
 }
 
-/// A given-up pick's request takes no word of a charge on the road of an
-/// estimate either. The host's profile reads the workers that hold a
-/// prompt and a limit states each kind of token, so a request of the
-/// host's own that states its size is charged inside its decision. This
-/// one was charged by its controller. At its first attempt and at a
-/// retry, a good end that states a long answer leaves the host's limits
-/// as they stood, and the engine keeps no word of a charge for it.
-#[tokio::test(start_paused = true)]
-async fn a_pick_given_up_is_trued_up_by_no_limit_under_a_profile_that_reads_holders() {
-    let mut peer = Peer::speaking(8, 3);
-    peer.read_hello().await;
-    let limits = json!([
-        { "by": "admission", "tokens_per_minute": 60, "mode": "enforce" },
-        {
-            "by": "admission",
-            "uncached_tokens_per_minute": 1000,
-            "cached_tokens_per_minute": 1000,
-            "output_tokens_per_minute": 1000,
-            "mode": "enforce"
-        }
-    ]);
-    let host = Host::of(limited_reading(limits), 2, &peer);
-    // The retry's first attempt failed on the first worker.
-    let tried = [worker_id(host.workers[0].as_ref())];
-    for (attempt, tried) in [(0, &tried[..0]), (1, &tried[..])] {
-        let request = PlaceRequest {
-            attempt,
-            tried,
-            body_tokens: 40,
-            ..host.request()
-        };
-        let mut given_up = placed_behind_a_pick_given_up(&host, &mut peer, &request).await;
-        assert_eq!(
-            spent_and_kept(&host),
-            (0.0, 0),
-            "attempt {attempt}: no word"
-        );
-        given_up.sent(Side::Single);
-        given_up.ended(Side::Single, long_answer());
-        assert_eq!(
-            spent_and_kept(&host),
-            (0.0, 0),
-            "attempt {attempt}: its end"
-        );
-        // The link tells its controller the first attempt's end.
-        if attempt == 0 {
-            assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
-        }
-        drop(given_up);
-    }
-}
-
 /// A retry whose pick is given up keeps no word of a charge either. Its
 /// controller charged the request at its first decision, and the worker
 /// the retry names as tried was that controller's pick. So the host's own
@@ -328,7 +251,7 @@ async fn a_pick_given_up_is_trued_up_by_no_limit_under_a_profile_that_reads_hold
 async fn a_retry_behind_a_pick_given_up_is_trued_up_by_no_limit_of_tokens_of_the_hosts() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let limits = json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]);
+    let limits = json!([{ "tokens_per_minute": 60 }]);
     let host = Host::of(limited(limits), 2, &peer);
     // The first attempt's send failed on the first worker.
     let tried = [worker_id(host.workers[0].as_ref())];

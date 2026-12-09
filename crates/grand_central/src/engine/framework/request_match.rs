@@ -1529,10 +1529,10 @@ impl Engine {
     /// (`match.tenant`, `match.priority`), and a canary reads the tenant
     /// where it names its requests by their tenants (`canary.tenants`). An
     /// admission that is on reads the band where it states a load limit: it
-    /// judges a request by it. One that states a limit by tenant reads
-    /// the tenant: the limit counts a request by it. So does one whose
-    /// queue says `order: tenant-fair`: the order files a ticket by its
-    /// request's tenant. A document that
+    /// judges a request by it. One that states a rate limit reads the
+    /// tenant: the limit counts a request under its tenant's own budget.
+    /// So does one whose queue says `order: tenant-fair`: the order files
+    /// a ticket by its request's tenant. A document that
     /// states a tenant's highest band (`tenants`) reads both: the engine
     /// cuts a request's band by its tenant. A
     /// host whose catalog says it states the two facts may read each at a
@@ -1551,7 +1551,7 @@ impl Engine {
         let (tenant, priority) = asked.map_or((false, false), ByModel::asks_tenant_and_band);
         let canary = |entry: &Entry| entry.canary.as_ref().is_some_and(super::Canary::by_tenants);
         #[cfg(feature = "in-process")]
-        let tenant = tenant || self.limits_by_tenant() || self.orders_by_tenant();
+        let tenant = tenant || self.has_limits() || self.orders_by_tenant();
         let priority = priority || self.seat_flags & super::ADMISSIONS != 0;
         (tenant || self.bindings.iter().any(canary), priority)
     }
@@ -1628,8 +1628,8 @@ pub(crate) struct TenantBands {
 #[cfg(feature = "in-process")]
 impl TenantBands {
     /// The table of `tenants`: `None` where no entry of the section states
-    /// a band. An entry with no band lists its tenant for the bindings
-    /// that name it, and bounds nothing.
+    /// a band. An entry with no band lists its tenant for the bindings and
+    /// the rate limits that name it, and bounds nothing.
     fn of(tenants: &BTreeMap<String, TenantSpec>) -> Option<Arc<Self>> {
         let cuts = tenants.values().any(|entry| entry.max_priority.is_some());
         let others = tenants.get(EVERY_OTHER_TENANT);

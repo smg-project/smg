@@ -688,16 +688,6 @@ pub struct PlaceRequest<'a> {
     /// limit refuses pays nothing for it. `None`, as a request is made:
     /// the call then writes the amount nowhere, and the host reads none.
     pub refusal_amount_kept: Option<&'a Cell<Option<LimitAmount>>>,
-    /// The cell the host lends for the amount that a rate limit under
-    /// `count-only` had no room for. Such a limit refuses nothing: the
-    /// request goes on, and the call writes the amount there, so a request
-    /// that each limit has room for pays nothing for it. Where more than
-    /// one such limit lacks, the cell holds the first amount in the order
-    /// a refusal names them ([`LimitAmount`]). The call clears no cell: a
-    /// host lends one that holds none. A load limit under `count-only`
-    /// writes nothing there. `None`, as a request is made: the call then
-    /// writes the amount nowhere.
-    pub would_refuse_kept: Option<&'a Cell<Option<LimitAmount>>>,
     /// Whether [`Self::priority`] is cut to the highest band of the
     /// request's tenant already: the engine's own word, on the copy of a
     /// request that a placing call goes on with under a document that
@@ -754,7 +744,6 @@ impl<'a> PlaceRequest<'a> {
             ticket: None,
             unjudged: false,
             refusal_amount_kept: None,
-            would_refuse_kept: None,
             band_cut: false,
             passed: false,
         }
@@ -783,22 +772,6 @@ impl<'a> PlaceRequest<'a> {
         self.refusal_amount_kept.and_then(Cell::get)
     }
 
-    /// Writes in the cell the host lends ([`Self::would_refuse_kept`]) that
-    /// a rate limit under `count-only` had no room for `amount`, by the
-    /// rule of each cell that keeps that word ([`would_refuse_into`]).
-    /// Nothing where the host lent no cell.
-    ///
-    /// The limits' teller writes it for a request that the host's own
-    /// engine charges ([`admitted::charge`](super::admitted::charge)), and
-    /// the call that asks a controller writes what that controller's
-    /// answer states.
-    #[inline]
-    pub(super) fn would_refuse(&self, amount: LimitAmount) {
-        if let Some(kept) = self.would_refuse_kept {
-            would_refuse_into(kept, amount);
-        }
-    }
-
     /// The phase the request is decided at: a pair is asked at its
     /// prefill, over its two lists or an encode request's three, and every
     /// other request is single.
@@ -816,24 +789,6 @@ impl<'a> PlaceRequest<'a> {
     pub(super) const fn asks_decode_again(&self) -> bool {
         self.decode_again && matches!(self.lists, WorkerLists::Pair(_) | WorkerLists::Encode(_))
     }
-}
-
-/// Writes in `kept` that a rate limit under `count-only` had no room for
-/// `amount`: the one rule of each cell that keeps that word. Where the
-/// cell holds an amount already, another such limit's of the same request,
-/// the first of the two stands, in the order a refusal names them
-/// ([`LimitAmount`]).
-///
-/// Two cells keep the word: the one a request lends its host's own engine
-/// ([`PlaceRequest::would_refuse_kept`]), and the one that waits with a
-/// controller's deciding thread
-/// ([`would_refuse_unfiled`](super::hold::would_refuse_unfiled)). So one
-/// spec and one request give one word in a host's own process and under
-/// a controller.
-#[inline(always)]
-pub(super) fn would_refuse_into(kept: &Cell<Option<LimitAmount>>, amount: LimitAmount) {
-    let first = kept.get().map_or(amount, |first| first.min(amount));
-    kept.set(Some(first));
 }
 
 /// The tenant `request` is of, as its facts state it: the text where its

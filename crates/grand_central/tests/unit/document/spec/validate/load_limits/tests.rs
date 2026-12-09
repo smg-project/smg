@@ -8,7 +8,7 @@ use crate::{
     document::spec::{
         AcrossRanks, Admission, AdmissionMode, AppliedSpec, PolicySpec, SignalSpec, SpecError,
     },
-    engine::framework::{limits::Answer, ADMISSIONS},
+    engine::framework::{limits::judge, ADMISSIONS},
     stages::registry::StageRegistry,
 };
 
@@ -310,11 +310,10 @@ fn limiting(mut document: PolicySpec, limits: Value, share: f64) -> PolicySpec {
 /// a load limit lacks under a share is noted of no admission without a load
 /// limit. Beside a sessions rule that keeps its picks from the profile the
 /// admissions keep no count of their own: a limit counts no send. A limit
-/// of tokens asks each request's size, and a limit by tenant each request's
-/// tenant.
+/// of tokens asks for each request's size. Every rate limit asks for its tenant.
 #[test]
 fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
-    let requests = json!([{ "by": "admission", "requests_per_minute": 8 }]);
+    let requests = json!([{ "requests_per_minute": 8 }]);
     let counted = validated(&limiting(single(), requests, 0.5)).expect("in this build");
     let engine = counted.engine();
     let admitted = engine.admitted().expect("an admission is on");
@@ -334,16 +333,11 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
         "no load limit: no lease and no count out of line"
     );
     assert!(!counted.needs().loads && !counted.needs().prompt_size);
-    assert_eq!(engine.asks_of_callers(), (false, false));
+    assert_eq!(engine.asks_of_callers(), (true, false));
     let limit = &admitted.limits_of(0)[0];
-    let passed = |_: &u32| limit.charge(0, 0, 0, |_| ()) == Answer::Passed;
-    assert_eq!(
-        (0..8).filter(passed).count(),
-        4,
-        "half of eight requests a minute"
-    );
+    assert_eq!(limit.passes(8, 0), 4, "half of eight requests a minute");
 
-    // The default key is the tenant: its host states each request's.
+    // This host states each request's tenant.
     let tokens = json!([{ "tokens_per_minute": 1000 }]);
     let catalog = StageRegistry::builtin().stating_tenants();
     let sized = AppliedSpec::validate_in(&limiting(single(), tokens, 1.0), &catalog, &[]);
@@ -355,14 +349,14 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
     assert_eq!(
         sized.engine().asks_of_callers(),
         (true, false),
-        "a limit by tenant reads each request's tenant"
+        "the limit reads each request's tenant"
     );
 
     // A load limit that counts sends asks a count of the admissions' own, for
     // the picks a sessions rule keeps from the profile. A rate limit counts no
     // send: an admission with no load limit keeps no such count, under such a
     // rule too.
-    let requests = json!([{ "by": "admission", "requests_per_minute": 8 }]);
+    let requests = json!([{ "requests_per_minute": 8 }]);
     let mut kept = limiting(single(), requests, 1.0);
     let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
     kept.view.headers = vec!["x-session-id".to_owned()];
@@ -381,44 +375,36 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
 
 /// A limit that states its seconds of burst is built with buckets of that
 /// part of each budget, under the admission's `share` too. One that states
-/// sixty, or none, is built with buckets of the whole budget. A budget for
-/// one kind of token takes the same seconds: the word is laid behind the
-/// kinds, whose budgets start with whole buckets.
+/// sixty, or none, is built with buckets of the whole budget.
 #[test]
 fn a_limit_is_built_with_its_documents_seconds_of_burst() {
     // Six hundred a minute at a share of a half: three hundred, five of
-    // them a second. A request of the kind's rows is one token.
+    // them a second. Each request in the token rows asks one token.
     let rows = [
         (json!({ "requests_per_minute": 600, "burst_s": 2 }), 0, 10),
         (json!({ "requests_per_minute": 600, "burst_s": 60 }), 0, 300),
         (json!({ "requests_per_minute": 600 }), 0, 300),
-        (
-            json!({ "uncached_tokens_per_minute": 600, "burst_s": 2 }),
-            1,
-            10,
-        ),
-        (json!({ "uncached_tokens_per_minute": 600 }), 1, 300),
+        (json!({ "tokens_per_minute": 600, "burst_s": 2 }), 1, 10),
+        (json!({ "tokens_per_minute": 600 }), 1, 300),
     ];
-    for (mut limit, tokens, held) in rows {
-        limit["by"] = json!("admission");
+    for (limit, tokens, held) in rows {
         let limits = json!([limit]);
         let counted = validated(&limiting(single(), limits.clone(), 0.5)).expect("in this build");
         let engine = counted.engine();
         let admitted = engine.admitted().expect("an admission is on");
-        let built = &admitted.limits_of(0)[0];
-        let passed = |_: &u32| built.charge(0, tokens, 0, |_| ()) == Answer::Passed;
+        let built = admitted.limits_of(0);
+        let passed = |_: &u32| judge(built, 0, tokens, 0).is_none();
         assert_eq!((0..1_000).filter(passed).count(), held, "{limits}");
     }
 }
 
-/// An admission of load limits and rate limits is turned on with both: the
-/// engine keeps its load limits as before, and its rate limits beside them.
-/// A rate limit under the plan `epd` is taken as a load limit is: an encode
-/// request is charged at its first decision, as its pair is.
+/// An admission of load limits and rate limits runs both.
+/// Under the plan `epd`, an encode request is charged at its first
+/// decision, as its pair is.
 #[test]
 fn an_admission_of_load_limits_and_rate_limits_is_turned_on_with_both() {
     let mut both = admitting(single(), sends());
-    let limits = json!([{ "by": "admission", "requests_per_minute": 8 }]);
+    let limits = json!([{ "requests_per_minute": 8 }]);
     for admission in both.admissions.values_mut() {
         admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
     }
@@ -431,8 +417,8 @@ fn an_admission_of_load_limits_and_rate_limits_is_turned_on_with_both() {
     assert_ne!(engine.seat_flags() & ADMISSIONS, 0);
     assert_eq!(
         engine.asks_of_callers(),
-        (false, true),
-        "the load limits read the band"
+        (true, true),
+        "the rate limits read the tenant and the load limits read the band"
     );
 
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");

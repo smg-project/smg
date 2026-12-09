@@ -954,11 +954,6 @@ pub(crate) enum Decided {
         /// The ticket the decision minted ([`minted`]). Where the answer
         /// does not leave, that ticket is given up.
         minted: Option<u64>,
-        /// The amount that a rate limit under `count-only` had no room
-        /// for at the request's charge, as its decider took it behind the
-        /// decision: the request went on. None where no such limit
-        /// lacked.
-        would_refuse: Option<LimitAmount>,
     },
     /// An answer that carries no list: a `Busy`.
     Frame(proto::DecideAnswer),
@@ -983,25 +978,15 @@ pub(crate) fn minted(decision: &Decision, stated: Option<u64>) -> Option<u64> {
 /// carries two leases of one id, the prefill side's first, or the prefill
 /// side's alone where its decode side was not issued. An encode request's
 /// pick carries where its items go beside the decision (`encode`), and no
-/// lease for an encoder. It states the amount that a rate limit under
-/// `count-only` had no room for at the request's charge (`would_refuse`,
-/// `Decision.would_refuse`) beside a pick, a queue and a shed that no rate
-/// limit made, and none where no such limit lacked. A shed that a rate
-/// limit in `enforce` made states none: the engine tells no such amount
-/// there, and the shed names its own.
+/// lease for an encoder.
 pub(crate) fn decided(
     id: Vec<u8>,
     term: u64,
     decision: &Decision,
     lease: Option<&Leased>,
     encode: Option<ItemsPlaced>,
-    would_refuse: Option<LimitAmount>,
 ) -> proto::DecideAnswer {
     let mut decision = self::decision(decision);
-    // An answer beside which no such limit lacked pays this one test.
-    if would_refuse.is_some() {
-        decision.would_refuse = limit_amount(would_refuse).into();
-    }
     if let Some(leased) = lease {
         let decode = match leased.beside {
             Beside::Decode(session) => Some(session),
@@ -1088,9 +1073,8 @@ pub(crate) fn credit(term: u64, window: u32) -> proto::DecideAnswer {
     }
 }
 
-/// A decision as the wire carries it. Its lease is its answer's to add,
-/// and so is the amount that a rate limit under `count-only` had no room
-/// for ([`decided`]): a decision's record keeps neither.
+/// A decision as the wire carries it; its lease is its answer's to add
+/// ([`decided`]).
 pub(super) fn decision(decision: &Decision) -> proto::Decision {
     let outcome = match decision {
         Decision::Pick(pick) => Outcome::Pick(proto::Pick {
@@ -1112,7 +1096,6 @@ pub(super) fn decision(decision: &Decision) -> proto::Decision {
         leases: Vec::new(),
         outcome: Some(outcome),
         trace: Some(decision.trace().wire()),
-        would_refuse: proto::LimitAmount::Unspecified.into(),
     }
 }
 
@@ -1137,18 +1120,14 @@ const fn shed_reason(reason: ShedReason) -> proto::ShedReason {
     }
 }
 
-/// An amount as the wire says it. A limit's shed names the first amount
-/// that had no room, and every other shed names none. An answer names the
-/// first that a rate limit under `count-only` had no room for, and none
-/// where no such limit lacked.
+/// The amount a shed names as the wire says it: a limit's shed names the
+/// first amount that had no room, and every other shed names none.
 const fn limit_amount(amount: Option<LimitAmount>) -> proto::LimitAmount {
     match amount {
         None => proto::LimitAmount::Unspecified,
         Some(LimitAmount::Requests) => proto::LimitAmount::Requests,
         Some(LimitAmount::Tokens) => proto::LimitAmount::Tokens,
         Some(LimitAmount::OutputTokens) => proto::LimitAmount::OutputTokens,
-        Some(LimitAmount::UncachedTokens) => proto::LimitAmount::UncachedTokens,
-        Some(LimitAmount::CachedTokens) => proto::LimitAmount::CachedTokens,
     }
 }
 

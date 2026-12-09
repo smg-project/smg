@@ -552,32 +552,32 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   So one request may show on two pages: `held` on its gateway's, and by its controller's answer on the controller's.
 
 - `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` counts the requests at their first decision by a limit's answer.
-  `result` is `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`.
-  A limit in `enforce` counts `refused` for a request that it keeps out, and a limit in `count-only` counts `would-refuse`.
+  `result` is `passed`, `refused` or `past-bound`.
+  Requests that state no tenant share one budget of the limit's own amounts and count as `passed` or `refused`.
   An end that trues a request up counts no answer.
 
 - A limit with room counts no result for a request that another limit refuses.
-  A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
+  When the table is full, a new tenant's request passes this limit uncharged.
+  It counts as `past-bound` there if no other limit refuses it.
 
-- `amount` names the first amount that had no room, under `refused` and `would-refuse`.
-  It is `requests`, `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`.
+- Only `refused` has an `amount` label.
+  It names the first amount that had no room, in the order `requests`, `tokens`, `output_tokens`.
 
-- Each of those two results has a row for each amount that the limit states or has counted, and their sum is the result's count.
-  Any other result's row bears no label.
-  A query that reads `refused` or `would-refuse` with no sum sees a row for each amount.
+- Each amount that the limit or a named tenant states has a refusal row, even at zero.
+  Sum the rows to count all refusals by that limit.
 
-- Behind a pushed spec a limit keeps the row of an amount that it states no more, where it took over a count under that amount.
-  A limit of another `by`, or one that gains its first kind or loses its last, takes nothing over and counts from zero.
+- A refusal row for `requests` or `tokens` that holds a count stays even when the next spec omits that amount.
 
-- `smg_policy_admission_rate_limit_counters{admission,rate_limit}` is the counters the limit holds now.
-  A limit by admission holds one.
-  A limit by tenant holds one for each tenant whose budget is not full again: it spent within the last minute, or it is in debt.
+- `smg_policy_admission_rate_limit_counters{admission,rate_limit}` is a gauge of the tenant counters the limit holds now, up to 65,536.
+  The gauge excludes the shared counter for requests that state no tenant.
+  The engine's next sweep drops a tenant's counter once its budget has filled again.
 
-- An end can leave a debt, and so can a request over its gateway's part, for up to one over `share` minutes.
+- An end can leave a debt.
+  A charge over the gateway's share can take up to `1 / share` minutes to refill.
 
-- `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` counts a charged request's tokens at its good end.
-  `kind` is `uncached`, `cached` or `output`.
-  A limit that states a kind of token has the three rows, and any other limit has none.
+- `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` counts the output tokens that charged requests report at their good ends.
+  `kind` is `output`.
+  A limit has this one row only when the limit or a named tenant has an output budget.
 
 - `admission` is the admission's name.
   `band` is `200`, `100`, `0`, `-100` or `other`.
@@ -590,10 +590,16 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - Each admission that a binding names has its series from the first scrape.
   A load limit has its two from the first request of its model, and a rate limit has its own from the first scrape.
 
-- A count never goes down while its admission's name stands in the spec in force, and a limit's while its place keeps its `by`.
+- A count never goes down while its admission's name stands in the spec in force, with one exception for a limit, below.
   A name that leaves the spec leaves the page, and one that comes back starts at zero.
 
-- A limit that gains its first kind of token, or loses its last, starts at zero too.
+- A limit keeps its counters and counts at the same place in the same admission's list.
+  The new amounts apply at once.
+  A new place starts with full budgets and zero counts.
+
+- Where a pushed spec adds a limit's first output budget or removes its last, the limit's rows start from zero.
+  A scrape reads that as a counter reset.
+  Each tenant keeps what it spent on requests and total tokens, and a new output budget starts full.
 
 - A classic gateway publishes no such family.
   Neither does an engine under a spec whose bindings name no admission.
@@ -608,7 +614,7 @@ Such a load limit stands crossed from the warning until its clearing is said.
 It says where a load limit crosses and where it clears, with the use and the ceiling.
 A gateway under a controller writes none of these lines for a load limit that reads a load report.
 
-It warns where a rate limit by tenant passes requests uncounted, once a spec for each cause: a request with no tenant, and a new tenant past that limit's 65,536.
+A rate limit warns once per spec when a new tenant passes its full table uncounted.
 The program whose engine judged the request writes it: a controller for what it decides, and a gateway for what it decides by itself.
 
 An encoders' load limit with no list that holds a worker gets a warning of its own: it closes nothing.
@@ -629,7 +635,7 @@ No series counts a lost try.
 ### A tenant's highest band
 
 One counter shows how many requests a spec's [`tenants`](policy-spec.md#tenants) cut.
-The engine writes it with the admissions' families, under a spec that writes the section, with an admission or with none.
+The engine writes it with the admissions' families, under a spec whose section states a highest band, with an admission or with none.
 
 - `smg_policy_tenant_priority_cut_total` counts the requests whose stated band stood above the highest band of their tenant.
   It bears no label, so no row names a tenant.

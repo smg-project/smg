@@ -257,8 +257,6 @@ fn a_limits_refusal_is_written_with_the_amount_it_names() {
         (LimitAmount::Requests, "LIMIT_AMOUNT_REQUESTS"),
         (LimitAmount::Tokens, "LIMIT_AMOUNT_TOKENS"),
         (LimitAmount::OutputTokens, "LIMIT_AMOUNT_OUTPUT_TOKENS"),
-        (LimitAmount::UncachedTokens, "LIMIT_AMOUNT_UNCACHED_TOKENS"),
-        (LimitAmount::CachedTokens, "LIMIT_AMOUNT_CACHED_TOKENS"),
     ] {
         let mut json = written(&record(shed_for(amount), None), &spec, before);
         let refusal = json["decision"]["shed"].as_object_mut().expect("a shed");
@@ -353,10 +351,8 @@ fn closed(
 /// leaves out, held for a pick that holds every option. At the record
 /// those are the two ids of the request, which the record does not hold,
 /// and six fields that no kept record holds and the control call leaves
-/// unset. Below it they are a decision's leases and the amount that a rate
-/// limit under `count-only` lacked, which a controller's answer states and
-/// no record keeps, five fields of a trace and two of a top row, which no
-/// trace holds. A decision's outcome stands
+/// unset. Below it they are a decision's leases, five fields of a trace
+/// and two of a top row. A decision's outcome stands
 /// under the contract's word for it, and so does each reason, each amount
 /// and each lifted veto.
 #[cfg(feature = "controller")]
@@ -399,7 +395,7 @@ fn every_name_is_the_contracts_but_two_closed_lists() {
         assert_eq!(names, wanted, "a decision's outcome and its trace");
         let mut wire = wire_names(&proto::Decision::default());
         wire.sort_unstable();
-        let contract = ["leases", "outcome", "trace", "would_refuse"];
+        let contract = ["leases", "outcome", "trace"];
         assert_eq!(wire, contract, "a decision");
         let trace = &decision["trace"];
         match outcome {
@@ -463,11 +459,6 @@ fn every_name_is_the_contracts_but_two_closed_lists() {
         (LimitAmount::Requests, proto::LimitAmount::Requests),
         (LimitAmount::Tokens, proto::LimitAmount::Tokens),
         (LimitAmount::OutputTokens, proto::LimitAmount::OutputTokens),
-        (
-            LimitAmount::UncachedTokens,
-            proto::LimitAmount::UncachedTokens,
-        ),
-        (LimitAmount::CachedTokens, proto::LimitAmount::CachedTokens),
     ];
     for (amount, wire) in amounts {
         assert_eq!(limit_amount(amount), wire.as_str_name());

@@ -8,12 +8,14 @@
 use super::*;
 use crate::{
     engine::{
+        decision::LimitAmount,
         framework::{
             admission::booked::tests::charged,
-            limits::{Answer, TENANTS},
+            limits::{judge, TENANTS},
         },
         in_process::unplaced::Unplaced,
         records::worker_id,
+        Refusal,
     },
     tracking::{
         lease::{Outcome, Side, TransportClass},
@@ -21,10 +23,9 @@ use crate::{
     },
 };
 
-/// One limit by admission in `enforce`: sixty tokens a minute, so a token
-/// fills again in a second.
+/// One limit of sixty tokens a minute. A token fills again in a second.
 fn sixty() -> Value {
-    json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }])
+    json!([{ "tokens_per_minute": 60 }])
 }
 
 /// A good end that states `tokens_in` tokens of its prompt and
@@ -51,7 +52,7 @@ fn stands_at(engine: &InProcess, binding: u32) -> (f64, usize) {
     let admitted = document.spec.engine().admitted();
     let admitted = admitted.expect("an admission is on");
     let spent = admitted.limits_of(binding)[0].spent(0);
-    (spent.expect("a limit by admission"), charged(admitted))
+    (spent.expect("the shared counter"), charged(admitted))
 }
 
 /// Holds that `spent` stands at `tokens`, less what the refill gave back
@@ -130,7 +131,7 @@ fn a_good_end_gives_back_or_leaves_a_debt() {
     );
     assert_eq!(
         limits_of(engine),
-        [([2, 1, 0, 0, 0], 1)],
+        [([2, 1, 0], 0)],
         "an end counts no answer"
     );
 }
@@ -298,7 +299,7 @@ fn a_retry_that_names_a_tried_worker_is_trued_up_by_the_word_made_again() {
     );
     assert_eq!(
         limits_of(engine),
-        [([1, 0, 0, 0, 0], 1)],
+        [([1, 0, 0], 0)],
         "a retry charges nothing"
     );
     let (spent, kept) = stands(engine);
@@ -355,11 +356,11 @@ fn a_retry_is_given_nothing_back_and_pays_what_it_used_beyond_its_size() {
     about(retried(good(50, 10)).0, 60.0);
 }
 
-/// A limit by tenant trues up its tenant's own counter: what a request
+/// A limit trues up its tenant's own counter: what a request
 /// gives back is room for that tenant's next one.
 #[test]
-fn a_limit_by_tenant_trues_up_its_tenants_counter() {
-    let limits = json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]);
+fn a_limit_trues_up_its_tenants_counter() {
+    let limits = json!([{ "tokens_per_minute": 60 }]);
     let engine = hosted(&limiting(stock("round_robin"), 1, limits));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -375,11 +376,11 @@ fn a_limit_by_tenant_trues_up_its_tenants_counter() {
     first.ended(Side::Single, good(10, 5));
     assert!(place("a").is_ok(), "twenty-five came back");
     assert!(place("b").is_ok(), "another tenant's budget is its own");
-    assert_eq!(limits_of(engine), [([3, 1, 0, 0, 0], 2)]);
+    assert_eq!(limits_of(engine), [([3, 1, 0], 2)]);
 }
 
 /// A retry's end gives back nothing that another request of its tenant
-/// took. The table of a limit by tenant is full, so a new tenant's first
+/// took. The table of tenants is full, so a new tenant's first
 /// attempt passes uncounted, and fails. The upkeep drops the counters that
 /// have filled again, and another request of the tenant is charged forty
 /// of the tenant's sixty tokens. The retry names the worker it tried,
@@ -388,7 +389,7 @@ fn a_limit_by_tenant_trues_up_its_tenants_counter() {
 /// and thirty-five more do not fit.
 #[test]
 fn a_retry_behind_an_uncounted_pass_gives_back_nothing_of_another_requests_charge() {
-    let limits = json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]);
+    let limits = json!([{ "tokens_per_minute": 60 }]);
     let engine = hosted(&limiting(stock("round_robin"), 1, limits));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -402,17 +403,17 @@ fn a_retry_behind_an_uncounted_pass_gives_back_nothing_of_another_requests_charg
     {
         let document = engine.in_force();
         let admitted = document.spec.engine().admitted();
-        let limit = &admitted.expect("an admission is on").limits_of(0)[0];
+        let limits = admitted.expect("an admission is on").limits_of(0);
         for other in 1..=full {
             let other = other.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            assert_eq!(limit.charge(other, 1, 0, |_| ()), Answer::Passed);
+            assert_eq!(judge(limits, other, 1, 0), None);
         }
     }
     let first = engine.place(&of_late(40));
     let mut failed = first.expect("a full table judges no new tenant");
     assert_eq!(
         limits_of(engine),
-        [([full, 0, 0, 0, 1], TENANTS)],
+        [([full, 0, 1], TENANTS)],
         "the first attempt passed uncounted"
     );
     let tried = [worker_id(&*failed.worker)];
@@ -434,7 +435,7 @@ fn a_retry_behind_an_uncounted_pass_gives_back_nothing_of_another_requests_charg
     again.ended(Side::Single, good(10, 5));
     let refused = engine.place(&of_late(35)).map(drop);
     assert!(refused.is_err(), "forty of the sixty stand: {refused:?}");
-    assert_eq!(limits_of(engine), [([full + 1, 1, 0, 0, 1], 1)]);
+    assert_eq!(limits_of(engine), [([full + 1, 1, 1], 1)]);
 }
 
 /// A retry's end gives back nothing from a limit that began to count
@@ -446,7 +447,7 @@ fn a_retry_behind_an_uncounted_pass_gives_back_nothing_of_another_requests_charg
 /// nothing comes back: the other request's forty stand.
 #[test]
 fn a_retry_gets_nothing_back_from_a_limit_of_tokens_that_a_push_brought() {
-    let requests = json!([{ "by": "admission", "requests_per_minute": 600, "mode": "enforce" }]);
+    let requests = json!([{ "requests_per_minute": 600 }]);
     let engine = hosted(&limiting(stock("round_robin"), 1, requests));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -506,7 +507,7 @@ fn a_document_that_states_no_limit_of_tokens_keeps_no_word() {
         placed.ended(Side::Single, good(10, 5));
         (document.settles, kept)
     };
-    let requests = json!([{ "by": "admission", "requests_per_minute": 60, "mode": "enforce" }]);
+    let requests = json!([{ "requests_per_minute": 60 }]);
     assert_eq!(out(requests), (false, 0));
     assert_eq!(out(sixty()), (true, 1));
 }
@@ -586,7 +587,7 @@ fn a_binding_that_names_no_admission_keeps_its_bare_place_under_a_limit_of_token
         "profiles":{"turns":{"filter":["healthy","not-overloaded","not-tried"],
           "pick":"round-robin"}},
         "admissions":{"batch":{
-          "rate_limits":[{"by":"admission","tokens_per_minute":600}]}},
+          "rate_limits":[{"tokens_per_minute":600}]}},
         "bindings":[
           {"match":{"model":"free"},"profile":"turns"},
           {"match":{"model":"*"},"profile":"turns","admission":"batch"}]}"#;
@@ -625,5 +626,90 @@ fn a_binding_that_names_no_admission_keeps_its_bare_place_under_a_limit_of_token
     assert_eq!(words(), 1);
     drop(charged);
     assert_eq!(words(), 0, "its release took the word");
-    assert_eq!(limits_of(engine), [([1, 0, 0, 0, 0], 1)]);
+    assert_eq!(limits_of(engine), [([1, 0, 0], 0)]);
+}
+
+/// A long answer spends the output budget. The next request reads the
+/// output amount in its refusal, and the page counts both answers.
+#[test]
+fn a_limit_of_output_tokens_counts_the_answers_and_names_its_refusal() {
+    let limits = json!([{ "output_tokens_per_minute": 30 }]);
+    let document = limiting(stock("round_robin"), 1, limits);
+    assert!(applied(&document).limits_tokens());
+    let engine = hosted(&document);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut first = engine.place(&sized(&members, 60)).expect("room");
+    first.sent(Side::Single);
+    let end = Outcome {
+        tokens_cached: 55,
+        ..good(60, 5)
+    };
+    first.ended(Side::Single, end);
+    drop(first);
+    let second = engine.place(&sized(&members, 60));
+    let mut second = second.expect("room for another answer");
+    second.sent(Side::Single);
+    second.ended(Side::Single, good(60, 100));
+    drop(second);
+    let kept = Cell::new(None);
+    let after = PlaceRequest {
+        refusal_amount_kept: Some(&kept),
+        ..sized(&members, 1)
+    };
+    let refused = engine.place(&after).map(drop);
+    let refused = refused.expect_err("the output budget is in debt");
+    assert!(matches!(refused.refusal(), Some(Refusal::Limit { .. })));
+    assert_eq!(after.refusal_amount(), Some(LimitAmount::OutputTokens));
+
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let requests = "smg_policy_admission_rate_limit_requests_total";
+    let tokens = "smg_policy_admission_rate_limit_tokens_total";
+    let labels = r#"admission="batch",rate_limit="0""#;
+    for row in [
+        format!(r#"{requests}{{{labels},result="passed"}} 2"#),
+        format!(r#"{requests}{{{labels},result="refused",amount="output_tokens"}} 1"#),
+        format!(r#"{tokens}{{{labels},kind="output"}} 105"#),
+    ] {
+        let times = page.lines().filter(|line| **line == row).count();
+        assert_eq!(times, 1, "{row}: {page}");
+    }
+    let rows = page.lines().filter(|line| line.starts_with(tokens));
+    assert_eq!(rows.count(), 1, "{page}");
+    assert!(!page.contains(r#"amount="requests""#), "{page}");
+    assert!(!page.contains(r#"amount="tokens""#), "{page}");
+    // Three limit families, the shed and the two spec families.
+    let shed = r#"smg_policy_sheds_total{reason="flow-limit",name="admission-limit"} 1"#;
+    assert_eq!(
+        page.lines().filter(|line| *line == shed).count(),
+        1,
+        "{page}"
+    );
+    assert_eq!(page.matches("# TYPE ").count(), 6, "{page}");
+}
+
+/// A limit of total tokens alone has no row for output tokens.
+#[test]
+fn a_limit_without_an_output_budget_tells_no_output_tokens() {
+    let limits = json!([{ "tokens_per_minute": 1000 }]);
+    let engine = hosted(&limiting(stock("round_robin"), 1, limits));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut placed = engine.place(&sized(&members, 60)).expect("room");
+    placed.sent(Side::Single);
+    let end = Outcome {
+        tokens_cached: 55,
+        ..good(60, 5)
+    };
+    placed.ended(Side::Single, end);
+    drop(placed);
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    assert!(
+        !page.contains("smg_policy_admission_rate_limit_tokens_total"),
+        "{page}"
+    );
+    // The limit's two, and the spec's two behind them.
+    assert_eq!(page.matches("# TYPE ").count(), 4, "{page}");
 }

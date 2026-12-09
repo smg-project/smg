@@ -625,8 +625,9 @@ The `client` feature turns on `follower` and `controller` together.
 - The ask states the caller's tenant under a spec that reads one, and the band under one that reads a band.
   The tenant crosses as the fingerprint of its tenant id, never as the id's text, and a controller compares `match.tenant` by it ([the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band)).
 
-- A spec reads a tenant by `match.tenant`, a canary's `tenants`, its `tenants` table, or a rate limit `by: tenant`, the default, of an admission that is on.
-  It reads a band by `match.priority`, that table, or a load limit of an admission that is on.
+- A spec reads a tenant by `match.tenant`, a canary's `tenants`, or a rate limit of an admission that is on.
+  It reads a band by `match.priority` or a load limit of an admission that is on.
+  An entry of its `tenants` table that states a highest band reads both.
 
 - A spec reads a tenant under a queue that says `order: tenant-fair` too, where its admission is on.
 
