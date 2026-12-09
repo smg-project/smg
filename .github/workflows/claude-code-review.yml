@@ -244,10 +244,14 @@ jobs:
                   then for each id:
                   gh api -X PUT repos/${{ github.repository }}/pulls/${{ env.PR_NUMBER }}/reviews/<id>/dismissals \
                     -f message="Addressed in <head sha>" -f event=DISMISS
+          # 100 turns: a review takes a median of 28 turns and about 46 at the 90th percentile,
+          # one per `gh` or `git` call. At 50, one review in twelve failed its job: most had
+          # finished at 51 to 63 turns, which the action fails after the fact, and the rest
+          # were cut off. The job's 30-minute timeout is the outer bound.
           claude_args: |
             --model claude-opus-5-5
             --effort xhigh
-            --max-turns 50
+            --max-turns 100
             --allowedTools "Read,Glob,Grep,Bash,Agent,Skill,ToolSearch,TaskCreate,TaskUpdate,TaskGet,mcp__github_inline_comment__create_inline_comment"
           show_full_output: true
           plugins: |

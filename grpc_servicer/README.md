@@ -198,12 +198,19 @@ media:
   `SMG_VLLM_MM_VIDEO_FETCH_TIMEOUT_MS`, `SMG_VLLM_MM_FETCH_MAX_RETRIES`,
   `SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS`, and
   `SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS` as environment fallbacks.
+- **SGLang Rust media worker** (`SMG_SGLANG_MM_PROCESSOR=smg`) and **managed
+  EPD encoder**: configured via `SMG_SGLANG_MM_FETCH_TIMEOUT_MS`,
+  `SMG_SGLANG_MM_VIDEO_FETCH_TIMEOUT_MS`, `SMG_SGLANG_MM_FETCH_MAX_RETRIES`,
+  `SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS`, and
+  `SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS`, falling back to the corresponding
+  `SMG_MM_FETCH_*` variables when unset or blank.
 
 An explicit flag takes precedence over its environment variable. Unset
 values retain the defaults above. These settings do not change downloads
 performed by vLLM's own `inprocess` or `redis` processors; configure those
-through the engine's media loader settings. SGLang and TokenSpeed currently
-use the Router's media pipeline, so set the budgets on the Router for them.
+through the engine's media loader settings. Default SGLang workers (without
+`SMG_SGLANG_MM_PROCESSOR=smg` or managed EPD) and TokenSpeed use the Router's
+media pipeline, so set the budgets on the Router for them.
 
 Media the request got wrong as it sent it (a data URL that is malformed or not
 base64, a payload that is not the media it claims to be, a URL that does not

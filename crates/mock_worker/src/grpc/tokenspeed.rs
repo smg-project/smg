@@ -156,6 +156,10 @@ impl TokenSpeedScheduler for MockScheduler {
         }
         check_encode_bootstrap(&req)?;
         check_mm_inputs(&req, self.cfg.role)?;
+        // Received here, ahead of a prefill request's wait for its encode
+        // side, so that its receipt stands in the order of arrival. It is
+        // counted behind the wait, where every wire counts a request.
+        self.receive(&req.request_id);
         if self.cfg.role == Some(Role::Prefill) {
             if let Some(info) = &req.encode_bootstrap_info {
                 let _awaiting = InFlight::enter_on(&self.in_flight);
@@ -201,7 +205,7 @@ impl TokenSpeedScheduler for MockScheduler {
             .as_ref()
             .map_or(0, |info| info.items.len());
         let frames = self
-            .generate_frames(GenerateInput {
+            .generate_received(GenerateInput {
                 request_id: req.request_id.clone(),
                 prompt_ids: tokenized.input_ids,
                 rendered: tokenized.original_text,
@@ -336,13 +340,13 @@ impl TokenSpeedScheduler for MockScheduler {
         let loads: Vec<ts::SchedulerLoad> = self
             .load_rows(request.into_inner().dp_rank)?
             .into_iter()
-            .map(|(dp_rank, s)| ts::SchedulerLoad {
-                active_token_usage: None,
+            .map(|(dp_rank, s, fields)| ts::SchedulerLoad {
+                active_token_usage: fields.active_token_usage.flatten(),
                 dp_rank,
                 num_running_reqs: s.num_running_reqs,
                 num_waiting_reqs: s.num_waiting_reqs,
                 num_waiting_uncached_tokens: s.num_waiting_uncached_tokens,
-                num_total_reqs: s.num_running_reqs + s.num_waiting_reqs,
+                num_total_reqs: s.num_running_reqs.saturating_add(s.num_waiting_reqs),
                 num_used_tokens: s.num_used_tokens,
                 max_total_num_tokens: s.max_total_num_tokens,
                 max_running_requests: s.max_running_requests,
@@ -354,7 +358,7 @@ impl TokenSpeedScheduler for MockScheduler {
                 memory: None,
                 queues: None,
                 num_resident_tokens: s.num_resident_tokens,
-                values: self.load_values(dp_rank),
+                values: fields.into_values(),
             })
             .collect();
         Ok(Response::new(ts::GetLoadsResponse {
@@ -1226,6 +1230,113 @@ mod tests {
             .generate(Request::new(req))
             .await
             .expect("the roomed item is accepted without its feature");
+    }
+
+    /// A prefill request whose `encode_bootstrap_info` names a room waits for
+    /// the encode side ahead of its frames. Its receipt is filed as it
+    /// arrives, in front of a request that arrives during the wait, and it
+    /// is counted behind the wait, where `requests` counts every request: a
+    /// request that the wait ends has a receipt and no count.
+    #[tokio::test]
+    async fn a_prefill_request_is_received_ahead_of_its_wait_for_the_encode_side() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        use crate::admin_ops::AdminOps;
+
+        let (prefill, _stop) = MockScheduler::for_tests(
+            Config {
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::TokenSpeed,
+                bootstrap_base_port: Some(8998),
+                ..Config::default()
+            },
+            65_483,
+        );
+        let encoder = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let port = i32::from(encoder.local_addr().expect("its address").port());
+        let paired = |id: &str| {
+            let mut req = request(id, &PROMPT);
+            req.kv_bootstrap_info = Some(ts::KvBootstrapInfo {
+                bootstrap_host: "127.0.0.1".to_string(),
+                bootstrap_port: 8998,
+                bootstrap_room: 7,
+            });
+            req
+        };
+        let roomed = |id: &str| {
+            let mut item = image_item(1, 2);
+            item.encoder_input = None;
+            let mut req = with_items(paired(id), vec![item]);
+            req.encode_bootstrap_info = Some(ts::EncodeBootstrapInfo {
+                items: vec![ts::EncodeItemBootstrapInfo {
+                    item_index: 0,
+                    bootstrap_host: "127.0.0.1".to_string(),
+                    bootstrap_port: port,
+                    bootstrap_room: 11,
+                }],
+            });
+            req
+        };
+        // The encode side takes the question for the room and holds its answer.
+        let asked = || async {
+            let (mut conn, _) = encoder.accept().await.expect("the prefill side asks");
+            let mut header = [0u8; 24];
+            conn.read_exact(&mut header)
+                .await
+                .expect("the room's header");
+            conn.write_all(b"W").await.expect("the ack");
+            conn
+        };
+        let received = || -> Vec<String> {
+            serde_json::to_value(AdminOps::received(&prefill.name, 0, usize::MAX))
+                .expect("the receipts")
+                .as_array()
+                .expect("a list")
+                .iter()
+                .map(|receipt| receipt["request_id"].as_str().unwrap_or("?").to_string())
+                .collect()
+        };
+        let counted = prefill.ops.requests();
+
+        let waits = prefill.generate(Request::new(roomed("ts-waits")));
+        tokio::pin!(waits);
+        let mut room = tokio::select! {
+            biased;
+            _ = &mut waits => panic!("the request went on ahead of its room"),
+            conn = asked() => conn,
+        };
+        assert_eq!(received(), ["ts-waits"]);
+        assert_eq!(prefill.ops.requests(), counted, "counted behind the wait");
+
+        // A request that arrives during the wait is received behind it.
+        prefill
+            .generate(Request::new(paired("ts-later")))
+            .await
+            .expect("accepted");
+        assert_eq!(received(), ["ts-waits", "ts-later"]);
+        assert_eq!(prefill.ops.requests(), counted + 1);
+
+        // The room arrives: the request goes on and is counted.
+        room.write_all(b"K").await.expect("the room");
+        waits.await.expect("accepted behind its room");
+        assert_eq!(prefill.ops.requests(), counted + 2);
+
+        // A wait that the encode side ends leaves the receipt and no count.
+        let fails = prefill.generate(Request::new(roomed("ts-fails")));
+        tokio::pin!(fails);
+        let room = tokio::select! {
+            biased;
+            _ = &mut fails => panic!("the request went on ahead of its room"),
+            conn = asked() => conn,
+        };
+        drop(room);
+        let status = fails.await.err().expect("the encode side closed");
+        assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+        assert_eq!(received(), ["ts-waits", "ts-later", "ts-fails"]);
+        assert_eq!(prefill.ops.requests(), counted + 2);
     }
 
     /// A prefill worker given `--encode-ms-per-item` holds a request whose

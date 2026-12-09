@@ -1622,8 +1622,7 @@ fn stands_alone(
 /// pair's side with no lease to decide behind: it has no decision, is
 /// answered `Busy` with no reason and counted with the sides, and its
 /// gateway decides it locally. Under any other plan it stands alone
-/// ([`stands_alone`]): a binding of one profile listed ahead of the pair's
-/// for the decode phase so decides it.
+/// ([`stands_alone`]).
 ///
 /// Out of line: no other request carries a part of it.
 #[inline(never)]

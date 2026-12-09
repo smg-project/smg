@@ -36,6 +36,7 @@ fn supplied() -> RouterConfig {
     let stages = stages.expect("the preset's scorers");
     stages.retain(|stage| stage != "warmup-slice" && stage.get("warmup-slice").is_none());
     spec["profiles"]["next"] = next;
+    spec["tenants"][PILOT] = json!({});
     spec["bindings"][0]["canary"] = json!({"profile": "next", "tenants": [PILOT]});
     RouterConfig {
         grand_central: true,

@@ -187,8 +187,8 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
     let sides = |plan: &str, sides: &str| {
         format!(
             r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"{plan}",
-                "profiles":{{{sides}}}}},
-               {{"plan":"{plan}","profiles":{{{sides}}}}}"#
+                "profile":{{{sides}}}}},
+               {{"plan":"{plan}","profile":{{{sides}}}}}"#
         )
     };
     let pair = sides("pd-pair", r#""prefill":"ring","decode":"zone""#);
@@ -207,7 +207,7 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
             assert_eq!(lacks(host, &by_key), None, "{bindings}");
         }
         // The sides stand in the names' order: `decode` ahead of `prefill`.
-        let side = Some(("bindings[0].profiles.prefill".to_owned(), words));
+        let side = Some(("bindings[0].profile.prefill".to_owned(), words));
         let two = [("ring", heads), ("zone", key)];
         assert_eq!(lacks(&says, &two), side, "{bindings}");
         assert_eq!(lacks(&lends, &two), refused("zone"), "{bindings}");
@@ -252,8 +252,8 @@ fn the_profiles_one_models_requests_reach_read_a_ring_alike_beside_a_request_mat
     let own = r#""prefill":"ring","decode":"second""#;
     let shadowed = format!(
         r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"pd-pair",
-            "profiles":{{{own}}},"shadow":{{"decode":"zone"}}}},
-           {{"plan":"pd-pair","profiles":{{{own}}}}}"#
+            "profile":{{{own}}},"shadow":{{"decode":"zone"}}}},
+           {{"plan":"pd-pair","profile":{{{own}}}}}"#
     );
     let path = Some(("bindings[0].shadow.decode".to_owned(), SHADOWED));
     for host in [&says, &lends] {
@@ -415,8 +415,8 @@ fn a_pairs_side_reads_the_ring_beside_a_request_match_where_no_canary_is_named()
     let sized = |sides: &str, more: &str| {
         format!(
             r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"pd-pair",
-                "profiles":{{{sides}}}{more}}},
-               {{"plan":"pd-pair","profiles":{{{sides}}}}}"#
+                "profile":{{{sides}}}{more}}},
+               {{"plan":"pd-pair","profile":{{{sides}}}}}"#
         )
     };
     for ring in ["prefix_hash", "consistent_hashing"] {
@@ -436,21 +436,21 @@ fn a_pairs_side_reads_the_ring_beside_a_request_match_where_no_canary_is_named()
         }
         // Beside a canary: the binding's own side.
         let own = r#""prefill":"second","decode":"ring""#;
-        let canary = r#","canary":{"profiles":{"prefill":"second"},"percent":5}"#;
-        let refused = Some(("bindings[0].profiles.decode".to_owned(), SIDE));
+        let canary = r#","canary":{"profile":{"prefill":"second"},"percent":5}"#;
+        let refused = Some(("bindings[0].profile.decode".to_owned(), SIDE));
         assert_eq!(lacks(&sized(own, canary)), refused, "{ring}");
         // And its canary's side, where the canary itself stands.
-        let canary = r#","canary":{"profiles":{"decode":"ring"},"percent":5}"#;
-        let refused = Some(("bindings[0].canary.profiles.decode".to_owned(), SIDE));
+        let canary = r#","canary":{"profile":{"decode":"ring"},"percent":5}"#;
+        let refused = Some(("bindings[0].canary.profile.decode".to_owned(), SIDE));
         assert_eq!(lacks(&sized(plain, canary)), refused, "{ring}");
         // Beside another binding's canary: the prefill side of a binding
         // that names none.
         let apart = |sides: &str| {
             format!(
                 r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"pd-pair",
-                    "profiles":{{{sides}}}}},
-                   {{"plan":"pd-pair","profiles":{{{plain}}},
-                    "canary":{{"profiles":{{"prefill":"second"}},"percent":5}}}}"#
+                    "profile":{{{sides}}}}},
+                   {{"plan":"pd-pair","profile":{{{plain}}},
+                    "canary":{{"profile":{{"prefill":"second"}},"percent":5}}}}"#
             )
         };
         let prefill = r#""prefill":"ring","decode":"third""#;
@@ -477,8 +477,8 @@ fn an_epd_bindings_sides_read_the_ring_beside_a_request_match() {
     let sized = |sides: &str, more: &str| {
         format!(
             r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"epd",
-                "profiles":{{{sides}}}{more}}},
-               {{"plan":"epd","profiles":{{{sides}}}}}"#
+                "profile":{{{sides}}}{more}}},
+               {{"plan":"epd","profile":{{{sides}}}}}"#
         )
     };
     for ring in ["prefix_hash", "consistent_hashing"] {
@@ -496,15 +496,15 @@ fn an_epd_bindings_sides_read_the_ring_beside_a_request_match() {
         }
         // Beside a canary: the binding's own side.
         let own = r#""encode":"first","prefill":"second","decode":"ring""#;
-        let canary = r#","canary":{"profiles":{"prefill":"second"},"percent":5}"#;
-        let refused = Some(("bindings[0].profiles.decode".to_owned(), SIDE));
+        let canary = r#","canary":{"profile":{"prefill":"second"},"percent":5}"#;
+        let refused = Some(("bindings[0].profile.decode".to_owned(), SIDE));
         assert_eq!(lacks(&sized(own, canary)), refused, "{ring}");
         // And its canary's side, where the canary itself stands.
         let plain = r#""encode":"first","prefill":"second","decode":"third""#;
         assert_eq!(lacks(&sized(plain, canary)), None, "{ring}");
         for side in ["encode", "prefill", "decode"] {
-            let canary = format!(r#","canary":{{"profiles":{{"{side}":"ring"}},"percent":5}}"#);
-            let path = format!("bindings[0].canary.profiles.{side}");
+            let canary = format!(r#","canary":{{"profile":{{"{side}":"ring"}},"percent":5}}"#);
+            let path = format!("bindings[0].canary.profile.{side}");
             let refused = Some((path, SIDE));
             assert_eq!(lacks(&sized(plain, &canary)), refused, "{ring}: {side}");
         }
@@ -512,8 +512,8 @@ fn an_epd_bindings_sides_read_the_ring_beside_a_request_match() {
         // none.
         let apart = format!(
             r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"plan":"epd",
-                "profiles":{{{own}}}}},
-               {{"plan":"epd","profiles":{{{plain}}}{canary}}}"#
+                "profile":{{{own}}}}},
+               {{"plan":"epd","profile":{{{plain}}}{canary}}}"#
         );
         assert_eq!(lacks(&apart), None, "{ring}");
     }
@@ -612,8 +612,8 @@ fn a_pairs_decode_ring_answers_for_its_own_models_prefill_ask() {
     let sized = |model: &str, sides: &str| {
         format!(
             r#"{{"match":{{"model":"{model}","prompt_tokens":{{"min":4096}}}},"plan":"pd-pair",
-                "profiles":{{{sides}}}}},
-               {{"match":{{"model":"{model}"}},"plan":"pd-pair","profiles":{{{sides}}}}}"#
+                "profile":{{{sides}}}}},
+               {{"match":{{"model":"{model}"}},"plan":"pd-pair","profile":{{{sides}}}}}"#
         )
     };
     let bindings = [

@@ -66,7 +66,7 @@ Every word here is one the crate's own pages use.
 | preset | A complete policy spec under a name, such as `cache_aware` or `least_load`. | |
 | plan | Which roles one decision fills: `single`, `pd-pair` or `epd`. | |
 | role | What a worker does for a request: it serves all of it, or its prefill, its decode or its encode part. | |
-| phase | The role that one decision is for: `single`, `prefill`, `decode` or `encode`; a binding's `match.phase` lists the phases it matches. | |
+| phase | The role that one decision is for: `single`, `prefill`, `decode` or `encode`. | |
 
 ## In the gateway
 
@@ -109,7 +109,7 @@ Every word here is one the crate's own pages use.
 |---|---|---|
 | generation | The spec's number; zero asks the service to number the spec. | |
 | view | The spec's block that limits what a decision may read of a request and of a worker: the headers, labels, zones and runtime families a stage may read, among others. | |
-| match | A binding's block of fields. Each matches a request, by a fact such as its model, phase, prompt size, header, tenant or priority, except `labels`, which limits the workers. | In the cache stages, the part of a prompt's prefix that a worker holds. |
+| match | A binding's block of fields. Each matches a request by a fact such as its model, prompt size, header, tenant or priority. | In the cache stages, the part of a prompt's prefix that a worker holds. |
 | tenant | The caller a request belongs to, under the gateway's own key for that caller. | |
 | priority band | A request's class as a number: 200, 100, 0 or -100, and 0 when it names none; a tenant's `max_priority` can cut it lower. The `x-smg-priority` header names it. | |
 | priority scheduler | The gateway's own queue by priority class, turned on with `--priority-scheduler-enabled`; its settings also cap each tenant's class. | |
@@ -150,7 +150,7 @@ Every word here is one the crate's own pages use.
 
 | Term | What it means | Not to be confused with |
 |---|---|---|
-| sessions rule | A binding's `sessions` block: it pins a key to a worker, and a later request of the key follows that pin where it can. | |
+| sessions rule | A rule the spec lists by name under `sessions`. A binding names it to pin a key to a worker. Requests with that key follow the pin where they can. | |
 | session | A routing key within one model and one phase. | `Session`, a call of the service: it carries a gateway's hello, then its dispatch, completion, release and veto frames. |
 | pin | The sessions rule's record of the worker a key goes to; a key keeps two pins at most. | |
 | cap | `inflight_cap`: the requests of one key in flight at a worker before the next one is placed again; 2 by default. | A scheduler's `size`, and a queue's: the tickets that may wait at once, which the pages call a cap too. |

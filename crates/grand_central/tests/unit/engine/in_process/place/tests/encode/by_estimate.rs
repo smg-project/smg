@@ -19,7 +19,7 @@ use super::{
     admitted::load_limited,
     *,
 };
-use crate::document::spec::{BindingAdmission, Bounds, Override};
+use crate::document::spec::{Bounds, Override, ProfileNames};
 
 /// A prompt's uncached tokens at which the first binding takes a request.
 const BOUND: Bounds<u32> = Bounds {
@@ -40,9 +40,11 @@ fn cold_prompts_document() -> PolicySpec {
     document.profiles.insert("cold-decode".to_owned(), decode);
     let mut cold = document.bindings[0].clone();
     cold.matcher.uncached_tokens = Some(BOUND);
-    cold.matcher.labels = vec!["tier=gold".to_owned()];
-    cold.profiles
-        .insert("decode".to_owned(), "cold-decode".to_owned());
+    cold.labels = vec!["tier=gold".to_owned()];
+    let Some(ProfileNames::Sides(sides)) = &mut cold.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("decode".to_owned(), "cold-decode".to_owned());
     document.bindings.insert(0, cold);
     document
 }
@@ -58,8 +60,10 @@ fn cold_pairs_document() -> PolicySpec {
     document.profiles.insert("cold".to_owned(), prefill);
     let mut cold = document.bindings[0].clone();
     cold.matcher.uncached_tokens = Some(BOUND);
-    cold.profiles
-        .insert("prefill".to_owned(), "cold".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut cold.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "cold".to_owned());
     document.bindings.insert(0, cold);
     document
 }
@@ -236,7 +240,7 @@ fn an_encode_request_is_asked_the_canary_of_the_binding_its_estimate_names() {
     let mut next = document.profiles["decode"].clone();
     next.pick = "passthrough".into();
     document.profiles.insert("next-decode".to_owned(), next);
-    let canary = r#"{ "profiles": { "decode": "next-decode" }, "percent": 100 }"#;
+    let canary = r#"{ "profile": { "decode": "next-decode" }, "percent": 100 }"#;
     document.bindings[0].canary = serde_json::from_str(canary).ok();
     assert!(document.bindings[0].canary.is_some(), "{canary}");
     let (engine, index) = over_an_index(&document);
@@ -296,8 +300,10 @@ fn an_encode_request_that_names_its_worker_takes_no_estimate() {
     document.profiles.insert("cold-decode".to_owned(), decode);
     let mut cold = document.bindings[0].clone();
     cold.matcher.uncached_tokens = Some(BOUND);
-    cold.profiles
-        .insert("decode".to_owned(), "cold-decode".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut cold.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("decode".to_owned(), "cold-decode".to_owned());
     document.bindings.insert(0, cold);
     let (engine, index) = over_an_index(&document);
     assert!(engine.spec().names_target());
@@ -360,7 +366,7 @@ fn a_named_encode_request_goes_by_one_estimate() {
             let admission = serde_json::from_value(load_limited(limits));
             let admission = admission.expect("a well-formed admission");
             document.admissions.insert("batch".to_owned(), admission);
-            document.bindings[1].admission = Some(BindingAdmission::Named("batch".to_owned()));
+            document.bindings[1].admission = Some("batch".to_owned());
         }
         let (engine, index) = over_an_index(&document);
         let three = named::gold_lists([&[true, false], &[true], &[true]]);
@@ -454,7 +460,7 @@ fn a_declined_request_with_an_item_is_charged_by_the_binding_its_estimate_names(
     let admission = serde_json::from_value(json!({ "rate_limits": limits }));
     let admission = admission.expect("a well-formed admission");
     document.admissions.insert("cold".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("cold".to_owned()));
+    document.bindings[0].admission = Some("cold".to_owned());
     let (engine, index) = over_an_index(&document);
     let three = Three::of([2, 2, 1], |_, _| false);
     let said: Said<'_> = (&[PLAIN], &[1; 2]);

@@ -1031,10 +1031,9 @@ The interfaces that a gateway or a plugin builds on stay.
 | A pair's wait for a prefill or decode worker | A line of the gateway's own, set by five flags. A request can wait twice. | The scheduler's queue: one wait. A gateway that runs a spec refuses the five flags. |
 | A decode worker's free places | Each decode worker states its own number, and a request takes one place for each sub-request. | A load limit on `candidate.in_flight`, against the worker's own number by `load.max_running`. A request counts once. |
 | The metric that an admission's load limits must name | A `sent.` name. | A `sent.` name, or `candidate.in_flight`. |
-| A binding | It has settings: `overload`, `routing_key`, `sessions`, `match.phase` and `match.labels`. It names its profile by two keys. | Who and what: `match`, and the names of things defined elsewhere. One key names the profile. |
+| A binding | It has settings: `overload`, `routing_key`, `match.phase` and `match.labels`. It names its profile by two keys. | Who and what: `match`, and the names of things defined elsewhere. One key names the profile. |
 | A single request, where the first binding that matches is of `pd-pair` or `epd` | It is refused with 501. | It passes over that binding, and the next that matches decides. A spec writes those bindings first, and the spec check says so where it does not. |
 | The routing key | Each binding states its own. | The spec states one, under `view`. |
-| A sticky rule | A block inside a binding. | A named rule of the top-level block `sessions`. |
 | A tenant that a binding or a canary names | It needs no entry. | It is listed under `tenants`, as a tenant that a rate limit names is. |
 
 ## Open questions

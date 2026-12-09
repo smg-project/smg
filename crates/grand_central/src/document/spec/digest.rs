@@ -7,7 +7,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     is_default, Admission, BindingSpec, ExplainSpec, IndexSpec, NamedPlugin, PlansSpec, PolicySpec,
-    ProfileSpec, SignalSpec, SpecError, TenantSpec, ViewSpec,
+    ProfileSpec, SessionsSpec, SignalSpec, SpecError, TenantSpec, ViewSpec,
 };
 
 impl PolicySpec {
@@ -36,6 +36,7 @@ impl PolicySpec {
             signals,
             plugins,
             profiles,
+            sessions,
             admissions,
             tenants,
             plans,
@@ -50,6 +51,7 @@ impl PolicySpec {
             signals,
             plugins,
             profiles,
+            sessions,
             admissions,
             tenants,
             plans,
@@ -78,6 +80,8 @@ struct Lineless<'a> {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     plugins: &'a BTreeMap<String, NamedPlugin>,
     profiles: &'a BTreeMap<String, ProfileSpec>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    sessions: &'a BTreeMap<String, SessionsSpec>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     admissions: &'a BTreeMap<String, Admission>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]

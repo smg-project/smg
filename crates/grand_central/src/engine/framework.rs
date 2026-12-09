@@ -6913,10 +6913,12 @@ impl Plan {
 }
 
 /// The profile a binding resolves a phase to, by position; `None` when the
-/// binding's plan has no side for the phase: a single or an encode request
-/// under the pair plan, a single request under `epd`. The host and the spec
-/// disagree there, and the decision is declined by the binding, as a pair
-/// decision under a single binding is.
+/// binding's plan has no profile for the phase: a single or an encode
+/// request under the pair plan, a single request under `epd`. A request of
+/// such a phase passes over the binding ([`Binding::covers`]), so no
+/// lookup by a phase hands it one. A pair decision under a binding of the
+/// single plan is another thing: that binding takes the pair's prefill as
+/// a request that stands alone, and the pair is declined.
 fn profile_index(binding: &Binding, phase: Phase) -> Option<u16> {
     match (binding.plan, phase) {
         (Plan::Single, _) | (Plan::PdPair | Plan::Epd { .. }, Phase::Prefill) => {
@@ -6986,8 +6988,8 @@ fn shadow_index(binding: &Binding, phase: Phase) -> Option<u16> {
 pub struct Binding {
     /// A model glob: `*`, `prefix*`, `*suffix` or an exact id.
     pub model: String,
-    /// The phases the binding covers; empty covers every phase.
-    pub phases: Vec<Phase>,
+    /// The sides one decision of the binding fills. A request of a phase
+    /// that the plan has no profile for passes over the binding.
     pub plan: Plan,
     /// The profile for a single decision, and the prefill side of a pair.
     pub profile: u16,
@@ -7008,15 +7010,14 @@ pub struct Binding {
 
 impl Binding {
     /// The binding of the models `model` names to the profile at `profile`,
-    /// as a document's binding that states those two and nothing else:
-    /// every phase, the `single` plan, no shadow and no session rule. A
-    /// caller assigns the rest over it. Code outside this crate starts
-    /// here: the record gains fields, so no literal of it builds there.
+    /// as a document's binding that states those two and nothing else: the
+    /// `single` plan, no shadow and no session rule. A caller assigns the
+    /// rest over it. Code outside this crate starts here: the record gains
+    /// fields, so no literal of it builds there.
     #[must_use]
     pub fn of(model: String, profile: u16) -> Self {
         Self {
             model,
-            phases: Vec::new(),
             plan: Plan::Single,
             profile,
             decode_profile: None,
@@ -7030,25 +7031,17 @@ impl Binding {
         (self.plan == Plan::Single).then_some(self.shadow).flatten()
     }
 
-    /// Whether a request of `model` in `phase` resolves to the binding,
-    /// where no binding in front of it matches. `glob` is what the
-    /// binding's pattern asks ([`Self::pattern`]): an engine reads it once,
-    /// when it is built ([`Entry`]).
-    #[inline(always)]
-    fn matches_as(&self, glob: &Glob, model: &str, phase: Phase) -> bool {
-        // One id is the commonest pattern: asked first, by a plain branch.
-        let model_ok = if matches!(glob, Glob::Exact) {
-            self.model == model
-        } else {
-            glob.covers(&self.model, model)
-        };
-        model_ok && self.covers(phase)
-    }
-
-    /// Whether the binding's phase list covers `phase`: an empty list
-    /// covers each.
+    /// Whether the binding's plan has a profile for a request of `phase`
+    /// ([`profile_index`]). The one profile of the `single` plan decides a
+    /// request of any phase that stands alone. A plan of several sides has
+    /// one for each of its sides' phases. A request of any other phase
+    /// passes over the binding: a single request over a pair's, and a
+    /// request of the encode phase over a `pd-pair` binding.
+    ///
+    /// The build and the validator ask it, once a document. A request's
+    /// lookup asks the byte that the engine keeps of it ([`Entry::covers`]).
     fn covers(&self, phase: Phase) -> bool {
-        self.phases.is_empty() || self.phases.contains(&phase)
+        profile_index(self, phase).is_some()
     }
 
     /// The model pattern, as its stars read.
@@ -7274,10 +7267,7 @@ pub(crate) enum ShadowRows {
     /// keep the record for the shadow alone while a live profile reads
     /// the record of the same model ([`live_reader_beside`]): a model
     /// keeps one record under one bound. A pair's decode side is such a
-    /// reader in its decode pool. Take a decode binding listed ahead of
-    /// the pair's whose live profile is named no row: beside that side
-    /// its shadow is not asked where the shadow reads the record,
-    /// whichever way it reads it.
+    /// reader in its decode pool.
     Apart,
     /// A side at a time: the binding is a pair's, and a side that names
     /// a shadow is decided once more by it ([`Engine::shadow_side`]). A
@@ -7460,25 +7450,19 @@ fn side_shadows(binding: &Binding, live: &[bool], marks: &[Marks]) -> [SideShado
 /// pool is read by one ruling of its warming rows and keeps one record
 /// of sent prefixes: those of the profile a request of the pool's phase
 /// asked alone resolves to ([`Engine::pool_rule_for`],
-/// [`Engine::pool_record_for`]). That profile is the pair's side profile
-/// unless a binding of that phase is listed ahead of the pair's. Even
-/// then a decode pool keeps the record the pair's decode profile reads,
-/// where that binding's profile reads none. A side reads the record its
-/// pool keeps by its own profile's word of it
+/// [`Engine::pool_record_for`]). A side reads the record its pool keeps
+/// by its own profile's word of it
 /// ([`Engine::side_reads_sent_alone`]). A shadow profile of another
 /// ruling than its side's, or of another reading of the record, would
 /// be handed another column live. One that reads no column is handed
 /// none either way.
 ///
-/// Two limits stand. A pair decided over a store's rows is handed each
+/// A pair decided over a store's rows is handed each
 /// row's admission age and no overlap: a side reads no holder of a
 /// prefix there, live or in its shadow, so the test skips more than
 /// that column tells apart. A prefill-decode pair decided over worker
-/// lists reads its holders, a side at a time. And the test compares the
-/// binding's own two profiles: under a binding of the side's phase
-/// listed ahead of the pair's, the pool carries that binding's ruling,
-/// and its record where its profile reads one, for the live side and
-/// for its shadow alike, and the test still answers by the pair's two.
+/// lists reads its holders, a side at a time. The test compares the
+/// binding's live and shadow profiles for that side.
 fn side_reads_another_column(
     binding: &Binding,
     side: PairSide,
@@ -7519,7 +7503,7 @@ fn reads_another_column(live: u16, second: u16, named_by: &[NamedBy], needs: &[N
 /// ([`Engine::pool_record_for`]): a pool that kept it for a shadow alone
 /// would write under the bound that live profile's entries stand under.
 ///
-/// The answer is of the document, by the bindings' patterns, phase lists
+/// The answer is of the document, by the bindings' patterns, plans
 /// and order: no membership is asked. It is one word for the binding, so
 /// it says yes for each of its models where it is so for one. It reads
 /// two bindings at a time, so it says yes too where a third takes the
@@ -7527,10 +7511,7 @@ fn reads_another_column(live: u16, second: u16, named_by: &[NamedBy], needs: &[N
 /// pool keeps the record for it ([`Engine::reads_sent_for`]).
 ///
 /// A pair's decode profile counts wherever the pair is found by its
-/// prefill, whichever binding's phase list covers the decode phase. The
-/// pair decides its decode side under its own binding, and the decode
-/// pool keeps the record for that side where the profile a decode
-/// request asked alone resolves to reads none.
+/// prefill. The decode pool keeps the record where that profile reads it.
 fn live_reader_beside(bindings: &[Binding], at: usize, named_by: &[NamedBy]) -> bool {
     let Some(own) = bindings.get(at) else {
         return false;
@@ -7541,8 +7522,7 @@ fn live_reader_beside(bindings: &[Binding], at: usize, named_by: &[NamedBy]) -> 
             .is_some_and(|by| by.sent)
     };
     let reads = |other: &Binding, phase: Phase| other.covers(phase) && sent(other, phase);
-    // A pair is found by its prefill alone, and its decode side reads
-    // the decode pool whatever its own phase list says of that phase.
+    // A pair is found by its prefill. Its decode side reads the decode pool.
     let side = |other: &Binding| {
         matches!(other.plan, Plan::PdPair | Plan::Epd { .. })
             && other.covers(Phase::Prefill)
@@ -7562,9 +7542,7 @@ fn live_reader_beside(bindings: &[Binding], at: usize, named_by: &[NamedBy]) -> 
             !takes && (side(other) || PHASES.iter().any(|&phase| reads(other, phase)))
         } else {
             // This binding is found first: the other decides a pool of
-            // a model of its own only in a phase this one leaves. A pair
-            // left the prefill lookup decides its decode side too, in
-            // the decode pool, whether or not this one covers that phase.
+            // a model of its own only in a phase this one leaves.
             let left = |&phase: &Phase| !own.covers(phase) && reads(other, phase);
             (!own.covers(Phase::Prefill) && side(other)) || PHASES.iter().any(left)
         }
@@ -7593,6 +7571,14 @@ pub struct Engine {
     /// engine's lookup of a request's binding then reads it
     /// ([`Self::entry`], [`Self::binding_position`], a shadow's run).
     by_model: Option<Box<ByModel>>,
+    /// The phases at which the document's first binding takes every
+    /// request, whatever its model: its pattern is `*`, and its plan has a
+    /// profile for the phase ([`Entry::covers`]), a bit each by the
+    /// phase's slot. Zero where the first binding names a model, and under
+    /// a document of no binding. A walk tests this byte first
+    /// ([`Self::walk`]): where the phase's bit stands, no binding is
+    /// passed and no model's text is read.
+    every_model: u8,
     /// A shadow's placing assignment beside each binding, in the same
     /// order. Empty when no binding names a shadow.
     shadow_placing: Box<[Option<Assignment>]>,
@@ -8858,12 +8844,12 @@ impl ByModel {
                 (_, None) => return miss(),
             };
             let entry = &bindings[at];
-            // A binding of the id names the model whole: its phase list is
-            // all that is left to ask.
+            // The id matches the model. Ask whether the plan has a
+            // profile for this phase.
             let matches = if named {
-                entry.binding.covers(phase)
+                entry.covers(phase)
             } else {
-                entry.binding.matches_as(&entry.glob, model, phase)
+                entry.takes(model, phase)
             };
             if matches {
                 return Some(at);
@@ -8944,6 +8930,11 @@ struct Entry {
     /// What the binding's model pattern asks ([`Binding::pattern`]), read
     /// once when the engine is built.
     glob: Glob,
+    /// The phases the binding's plan has a profile for
+    /// ([`Binding::covers`]), a bit each by the phase's slot ([`slot`]).
+    /// Written once when the engine is built: a lookup's cover test is
+    /// one load and one test of this byte ([`Self::covers`]).
+    covered: u8,
     /// The assignment that places a request of the binding ([`placed_by`]):
     /// the rule's own, or `delegate` where no rule stands, as the binding's
     /// profile reads it under the single plan. Written once when the engine
@@ -9057,13 +9048,37 @@ const _: () = {
     }
 };
 
+impl Entry {
+    /// Whether a request of `model` in `phase` resolves to the binding,
+    /// where no binding in front of it matches: its pattern covers the
+    /// model, and its plan has a profile for the phase.
+    #[inline(always)]
+    fn takes(&self, model: &str, phase: Phase) -> bool {
+        // One id is the commonest pattern: asked first, by a plain branch.
+        let named = if matches!(self.glob, Glob::Exact) {
+            self.binding.model == model
+        } else {
+            self.glob.covers(&self.binding.model, model)
+        };
+        named && self.covers(phase)
+    }
+
+    /// Whether the binding's plan has a profile for a request of `phase`
+    /// ([`Binding::covers`]), by the byte that the build kept: one load
+    /// and one test.
+    #[inline(always)]
+    fn covers(&self, phase: Phase) -> bool {
+        self.covered & (1 << slot(phase)) != 0
+    }
+}
+
 /// What a binding's sessions rule reads for a decision of `phase` beyond
 /// its profile's stages: the key under the view's headers, and the per-key
 /// counts its assignment and cap compare. It is the validator's summary,
 /// per binding. Nothing for the encode side of the `epd` plan: there a rule
 /// places the pair's two sides and no item, which goes by its side's
-/// policy. A single binding's rule places a request of every phase it
-/// covers, an encode request among them.
+/// policy. A single binding's rule places a request of every phase,
+/// an encode request among them.
 fn session_needs(binding: &Binding, phase: Phase) -> Needs {
     let item = phase == Phase::Encode && matches!(binding.plan, Plan::Epd { .. });
     binding
@@ -9436,10 +9451,7 @@ impl Engine {
         #[cfg(feature = "in-process")]
         let (mut a_prefill, mut every_prefill, mut prefills_read) = (false, false, true);
         for phase in PHASES {
-            for binding in bindings
-                .iter()
-                .filter(|b| b.phases.is_empty() || b.phases.contains(&phase))
-            {
+            for binding in bindings.iter().filter(|b| b.covers(phase)) {
                 let index = profile_index(binding, phase).map(usize::from);
                 #[cfg(feature = "in-process")]
                 if phase == Phase::Prefill {
@@ -9486,10 +9498,7 @@ impl Engine {
         // first binding that covers the side's phase: each side's slot also
         // carries that side's profile of every pair binding a prefill
         // lookup can reach. A `pd-pair` binding names no encode side.
-        for binding in bindings
-            .iter()
-            .filter(|b| b.phases.is_empty() || b.phases.contains(&Phase::Prefill))
-        {
+        for binding in bindings.iter().filter(|b| b.covers(Phase::Prefill)) {
             if matches!(binding.plan, Plan::PdPair | Plan::Epd { .. }) {
                 for side in PAIR_SIDES {
                     if let Some(&own) =
@@ -9672,7 +9681,7 @@ impl Engine {
         let keepers = StagePlace::keepers(&profiles);
         // The engine's own: the session table follows a dispatch, and at a
         // release takes back the claim of a decision its commit refused or
-        // of a late decision, where a binding states a sessions rule. At an
+        // of a late decision, where a binding names a sessions rule. At an
         // issue the engine does nothing but tell its stages: the record of
         // dispatched prefixes is its host's to write, where the host decides.
         let own = if bindings.iter().any(|binding| binding.sessions.is_some()) {
@@ -9892,6 +9901,9 @@ impl Engine {
                     holders_by: binding.profile,
                     sides: u32::try_from(place).ok().filter(|_| shadowed),
                     glob: binding.pattern().glob(),
+                    covered: PHASES.iter().fold(0, |bits, &phase| {
+                        bits | (u8::from(binding.covers(phase)) << slot(phase))
+                    }),
                     placing: placed_by(declared, by_assignment),
                     vetoed: AllVetoed::default(),
                     sides_placed,
@@ -9907,6 +9919,9 @@ impl Engine {
             })
             .collect::<Vec<Entry>>();
         let by_model = ByModel::of(&bindings);
+        let of_every_model = |first: &&Entry| matches!(first.glob, Glob::Any);
+        let first = bindings.first().filter(of_every_model);
+        let every_model = first.map_or(0, |first| first.covered);
         #[cfg(feature = "in-process")]
         let shadow_rings = bindings.iter().any(|entry| {
             let shadow = entry.binding.single_shadow().map(usize::from);
@@ -9919,6 +9934,7 @@ impl Engine {
             profiles: profiles.into_iter().map(Arc::new).collect(),
             bindings,
             by_model,
+            every_model,
             shadow_placing: shadow_placing.into_boxed_slice(),
             shadow_rows: shadow_rows.into_boxed_slice(),
             shadow_sides: shadow_sides.into_boxed_slice(),
@@ -10226,7 +10242,7 @@ impl Engine {
     /// the rows of the standing count under the same settings, and the
     /// standing engine told that count each end, under a document that
     /// stated a load limit too. Such a count takes ends on as the count
-    /// before it did ([`DispatchCredit::ends_carried`]). So does a load
+    /// before it did ([`DispatchCredit::ends_behind`]). So does a load
     /// limit's count that took a copy of the count its load limit read: the
     /// copy holds that count's ended sends, and is handed each later word
     /// ([`Self::copy_before`]).
@@ -10244,10 +10260,7 @@ impl Engine {
         if !self.ends_sends() {
             return;
         }
-        match stood.filter(|_| standing.ends_sends()) {
-            Some(since) => credit.ends_carried(since),
-            None => credit.ends_from(self.generation),
-        }
+        credit.ends_behind(stood.filter(|_| standing.ends_sends()), self.generation);
     }
 
     /// Keeps the standing engine's profile objects where nothing they were
@@ -11323,9 +11336,8 @@ impl Engine {
     /// binding matches. Only a
     /// request that lends a ring pays for the answer: one lookup of its
     /// binding, which names a pair's decode profile too. A decode asked
-    /// again is answered for a decode request's own binding, which a
-    /// document may order ahead of the pair's, as [`Self::sample_for`]
-    /// answers. A caller that writes a request's facts itself asks it
+    /// again uses the decode lookup, as [`Self::sample_for`] does.
+    /// A caller that writes a request's facts itself asks it
     /// before it takes the place with the request's keys
     /// ([`KeySources::derive_keys`](crate::document::KeySources::derive_keys)).
     /// For a model whose first binding asks a fact of the request the
@@ -11718,13 +11730,12 @@ impl Engine {
     ///
     /// Under a pair binding that says `override: allowed` the decode side
     /// holds every profile's needs and marks: a pair that names its
-    /// profile is decided by it on that side, whatever binding covers the
-    /// decode phase first. The encode side stays the binding's own.
+    /// profile is decided by it on that side. The encode side stays the
+    /// binding's own.
     ///
     /// Under a pair binding that names a canary the side holds the reads of
     /// the canary's profiles too ([`Self::with_canary_reads`]): a pair the
-    /// canary takes is decided by them, whatever binding covers the decode
-    /// phase first.
+    /// canary takes is decided by them.
     fn pair_side<const SHADOWED: bool>(&self, model: &str, side: Phase) -> (Needs, Marks) {
         match self.entry(model, Phase::Prefill) {
             Some(entry) => self
@@ -11765,8 +11776,8 @@ impl Engine {
     /// The pair binding of `model` where one binding takes the model's
     /// every request: the binding its prefill lookup resolves to, where
     /// that binding's plan pairs (`pd-pair` or `epd`). Both sides of a pair
-    /// decision run under it then ([`Self::decide_pair`]), whatever binding
-    /// covers the decode phase first. `None` too where a request's facts
+    /// decision run under it then ([`Self::decide_pair`]).
+    /// The answer is also `None` where a request's facts
     /// choose among the model's pair bindings: a pair's decision finds its
     /// binding by its request there ([`Self::pair_entry_of`]), and what a
     /// host asks here of the model alone is answered as for a model with
@@ -11900,7 +11911,7 @@ impl Engine {
         let mut held: HashMap<(&str, Phase), usize> = HashMap::new();
         for (at, entry) in (0..).zip(&self.bindings) {
             let binding = &entry.binding;
-            let covers = |phase| binding.phases.is_empty() || binding.phases.contains(&phase);
+            let covers = |phase| binding.covers(phase);
             let own = |phase| {
                 profile_index(binding, phase)
                     .and_then(|index| self.profile_needs.get(usize::from(index)))
@@ -11989,7 +12000,7 @@ impl Engine {
     }
 
     /// Whether a sessions rule of this engine can stand over a picker that
-    /// picks by itself, as an override of it: some binding states a rule,
+    /// picks by itself, as an override of it: some binding names a rule,
     /// and some profile's picker does not leave its placement to one
     /// ([`Self::placed_by_rule`]). One word of the build for the whole
     /// document, whichever binding or canary runs such a profile. `false`
@@ -12010,10 +12021,7 @@ impl Engine {
     fn entry(&self, model: &str, phase: Phase) -> Option<&Entry> {
         match &self.by_model {
             Some(by_model) => by_model.entry(&self.bindings, model, phase),
-            None => {
-                let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, model, phase))
-            }
+            None => self.walk(model, phase).map(|(_, entry)| entry),
         }
     }
 
@@ -12029,11 +12037,38 @@ impl Engine {
     }
 
     /// The place of the first binding that matches a request of `model`
-    /// at `phase`, by a walk of the bindings in the document's order.
+    /// at `phase`, by a walk of the bindings in the document's order
+    /// ([`Self::walk`]).
     #[inline(always)]
     fn walked(&self, model: &str, phase: Phase) -> Option<usize> {
-        let mut bindings = self.bindings.iter();
-        bindings.position(|entry| entry.binding.matches_as(&entry.glob, model, phase))
+        self.walk(model, phase).map(|(at, _)| at)
+    }
+
+    /// The first binding that matches a request of `model` at `phase`,
+    /// with its place, under a document that the engine walks: none of its
+    /// bindings asks a fact of the request.
+    ///
+    /// One test stands ahead of the walk. Where the document's first
+    /// binding is of every model and its plan has a profile for the phase
+    /// ([`Self::every_model`]), that binding is the answer: no binding is
+    /// passed and no model's text is read.
+    ///
+    /// The walk is a plain loop, read inside each caller: the model and
+    /// the phase stay in registers there. A walk that stands apart as a
+    /// function of its own costs a spec of several bindings a call at
+    /// each lookup, and one that is handed its state through its caller's
+    /// memory costs more.
+    #[inline(always)]
+    fn walk(&self, model: &str, phase: Phase) -> Option<(usize, &Entry)> {
+        if self.every_model & (1 << slot(phase)) != 0 {
+            return self.bindings.first().map(|first| (0, first));
+        }
+        for (at, entry) in self.bindings.iter().enumerate() {
+            if entry.takes(model, phase) {
+                return Some((at, entry));
+            }
+        }
+        None
     }
 
     pub(crate) fn binding_at(&self, at: u32) -> Option<&Binding> {
@@ -12067,9 +12102,8 @@ impl Engine {
     /// call runs under that binding too ([`Self::decode_again`]). It is the
     /// binding the pair's first decision ran under where the call states
     /// again what that request stated to a binding's match, and a pair's
-    /// two records then name one binding. A binding of the decode phase
-    /// listed ahead of the pair's decides a decode asked alone, and no
-    /// pair's. A host names that call's sampled record by this position.
+    /// two records then name one binding. A host names that call's
+    /// sampled record by this position.
     /// `None` where the prefill lookup finds no pair: the call then runs
     /// under the first binding its model's requests can take, where that
     /// one pairs ([`Self::pair_first_taker`]), and its record names no
@@ -12091,11 +12125,9 @@ impl Engine {
     /// first binding that matches, by the phase's own lookup, states a plan
     /// that decides the phase with its pair ([`Plan::pairs`]). Any other
     /// request stands alone, and one that no binding matches does too: one
-    /// profile decides it over the one list of its phase. A binding of one
-    /// profile listed ahead of the pair's for the decode phase so decides
-    /// a decode asked alone. Where a request's facts choose among the
-    /// model's bindings, the first of them answers ([`Self::first_taker`]):
-    /// they state one plan.
+    /// profile decides it over the one list of its phase. Where a request's
+    /// facts choose among the model's bindings, the first of them answers
+    /// ([`Self::first_taker`]). They state one plan.
     #[cfg(feature = "in-process")]
     pub(crate) fn pairs(&self, model: &str, phase: Phase) -> bool {
         self.first_taker(model, phase)
@@ -12179,8 +12211,8 @@ impl Engine {
         own.same_test(others) && keyed(live) == keyed(shadow)
     }
 
-    /// The profile a request resolves to for its phase; `None` when no
-    /// binding matches or the binding's plan has no side for the phase.
+    /// The profile a request resolves to for its phase. `None` when no
+    /// binding matches the model with a profile for that phase.
     /// `None` too for a model whose first binding asks a fact of the
     /// request: its requests resolve to more than one profile
     /// ([`Self::binding`]).
@@ -12292,9 +12324,7 @@ impl Engine {
 
     /// [`Self::reads_sent_alone_for`] of the profile that decides `side` of
     /// `model`'s pair: the side's profile of the model's pair binding
-    /// ([`Self::pair_binding`]). That is the profile a request of the
-    /// side's phase asked alone resolves to, unless a binding of that
-    /// phase is listed ahead of the pair's. The side's column is filled by
+    /// ([`Self::pair_binding`]). The side's column is filled by
     /// this word, whichever profile its pool keeps the record for
     /// ([`Self::pool_record_for`]): the pool's table reads it once, beside
     /// that record's word, and no decision asks it here. `false` where the
@@ -12342,35 +12372,17 @@ impl Engine {
     /// the same model ([`live_reader_beside`]): the entries kept for a
     /// shadow share a bound with no live reader's.
     ///
-    /// A decode pool is read by its model's pair too: the pair's decode
-    /// side runs under the pair's binding ([`Self::pair_binding`]),
-    /// whatever binding a decode request asked alone resolves to. Where
-    /// that request's profile reads no record, the pool keeps the one
-    /// the pair's decode profile reads: that side is a live reader of
-    /// the model's record. So a decode pool keeps a record, in this
-    /// order, for that request's profile where it reads one, for the
-    /// pair's decode profile, and for the shadow as above.
-    ///
-    /// The word is the word of the single decision's reader over the
-    /// pool, and never a pair's side's: a side reads the record by its
-    /// own profile's word ([`Self::side_reads_sent_alone`]). So for the
-    /// pair's decode profile the pool keeps the record and the word is
-    /// `false`: a decode request asked alone is decided there by a
-    /// profile that reads no record, and no single reader reads alone.
-    /// That decision keeps the index's holders first. Handed its column
-    /// whole, or named its rows under a hash index, it reads and writes
-    /// the record as a profile that reads cache events does: its table
-    /// holds no tree for a column, since the word of
-    /// [`Self::reads_sent_for`] is false there. Named its rows under a
-    /// tree index it reads no record and writes none.
+    /// A pair's decode side runs under the pair's binding
+    /// ([`Self::pair_binding`]). The decode pool checks the live profile,
+    /// then the pair's decode profile, then the shadow as above. The side
+    /// reads the record by its own profile's word
+    /// ([`Self::side_reads_sent_alone`]).
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn pool_record_for(&self, model: &str, phase: Phase) -> Option<bool> {
         if self.reads_sent_for(model, phase) {
             return Some(self.reads_sent_alone_for(model, phase));
         }
-        // A pair's decode side reads the decode pool, whichever binding
-        // the phase resolves to. Its word is its own: the single decision
-        // over the pool is no reader of the record.
+        // A pair's decode side reads the decode pool by its own profile.
         let side = (phase == Phase::Decode)
             .then(|| self.pair_binding(model))
             .flatten()
@@ -12906,8 +12918,8 @@ impl Engine {
     }
 
     /// The binding a request resolves to, with its profile for the phase,
-    /// by the engine's lookup ([`Self::entry`]); `None` when no binding
-    /// matches or the binding's plan has no side for the phase.
+    /// by the engine's lookup ([`Self::entry`]). `None` when no binding
+    /// matches the model with a profile for that phase.
     fn resolve(&self, model: &str, phase: Phase) -> Option<(&Entry, u16, &Profile)> {
         let entry = self.entry(model, phase)?;
         let index = profile_index(&entry.binding, phase)?;
@@ -13650,6 +13662,7 @@ impl Engine {
             holders_by: _,
             sides: _,
             glob: _,
+            covered: _,
             placing,
             vetoed,
             sides_placed: _,
@@ -13985,7 +13998,7 @@ impl Engine {
             }
             None => {
                 let mut bound = self.bindings.iter().zip(&self.shadow_placing);
-                bound.find(|(entry, _)| entry.binding.matches_as(&entry.glob, model, phase))?
+                bound.find(|(entry, _)| entry.takes(model, phase))?
             }
         };
         let placing = (*placing)?;

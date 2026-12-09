@@ -732,17 +732,18 @@ async fn the_bound_controller_dials_through_the_connector_the_run_is_handed() {
     let dials = Some(Arc::clone(&handed));
     let bound = bind(config, StageRegistry::builtin(), dials, &[], source).await;
     let held = bound.expect("binds").workers();
-    let connector = held.connector().expect("the handed connector");
-    assert!(Arc::ptr_eq(connector, &handed));
+    assert!(Arc::ptr_eq(&held.registration_connector(), &handed));
 
     let config = parse(&EPHEMERAL).config().expect("the flags are in order");
     let dir = tempfile::tempdir().expect("a temp dir");
     let source = SpecSource::Store(dir.path().to_owned());
     let bound = bind(config, StageRegistry::builtin(), None, &[], source).await;
     let held = bound.expect("binds").workers();
-    let connector = held.connector().expect("the stock bind's connector");
-    assert!(!Arc::ptr_eq(connector, &handed));
+    let connector = held.registration_connector();
+    assert!(!Arc::ptr_eq(&connector, &handed));
     assert_eq!(format!("{connector:?}"), "GrpcConnector");
+    // Two asks answer one allocation: the stock bind handed it.
+    assert!(Arc::ptr_eq(&connector, &held.registration_connector()));
 }
 
 /// A spec file's document names the stages the run is handed: a stage
@@ -852,9 +853,11 @@ async fn a_spec_file_that_names_a_stage_in_need_of_the_lifecycle_starts() {
 async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join("policy.yaml");
-    let pair = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  q:\n    pick: random\nbindings:\n  - plan: pd-pair\n    profiles:\n      prefill: q\n      decode: q\n";
-    let rule = "    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n";
-    let untold = format!("{rule}      rule_placed: untold\n");
+    let pair = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\n\
+        profiles:\n  q:\n    pick: random\nbindings:\n  \
+        - plan: pd-pair\n    profile:\n      prefill: q\n      decode: q\n";
+    let rule = "sessions:\n  sticky:\n    sticky_header: x-session-id\n    inflight_cap: 65535\n";
+    let untold = format!("{rule}    rule_placed: untold\n");
     let start = |document: String| {
         std::fs::write(&path, document).expect("the file");
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
@@ -863,8 +866,8 @@ async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
     };
     for document in [
         pair.to_string(),
-        format!("{pair}{rule}"),
-        format!("{pair}{untold}"),
+        format!("{pair}    sessions: sticky\n{rule}"),
+        format!("{pair}    sessions: sticky\n{untold}"),
     ] {
         let started = start(document).await;
         let controller = started.expect("a pair starts, under a rule and under none");
@@ -1378,10 +1381,13 @@ async fn a_document_whose_bindings_differ_on_the_overload_switch_ends_the_start(
 #[tokio::test]
 async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
     let dir = tempfile::tempdir().expect("a directory");
-    let head = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\n  r:\n    pick: random\nbindings:\n";
+    let head = "apiVersion: smg.policy/v1\ntenants: {acme: {}}\n\
+        view:\n  headers: [x-session-id]\nprofiles:\n  \
+        p:\n    pick: random\n  q:\n    pick: random\n  \
+        r:\n    pick: random\nbindings:\n";
     let long = "  - match:\n      prompt_tokens:\n        min: 4096\n";
-    let pair = "plan: pd-pair\n    profiles:\n      prefill: p\n      decode: q\n";
-    let epd = "plan: epd\n    profiles:\n      encode: r\n      prefill: p\n      decode: q\n";
+    let pair = "plan: pd-pair\n    profile:\n      prefill: p\n      decode: q\n";
+    let epd = "plan: epd\n    profile:\n      encode: r\n      prefill: p\n      decode: q\n";
     let paired = format!("{head}{long}    {pair}  - {pair}");
     let start = |source: SpecSource| {
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
@@ -1394,12 +1400,12 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
     let started = start(SpecSource::Store(store)).await;
     assert!(started.is_ok(), "the store: {:?}", started.err());
     let file = dir.path().join("spec.yaml");
-    let rule = "    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n";
+    let rule = "sessions:\n  sticky:\n    sticky_header: x-session-id\n    inflight_cap: 65535\n";
     let (tenant, band) = (
         "      tenant: acme\n",
         "      priority:\n        min: 100\n",
     );
-    let canary = "    canary:\n      percent: 5\n      profiles:\n        prefill: r\n";
+    let canary = "    canary:\n      percent: 5\n      profile:\n        prefill: r\n";
     // A binding of one profile, keyed with a target source.
     let named = "  - match:\n      model: other\n    profile: r\n    routing_key:\n      sources:\n        - header: x-routing-key\n        - header: x-target\n          target: true\n";
     // Two bindings of one profile, the first of which matches by the
@@ -1411,7 +1417,7 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
         format!("{head}{named}{estimated}"),
         paired,
         format!("{head}{long}    {pair}  - {pair}{named}"),
-        format!("{head}{long}    {pair}{rule}  - {pair}"),
+        format!("{head}{long}    {pair}    sessions: sticky\n  - {pair}{rule}"),
         format!("{head}{long}{tenant}    {pair}  - {pair}"),
         format!("{head}{long}{band}    {pair}  - {pair}"),
         format!("{head}{long}    {pair}{canary}  - {pair}"),

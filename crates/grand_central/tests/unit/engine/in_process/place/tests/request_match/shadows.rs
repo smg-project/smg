@@ -86,9 +86,10 @@ fn a_canary_draws_a_session_by_its_key_where_another_binding_names_a_shadow() {
           "next":{"filter":["healthy"],"pick":"random"},
           "turns":{"filter":["healthy"],"pick":"round-robin"},
           "twin":{"filter":["healthy"],"pick":"round-robin"}},
+        "sessions":{"sticky":{"sticky_header":"x-talk"}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
-           "sessions":{"sticky_header":"x-talk"},
+           "sessions":"sticky",
            "canary":{"profile":"next","percent":50}},
           {"match":{"model":"*"},"profile":"turns","shadow":"twin"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
@@ -152,11 +153,13 @@ fn a_request_beside_a_shadowed_binding_is_named_its_holders_by_its_own_word() {
         document.profiles.insert(name.to_owned(), plain);
     }
     let aware = document.bindings[0].clone();
-    let held = aware.profile.clone().expect("the preset's profile");
+    let Some(ProfileNames::One(held)) = aware.profile.clone() else {
+        panic!("expected one profile");
+    };
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":128}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(aware);
-    document.bindings[1].profile = Some("plain".to_owned());
+    document.bindings[1].profile = Some("plain".into());
     for binding in &mut document.bindings {
         binding.shadow = Some(ShadowSpec::Profile("twin".to_owned()));
     }
@@ -199,9 +202,10 @@ fn a_shadow_beside_a_key_and_a_rule_is_counted_for_each_request_of_its_binding()
         "profiles":{
           "turns":{"filter":["healthy"],"pick":"round-robin"},
           "twin":{"filter":["healthy"],"pick":"round-robin"}},
+        "sessions":{"sticky":{"ttl_s":600}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
-           "routing_key":{"sources":[{"header":"x-talk"}]},"sessions":{"ttl_s":600},
+           "routing_key":{"sources":[{"header":"x-talk"}]},"sessions":"sticky",
            "shadow":"twin"},
           {"match":{"model":"*"},"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
@@ -338,7 +342,9 @@ fn a_request_beside_a_shadowed_binding_is_named_its_holders_from_its_profiles_ow
     document.generation = 1;
     let mut document = keyed_by_block(document);
     let rest = document.bindings[0].clone();
-    let held = rest.profile.clone().expect("the preset's profile");
+    let Some(ProfileNames::One(held)) = rest.profile.clone() else {
+        panic!("expected one profile");
+    };
     let mut indexed = document.profiles[&held].clone();
     for stage in &mut indexed.score {
         if let ScoreSpec::Params(ScoreStage::PrefixAffinity(params)) = stage {
@@ -351,7 +357,7 @@ fn a_request_beside_a_shadowed_binding_is_named_its_holders_from_its_profiles_ow
     document.profiles.insert("plain".to_owned(), plain);
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":128}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
-    document.bindings[0].profile = Some("indexed".to_owned());
+    document.bindings[0].profile = Some("indexed".into());
     document.bindings.push(rest);
     document.bindings[1].shadow = Some(ShadowSpec::Profile("plain".to_owned()));
     let sum = StageRegistry::builtin().asking_by_placing_calls();

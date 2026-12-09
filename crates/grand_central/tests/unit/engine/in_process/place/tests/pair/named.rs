@@ -35,7 +35,7 @@ pub(super) fn gold(prefill: &str, decode: &str) -> &'static InProcess {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets");
     document.generation = 1;
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     let catalog = StageRegistry::builtin().holding_labels();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(applied.expect("the document validates")))
@@ -1342,11 +1342,11 @@ fn a_pair_that_names_its_worker_under_a_capped_sessions_rule_goes_there_or_nowhe
     // The stock rule with a cap of one request a session on a worker. Its
     // own header names are left out: the binding's sources name the key.
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = stock.bindings[0].sessions.clone().expect("the stock rule");
+    let mut rule = stock.rule(0).cloned().expect("the stock rule");
     rule.sticky_header.clear();
     rule.headers.clear();
     rule.inflight_cap = 1;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     let engine = hosted(engine_of(&document));
     let lists = Lists::of(3, 3);
     let classes = lists.every();

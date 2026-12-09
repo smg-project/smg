@@ -50,7 +50,7 @@ The gateway prints the spec that your current flags mean:
 ./target/debug/smg launch --worker-urls http://127.0.0.1:39411 http://127.0.0.1:39412 --policy round_robin --print-policy-spec > policy.yaml
 ```
 
-This starts nothing and opens no port: it writes 15 lines and exits.
+The command writes 14 lines and exits without starting the gateway or opening a port.
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -66,7 +66,6 @@ profiles:
 bindings:
 - match:
     model: '*'
-    phase: []
   profile: round_robin
 ```
 
@@ -132,7 +131,7 @@ Three other lines look wrong but are not:
 
 Wait for both "Activated" lines before you send a request: a request sent sooner meets only one worker.
 
-The gateway watches the spec file: an edit takes force about two seconds after you save it, with no restart.
+The gateway watches the spec file: an edit takes force about a second after you save it, with no restart.
 The path `policy.yaml` is relative to the folder you start the gateway in.
 
 ## 5. Send a request and read its decision
@@ -191,7 +190,6 @@ Make the key choose the worker: change three places of `policy.yaml`.
  bindings:
  - match:
      model: '*'
-     phase: []
    profile: round_robin
 +  routing_key:
 +    sources:
@@ -215,7 +213,6 @@ profiles:
 bindings:
 - match:
     model: '*'
-    phase: []
   profile: round_robin
   routing_key:
     sources:
@@ -232,7 +229,7 @@ Without it the gateway starts with no complaint, but every score is 0 and a key 
 The profile keeps its old name, `round_robin`, only to keep the edit small.
 
 Save the file, and leave the gateway running.
-About two seconds later its log says `an edit of the policy spec file is in force`, with the number it now runs the spec under.
+About a second later its log says `an edit of the policy spec file is in force`, with the number it now runs the spec under.
 An edit empties the kept decisions, as a restart does: an id from before it answers 404 with `"No decision of that request id is in the ring"`.
 The *ring* is the gateway's store of kept decisions: an older one leaves as new ones arrive.
 

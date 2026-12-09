@@ -666,6 +666,7 @@ mod under_controller {
     /// does not decide. Each profile takes its workers in turn.
     fn shadowed(canaried: bool) -> PolicySpec {
         let in_turn = || json!({ "filter": ["healthy"], "pick": "round-robin" });
+        let mut tenants = json!({});
         let mut profiles = json!({ "live": in_turn(), "twin": in_turn() });
         let mut binding = json!({
             "match": { "model": "*" },
@@ -673,12 +674,14 @@ mod under_controller {
             "shadow": "twin",
         });
         if canaried {
+            tenants[CANARIED] = json!({});
             profiles["next"] = in_turn();
             binding["canary"] = json!({ "profile": "next", "tenants": [CANARIED] });
         }
         let spec = json!({
             "apiVersion": "smg.policy/v1",
             "generation": 1,
+            "tenants": tenants,
             "profiles": profiles,
             "bindings": [binding],
         });

@@ -787,7 +787,7 @@ async fn the_sweeps_task_ends_the_absence_of_a_key_that_stays_away() {
     // rules: one second.
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the preset's rule");
     (rule.ttl_s, rule.sweep_s) = (1, 1);
     let spec = AppliedSpec::validate(&document).expect("the document validates");

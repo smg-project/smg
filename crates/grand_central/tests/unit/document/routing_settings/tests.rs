@@ -3,7 +3,8 @@ use serde_json::json;
 use super::{translation::label_refused, *};
 use crate::{
     document::spec::{
-        AppliedSpec, BindingSpec, IndexSpec, OverloadSpec, PlanName, Recovery, PRESETS,
+        AppliedSpec, BindingSpec, IndexSpec, OverloadSpec, PlanName, ProfileNames, Recovery,
+        PRESETS,
     },
     engine::{
         framework::{InTheWay, Place, Plan},
@@ -163,7 +164,7 @@ fn the_manual_policy_writes_the_bindings_session_rule() {
         assignment_mode: Assignment::MinGroup,
     };
     let rule = |document: &mut Value| {
-        let sessions = &mut document["bindings"][0]["sessions"];
+        let sessions = &mut document["sessions"]["manual"];
         sessions["ttl_s"] = json!(3600);
         sessions["sweep_s"] = json!(30);
         sessions["assignment"] = json!("min_group");
@@ -182,7 +183,7 @@ fn the_manual_policy_writes_the_bindings_session_rule() {
     .policy_document()
     .expect("a document");
     let for_ever = |document: &mut Value| {
-        let sessions = &mut document["bindings"][0]["sessions"];
+        let sessions = &mut document["sessions"]["manual"];
         sessions["ttl_s"] = json!(u32::MAX);
         sessions["sweep_s"] = json!(u32::MAX);
     };
@@ -204,7 +205,7 @@ fn the_manual_policy_writes_the_bindings_session_rule() {
     // manual preset's own is the one written. The single binding behind
     // the pair is the regular document's, under the same rule.
     let mut pair = PolicySpec::pair_presets("manual", "manual").expect("a pair of presets");
-    pair.bindings[0].sessions = preset("manual").bindings[0].sessions.clone();
+    pair.bindings[0].sessions = Some("manual".into());
     let both = RoutingSettings {
         mode: ModeSettings::PrefillDecode {
             prefill_policy: None,
@@ -214,10 +215,7 @@ fn the_manual_policy_writes_the_bindings_session_rule() {
     };
     assert_eq!(
         both.policy_document(),
-        Ok(with_single(
-            edited(pair, rule),
-            edited(preset("manual"), rule)
-        ))
+        Ok(with_single(pair, edited(preset("manual"), rule)))
     );
 
     // One manual side of a pair: the same rule, with that side named. It
@@ -225,21 +223,13 @@ fn the_manual_policy_writes_the_bindings_session_rule() {
     // own policy, as the gateway's own routing places each side by its
     // own. The view lists the rule's header whichever side is manual,
     // and the gateway's check takes the document.
-    let named = |side: &'static str| {
-        move |document: &mut Value| {
-            rule(document);
-            document["bindings"][0]["sessions"]["sides"] = json!([side]);
-            document["view"]["headers"] = json!(["x-smg-routing-key"]);
-        }
-    };
     let other = || Some(PolicySettings::RoundRobin);
     for (prefill, decode, presets, side) in [
         (None, other(), ("manual", "round_robin"), "prefill"),
         (other(), None, ("round_robin", "manual"), "decode"),
     ] {
         let pair = PolicySpec::pair_presets(presets.0, presets.1);
-        let mut pair = pair.expect("a pair of presets");
-        pair.bindings[0].sessions = preset("manual").bindings[0].sessions.clone();
+        let pair = pair.expect("a pair of presets");
         let one_side = RoutingSettings {
             mode: ModeSettings::PrefillDecode {
                 prefill_policy: prefill,
@@ -247,7 +237,14 @@ fn the_manual_policy_writes_the_bindings_session_rule() {
             },
             ..config(manual.clone())
         };
-        let expected = with_single(edited(pair, named(side)), edited(preset("manual"), rule));
+        let expected = edited(with_single(pair, preset("manual")), |document| {
+            rule(document);
+            document["bindings"][0]["sessions"] = json!("manual");
+            document["bindings"][1]["sessions"] = json!("manual_2");
+            document["sessions"]["manual_2"] = document["sessions"]["manual"].clone();
+            document["sessions"]["manual"]["sides"] = json!([side]);
+            document["view"]["headers"] = json!(["x-smg-routing-key"]);
+        });
         assert_eq!(one_side.policy_document().as_ref(), Ok(&expected), "{side}");
         assert_eq!(validated(&expected).err(), None, "{side}");
     }
@@ -326,7 +323,7 @@ fn the_sides_of_a_plan_share_one_list_of_key_sources() {
         let document = pair(prefill, decode).policy_document();
         let document = document.expect("a document of the two sides");
         let binding = &document.bindings[0];
-        let rule = binding.sessions.as_ref().expect("the manual policy's rule");
+        let rule = document.rule(0).expect("the manual policy's rule");
         assert_eq!(rule.sides, Some(vec![side.to_string()]), "{side}");
         assert!(rule.sticky_header.is_empty() && rule.headers.is_empty());
         assert_eq!(binding.routing_key, ring, "{side}");
@@ -339,7 +336,7 @@ fn the_sides_of_a_plan_share_one_list_of_key_sources() {
         overridden.routing_key_override.enabled = true;
         let document = overridden.policy_document();
         let document = document.expect("a document under the override");
-        let rule = document.bindings[0].sessions.as_ref();
+        let rule = document.rule(0);
         let rule = rule.expect("the manual policy's rule");
         assert_eq!(rule.sides, Some(vec![side.to_string()]), "{side}");
         assert_eq!(validated(&document).err(), None, "{side}");
@@ -352,7 +349,7 @@ fn the_sides_of_a_plan_share_one_list_of_key_sources() {
     let mut keyed = pair("manual", "prefix_hash");
     keyed.routing_key_override.headers = vec!["x-smg-routing-key".to_string()];
     let document = keyed.policy_document().expect("a document of the two");
-    let rule = document.bindings[0].sessions.as_ref();
+    let rule = document.rule(0);
     let rule = rule.expect("the manual policy's rule");
     assert_eq!(rule.sides, Some(vec!["prefill".to_string()]));
     assert_eq!(rule.sticky_header, "x-smg-routing-key");
@@ -489,10 +486,10 @@ fn with_encode_side(mut both: PolicySpec) -> PolicySpec {
     both.profiles.insert("encode".to_string(), ring);
     let sides = both.bindings.first_mut().expect("the pair's binding");
     sides.plan = Some(PlanName::Epd);
-    sides
-        .profiles
-        .insert("encode".to_string(), "encode".to_string());
-    sides.matcher.phase.insert(0, Phase::Encode);
+    let Some(ProfileNames::Sides(names)) = &mut sides.profile else {
+        panic!("the pair names its sides");
+    };
+    names.insert("encode".to_string(), "encode".to_string());
     both
 }
 
@@ -525,10 +522,8 @@ fn pair_alone(config: &RoutingSettings) -> Result<PolicySpec, RoutingSettingsErr
 /// the two phases of a pair, and behind it the binding and the profile
 /// of `single`, the main policy's regular document.
 fn with_single(mut pairs: PolicySpec, single: PolicySpec) -> PolicySpec {
-    for binding in &mut pairs.bindings {
-        binding.matcher.phase = vec![Phase::Prefill, Phase::Decode];
-    }
     pairs.profiles.extend(single.profiles);
+    pairs.sessions.extend(single.sessions);
     pairs.bindings.extend(single.bindings);
     pairs
 }
@@ -673,7 +668,7 @@ fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
         .expect("the plan of two families");
     assert_eq!(named.bindings.len(), 2);
     assert_eq!(named.bindings[0].plan, Some(PlanName::PdPair));
-    let rule = named.bindings[0].sessions.as_ref();
+    let rule = named.rule(0);
     let rule = rule.expect("the manual policy's rule");
     assert_eq!(rule.sides, Some(vec!["prefill".to_string()]));
     // A label is written into the plan that stands: the pair's binding
@@ -715,7 +710,7 @@ fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
 #[test]
 fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     let manual = || Some(at_flag_defaults("manual"));
-    let rule = preset("manual").bindings[0].sessions.clone();
+    let rule = preset("manual").rule(0).cloned();
     assert!(rule.is_some(), "the manual preset's rule");
     let encode_mode = |encode: Option<PolicySettings>, decode: Option<PolicySettings>| {
         ModeSettings::EncodePrefillDecode {
@@ -740,7 +735,7 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     assert_eq!(two_families.bindings[0].plan, Some(PlanName::PdPair));
     let three = pairs.policy_document().expect("the plan of three sides");
     assert_eq!(three, with_encode_side(two_families));
-    assert_eq!(three.bindings[0].sessions, rule);
+    assert_eq!(three.rule(0), rule.as_ref());
     assert_eq!(validated(&three).err(), None);
     assert_eq!(on_file(&three), None);
     // A label is written into that plan, between its two bindings.
@@ -761,8 +756,8 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     let three = unnamed.policy_document().expect("the plan of three sides");
     assert_eq!(three, with_encode_side(two_families));
     assert_eq!(three.bindings[0].plan, Some(PlanName::Epd));
-    assert_eq!(three.bindings[0].sessions, rule);
-    assert_eq!(three.bindings[1].sessions, rule);
+    assert_eq!(three.rule(0), rule.as_ref());
+    assert_eq!(three.rule(1), rule.as_ref());
     assert_eq!(validated(&three).err(), None);
     assert_eq!(on_file(&three), None);
 
@@ -775,7 +770,7 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     // that setting is named.
     let placed = sticky("round_robin").policy_document();
     let placed = placed.expect("the main policy's document under the override");
-    let overrides = placed.bindings[0].sessions.clone();
+    let overrides = placed.rule(0).cloned();
     let keyed = rule.clone().map(|mut rule| {
         rule.sticky_header.clear();
         rule
@@ -791,8 +786,8 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
         assert_eq!(three, with_encode_side(two_families));
         assert_eq!(three.bindings.len(), 2);
         assert_eq!(three.bindings[0].plan, Some(PlanName::Epd));
-        assert_eq!(three.bindings[0].sessions, keyed);
-        assert_eq!(&three.bindings[1].sessions, single);
+        assert_eq!(three.rule(0), keyed.as_ref());
+        assert_eq!(three.rule(1), single.as_ref());
         assert_eq!(validated(&three).err(), None);
         overridden.routing_key_override.headers = vec!["x-other".to_string()];
         assert_eq!(
@@ -809,7 +804,8 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     };
     let mut own = PolicySpec::epd_presets("consistent_hashing", "manual", "manual")
         .expect("the mode's presets");
-    own.bindings[0].sessions.clone_from(&rule);
+    own.bindings[0].sessions = Some("manual".into());
+    own.set_rule(0, rule.clone());
     assert_eq!(one_router.policy_document().as_ref(), Ok(&own));
     assert_eq!(validated(&own).err(), None);
     assert_eq!(on_file(&own), None);
@@ -819,7 +815,7 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
         .expect("the document of both families");
     assert_eq!(many.bindings.len(), 2);
     assert_eq!(many.bindings[0].plan, Some(PlanName::Epd));
-    assert_eq!(many.bindings[0].sessions, rule);
+    assert_eq!(many.rule(0), rule.as_ref());
     assert_eq!(many.bindings[1].sessions, None);
     assert_eq!(validated(&many).err(), None);
     assert_eq!(on_file(&many), None);
@@ -861,7 +857,7 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
             rule.sides = Some(vec![(*side).to_string()]);
             rule
         });
-        assert_eq!(binding.sessions, named, "{:?}", settings.mode);
+        assert_eq!(document.rule(0), named.as_ref(), "{:?}", settings.mode);
         assert_eq!(validated(&document).err(), None, "{:?}", settings.mode);
         assert_eq!(on_file(&document), None, "{:?}", settings.mode);
 
@@ -925,8 +921,8 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     assert_eq!(said, pairs_unnamed);
     let said = said.expect("the plan of three sides");
     assert_eq!(said.bindings[0].plan, Some(PlanName::Epd));
-    assert_eq!(said.bindings[0].sessions, rule);
-    assert_eq!(said.bindings[1].sessions, rule);
+    assert_eq!(said.rule(0), rule.as_ref());
+    assert_eq!(said.rule(1), rule.as_ref());
     // A provider's configuration under it, the same: of many routers it
     // plans the gateway's own workers as a regular configuration does.
     let provider = many_routers(RoutingSettings {
@@ -1041,15 +1037,18 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
         serde_json::to_value(&document.bindings).expect("a written form"),
         json!([
             {
-                "match": { "model": "*", "phase": ["encode", "prefill", "decode"] },
+                "match": { "model": "*" },
                 "plan": "epd",
-                "profiles": { "decode": "decode", "encode": "encode", "prefill": "prefill" },
+                "profile": { "decode": "decode", "encode": "encode", "prefill": "prefill" },
             },
-            { "match": { "model": "*", "phase": [] }, "profile": "round_robin" },
+            { "match": { "model": "*" }, "profile": "round_robin" },
         ]),
     );
     let applied = validated(&document).expect("the controller takes the document");
-    assert_ne!(applied.engine().place_for("", Phase::Single), Place::NoSide);
+    assert_ne!(
+        applied.engine().place_for("", Phase::Single),
+        Place::Unbound
+    );
 
     // A prefix ring keeps the depth its key ends at. Where the main
     // policy names a size that depth does not end on, blocks of 512
@@ -1067,10 +1066,10 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
     // the single family: a prefix ring the view carries no block for
     // (its depth past the blocks a request carries, or a boundary under
     // one block). The mode's own document stands there too, the
-    // controller takes it, and a single request has no side under it. A
-    // ring under one block is no such policy: the settings name the size
-    // it counts in, unless a boundary would then count more blocks than a
-    // request carries.
+    // controller takes it, and no binding takes a single request under
+    // it. A ring under one block is no such policy: the settings name the
+    // size it counts in, unless a boundary would then count more blocks
+    // than a request carries.
     let mut mains = Vec::new();
     for (depth, boundaries, alone) in [
         (15, vec![], false),
@@ -1145,7 +1144,7 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
             .policy_document()
             .expect("the settings' document");
         let applied = validated(&said).unwrap_or_else(|refusal| panic!("{named}: {refusal}"));
-        let unplaced = applied.engine().place_for("", Phase::Single) == Place::NoSide;
+        let unplaced = applied.engine().place_for("", Phase::Single) == Place::Unbound;
         assert_eq!((said == own, unplaced), (alone, alone), "{named}");
     }
 

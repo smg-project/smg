@@ -93,9 +93,12 @@ fn an_applied_generation_reads_block_hashes_as_deep_as_its_stages_do() {
     read_from(&mut held, AffinitySource::Merged);
     assert_eq!(applied(&held).block_hashes_read(Text, 4), 128);
     // A generation reads as deep as the deepest of its profiles.
-    let two = doc(
-        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":[{"consistent-hash":{"prefix_tokens":256}}],"pick":"best"},"q":{"score":[{"consistent-hash":{"prefix_tokens":512}}],"pick":"best"}},"bindings":[{"match":{"model":"a*"},"profiles":{"single":"p"}},{"match":{"model":"*"},"profiles":{"single":"q"}}]}"#,
-    );
+    let two = doc(r#"{"apiVersion":"smg.policy/v1",
+            "profiles":{
+              "p":{"score":[{"consistent-hash":{"prefix_tokens":256}}],"pick":"best"},
+              "q":{"score":[{"consistent-hash":{"prefix_tokens":512}}],"pick":"best"}},
+            "bindings":[{"match":{"model":"a*"},"profile":"p"},
+                {"match":{"model":"*"},"profile":"q"}]}"#);
     assert_eq!(applied(&two).block_hashes_read(Token, 0), 32);
     // Under a view's boundaries a prefix key is read at the deepest one
     // a request reaches, so the generation reads as deep as that one,
@@ -1183,9 +1186,9 @@ fn a_count_built_new_takes_its_copy_among_counts_kept_and_counts_built() {
 #[test]
 fn the_applied_document_answers_a_bindings_key_sources() {
     let applied = AppliedSpec::validate(&doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"bindings":[
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},"bindings":[
                 {"match":{"model":"chat/*"},"profile":"p","routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true},{"header":"cookie"}]}},
-                {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},
+                {"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
                 {"profile":"p"}]}"#,
     ))
     .expect("the document validates");
@@ -1220,8 +1223,8 @@ fn the_applied_document_answers_a_bindings_key_sources() {
     // behind a sessions rule's. That document less its one source does
     // not, and neither does one that binds nothing.
     assert!(applied.reads_request_id());
-    let second = r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"bindings":[
-            {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},
+    let second = r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},"bindings":[
+            {"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
             {"match":{"model":"chat/*"},"profile":"p","routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true}]}},
             {"profile":"p"}]}"#;
     let reads = |text: &str| {
@@ -1258,9 +1261,9 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
         ..Default::default()
     };
     let plain = AppliedSpec::validate(&doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},"profiles":{"p":{"pick":"best"}},"bindings":[
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},"profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{"sticky_header":"x-talk"}},"bindings":[
                 {"match":{"model":"chat/*"},"profile":"p","routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true}]}},
-                {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-talk"}},
+                {"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
                 {"profile":"p"}]}"#,
     ))
     .expect("the document validates");
@@ -1281,9 +1284,9 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     // the stock table, which does not say so: by the later binding's rule,
     // with the place of the earlier one.
     let sized = doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk","x-chat"]},"profiles":{"p":{"pick":"best"}},"bindings":[
-                {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":{"sticky_header":"x-talk"}},
-                {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-chat"}},
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk","x-chat"]},"profiles":{"p":{"pick":"best"}},"sessions":{"talk":{"sticky_header":"x-talk"},"chat":{"sticky_header":"x-chat"}},"bindings":[
+                {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":"talk"},
+                {"match":{"model":"code/*"},"profile":"p","sessions":"chat"},
                 {"profile":"p"}]}"#,
     );
     let refused = AppliedSpec::validate(&sized).err();
@@ -1321,9 +1324,10 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     for (plan, sides, phases) in plans {
         let keyed = doc(&format!(
             r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk","x-chat"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
-                {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"plan":"{plan}","profiles":{sides},
+                {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},
+                 "plan":"{plan}","profile":{sides},
                  "routing_key":{{"sources":[{{"header":"x-talk"}}]}}}},
-                {{"match":{{"model":"code/*"}},"plan":"{plan}","profiles":{sides},
+                {{"match":{{"model":"code/*"}},"plan":"{plan}","profile":{sides},
                  "routing_key":{{"sources":[{{"header":"x-chat"}}]}}}}]}}"#
         ));
         let refused = AppliedSpec::validate(&keyed).err();
@@ -1350,11 +1354,12 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
 /// as the read by each request does. Where the later of the two states no
 /// rule the stock table refuses the document, and over a catalog that
 /// says its host keys by the binding the read by the model answers none.
-/// Two bindings that state no rule name no key: the stock table takes
+/// Two bindings that follow no rule name no key: the stock table takes
 /// them, and the read answers none, as before.
 #[test]
 fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
-    const TALK: &str = r#","sessions":{"sticky_header":"x-talk"}"#;
+    const TALK: &str = r#","sessions":"sticky""#;
+    const RULE: &str = r#""sticky":{"sticky_header":"x-talk"}"#;
     /// The headers `sources` read, in order.
     fn headers(sources: Option<&KeySources>) -> Option<Vec<&str>> {
         sources.map(|sources| sources.headers().collect())
@@ -1366,15 +1371,16 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
         prompt_tokens: tokens,
         ..Default::default()
     };
-    let spec = |long: &str, rest: &str| {
+    let spec = |long: &str, rest: &str, rules: &str| {
         doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{{rules}}},"bindings":[
                 {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"profile":"p"{long}}},
                 {{"match":{{"model":"code/*"}},"profile":"p"{rest}}},
                 {{"profile":"p"}}]}}"#
         ))
     };
-    let one = AppliedSpec::validate(&spec(TALK, TALK)).expect("the stock table takes one key");
+    let one =
+        AppliedSpec::validate(&spec(TALK, TALK, RULE)).expect("the stock table takes one key");
     for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
         let by_model = one.key_sources_for("code/a", phase);
         assert_eq!(headers(by_model), Some(vec!["x-talk"]), "{phase:?}");
@@ -1385,7 +1391,7 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
     }
     assert_eq!(one.key_sources_for("other", Phase::Single), None);
 
-    let alone = spec(TALK, "");
+    let alone = spec(TALK, "", RULE);
     let refused = AppliedSpec::validate(&alone).err();
     let at = refused.as_ref().map(ToString::to_string);
     let rule = concat!(
@@ -1402,7 +1408,7 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
     assert_eq!(headers(long), Some(vec!["x-talk"]));
     assert_eq!(alone.key_sources_of(&facts(Phase::Single, 7)), None);
 
-    let none = AppliedSpec::validate(&spec("", "")).expect("no rule, as before");
+    let none = AppliedSpec::validate(&spec("", "", "")).expect("no rule, as before");
     assert_eq!(none.key_sources_for("code/a", Phase::Single), None);
 }
 
@@ -1415,18 +1421,25 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
 #[cfg(feature = "in-process")]
 #[test]
 fn the_applied_document_says_whether_a_binding_names_a_key_source() {
-    let applied = |second: &str| {
+    let applied = |second: &str, rules: &str| {
         AppliedSpec::validate(&doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{{rules}}},"bindings":[
                 {{"match":{{"model":"chat/*"}},"profile":"p"}},
                 {{"profile":"p"{second}}}]}}"#
         )))
         .expect("the document validates")
     };
-    assert!(!applied("").names_key_source());
-    let keyed = applied(r#","routing_key":{"sources":[{"header":"x-smg-routing-key"}]}"#);
+    assert!(!applied("", "").names_key_source());
+    let keyed = applied(
+        r#","routing_key":{"sources":[{"header":"x-smg-routing-key"}]}"#,
+        "",
+    );
     assert!(keyed.names_key_source());
-    assert!(applied(r#","sessions":{"sticky_header":"x-talk"}"#).names_key_source());
+    assert!(applied(
+        r#","sessions":"sticky""#,
+        r#""sticky":{"sticky_header":"x-talk"}"#
+    )
+    .names_key_source());
     assert!(!AppliedSpec::unbound().names_key_source());
 }
 
@@ -1717,55 +1730,6 @@ fn a_document_says_its_two_overload_words_or_the_first_binding_that_differs() {
     assert_eq!(unbound.overload_words(), Ok(stock), "no binding");
 }
 
-/// A shadow that one profile names stands outside the single phase where
-/// its binding's phase list is not empty and leaves `single` out. A host
-/// that asks a lone request at the `single` phase alone would load it and
-/// never run it, and [`PolicySpec::shadows_run`] refuses it for that host
-/// by the shadow's path. The crate's own check takes the document: the
-/// engine asks such a shadow at whichever phase a lone request is asked
-/// in. A shadow under no phase list, one under a list that holds `single`
-/// and a pair's shadows by side are no refusal.
-#[test]
-fn a_shadow_outside_the_single_phase_is_refused_for_a_host_of_single_alone() {
-    use crate::{
-        document::{ShadowSpec, SpecError},
-        engine::view::Phase,
-    };
-
-    // One model's single binding with a shadow, ahead of a pair's binding.
-    let pairs = PolicySpec::pair_presets("round_robin", "round_robin");
-    let mut document = pairs.expect("the presets of a pair");
-    let random = PolicySpec::preset("random").expect("a preset of this build");
-    document.profiles.extend(random.profiles);
-    let mut single = PolicySpec::preset("round_robin").expect("a preset of this build");
-    document.profiles.append(&mut single.profiles);
-    let mut ahead = single.bindings.pop().expect("the single binding");
-    ahead.matcher.model = "one-model".to_owned();
-    ahead.shadow = Some(ShadowSpec::Profile("random".to_owned()));
-    document.bindings.insert(0, ahead);
-    assert_eq!(document.shadows_run(), Ok(()), "under no phase list");
-    document.bindings[0].matcher.phase = vec![Phase::Single, Phase::Decode];
-    assert_eq!(document.shadows_run(), Ok(()), "a list that holds `single`");
-    let by_side = ["prefill", "decode"].map(|side| (side.to_owned(), "random".to_owned()));
-    let pair = document.bindings.last_mut().expect("the pair's binding");
-    pair.shadow = Some(ShadowSpec::Sides(by_side.into()));
-    assert_eq!(document.shadows_run(), Ok(()), "a pair's shadows by side");
-
-    document.bindings[0].matcher.phase = vec![Phase::Decode];
-    AppliedSpec::validate(&document).expect("the crate's check takes the document");
-    let refused = document
-        .shadows_run()
-        .expect_err("outside the single phase");
-    let path = "bindings[0].shadow".to_owned();
-    let what = "a shadow outside the single phase";
-    assert_eq!(refused, SpecError::NotInBuild { path, what });
-    let said = "bindings[0].shadow: a shadow outside the single phase is not in this build";
-    assert_eq!(refused.to_string(), said);
-
-    document.bindings[0].shadow = None;
-    assert_eq!(document.shadows_run(), Ok(()), "no shadow by one profile");
-}
-
 /// The view's boundaries that lie past the blocks a request is hashed to,
 /// ascending, as the view states them. A boundary is keyed by its whole
 /// blocks at the document's block size, and it is past where they are more
@@ -1944,4 +1908,35 @@ fn a_generation_under_a_handed_digest_takes_its_documents_pairing_mode() {
     assert_eq!(handed.pairing(), Pairing::Strict);
     let own = AppliedSpec::validate(&document).expect("a preset validates");
     assert_eq!(own.pairing(), Pairing::Strict);
+}
+
+/// The generation of a profile that a request may name shares the
+/// `refusal` blocks of its document's own generation. A named profile
+/// rewrites no admission and no binding's admission, so one table serves
+/// them all, and no such generation keeps a copy of a block's headers.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_named_profiles_generation_shares_its_documents_refusal_blocks() {
+    let document = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": { "p": { "pick": "random" }, "q": { "pick": "random" } },
+          "admissions": { "batch": { "rate_limits": [{
+            "requests_per_minute": 600,
+            "refusal": { "status": 529, "headers": { "x-busy": "limit" } }
+          }] } },
+          "bindings": [{ "profile": "p", "admission": "batch", "override": "allowed" }]
+        }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .naming_profiles()
+        .answering_refusal_blocks();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("it validates");
+    // The binding's own profile holds no generation; the other holds one.
+    let named = applied.named.iter().filter_map(|named| named.spec.as_ref());
+    let shared: Vec<bool> = named
+        .map(|spec| Arc::ptr_eq(&spec.refusals, &applied.refusals))
+        .collect();
+    assert_eq!(shared, [true], "the one other profile's generation");
 }

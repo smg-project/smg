@@ -6,9 +6,7 @@
 //! tells the leases' words through the file.
 
 use super::*;
-use crate::{
-    document::spec::BindingAdmission, engine::in_process::Turned, service::proto::completed::Class,
-};
+use crate::{engine::in_process::Turned, service::proto::completed::Class};
 
 /// A store and the holder of its worker objects.
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
@@ -72,8 +70,7 @@ pub(super) fn granting(
     });
     let admission = serde_json::from_value(written).expect("a well-formed admission");
     document.admissions.insert("batch".to_owned(), admission);
-    let named = BindingAdmission::Named("batch".to_owned());
-    document.bindings[0].admission = Some(named);
+    document.bindings[0].admission = Some("batch".to_owned());
     let catalog = StageRegistry::builtin()
         .stating_priorities()
         .holding_requests();

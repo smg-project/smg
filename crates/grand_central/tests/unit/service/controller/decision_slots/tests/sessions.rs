@@ -29,7 +29,7 @@ async fn the_service_tells_no_stage_the_issue_of_a_request_its_rule_keeps() {
         document.generation = 1;
         let profile = document.profiles.get_mut("manual");
         profile.expect("the preset's profile").pick = "told".into();
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         let rule = rule.expect("the preset's rule");
         (rule.assignment, rule.rule_placed) = (Assignment::Delegate, kept);
         let digest = document.digest().expect("the document digests");
@@ -270,7 +270,7 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
 async fn the_sweeps_task_takes_a_session_key_out_once_its_idle_time_ended() {
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the preset's rule");
     (rule.ttl_s, rule.sweep_s) = (1, 1);
     let mut bed = bed(Some(applied(&document)), true, (1, 8), []);
@@ -447,7 +447,7 @@ async fn handed_on_at_the_cap(frame: impl Fn(u64) -> proto::DecideRequest) {
         service::controller::lifecycle::{self, tests::a_dispatched},
     };
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the preset's rule");
     rule.inflight_cap = 2;
     // The rule places a key on the worker with the fewest requests: a
@@ -514,7 +514,7 @@ fn keys_counted(bed: &Bed) -> usize {
 async fn the_service_counts_a_keyed_request_under_any_rule_and_under_none() {
     let capped = {
         let mut document = PolicySpec::preset("manual").expect("a preset of this build");
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         rule.expect("the preset's rule").inflight_cap = 2;
         applied(&document)
     };
@@ -549,7 +549,7 @@ async fn the_service_counts_a_keyed_request_under_any_rule_and_under_none() {
 #[tokio::test]
 async fn the_service_places_a_new_key_by_the_keys_its_leases_count_under_no_cap() {
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").assignment = crate::document::Assignment::MinGroup;
     let mut bed = bed(Some(applied(&document)), true, (1, 8), []);
     let (busy, others) = (bed.workers[0], [bed.workers[1], bed.workers[2]]);
@@ -624,7 +624,7 @@ async fn a_cap_a_new_document_sets_counts_the_requests_that_stood_before_it() {
     let ruled = |cap: Option<u16>, generation: u64| {
         let mut document = PolicySpec::preset("manual").expect("a preset of this build");
         document.generation = generation;
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         let rule = rule.expect("the preset's rule");
         // A request placed again at the cap leaves the key's worker.
         rule.assignment = crate::document::Assignment::MinLoad;

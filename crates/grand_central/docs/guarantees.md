@@ -584,13 +584,13 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The key then holds that one worker, read last where its page says: `idle_ms` before the controller read the last page.
 
-- The pin ends as a key of the shortest idle time among the spec's sessions rules does.
+- The pin ends as a key of the shortest idle time among the sessions rules that the spec's bindings name does.
   That is the rule's next sweep once the time has run out, counted from that read.
 
 - A pin past that end is not restored, and a key of a longer rule can be forgotten early.
 
 - Where no rule states an idle time the pin has no end.
-  Under a spec with no sessions rule no pin is restored.
+  Under a spec whose bindings name no sessions rule no pin is restored.
 
 - The first decision that reads the key renews it under its own rule.
 
@@ -706,7 +706,10 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The controller checks the file at startup.
 
-- The watch polls after one second and reads a changed identity after two matching looks.
+- The watch reads a changed identity after two matching looks, one second apart.
+
+- A controller that leads alone is woken by the file system's change notices, and looks every 30 seconds besides.
+  Under a shared lease, and where the file's directory cannot be watched, it looks every second.
 
 - A rejected update leaves the running generation in place.
   It is logged and counted once per settled file state for each take of the lead.
@@ -714,6 +717,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - Unchanged specs count as neither apply nor rejection.
 
 - A fast same-size edit can escape detection if the file identity does not move.
+  The limit is the identity's, with change notices or without: a notice wakes a look and adds no word of its own.
   An update that stays unstable can be rejected.
 
 ### From a spec store
@@ -802,7 +806,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - A spec that writes no binding is read as one binding of its one profile, as the validator reads it.
 
-- The two specs state every other block alike: `view`, `index`, `signals`, `admissions`, `plans`, `explain`, and each `plugins` entry both name.
+- The two specs state every other block alike: `view`, `index`, `signals`, `sessions`, `admissions`, `plans`, `explain`, and each `plugins` entry both name.
   A `plugins` entry is added where a copied profile names it.
 
 - A binding takes a shadow where its audited profile states something else than its standing one.
@@ -1240,7 +1244,8 @@ The validator refuses these, among others.
 
 - A binding's range with neither `min` nor `max`, or with `min` above `max`.
 
-- A binding that names no profile or an unknown one, or states its single profile both as `profile` and under `profiles`, and a plan's side left unnamed.
+- A binding that names no profile or an unknown one, or leaves a side unnamed.
+  The validator also refuses a map under `single` or one name under a plan with several sides.
 
 - No bindings at all in a spec of more than one profile.
   A spec of one profile and no binding binds it to every request that takes one worker, and to no other.
@@ -1272,6 +1277,8 @@ apiVersion: smg.policy/v1
 profiles:
   default:
     pick: random
+tenants:
+  acme: {}
 bindings:
   - match: { model: "*", tenant: acme }
     profile: default

@@ -97,9 +97,7 @@ fn a_pair_the_session_table_is_told_nothing_of_holds_no_lease() {
     let pair = PolicySpec::pair_presets("manual", "manual");
     let mut document = pair.expect("the pair presets");
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    document.bindings[0]
-        .sessions
-        .clone_from(&stock.bindings[0].sessions);
+    document.set_rule(0, stock.rule(0).cloned());
     let host = host_of(document, 2, 2);
     let ids = || host.engine.leases.0.load(Ordering::Relaxed);
     let classes = every(2, 2);
@@ -153,10 +151,10 @@ fn a_keyed_pair_keeps_its_lease_whichever_side_its_rule_covers() {
         let mut document = pair.expect("the pair presets");
         let manual = PolicySpec::preset("manual").expect("a built-in preset");
         document.view.headers.clone_from(&manual.view.headers);
-        let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+        let mut rule = manual.rule(0).cloned().expect("its rule");
         (rule.assignment, rule.inflight_cap) = (Assignment::Delegate, u16::MAX);
         rule.sides = Some(vec![covered.to_owned()]);
-        document.bindings[0].sessions = Some(rule);
+        document.set_rule(0, Some(rule));
         let (host, classes) = (host_of(document, 2, 2), every(2, 2));
         let now = Instant::now();
         let keyed = leased(&host, &host.asks(&classes, false), now);

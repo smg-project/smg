@@ -10,7 +10,7 @@ use smg_worker::identity::basic::WorkerLoadGuard;
 
 use super::*;
 use crate::{
-    document::spec::Bounds,
+    document::spec::{Bounds, ProfileNames, TenantSpec},
     engine::view::fingerprint,
     tracking::{Placed, PlacedPair, Stated},
 };
@@ -38,9 +38,10 @@ fn sized_pairs() -> PolicySpec {
         min: Some(8),
         max: None,
     });
-    first
-        .profiles
-        .insert("prefill".to_owned(), "long".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut first.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "long".to_owned());
     document.bindings.insert(0, first);
     document
 }
@@ -94,6 +95,9 @@ fn pairs_by_caller() -> &'static InProcess {
     document.explain.sample = 1;
     let prefill = document.profiles["prefill"].clone();
     let mut by_tenant = document.bindings[0].clone();
+    document
+        .tenants
+        .insert("acme".to_owned(), TenantSpec::default());
     by_tenant.matcher.tenant = Some("acme".to_owned());
     let mut by_band = document.bindings[0].clone();
     by_band.matcher.priority = Some(Bounds {
@@ -102,9 +106,10 @@ fn pairs_by_caller() -> &'static InProcess {
     });
     for (binding, name) in [(&mut by_tenant, "tenants"), (&mut by_band, "banded")] {
         document.profiles.insert(name.to_owned(), prefill.clone());
-        binding
-            .profiles
-            .insert("prefill".to_owned(), name.to_owned());
+        let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+            panic!("expected profiles by side");
+        };
+        sides.insert("prefill".to_owned(), name.to_owned());
     }
     document.bindings.insert(0, by_band);
     document.bindings.insert(0, by_tenant);
@@ -241,7 +246,7 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
     document.view.headers = vec!["x-talk".to_owned()];
     // The rule states no cap: the session's first request is not ended.
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","inflight_cap":65535}"#);
-    document.bindings[1].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(1, Some(rule.expect("a sessions rule")));
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = hosted(InProcess::new(spec.expect("the document validates")));
@@ -325,9 +330,10 @@ fn sized_decodes() -> PolicySpec {
     let mut document = sized_pairs();
     let turned = document.profiles["prefill"].clone();
     document.profiles.insert("turned".to_owned(), turned);
-    document.bindings[0]
-        .profiles
-        .insert("decode".to_owned(), "turned".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut document.bindings[0].profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("decode".to_owned(), "turned".to_owned());
     document
 }
 
@@ -392,7 +398,7 @@ fn gold_for_long_prompts() -> &'static InProcess {
     };
     let mut long = document.bindings[0].clone();
     long.matcher.prompt_tokens = from(8);
-    long.matcher.labels = vec!["tier=gold".to_owned()];
+    long.labels = vec!["tier=gold".to_owned()];
     document.bindings[0].matcher.prompt_tokens = from(4);
     document.bindings.insert(0, long);
     let catalog = StageRegistry::builtin().holding_labels();
@@ -551,7 +557,7 @@ const KEY: &str = "s-1";
 
 /// [`sized_pairs`] under `generation`, read by the header `x-talk`, in a
 /// host that keys a request by its own binding. With a `cap`, the short
-/// prompts' binding states a sessions rule by that header, which lets a
+/// prompts' binding names a sessions rule by that header, which lets a
 /// worker hold `cap` requests of a key. The long prompts' binding states no
 /// rule under either.
 fn talks(cap: Option<u16>, generation: u64) -> AppliedSpec {
@@ -561,7 +567,7 @@ fn talks(cap: Option<u16>, generation: u64) -> AppliedSpec {
     if let Some(cap) = cap {
         let rule = format!(r#"{{"sticky_header":"x-talk","inflight_cap":{cap}}}"#);
         let rule = serde_json::from_str(&rule).expect("a sessions rule");
-        document.bindings[1].sessions = Some(rule);
+        document.set_rule(1, Some(rule));
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates")
@@ -640,7 +646,7 @@ fn counts(decode: &Arc<dyn Worker>) -> (usize, usize) {
 /// the request under that key from the call on. Here the session's first
 /// request runs on the first decode, counted under the key, and a long
 /// request of the same header is counted there under no key: the long
-/// prompts' binding states no rule. Its decode call states a short prompt,
+/// prompts' binding names no rule. Its decode call states a short prompt,
 /// so the short prompts' rule answers under the header's key.
 ///
 /// Under a cap of one the key's pin stands at its cap, by the session's
@@ -833,7 +839,7 @@ fn keyed_pairs(rule: Option<&str>) -> &'static InProcess {
     }
     if let Some(rule) = rule {
         let rule = serde_json::from_str(rule).expect("a sessions rule");
-        document.bindings[1].sessions = Some(rule);
+        document.set_rule(1, Some(rule));
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);

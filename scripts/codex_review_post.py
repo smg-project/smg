@@ -60,6 +60,7 @@ BOT = "smg-codex-review[bot]"  # the GitHub App whose token the post job posts w
 LEGACY_BOT = "github-actions[bot]"  # what Codex posted as before the App; still ours
 OWN_BOTS = frozenset({BOT, LEGACY_BOT})
 STATUS_MARKER = "<!-- codex-status -->"  # the one status note per pull request
+WITHDRAWN = "✅ Withdrawn. "  # what a reply opens with, behind the marker, to withdraw its finding
 OTHER_BOT = "claude[bot]"
 SEVERITY_INLINE = {
     "important": "🔴 **Important**",
@@ -224,9 +225,40 @@ def validate_findings(document: Any) -> dict:
 SEVERITY_OF_ICON = {"🔴": "important", "🟡": "nit", "🟣": "pre_existing"}
 
 
+def withdrawn(comments: list[dict]) -> dict[int, str]:
+    """What Codex said to withdraw each root finding it withdrew, by the finding's comment id:
+    the reply of its App in the thread that opens with the words a withdrawal carries
+    (`render_reply`), the latest where there are several.
+
+    A withdrawal is final for its thread. A later reply there does not end it: Codex answers a
+    developer's thanks too, and that answer withdraws nothing. Where the defect holds again, a
+    later review reports it as a new finding (the review prompt).
+
+    GitHub sets a comment's login from the token that posts it, so no other account's comment
+    withdraws a finding, whatever it says. The legacy login is every workflow's, so its replies
+    withdraw nothing either. A thread's resolved state is not read: the author can set it."""
+    words = WITHDRAWN.strip()
+    said: dict[int, str] = {}
+    for c in sorted(comments, key=lambda c: c["id"]):
+        body = c.get("body") or ""
+        text = body[len(MARKER) :].strip()
+        if (
+            c.get("in_reply_to_id") is not None
+            and c["user"]["login"] == BOT
+            and body.startswith(MARKER)
+            and text.startswith(words)
+        ):
+            said[c["in_reply_to_id"]] = text
+    return said
+
+
 def prior_findings(comments: list[dict]) -> list[dict]:
-    """Codex's own root findings on the pull request, with the severity their marker carries."""
+    """Codex's own root findings on the pull request, with the severity their marker carries.
+    One that Codex withdrew carries the words of its withdrawal (`withdrawn`). A later review
+    still sees what was said and why it was withdrawn, and the finding's id no longer counts as
+    open (`run_post`)."""
     found = []
+    said = withdrawn(comments)
     for c in comments:
         body = c.get("body") or ""
         if (
@@ -248,6 +280,8 @@ def prior_findings(comments: list[dict]) -> list[dict]:
                 "body": text,
             }
         )
+        if c["id"] in said:
+            found[-1]["withdrawn"] = said[c["id"]]
     return found
 
 
@@ -529,7 +563,7 @@ def render_reply(output: dict) -> str:
     reply = str(output.get("reply", "")).strip()
     if not reply:
         raise FindingsError("reply output needs a non-empty `reply`")
-    prefix = "✅ Withdrawn. " if output.get("withdraw") else ""
+    prefix = WITHDRAWN if output.get("withdraw") else ""
     return f"{MARKER}\n{prefix}{reply}"
 
 
@@ -733,10 +767,12 @@ def run_post(api: Api, repo: str, context: dict, output: Any, diff_text: str) ->
     mode = context["mode"]
     pr = context["pr"]
     if mode == "review":
+        # The id of a finding Codex withdrew blocks no approval, whatever the run says of it.
+        # Where its defect holds again, the run reports a new finding, and that one blocks.
         prior_important = {
             f["comment_id"]
             for f in context.get("prior_findings", [])
-            if f.get("severity") == "important"
+            if f.get("severity") == "important" and not f.get("withdrawn")
         }
         document = validate_findings(output)
         created = post_review(

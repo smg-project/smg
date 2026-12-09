@@ -52,11 +52,12 @@ pub(in super::super) fn by_ring(
               "idle":{{"filter":["healthy"],"score":["least-requests"],"pick":"best"}},
               "ring":{{"filter":["healthy"],"score":[{ring}],"pick":"best"}},
               "turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "sessions":{{"sticky":{{"sticky_header":"x-talk"}}}},
             "bindings":[
               {{"match":{{"model":"*","prompt_tokens":{{"min":512}}}},"plan":"{plan}",
-                "profiles":{{{long}}}{rule}}},
+                "profile":{{{long}}}{rule}}},
               {{"match":{{"model":"*"}},"plan":"{plan}",
-                "profiles":{{{short}}}{rule}}}]}}"#
+                "profile":{{{short}}}{rule}}}]}}"#
     );
     serde_json::from_str(&text).expect("a well-formed document")
 }
@@ -66,7 +67,7 @@ pub(in super::super) const BY_HEADS: &str = r#"{"consistent-hash":{"prefix_token
 /// The ring by the routing key's own text.
 pub(in super::super) const BY_KEY: &str = r#""consistent-hash""#;
 /// A sessions rule that reads the header `x-talk`.
-pub(in super::super) const BY_TALK: &str = r#","sessions":{"sticky_header":"x-talk"}"#;
+pub(in super::super) const BY_TALK: &str = r#","sessions":"sticky""#;
 /// The word of a binding that lets a request name its profile.
 pub(in super::super) const ALLOWED: &str = r#","override":"allowed""#;
 
@@ -340,7 +341,7 @@ fn a_canarys_pair_decided_again_under_a_ring_binding_walks_the_lent_ring() {
     let sides = r#""prefill":"turns","decode":"ring""#;
     let mut document = by_ring("pd-pair", BY_HEADS, [sides, UNREAD], "");
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
-    let canary = r#"{"profiles":{"decode":"turns"},"percent":100}"#;
+    let canary = r#"{"profile":{"decode":"turns"},"percent":100}"#;
     document.bindings[1].canary = serde_json::from_str(canary).ok();
     assert!(document.bindings[1].canary.is_some(), "{canary}");
     let catalog = StageRegistry::builtin().following_first_decisions();

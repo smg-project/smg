@@ -8,7 +8,7 @@ use smg_worker::worker::WorkerStatus;
 
 use super::{held, holding, hosted, in_order, pool, request, stated, stock, Asks, Open, Sides};
 use crate::{
-    document::spec::{Admission, BindingAdmission, DecodePick, PolicySpec},
+    document::spec::{Admission, DecodePick, PolicySpec},
     engine::{
         decision::{Decision, ShedReason},
         decision_engine::Request,
@@ -294,7 +294,7 @@ fn a_pair_is_charged_by_every_call_under_a_document_that_holds_its_band() {
     });
     let limits: Admission = serde_json::from_value(limits).expect("a well-formed admission");
     document.admissions.insert("rate_limits".to_owned(), limits);
-    document.bindings[1].admission = Some(BindingAdmission::Named("rate_limits".to_owned()));
+    document.bindings[1].admission = Some("rate_limits".to_owned());
     let engine = hosted(&document);
     let sides = Sides::two();
     let lists = PairLists {

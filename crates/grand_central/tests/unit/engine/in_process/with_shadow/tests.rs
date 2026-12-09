@@ -1392,7 +1392,7 @@ fn a_shadow_runs_beside_the_rows_a_requests_host_named() {
 #[test]
 fn a_shadow_under_a_sessions_rule_moves_no_session_pin() {
     let (engine, _) = bed_of("manual", Rule::Place(0), Some(Rule::Place(1)), |document| {
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         rule.expect("the preset's rule").assignment = Assignment::Delegate;
     });
     let list = pool(4);

@@ -746,10 +746,13 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
     // model's other binding states none: the sum's word opens it, and the
     // stock table refuses it by the later binding's rule, with the place
     // of the binding that states one.
-    let ruled = document(concat!(
+    let mut ruled = document(concat!(
         r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"p","#,
-        r#""sessions":{"sticky_header":"x-session-id"}},{"profile":"p"}"#
+        r#""sessions":"sticky"},{"profile":"p"}"#
     ));
+    let rule =
+        serde_json::from_str(r#"{"sticky_header":"x-session-id"}"#).expect("a sessions rule");
+    ruled.set_rule(0, Some(rule));
     assert!(ruled.validate_in(&sum, &[]).is_ok());
     assert!(ruled.validate_in(&words, &[]).is_ok());
     assert_eq!(
@@ -766,8 +769,8 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         r#"{"apiVersion":"smg.policy/v1","profiles":{"#,
         r#""p":{"filter":["healthy"],"pick":"random"},"#,
         r#""q":{"filter":["healthy"],"pick":"random"}},"#,
-        r#""bindings":[{"plan":"pd-pair","profiles":{"prefill":"p","decode":"p"},"#,
-        r#""canary":{"profiles":{"decode":"q"},"percent":5}}]}"#
+        r#""bindings":[{"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"#,
+        r#""canary":{"profile":{"decode":"q"},"percent":5}}]}"#
     ))
     .expect("a well-formed document");
     assert!(pair.validate_in(&sum, &[]).is_ok());
@@ -884,7 +887,10 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
     assert_eq!(estimated.validate().err(), Some(lacking()));
     // A match by a tenant asks a word of what a host states. The sum does
     // not say it, and refuses the field as the stock table does.
-    let tenant = document(r#"{"match":{"tenant":"acme"},"profile":"p"},{"profile":"p"}"#);
+    let mut tenant = document(r#"{"match":{"tenant":"acme"},"profile":"p"},{"profile":"p"}"#);
+    tenant
+        .tenants
+        .insert("acme".into(), crate::document::TenantSpec::default());
     let refused = || SpecError::NotInBuild {
         path: "bindings[0].match.tenant".to_owned(),
         what: "the tenant matcher",

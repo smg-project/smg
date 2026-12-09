@@ -315,12 +315,13 @@ async fn a_host_that_does_not_key_by_binding_holds_a_pushed_spec_to_one_key() {
 
     const RULED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\n\
         profiles:\n  default:\n    filter: [healthy]\n    pick: random\n\
+        sessions: {sticky: {sticky_header: x-talk}}\n\
         bindings:\n- match: {prompt_tokens: {min: 8}}\n  profile: default\n  \
-        sessions: {sticky_header: x-talk}\n- profile: default\n";
+        sessions: sticky\n- profile: default\n";
     const REFUSAL: &str = "bindings[1].sessions: a sessions key chosen by a fact of the request \
         is not in this build: it differs from that of bindings[0], which takes requests of the \
         same model";
-    let one_key = format!("{RULED}  sessions: {{sticky_header: x-talk}}\n");
+    let one_key = format!("{RULED}  sessions: sticky\n");
 
     // The lines this thread logs: each reader below is polled on it. A
     // second subscriber stays registered beside the taker, so the line is

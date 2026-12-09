@@ -1245,9 +1245,10 @@ pub struct PoolAffinity {
     /// table that stands.
     reading: AtomicBool,
     /// Whether a pair's side over the list may be decided inside a token
-    /// tree its host lends ([`sides_may_walk`]): zero, not known, until a
-    /// table of the list is read, then no ([`NO_TREE`]) until a table
-    /// finds the side such a tree, and yes from there on ([`A_TREE`]).
+    /// tree its host lends ([`Self::sides_may_walk`]): zero, not known,
+    /// until a table of the list is read, then no ([`NO_TREE`]) until a
+    /// table finds the side such a tree, and yes from there on
+    /// ([`A_TREE`]).
     trees: AtomicU8,
     /// What is kept of the list for each later set of rows the document's
     /// profiles read ([`Self::of_rows`]): made empty at the first request
@@ -1545,8 +1546,8 @@ struct Table {
     /// neither.
     by_address: Box<[(u64, u32)]>,
     /// The list's workers by id, each with its row: where a worker of the
-    /// record stands. Empty where the list keeps no record.
-    by_id: Box<[(WorkerId, u32)]>,
+    /// record stands ([`rows_by_id`]). Empty where the list keeps no record.
+    by_id: FxHashMap<WorkerId, u32>,
     /// The list's warming rows, ascending, each with the instant its naming
     /// ends on the decision clock.
     warming: Box<[(u32, u64)]>,
@@ -1661,6 +1662,21 @@ fn rows_by_address(workers: &[Arc<dyn Worker>]) -> Box<[(u64, u32)]> {
     by_address.into()
 }
 
+/// A list's workers by id, each with its row: where a worker of the record
+/// stands ([`Table::row_by_id`]). A fill asks it of every worker the record
+/// lists, of its own list and of any other, so the map answers in one read.
+/// Two rows of one id keep the row a search of the ids in ascending order
+/// finds, which is the row the map is made from.
+fn rows_by_id(ids: &[WorkerId]) -> FxHashMap<WorkerId, u32> {
+    let mut ascending: Vec<(WorkerId, u32)> = ids.iter().copied().zip(0u32..).collect();
+    ascending.sort_unstable_by_key(|&(id, _)| id);
+    let found = |&(id, _): &(WorkerId, u32)| {
+        let at = ascending.binary_search_by_key(&id, |&(id, _)| id).ok()?;
+        Some((id, ascending.get(at)?.1))
+    };
+    ascending.iter().filter_map(found).collect()
+}
+
 /// Sets the bit of `at`.
 fn set(mask: &mut [u64], at: usize) {
     if let Some(word) = mask.get_mut(at / 64) {
@@ -1743,7 +1759,7 @@ impl Table {
             placed: None,
             block: spec.block_size(),
             by_address: Box::default(),
-            by_id: Box::default(),
+            by_id: FxHashMap::default(),
             warming: Box::default(),
             ruled: WarmUpState::default(),
             first_end: u64::MAX,
@@ -1965,9 +1981,7 @@ impl Table {
             if lent_tokens || table.sent_text.is_some() {
                 table.by_address = rows_by_address(workers);
             }
-            let mut by_id: Vec<(WorkerId, u32)> = ids.iter().copied().zip(0u32..).collect();
-            by_id.sort_unstable_by_key(|&(id, _)| id);
-            table.by_id = by_id.into();
+            table.by_id = rows_by_id(ids);
         }
         // A warming row catches up to what the index holds: under an index
         // that holds no block a single request is named none, as the classic
@@ -2181,8 +2195,7 @@ impl Table {
 
     /// The row of the worker `id`, where it is of the list.
     fn row_by_id(&self, id: WorkerId) -> Option<u32> {
-        let at = self.by_id.binary_search_by_key(&id, |&(id, _)| id).ok()?;
-        Some(self.by_id[at].1)
+        self.by_id.get(&id).copied()
     }
 
     /// The row of the worker `id` where the record of sent prefixes speaks
@@ -2910,12 +2923,7 @@ impl Table {
         let (_, mut read) = self.read_record(record, facts, reader, keys, deepest);
         // The time's word is the call's: asked once, ahead of the writes.
         let timed = Self::timed(facts.hash_kind, reader);
-        for write in &waiting.writes {
-            // A leave told since stops the write, so it names nobody.
-            let stands = std::ptr::eq(&*write.record, record) && write.left == read.left;
-            if !stands {
-                continue;
-            }
+        for write in waiting.standing(record, read.left) {
             // A kept write speaks as the record will hold it: under an
             // accounting time by its own stamp, the instant of its pick.
             let behind = timed && !write.stamped_within(stamp_of(facts.now_micros), reader.0);
@@ -3103,7 +3111,7 @@ impl Table {
     /// ([`Self::side_tree`]), and the request names its entry in a tree
     /// of that page (`entry`). It is asked for a request hashed by token
     /// blocks alone: one hashed by its text keeps to the other road
-    /// ([`sides_may_walk`]).
+    /// ([`PoolAffinity::sides_may_walk`]).
     fn side_walks<'p>(
         &self,
         entry: &mut Entry<'p, impl FnOnce(usize) -> Option<TokenKey<'p>>>,
@@ -3521,6 +3529,21 @@ impl Waiting {
             writes: Vec::new(),
             spare: Vec::new(),
         }
+    }
+
+    /// The kept writes that stand for `record` at its leave number `left`,
+    /// the oldest first. A leave told since stops a write, so it names
+    /// nobody: such a write is passed over, as one kept for another record
+    /// is.
+    #[inline]
+    fn standing<'w>(
+        &'w self,
+        record: &'w PrefixRecord,
+        left: u64,
+    ) -> impl Iterator<Item = &'w WaitingWrite> {
+        self.writes
+            .iter()
+            .filter(move |write| std::ptr::eq(&*write.record, record) && write.left == left)
     }
 
     /// Takes out the write that waits for `target` with a leading part of
@@ -4358,9 +4381,7 @@ pub(super) fn deepest_held(
 /// side's own profile, which the list's table read with its other words of
 /// the document ([`Table::side_reader`]): under a profile that reads sent
 /// prefixes alone the record speaks for every worker of the list, whatever
-/// the index holds for it ([`Table::recorded`]). The table's word of a
-/// single decision's reader is not asked: it is another profile's where a
-/// binding of the phase is listed ahead of the pair's. The caller hands the
+/// the index holds for it ([`Table::recorded`]). The caller hands the
 /// column to the side it was filled for and to no other.
 ///
 /// The parameters are [`decide`]'s, and `phase` is the phase the list is
@@ -4505,8 +4526,8 @@ fn in_table<T>(
 /// the token tree its host lends for the side's phase: what
 /// [`decide_by_columns`] decides, with each side's tree asked for. The
 /// engine's own pair decision takes this road where a list's tables say
-/// that a side may walk one ([`sides_may_walk`]), and a pair on the other
-/// road pays that question alone.
+/// that a side may walk one ([`PoolAffinity::sides_may_walk`]), and a pair
+/// on the other road pays that question alone.
 ///
 /// A SIDE INSIDE ITS TREE. Under a tree index a side whose own profile
 /// reads sent prefixes, whose host lends a token tree for the side's phase
@@ -4752,7 +4773,7 @@ pub(super) fn no_list<'h>() -> Option<&'h PromptHashes> {
 /// No tree is asked for here. A side that may be decided inside a token
 /// tree its host lends is decided on a road of its own
 /// ([`decide_in_trees`]), which the engine's pair decision takes where its
-/// lists' tables say that one may ([`sides_may_walk`]).
+/// lists' tables say that one may ([`PoolAffinity::sides_may_walk`]).
 // In line at its two callers: as a call the two fills cost a pair's
 // decision whose sides read no affinity 25 instructions, counted with
 // Callgrind.
@@ -4986,24 +5007,7 @@ fn record_by_column(
     let Some(table) = table.filter(|table| table.is_of(facts.model, phase)) else {
         return;
     };
-    // The write follows its read: by the word the fill read the record
-    // by. Behind a read under an accounting time it states its instant.
-    let (Some(record), Some(row)) = (table.record.as_ref(), table.row_by_id(id)) else {
-        return;
-    };
-    let held = || {
-        column
-            .get(row as usize)
-            .is_some_and(|sent| read.found(sent))
-    };
-    match table.speaks(facts.hash_kind, read.read.reader, Some(row)) {
-        Speaks::No => {}
-        Speaks::Plain => write_by_column(table, record, facts, &read.read, held(), id, ()),
-        Speaks::Timed => {
-            let stamp = stamp_of(facts.now_micros);
-            write_by_column(table, record, facts, &read.read, held(), id, stamp);
-        }
-    }
+    table.record_column(facts, read, column, id);
 }
 
 /// The record's part behind a pick of the worker `id` that a column's fill
@@ -5037,7 +5041,7 @@ impl PoolAffinity {
     /// engine's own call reads it of a pair's two lists ahead of the
     /// request's making, and hashes no block of a request each side of
     /// which may walk its tree. A word never goes down, so the decision
-    /// behind that making reads the same yes ([`sides_may_walk`]).
+    /// behind that making reads the same yes ([`Self::sides_may_walk`]).
     #[inline]
     pub(super) fn holds_a_tree(&self) -> bool {
         self.trees.load(Ordering::Relaxed) == A_TREE
@@ -5129,51 +5133,52 @@ impl PoolAffinity {
         self.table.store(Some(Arc::clone(&table)));
         table
     }
-}
 
-/// Whether a side of a pair over the two lists may be decided inside a
-/// token tree its host lends, by the lists' own words
-/// ([`PoolAffinity::trees`]) and the kind of the request's hashes. The
-/// engine's pair decision asks it ahead of its making and takes the road
-/// that asks for the trees where one may ([`decide_in_trees`]): a pair no
-/// side of which can walk a tree pays these two reads for that road and
-/// nothing else. A request hashed by its text walks no token tree, so it
-/// keeps to the other road whatever the words say. A list no table of
-/// which was read yet answers yes, and the road that asks reads its table.
-///
-/// A word is as old as its list's last table. The decision that reads a
-/// table anew where the words said no is decided as they said: by the
-/// record of sent prefixes, should that table find its side a tree. The
-/// word says yes from there on.
-#[inline]
-pub(super) fn sides_may_walk(
-    spec: &AppliedSpec,
-    kind: HashKind,
-    prefill: &PoolAffinity,
-    decode: &PoolAffinity,
-) -> bool {
-    let words = [prefill, decode].map(|pool| pool.trees.load(Ordering::Relaxed));
-    if words == [NO_TREE; 2] {
-        return false;
-    }
-    kind == HashKind::Token && (words.contains(&A_TREE) || settle(spec, prefill, decode))
-}
-
-/// [`sides_may_walk`] where neither list's word says yes and one is not
-/// known yet. A list whose side reads no affinity is read no table, so its
-/// word is written here: no. A list still unread then answers yes. Cold
-/// and out of line: it runs until the lists' first tables are read.
-#[cold]
-#[inline(never)]
-fn settle(spec: &AppliedSpec, prefill: &PoolAffinity, decode: &PoolAffinity) -> bool {
-    let mut may = false;
-    for (pool, phase) in [(prefill, Phase::Prefill), (decode, Phase::Decode)] {
-        if !spec.engine().needs_for_phase(phase).affinity {
-            pool.trees.fetch_max(NO_TREE, Ordering::Relaxed);
+    /// Whether a side of a pair over the two lists may be decided inside a
+    /// token tree its host lends, by the lists' own words ([`Self::trees`])
+    /// and the kind of the request's hashes. The engine's pair decision
+    /// asks it ahead of its making and takes the road that asks for the
+    /// trees where one may ([`decide_in_trees`]): a pair no side of which
+    /// can walk a tree pays these two reads for that road and nothing
+    /// else. A request hashed by its text walks no token tree, so it keeps
+    /// to the other road whatever the words say. A list no table of which
+    /// was read yet answers yes, and the road that asks reads its table.
+    ///
+    /// A word is as old as its list's last table. The decision that reads
+    /// a table anew where the words said no is decided as they said: by
+    /// the record of sent prefixes, should that table find its side a
+    /// tree. The word says yes from there on.
+    #[inline]
+    pub(super) fn sides_may_walk(
+        spec: &AppliedSpec,
+        kind: HashKind,
+        prefill: &Self,
+        decode: &Self,
+    ) -> bool {
+        let words = [prefill, decode].map(|pool| pool.trees.load(Ordering::Relaxed));
+        if words == [NO_TREE; 2] {
+            return false;
         }
-        may |= pool.trees.load(Ordering::Relaxed) != NO_TREE;
+        kind == HashKind::Token && (words.contains(&A_TREE) || Self::settle(spec, prefill, decode))
     }
-    may
+
+    /// [`Self::sides_may_walk`] where neither list's word says yes and one
+    /// is not known yet. A list whose side reads no affinity is read no
+    /// table, so its word is written here: no. A list still unread then
+    /// answers yes. Cold and out of line: it runs until the lists' first
+    /// tables are read.
+    #[cold]
+    #[inline(never)]
+    fn settle(spec: &AppliedSpec, prefill: &Self, decode: &Self) -> bool {
+        let mut may = false;
+        for (pool, phase) in [(prefill, Phase::Prefill), (decode, Phase::Decode)] {
+            if !spec.engine().needs_for_phase(phase).affinity {
+                pool.trees.fetch_max(NO_TREE, Ordering::Relaxed);
+            }
+            may |= pool.trees.load(Ordering::Relaxed) != NO_TREE;
+        }
+        may
+    }
 }
 
 /// The target a single decision's request goes to: the first target of a
@@ -5231,6 +5236,37 @@ fn bytes_behind(text: &str, marker: usize, matched: usize) -> usize {
 }
 
 impl Table {
+    /// The table's part of [`record_by_column`]: the write of its record
+    /// behind a pick of the worker `id`, where it keeps a record and holds
+    /// a row of that worker. The write follows its read: by the word the
+    /// fill read the record by. Behind a read under an accounting time it
+    /// states its instant.
+    #[inline]
+    fn record_column(
+        &self,
+        facts: &RequestFacts<'_>,
+        read: PrefixRead,
+        column: &[AffinityFacts],
+        id: WorkerId,
+    ) {
+        let (Some(record), Some(row)) = (self.record.as_ref(), self.row_by_id(id)) else {
+            return;
+        };
+        let held = || {
+            column
+                .get(row as usize)
+                .is_some_and(|sent| read.found(sent))
+        };
+        match self.speaks(facts.hash_kind, read.read.reader, Some(row)) {
+            Speaks::No => {}
+            Speaks::Plain => write_by_column(self, record, facts, &read.read, held(), id, ()),
+            Speaks::Timed => {
+                let stamp = stamp_of(facts.now_micros);
+                write_by_column(self, record, facts, &read.read, held(), id, stamp);
+            }
+        }
+    }
+
     /// One decision by this table: the naming, the decision, and the
     /// record's write behind a pick where the naming read the record
     /// ([`Self::named_by_record`]). A request whose host names its entry

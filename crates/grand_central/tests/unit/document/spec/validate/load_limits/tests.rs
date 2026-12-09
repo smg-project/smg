@@ -6,8 +6,7 @@ use serde_json::{json, Value};
 use super::SECOND_TALLY;
 use crate::{
     document::spec::{
-        AcrossRanks, Admission, AdmissionMode, AppliedSpec, BindingAdmission, PolicySpec,
-        SignalSpec, SpecError,
+        AcrossRanks, Admission, AdmissionMode, AppliedSpec, PolicySpec, SignalSpec, SpecError,
     },
     engine::framework::{limits::Answer, ADMISSIONS},
     stages::registry::StageRegistry,
@@ -26,7 +25,7 @@ fn admitting(mut document: PolicySpec, load_limits: Value) -> PolicySpec {
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 
@@ -267,7 +266,7 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     // count the workers that the labels keep.
     let mut labelled = on;
     labelled.view.labels = vec!["tier=gold".to_owned()];
-    labelled.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    labelled.bindings[0].labels = vec!["tier=gold".to_owned()];
     let built = validated(&labelled).expect("in this build");
     assert!(built.engine().admitted().is_some());
 
@@ -281,7 +280,7 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     two.profiles.insert("slow".to_owned(), slow);
     let mut second = two.bindings[0].clone();
     second.matcher.model = "slow-*".to_owned();
-    second.profile = Some("slow".to_owned());
+    second.profile = Some("slow".into());
     two.bindings.insert(0, second);
     let at = "bindings[1].admission".to_owned();
     assert_eq!(lacks(&two), (at, SECOND_TALLY));
@@ -300,7 +299,7 @@ fn limiting(mut document: PolicySpec, limits: Value, share: f64) -> PolicySpec {
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 
@@ -367,7 +366,10 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
     let mut kept = limiting(single(), requests, 1.0);
     let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
     kept.view.headers = vec!["x-session-id".to_owned()];
-    kept.bindings[0].sessions = Some(serde_json::from_value(rule).expect("a well-formed rule"));
+    kept.set_rule(
+        0,
+        Some(serde_json::from_value(rule).expect("a well-formed rule")),
+    );
     let kept = validated(&kept).expect("in this build");
     let admitted = kept.engine().admitted().expect("an admission is on");
     assert_eq!(
@@ -451,7 +453,7 @@ fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
         let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
         document.view.headers = vec!["x-session-id".to_owned()];
         let rule = serde_json::from_value(rule).expect("a well-formed rule");
-        document.bindings[binding].sessions = Some(rule);
+        document.set_rule(binding, Some(rule));
         document
     };
     let own_counts = |document: &PolicySpec| {
@@ -555,7 +557,7 @@ fn a_pairs_load_limit_of_the_tokens_left_to_prefill_is_built_by_its_side() {
                 "p": { "score": [{ "least-load": { "mean_prefill_tokens": 2048 } }], "pick": "best" },
                 "d": { "score": [{ "least-load": { "mean_prefill_tokens": 512 } }], "pick": "best" }
             },
-            "bindings": [{ "plan": "pd-pair", "profiles": { "prefill": "p", "decode": "d" } }]
+            "bindings": [{ "plan": "pd-pair", "profile": { "prefill": "p", "decode": "d" } }]
         });
         serde_json::from_value::<PolicySpec>(written).expect("a well-formed document")
     };

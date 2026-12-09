@@ -46,7 +46,7 @@ fn judged(store: &MemoryStore) -> [u64; 2] {
 fn an_encode_requests_frame_is_asked_of_its_bindings_admission() {
     let line = r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
     let binding = r#"{ "plan": "epd", "admission": "batch",
-        "profiles": { "encode": "p", "prefill": "p", "decode": "p" } }"#;
+        "profile": { "encode": "p", "prefill": "p", "decode": "p" } }"#;
     let store = Arc::new(MemoryStore::new());
     let applied = store.apply(admitting(line, binding));
     applied.expect("above the unbound start");
@@ -90,7 +90,7 @@ fn holding_document(capacity: u32) -> PolicySpec {
                 }}
               }} }},
               "bindings": [{{ "plan": "epd", "admission": "batch",
-                "profiles": {{ "encode": "p", "prefill": "p", "decode": "p" }} }}]
+                "profile": {{ "encode": "p", "prefill": "p", "decode": "p" }} }}]
             }}"#
     );
     serde_json::from_str(&document).expect("a document of this build")

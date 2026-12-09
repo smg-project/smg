@@ -44,6 +44,7 @@ fn document(own: &str, second: &str, by: &str) -> PolicySpec {
         r#"{{
           "apiVersion": "smg.policy/v1",
           "view": {{ "headers": ["x-session-id", "x-canary"] }},
+          "tenants": {{ "acme": {{}} }},
           "profiles": {{
             "live": {{ "pick": "{own}" }},
             "next": {{ "pick": "{second}" }}
@@ -205,25 +206,16 @@ fn a_canary_by_tenants_reads_the_tenant_a_frame_states() {
     }
 }
 
-/// A controller's catalog says no word of what a caller can be, and none
-/// of the phase a lone request is asked at: the controller checks no
-/// caller, and a frame names its own phase. So the validator asks nothing
-/// more over it. It takes a tenant of any text, a band of any numbers, a
-/// canary of any tenant, and a shadow whose binding leaves the `single`
-/// phase out, as it did before a catalog could say either word.
+/// The controller accepts any listed tenant and any priority band that a
+/// frame states. Its catalog adds no caller checks.
 #[test]
 fn a_controllers_catalog_says_no_word_of_a_caller_or_of_a_lone_requests_phase() {
     let served = Controller::served_catalog(StageRegistry::builtin());
     let print = format!("{served:?}");
-    for unsaid in [
-        "resolves_callers: false",
-        "asks_singles_at_the_single_phase: false",
-    ] {
-        assert!(print.contains(unsaid), "{unsaid}: {print}");
-    }
+    assert!(print.contains("resolves_callers: false"), "{print}");
     let answered = |bindings: &str| {
         let text = format!(
-            r#"{{"apiVersion":"smg.policy/v1",
+            r#"{{"apiVersion":"smg.policy/v1","tenants":{{"acme":{{}}}},
                 "profiles":{{"live":{{"pick":"random"}},"next":{{"pick":"random"}}}},
                 "bindings":[{bindings}]}}"#
         );
@@ -234,10 +226,6 @@ fn a_controllers_catalog_says_no_word_of_a_caller_or_of_a_lone_requests_phase() 
         r#"{"match":{"model":"*","tenant":"acme"},"profile":"live"}"#,
         r#"{"match":{"model":"*","priority":{"min":1,"max":99}},"profile":"live"}"#,
         r#"{"match":{"model":"*"},"profile":"live","canary":{"profile":"next","tenants":["acme"]}}"#,
-        concat!(
-            r#"{"match":{"model":"*","phase":["decode"]},"profile":"live","shadow":"next"},"#,
-            r#"{"match":{"model":"*"},"profile":"live"}"#
-        ),
     ] {
         assert_eq!(answered(bindings), None, "{bindings}");
     }
@@ -587,8 +575,8 @@ fn a_controller_takes_a_canary_under_a_pairs_plan_over_whatever_catalog_it_is_ha
           "profiles": { "live": { "pick": "random" }, "next": { "pick": "random" } },
           "bindings": [
             { "match": { "model": "*" }, "plan": "pd-pair",
-              "profiles": { "prefill": "live", "decode": "live" },
-              "canary": { "profiles": { "decode": "next" }, "percent": 5 } }
+              "profile": { "prefill": "live", "decode": "live" },
+              "canary": { "profile": { "decode": "next" }, "percent": 5 } }
           ]
         }"#,
     )
@@ -611,7 +599,7 @@ fn a_controller_takes_a_canary_under_a_pairs_plan_over_whatever_catalog_it_is_ha
     // pair's, over the stock table and over a catalog that says the word.
     let mut epd = serde_json::to_value(&pair).expect("the document serializes");
     epd["bindings"][0]["plan"] = "epd".into();
-    epd["bindings"][0]["profiles"]["encode"] = "live".into();
+    epd["bindings"][0]["profile"]["encode"] = "live".into();
     let epd: PolicySpec = serde_json::from_value(epd).expect("a policy document");
     let at = "bindings[0].canary".to_owned();
     let lacks = "a canary under the epd plan";
@@ -650,10 +638,10 @@ fn a_pairs_canary_decides_both_calls_of_a_pair_at_a_controller() {
             "prefills": { "pick": "random" }
           },
           "bindings": [
-            { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-              "profiles": { "prefill": "prefills", "decode": "decodes" },
+            { "plan": "pd-pair",
+              "profile": { "prefill": "prefills", "decode": "decodes" },
               "canary": { "percent": 50,
-                "profiles": { "prefill": "next-prefills", "decode": "next-decodes" } } },
+                "profile": { "prefill": "next-prefills", "decode": "next-decodes" } } },
             { "profile": "prefills" }
           ]
         }"#,
@@ -735,7 +723,7 @@ fn a_pairs_decode_call_runs_the_canary_decode_profile_of_the_binding_its_frame_f
     const PREFILLS: u16 = 2;
     const SHORT_DECODES: u16 = 3;
     for both in [true, false] {
-        let canary = r#", "canary": { "percent": 100, "profiles": { "decode": "short-decodes" } }"#;
+        let canary = r#", "canary": { "percent": 100, "profile": { "decode": "short-decodes" } }"#;
         let short = if both { canary } else { "" };
         let text = format!(
             r#"{{
@@ -748,12 +736,12 @@ fn a_pairs_decode_call_runs_the_canary_decode_profile_of_the_binding_its_frame_f
                 "short-decodes": {{ "pick": "random" }}
               }},
               "bindings": [
-                {{ "match": {{ "phase": ["prefill", "decode"], "prompt_tokens": {{ "min": 100 }} }},
+                {{ "match": {{ "prompt_tokens": {{ "min": 100 }} }},
                   "plan": "pd-pair",
-                  "profiles": {{ "prefill": "prefills", "decode": "decodes" }},
-                  "canary": {{ "percent": 100, "profiles": {{ "decode": "long-decodes" }} }} }},
-                {{ "match": {{ "phase": ["prefill", "decode"] }}, "plan": "pd-pair",
-                  "profiles": {{ "prefill": "prefills", "decode": "decodes" }}{short} }},
+                  "profile": {{ "prefill": "prefills", "decode": "decodes" }},
+                  "canary": {{ "percent": 100, "profile": {{ "decode": "long-decodes" }} }} }},
+                {{ "plan": "pd-pair",
+                  "profile": {{ "prefill": "prefills", "decode": "decodes" }}{short} }},
                 {{ "profile": "prefills" }}
               ]
             }}"#
@@ -835,9 +823,9 @@ fn an_encode_requests_canary_decides_both_calls_of_its_pair_at_a_controller() {
           },
           "bindings": [
             { "plan": "epd",
-              "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+              "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
               "canary": { "percent": 50,
-                "profiles": { "prefill": "next-prefills", "decode": "next-decodes" } } }
+                "profile": { "prefill": "next-prefills", "decode": "next-decodes" } } }
           ]
         }"#,
     )
@@ -925,6 +913,7 @@ fn an_encode_requests_canary_by_tenants_decides_both_calls_of_its_pair_at_a_cont
         r#"{
           "apiVersion": "smg.policy/v1",
           "generation": 1,
+          "tenants": { "acme": {} },
           "profiles": {
             "decodes": { "filter": ["healthy"], "pick": "random" },
             "encoders": { "filter": ["healthy"], "pick": "random" },
@@ -934,9 +923,9 @@ fn an_encode_requests_canary_by_tenants_decides_both_calls_of_its_pair_at_a_cont
           },
           "bindings": [
             { "plan": "epd",
-              "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+              "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
               "canary": { "tenants": ["acme"],
-                "profiles": { "prefill": "next-prefills", "decode": "next-decodes" } } }
+                "profile": { "prefill": "next-prefills", "decode": "next-decodes" } } }
           ]
         }"#,
     )
@@ -1047,7 +1036,7 @@ fn an_encode_requests_decode_call_runs_the_canary_decode_profile_of_the_binding_
     const PREFILLS: u16 = 3;
     const SHORT_DECODES: u16 = 4;
     for both in [true, false] {
-        let canary = r#", "canary": { "percent": 100, "profiles": { "decode": "short-decodes" } }"#;
+        let canary = r#", "canary": { "percent": 100, "profile": { "decode": "short-decodes" } }"#;
         let short = if both { canary } else { "" };
         let text = format!(
             r#"{{
@@ -1062,10 +1051,11 @@ fn an_encode_requests_decode_call_runs_the_canary_decode_profile_of_the_binding_
               }},
               "bindings": [
                 {{ "match": {{ "prompt_tokens": {{ "min": 100 }} }}, "plan": "epd",
-                  "profiles": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }},
-                  "canary": {{ "percent": 100, "profiles": {{ "decode": "long-decodes" }} }} }},
+                  "profile": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }},
+                  "canary": {{ "percent": 100, "profile": {{ "decode": "long-decodes" }} }} }},
                 {{ "plan": "epd",
-                  "profiles": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }}{short} }}
+                  "profile": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }}
+                  {short} }}
               ]
             }}"#
         );

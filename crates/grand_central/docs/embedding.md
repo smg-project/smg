@@ -293,7 +293,11 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 - A host that started from a spec file can watch that file: `document::operator::SpecFileWatch::start`, under the features `operator` and `in-process`.
 
 - The watch is the one a controller keeps of its own file.
-  It looks at the file each second, and reads a file that moved once the file stood still for one look.
+  It reads a file that moved once the file stood still for one look, a second.
+
+- Under the feature `fs-watch` the file system's change notices wake the look, and the file is looked at every 30 seconds besides.
+  The features `controller` and `follower` turn it on.
+  Without it, and where the file's directory cannot be watched, the file is looked at each second.
 
 - Each such file is numbered the engine's next and handed to the host's own check, the one its start runs.
   A document that the check takes goes to the host's `put`, which calls `InProcess::apply`.
@@ -369,8 +373,9 @@ The last column names the crate's own features that a feature turns on directly.
 | `operator` | The operators' door for a host's own process. It builds no server, and it builds on every target. | |
 | `worker-host` | An optional registry of worker objects, one for each membership row, and the cache feed. A host whose `Watcher` opened on a link keeps none for another gateway's row. | |
 | `protocol` | The service's protocol as code: the generated contract, and what its two sides write over it. | |
-| `controller` | The service, its command line and the gRPC plugin host. | `operator`, `worker-host`, `in-process`, `protocol` |
-| `follower` | The reference client, the link, the watcher and the worker follower. It builds no part of the service. | `operator`, `worker-host`, `in-process`, `protocol` |
+| `fs-watch` | The file system's change notices wake the watch of a spec file. It brings the discovery crate's watch on a directory, with no provider. | `operator`, `in-process` |
+| `controller` | The service, its command line and the gRPC plugin host. | `operator`, `worker-host`, `in-process`, `fs-watch`, `protocol` |
+| `follower` | The reference client, the link, the watcher and the worker follower. It builds no part of the service. | `operator`, `worker-host`, `in-process`, `fs-watch`, `protocol` |
 | `client` | `follower` and `controller` together: what it built before `follower` stood. | `follower`, `controller` |
 | `discovery` | A worker discovery provider that the controller runs. See [Worker discovery](service.md#worker-discovery). | `controller` |
 | `kubernetes` | The namespaced Lease backend. | |
@@ -663,7 +668,7 @@ The lists below take the rows in that order.
 
 - An otherwise valid frame with raw prompt text receives `Busy`.
 
-- The built-in binding matcher reads model and phase.
+- The engine checks the model against the binding's `match` and the phase against its plan.
 
 **Hashes and headers.**
 

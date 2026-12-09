@@ -593,7 +593,7 @@ A request that states a key takes the full path, where the rule places it.
 
 A profile whose one scorer is the hash ring keyed by a key's own text, under the picker `best`, is decided by one pick as well, for a request that states no key the ring places by: no routing key and no client's value.
 The ring ranks no row for such a request, and on the full path `best` draws it a worker by the decision's seed.
-The profile holds no filter beyond the health tests, and its binding states no sessions rule and names no shadow and no canary.
+The profile holds no filter beyond the health tests, and its binding names no sessions rule, no shadow and no canary.
 The pick is the same draws (the table's last row).
 A request that states either value takes the full path, where the ring places it.
 So does every request under the prefix form of the ring, under a bounded-load rule, beside a second scorer and under another picker.
@@ -727,7 +727,7 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    A turn the rule refuses there goes to the next target (section 14).
 2. If no stage of the document needs lease events, that is all.
    No request is built, no clock is read, no lease exists, and the host owes the engine nothing more.
-   Where the session table alone takes them, that is all too: the table is told nothing of such a pick, whose binding states no sessions rule or whose request states no key.
+   Where the session table alone takes them, that is all too: the table is told nothing of such a pick, whose binding names no sessions rule or whose request states no key.
    A settled key's pin followed on the short path builds no request and holds no lease either: the clock is read once, for the key's renewal, and the placement owes the table its send (the short path, above).
    Under both the worker is handed with no second read of it.
 
@@ -770,11 +770,11 @@ So does every request under the prefix form of the ring, under a bounded-load ru
 
    - the profile draws first for every request, leaves no placement to a sessions rule's assignment, holds no scope of a decision, declares no need beyond load reports and has no filter beyond the health tests;
 
-   - its binding plans single requests, asks no fact of the request in its `match`, states no sessions rule, and names no shadow, no canary and no source of a routing key;
+   - its binding plans single requests, asks no fact of the request in its `match`, and names no sessions rule, no shadow, no canary and no source of a routing key;
 
    - no single decision of the document reads cache affinity (step 6).
 
-   Of the built-in stages the `power-of-two` picker and the `least-load` scorer say it, so the `power_of_two` preset is decided so.
+   Of the built-in stages the `power-of-two` picker and the `least-load` and `least-requests` scorers say it, so the `power_of_two` preset is decided so, and so is that profile over `least-requests`.
    The steps then run over the request's *bare facts*: the model, the phase, a seed drawn as a built request's is, the budget, the prompt's size in tokens, the length of its text in characters and in bytes, and the request's id.
    At one seed the decision names the same workers, issues the same lease and tells each stage the same as the decision over the built request.
    Under a document where a count of sends is all that takes a lease's event, and no sample is kept, the bare decision issues no lease.
@@ -794,14 +794,15 @@ So does every request under the prefix form of the ring, under a bounded-load ru
 
    A document a binding of which asks a fact of the request in its `match` is asked that draw too, where every single place is such a place but for its match and the document's `view` lists no header.
    A match by the estimated uncached tokens is the exception here too: no request of such a document is drawn ahead of its making.
-   The binding of each single place states no sessions rule and names no shadow, no canary, no label and no admission that is on.
+   The binding of each single place names no sessions rule, no shadow, no canary, no label and no admission that is on.
    No single decision of the document reads who holds a prompt: under a binding that says `override: allowed`, that counts every profile.
-   The call states what a match reads of a plain request with no request built: its model, its phase, its tenant, its priority band and its prompt's size.
+   The call states the model, phase, tenant, priority band and prompt size without building the request.
    The binding those facts find names the profile that draws the place.
    Where the draw is not asked, the decision runs whole over the same facts, under the same binding.
    A request no binding takes is built and declined as before.
 4. **The binding.**
-   The first binding in document order that takes the request gives the plan and the profile: its model pattern and phase match, and every fact of the request that its `match` states holds.
+   A request passes over bindings whose plans have no profile for its phase.
+   The first remaining binding whose `match` fields all hold gives the plan and the profile.
    No match is a refusal, `PolicyDeclined`, naming `binding`.
 
 5. **Short answers for a routing key.**

@@ -628,17 +628,18 @@ const GOLD: &str = "auth:gold";
 /// `tier=talk`, and every other pair to `tier=rest`. Each side takes its
 /// workers in turn.
 fn told_apart_by_the_request() -> PolicySpec {
-    let sides = r#""plan":"pd-pair","profiles":{"prefill":"turns","decode":"turns"}"#;
+    let sides = r#""plan":"pd-pair","profile":{"prefill":"turns","decode":"turns"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"headers":["x-tier"],
                     "labels":["tier=gold","tier=talk","tier=rest"]}},
+            "tenants":{{"{GOLD}":{{}}}},
             "profiles":{{"turns":{{"pick":"round-robin"}}}},
             "bindings":[
-                {{"match":{{"model":"*","tenant":"{GOLD}","labels":["tier=gold"]}},{sides}}},
-                {{"match":{{"model":"*","header":{{"name":"x-tier","values":["talk"]}},
-                           "labels":["tier=talk"]}},{sides}}},
-                {{"match":{{"model":"*","labels":["tier=rest"]}},{sides}}}]}}"#
+                {{"match":{{"model":"*","tenant":"{GOLD}"}},"labels":["tier=gold"],{sides}}},
+                {{"match":{{"model":"*","header":{{"name":"x-tier","values":["talk"]}}}},
+                  "labels":["tier=talk"],{sides}}},
+                {{"match":{{"model":"*"}},"labels":["tier=rest"],{sides}}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
@@ -784,16 +785,16 @@ where
 /// `tier=long`, and every other pair to `tier=rest`. Each side takes its
 /// workers in turn.
 fn told_apart_by_band_and_size() -> PolicySpec {
-    let sides = r#""plan":"pd-pair","profiles":{"prefill":"turns","decode":"turns"}"#;
+    let sides = r#""plan":"pd-pair","profile":{"prefill":"turns","decode":"turns"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"labels":["tier=high","tier=long","tier=rest"]}},
             "profiles":{{"turns":{{"pick":"round-robin"}}}},
             "bindings":[
-                {{"match":{{"model":"*","priority":{{"min":1}},"labels":["tier=high"]}},{sides}}},
-                {{"match":{{"model":"*","prompt_tokens":{{"min":256}},
-                           "labels":["tier=long"]}},{sides}}},
-                {{"match":{{"model":"*","labels":["tier=rest"]}},{sides}}}]}}"#
+                {{"match":{{"model":"*","priority":{{"min":1}}}},"labels":["tier=high"],{sides}}},
+                {{"match":{{"model":"*","prompt_tokens":{{"min":256}}}},
+                  "labels":["tier=long"],{sides}}},
+                {{"match":{{"model":"*"}},"labels":["tier=rest"],{sides}}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
@@ -966,7 +967,11 @@ const CANARIED: &str = "auth:canaried";
 /// canary by `tenants` too, which takes the pairs of [`CANARIED`].
 fn shadowed_by_side(canaried: bool) -> PolicySpec {
     let canary = canaried.then(|| json!({ "tenants": [CANARIED] }));
-    serde_json::from_value(shadowed_pair(false, canary)).expect("a policy spec")
+    let mut spec = shadowed_pair(false, canary);
+    if canaried {
+        spec["tenants"][CANARIED] = json!({});
+    }
+    serde_json::from_value(spec).expect("a policy spec")
 }
 
 /// A gateway of the pair mode under a controller that holds `document`,
@@ -2102,7 +2107,9 @@ async fn a_chat_asked_of_a_controller_is_issued_one_session_id_at_both_halves() 
     let mut document = presets.expect("the pair presets");
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = json!({"sticky_header": "x-talk", "issue_session_id": true});
-    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let rule = serde_json::from_value(rule).expect("a rule");
+    document.sessions.insert("sticky".to_owned(), rule);
+    document.bindings[0].sessions = Some("sticky".to_owned());
     let (controller, [address, _], _file) = controller_holding(&document).await;
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
@@ -2242,7 +2249,9 @@ async fn a_pushed_rule_whose_issued_id_comes_back_under_x_request_id_is_refused(
     let mut document = presets.expect("the pair presets");
     document.view.headers = vec!["x-request-id".to_owned()];
     let rule = json!({"sticky_header": "x-request-id", "issue_session_id": true});
-    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let rule = serde_json::from_value(rule).expect("a rule");
+    document.sessions.insert("sticky".to_owned(), rule);
+    document.bindings[0].sessions = Some("sticky".to_owned());
     let (controller, [address, control], _file) = controller_holding(&document).await;
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -2256,7 +2265,7 @@ async fn a_pushed_rule_whose_issued_id_comes_back_under_x_request_id_is_refused(
         until("the session with the controller", || stands(&app)).await;
         let (_, accepted, words) = answer_at(control).await;
         assert!(!accepted, "the gateway takes no such spec");
-        let refusal = "bindings[0].sessions.issue_session_id: issuing a session id under `x-request-id` (this gateway states its own id of each request there, over the issued one: name another header ahead of it) is not in this build";
+        let refusal = "sessions.sticky.issue_session_id: issuing a session id under `x-request-id` (this gateway states its own id of each request there, over the issued one: name another header ahead of it) is not in this build";
         assert_eq!(words, refusal);
         let engine = app.policy_registry.engine().expect("the engine runs");
         assert!(!engine.issues_session_ids(), "the spec it started with");

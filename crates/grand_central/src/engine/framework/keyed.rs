@@ -184,6 +184,7 @@ impl Engine {
             holders_by: _,
             sides: _,
             glob: _,
+            covered: _,
             placing,
             vetoed,
             sides_placed: _,

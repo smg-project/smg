@@ -35,7 +35,14 @@ fn document(bindings: &str) -> PolicySpec {
             "third":{{"filter":["healthy"],"pick":"random"}}}},
             "bindings":[{bindings}]}}"#
     );
-    serde_json::from_str(&text).expect("a well-formed document")
+    let mut document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+    for binding in &document.bindings {
+        let canary = binding.canary.iter().flat_map(|canary| &canary.tenants);
+        for tenant in binding.matcher.tenant.iter().chain(canary) {
+            document.tenants.entry(tenant.clone()).or_default();
+        }
+    }
+    document
 }
 
 fn engine_of(bindings: &str) -> Engine {
@@ -326,8 +333,8 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
         Some((estimate_field(1), "the uncached-tokens matcher"))
     );
     // A pair's binding takes the field, and so does an encode request's.
-    let pair = r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"second"}"#;
-    let epd = r#""plan":"epd","profiles":{"encode":"first","prefill":"second","decode":"third"}"#;
+    let pair = r#""plan":"pd-pair","profile":{"prefill":"first","decode":"second"}"#;
+    let epd = r#""plan":"epd","profile":{"encode":"first","prefill":"second","decode":"third"}"#;
     let sided =
         |plan: &str| format!(r#"{{"match":{{"model":"m","uncached_tokens":{{"min":1}}}},{plan}}}"#);
     for plan in [pair, epd] {
@@ -851,12 +858,73 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
     assert_eq!(decided_by(&tabled, "z", 9), None);
 }
 
+/// The bindings a model's requests can take, by their places. Under a
+/// document that states a request field they run from the first binding
+/// that matches the model to the first that asks nothing. A document
+/// that states none has no taker, whether the engine walks its bindings
+/// or holds a table of them: the lookup's own binding takes every
+/// request there, and the takers' walk asks no binding.
+#[test]
+fn a_document_that_states_a_request_field_still_takes_its_bindings() {
+    let places = |engine: &Engine, model: &str| -> Vec<usize> {
+        engine.taker_places(model, Phase::Single).collect()
+    };
+    let asking = engine_of(BY_SIZE);
+    assert_eq!(places(&asking, "chat-a"), [0, 1]);
+    assert_eq!(places(&asking, "other"), [2]);
+    let first = asking.takers("chat-a", Phase::Single).next();
+    assert!(first.is_some_and(|(_, asks)| asks.is_some()), "it asks");
+
+    let walked = engine_of(r#"{"match":{"model":"*"},"profile":"third"}"#);
+    assert!(places(&walked, "chat-a").is_empty());
+    assert_eq!(walked.binding_position("chat-a", Phase::Single), Some(0));
+
+    let ids = ["a", "b", "c", "d", "e"]
+        .map(|id| format!(r#"{{"match":{{"model":"{id}"}},"profile":"second"}}"#))
+        .join(",");
+    let tabled = engine_of(&ids);
+    assert!(places(&tabled, "d").is_empty());
+    assert_eq!(tabled.binding_position("d", Phase::Single), Some(3));
+}
+
+/// One test stands ahead of a walk. A document's first binding of every
+/// model takes each request of a phase that its plan has a profile for,
+/// and no binding is passed for it. A phase that its plan has none for
+/// is walked, and so is a document whose first binding names an id.
+#[test]
+fn a_first_binding_of_every_model_takes_its_requests_with_no_walk() {
+    let phases = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
+    let every = engine_of(r#"{"match":{"model":"*"},"profile":"third"}"#);
+    assert_eq!(every.every_model, 0b1111);
+    for phase in phases {
+        assert_eq!(every.binding_position("any", phase), Some(0));
+        assert_eq!(every.profile_for("any", phase).map(|(at, _)| at), Some(2));
+    }
+
+    let named = engine_of(
+        r#"{"match":{"model":"a"},"profile":"second"},
+           {"match":{"model":"*"},"profile":"third"}"#,
+    );
+    assert_eq!(named.every_model, 0);
+    assert_eq!(named.binding_position("a", Phase::Single), Some(0));
+    assert_eq!(named.binding_position("z", Phase::Single), Some(1));
+
+    let paired = engine_of(
+        r#"{"match":{"model":"*"},"plan":"pd-pair",
+            "profile":{"prefill":"first","decode":"third"}},
+           {"match":{"model":"*"},"profile":"second"}"#,
+    );
+    assert_eq!(paired.every_model, 0b0110);
+    let places = phases.map(|phase| paired.binding_position("any", phase));
+    assert_eq!(places, [Some(1), Some(0), Some(0), Some(1)]);
+}
+
 /// What this build lacks beside a binding that matches by a fact of the
 /// request is refused by its own path, on whichever binding states it. A
 /// profile that reads a hash ring has its own cases ([`rings`]). Each of the
 /// four request fields is such a match, a tenant and a band under a host
-/// that states them. A canary is taken beside such a match. One of one
-/// profile under a pair's plan is still refused by the canary's own word.
+/// that states them. A canary is taken beside such a match. A pair's
+/// canary must name its profiles by side.
 /// A pair's that names its sides is taken beside such a match over a
 /// catalog that says a later decode's word, and refused by the canary's
 /// own word over any other. A sessions rule is taken
@@ -894,18 +962,20 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
         let word = engine.list_word_at(at, "m", Phase::Single);
         assert_eq!(word, Some(Engine::SECOND_BY_REQUEST), "{bindings}");
     }
-    // A canary of one profile under a pair's plan beside the size is
-    // refused by the canary's own word, the first one noted of its binding.
+    // A pair's canary must name its profiles by side.
     let paired = concat!(
-        r#"{"plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},"#,
+        r#"{"plan":"pd-pair","profile":{"prefill":"second","decode":"second"},"#,
         r#""canary":{"profile":"third","percent":5}}"#
     );
     assert_eq!(
-        beside(paired),
-        (
-            "bindings[1].canary".to_owned(),
-            "a canary of one profile under a pair plan"
-        )
+        taken(&format!("{sized},{paired}")),
+        Err(SpecError::CanaryProfiles {
+            path: "bindings[1].canary".to_owned(),
+            fault: Box::new(SpecError::ProfileUnderPlan {
+                index: 1,
+                plan: "pd-pair",
+            }),
+        })
     );
     // A pair's canary that names its sides is taken under `pd-pair` over a
     // catalog that says a later decode's word, and beside a pair's binding
@@ -916,18 +986,18 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     // that does not say the word it is refused by the canary's own word,
     // there as elsewhere.
     let sided = concat!(
-        r#"{"plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},"#,
-        r#""canary":{"profiles":{"decode":"third"},"percent":5}}"#
+        r#"{"plan":"pd-pair","profile":{"prefill":"second","decode":"second"},"#,
+        r#""canary":{"profile":{"decode":"third"},"percent":5}}"#
     );
     let says = StageRegistry::builtin().following_first_decisions();
     assert!(document(sided).validate_in(&says, &[]).is_ok());
     let sized_pair = concat!(
         r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"#,
-        r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"second"}}"#
+        r#""plan":"pd-pair","profile":{"prefill":"first","decode":"second"}}"#
     );
     let prefill_sided = concat!(
-        r#"{"plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},"#,
-        r#""canary":{"profiles":{"prefill":"third"},"percent":5}}"#
+        r#"{"plan":"pd-pair","profile":{"prefill":"second","decode":"second"},"#,
+        r#""canary":{"profile":{"prefill":"third"},"percent":5}}"#
     );
     let over = document(&format!("{sized_pair},{prefill_sided}")).validate_in(&says, &[]);
     assert!(over.is_ok(), "{:?}", over.err());
@@ -970,6 +1040,9 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     let ruled = |bindings: &str| {
         let mut document = document(bindings);
         document.view.headers = vec!["x-session-id".to_owned()];
+        let rule =
+            serde_json::from_str(r#"{"sticky_header":"x-session-id"}"#).expect("a sessions rule");
+        document.sessions.insert("sticky".to_owned(), rule);
         document
     };
     // A sessions rule beside a request match, on a binding that asks
@@ -981,10 +1054,10 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     // rule and with the place of the earlier one, whichever of them states
     // the rule, and a catalog that says the word takes it. The stock
     // catalog takes the rule in a document that states no request field.
-    let sessions = r#"{"profile":"second","sessions":{"sticky_header":"x-session-id"}}"#;
+    let sessions = r#"{"profile":"second","sessions":"sticky"}"#;
     let asking = concat!(
         r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first","#,
-        r#""sessions":{"sticky_header":"x-session-id"}},{"profile":"second"}"#
+        r#""sessions":"sticky"},{"profile":"second"}"#
     );
     let by_binding = StageRegistry::builtin().keying_by_binding();
     for bindings in [format!("{sized},{sessions}"), asking.to_owned()] {
@@ -1045,7 +1118,7 @@ fn lacks_in(document: &PolicySpec, catalog: &StageRegistry) -> Option<(String, &
 /// alone: the earlier or the later. Behind a binding that asks
 /// nothing and names the model the two share no request, and the document
 /// stands. A rule on another model's binding is no second key. Two
-/// bindings that state no rule are taken, as before. A catalog that says
+/// bindings that name no rule are taken, as before. A catalog that says
 /// the word takes each of these documents. An id a rule issues is one
 /// source more of its key: under a host that issues ids, two rules of one
 /// header are one key where both issue an id or neither does.
@@ -1054,46 +1127,49 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
     const TWO_KEYS: &str = "a sessions key chosen by a fact of the request";
     const LONG: &str = r#""model":"m","prompt_tokens":{"min":8}"#;
     const REST: &str = r#""model":"m""#;
-    let binding = |matcher: &str, profile: &str, header: Option<&str>| {
-        let rule = header.map_or(String::new(), |name| {
-            format!(r#","sessions":{{"sticky_header":"{name}"}}"#)
-        });
+    let binding = |matcher: &str, profile: &str, name: Option<&str>| {
+        let rule = name.map_or(String::new(), |name| format!(r#","sessions":"{name}""#));
         format!(r#"{{"match":{{{matcher}}},"profile":"{profile}"{rule}}}"#)
     };
-    let ruled = |bindings: &str| {
+    let ruled = |bindings: &str, rules: &str| {
         let mut document = document(bindings);
         document.view.headers = vec!["x-a".to_owned(), "x-b".to_owned()];
+        document.sessions = serde_json::from_str(rules).expect("the named rules");
         document
     };
-    let refused = |bindings: &str| match ruled(bindings).validate().err() {
+    let refused = |spec: &PolicySpec| match spec.validate().err() {
         None => None,
         Some(SpecError::NotAlikeInBuild { path, what, other }) => Some((path, what, other)),
-        Some(other) => panic!("{bindings}: refused as {other:?}"),
+        Some(other) => panic!("refused as {other:?}"),
     };
-    let long = |header| binding(LONG, "first", header);
-    let rest = |header| binding(REST, "second", header);
-    let one = format!("{},{}", long(Some("x-a")), rest(Some("x-a")));
-    let two = format!("{},{}", long(Some("x-a")), rest(Some("x-b")));
-    let earlier = format!("{},{}", long(Some("x-a")), rest(None));
-    let later = format!("{},{}", long(None), rest(Some("x-b")));
+    let a = r#"{"sticky":{"sticky_header":"x-a"}}"#;
+    let b = r#"{"sticky":{"sticky_header":"x-b"}}"#;
+    let both = r#"{"first":{"sticky_header":"x-a"},"second":{"sticky_header":"x-b"}}"#;
+    let long = |name| binding(LONG, "first", name);
+    let rest = |name| binding(REST, "second", name);
+    let one = format!("{},{}", long(Some("sticky")), rest(Some("sticky")));
+    let two = format!("{},{}", long(Some("first")), rest(Some("second")));
+    let earlier = format!("{},{}", long(Some("sticky")), rest(None));
+    let later = format!("{},{}", long(None), rest(Some("sticky")));
     let behind = format!("{},{two}", binding(REST, "third", None));
-    let other = binding(r#""model":"other""#, "third", Some("x-b"));
-    let other = format!("{one},{other}");
+    let other = binding(r#""model":"other""#, "third", Some("second"));
+    let other = format!("{},{},{other}", long(Some("first")), rest(Some("first")));
     let none = format!("{},{}", long(None), rest(None));
     // The later binding's rule, and the place of the earlier binding.
     let apart = || Some(("bindings[1].sessions".to_owned(), TWO_KEYS, 0));
-    for (bindings, lacks) in [
-        (&one, None),
-        (&two, apart()),
-        (&earlier, apart()),
-        (&later, apart()),
-        (&behind, None),
-        (&other, None),
-        (&none, None),
+    for (bindings, rules, lacks) in [
+        (&one, a, None),
+        (&two, both, apart()),
+        (&earlier, a, apart()),
+        (&later, b, apart()),
+        (&behind, both, None),
+        (&other, both, None),
+        (&none, "{}", None),
     ] {
-        assert_eq!(refused(bindings), lacks, "{bindings}");
+        let spec = ruled(bindings, rules);
+        assert_eq!(refused(&spec), lacks, "{bindings}");
         let by_binding = StageRegistry::builtin().keying_by_binding();
-        let taken = ruled(bindings).validate_in(&by_binding, &[]);
+        let taken = spec.validate_in(&by_binding, &[]);
         assert!(taken.is_ok(), "{bindings}: {:?}", taken.err());
     }
 
@@ -1103,21 +1179,23 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
     #[cfg(feature = "in-process")]
     {
         let issuing = StageRegistry::builtin().issuing_session_ids();
-        let issues = |matcher: &str, profile: &str, issue: bool| {
-            let rule = format!(r#""sticky_header":"x-a","issue_session_id":{issue}"#);
-            format!(r#"{{"match":{{{matcher}}},"profile":"{profile}","sessions":{{{rule}}}}}"#)
-        };
         for (long, rest, taken) in [
             (true, true, true),
             (false, false, true),
             (true, false, false),
         ] {
-            let bindings = format!(
-                "{},{}",
-                issues(LONG, "first", long),
-                issues(REST, "second", rest)
-            );
-            let refused = ruled(&bindings).validate_in(&issuing, &[]).err();
+            let (bindings, rules) = if long == rest {
+                (&one, a)
+            } else {
+                (&two, both)
+            };
+            let mut spec = ruled(bindings, rules);
+            for (at, issues) in [long, rest].into_iter().enumerate() {
+                let rule = spec.rule_mut(at).expect("the binding's rule");
+                rule.sticky_header = "x-a".to_owned();
+                rule.issue_session_id = issues;
+            }
+            let refused = spec.validate_in(&issuing, &[]).err();
             let lacks = (!taken).then(|| SpecError::NotAlikeInBuild {
                 path: "bindings[1].sessions".to_owned(),
                 what: TWO_KEYS,
@@ -1353,7 +1431,7 @@ fn a_models_bindings_are_kept_where_each_asks_a_size_or_a_band_alone() {
         {"match":{"model":"chat-a"},"profile":"second"},
         {"match":{"model":"other","prompt_tokens":{"min":8}},"profile":"first"},
         {"match":{"model":"other"},"profile":"third"}"#;
-    let by_tenant = engine(BY_TENANT, "");
+    let by_tenant = engine(BY_TENANT, r#","tenants":{"acme":{}}"#);
     let asked = by_tenant.takers_of("chat-a", Phase::Single);
     assert_eq!(asked, None, "a binding asks a tenant");
     let others = by_tenant.takers_of("other", Phase::Single);

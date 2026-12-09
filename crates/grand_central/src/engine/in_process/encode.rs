@@ -10,8 +10,8 @@
 //! asked. Every other item is placed as with no ring lent: an encode
 //! profile's stage that places by a ring places it by its own.
 //!
-//! **A binding's labels.** A request whose binding lists labels
-//! (`match.labels`) is held to them a list at a time, ahead of its demand
+//! **A binding's labels.** A request whose binding lists `labels`
+//! is held to them a list at a time, ahead of its demand
 //! and of the engine's pass ([`EncodeLists::held_to_labels`]): each side
 //! of its pair as a pair's own is ([`PairLists::carrying`]), and its
 //! encoders to the places of their list whose worker carries every label.

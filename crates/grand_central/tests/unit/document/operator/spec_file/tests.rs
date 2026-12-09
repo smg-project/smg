@@ -33,6 +33,7 @@ use crate::{
 };
 
 mod audited;
+mod notices;
 mod polls;
 mod read_whole;
 mod shared_lease;

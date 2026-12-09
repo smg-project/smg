@@ -106,6 +106,14 @@
 //! is shed or starved. The count beside `enforced-issue` under the same
 //! order is what a full reach costs a filing and a wake.
 //!
+//! `--admission enforced-full` times a request that a full queue refuses,
+//! under the same admission. Its queue of band 0 holds eight tickets,
+//! under the longest wait a queue states, and so does the scheduler's
+//! cap. The run's first eight tickets are never given up: they fill the
+//! queue to the run's end. Each turn behind them is a request that finds
+//! the load limit full and the queue full, and is shed under the
+//! admission's name ([`full`]).
+//!
 //! `--admission enforced-mix` has many callers take the tickets of one load
 //! limit, by the clock (`--seconds`, the bench's `threads` file). The
 //! admission holds band 0 under `enforce` by one load limit that holds a
@@ -277,19 +285,36 @@
 //! and the count beside the same run without the switch is that read. A
 //! run that names an admission or a limit takes the switch, and no run of
 //! the two words of `shared`: their admission writes a number.
+//!
+//! `--refusal-block lent|written`: each request of the run lends the cell
+//! that the engine writes a refusal's block in
+//! (`PlaceRequest::refusal_block_kept`), and its turn reads the block, as
+//! a host that answers by one does. Under `lent` the run's document
+//! writes no block: a refusal hands the place's own answer, made where
+//! the document was applied. Under `written` each place of the run's
+//! admission that refuses writes a block of a status and two headers: the
+//! rate limits, and the scheduler. A run that a limit refuses takes the
+//! switch (`--limit-mode refused`; not under `--limit no-tenant`, whose
+//! limit passes each request), and so does a run of `enforced-issue`,
+//! whose held request reads the scheduler's block with its ticket, and a
+//! run of `enforced-full`. The count beside the same run without the
+//! switch is what the hand-over costs a refusal, and the line's
+//! allocations a decision say that it allocates nothing.
 
 use std::{
     borrow::Cow,
+    cell::Cell,
+    hint::black_box,
     num::NonZeroU32,
     sync::atomic::{AtomicUsize, Ordering},
     time::Instant,
 };
 
 use smg_grand_central::{
-    document::{AppliedSpec, BindingAdmission, PlanName, PolicySpec},
+    document::{AppliedSpec, PlanName, PolicySpec, ProfileNames, TenantSpec},
     engine::{
-        DecisionEngine, InProcess, PlaceRequest, PromptEntry, PublishedList, Ticket, TokenKey,
-        Unplaced, WorkerLists,
+        DecisionEngine, InProcess, PlaceRequest, PromptEntry, PublishedList, RefusalBlock, Ticket,
+        TokenKey, Unplaced, WorkerLists,
     },
     stages::StageRegistry,
     tracking::{Placement, ReleaseReason},
@@ -300,9 +325,10 @@ use super::{place, Host, Run, Shadowed, MODEL};
 /// What a run under `--admission` times of a ticket: nothing, its issue
 /// (`enforced-issue`), its turn (`enforced-turn`), an order that stops
 /// at it (`enforced-stopped`), an order that is woken over a full reach
-/// (`enforced-reach`), or the tickets that many callers take of one load
-/// limit: some of their requests (`enforced-mix`) or every one
-/// (`enforced-queue`), by the bench's `threads` file.
+/// (`enforced-reach`), a full queue's refusal (`enforced-full`), or the
+/// tickets that many callers take of one load limit: some of their
+/// requests (`enforced-mix`) or every one (`enforced-queue`), by the
+/// bench's `threads` file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Ticketed {
     No,
@@ -310,8 +336,42 @@ pub(super) enum Ticketed {
     Turn,
     Stopped,
     Reach,
+    Full,
     Mix,
     Queue,
+}
+
+/// What a run's requests do with a refusal's block (`--refusal-block`):
+/// nothing, lend the cell that the engine writes it in, or lend it under
+/// a document whose places that refuse each write a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Block {
+    No,
+    Lent,
+    Written,
+}
+
+impl Block {
+    /// What the word `value` of `--refusal-block` asks.
+    pub(super) fn named(value: &str) -> Self {
+        match value {
+            "lent" => Self::Lent,
+            "written" => Self::Written,
+            other => panic!("no refusal block {other}"),
+        }
+    }
+
+    /// The block that a place of a run under `written` writes, as a
+    /// document's JSON with its comma: a status and two headers. Nothing
+    /// under any other word.
+    const fn words(self) -> &'static str {
+        match self {
+            Self::Written => {
+                r#""refusal":{"status":529,"headers":{"x-busy":"1","x-site":"east"}},"#
+            }
+            Self::No | Self::Lent => "",
+        }
+    }
 }
 
 impl Ticketed {
@@ -328,6 +388,7 @@ pub(super) fn ticketed(value: &str) -> Ticketed {
         "enforced-turn" => Ticketed::Turn,
         "enforced-stopped" => Ticketed::Stopped,
         "enforced-reach" => Ticketed::Reach,
+        "enforced-full" => Ticketed::Full,
         "enforced-mix" => Ticketed::Mix,
         "enforced-queue" => Ticketed::Queue,
         _ => Ticketed::No,
@@ -344,11 +405,16 @@ pub(super) fn room(run: &Run) -> usize {
 /// as one pass of an order reads.
 const STANDING: usize = 32;
 
+/// The tickets that the queue of a run of `enforced-full` holds, and the
+/// scheduler's cap there: they stand to the run's end.
+const FULL: usize = 8;
+
 /// The longest wait a queue states, in milliseconds: an hour less one.
 const LONGEST_MS: u32 = 3_599_999;
 
 /// The tickets that stand to the run's end: [`STANDING`] under
-/// `enforced-reach`, and none under any other word.
+/// `enforced-reach`, and none under any other word. Those of
+/// `enforced-full` are the queue's whole size, not tickets beside it.
 fn standing(run: &Run) -> usize {
     if run.ticketed == Ticketed::Reach {
         STANDING
@@ -390,13 +456,26 @@ pub(super) fn fits(run: &Run) {
     let fits = match run.ticketed {
         Ticketed::No => true,
         Ticketed::Mix | Ticketed::Queue => single && run.seconds != 0,
-        Ticketed::Issue | Ticketed::Turn | Ticketed::Stopped | Ticketed::Reach => {
+        Ticketed::Issue | Ticketed::Turn | Ticketed::Stopped | Ticketed::Reach | Ticketed::Full => {
             single && run.callers == 1
         }
     };
     assert!(
         fits,
-        "--admission enforced-issue, -turn, -stopped and -reach: a single request's cell, one caller, --entry place; enforced-mix and enforced-queue: such a cell and entry, under --seconds"
+        "--admission enforced-issue, -turn, -stopped, -reach and -full: a single request's cell, one caller, --entry place; enforced-mix and enforced-queue: such a cell and entry, under --seconds"
+    );
+    // A turn that reads a block: a limit's refusal, a held request's
+    // ticket, or a full queue's refusal. A tenant's limit over requests
+    // that state no tenant passes each of them: it refuses none.
+    let refused = refuses(run) && !matches!(run.limit, Some(Limit::NoTenant));
+    let read = refused || matches!(run.ticketed, Ticketed::Issue | Ticketed::Full);
+    assert!(
+        run.block == Block::No || read,
+        "--refusal-block: a run that a limit refuses (--limit-mode refused, and no --limit no-tenant), or a run of enforced-issue or enforced-full"
+    );
+    assert!(
+        run.ticketed != Ticketed::Full || (run.order.is_none() && !run.bands && run.reserve == 0),
+        "--admission enforced-full: its one queue of the requests' band is the bench's own: no --order, --bands or --reserve"
     );
     assert!(
         !run.ticketed.by_many() || run.limit.is_none(),
@@ -623,7 +702,8 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // pair's two. A binding of the plan `epd` adds one for its
         // encoders, which reads what they report: no count takes an
         // encoder's send.
-        let pools: &[&str] = if binding.profiles.is_empty() {
+        let plan = binding.plan.unwrap_or_default();
+        let pools: &[&str] = if plan == PlanName::Single {
             &[""]
         } else {
             &[r#""pool":"prefill","#, r#""pool":"decode","#]
@@ -638,9 +718,11 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         let capacity = match run.ticketed {
             Ticketed::No if run.line != Term::Requests => "1e12".to_owned(),
             Ticketed::No => "1e9".to_owned(),
-            Ticketed::Issue | Ticketed::Turn | Ticketed::Stopped | Ticketed::Reach => {
-                (1.5 / run.workers as f64).to_string()
-            }
+            Ticketed::Issue
+            | Ticketed::Turn
+            | Ticketed::Stopped
+            | Ticketed::Reach
+            | Ticketed::Full => (1.5 / run.workers as f64).to_string(),
             Ticketed::Mix => ((run.callers as f64 + 0.5) / run.workers as f64).to_string(),
             Ticketed::Queue if run.sizes != 0 => {
                 let step = place::PROMPT.len() / run.sizes as usize;
@@ -658,7 +740,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // document writes no load limit of the encoders, but for the word that
         // asks for one.
         let load_limited = !run.elsewhere || run.elsewhere_encoders;
-        gated = binding.profiles.contains_key("encode") && load_limited;
+        gated = plan == PlanName::Epd && load_limited;
         if gated {
             let encode = r#"{"pool":"encode","used":{"load.queued":1},"capacity_per_worker":1e9}"#;
             load_limits.push(encode.to_owned());
@@ -669,9 +751,12 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // The most tickets that wait at once: eight, or where many callers
         // take them two a caller where that is more, so no ticket of the
         // run is shed. The tickets that stand under `enforced-reach` wait
-        // beside those eight.
+        // beside those eight. Under `enforced-full` the eight are the
+        // tickets that stand, and the next one is shed.
         let waiting = if run.ticketed.by_many() {
             (2 * run.callers).max(8)
+        } else if run.ticketed == Ticketed::Full {
+            FULL
         } else {
             8 + standing(run)
         };
@@ -722,6 +807,12 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             };
             own.push((0, words.to_owned()));
         }
+        // The queue of `enforced-full`: the band of the run's requests, at
+        // the size of the tickets that stand and under the longest wait a
+        // queue states, so none of them ends while the run lasts.
+        if run.ticketed == Ticketed::Full {
+            own.push((0, format!(r#""size":{FULL},"timeout_ms":{LONGEST_MS}"#)));
+        }
         let reserving = format!(r#""size":{waiting},"timeout_ms":1000,"reserved_share":0.25"#);
         match run.reserve {
             1 => own.push((1, reserving)),
@@ -766,8 +857,10 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         } else {
             ""
         };
+        // The scheduler's block, under `--refusal-block written`.
+        let block = run.block.words();
         written.push(format!(
-            r#""load_limits":[{}],"scheduler":{{{mode}"retry_after_s":{{"min":1,"max":2}},{cap}"queues":[{}]}}"#,
+            r#""load_limits":[{}],"scheduler":{{{mode}{block}"retry_after_s":{{"min":1,"max":2}},{cap}"queues":[{}]}}"#,
             load_limits.join(","),
             queues.join(",")
         ));
@@ -787,9 +880,12 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             ""
         };
         let kinds = if run.limit_kinds { KINDS } else { "" };
+        // Each limit's block, under `--refusal-block written`: the same
+        // one, as limits that state one amount answer alike.
+        let block = run.block.words();
         let one = |by: &&str| {
             format!(
-                r#"{{"by":"{by}","requests_per_minute":{requests},{tokens}{kinds}"mode":"{mode}"}}"#
+                r#"{{"by":"{by}","requests_per_minute":{requests},{tokens}{kinds}{block}"mode":"{mode}"}}"#
             )
         };
         let limits: Vec<_> = limit.keys().iter().map(one).collect();
@@ -804,7 +900,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     // and so reads `auto`: the one of the load limits, and the one of
     // limits that stand apart. Under `--hosts` its part follows the count.
     assert!(run.hosts == 0 || !run.shared, "--hosts: no run of `shared`");
-    let named = |name: &str| Some(BindingAdmission::Named(name.to_owned()));
+    let named = |name: &str| Some(name.to_owned());
     // The admission `batch` states the run's load limits, and its rate
     // limits where they stand at the cell's own binding. A run that names
     // its rate limits elsewhere and no load limit writes none.
@@ -824,21 +920,26 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         if run.beside {
             // The cell's own model, behind a tenant that no request of the
             // run states: the model's second binding, which none takes.
+            document
+                .tenants
+                .insert("nobody".to_owned(), TenantSpec::default());
             other.matcher.tenant = Some("nobody".to_owned());
         } else {
             "another-model".clone_into(&mut other.matcher.model);
         }
-        if run.elsewhere_pair {
-            // The other model's binding is a pair's: its two sides, and no
-            // encoders.
-            other.plan = Some(PlanName::PdPair);
-            other.profiles.remove("encode");
-        }
-        for (side, live) in &mut other.profiles {
-            let copy = format!("{side}-elsewhere");
-            let profile = document.profiles[&*live].clone();
-            document.profiles.insert(copy.clone(), profile);
-            *live = copy;
+        if let Some(ProfileNames::Sides(sides)) = &mut other.profile {
+            if run.elsewhere_pair {
+                // The other model's binding is a pair's: its two sides, and no
+                // encoders.
+                other.plan = Some(PlanName::PdPair);
+                sides.remove("encode");
+            }
+            for (side, live) in sides {
+                let copy = format!("{side}-elsewhere");
+                let profile = document.profiles[&*live].clone();
+                document.profiles.insert(copy.clone(), profile);
+                *live = copy;
+            }
         }
         other.admission = named(name);
         document.bindings.insert(0, other);
@@ -864,7 +965,9 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
 /// `document` as the run's host applies it: by the cell's own validator,
 /// and under a run that names an admission by the stock catalog of a host
 /// that states each request's priority band, as an admission's load limits ask,
-/// and each request's tenant, as a rate limit by tenant asks.
+/// and each request's tenant, as a rate limit by tenant asks. Under
+/// `--refusal-block` the host says that it answers by a refusal's block
+/// too, as a written block asks.
 pub(super) fn applied(
     run: &Run,
     validated: fn(&PolicySpec) -> AppliedSpec,
@@ -879,6 +982,11 @@ pub(super) fn applied(
         catalog.holding_requests()
     } else {
         catalog
+    };
+    let catalog = if run.block == Block::No {
+        catalog
+    } else {
+        catalog.answering_refusal_blocks()
     };
     let catalog = catalog.stating_tenants();
     let catalog = if run.hosts == 0 {
@@ -1022,6 +1130,73 @@ fn issue(host: &Host) {
     }
 }
 
+/// [`asked`] by a host that answers by a refusal's block, with no ticket:
+/// the request lends `lent`, the cell that the engine writes the block in,
+/// and the answer comes with what the request reads there behind the call.
+fn asked_lending<'h>(
+    host: &'h Host,
+    lent: &'h Cell<Option<RefusalBlock>>,
+) -> (Result<Placement<'h>, Unplaced>, Option<RefusalBlock>) {
+    let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+    request.prompt.tokens = Some(&place::PROMPT);
+    request.prompt.entry = Some(&place::Whole);
+    request.refusal_block_kept = Some(lent);
+    let answer = host.engine.place(&request);
+    (answer, request.refusal_block())
+}
+
+/// [`issue`] by a host that answers by a refusal's block
+/// (`--refusal-block`): the held request reads the scheduler's block with
+/// its ticket, for the refusal that its wait may end in.
+fn issue_lending(host: &Host) {
+    let lent = Cell::new(None);
+    let (answer, block) = asked_lending(host, &lent);
+    match answer {
+        Err(Unplaced::Held(ticket)) => {
+            black_box(block.expect("a held request reads the scheduler's block"));
+            host.engine.give_up(ticket, ReleaseReason::ClientGone);
+        }
+        Ok(placed) if host.conversions() == 0 => drop(placed),
+        Ok(kept) => std::mem::forget(kept),
+        Err(other) => panic!("a request is placed or takes a ticket: {other:?}"),
+    }
+}
+
+/// One turn of `enforced-full`: a request finds the load limit full and
+/// the queue full, and is shed.
+///
+/// The load limit is filled as under `enforced-issue` ([`issue`]). The
+/// run's first tickets behind that, the queue's whole size ([`FULL`]), are
+/// never given up: they stand to the run's end, and every turn from there
+/// is a refusal. They are taken among the list's first requests, which no
+/// run times.
+fn full(host: &Host) {
+    match asked(host, None) {
+        // A ticket of the queue's own stands: nobody gives it up.
+        Err(Unplaced::Held(_) | Unplaced::Shed { .. }) => {}
+        Ok(placed) if host.conversions() == 0 => drop(placed),
+        Ok(kept) => std::mem::forget(kept),
+        Err(other) => panic!("a request is placed, takes a ticket or is shed: {other:?}"),
+    }
+}
+
+/// [`full`] by a host that answers by a refusal's block
+/// (`--refusal-block`): the request that the full queue refuses reads the
+/// scheduler's block.
+fn full_lending(host: &Host) {
+    let lent = Cell::new(None);
+    let (answer, block) = asked_lending(host, &lent);
+    match answer {
+        Err(Unplaced::Held(_)) => {}
+        Err(Unplaced::Shed { .. }) => {
+            black_box(block.expect("a full queue's refusal reads the scheduler's block"));
+        }
+        Ok(placed) if host.conversions() == 0 => drop(placed),
+        Ok(kept) => std::mem::forget(kept),
+        Err(other) => panic!("a request is placed, takes a ticket or is shed: {other:?}"),
+    }
+}
+
 /// One turn of `enforced-turn`. A request fills the load limit, and two more
 /// take tickets behind it. The first is given up ahead of its send, which
 /// frees the load limit, and the last ticket is given up, which wakes the
@@ -1081,12 +1256,18 @@ fn reach(host: &Host) {
 /// requests between their turns, so their turn is their own (the bench's
 /// `threads` file).
 pub(super) fn turn_of(run: &Run) -> Option<fn(&Host)> {
+    // A turn of its own under `--refusal-block`: no other run's turn
+    // lends a cell.
+    let lends = run.block != Block::No;
     match run.ticketed {
         Ticketed::No | Ticketed::Mix | Ticketed::Queue => None,
+        Ticketed::Issue if lends => Some(issue_lending),
         Ticketed::Issue => Some(issue),
         Ticketed::Turn => Some(turn),
         Ticketed::Stopped => Some(stopped),
         Ticketed::Reach => Some(reach),
+        Ticketed::Full if lends => Some(full_lending),
+        Ticketed::Full => Some(full),
     }
 }
 
@@ -1097,6 +1278,7 @@ pub(super) fn word(run: &Run) -> String {
         Some(_) if run.ticketed == Ticketed::Turn => " admission=enforced-turn",
         Some(_) if run.ticketed == Ticketed::Stopped => " admission=enforced-stopped",
         Some(_) if run.ticketed == Ticketed::Reach => " admission=enforced-reach",
+        Some(_) if run.ticketed == Ticketed::Full => " admission=enforced-full",
         Some(_) if run.ticketed == Ticketed::Mix => " admission=enforced-mix",
         Some(_) if run.ticketed == Ticketed::Queue => " admission=enforced-queue",
         Some(true) if run.enforced => " admission=enforced",
@@ -1168,7 +1350,12 @@ pub(super) fn word(run: &Run) -> String {
         0 => String::new(),
         hosts => format!(" hosts={hosts}"),
     };
+    let block = match run.block {
+        Block::No => "",
+        Block::Lent => " refusal_block=lent",
+        Block::Written => " refusal_block=written",
+    };
     format!(
-        "{admission}{room}{sizes}{bands}{order}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}{hosts}"
+        "{admission}{room}{sizes}{bands}{order}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}{hosts}{block}"
     )
 }

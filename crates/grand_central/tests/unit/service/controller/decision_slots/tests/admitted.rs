@@ -43,6 +43,37 @@ pub(crate) fn admitting(load_limit: &str, bindings: &str) -> AppliedSpec {
         .expect("a controller's catalog takes an admission under count-only")
 }
 
+/// A controller answers no request, so it says no word of a `refusal`
+/// block, whatever catalog it is handed. Over the catalog a controller
+/// serves, a document whose admission that is on writes one is refused at
+/// the block's path, as under any host that answers by none: over the
+/// stock catalog, and over one that came saying the word.
+#[test]
+fn a_controllers_catalog_refuses_a_written_refusal_block() {
+    use crate::document::spec::SpecError;
+
+    let document = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": { "p": { "pick": "random" } },
+          "admissions": { "batch": { "rate_limits": [
+            { "requests_per_minute": 600, "refusal": { "status": 529 } }
+          ] } },
+          "bindings": [{ "profile": "p", "admission": "batch" }]
+        }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    let path = "admissions.batch.rate_limits[0].refusal";
+    let said = StageRegistry::builtin().answering_refusal_blocks();
+    for handed in [StageRegistry::builtin(), said] {
+        let catalog = Controller::served_catalog(handed);
+        let refused = document.validate_in(&catalog, &[]).err();
+        assert!(
+            matches!(&refused, Some(SpecError::NotInBuild { path: at, .. }) if at == path),
+            "{refused:?}"
+        );
+    }
+}
+
 /// What the bed's admission counted of band 0: the requests that passed,
 /// then those it would hold.
 fn judged(bed: &Bed) -> [u64; 2] {
@@ -129,8 +160,8 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
 async fn a_pair_of_a_held_band_is_judged_at_a_controllers_decider() {
     let load_limit =
         r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
-    let bindings = r#"{ "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-                        "profiles": { "prefill": "p", "decode": "p" }, "admission": "batch" },
+    let bindings = r#"{ "plan": "pd-pair",
+                        "profile": { "prefill": "p", "decode": "p" }, "admission": "batch" },
                       { "profile": "p" }"#;
     let mut bed = bed(Some(admitting(load_limit, bindings)), true, (2, 8), []);
     let answer = bed.ask(phased(frame(1, 101), proto::Phase::Prefill)).await;
@@ -152,8 +183,8 @@ fn limiting_pairs() -> AppliedSpec {
             "rate_limits": [{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]
           } },
           "bindings": [
-            { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-              "profiles": { "prefill": "p", "decode": "p" }, "admission": "batch" },
+            { "plan": "pd-pair",
+              "profile": { "prefill": "p", "decode": "p" }, "admission": "batch" },
             { "profile": "p" }
           ]
         }"#;

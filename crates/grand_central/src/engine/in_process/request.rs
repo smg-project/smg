@@ -24,7 +24,7 @@ use std::{cell::Cell, fmt, sync::OnceLock};
 use smg_worker::identity::basic::Worker;
 
 use self::issued::IssuedSession;
-use super::WorkerLists;
+use super::{refusal::RefusalBlock, WorkerLists};
 use crate::{
     document::spec::{
         routing_key::{issued_under, KeptName, SourceRead},
@@ -329,10 +329,10 @@ pub struct PlaceRequest<'a> {
     pub explain_id_header: Option<&'a str>,
     /// The value a host that issues session ids lends the request
     /// ([`IssuedSession`]). The engine asks it for an id at one place
-    /// alone: where the request's binding says `issue_session_id` and no
-    /// source of its key holds a value. The id is then the request's
-    /// routing key. `None` lends none: there the request is issued no id
-    /// and stays keyless, as under a rule that issues none.
+    /// alone: where the rule of the request's binding says
+    /// `issue_session_id` and no source of its key holds a value. The id is
+    /// then the request's routing key. `None` lends none: there the request
+    /// is issued no id and stays keyless, as under a rule that issues none.
     pub issued_session: Option<&'a IssuedSession<'a>>,
     /// The tenant the request is of.
     pub tenant: Option<&'a str>,
@@ -698,6 +698,17 @@ pub struct PlaceRequest<'a> {
     /// writes nothing there. `None`, as a request is made: the call then
     /// writes the amount nowhere.
     pub would_refuse_kept: Option<&'a Cell<Option<LimitAmount>>>,
+    /// The cell the host lends for the `refusal` block that answers the
+    /// request where a place of the spec in force refuses it
+    /// ([`Self::refusal_block`]): a rate limit, or an admission's
+    /// scheduler. The call writes there at such a refusal, and where an
+    /// admission holds the request, so that a wait that runs out is
+    /// answered by the block of the scheduler that held it. It writes
+    /// there at no other answer, and it clears no cell: a host lends one
+    /// that holds none. A request that is placed pays nothing for it.
+    /// `None`, as a request is made: the call then writes the block
+    /// nowhere, and the host reads none.
+    pub refusal_block_kept: Option<&'a Cell<Option<RefusalBlock>>>,
     /// Whether [`Self::priority`] is cut to the highest band of the
     /// request's tenant already: the engine's own word, on the copy of a
     /// request that a placing call goes on with under a document that
@@ -755,9 +766,52 @@ impl<'a> PlaceRequest<'a> {
             unjudged: false,
             refusal_amount_kept: None,
             would_refuse_kept: None,
+            refusal_block_kept: None,
             band_cut: false,
             passed: false,
         }
+    }
+
+    /// The `refusal` block that answers this request's refusal, read in
+    /// the cell the host lent ([`Self::refusal_block_kept`]): the status
+    /// and the headers that the place which refused it states, a rate
+    /// limit or an admission's scheduler. `None` where the host lent no
+    /// cell, and where no such place refused or held the request by a
+    /// call that the cell was lent to.
+    ///
+    /// A caller reads it beside the call's refusal: a limit's
+    /// ([`Refusal::Limit`]), a full hold's ([`Refusal::Full`]), and,
+    /// kept from the call that held the request ([`Unplaced::Held`]), a
+    /// wait that ran out ([`Turn::Waited`]). The block is the one of the
+    /// request's admission under the document in force at that call, and
+    /// a limit's is found by the amount that its refusal names
+    /// ([`Self::refusal_amount`]). A request that is held again under a
+    /// later document reads that document's block.
+    ///
+    /// The host's own engine names the block. A call that asks a
+    /// controller (`InProcess::place_asked`) writes none of its
+    /// controller's answer, a refusal or a ticket that the request keeps.
+    /// Where its controller gives no answer, the host answers the request
+    /// itself, by a ticket of its own or by a shed at the admission's cap,
+    /// and that call names the scheduler's block.
+    ///
+    /// No other answer writes in the cell, and no call clears it, as the
+    /// cell of a refusal's amount is left ([`Self::refusal_amount_kept`]).
+    /// So a host lends each call a cell that holds none, and reads the
+    /// block beside a refusal that one answers: a cell that an earlier
+    /// call wrote in keeps that block behind any other answer. The read
+    /// leaves the block in the cell.
+    ///
+    /// [`Refusal::Full`]: super::unplaced::Refusal::Full
+    /// [`Refusal::Limit`]: super::unplaced::Refusal::Limit
+    /// [`Turn::Waited`]: super::unplaced::Turn::Waited
+    /// [`Unplaced::Held`]: super::unplaced::Unplaced::Held
+    #[must_use]
+    pub fn refusal_block(&self) -> Option<RefusalBlock> {
+        let kept = self.refusal_block_kept?;
+        let block = kept.take();
+        kept.set(block.clone());
+        block
     }
 
     /// The amount that the refusal of this request's placing call names,

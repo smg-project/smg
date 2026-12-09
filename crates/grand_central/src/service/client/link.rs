@@ -1327,7 +1327,7 @@ impl State {
             return own;
         }
         match self.decodes.get_mut(&lease) {
-            Some(decode) => Some(decode.side.waits_as(own)),
+            Some(decode) => Some(decode.waits_as(own)),
             None => own,
         }
     }
@@ -1339,7 +1339,7 @@ impl State {
         let own = self.leases.get(&lease).and_then(Held::wait);
         own.or_else(|| {
             let decode = self.decodes.get(&lease)?;
-            decode.side.wait()
+            decode.wait()
         })
     }
 
@@ -1398,7 +1398,7 @@ impl State {
         match side {
             Side::Decode | Side::Unspecified => {
                 let decode = self.decodes.remove(&lease)?;
-                decode.side.wait()
+                decode.wait()
             }
             Side::Prefill => {
                 if let Entry::Occupied(mut decode) = self.decodes.entry(lease) {

@@ -145,7 +145,7 @@ fn beside(preset: &str, other: &str) -> PolicySpec {
     let profile = lent.profiles.into_values().next().expect("its profile");
     document.profiles.insert("beside".to_owned(), profile);
     let mut binding = document.bindings[0].clone();
-    binding.profile = Some("beside".to_owned());
+    binding.profile = Some("beside".into());
     "another-model".clone_into(&mut binding.matcher.model);
     document.bindings.insert(0, binding);
     document
@@ -273,17 +273,14 @@ fn rotation_under_a_sessions_rule(assignment: Option<Assignment>) -> PolicySpec 
         profile.pick = PickSpec::from("round-robin");
     }
     if let Some(assignment) = assignment {
-        for binding in &mut document.bindings {
-            let rule = binding.sessions.as_mut().expect("the preset's rule");
-            rule.assignment = assignment;
-        }
+        document.rule_mut(0).expect("the preset's rule").assignment = assignment;
     }
     document
 }
 
 /// A retry that names no session key is decided as [`decide`] decides it
 /// under a sessions rule too, on both roads, the retry's form beside the
-/// plain decision: under a document whose binding states a sessions rule
+/// plain decision: under a document whose binding names a sessions rule
 /// and whose picker is the rotation, with a new key assigned as the preset
 /// says, to the fewest requests, to the fewest keys and by the profile's
 /// stages. The fleets rest, differ worker by worker, and move between two

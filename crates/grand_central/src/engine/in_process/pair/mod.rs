@@ -44,8 +44,8 @@
 //! is held by this rule too ([`PairLists::sides_meeting`]), and its
 //! encoders by the engine's encode pass ([`super::encode`]).
 //!
-//! **A binding's labels.** A pair whose binding lists labels
-//! (`match.labels`) is held to them a side at a time, ahead of its demand:
+//! **A binding's labels.** A pair whose binding lists `labels`
+//! is held to them a side at a time, ahead of its demand:
 //! each side to the places of its list whose worker carries every label,
 //! among the places its host states for the side ([`Beside::carrying`]).
 //! The places are the list's own cut, made once a list. A side the labels
@@ -2876,7 +2876,7 @@ fn decide_with<'p, 'h>(
     // pays their two words.
     let (prefill, decode) = (sides.0.affinity(), sides.1.affinity());
     let kind = request.facts.hash_kind;
-    if overlap::sides_may_walk(&own.document.spec, kind, prefill, decode) {
+    if overlap::PoolAffinity::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         lists.decide_sides::<true>(
             own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said,
             unread, stepped, room,

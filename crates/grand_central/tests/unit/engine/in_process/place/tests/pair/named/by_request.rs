@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::{
-    document::spec::Bounds,
+    document::spec::{Bounds, ProfileNames},
     engine::{
         framework::{Scorer, TieBand},
         view::{Candidate, RequestFacts},
@@ -41,8 +41,10 @@ fn sized(long: &str, short: &str, numbered: usize) -> PolicySpec {
     let prefill = other.profiles["prefill"].clone();
     document.profiles.insert("short".to_owned(), prefill);
     let mut rest = document.bindings[0].clone();
-    rest.profiles
-        .insert("prefill".to_owned(), "short".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut rest.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "short".to_owned());
     document.bindings[0].matcher.prompt_tokens = Some(Bounds {
         min: Some(8),
         max: None,

@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use axum::http::{HeaderMap, HeaderValue};
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use smg_grand_central::{
-    document::{Admission, BindingAdmission, PolicySpec},
+    document::{Admission, PolicySpec},
     engine::{fingerprint, Candidate, Constraints, Filter, RequestFacts, WorkerId},
     stages::StageRegistry,
 };
@@ -196,7 +196,7 @@ const TENANT: &str = "auth:acme";
 /// binding matches by `matcher`, with its priority scheduler on or off.
 /// By the scheduler's settings every tenant's highest class is `system`.
 fn matching(matcher: serde_json::Value, scheduler: bool) -> RouterConfig {
-    let document: PolicySpec = serde_json::from_value(serde_json::json!({
+    let mut document: PolicySpec = serde_json::from_value(serde_json::json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
         "profiles": { "default": { "pick": "random" } },
@@ -206,6 +206,9 @@ fn matching(matcher: serde_json::Value, scheduler: bool) -> RouterConfig {
         ],
     }))
     .expect("a policy spec");
+    if let Some(tenant) = &document.bindings[0].matcher.tenant {
+        document.tenants.entry(tenant.clone()).or_default();
+    }
     RouterConfig {
         grand_central: true,
         policy_spec: Some(document),
@@ -271,12 +274,13 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
                 "default": { "pick": "random" },
                 "twin": { "pick": "round-robin" },
             },
+            "sessions": { "sticky": { "ttl_s": 600 } },
             "bindings": [
                 {
                     "match": { "model": "*", "prompt_tokens": { "min": 8 } },
                     "profile": "default",
                     "routing_key": { "sources": sources },
-                    "sessions": { "ttl_s": 600 },
+                    "sessions": "sticky",
                     "shadow": "twin",
                 },
                 { "match": { "model": "*" }, "profile": "default" },
@@ -836,8 +840,7 @@ fn admitting(named: bool, matcher: serde_json::Value, file: &str) -> RouterConfi
         .admissions
         .insert(ADMISSION.to_owned(), admission());
     if named {
-        let name = BindingAdmission::Named(ADMISSION.to_owned());
-        document.bindings[0].admission = Some(name);
+        document.bindings[0].admission = Some(ADMISSION.to_owned());
     }
     config.priority_scheduler_config = Some(file.to_owned());
     config
@@ -856,8 +859,7 @@ async fn the_start_states_a_band_to_an_admission_that_is_on() {
         let document = config.policy_spec.as_mut().expect("a supplied spec");
         document.bindings.truncate(1);
         if named {
-            let name = BindingAdmission::Named(ADMISSION.to_owned());
-            document.bindings[0].admission = Some(name);
+            document.bindings[0].admission = Some(ADMISSION.to_owned());
         }
         document
             .admissions

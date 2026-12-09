@@ -223,7 +223,7 @@ fn encodes_admitting(admission: &Value) -> PolicySpec {
         "view": { "max_report_age_ms": 60000 },
         "profiles": { "p": { "pick": "random" } },
         "admissions": { "batch": admission },
-        "bindings": [{ "plan": "epd", "admission": "batch", "profiles": sides }]
+        "bindings": [{ "plan": "epd", "admission": "batch", "profile": sides }]
     });
     serde_json::from_value(written).expect("a well-formed document")
 }

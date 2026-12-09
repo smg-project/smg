@@ -273,16 +273,11 @@ fn the_manual_preset_rests_its_rows_under_a_rule_that_assigns_at_random() {
     ];
     for assignment in counting {
         let mut document = manual();
-        for binding in &mut document.bindings {
-            let rule = binding.sessions.as_mut().expect("the preset's rule");
-            rule.assignment = assignment;
-        }
+        document.rule_mut(0).expect("the preset's rule").assignment = assignment;
         assert_eq!(read(document), 1, "{assignment:?}: the count is read");
     }
     let mut document = manual();
-    for binding in &mut document.bindings {
-        binding.sessions = None;
-    }
+    document.set_rule(0, None);
     assert_eq!(read(document), 1, "no rule: the count is read");
 }
 
@@ -344,10 +339,7 @@ fn a_wholly_available_list_is_written_with_no_read_of_a_worker_object() {
     for profile in keyed.profiles.values_mut() {
         profile.pick = PickSpec::from("round-robin");
     }
-    for binding in &mut keyed.bindings {
-        let rule = binding.sessions.as_mut().expect("the preset's rule");
-        rule.assignment = Assignment::MinLoad;
-    }
+    keyed.rule_mut(0).expect("the preset's rule").assignment = Assignment::MinLoad;
     for spec in [applied("least_load"), applied_of(keyed)] {
         let pool = PoolRecords::new(&workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
@@ -552,14 +544,10 @@ fn a_session_count_is_read_only_for_a_document_that_reads_it() {
     // A sessions rule that places a new key on the worker with the fewest
     // sessions reads the count of keys on each worker.
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rules = 0;
-    for binding in &mut document.bindings {
-        if let Some(rule) = &mut binding.sessions {
-            rule.assignment = Assignment::MinGroup;
-            rules += 1;
-        }
-    }
-    assert!(rules > 0, "the manual preset states a sessions rule");
+    let rule = document
+        .rule_mut(0)
+        .expect("the manual preset states a sessions rule");
+    rule.assignment = Assignment::MinGroup;
     let grouped = applied_of(document);
     assert!(grouped.engine().needs().active_sessions);
     let pool = PoolRecords::new(&workers, &grouped, &clock);

@@ -14,31 +14,34 @@ const HEADER: &str = "x-session-id";
 const OWN: &str = "x-request-id";
 
 /// A sessions rule that reads its key from [`HEADER`] and issues an id.
-const ISSUES: &str = r#""sessions": { "sticky_header": "x-session-id", "inflight_cap": 65535, "issue_session_id": true }"#;
+const ISSUES: &str =
+    r#"{ "sticky_header": "x-session-id", "inflight_cap": 65535, "issue_session_id": true }"#;
 
 /// The same rule, which issues none.
-const SILENT: &str = r#""sessions": { "sticky_header": "x-session-id", "inflight_cap": 65535 }"#;
+const SILENT: &str = r#"{ "sticky_header": "x-session-id", "inflight_cap": 65535 }"#;
 
-/// A rule that issues an id under a block of sources: [`HEADER`], and
+/// A block of sources: [`HEADER`], and
 /// behind it the request's own id.
-const BEHIND_AN_ID: &str = r#""routing_key": { "sources": [{ "header": "x-session-id" }, { "rid": true }] },
-    "sessions": { "inflight_cap": 65535, "issue_session_id": true }"#;
+const BEHIND_AN_ID: &str =
+    r#", "routing_key": { "sources": [{ "header": "x-session-id" }, { "rid": true }] }"#;
 
-/// A rule that issues an id under a block whose target's header hands a
+/// A block whose target's header hands a
 /// session's key too. [`HEADER`] stands behind it.
-const BESIDE_A_TARGET: &str = r#""routing_key": { "sources": [{ "header": "x-worker" },
-    { "header": "x-worker", "target": true }, { "header": "x-session-id" }] },
-    "sessions": { "inflight_cap": 65535, "issue_session_id": true }"#;
+const BESIDE_A_TARGET: &str = r#", "routing_key": { "sources": [{ "header": "x-worker" },
+    { "header": "x-worker", "target": true }, { "header": "x-session-id" }] }"#;
 
-/// A spec of one binding over a rotation, with `rules` beside its profile.
-fn spec(rules: &str) -> PolicySpec {
+const ISSUES_BY_KEY: &str = r#"{ "inflight_cap": 65535, "issue_session_id": true }"#;
+
+/// A spec of one binding over a rotation, with its sessions rule and key sources.
+fn spec(rule: &str, key: &str) -> PolicySpec {
     let text = format!(
         r#"{{
             "apiVersion": "smg.policy/v1",
             "generation": 1,
             "view": {{ "headers": ["x-session-id"] }},
             "profiles": {{ "turns": {{ "filter": ["healthy"], "pick": "round-robin" }} }},
-            "bindings": [{{ "profile": "turns", {rules} }}]
+            "sessions": {{ "sticky": {rule} }},
+            "bindings": [{{ "profile": "turns", "sessions": "sticky"{key} }}]
         }}"#
     );
     serde_json::from_str(&text).expect("the spec parses")
@@ -157,7 +160,7 @@ fn a_request_that_brings_no_key_is_issued_one_and_the_id_follows_its_pin() {
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
     let stated = Stated {
-        engine: issuing(&spec(ISSUES)),
+        engine: issuing(&spec(ISSUES, "")),
         list: &list,
         members: &members,
         request_id: None,
@@ -200,8 +203,8 @@ fn a_request_that_brings_no_key_is_issued_one_and_the_id_follows_its_pin() {
 fn no_id_is_issued_where_the_rule_the_host_or_the_request_hands_none() {
     let own = [(OWN, "request-1")];
     let empty = [(OWN, "")];
-    let silent = hosted(engine_of(&spec(SILENT)));
-    let issues = || issuing(&spec(ISSUES));
+    let silent = hosted(engine_of(&spec(SILENT, "")));
+    let issues = || issuing(&spec(ISSUES, ""));
     let rows: [(&'static InProcess, &dyn HeaderRead, bool); 4] = [
         (silent, &own, true),
         (issues(), &own, false),
@@ -245,7 +248,7 @@ fn one_own_id_is_one_session_id_at_every_call() {
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
     let stated = Stated {
-        engine: issuing(&spec(ISSUES)),
+        engine: issuing(&spec(ISSUES, "")),
         list: &list,
         members: &members,
         request_id: None,
@@ -293,7 +296,7 @@ fn one_own_id_is_one_session_id_at_every_call() {
 fn an_id_is_issued_behind_every_source_of_the_key() {
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
-    let engine = issuing(&spec(BEHIND_AN_ID));
+    let engine = issuing(&spec(ISSUES_BY_KEY, BEHIND_AN_ID));
     let held = [(OWN, "request-7")];
     let own = Stated {
         engine,
@@ -332,7 +335,7 @@ fn an_issued_id_comes_back_under_no_header_that_names_a_worker() {
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
     let stated = Stated {
-        engine: issuing(&spec(BESIDE_A_TARGET)),
+        engine: issuing(&spec(ISSUES_BY_KEY, BESIDE_A_TARGET)),
         list: &list,
         members: &members,
         request_id: None,
@@ -373,7 +376,8 @@ fn a_request_that_names_its_profile_is_issued_an_id_too() {
                 "first": {{ "filter": ["healthy"], "pick": "passthrough" }},
                 "turns": {{ "filter": ["healthy"], "pick": "round-robin" }}
             }},
-            "bindings": [{{ "profile": "first", "override": "allowed", {ISSUES} }}]
+            "sessions": {{ "sticky": {ISSUES} }},
+            "bindings": [{{ "profile": "first", "override": "allowed", "sessions": "sticky" }}]
         }}"#
     );
     let document: PolicySpec = serde_json::from_str(&text).expect("the spec parses");
@@ -421,7 +425,7 @@ fn a_request_that_names_its_profile_is_issued_an_id_too() {
 fn manual_issuing() -> &'static InProcess {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the stock rule").issue_session_id = true;
     issuing(&document)
 }
@@ -516,7 +520,7 @@ fn a_request_lent_no_value_keeps_its_one_pick_under_a_rule_that_issues() {
 fn the_engine_says_whether_its_document_issues_ids() {
     let catalog = StageRegistry::builtin().issuing_session_ids();
     let under = |rules: &str, generation: u64| {
-        let mut document = spec(rules);
+        let mut document = spec(rules, "");
         document.generation = generation;
         AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates")
     };
@@ -540,16 +544,18 @@ const LONG_HEADER: &str = "x-long-session";
 /// of eight token ids or more keys by [`LONG_HEADER`], and every other
 /// request by [`HEADER`].
 fn two_headers() -> PolicySpec {
-    let mut document = spec(ISSUES);
+    let mut document = spec(ISSUES, "");
     document.view.headers.push(LONG_HEADER.to_owned());
     let mut long = document.bindings[0].clone();
     long.matcher.prompt_tokens = Some(Bounds {
         min: Some(8),
         max: None,
     });
-    let rule = long.sessions.as_mut().expect("the rule");
+    let mut rule = document.rule(0).cloned().expect("the rule");
     rule.sticky_header = LONG_HEADER.to_owned();
+    long.sessions = Some("long".to_owned());
     document.bindings.insert(0, long);
+    document.set_rule(0, Some(rule));
     document
 }
 
@@ -586,7 +592,7 @@ fn an_answer_says_the_id_its_request_was_issued_under_the_taking_bindings_header
         assert_eq!(answer.issued_session_header(), Some(header));
         answers.push((answer, header));
     }
-    let mut silent = self::spec(SILENT);
+    let mut silent = self::spec(SILENT, "");
     silent.generation = 2;
     let silent = AppliedSpec::validate_in(&silent, &catalog, &[]);
     let applied = engine.apply(silent.expect("the document validates"));
@@ -607,7 +613,7 @@ fn an_answer_says_the_id_its_request_was_issued_under_the_taking_bindings_header
 /// host's own pick stays one, and tells the engine nothing.
 #[test]
 fn an_answer_whose_request_was_issued_no_id_stands_as_it_was() {
-    let engine = issuing(&spec(ISSUES));
+    let engine = issuing(&spec(ISSUES, ""));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let brought = [(HEADER, "conv-1"), (OWN, "request-1")];
@@ -640,13 +646,14 @@ fn two_blocks() -> PolicySpec {
         "generation": 1,
         "view": { "headers": ["x-session-id", "x-long-session"] },
         "profiles": { "turns": { "filter": ["healthy"], "pick": "round-robin" } },
+        "sessions": { "sticky": { "inflight_cap": 65535, "issue_session_id": true } },
         "bindings": [
             { "match": { "prompt_tokens": { "min": 8 } }, "profile": "turns",
               "routing_key": { "sources": [{ "header": "x-long-session" }] },
-              "sessions": { "inflight_cap": 65535, "issue_session_id": true } },
+              "sessions": "sticky" },
             { "profile": "turns",
               "routing_key": { "sources": [{ "header": "x-session-id" }] },
-              "sessions": { "inflight_cap": 65535, "issue_session_id": true } }
+              "sessions": "sticky" }
         ]
     }"#;
     serde_json::from_str(text).expect("the spec parses")

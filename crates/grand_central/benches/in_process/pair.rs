@@ -106,7 +106,7 @@ use std::{
 
 use kv_index::TokenTree;
 use smg_grand_central::{
-    document::{AppliedSpec, Assignment, PolicySpec, RulePlaced, ShadowSpec},
+    document::{AppliedSpec, Assignment, PolicySpec, ProfileNames, RulePlaced, ShadowSpec},
     engine::{
         prefills_full, CacheIndex, CacheIndexes, Decided, Decision, DecodeVerdict, Demands,
         HashKind, Identity, InProcess, LendsLists, LiftedVeto, PairAdmission, PairLists,
@@ -232,15 +232,14 @@ pub(super) fn sessions() -> PolicySpec {
 /// rule's sweep waits as long as its idle time, so no key leaves the
 /// table within a run.
 fn sessions_over(name: &str) -> PolicySpec {
-    let stock = preset("manual");
+    let mut stock = preset("manual");
     let mut document = of(name);
-    let rule = stock.bindings.into_iter().next();
-    let rule = rule.and_then(|binding| binding.sessions);
-    let mut rule = rule.expect("the stock rule");
+    let rule = stock.sessions.get_mut("manual").expect("the stock rule");
     rule.assignment = Assignment::Delegate;
     rule.sweep_s = rule.ttl_s;
     document.view = stock.view;
-    document.bindings[0].sessions = Some(rule);
+    document.sessions = stock.sessions;
+    document.bindings[0].sessions = stock.bindings[0].sessions.take();
     document
 }
 
@@ -263,7 +262,7 @@ pub(super) fn kept() -> PolicySpec {
 /// sides.
 pub(super) fn kept_over(name: &str) -> PolicySpec {
     let mut document = sessions_over(name);
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.sessions.get_mut("manual");
     rule.expect("the rule").rule_placed = RulePlaced::Untold;
     document
 }
@@ -272,15 +271,15 @@ pub(super) fn kept_over(name: &str) -> PolicySpec {
 /// ([`encode::ringed`]): the rule places the pair's two sides, and the
 /// encode side places nothing of a pair.
 pub(super) fn kept_three_sided() -> PolicySpec {
-    let pair = kept();
+    let mut pair = kept();
     let mut document = encode::ringed();
     for header in pair.view.headers {
         if !document.view.headers.contains(&header) {
             document.view.headers.push(header);
         }
     }
-    let rule = pair.bindings.into_iter().next();
-    document.bindings[0].sessions = rule.and_then(|binding| binding.sessions);
+    document.sessions = pair.sessions;
+    document.bindings[0].sessions = pair.bindings[0].sessions.take();
     document
 }
 
@@ -834,24 +833,29 @@ pub(super) fn returned() -> String {
 /// side's shadow: a pair's cell's, and an encode request's, whose pair is
 /// shadowed so at its first decision. The encode side takes none.
 pub(super) fn shadow_each_side(document: &mut PolicySpec) {
-    let sides = document.bindings[0].profiles.clone();
+    let sides = document.bindings[0]
+        .profile
+        .iter()
+        .flat_map(ProfileNames::sides);
     let mut shadows = BTreeMap::new();
-    for (side, live) in sides.into_iter().filter(|(side, _)| side != "encode") {
+    for (side, live) in sides.filter(|(side, _)| *side != "encode") {
         let twin = format!("{side}-twin");
-        let profile = document.profiles[&live].clone();
+        let profile = document.profiles[live].clone();
         document.profiles.insert(twin.clone(), profile);
-        shadows.insert(side, twin);
+        shadows.insert(side.to_owned(), twin);
     }
     document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
 }
 
 /// Runs the cell of `run` where it is a pair's, one named `pair_...`, and
-/// says whether it did. The cell's request reads nothing the cell makes
+/// says whether it did. What the cell asks of a run is asked first, as of a
+/// single request's cell. The cell's request reads nothing the cell makes
 /// behind its engine, and none is made ahead of that.
 pub(super) fn runs(run: &Run) -> bool {
     let Cell {
         behind,
         document,
+        fits,
         name,
         request,
         validated,
@@ -860,6 +864,7 @@ pub(super) fn runs(run: &Run) -> bool {
     if !name.starts_with("pair_") {
         return false;
     }
+    fits(run);
     let other = run.shadow == Shadowed::Other;
     assert!(!other, "a pair's cell names no shadow at another model");
     assert!(run.other_models == 0, "a pair's cell states no other model");
@@ -924,14 +929,18 @@ pub(super) fn runs(run: &Run) -> bool {
         // A copy of each side's profile, as the binding's canary by side,
         // for `--canary N` in a hundred of the cell's pairs.
         let mut twins = Vec::new();
-        for (side, live) in document.bindings[0].profiles.clone() {
+        let sides = document.bindings[0]
+            .profile
+            .iter()
+            .flat_map(ProfileNames::sides);
+        for (side, live) in sides {
             let twin = format!("twin-{side}");
-            let profile = document.profiles[&live].clone();
+            let profile = document.profiles[live].clone();
             document.profiles.insert(twin.clone(), profile);
             twins.push(format!(r#""{side}":"{twin}""#));
         }
         let (sides, percent) = (twins.join(","), run.canary);
-        let canary = format!(r#"{{"profiles":{{{sides}}},"percent":{percent}}}"#);
+        let canary = format!(r#"{{"profile":{{{sides}}},"percent":{percent}}}"#);
         document.bindings[0].canary = serde_json::from_str(&canary).expect("a canary");
     }
     if run.refused == Refused::Overload {
@@ -975,7 +984,7 @@ pub(super) fn runs(run: &Run) -> bool {
     let every = (0..prefills.len()).map(|prefill| partners[prefill % 2].as_slice());
     // The sessions rule of the pair's binding, where its document states one.
     let rule = document.bindings.first();
-    let rule = rule.and_then(|binding| binding.sessions.as_ref());
+    let rule = rule.and_then(|binding| document.sessions.get(binding.sessions.as_ref()?));
     let decode_side = Decodes {
         classes: PartnerClasses::number(decodes.len(), every),
         list: published(&decodes),

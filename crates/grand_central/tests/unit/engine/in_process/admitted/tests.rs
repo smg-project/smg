@@ -25,8 +25,7 @@ use tokio::time::sleep;
 
 use crate::{
     document::spec::{
-        Admission, AppliedSpec, BindingAdmission, FilterSpec, KeySourceSpec, PolicySpec,
-        RoutingKeySpec, TenantSpec,
+        Admission, AppliedSpec, FilterSpec, KeySourceSpec, PolicySpec, RoutingKeySpec, TenantSpec,
     },
     engine::{
         decision::Targets,
@@ -67,7 +66,7 @@ fn admitting(mut document: PolicySpec, number: u64, load_limits: Value) -> Polic
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 
@@ -700,7 +699,7 @@ async fn a_send_its_sessions_rule_keeps_from_the_profile_is_in_its_admissions_lo
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -763,7 +762,7 @@ async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
     let mut document = admitting(stock("round_robin"), 1, load_limits());
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));

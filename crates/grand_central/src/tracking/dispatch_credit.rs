@@ -306,16 +306,14 @@ impl DispatchCredit {
     ///
     /// The notes of the workers that the standing count's membership
     /// changes named come with the map, and first
-    /// ([`Credits::take_notes`]): a row this count lays for such a worker
+    /// ([`Credits::succeed`]): a row this count lays for such a worker
     /// stands behind the worker's note, as the standing count's would.
     pub(crate) fn succeed(&self, standing: &Self) {
         debug_assert!(!std::ptr::eq(self, standing), "a count kept takes none");
         debug_assert_eq!(self.settings, standing.settings, "one pair of settings");
         debug_assert!(self.follows.get().is_none(), "an engine's own count");
         debug_assert!(standing.follows.get().is_none(), "an engine's own count");
-        self.credits.take_notes(std::iter::once(&standing.credits));
-        let held = standing.credits.tally.load_full();
-        self.credits.tally.store(held);
+        self.credits.succeed(&standing.credits);
     }
 
     /// Takes a copy of the sends the `standing` counts hold, none of them
@@ -483,8 +481,24 @@ impl DispatchCredit {
     /// one whose rows it took over, whose ended sends came with their
     /// sends.
     #[cfg(feature = "in-process")]
-    pub(crate) fn ends_carried(&self, since: u64) {
+    fn ends_carried(&self, since: u64) {
         self.ends_since.store(since, Ordering::Release);
+    }
+
+    /// What the count takes of ends behind a take-over of the standing
+    /// counts, under a document that states a load limit. `stood` is the
+    /// generation that the standing count under its settings took ends
+    /// from, where that count handed this one its rows or hands it each
+    /// later word: the count takes ends on from there
+    /// ([`Self::ends_carried`]). Any other count takes the ends of the
+    /// leases of `generation` and of later ones, and reads every send it
+    /// holds as ended ([`Self::ends_from`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn ends_behind(&self, stood: Option<u64>, generation: u64) {
+        match stood {
+            Some(since) => self.ends_carried(since),
+            None => self.ends_from(generation),
+        }
     }
 
     /// The count takes the ends of the leases issued under `generation`
@@ -577,9 +591,9 @@ impl DispatchCredit {
         let credit = |row: &RankCredit, at_micros: u64, size: SendSize| {
             let size = self.remainder(side, size, held);
             let copied = if ENDED {
-                row.record_told(at_micros, size, || true, &credits.copied)
+                credits.record_told(row, at_micros, size, || true)
             } else {
-                row.record_marked(at_micros, size, &credits.copied)
+                credits.record_marked(row, at_micros, size)
             };
             laid = Some((copied, at_micros, size));
         };
@@ -587,7 +601,8 @@ impl DispatchCredit {
         let rank = credits.dispatched(lease, target, side, since, present, credit);
         if let Some((copied, at_micros, size)) = laid.filter(|laid| laid.0 > teller) {
             let word = move |heir: &Self, row: &RankCredit| {
-                row.record_told(at_micros, size, || heir.ahead(lease), &heir.credits.copied)
+                heir.credits
+                    .record_told(row, at_micros, size, || heir.ahead(lease))
             };
             self.forward((teller, copied), rank, present(), &word);
         }
@@ -608,7 +623,7 @@ impl DispatchCredit {
         let held = if holding { sent.held() } else { 0 };
         let size = self.remainder(Side::Single, sent.size, held);
         let word = |count: &Self, row: &RankCredit| {
-            row.record_marked(sent.at_micros, size, &count.credits().copied)
+            count.credits().record_marked(row, sent.at_micros, size)
         };
         let mut copied = 0;
         self.credits()
@@ -768,19 +783,18 @@ impl DispatchCredit {
     ) {
         let (generation, issued) = decided;
         let credits = self.credits();
-        let unmarked = || credits.copied.load(Ordering::Relaxed) == 0;
-        if !self.takes_ends() || (generation < self.ends_since() && unmarked()) {
+        if !self.takes_ends() || (generation < self.ends_since() && credits.unmarked()) {
             return;
         }
         let took = took();
         let takes = move |count: &Self| generation >= count.ends_since();
         let tally = credits.tally.load();
         let copied = tally.get(&rank).map_or(0, |row| {
-            row.send_ended(took, issued, || takes(self), &credits.copied)
+            credits.send_ended(row, took, issued, || takes(self))
         });
         if copied > teller {
             let word = move |heir: &Self, row: &RankCredit| {
-                row.send_ended(took, issued, || takes(heir), &heir.credits.copied)
+                heir.credits.send_ended(row, took, issued, || takes(heir))
             };
             self.forward((teller, copied), rank, false, &word);
         }

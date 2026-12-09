@@ -11,8 +11,8 @@ use super::{
 };
 
 /// A routing key that reads `x-talk`, under a sessions rule that pins it.
-const TALK_PINNED: &str =
-    r#","routing_key":{"sources":[{"header":"x-talk"}]},"sessions":{"ttl_s":600}"#;
+const TALK_PINNED: &str = r#","routing_key":{"sources":[{"header":"x-talk"}]},"sessions":"sticky""#;
+const RULE: &str = r#"{"sticky":{"ttl_s":600}}"#;
 
 /// A routing key that reads `x-chat`, else the request's own id, under no
 /// rule.
@@ -29,7 +29,7 @@ const CHAT_OR_ID: &str = r#","routing_key":{"sources":[{"header":"x-chat"},{"rid
 /// the list's turns.
 #[test]
 fn a_routing_key_is_read_off_the_binding_that_takes_the_request() {
-    let host = Host::of(by_size(TALK_PINNED, CHAT_OR_ID));
+    let host = Host::of(by_size(TALK_PINNED, CHAT_OR_ID, RULE));
     let (talk, chat) = ([("x-talk", "t-1")], [("x-chat", "c-1")]);
     let pinned = host.sent(8, &talk);
     assert_eq!((pinned.1.as_deref(), pinned.2), (Some("t-1"), Some(0)));
@@ -66,7 +66,7 @@ fn a_routing_key_is_read_off_the_binding_that_takes_the_request() {
 fn a_request_whose_binding_names_no_source_carries_no_key() {
     let talk = [("x-talk", "t-1")];
     for (long, short, keyed, plain) in [(TALK_PINNED, "", 8, 7), ("", TALK_PINNED, 7, 8)] {
-        let host = Host::of(by_size(long, short));
+        let host = Host::of(by_size(long, short, RULE));
         let pinned = host.sent(keyed, &talk);
         assert_eq!(pinned.1.as_deref(), Some("t-1"), "a key on {keyed} tokens");
         let unkeyed = host.four(plain, &talk);
@@ -92,10 +92,11 @@ fn a_key_of_the_matched_header_leaves_its_lineage() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "view":{"headers":["x-talk"]},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "sessions":{"sticky":{"ttl_s":600}},
         "bindings":[
           {"match":{"model":"*","header":{"name":"x-talk"}},"profile":"turns",
            "routing_key":{"sources":[{"header":"x-talk"}],"strip_lineage":true},
-           "sessions":{"ttl_s":600}},
+           "sessions":"sticky"},
           {"match":{"model":"*"},"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let host = Host::of(keyed_by_binding(&document, StageRegistry::builtin()));

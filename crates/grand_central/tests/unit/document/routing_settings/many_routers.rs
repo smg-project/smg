@@ -17,11 +17,11 @@ fn the_default_document_of_many_routers_binds_three_sides_ahead_of_single_worker
         serde_json::to_value(&document.bindings).expect("a written form"),
         json!([
             {
-                "match": { "model": "*", "phase": ["encode", "prefill", "decode"] },
+                "match": { "model": "*" },
                 "plan": "epd",
-                "profiles": { "decode": "decode", "encode": "encode", "prefill": "prefill" },
+                "profile": { "decode": "decode", "encode": "encode", "prefill": "prefill" },
             },
-            { "match": { "model": "*", "phase": [] }, "profile": "random" },
+            { "match": { "model": "*" }, "profile": "random" },
         ]),
     );
     assert_eq!(
@@ -66,9 +66,6 @@ fn many_routers_say_each_family_as_its_own_configuration_does() {
         // The pair binding leads over its two phases. The single binding
         // stands behind it as the regular configuration writes it.
         let mut bindings = paired.bindings.clone();
-        for binding in &mut bindings {
-            binding.matcher.phase = vec![Phase::Prefill, Phase::Decode];
-        }
         bindings.extend(single.bindings.clone());
         assert_eq!(both.bindings, bindings, "{name}");
         let mut profiles = paired.profiles.clone();

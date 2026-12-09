@@ -260,7 +260,7 @@ pub struct DecisionGuard<D: Deref<Target: DecisionEngine>> {
     /// where it made this guard, in one byte ([`Told`]). One word is
     /// whether the document the decision was made under takes an end, for
     /// a stage, a rate limit of tokens or a load limit's count of sends
-    /// ([`Self::set_told`]). The rest is what the decision's placement
+    /// ([`Self::take_as_told`]). The rest is what the decision's placement
     /// states of its request's routing key: a single request's source
     /// ([`Self::tell_key_from`]), or both sides' words as a call that
     /// judged them stated them ([`Self::set_key_read`]). Nothing where no
@@ -713,21 +713,23 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// States what the call that places a request states of its placement
-    /// in one byte ([`Told`]). One word is whether the document the
-    /// decision was made under takes an end: a stage of it does, a rate
-    /// limit of tokens, or a count of sends under a load limit. The call
-    /// states it of the document it decided under, and the split of the
-    /// placement reads it ([`Self::takes_end`]). The rest is what a
-    /// request of one side states of its routing key, which the placement
-    /// reads ([`Self::was_told`]).
+    /// in one byte ([`Told`]), and takes the target at `index` of the pick
+    /// for it ([`Self::take`]): what that take answers. One word of the
+    /// byte is whether the document the decision was made under takes an
+    /// end: a stage of it does, a rate limit of tokens, or a count of sends
+    /// under a load limit. The call states it of the document it decided
+    /// under, and the split of the placement reads it
+    /// ([`Self::takes_end`]). The rest is what a request of one side states
+    /// of its routing key, which the placement reads ([`Self::was_told`]).
     #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) fn set_told(&mut self, told: Told) {
+    pub(crate) fn take_as_told(&mut self, told: Told, index: usize) -> Option<Target> {
         self.told = told;
+        self.take(index)
     }
 
     /// Joins the kind of source a single request's routing key came
-    /// `from` to what the handle was told ([`Self::set_told`]): the call
+    /// `from` to what the handle was told ([`Self::take_as_told`]): the call
     /// that places the request states it where its walk makes the
     /// placement, and reads nothing of the decision for it. The placement
     /// reads the kind with the decision's verdict where it is asked its
@@ -739,7 +741,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// What the call that placed the request stated of its placement
-    /// ([`Self::set_told`], [`Self::tell_key_from`]): nothing where no
+    /// ([`Self::take_as_told`], [`Self::tell_key_from`]): nothing where no
     /// call stated it.
     #[cfg(feature = "in-process")]
     #[inline]
@@ -749,7 +751,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// Whether the document the decision was made under takes an end
-    /// ([`Self::set_told`]). A document put in force since the
+    /// ([`Self::take_as_told`]). A document put in force since the
     /// decision changes nothing here: a word of the handle's lease goes to
     /// the stages that stood at its issue.
     #[cfg(feature = "in-process")]
@@ -790,7 +792,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// request judges its sides and states them where its walk makes the
     /// placement, and the placement reads them
     /// ([`Self::stated_key_read`]). The words stand in the byte the handle
-    /// was told ([`Self::set_told`]), beside its word on an end.
+    /// was told ([`Self::take_as_told`]), beside its word on an end.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn set_key_read(&mut self, read: KeyReads) {
@@ -835,6 +837,14 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[must_use]
     pub(crate) fn target(&self) -> &Target {
         &self.target
+    }
+
+    /// Whether the target that the handle names is a pair's: it names a
+    /// decode beside its prefill.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn pairs(&self) -> bool {
+        self.target.pair.is_some()
     }
 
     /// The pair's session under the decode phase, as the decision the

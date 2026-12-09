@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::{
-    document::spec::{Admission, BindingAdmission, TenantSpec},
+    document::spec::{Admission, ProfileNames, TenantSpec},
     engine::{
         decision::{ADMISSION_LIMIT, BINDING},
         framework::admission::{AdmissionResult, LoadLimits},
@@ -65,7 +65,10 @@ fn admitting_another_model_by_its_encoders() -> Host {
     document.view.max_report_age_ms = Some(15_000);
     let mut other = document.bindings[0].clone();
     "model-b".clone_into(&mut other.matcher.model);
-    for (side, live) in &mut other.profiles {
+    let Some(ProfileNames::Sides(sides)) = &mut other.profile else {
+        panic!("expected profiles by side");
+    };
+    for (side, live) in sides {
         let copy = format!("{side}-of-model-b");
         let profile = document.profiles[&*live].clone();
         document.profiles.insert(copy.clone(), profile);
@@ -120,7 +123,7 @@ fn applied(
     admission.share = share;
     document.generation = generation;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     let catalog = StageRegistry::builtin()
         .stating_tenants()
         .stating_priorities();

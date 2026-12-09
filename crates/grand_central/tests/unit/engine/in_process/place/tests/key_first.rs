@@ -30,10 +30,10 @@ fn under_rule(preset: &str, assignment: Assignment) -> PolicySpec {
     let mut document = PolicySpec::preset(preset).expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let rule = manual.bindings[0].sessions.clone();
+    let rule = manual.rule(0).cloned();
     let mut rule = rule.expect("the stock rule");
     rule.assignment = assignment;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     document.generation = 1;
     document
 }
@@ -203,7 +203,7 @@ fn first_of(
 /// alone takes a word of a lease, it keeps no sample, and one pick decides
 /// every single place for a request that states no key. So under the stock
 /// rule on each of the three presets one pick decides, by each assignment,
-/// under the preset `manual`, and where a binding that states the rule
+/// under the preset `manual`, and where a binding that names the rule
 /// stands ahead of one that states none. A sample kept has a decision
 /// asked, and so has a stage that takes a word of a lease beside the
 /// table, and a place that asks more than a pick of a request with no key:
@@ -257,13 +257,13 @@ fn a_document_whose_table_alone_takes_a_word_has_a_key_asked_first() {
     };
     let mut labelled = under_rule("round_robin", Assignment::Delegate);
     labelled.view.labels = gold();
-    labelled.bindings[0].matcher.labels = gold();
+    labelled.bindings[0].labels = gold();
     let first = first_holding(&labelled);
     assert_eq!(first, SingleFirst::Decision, "labels under the rule");
     let plain = PolicySpec::preset("round_robin").expect("a built-in preset");
     let mut labelled = ruled_ahead(plain);
     labelled.view.labels = gold();
-    labelled.bindings[1].matcher.labels = gold();
+    labelled.bindings[1].labels = gold();
     let first = first_holding(&labelled);
     assert_eq!(first, SingleFirst::Decision, "labels beside the rule");
 }
@@ -387,7 +387,7 @@ fn a_request_that_states_a_key_is_its_rules_with_its_key_derived_once() {
     }
 }
 
-/// A request of a binding that states no rule is asked no key: under a
+/// A request of a binding that names no rule is asked no key: under a
 /// document whose rule stands on another binding, a request that carries
 /// the header its own binding names as a routing value's source is picked
 /// with no read of it, and takes no lease. Asked through the call as asked
@@ -430,12 +430,13 @@ fn two_rules(own: &str) -> PolicySpec {
     let mut document = under_rule("round_robin", Assignment::Delegate);
     let mut other = document.bindings[0].clone();
     "ruled-*".clone_into(&mut other.matcher.model);
-    let rule = document.bindings[0].sessions.as_mut();
-    let rule = rule.expect("the stock rule");
+    let mut rule = document.rule(0).cloned().expect("the stock rule");
     own.clone_into(&mut rule.sticky_header);
     rule.headers.clear();
     document.view.headers.push(own.to_owned());
     document.bindings.insert(0, other);
+    document.bindings[1].sessions = Some("own".into());
+    document.set_rule(1, Some(rule));
     document
 }
 

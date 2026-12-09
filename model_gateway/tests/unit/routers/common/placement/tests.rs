@@ -10,7 +10,10 @@ use openai_protocol::{
     worker::{HealthCheckConfig, WorkerStatus},
 };
 use smg_grand_central::{
-    document::{AppliedSpec, DecodePick, KeySourceSpec, OverloadSpec, PolicySpec, RoutingKeySpec},
+    document::{
+        AppliedSpec, DecodePick, KeySourceSpec, OverloadSpec, PolicySpec, ProfileNames,
+        RoutingKeySpec,
+    },
     engine::{
         Candidate, Constraints, Decision, DecisionRefused, Filter, RequestFacts, Scorer, Target,
         TieBand,
@@ -7375,9 +7378,10 @@ fn a_gateway_takes_a_sessions_rule_beside_a_match_and_pins_a_keyed_request() {
     let text = "apiVersion: smg.policy/v1\n\
                     view:\n  headers: [x-talk]\n\
                     profiles:\n  turns:\n    filter: [healthy]\n    pick: round-robin\n\
+                    sessions:\n  sticky: {sticky_header: x-talk}\n\
                     bindings:\n\
-                    - match: {model: \"*\", prompt_tokens: {min: 8}}\n  profile: turns\n  sessions: {sticky_header: x-talk}\n\
-                    - match: {model: \"*\"}\n  profile: turns\n  sessions: {sticky_header: x-talk}\n";
+                    - match: {model: \"*\", prompt_tokens: {min: 8}}\n  profile: turns\n  sessions: sticky\n\
+                    - match: {model: \"*\"}\n  profile: turns\n  sessions: sticky\n";
     let dir = tempfile::tempdir().expect("a temporary directory");
     let path = dir.path().join("routing.yaml");
     let path = path.to_str().expect("a UTF-8 path");
@@ -7535,7 +7539,7 @@ fn a_pair_names_its_profile_by_its_header() {
               "first":{"filter":["healthy"],"pick":"passthrough"},
               "turns":{"filter":["healthy"],"pick":"round-robin"}},
             "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
-              "profiles":{"prefill":"first","decode":"first"},
+              "profile":{"prefill":"first","decode":"first"},
               "override":"allowed"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     let policies = supplied_with(&document, true);
@@ -7659,7 +7663,10 @@ fn with_sides_renamed(stock: &PolicySpec) -> PolicySpec {
         let profile = renamed.profiles.remove(side).expect("the side's profile");
         renamed.profiles.insert(name.to_owned(), profile);
         for binding in &mut renamed.bindings {
-            if let Some(of_side) = binding.profiles.get_mut(side) {
+            let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+                continue;
+            };
+            if let Some(of_side) = sides.get_mut(side) {
                 name.clone_into(of_side);
             }
         }
@@ -9094,7 +9101,9 @@ fn a_later_decode_under_a_sessions_rule_beside_a_match_finds_its_requests_bindin
     long.matcher.prompt_tokens = serde_json::from_value(sized).expect("a size's bounds");
     // The rule states no cap: a session's pairs are in flight together.
     let rule = r#"{"sticky_header":"x-talk","inflight_cap":65535}"#;
-    document.bindings[0].sessions = Some(serde_json::from_str(rule).expect("a sessions rule"));
+    let rule = serde_json::from_str(rule).expect("a sessions rule");
+    document.sessions.insert("sticky".to_owned(), rule);
+    document.bindings[0].sessions = Some("sticky".to_owned());
     document.bindings.insert(0, long);
     let policies = supplied_with(&document, true);
     let settings = RouterConfig::default();
@@ -9196,7 +9205,9 @@ fn talking(own: Option<&str>, key: Option<&str>) -> HeaderMap {
 fn under_a_rule(mut document: PolicySpec, issues: bool) -> PolicySpec {
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::json!({"sticky_header": "x-talk", "issue_session_id": issues});
-    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let rule = serde_json::from_value(rule).expect("a rule");
+    document.sessions.insert("sticky".to_owned(), rule);
+    document.bindings[0].sessions = Some("sticky".to_owned());
     document
 }
 

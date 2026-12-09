@@ -13,7 +13,7 @@ use smg_worker::test_support::ready_worker;
 
 use super::RequestHold;
 use crate::{
-    document::spec::{Admission, AppliedSpec, BindingAdmission, PolicySpec},
+    document::spec::{Admission, AppliedSpec, PolicySpec},
     engine::{
         decision::{ShedReason, ADMISSION},
         in_process::{
@@ -44,7 +44,7 @@ fn holding(queue_size: u16, wait_ms: u32) -> &'static InProcess {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     let catalog = StageRegistry::builtin()
         .stating_priorities()
         .holding_requests();

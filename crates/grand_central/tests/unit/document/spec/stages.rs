@@ -258,7 +258,7 @@ fn a_profile_the_lent_ring_does_not_place_is_held_to_the_blocks() {
             two(
                 "decode",
                 "prefill",
-                r#"{"plan":"pd-pair","profiles":{"prefill":"prefill","decode":"decode"}}"#,
+                r#"{"plan":"pd-pair","profile":{"prefill":"prefill","decode":"decode"}}"#,
             ),
             None,
         ),

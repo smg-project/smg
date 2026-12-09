@@ -300,7 +300,7 @@ fn a_pair_whose_binding_names_a_canary_is_asked_by_no_draw() {
             document.profiles.insert(format!("{side}-next"), twin);
             sides.insert(side, format!("{side}-next"));
         }
-        let canary = serde_json::json!({ "profiles": sides, "percent": 5 });
+        let canary = serde_json::json!({ "profile": sides, "percent": 5 });
         document.bindings[0].canary = serde_json::from_value(canary).ok();
         assert!(document.bindings[0].canary.is_some());
         let says = StageRegistry::builtin().following_first_decisions();
@@ -451,7 +451,7 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
     // their draws in either kind of decision. Under a rule that assigns
     // at random the pair rests, and is asked in that kind.
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
-    let stock = manual.bindings[0].sessions.clone().expect("its rule");
+    let stock = manual.rule(0).cloned().expect("its rule");
     for (assignment, kinds) in [
         (Assignment::MinLoad, [false, false]),
         (Assignment::Random, [false, true]),
@@ -460,7 +460,7 @@ fn a_binding_says_at_one_byte_whether_its_pair_draws() {
         ruled.view.headers.clone_from(&manual.view.headers);
         let mut rule = stock.clone();
         (rule.assignment, rule.inflight_cap) = (assignment, u16::MAX);
-        ruled.bindings[0].sessions = Some(rule);
+        ruled.set_rule(0, Some(rule));
         let spec = AppliedSpec::validate(&ruled).expect("a valid document");
         let engine = spec.engine();
         assert_eq!(engine.pairs_drawn(), kinds[1], "{assignment:?}");

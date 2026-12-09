@@ -701,16 +701,17 @@ fn ruled_pair_plan_with(set: impl FnOnce(&mut SessionsSpec)) -> AppliedSpec {
         "prefills": { "filter": ["healthy"], "pick": "random" },
         "decodes": { "filter": ["healthy"], "pick": "random" }
       },
+      "sessions": { "sticky": { "sticky_header": "x-session-id", "inflight_cap": 65535 } },
       "bindings": [
-        { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-          "profiles": { "prefill": "prefills", "decode": "decodes" },
-          "sessions": { "sticky_header": "x-session-id", "inflight_cap": 65535 } },
+        { "plan": "pd-pair",
+          "profile": { "prefill": "prefills", "decode": "decodes" },
+          "sessions": "sticky" },
         { "profile": "prefills" }
       ]
     }"#;
     let mut document: PolicySpec =
         serde_json::from_str(document).expect("a document of this build");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     set(rule.expect("the pair's rule"));
     staged(&document, &StageRegistry::builtin())
 }
@@ -1123,9 +1124,10 @@ fn a_controller_takes_a_rule_that_issues_a_session_id_over_any_catalog() {
           "apiVersion": "smg.policy/v1",
           "view": { "headers": ["x-session-id"] },
           "profiles": { "live": { "pick": "random" } },
+          "sessions": { "sticky": { "sticky_header": "x-session-id", "issue_session_id": true } },
           "bindings": [
             { "match": { "model": "*" }, "profile": "live",
-              "sessions": { "sticky_header": "x-session-id", "issue_session_id": true } }
+              "sessions": "sticky" }
           ]
         }"#,
     )
@@ -1139,6 +1141,6 @@ fn a_controller_takes_a_rule_that_issues_a_session_id_over_any_catalog() {
         Err(SpecError::NotInBuild { path, what }) => (path, what),
         other => panic!("not refused as lacking: {:?}", other.err()),
     };
-    let at = "bindings[0].sessions.issue_session_id".to_owned();
+    let at = "sessions.sticky.issue_session_id".to_owned();
     assert_eq!(refused, (at, "issuing a session id"));
 }

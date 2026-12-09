@@ -74,7 +74,9 @@
 //! an order that is woken while that load limit is full, and stops at its
 //! first ticket. `--admission enforced-reach` times an order that is woken
 //! while that load limit is full over 32 tickets that stand to the run's
-//! end, a full reach, under the order the run names (`--order`). One
+//! end, a full reach, under the order the run names (`--order`).
+//! `--admission enforced-full` times a request that a full queue refuses:
+//! eight tickets that stand to the run's end fill the queue. One
 //! caller asks the one call (`--entry
 //! place`) of a single request's cell. `--bands 1` has the admission of
 //! such a run list a queue of its own for the requests' band, with a cap
@@ -139,7 +141,13 @@
 //! locks held together, and charged. `--limit-mode refused` writes each in
 //! `enforce` with one request a minute: every request behind a budget's
 //! first is shed under the limits' name, and a turn answered so counts
-//! (`--entry place` alone). `--labels N` has the cell's binding list one
+//! (`--entry place` alone). `--refusal-block lent` has each request of a
+//! run that a limit refuses, or of a run of `enforced-issue` or
+//! `enforced-full`, lend the cell that the engine writes a refusal's block
+//! in, and its turn read the block. A run under `--limit no-tenant` takes
+//! no such word: its limit refuses no request. `--refusal-block written` has each
+//! place of the admission that refuses write a block too, of a status and
+//! two headers (the bench's `admitted` file). `--labels N` has the cell's binding list one
 //! label, which the first worker of each `N` of the list carries: each
 //! request is then held to those workers. Under the cells `round_robin`,
 //! `random` and `passthrough` one pick among them answers a plain request
@@ -307,7 +315,10 @@ use std::{
 use counting_alloc::{calls, Counting};
 use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
-    document::{AppliedSpec, IndexKind, PolicySpec, RulePlaced, ScoreSpec, ShadowSpec},
+    document::{
+        AppliedSpec, IndexKind, PolicySpec, ProfileNames, RulePlaced, ScoreSpec, ShadowSpec,
+        TenantSpec,
+    },
     engine::{
         Decided, FixedFacts, Identity, InProcess, InTheWay, LendsLists, Phase, Place, Plain,
         PromptEntry, PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId,
@@ -1067,6 +1078,22 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // The pick of two's pair with `prefix-affinity` as the one scorer of
+    // each side. A side that reads who holds the prompt is not asked by its
+    // draw: each side's column is filled from the engine's record of sent
+    // prefixes. The cell's turns carry one prompt and its picks spread, so
+    // the record soon lists most workers of both lists: the cell counts a
+    // column's fill over that many holders. It takes the one call alone
+    // (`--entry place`), which hashes the prompt: by the engine's entry its
+    // request would state no block, the record would list nobody and the
+    // fill would read no holder.
+    Cell {
+        name: "pair_power_of_two_prefix_affinity",
+        document: || pair_two_by("prefix-affinity"),
+        fits: |run| assert!(run.entry == "place", "the one call hashes the prompt"),
+        request: pair::request,
+        ..Cell::PLAIN
+    },
     // A pick of two's pair under the rule a gateway's routing settings
     // write for the sticky override, with a session that comes back: a
     // request with a session key is its rule's, and no draw is asked of
@@ -1616,7 +1643,7 @@ fn by_size() -> PolicySpec {
     let plain = serde_json::from_str(plain).expect("a profile");
     document.profiles.insert("plain".to_owned(), plain);
     let mut long = document.bindings[0].clone();
-    long.profile = Some("plain".to_owned());
+    long.profile = Some("plain".into());
     long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
     document.bindings.insert(0, long);
     document
@@ -1666,6 +1693,9 @@ fn sized(name: &str) -> PolicySpec {
 /// turn's.
 fn by_tenant(name: &str) -> PolicySpec {
     let mut document = preset(name);
+    document
+        .tenants
+        .insert("another".to_owned(), TenantSpec::default());
     let mut asks = document.bindings[0].clone();
     asks.matcher.tenant = Some("another".to_owned());
     document.bindings.insert(0, asks);
@@ -1716,7 +1746,7 @@ fn drawn_beside_a_ring() -> PolicySpec {
     let ring = ring.expect("the preset's profile");
     document.profiles.insert("ring".to_owned(), ring);
     let mut long = document.bindings[0].clone();
-    long.profile = Some("ring".to_owned());
+    long.profile = Some("ring".into());
     long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
     document.bindings.insert(0, long);
     document
@@ -1735,7 +1765,7 @@ fn drawn_beside_two_rings() -> PolicySpec {
     deep.score = serde_json::from_str(by_depth).expect("a scorer");
     document.profiles.insert("deep".to_owned(), deep);
     let mut longest = document.bindings[0].clone();
-    longest.profile = Some("deep".to_owned());
+    longest.profile = Some("deep".into());
     longest.matcher.prompt_tokens = serde_json::from_str(r#"{"min":2000000}"#).ok();
     document.bindings.insert(0, longest);
     document
@@ -1802,8 +1832,10 @@ fn behind_a_size(mut document: PolicySpec) -> PolicySpec {
     let prefill = prefill.expect("the pair's prefill profile");
     document.profiles.insert("long".to_owned(), prefill);
     let mut long = document.bindings[0].clone();
-    long.profiles
-        .insert("prefill".to_owned(), "long".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+        panic!("the binding names its profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "long".to_owned());
     long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
     document.bindings.insert(0, long);
     document
@@ -1846,9 +1878,10 @@ fn pair_beside_a_decode_ring() -> PolicySpec {
     document.profiles.insert("ring".to_owned(), ring);
     let mut other = document.bindings[1].clone();
     "another-model".clone_into(&mut other.matcher.model);
-    other
-        .profiles
-        .insert("decode".to_owned(), "ring".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut other.profile else {
+        panic!("the binding names its profiles by side");
+    };
+    sides.insert("decode".to_owned(), "ring".to_owned());
     document.bindings.insert(0, other);
     document
 }
@@ -1865,7 +1898,7 @@ fn two_beside_rotation() -> PolicySpec {
     let turns = serde_json::from_str(turns).expect("a profile");
     document.profiles.insert("turns".to_owned(), turns);
     let mut other = document.bindings[0].clone();
-    other.profile = Some("turns".to_owned());
+    other.profile = Some("turns".into());
     "another-model".clone_into(&mut other.matcher.model);
     document.bindings.insert(0, other);
     document
@@ -1901,8 +1934,9 @@ fn two_by(scorer: &str) -> PolicySpec {
     document
 }
 
-/// The document of the `pair_power_of_two_requests` and
-/// `pair_power_of_two_fewest_sessions` cells: the pair of that profile,
+/// The document of the `pair_power_of_two_requests`,
+/// `pair_power_of_two_fewest_sessions` and
+/// `pair_power_of_two_prefix_affinity` cells: the pair of that profile,
 /// `scorer` as the one scorer of each side.
 fn pair_two_by(scorer: &str) -> PolicySpec {
     let mut document = pair::of("power_of_two");
@@ -2040,7 +2074,7 @@ fn sessions_over(name: &str, kept: RulePlaced) -> PolicySpec {
     document.profiles = preset(name).profiles;
     let binding = &mut document.bindings[0];
     binding.profile = Some(name.into());
-    let rule = binding.sessions.as_mut().expect("the stock rule");
+    let rule = document.sessions.get_mut("manual").expect("the stock rule");
     rule.assignment = smg_grand_central::document::Assignment::Delegate;
     rule.rule_placed = kept;
     document
@@ -2380,6 +2414,11 @@ struct Run {
     /// the cell's limit, and the cell's own names none: no limit charges a
     /// request of the run.
     limit_elsewhere: bool,
+    /// What the run's requests do with a refusal's block: whether each
+    /// lends the cell that the engine writes it in, and whether the places
+    /// of the cell's admission write one. The bench's `admitted` file
+    /// reads it.
+    block: admitted::Block,
     /// The term that each load limit of the cell's admission reads of its
     /// side's sends: the bench's `admitted` file reads it.
     line: admitted::Term,
@@ -2471,6 +2510,7 @@ fn run() -> Run {
         limit_tokens: true,
         limit_kinds: false,
         limit_elsewhere: false,
+        block: admitted::Block::No,
         line: admitted::Term::Requests,
         lists: 1,
         live_gates: false,
@@ -2562,6 +2602,7 @@ fn run() -> Run {
                 assert!(stated <= 4, "--put-out: 1 to 4, as the `waited` file says");
                 run.put_out = stated as u8;
             }
+            "--refusal-block" => run.block = admitted::Block::named(&value),
             "--refused" => run.refused = pair::Refused::named(&value),
             "--reserve" => {
                 let reserve = number();
@@ -2923,8 +2964,11 @@ fn main() {
     let mut document = document();
     if run.shadow != Shadowed::No {
         // A copy of the profile the cell's binding names.
-        let live = document.bindings[0].profile.clone();
-        let twin = document.profiles[&live.expect("a binding of one profile")].clone();
+        let live = document.bindings[0]
+            .profile
+            .as_ref()
+            .and_then(ProfileNames::one);
+        let twin = document.profiles[live.expect("a binding of one profile")].clone();
         document.profiles.insert("twin".to_owned(), twin);
         let named = Some(ShadowSpec::Profile("twin".to_owned()));
         if run.shadow == Shadowed::Other {
@@ -2938,8 +2982,11 @@ fn main() {
     }
     if run.canary != 0 {
         // A copy of the profile the cell's binding names, as its canary.
-        let live = document.bindings[0].profile.clone();
-        let twin = document.profiles[&live.expect("a binding of one profile")].clone();
+        let live = document.bindings[0]
+            .profile
+            .as_ref()
+            .and_then(ProfileNames::one);
+        let twin = document.profiles[live.expect("a binding of one profile")].clone();
         document.profiles.insert("twin".to_owned(), twin);
         let canary = format!(r#"{{"profile":"twin","percent":{}}}"#, run.canary);
         document.bindings[0].canary = serde_json::from_str(&canary).expect("a canary");
@@ -2949,7 +2996,11 @@ fn main() {
         // model put ahead of it. Each other model takes a copy of it and of
         // the profile it names, ahead of the cell's.
         let own = document.bindings[usize::from(run.shadow == Shadowed::Other)].clone();
-        let live = own.profile.as_ref().expect("a binding of one profile");
+        let live = own
+            .profile
+            .as_ref()
+            .and_then(ProfileNames::one)
+            .expect("a binding of one profile");
         // The profile of the stock spec the run names, its first by name
         // where the spec states more: the other models' in the copy's place.
         let stock = run.other_profile.as_deref().map(preset);
@@ -2962,7 +3013,7 @@ fn main() {
             document.profiles.insert(name.clone(), profile.clone());
             let mut other = own.clone();
             name.clone_into(&mut other.matcher.model);
-            other.profile = Some(name);
+            other.profile = Some(ProfileNames::One(name));
             other
         });
         let others: Vec<_> = others.collect();
@@ -3131,6 +3182,14 @@ fn main() {
                 "--limit-mode refused at the entry `place`"
             );
             let tenants = admitted::states_tenants(&run);
+            if run.block != admitted::Block::No {
+                // Chosen ahead of the run: no other turn lends a cell.
+                measure(&run, &host, upkeep, publish, converted, |seed| {
+                    ask(beside);
+                    place::limited_lending(&host, seed, tenants)
+                });
+                return;
+            }
             measure(&run, &host, upkeep, publish, converted, |seed| {
                 ask(beside);
                 place::limited(&host, seed, tenants)

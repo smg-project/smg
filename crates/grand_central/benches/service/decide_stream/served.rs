@@ -50,7 +50,7 @@ const PAIR_PLAN: &str = r#"{
     "side": { "filter": ["healthy", "not-overloaded", "not-tried"], "score": ["least-load"], "pick": "best" }
   },
   "bindings": [
-    { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "side", "decode": "side" } }
+    { "plan": "pd-pair", "profile": { "prefill": "side", "decode": "side" } }
   ]
 }"#;
 

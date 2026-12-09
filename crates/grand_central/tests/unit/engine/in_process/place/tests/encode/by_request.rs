@@ -11,7 +11,10 @@
 //! again.
 
 use super::*;
-use crate::{document::spec::Bounds, engine::view::fingerprint};
+use crate::{
+    document::spec::{Bounds, ProfileNames, TenantSpec},
+    engine::view::fingerprint,
+};
 
 /// A prompt the document's first binding takes, and one it leaves to the
 /// others.
@@ -41,7 +44,9 @@ fn by_request() -> &'static InProcess {
     document.bindings = vec![long, gold, rest];
     for (at, name) in ["long", "gold"].into_iter().enumerate() {
         document.profiles.insert(name.to_owned(), prefill.clone());
-        let sides = &mut document.bindings[at].profiles;
+        let Some(ProfileNames::Sides(sides)) = &mut document.bindings[at].profile else {
+            panic!("expected profiles by side");
+        };
         sides.insert("prefill".to_owned(), name.to_owned());
     }
     hosted(engine_of(&document))
@@ -103,6 +108,9 @@ fn by_caller() -> &'static InProcess {
     let prefill = document.profiles["prefill"].clone();
     let rest = document.bindings[0].clone();
     let mut by_tenant = rest.clone();
+    document
+        .tenants
+        .insert("acme".to_owned(), TenantSpec::default());
     by_tenant.matcher.tenant = Some("acme".to_owned());
     let mut by_band = rest.clone();
     by_band.matcher.priority = Some(Bounds {
@@ -111,7 +119,9 @@ fn by_caller() -> &'static InProcess {
     });
     for (binding, name) in [(&mut by_tenant, "tenants"), (&mut by_band, "banded")] {
         document.profiles.insert(name.to_owned(), prefill.clone());
-        let sides = &mut binding.profiles;
+        let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+            panic!("expected profiles by side");
+        };
         sides.insert("prefill".to_owned(), name.to_owned());
     }
     document.bindings = vec![by_tenant, by_band, rest];
@@ -225,8 +235,10 @@ fn decodes_by_size() -> PolicySpec {
         min: Some(8),
         max: None,
     });
-    long.profiles
-        .insert("decode".to_owned(), "turned".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("decode".to_owned(), "turned".to_owned());
     document.bindings.insert(0, long);
     document
 }
@@ -356,8 +368,10 @@ fn encodes_by_size() -> PolicySpec {
         min: Some(8),
         max: None,
     });
-    long.profiles
-        .insert("encode".to_owned(), "turned".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("encode".to_owned(), "turned".to_owned());
     document.bindings.insert(0, long);
     document
 }
@@ -411,7 +425,7 @@ fn gold_for_long_prompts() -> &'static InProcess {
         min: Some(8),
         max: None,
     });
-    long.matcher.labels = vec!["tier=gold".to_owned()];
+    long.labels = vec!["tier=gold".to_owned()];
     document.bindings.insert(0, long);
     let catalog = StageRegistry::builtin().holding_labels();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -525,12 +539,16 @@ fn ruled_by_size(long: Option<&str>, rest: Option<&str>) -> &'static InProcess {
         min: Some(8),
         max: None,
     });
-    first
-        .profiles
-        .insert("prefill".to_owned(), "long".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut first.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "long".to_owned());
     document.bindings.insert(0, first);
-    for (binding, rule) in document.bindings.iter_mut().zip([long, rest]) {
-        binding.sessions = rule.map(|rule| serde_json::from_str(rule).expect("a rule"));
+    for (at, rule) in [long, rest].into_iter().enumerate() {
+        document.set_rule(
+            at,
+            rule.map(|rule| serde_json::from_str(rule).expect("a rule")),
+        );
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -640,7 +658,7 @@ fn a_keyed_encode_request_is_pinned_under_the_rule_of_the_binding_that_takes_it(
     }
 }
 
-/// An encode request whose binding states no rule carries no key and moves
+/// An encode request whose binding names no rule carries no key and moves
 /// no pin, whichever of the model's `epd` bindings states one. Each side of
 /// its pair takes its list's turns, and the pinned session keeps its pair
 /// behind them.
@@ -711,7 +729,7 @@ fn an_encode_requests_later_decode_runs_under_the_sessions_rule_of_its_requests_
         max: None,
     });
     document.bindings.insert(0, long);
-    document.bindings[1].sessions = Some(serde_json::from_str(BY_TALK).expect("a rule"));
+    document.set_rule(1, Some(serde_json::from_str(BY_TALK).expect("a rule")));
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = hosted(InProcess::new(spec.expect("the document validates")));
@@ -774,12 +792,16 @@ fn a_keyed_encode_request_is_pinned_under_the_rule_of_the_binding_its_tenant_nam
     let prefill = document.profiles["prefill"].clone();
     document.profiles.insert("tenants".to_owned(), prefill);
     let mut first = document.bindings[0].clone();
+    document
+        .tenants
+        .insert("acme".to_owned(), TenantSpec::default());
     first.matcher.tenant = Some("acme".to_owned());
-    first
-        .profiles
-        .insert("prefill".to_owned(), "tenants".to_owned());
-    first.sessions = Some(serde_json::from_str(BY_TALK).expect("a rule"));
+    let Some(ProfileNames::Sides(sides)) = &mut first.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "tenants".to_owned());
     document.bindings.insert(0, first);
+    document.set_rule(0, Some(serde_json::from_str(BY_TALK).expect("a rule")));
     let catalog = StageRegistry::builtin()
         .stating_tenants()
         .asking_by_placing_calls();
@@ -833,8 +855,10 @@ fn keyed_by_size(rule: Option<&str>) -> &'static InProcess {
         min: Some(8),
         max: None,
     });
-    long.profiles
-        .insert("prefill".to_owned(), "long".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "long".to_owned());
     document.bindings.insert(0, long);
     let blocks = [
         r#"{"sources":[{"header":"x-talk"}]}"#,
@@ -846,7 +870,7 @@ fn keyed_by_size(rule: Option<&str>) -> &'static InProcess {
     }
     if let Some(rule) = rule {
         let rule = serde_json::from_str(rule).expect("a sessions rule");
-        document.bindings[1].sessions = Some(rule);
+        document.set_rule(1, Some(rule));
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -957,7 +981,7 @@ fn an_encode_requests_two_calls_read_the_routing_key_of_the_binding_each_request
 
 /// A sessions rule pins the key an `epd` binding reads by its routing key,
 /// at each of an encode request's two calls, as it pins a pair's. Here the
-/// short prompts' binding states a rule that names no header beside its
+/// short prompts' binding names a rule that names no header beside its
 /// key, and the long prompts' binding states none. A session's first short
 /// request is sent on both sides, and pins its key there. Its second one
 /// asks its decode again behind the prefill's send, when the other decode

@@ -60,6 +60,16 @@
         "minLength": 1
       }
     },
+    "sessions": {
+      "description": "The sticky rules the document's bindings name, by name: a name is\nwritten as a signal's. A binding follows the one rule it names. A\nrule that no binding names is checked for its shape and pins nothing.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/SessionsSpec"
+      },
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]{0,62}$"
+      }
+    },
     "admissions": {
       "description": "The admissions the document's bindings name, by name: a name is\nwritten as a signal's. At most 16. One name with a load limit is one\nhold.",
       "type": "object",
@@ -110,7 +120,7 @@
       "type": "object",
       "properties": {
         "headers": {
-          "description": "The request headers a stage may read, lowercase, in the order their\npositions take on the wire. A name on the deny-list (`authorization`,\n`proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,\n`x-goog-api-key`, the host's tenant header) is refused. Every header a\nbinding's `sessions`, `canary` or `match.header` names must be listed\nhere. At most 256: a view names a header by its position in one byte.",
+          "description": "The request headers a stage may read, lowercase, in the order their\npositions take on the wire. A name on the deny-list (`authorization`,\n`proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,\n`x-goog-api-key`, the host's tenant header) is refused. Every header a\nsessions rule or a binding's `canary` or `match.header` names must be\nlisted here. At most 256: a view names a header by its position in one\nbyte.",
           "type": "array",
           "items": {
             "type": "string",
@@ -1347,6 +1357,133 @@
         "temperature"
       ]
     },
+    "SessionsSpec": {
+      "description": "A sticky rule, written under a name in the document's `sessions` block:\na keyed request of a binding that names the rule stays on the worker its\nkey was first placed on.",
+      "type": "object",
+      "properties": {
+        "sticky_header": {
+          "description": "The header whose value is the session key; listed in `view.headers`.\nLeft out where a binding that names the rule names its key's sources\nunder `routing_key`: a binding names them once.",
+          "type": "string",
+          "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]*$"
+        },
+        "headers": {
+          "description": "The headers looked up in order for the key, the sticky header among\nthem; empty means the sticky header alone. Each listed in\n`view.headers`. Left out under `routing_key` too.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$"
+          },
+          "uniqueItems": true
+        },
+        "ttl_s": {
+          "description": "How long an idle key stays pinned, in seconds, before the rule's\nnext sweep forgets it; above zero (default 14400), `4294967295` for\never.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "default": 14400
+        },
+        "sweep_s": {
+          "description": "The sweep cadence of idle keys, in seconds: a key idle for `ttl_s`\nis forgotten at the next sweep, and one used again ahead of it stays\npinned. Above zero (default 120), `4294967295` for never, allowed\nunder a `ttl_s` for ever alone.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "default": 120
+        },
+        "assignment": {
+          "description": "How a first-seen key picks its worker (default `delegate`); under\nthe `manual` picker, a request with no key as well.",
+          "$ref": "#/$defs/Assignment",
+          "default": "delegate"
+        },
+        "inflight_cap": {
+          "description": "How many requests of one key a worker carries before the next is\nplaced again; above zero (default 2), `65535` for no cap. At the cap\nthe stages place the request over every usable worker, and the pin\nmoves only to another worker under the cap.",
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 2
+        },
+        "issue_session_id": {
+          "description": "Whether a request that brings no key is issued a session id\n(default false). The id is the request's key. The request that\nbrings it back, in a header the binding reads its key from, follows\nthe pin. The word runs in a host that issues ids, and any other\nrefuses it. It is refused too where no header of the key takes an\nid's 32 bytes, and beside a `ttl_s` of `4294967295`: the pin of an\nid that never comes back would never leave.",
+          "type": "boolean",
+          "default": false
+        },
+        "recovery": {
+          "description": "Which pin leads once both of a key's pins are routable (default\n`original`).",
+          "$ref": "#/$defs/Recovery",
+          "default": "original"
+        },
+        "rule_placed": {
+          "description": "Whether a request this rule placed alone is the profile's own\n(default `told`). Under `untold` no stage hears that request's\nissue or its dispatch, it is none of the profile's sends, and\nnothing takes its prompt: not the engine's record of sent\nprefixes, not a lent tree, not a lent placement map. The\nsession table still hears its dispatch,\nand the stages its completion and its release. Under the `pd-pair`\nplan each side of a pair follows the word on its own: a side the\nrule placed alone is kept from that side's profile, beside a side\nthe stages placed, which is told. A controller keeps the word on\nthe lease it files, a single request's and each side's of a pair,\nand tells such a request off its file by it all the same.",
+          "$ref": "#/$defs/RulePlaced"
+        },
+        "sides": {
+          "description": "The sides of a pair the rule covers: `prefill` or `decode`, or both,\neach named once. Left out, the rule covers both sides. Stated under\nthe `pd-pair` plan, and under `epd` for the plan's pair.\n\nA side the rule does not name is its profile's alone. The rule reads,\nclaims and writes no pin of that side's session. A side whose picker\nleaves the placement to the rule is not left out. A gateway leaves a\nrole out of its sticky override where the role's policy keeps a\nrouting key's handling to itself, as its `manual` and its\n`consistent_hashing` do.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string",
+            "enum": [
+              "prefill",
+              "decode"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 2,
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "Assignment": {
+      "description": "How a session key seen for the first time picks its worker. Under the\n`manual` picker the same assignment places a request with no key, which\nis not pinned, and a `manual` profile bound with no sessions rule places\nevery request by `min_load`.",
+      "oneOf": [
+        {
+          "description": "A random worker.",
+          "type": "string",
+          "const": "random"
+        },
+        {
+          "description": "The worker with the fewest running requests.",
+          "type": "string",
+          "const": "min_load"
+        },
+        {
+          "description": "The worker with the fewest active keys.",
+          "type": "string",
+          "const": "min_group"
+        },
+        {
+          "description": "The profile's own pick, then pinned. The `manual` picker, having no\nprofile to delegate to, takes `min_load`.",
+          "type": "string",
+          "const": "delegate"
+        }
+      ]
+    },
+    "Recovery": {
+      "description": "Which of a key's two pins leads once both are routable again: the first\nworker the key was placed on (the manual policy's order) or the latest\none it was dispatched to (the sticky override's under `delegate`).",
+      "type": "string",
+      "enum": [
+        "original",
+        "latest"
+      ]
+    },
+    "RulePlaced": {
+      "description": "Whether a request a sessions rule placed alone is the profile's own: a\npin of the request's key followed, or the rule's own assignment. No\nstage of the profile placed such a request. A single request is such a\nrequest, and so is a side of a pair, each side by its own decision.",
+      "oneOf": [
+        {
+          "description": "The profile's own: its stages hear the request's issue and its\ndispatch, it counts among the profile's sends, and its prompt is\nrecorded as behind any pick.",
+          "type": "string",
+          "const": "told"
+        },
+        {
+          "description": "Kept from the profile, as a gateway's sticky map keeps a request it\nplaces from the gateway's policy.",
+          "type": "string",
+          "const": "untold"
+        }
+      ]
+    },
     "Admission": {
       "description": "An admission of a document's `admissions`, which its bindings name: a\nhold, a list of rate limits, or both. With a load limit it is a hold: it\nstates a scheduler, and keeps one cap in a host, and one order and its\nload limits' sums for each model. An admission that a binding names is\non. One that no binding names is checked for its shape and does\nnothing.",
       "type": "object",
@@ -1395,10 +1532,6 @@
               "type": "null"
             }
           ]
-        },
-        "enabled": {
-          "description": "The word left the layout: an admission is on where a binding names\nit, and off where none does. An admission that still writes it is\nrefused by this path.",
-          "type": "null"
         },
         "mode": {
           "description": "The word left the layout: it is written `scheduler.mode`. An\nadmission that still writes it is refused by this path.",
@@ -1490,6 +1623,10 @@
         "mode": {
           "description": "Whether the limit refuses a request over its budget, or judges and\ncounts alone (default `count-only`).",
           "$ref": "#/$defs/AdmissionMode"
+        },
+        "refusal": {
+          "description": "How a request over a budget of the limit is answered: the status,\n429 where none is written, and the headers added to the answer.\nThe limits in `enforce` of one admission that state one amount\nanswer alike: a refusal is answered by the amount it names.",
+          "$ref": "#/$defs/RefusalSpec"
         }
       },
       "additionalProperties": false
@@ -1523,6 +1660,31 @@
           "const": "enforce"
         }
       ]
+    },
+    "RefusalSpec": {
+      "description": "The `refusal` block of a rate limit or of a scheduler: the status of\nthe answer to a request that the place refuses, and the headers added\nto that answer. The validator holds its shape.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "The answer's status: a client's error or a server's, from 400 to\n599. Left out, it is the place's own: 429 for a rate limit, and\n503 for a scheduler.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 400,
+          "maximum": 599
+        },
+        "headers": {
+          "description": "The headers added to the answer, each a name and its text as\nwritten: none is counted from a budget. A name is a lowercase\nheader name, and none that the answer's host writes itself: the\nretry hint, the headers of the answer's body, and those of its\nconnection. A text is printable ASCII, with no space at its start\nor its end. At most 64 headers, whose names and texts together hold\nat most 8192 bytes. A name written twice is refused where the\ndocument is read, in whatever form it came.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "maxProperties": 64
+        }
+      },
+      "additionalProperties": false
     },
     "AdmissionLoadLimit": {
       "description": "One load limit of an admission: what one side's pool holds against what\nit can hold. The load limit's ceiling is the capacity less the headroom,\nsummed over the pool's workers. A crossed load limit clears where the\npool's use is back at `reopen` of that ceiling.",
@@ -1613,6 +1775,10 @@
           },
           "minItems": 1,
           "maxItems": 4
+        },
+        "refusal": {
+          "description": "How a request is answered that a full queue refuses, or that waited\nits queue's `timeout_ms`: the status, 503 where none is written,\nand the headers added to the answer.",
+          "$ref": "#/$defs/RefusalSpec"
         }
       },
       "additionalProperties": false
@@ -1850,19 +2016,22 @@
         "match": {
           "$ref": "#/$defs/Match",
           "default": {
-            "model": "*",
-            "phase": []
+            "model": "*"
           }
         },
         "profile": {
-          "description": "The profile of a single decision.",
-          "type": [
-            "string",
-            "null"
+          "description": "The profile that decides the binding's requests: one profile's name\nunder the `single` plan, and a map by side under a plan of several\nsides, which names every side of the plan (`prefill` and `decode`;\n`encode` too under `epd`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProfileNames"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "plan": {
-          "description": "`single` (the default), `pd-pair` or `epd`.",
+          "description": "`single` (the default), `pd-pair` or `epd`: the sides that one\ndecision fills. A request passes over a binding whose plan has no\nprofile for its phase.",
           "anyOf": [
             {
               "$ref": "#/$defs/PlanName"
@@ -1872,15 +2041,16 @@
             }
           ]
         },
-        "profiles": {
-          "description": "The profiles per side: `single`, or every side of the plan\n(`prefill` and `decode`; `encode` too under `epd`), each named.",
-          "type": "object",
-          "additionalProperties": {
+        "labels": {
+          "description": "The labels a worker must carry to serve the binding's requests,\neach one a selector of the view's `labels`. They choose workers and\nno request.",
+          "type": "array",
+          "items": {
             "type": "string"
-          }
+          },
+          "uniqueItems": true
         },
         "overload": {
-          "description": "What the binding says of the overload veto for the workers of the\npools decided under it: the pools whose model and phase it is the first\nto match. A decode pool of a model whose prefill lookup resolves to\na pair binding (`pd-pair` or `epd`) is decided under that binding,\nso its block judges the pool: a decode-phase binding's block is not\nread for it, and a pair binding with its block switched off leaves\nthe pool unjudged. Where a binding of another plan takes the\nmodel's prefill lookup first, no pair decision runs for the model\nand its decode pool is the decode phase's own.",
+          "description": "What the binding says of the overload veto for the workers of the\npools decided under it: the pools whose model and phase it is the first\nto match. A decode pool of a model whose prefill lookup resolves to\na pair binding (`pd-pair` or `epd`) is decided under that binding,\nso its block judges the pool. Switching that block off leaves\nthe pool unjudged. Where a binding of another plan takes the\nmodel's prefill lookup first, no pair decision runs for the model\nand its decode pool is the decode phase's own.",
           "anyOf": [
             {
               "$ref": "#/$defs/OverloadSpec"
@@ -1902,14 +2072,10 @@
           ]
         },
         "sessions": {
-          "description": "Sticky sessions.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SessionsSpec"
-            },
-            {
-              "type": "null"
-            }
+          "description": "The sticky rule the binding's requests follow: the name of a rule\nthe document lists under `sessions`. Left out, no rule pins them.",
+          "type": [
+            "string",
+            "null"
           ]
         },
         "shadow": {
@@ -1939,14 +2105,10 @@
           "$ref": "#/$defs/Override"
         },
         "admission": {
-          "description": "The admission the binding's requests are under, a hold, a list of\nlimits or both: the name of an admission the document lists under\n`admissions`. The block v1 reserved is still read:\n`{ enabled: false }` names no admission, and `{ enabled: true }` is\nrefused.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/BindingAdmission"
-            },
-            {
-              "type": "null"
-            }
+          "description": "The admission the binding's requests are under, a hold, a list of\nlimits or both: the name of an admission the document lists under\n`admissions`. The key takes a name alone.",
+          "type": [
+            "string",
+            "null"
           ]
         }
       },
@@ -1962,16 +2124,8 @@
           "default": "*",
           "pattern": "^(\\*[^*]*|[^*]+\\*?)$"
         },
-        "phase": {
-          "description": "The phases the binding covers; empty covers every phase. A plan with\nseveral sides names every side's phase or none.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/Phase"
-          },
-          "default": []
-        },
         "tenant": {
-          "description": "The tenant the request resolved to.",
+          "description": "The tenant the request resolved to: an id the document lists under\n`tenants`.",
           "type": [
             "string",
             "null"
@@ -2021,27 +2175,9 @@
               "type": "null"
             }
           ]
-        },
-        "labels": {
-          "description": "Registration labels the binding is restricted to.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "uniqueItems": true
         }
       },
       "additionalProperties": false
-    },
-    "Phase": {
-      "description": "Which phase of a request a decision is for.",
-      "type": "string",
-      "enum": [
-        "single",
-        "prefill",
-        "decode",
-        "encode"
-      ]
     },
     "HeaderMatch": {
       "description": "A request header among `view.headers`: present, or holding one of the\nvalues.",
@@ -2088,6 +2224,30 @@
         }
       },
       "additionalProperties": false
+    },
+    "ProfileNames": {
+      "description": "The profiles a binding and its canary name under `profile`. The\n`single` plan takes one name. Under `pd-pair` the binding names a\nprofile for `prefill` and `decode`, and under `epd` for `encode` too.\nIts canary names a profile for one or more of those sides. A document's\ncheck refuses the form its plan does not take.",
+      "anyOf": [
+        {
+          "description": "One profile, by its name: the form of the `single` plan.",
+          "type": "string"
+        },
+        {
+          "description": "Profile names by side under a plan of several sides.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "minProperties": 1,
+          "propertyNames": {
+            "enum": [
+              "prefill",
+              "decode",
+              "encode"
+            ]
+          }
+        }
+      ]
     },
     "PlanName": {
       "description": "The plan a binding runs.",
@@ -2195,133 +2355,6 @@
       },
       "additionalProperties": false
     },
-    "SessionsSpec": {
-      "description": "Sticky sessions on the binding: a keyed request stays on the worker its\nkey was first placed on.",
-      "type": "object",
-      "properties": {
-        "sticky_header": {
-          "description": "The header whose value is the session key; listed in `view.headers`.\nLeft out where the binding names its key's sources under\n`routing_key`: a binding names them once.",
-          "type": "string",
-          "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]*$"
-        },
-        "headers": {
-          "description": "The headers looked up in order for the key, the sticky header among\nthem; empty means the sticky header alone. Each listed in\n`view.headers`. Left out under `routing_key` too.",
-          "type": "array",
-          "items": {
-            "type": "string",
-            "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$"
-          },
-          "uniqueItems": true
-        },
-        "ttl_s": {
-          "description": "How long an idle key stays pinned, in seconds, before the rule's\nnext sweep forgets it; above zero (default 14400), `4294967295` for\never.",
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 1,
-          "default": 14400
-        },
-        "sweep_s": {
-          "description": "The sweep cadence of idle keys, in seconds: a key idle for `ttl_s`\nis forgotten at the next sweep, and one used again ahead of it stays\npinned. Above zero (default 120), `4294967295` for never, allowed\nunder a `ttl_s` for ever alone.",
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 1,
-          "default": 120
-        },
-        "assignment": {
-          "description": "How a first-seen key picks its worker (default `delegate`); under\nthe `manual` picker, a request with no key as well.",
-          "$ref": "#/$defs/Assignment",
-          "default": "delegate"
-        },
-        "inflight_cap": {
-          "description": "How many requests of one key a worker carries before the next is\nplaced again; above zero (default 2), `65535` for no cap. At the cap\nthe stages place the request over every usable worker, and the pin\nmoves only to another worker under the cap.",
-          "type": "integer",
-          "format": "uint16",
-          "minimum": 1,
-          "maximum": 65535,
-          "default": 2
-        },
-        "issue_session_id": {
-          "description": "Whether a request that brings no key is issued a session id\n(default false). The id is the request's key. The request that\nbrings it back, in a header the binding reads its key from, follows\nthe pin. The word runs in a host that issues ids, and any other\nrefuses it. It is refused too where no header of the key takes an\nid's 32 bytes, and beside a `ttl_s` of `4294967295`: the pin of an\nid that never comes back would never leave.",
-          "type": "boolean",
-          "default": false
-        },
-        "recovery": {
-          "description": "Which pin leads once both of a key's pins are routable (default\n`original`).",
-          "$ref": "#/$defs/Recovery",
-          "default": "original"
-        },
-        "rule_placed": {
-          "description": "Whether a request this rule placed alone is the profile's own\n(default `told`). Under `untold` no stage hears that request's\nissue or its dispatch, it is none of the profile's sends, and\nnothing takes its prompt: not the engine's record of sent\nprefixes, not a lent tree, not a lent placement map. The\nsession table still hears its dispatch,\nand the stages its completion and its release. Under the `pd-pair`\nplan each side of a pair follows the word on its own: a side the\nrule placed alone is kept from that side's profile, beside a side\nthe stages placed, which is told. A controller keeps the word on\nthe lease it files, a single request's and each side's of a pair,\nand tells such a request off its file by it all the same.",
-          "$ref": "#/$defs/RulePlaced"
-        },
-        "sides": {
-          "description": "The sides of a pair the rule covers: `prefill` or `decode`, or both,\neach named once. Left out, the rule covers both sides. Stated under\nthe `pd-pair` plan, and under `epd` for the plan's pair.\n\nA side the rule does not name is its profile's alone. The rule reads,\nclaims and writes no pin of that side's session. A side whose picker\nleaves the placement to the rule is not left out. A gateway leaves a\nrole out of its sticky override where the role's policy keeps a\nrouting key's handling to itself, as its `manual` and its\n`consistent_hashing` do.",
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "string",
-            "enum": [
-              "prefill",
-              "decode"
-            ]
-          },
-          "minItems": 1,
-          "maxItems": 2,
-          "uniqueItems": true
-        }
-      },
-      "additionalProperties": false
-    },
-    "Assignment": {
-      "description": "How a session key seen for the first time picks its worker. Under the\n`manual` picker the same assignment places a request with no key, which\nis not pinned, and a `manual` profile bound with no sessions rule places\nevery request by `min_load`.",
-      "oneOf": [
-        {
-          "description": "A random worker.",
-          "type": "string",
-          "const": "random"
-        },
-        {
-          "description": "The worker with the fewest running requests.",
-          "type": "string",
-          "const": "min_load"
-        },
-        {
-          "description": "The worker with the fewest active keys.",
-          "type": "string",
-          "const": "min_group"
-        },
-        {
-          "description": "The profile's own pick, then pinned. The `manual` picker, having no\nprofile to delegate to, takes `min_load`.",
-          "type": "string",
-          "const": "delegate"
-        }
-      ]
-    },
-    "Recovery": {
-      "description": "Which of a key's two pins leads once both are routable again: the first\nworker the key was placed on (the manual policy's order) or the latest\none it was dispatched to (the sticky override's under `delegate`).",
-      "type": "string",
-      "enum": [
-        "original",
-        "latest"
-      ]
-    },
-    "RulePlaced": {
-      "description": "Whether a request a sessions rule placed alone is the profile's own: a\npin of the request's key followed, or the rule's own assignment. No\nstage of the profile placed such a request. A single request is such a\nrequest, and so is a side of a pair, each side by its own decision.",
-      "oneOf": [
-        {
-          "description": "The profile's own: its stages hear the request's issue and its\ndispatch, it counts among the profile's sends, and its prompt is\nrecorded as behind any pick.",
-          "type": "string",
-          "const": "told"
-        },
-        {
-          "description": "Kept from the profile, as a gateway's sticky map keeps a request it\nplaces from the gateway's policy.",
-          "type": "string",
-          "const": "untold"
-        }
-      ]
-    },
     "ShadowSpec": {
       "description": "A second profile for a binding of one profile, or a profile per side.",
       "anyOf": [
@@ -2339,19 +2372,12 @@
       ]
     },
     "CanarySpec": {
-      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile named in the decision's trace. Exactly one of\n`percent`, `tenants` and `header` chooses the share. Its profiles are\nnamed as its binding's own are: under the `single` plan by `profile`, or\nby `profiles` with the key `single`, and by side under a plan of several\nsides. This build decides the canary of a binding of one profile, and a\n`pd-pair` binding's in a host's own process, and refuses every other\ncanary by its path.",
+      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile named in the decision's trace. Exactly one of\n`percent`, `tenants` and `header` chooses the share. Its profile is\nnamed as its binding's own is: by one name under the `single` plan, and\nby side under a plan of several sides. This build decides the canary of\na binding of one profile, and a `pd-pair` binding's in a host's own\nprocess, and refuses every other canary by its path.",
       "type": "object",
       "properties": {
         "profile": {
-          "description": "The profile deciding the canary's share under the `single` plan,\nwhere `profiles` does not name it. Empty otherwise.",
-          "type": "string"
-        },
-        "profiles": {
-          "description": "The profiles deciding the canary's share, as a binding's own\n`profiles` names them: by side under a plan of several sides, and\nby the key `single` under the `single` plan. A side left out is\ndecided by the binding's profile for that side.",
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          }
+          "description": "The profile deciding the canary's share, written as the binding's\nown `profile` is: one name under the `single` plan, and a map by\nside under a plan of several sides. A side the map leaves out is\ndecided by the binding's profile for that side.",
+          "$ref": "#/$defs/ProfileNames"
         },
         "percent": {
           "description": "A share in a hundred, 1 to 100: of the binding's routing keys, and\nof its requests that carry none. A key's requests all fall on one\nside while the share stands.",
@@ -2364,7 +2390,7 @@
           "maximum": 100
         },
         "tenants": {
-          "description": "The tenants whose requests the canary decides, each by its id. A\nhost that states no request's tenant refuses the field.",
+          "description": "The tenants whose requests the canary decides, each listed under\n`tenants`. A host that states no request's tenant refuses the field.",
           "type": "array",
           "items": {
             "type": "string",
@@ -2384,7 +2410,10 @@
           ]
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "required": [
+        "profile"
+      ]
     },
     "Override": {
       "description": "Whether a request may name the profile that decides it, in place of the\nbinding's own.",
@@ -2400,30 +2429,6 @@
           "const": "locked"
         }
       ]
-    },
-    "BindingAdmission": {
-      "description": "What a binding's `admission` reads: the name of an admission the\ndocument lists under `admissions`, or the block v1 reserved. The key\nwith nothing under it names none.",
-      "anyOf": [
-        {
-          "description": "The name of an admission of the document.",
-          "type": "string"
-        },
-        {
-          "description": "The block v1 reserved: a switch that stays off.",
-          "$ref": "#/$defs/AdmissionSpec"
-        }
-      ]
-    },
-    "AdmissionSpec": {
-      "description": "The block v1 reserved on a binding: a switch that stays off. A binding\nnames an admission of the document's `admissions` instead. With\n`enabled: false` the block names no admission, and `enabled: true` is\nrefused.",
-      "type": "object",
-      "properties": {
-        "enabled": {
-          "type": "boolean",
-          "default": false
-        }
-      },
-      "additionalProperties": false
     },
     "ExplainSpec": {
       "description": "Which decisions a decider keeps for explain.",

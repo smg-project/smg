@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use super::{
-    BindingSpec, ExplainSpec, KeySourceSpec, PlanName, PlansSpec, PolicySpec, RoutingKeySpec,
-    SpecError, ViewSpec, API_VERSION,
+    BindingSpec, ExplainSpec, KeySourceSpec, PlanName, PlansSpec, PolicySpec, ProfileNames,
+    RoutingKeySpec, SpecError, ViewSpec, API_VERSION,
 };
 use crate::policies;
 
@@ -52,8 +52,8 @@ fn preset_routing_key(name: &str) -> Option<RoutingKeySpec> {
 }
 
 impl PolicySpec {
-    /// A spec of one preset profile bound to every model and phase under the
-    /// `single` plan.
+    /// A spec of one preset profile bound to every model under the `single`
+    /// plan.
     pub fn preset(name: &str) -> Result<Self, SpecError> {
         let profile = match name {
             "random" => policies::random::profile(),
@@ -69,7 +69,12 @@ impl PolicySpec {
             other => return Err(SpecError::UnknownPreset(other.to_string())),
         };
         let manual = name == "manual";
-        let sessions = manual.then(policies::manual::sessions);
+        // The `manual` preset's sticky rule stands under the preset's own
+        // name, as its profile does, and its one binding names it.
+        let mut sessions = BTreeMap::new();
+        if manual {
+            sessions.insert(name.to_string(), policies::manual::sessions());
+        }
         let view = ViewSpec {
             headers: if manual {
                 policies::manual::view_headers()
@@ -89,13 +94,14 @@ impl PolicySpec {
             signals: BTreeMap::new(),
             plugins: BTreeMap::new(),
             profiles,
+            sessions,
             admissions: BTreeMap::new(),
             tenants: BTreeMap::new(),
             plans: PlansSpec::default(),
             bindings: vec![BindingSpec {
-                profile: Some(name.to_string()),
+                profile: Some(ProfileNames::One(name.to_string())),
                 routing_key: preset_routing_key(name),
-                sessions,
+                sessions: manual.then(|| name.to_string()),
                 ..BindingSpec::default()
             }],
             explain: ExplainSpec::default(),
@@ -116,14 +122,17 @@ impl PolicySpec {
             .ok_or(SpecError::Empty)?;
         decode_profile.filter.insert(2, "has-room".into());
         spec.profiles.clear();
+        // A pair of presets names no sticky rule: the first preset's own
+        // goes with the binding that named it.
+        spec.sessions.clear();
         spec.profiles.insert("prefill".into(), prefill_profile);
         spec.profiles.insert("decode".into(), decode_profile);
-        let mut profiles = BTreeMap::new();
-        profiles.insert("prefill".to_string(), "prefill".to_string());
-        profiles.insert("decode".to_string(), "decode".to_string());
+        let mut sides = BTreeMap::new();
+        sides.insert("prefill".to_string(), "prefill".to_string());
+        sides.insert("decode".to_string(), "decode".to_string());
         spec.bindings = vec![BindingSpec {
             plan: Some(PlanName::PdPair),
-            profiles,
+            profile: Some(ProfileNames::Sides(sides)),
             // One request, one key: the sides' session sources are the one
             // header, and the hash ring's side adds its client sources.
             routing_key: [prefill, decode]
@@ -147,9 +156,9 @@ impl PolicySpec {
         spec.profiles.insert("encode".into(), encode_profile);
         let binding = spec.bindings.first_mut().ok_or(SpecError::Empty)?;
         binding.plan = Some(PlanName::Epd);
-        binding
-            .profiles
-            .insert("encode".to_string(), "encode".to_string());
+        if let Some(ProfileNames::Sides(sides)) = &mut binding.profile {
+            sides.insert("encode".to_string(), "encode".to_string());
+        }
         Ok(spec)
     }
 }

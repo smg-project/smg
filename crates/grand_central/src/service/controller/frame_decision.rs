@@ -1132,8 +1132,7 @@ fn hands_reports(spec: &AppliedSpec) -> bool {
 /// A pair either of whose profiles holds a stage that may refuse by a
 /// report of leases is decided behind an apply of what waits at the files
 /// of leases, where the decider lent its place. The engine keeps that word
-/// by phase, and the decode phase's also carries a decode binding of the
-/// model's own: such a binding asks the apply too.
+/// by phase.
 ///
 /// A hard demand the frame states holds each side's list as that side's
 /// role is held to it

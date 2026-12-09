@@ -13,11 +13,11 @@ use std::sync::Arc;
 use crate::document::spec::KeySourceSpec;
 #[cfg(feature = "in-process")]
 use crate::document::spec::{
-    index_matching, BindingSpec, IndexSpec, NamedPlugin, Override, PlanName, ProfileSpec,
-    ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
+    index_matching, BindingSpec, IndexSpec, NamedPlugin, Override, PlanName, ProfileNames,
+    ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
-use crate::engine::sticky_sessions::SessionTable;
+use crate::engine::{sticky_sessions::SessionTable, Refusals};
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
@@ -161,6 +161,12 @@ pub struct AppliedSpec {
     /// The document's signals, resolved, in column order
     /// ([`AppliedSpec::signal_columns`]).
     signal_columns: Arc<[SignalColumn]>,
+    /// The `refusal` blocks of the document's admissions, by a binding's
+    /// place ([`AppliedSpec::refusals`]): one table, which the generation
+    /// of each profile that a request may name shares
+    /// ([`AppliedSpec::naming`]).
+    #[cfg(feature = "in-process")]
+    refusals: Arc<Refusals>,
 }
 
 impl AppliedSpec {
@@ -217,8 +223,7 @@ impl AppliedSpec {
         digest: Digest,
         (engine, depth, signal_columns): (Engine, HashDepths, Arc<[SignalColumn]>),
     ) -> Self {
-        let sources = |binding| KeySources::of_binding(binding, &document.view);
-        let key_sources: Box<[_]> = document.bindings.iter().map(sources).collect();
+        let key_sources = KeySources::of_bindings(document);
         // A prefix's depth is a ring's alone: every other stage that reads
         // the hashes reads them whole. The lookup of what the workers hold
         // reads them for its stage, whatever that stage declares of them.
@@ -281,6 +286,8 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             held_under: 0,
             key_sources,
+            #[cfg(feature = "in-process")]
+            refusals: Arc::new(Refusals::of(document)),
         }
     }
 
@@ -305,7 +312,9 @@ impl AppliedSpec {
     ///
     /// Each validation builds every profile's stages once more. The engine
     /// that takes this generation lets them go for this generation's own
-    /// ([`Self::take_named`]).
+    /// ([`Self::take_named`]). The `refusal` blocks are kept once: a named
+    /// profile rewrites no admission and no binding's admission, so its
+    /// generation shares this one's table and holds no copy of a header.
     #[cfg(feature = "in-process")]
     fn naming(
         mut self,
@@ -322,36 +331,37 @@ impl AppliedSpec {
             if binding.profile_override != Override::Allowed {
                 continue;
             }
-            // The single plan's two spellings of its profile. A pair's one
-            // name speaks for its two sides: it is the binding's own where
-            // both sides hold it.
+            // A pair's one name speaks for its two sides: it is the
+            // binding's own where both sides hold it.
             let single = binding.plan.unwrap_or_default() == PlanName::Single;
-            let side = |side: &str| binding.profiles.get(side);
+            let side = |side: &str| binding.profile.as_ref()?.of(side);
             let own = if single {
-                binding.profile.as_ref().or_else(|| side("single"))
+                side("single")
             } else {
                 side("prefill").filter(|prefill| side("decode") == Some(prefill))
             };
             for name in document.profiles.keys() {
-                let spec = if Some(name) == own {
+                let spec = if Some(name.as_str()) == own {
                     None
                 } else {
                     let mut rewritten = document.clone();
                     let turned = &mut rewritten.bindings[at];
-                    if single {
-                        turned.profile = Some(name.clone());
-                        turned.profiles.clear();
-                    } else {
+                    match &mut turned.profile {
                         // The encode side of `epd` stays the binding's.
-                        for side in ["prefill", "decode"] {
-                            turned.profiles.insert(side.into(), name.clone());
+                        Some(ProfileNames::Sides(sides)) if !single => {
+                            for side in ["prefill", "decode"] {
+                                sides.insert(side.into(), name.clone());
+                            }
                         }
+                        own => *own = Some(ProfileNames::One(name.clone())),
                     }
                     turned.canary = None;
                     let Ok(built) = rewritten.built(catalog, denied_headers) else {
                         continue;
                     };
-                    Some(Self::of(&rewritten, digest, built))
+                    let mut variant = Self::of(&rewritten, digest, built);
+                    variant.refusals = Arc::clone(&self.refusals);
+                    Some(variant)
                 };
                 named.push(NamedProfile {
                     binding: place,
@@ -408,7 +418,18 @@ impl AppliedSpec {
             named: Box::default(),
             keys_whole: true,
             overload_switch: OverloadSwitch::On,
+            #[cfg(feature = "in-process")]
+            refusals: Arc::default(),
         }
+    }
+
+    /// The `refusal` blocks of the document's admissions, each prepared
+    /// where the document was validated: what a host answers a refusal
+    /// under this generation with. The unbound start holds the answers of
+    /// a place that writes no block.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn refusals(&self) -> &Refusals {
+        &self.refusals
     }
 
     /// The document's signals, resolved, in column order: a signal's place
@@ -723,8 +744,8 @@ impl AppliedSpec {
     /// Under a document a binding of which matches by a fact of the
     /// request, no one binding answers for a model whose first binding
     /// asks such a fact. The answer is then the sources that every binding
-    /// a request of the model can take names alike: the bindings that name
-    /// the model and the phase, from the first to the first that asks
+    /// a request of the model can take names alike: the bindings that match
+    /// the model at that phase, from the first to the first that asks
     /// nothing. `None` where two of them differ, or where they name none.
     /// [`Self::key_sources_of`] answers for a request there, whatever the
     /// bindings name.
@@ -794,8 +815,8 @@ impl AppliedSpec {
     /// fact of the request, that is the first binding of the request's
     /// model and phase whose every field holds for it.
     ///
-    /// It reads of `facts` what a binding's match reads: the model, the
-    /// phase, the prompt's sizes
+    /// To find the binding it reads the model and phase from `facts`,
+    /// along with the prompt's sizes
     /// ([`RequestFacts::prompt_size`](crate::engine::RequestFacts::prompt_size)),
     /// the tenant, the priority band and the headers the view shows. It
     /// reads no key. So a host that makes its facts itself states those
@@ -995,21 +1016,29 @@ fn limits_tokens(document: &PolicySpec) -> bool {
 /// `epd` plan is left out: a ring places an item there by the item's
 /// content, whatever keys the request.
 #[cfg(feature = "in-process")]
-fn keyed_profiles(binding: &BindingSpec) -> Vec<&String> {
-    fn keyed<'a>((side, name): (&String, &'a String)) -> Option<&'a String> {
+fn keyed_profiles(binding: &BindingSpec) -> Vec<&str> {
+    fn keyed<'a>((side, name): (&str, &'a str)) -> Option<&'a str> {
         (side != "encode").then_some(name)
     }
-    let mut names: Vec<&String> = binding.profile.iter().collect();
-    names.extend(binding.profiles.iter().filter_map(keyed));
+    fn keyed_of(named: &ProfileNames) -> impl Iterator<Item = &str> {
+        named
+            .one()
+            .into_iter()
+            .chain(named.sides().filter_map(keyed))
+    }
+    let mut names: Vec<&str> = binding.profile.iter().flat_map(keyed_of).collect();
     match &binding.shadow {
         Some(ShadowSpec::Profile(name)) => names.push(name),
-        Some(ShadowSpec::Sides(sides)) => names.extend(sides.iter().filter_map(keyed)),
+        Some(ShadowSpec::Sides(sides)) => {
+            let sides = sides
+                .iter()
+                .map(|(side, name)| (side.as_str(), name.as_str()));
+            names.extend(sides.filter_map(keyed));
+        }
         None => {}
     }
     if let Some(canary) = &binding.canary {
-        // Empty where the canary names its profiles by side: no profile's.
-        names.push(&canary.profile);
-        names.extend(canary.profiles.iter().filter_map(keyed));
+        names.extend(keyed_of(&canary.profile));
     }
     names
 }
@@ -1019,11 +1048,11 @@ fn keyed_profiles(binding: &BindingSpec) -> Vec<&String> {
 /// by a `consistent-hash` stage with no `prefix_tokens`
 /// ([`AppliedSpec::keyless_rings`]). A stage named bare stands at its
 /// defaults, which name no depth. A binding of one profile counts at
-/// every phase it covers, the encode phase among them: its request stands
+/// every phase, the encode phase among them: its request stands
 /// alone there, keyed by the binding's own sources.
 #[cfg(feature = "in-process")]
 fn keyless_rings(document: &PolicySpec, key_sources: &[Option<KeySources>]) -> Box<[u32]> {
-    let by_key_alone = |name: &String| {
+    let by_key_alone = |name: &str| {
         let stages = document.profiles.get(name).map(|profile| &profile.score);
         stages.into_iter().flatten().any(|stage| match stage {
             ScoreSpec::Params(ScoreStage::ConsistentHash(ring)) => ring.prefix_tokens.is_none(),

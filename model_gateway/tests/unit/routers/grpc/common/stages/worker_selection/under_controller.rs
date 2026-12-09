@@ -62,7 +62,7 @@ use openai_protocol::{
     worker::{RuntimeType, WorkerStatus},
 };
 use smg_grand_central::{
-    document::{DecodePick, Digest, PlanName, PolicySpec},
+    document::{DecodePick, Digest, PlanName, PolicySpec, ProfileNames},
     engine::{Role, WireModes, WorkerId},
     service::controller::{Controller, Scope, State},
     store::{MemoryStore, Registrant},
@@ -946,10 +946,10 @@ fn naming_two_decode_profiles() -> PolicySpec {
             "turns":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[
             {"match":{"model":"*","prompt_tokens":{"min":1024}},"plan":"epd",
-             "profiles":{"encode":"first","prefill":"turns","decode":"turns"},
+             "profile":{"encode":"first","prefill":"turns","decode":"turns"},
              "override":"allowed"},
             {"match":{"model":"*"},"plan":"epd",
-             "profiles":{"encode":"first","prefill":"first","decode":"first"}}]}"#;
+             "profile":{"encode":"first","prefill":"first","decode":"first"}}]}"#;
     serde_json::from_str(text).expect("a policy spec")
 }
 
@@ -1047,7 +1047,7 @@ fn keyed_by_size(plan: &str) -> PolicySpec {
         } else {
             ""
         };
-        format!(r#""plan":"{plan}","profiles":{{{encode}"prefill":"turns","decode":"ring"}}"#)
+        format!(r#""plan":"{plan}","profile":{{{encode}"prefill":"turns","decode":"ring"}}"#)
     };
     let binding = |size: &str, header: &str| {
         format!(
@@ -1351,7 +1351,7 @@ fn judging_each_request() -> PolicySpec {
             "scheduler":{"retry_after_s":{"min":3,"max":3},
                 "queues":[{"priority":{"max":0},"size":8,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"plan":"epd",
-            "profiles":{"encode":"p","prefill":"p","decode":"p"},
+            "profile":{"encode":"p","prefill":"p","decode":"p"},
             "admission":"batch"}]}"#;
     serde_json::from_str(text).expect("a policy spec")
 }
@@ -2527,15 +2527,16 @@ fn keeping_decode_spec(wait_ms: u32) -> PolicySpec {
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "view":{{"headers":["{SESSION_HEADER}"]}},
             "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "sessions":{{"sticky":{{"sticky_header":"{SESSION_HEADER}","inflight_cap":65535,
+                                    "rule_placed":"untold","sides":["decode"]}}}},
             "admissions":{{"batch":{{
                 "load_limits":[{{"pool":"decode","used":{{"sent.requests":1}},
                     "capacity_per_worker":1}}],
                 "scheduler":{{"mode":"enforce","retry_after_s":{{"min":3,"max":3}},
                     "queues":[{{"priority":{{"max":0}},"size":1,"timeout_ms":{wait_ms}}}]}}}}}},
             "bindings":[{{"match":{{"model":"*"}},"plan":"pd-pair",
-                "profiles":{{"prefill":"p","decode":"p"}},"admission":"batch",
-                "sessions":{{"sticky_header":"{SESSION_HEADER}","inflight_cap":65535,
-                    "rule_placed":"untold","sides":["decode"]}}}}]}}"#
+                "profile":{{"prefill":"p","decode":"p"}},"admission":"batch",
+                "sessions":"sticky"}}]}}"#
     );
     serde_json::from_str(&text).expect("a policy spec")
 }
@@ -2708,7 +2709,10 @@ fn holding_epd_spec(wait_ms: u32) -> PolicySpec {
     let mut spec = holding_spec(wait_ms, true);
     let binding = &mut spec.bindings[0];
     binding.plan = Some(PlanName::Epd);
-    binding.profiles.insert("encode".to_owned(), "p".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+        panic!("a pair binding names its profiles by side");
+    };
+    sides.insert("encode".to_owned(), "p".to_owned());
     spec
 }
 
@@ -3116,7 +3120,7 @@ async fn stage_at(
 /// a pair's where `pair`: a request of any other band is bound to nothing.
 fn binding_the_bands_over_default(pair: bool) -> PolicySpec {
     let plan = if pair {
-        r#""plan":"pd-pair","profiles":{"prefill":"p","decode":"p"}"#
+        r#""plan":"pd-pair","profile":{"prefill":"p","decode":"p"}"#
     } else {
         r#""profile":"p""#
     };
@@ -3521,14 +3525,14 @@ impl Draw {
         }
     }
 
-    /// Lists what this rule reads in `spec`, a spec in its words. A canary
+    /// Lists what this rule reads in `spec`, including its tenant. A canary
     /// by a header reads one its spec's view lists. A share is drawn by a
     /// request's session key, which the spec's one binding reads off a
     /// listed header.
     fn viewed_in(self, spec: &mut serde_json::Value) {
         let listed = |header: &str| serde_json::json!({ "headers": [header] });
         match self {
-            Self::Tenants => {}
+            Self::Tenants => spec["tenants"][OWN_TENANT] = serde_json::json!({}),
             Self::Header => spec["view"] = listed(CANARY_HEADER),
             Self::Share => {
                 spec["view"] = listed(SESSION_HEADER);
@@ -3651,8 +3655,8 @@ async fn a_canary_by_a_header_of_its_controllers_spec_takes_the_grpc_requests_th
 
 /// The spec of [`shadowed_pair`] for a stage of the pair mode, or of the
 /// encode mode where `epd`. Where `canary` names a draw, the binding's
-/// canary takes the pairs that draw names, and the spec's view lists what
-/// the draw reads.
+/// canary takes the pairs that draw names. The spec lists the tenant or
+/// header that the draw reads.
 fn pair_shadowed_by_side(epd: bool, canary: Option<Draw>) -> PolicySpec {
     let mut spec = shadowed_pair(epd, canary.map(Draw::rule));
     if let Some(by) = canary {

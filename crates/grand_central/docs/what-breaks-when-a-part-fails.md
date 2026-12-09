@@ -125,7 +125,7 @@ This table says what each section of this page means for such a gateway:
 - Its end, good or bad, is not counted by the controller's circuit breaker for that worker.
 - The requests that a gateway decided by itself are not restored: the controller keeps no count of them, before or after.
 - A spec's sessions rule keeps the requests that share a key on one worker, a *sticky session*, and records that worker as the key's *session pin*.
-- Under a spec with a sessions rule, the controller restores session pins too: for each key, the worker on which a controller last placed it.
+- Under a spec whose bindings name a sessions rule, the controller restores session pins too: for each key, the worker on which a controller last placed it.
 - The controller's log line `a gateway is welcomed` counts what each gateway listed and what was restored: [The leader changes](#the-leader-changes) has its fields.
 - A restarted controller's rate-limit counters start full, its circuit breakers closed and its failed-probe counts at nothing.
 - Its *decision records* are gone too: what it had kept of single decisions, for an operator to read later.
@@ -153,7 +153,7 @@ This table says what each section of this page means for such a gateway:
 - It sends them in a series of messages, right after it connects.
 - Each message must come within 5 seconds of the one before, and all of them within 30 seconds.
 - A gateway that misses either bound has its connection ended, and sends the lists again on its next connection.
-- The new leader restores the listed requests and session pins whose workers it knows; it restores a pin only under a spec with a sessions rule.
+- The new leader restores the listed requests and session pins whose workers it knows; it restores a pin only under a spec whose bindings name a sessions rule.
 - A listed request whose worker it does not know is not restored, as [after a restart](#the-controller-restarts).
 - For each gateway, the new leader writes one log line, `a gateway is welcomed`: its fields `leases_restored` and `pins_restored` count what it restored.
 - Its fields `leases` and `pins` count what the gateway listed, and no series counts either.

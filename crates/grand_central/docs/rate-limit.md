@@ -187,7 +187,7 @@ A limit is one entry of an admission's `rate_limits` list.
   A binding with [`match.tenant`](policy-spec.md#the-tenant-and-the-priority-band) names another admission, and two admissions are two budgets.
 
 - **An admission with no load limit keeps no order.**
-  A binding that names it does not count for the hold's rule of one admission, and its bindings need not state one `match.labels` or tally of sends.
+  A binding that names it does not count for the hold's rule of one admission, and its bindings may differ in `labels` and in their tallies of sends.
   Two may stand over one model, and one budget may span different workers.
 
 The validator refuses these, each by its path:
@@ -541,6 +541,16 @@ That answer is built, and so is the shed that it answers: an engine sheds under 
 A route reads a limit's refusal and its hint through one typed read of the crate, `Unplaced::refusal`, where a zero hint reads as no retry.
 The gateway's own retries leave the answer alone: they try a worker's 429 again, and this one is the spec's word.
 Every other shed is answered as before.
+
+**A limit may state how its refusal is answered**, in a block `refusal`: a `status` from 400 to 599, and `headers` added as written.
+The engine hands the request's host the block of the limit whose amount had no room, beside the refusal.
+The host lends a cell on its request, `PlaceRequest::refusal_block_kept`, and reads the block there: `PlaceRequest::refusal_block`.
+A limit that writes none hands 429 and no header.
+A refusal names an amount and no limit, so the limits in `enforce` of one admission that state one amount answer alike.
+
+That is built in the crate, for a host that says `answering_refusal_blocks` on its catalog.
+The SMG gateway does not say it: its start refuses a spec whose admission that is on writes a block.
+A controller does not say it either, and a call that asks a controller hands no block of that controller's refusal.
 
 **The refusal names the amount that had no room.**
 It is requests, tokens, output tokens, uncached tokens or cached tokens, and the first in that order where several had none.

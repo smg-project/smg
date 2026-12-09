@@ -29,7 +29,7 @@ fn by_size(mut document: PolicySpec) -> AppliedSpec {
     long.matcher.prompt_tokens = serde_json::from_str(&format!(r#"{{"min":{}}}"#, 4 * BLOCK)).ok();
     assert!(long.matcher.prompt_tokens.is_some());
     document.bindings.push(short);
-    document.bindings[1].profile = Some("plain".to_owned());
+    document.bindings[1].profile = Some("plain".into());
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
@@ -148,7 +148,7 @@ fn a_document_that_states_no_request_field_names_holders_by_its_lists_table() {
     document.profiles.insert("plain".to_owned(), plain);
     let mut other = document.bindings[0].clone();
     other.matcher.model = "other-*".to_owned();
-    other.profile = Some("plain".to_owned());
+    other.profile = Some("plain".into());
     document.bindings.insert(0, other);
     let spec = AppliedSpec::validate(&document).expect("the document validates");
     let (affinity, _, _) = hosted(false);
@@ -184,7 +184,7 @@ fn a_document_that_states_no_request_field_names_holders_by_its_lists_table() {
 #[test]
 fn two_profiles_that_read_rows_of_their_own_are_each_named_by_their_own_table() {
     use crate::{
-        document::spec::{BestParams, PickStage},
+        document::spec::{BestParams, PickStage, ProfileNames},
         stages::registry::StageRegistry,
     };
 
@@ -192,15 +192,16 @@ fn two_profiles_that_read_rows_of_their_own_are_each_named_by_their_own_table() 
     document.generation = 1;
     let mut document = keyed_by_block(document);
     let rest = document.bindings[0].clone();
-    let held = rest.profile.clone().expect("the preset's profile");
-    let mut narrow = document.profiles[&held].clone();
+    let held = rest.profile.as_ref().and_then(ProfileNames::one);
+    let held = held.expect("the preset's profile");
+    let mut narrow = document.profiles[held].clone();
     narrow.pick = PickStage::Best(BestParams { sample: 1 }).into();
     document.profiles.insert("narrow".to_owned(), narrow);
     let least = format!(r#"{{"min":{}}}"#, 4 * BLOCK);
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(&least).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(rest);
-    document.bindings[1].profile = Some("narrow".to_owned());
+    document.bindings[1].profile = Some("narrow".into());
     // The stock catalog refuses the later binding, and the sum takes it.
     assert!(AppliedSpec::validate(&document).is_err());
     let sum = StageRegistry::builtin().asking_by_placing_calls();

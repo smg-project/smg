@@ -15,12 +15,14 @@ Read [How a decision works](how-a-decision-works.md) first, and [the policy spec
 | `plan` | Profiles the binding names | What Grand Central picks |
 |---|---|---|
 | `single` (the default) | `profile` | One worker. |
-| `pd-pair` | `profiles.prefill` and `profiles.decode` | A prefill worker and a decode worker that can accept its KV cache, in one decision. |
-| `epd` | `profiles.encode`, `profiles.prefill` and `profiles.decode` | A pair, then an encoder for each media item. |
+| `pd-pair` | `profile.prefill` and `profile.decode` | A prefill worker and a decode worker that can accept its KV cache, in one decision. |
+| `epd` | `profile.encode`, `profile.prefill` and `profile.decode` | A pair, then an encoder for each media item. |
 
 Each role is one *side* of the plan, with a profile of its own.
-A plan with several sides serves each of them, and a binding whose `match.phase` lists phases must list every side.
-A request is refused when the first binding that matches it names no side for it.
+A single request passes over a binding of `pd-pair` or `epd`, so a spec writes those bindings first.
+Behind one that asks a fact of the request, it writes one for the same models that asks none, ahead of the `single` binding.
+A pair's request passes over no binding: it is declined where a `single` binding matches it first.
+
 A single request needs `single`, a pair needs `pd-pair` or `epd`, and a request with media items needs `epd`.
 Which of the three a request is depends on how the gateway serves its model: by single workers, by pairs, or by pairs with encoders.
 
@@ -42,7 +44,7 @@ profiles:
 bindings:
   - match: { model: "*" }
     plan: pd-pair
-    profiles: { prefill: prefill, decode: decode }
+    profile: { prefill: prefill, decode: decode }
 ```
 
 | Filter | Side | What it reads |
@@ -153,7 +155,7 @@ profiles:
 bindings:
   - match: { model: "*" }
     plan: epd
-    profiles: { encode: encode, prefill: prefill, decode: decode }
+    profile: { encode: encode, prefill: prefill, decode: decode }
 ```
 
 Grand Central first picks a pair whose prefill can accept the encoders' output.

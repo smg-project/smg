@@ -11,9 +11,9 @@
 //! a spec file no worker's label makes a spec, and an edit is judged over
 //! the table the start was handed, a host's own judge on it.
 //!
-//! The watch looks at the file once a second, and reads a file that moved
-//! once it stood still for one look: a case waits about two seconds for an
-//! edit, on the real clock.
+//! The file system's change notices wake the watch's look, and the watch
+//! reads a file that moved once it stood still for one look, a second: a
+//! case waits about two seconds for an edit, on the real clock.
 
 use std::path::{Path, PathBuf};
 
@@ -60,8 +60,8 @@ const READS_THE_TENANT_HEADER: &str = "apiVersion: smg.policy/v1\nview:\n  heade
 /// A spec that keeps a sample of its decisions.
 const KEEPS_A_SAMPLE: &str = "apiVersion: smg.policy/v1\nexplain:\n  sample: 1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\n";
 
-/// A spec whose one binding issues a session id.
-const ISSUES_A_SESSION_ID: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: {sticky_header: x-talk, issue_session_id: true}\n";
+/// A spec whose one binding names a rule that issues a session id.
+const ISSUES_A_SESSION_ID: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nsessions:\n  sticky: {sticky_header: x-talk, issue_session_id: true}\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: sticky\n";
 
 /// A spec file of a case, in a directory of its own.
 struct SpecFile {
@@ -232,7 +232,10 @@ async fn a_bad_edit_is_counted_rejected_and_the_spec_in_force_decides_on() {
 fn spec_saying(pick: &str, pairing: &str, enabled: bool) -> String {
     let block = format!("    overload: {{ enabled: {enabled} }}\n");
     format!(
-        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: {pick}\nplans:\n  pd-pair: {{ pairing: {pairing} }}\nbindings:\n  - match: {{ model: \"*\", phase: [prefill, decode] }}\n    plan: pd-pair\n    profiles: {{ prefill: default, decode: default }}\n{block}  - match: {{ model: \"*\" }}\n    profile: default\n{block}"
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: {pick}\
+         \nplans:\n  pd-pair: {{ pairing: {pairing} }}\nbindings:\n  - match: {{ model: \"*\" }}\
+         \n    plan: pd-pair\n    profile: {{ prefill: default, decode: default }}\n\
+         {block}  - match: {{ model: \"*\" }}\n    profile: default\n{block}"
     )
 }
 
