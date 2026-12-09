@@ -1,5 +1,4 @@
 use super::*;
-use crate::cell;
 
 /// An answer with a status, the worker that served it and how long it took.
 fn answer(status: u16, worker: Option<&str>, took_ms: u64) -> Answer {
@@ -32,26 +31,27 @@ fn seen() -> Seen {
     }
 }
 
-/// The findings of `seen()` against the expected answers of a cell file's
-/// `expect` block.
+/// The findings of `seen()` against the entries of a cell file's `expect`
+/// block.
 fn findings(expect: &str) -> Vec<String> {
     findings_of(&seen(), expect)
 }
 
-/// The findings of what a run saw against the expected answers of a cell
-/// file's `expect` block.
+/// The findings of `seen()` against one entry of `burst`: the statuses its
+/// answers carry, which every entry states, and one more rule.
+fn beside_status(rule: &str) -> Vec<String> {
+    findings(&format!(
+        "  - answers: {{ of: burst, status: {{ 200: 18, 429: 2 }}, {rule} }}"
+    ))
+}
+
+/// The findings of what a run saw against the entries of a cell file's
+/// `expect` block.
 fn findings_of(seen: &Seen, expect: &str) -> Vec<String> {
-    let text = format!(
-        "
-shows: A cell.
-workers: [{{ name: idle }}, {{ name: busy }}]
-script: [{{ send: {{ as: burst, count: 20 }} }}, {{ send: {{ as: other }} }}]
-expect:
-{expect}"
-    );
-    let cell = cell::parse(&text).unwrap_or_else(|error| panic!("{error:#}"));
+    let expected: Vec<Expectation> =
+        serde_yaml::from_str(expect).unwrap_or_else(|error| panic!("{error:#}"));
     let fill = |text: &str| text.replace("${idle}", "http://w1");
-    check(&cell.expect, seen, &fill)
+    check(&expected, seen, &fill)
 }
 
 /// What a run saw of one send, `burst`, and nothing else.
@@ -104,7 +104,7 @@ fn a_status_that_some_answers_do_not_carry_names_how_many_and_the_first() {
 
 #[test]
 fn a_code_and_a_header_are_held_against_every_answer() {
-    let code = findings("  - answers: { of: burst, code: rate_limited }");
+    let code = beside_status("code: rate_limited");
     assert_eq!(code.len(), 1);
     assert!(
         code[0].starts_with(
@@ -117,9 +117,7 @@ fn a_code_and_a_header_are_held_against_every_answer() {
         ("\"7\"", "it is `7`"),
         ("{ min: 1, max: 15 }", "it is at least 1, it is at most 15"),
     ] {
-        let header = findings(&format!(
-            "  - answers: {{ of: burst, headers: {{ Retry-After: {rule} }} }}"
-        ));
+        let header = beside_status(&format!("headers: {{ Retry-After: {rule} }}"));
         assert_eq!(header.len(), 1, "{rule}");
         assert!(
             header[0].starts_with(&format!(
@@ -130,13 +128,12 @@ fn a_code_and_a_header_are_held_against_every_answer() {
         );
     }
     // Absent on the two answers that carry it; a range the value is outside of.
-    let absent =
-        findings("  - answers: { of: burst, headers: { retry-after: { present: false } } }");
+    let absent = beside_status("headers: { retry-after: { present: false } }");
     assert!(
         absent[0].starts_with("`burst`: 2 of 20 answers"),
         "{absent:?}"
     );
-    let outside = findings("  - answers: { of: burst, headers: { retry-after: { max: 5 } } }");
+    let outside = beside_status("headers: { retry-after: { max: 5 } }");
     assert!(
         outside[0].starts_with("`burst`: 20 of 20 answers"),
         "{outside:?}"
@@ -170,18 +167,18 @@ fn a_header_rule_holds_of_a_value_or_of_none() {
 #[test]
 fn a_workers_share_of_the_answers_is_named_with_every_workers_share() {
     assert_eq!(
-        findings("  - answers: { of: burst, worker: { idle: 20 } }"),
+        beside_status("worker: { idle: 20 }"),
         [
             "`burst`: `idle` served 18 of the 20 answers, where the cell expects 20 \
           (by worker: busy 2, idle 18)"
         ]
     );
     assert_eq!(
-        findings("  - answers: { of: burst, one_worker: true }"),
+        beside_status("one_worker: true"),
         ["`burst`: one worker was to serve every answer (by worker: busy 2, idle 18)"]
     );
     assert_eq!(
-        findings("  - answers: { of: burst, took_ms: { min: 5 } }"),
+        beside_status("took_ms: { min: 5 }"),
         ["`burst`: 2 of 20 answers did not take 5 or more ms; the first is answer 19: status 429 \
           ({\"error\":{\"code\":\"rate_limited\",\"message\":\"slow down\"}})"]
     );
@@ -192,12 +189,43 @@ fn answers_that_name_no_worker_are_served_by_no_one_worker() {
     // Three refusals that carry no routed-worker header.
     let unnamed = seen_of((0..3).map(|_| answer(503, None, 2)).collect());
     assert_eq!(
-        findings_of(&unnamed, "  - answers: { of: burst, one_worker: true }"),
+        findings_of(
+            &unnamed,
+            "  - answers: { of: burst, status: 503, one_worker: true }"
+        ),
         ["`burst`: one worker was to serve every answer (by worker: no worker named 3)"]
     );
     let named = seen_of((0..3).map(|_| answer(200, Some("idle"), 2)).collect());
     assert_eq!(
-        findings_of(&named, "  - answers: { of: burst, one_worker: true }"),
+        findings_of(
+            &named,
+            "  - answers: { of: burst, status: 200, one_worker: true }"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn an_answer_that_names_no_worker_counts_for_none_and_its_status_is_read_beside() {
+    // Three refusals of the gateway itself: `busy` served none of them, as
+    // the cell says, and the status that every entry states fails the cell.
+    let refused = seen_of((0..3).map(|_| answer(503, None, 2)).collect());
+    assert_eq!(
+        findings_of(
+            &refused,
+            "  - answers: { of: burst, status: 200, worker: { busy: 0 } }"
+        ),
+        ["`burst`: 3 of 3 answers do not carry status 200; the first is answer 1: status 503 ()"]
+    );
+    // A send of which the gateway refuses a part: a worker's share is a
+    // count of the answers that name it.
+    let mut partly = vec![answer(200, Some("idle"), 2), answer(200, Some("idle"), 2)];
+    partly.push(answer(429, None, 1));
+    assert_eq!(
+        findings_of(
+            &seen_of(partly),
+            "  - answers: { of: burst, status: { 200: 2, 429: 1 }, worker: { idle: 2, busy: 0 } }"
+        ),
         Vec::<String>::new()
     );
 }
@@ -213,16 +241,16 @@ fn a_request_with_no_answer_fails_whatever_the_cell_expects_and_is_named_once() 
         "`burst`: 1 of 2 answers did not come; the first is answer 2: no answer (connection refused)";
     for expect in [
         // A header that is absent of an answer that never came is no pass.
-        "  - answers: { of: burst, headers: { retry-after: { present: false } } }",
+        "  - answers: { of: burst, status: 200, headers: { retry-after: { present: false } } }",
         "  - answers: { of: burst, status: 200 }",
         "  - answers: { of: burst, status: { 200: { min: 1 } } }",
-        "  - answers: { of: burst, took_ms: { min: 1 } }",
+        "  - answers: { of: burst, status: 200, took_ms: { min: 1 } }",
     ] {
         assert_eq!(findings_of(&seen, expect), [did_not_come], "{expect}");
     }
 
-    // A send that no entry reads: its lost request fails the cell all the
-    // same, as a send to a worker itself that never left.
+    // A send that no entry reads, which no cell file holds: its lost
+    // request is a finding all the same.
     let mut seen = seen_of(vec![answer(200, Some("idle"), 2)]);
     let lost = Answer {
         body: "connection refused".to_string(),
@@ -265,17 +293,8 @@ fn a_send_that_did_not_run_and_a_worker_with_no_count_are_findings() {
     );
     let mut seen = seen();
     seen.received.remove("busy");
-    let cell = cell::parse(
-        "
-shows: A cell.
-workers: [{ name: busy }]
-script: [{ send: { as: burst } }]
-expect: [{ received: { busy: 0 } }]
-",
-    )
-    .unwrap();
     assert_eq!(
-        check(&cell.expect, &seen, &|text: &str| text.to_string()),
+        findings_of(&seen, "  - received: { busy: 0 }"),
         ["`busy` gave no count of its requests"]
     );
 }

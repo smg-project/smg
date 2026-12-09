@@ -121,21 +121,23 @@ Each step is a map of one key: `send`, `wait` or `until`.
 | Word | What it is | Unwritten |
 |---|---|---|
 | `as` | The name the expected answers call these requests by. | Required |
-| `to` | A worker's name: the requests go to that worker itself, past the gateway. Open ones are waited for until the worker has counted them. | The gateway |
+| `to` | A worker's name: the requests go to that worker itself, past the gateway. | The gateway |
 | `count` | How many requests. | `1` |
 | `at_once` | `true`: the requests leave together. | Each leaves when the one before it was answered. |
-| `open` | `true`: the requests stay open, the script goes on at once, and no answer is read. | The script waits for every answer. |
+| `open` | `true`: the requests stay open, and no answer is read. The script goes on when the workers have counted them. | The script waits for every answer. |
 | `path` | The route. It begins with `/`. | `/v1/chat/completions` |
 | `headers` | Headers of each request. | None |
 | `prompt_tokens` | The prompt's size in tokens, for the chat the harness writes. | A prompt of one word |
 | `body` | The body of each request. | A short chat for the model `mock-model` |
 
 A send states `body` or `prompt_tokens`, not both.
-A send `to` a worker stands ahead of every open send to the gateway.
-A worker counts its requests in one count, which cannot tell a request of the script from a request of the gateway that is still on its way.
-An open request that ends by itself with no answer at all, or with its answer cut, fails the cell.
-The requests of an open send to the gateway are on their way when the script goes on.
-A cell that reads `received` or a metric has an `until` behind its last such send, and waits there for what it reads: with none, the cell is refused.
+
+The step of an open send ends when the workers have counted its requests: the worker it names, or, for a send to the gateway, the workers together.
+So no request of the script is on its way when a later step, or the script's end, reads a worker's count or the metrics page.
+A worker counts a generation request when it arrives, and no other request: an open send on another route fails its step.
+So does one whose requests the gateway holds back, since such a request reaches no worker: the step fails after ten seconds.
+An open request that ends by itself with no answer at all, with a status that is no success, or with its answer cut, fails the cell.
+A cell reads the refusals it expects with a send that is not open.
 
 **`wait`** pauses the script: `wait: { ms: 200 }`.
 
@@ -159,19 +161,22 @@ Each entry is a map of one key: `answers`, `received` or `metric`.
 | Word | What must hold |
 |---|---|
 | `of` | The send, by its `as` name. Required. |
-| `status` | One status for every answer, or a map of a status to a count: `{ 200: 5, 429: 3 }`. A status the map leaves out is carried by no answer. |
+| `status` | One status for every answer, or a map of a status to a count: `{ 200: 5, 429: 3 }`. A status the map leaves out is carried by no answer. Required. |
 | `code` | The code in the body of every answer: `error.code`. |
 | `headers` | A header of every answer: its value in quotes, or a map of `present`, `min` and `max`. |
 | `worker` | How many of the answers each worker served, by the worker's name. |
 | `one_worker` | `true`: one worker served every answer. |
 | `took_ms` | How long each answer took, in milliseconds. |
 
+Every send whose answers are read has an entry, and every entry states `status`.
+So no other rule passes answers whose status the cell did not name.
 The worker of an answer is the one the gateway names in the answer's `x-smg-routed-worker-id` header.
-A request that got no answer at all fails the cell, whether or not an entry holds its send.
+An answer that names none, as a refusal the gateway gives itself, counts for no worker.
+A request that got no answer at all fails the cell.
 
 **`received`** holds each worker's own count of the requests the gateway sent it: `received: { idle: 20, busy: 0 }`.
 The requests that the script sent to a worker itself are left out of the count, as far as the worker counted them.
-A worker counts generation requests alone, so an open send `to` a worker on another route fails its step.
+A worker counts generation requests alone.
 
 **`metric`** holds one series of the gateway's metrics page, read when the script has ended.
 

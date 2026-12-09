@@ -34,10 +34,6 @@ pub const CELL_FILE: &str = "cell.yaml";
 pub const SPEC_FILE: &str = "spec.yaml";
 /// The placeholder that stands for a request's number in its send, from 0.
 pub const REQUEST_NUMBER: &str = "n";
-/// Why no worker's count and no metric is read behind an open send to the
-/// gateway that no `until` follows.
-const UNWAITED: &str = "the script ends behind an open send to the gateway with no `until` \
-                        behind it: this would be read before the send's requests have arrived";
 
 /// One cell, as its file states it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -136,8 +132,9 @@ pub struct SendStep {
     /// one before it was answered.
     #[serde(default)]
     pub at_once: bool,
-    /// Whether the requests stay open: the script goes on at once, and no
-    /// answer of them is read. They end with the cell.
+    /// Whether the requests stay open: no answer of them is read, and the
+    /// script goes on when the workers have counted them. They end with the
+    /// cell.
     #[serde(default)]
     pub open: bool,
     /// The route. Unwritten, the chat route.
@@ -239,8 +236,9 @@ pub struct Answers {
     /// The send whose answers these are, by its `as` name.
     pub of: String,
     /// The status: one number for every answer, or a map of a status to how
-    /// many answers carry it.
-    pub status: Option<Statuses>,
+    /// many answers carry it. Every entry states it, so that no other rule
+    /// passes answers whose status the cell did not name.
+    pub status: Statuses,
     /// The code in the body of every answer.
     pub code: Option<String>,
     /// Headers of every answer, by name.
@@ -254,18 +252,6 @@ pub struct Answers {
     pub one_worker: bool,
     /// How long each answer took, in milliseconds.
     pub took_ms: Option<Bound>,
-}
-
-impl Answers {
-    /// Whether the entry states no expectation at all.
-    fn says_nothing(&self) -> bool {
-        self.status.is_none()
-            && self.code.is_none()
-            && self.headers.is_empty()
-            && self.worker.is_empty()
-            && !self.one_worker
-            && self.took_ms.is_none()
-    }
 }
 
 /// What a series of the gateway's metrics page must read when the script
@@ -541,14 +527,6 @@ impl Cell {
         // The sends whose answers are read, and the ones that stay open.
         let mut read = BTreeSet::new();
         let mut open = BTreeSet::new();
-        // Whether a request of the gateway may still be on its way to a
-        // worker: one of an open send to the gateway.
-        let mut gateway_open = false;
-        // Whether such a send stands with no `until` behind it. Its
-        // requests are on their way when the script goes on, and no step
-        // waits for them: what the script's end reads of the workers and
-        // of the metrics would race them.
-        let mut unwaited = false;
         for (index, step) in self.script.iter().enumerate() {
             let at = || format!("step {} of the script", index + 1);
             match step {
@@ -560,31 +538,20 @@ impl Cell {
                         "{}: two sends are named `{name}`",
                         at()
                     );
-                    // A worker counts its requests in one count. While a
-                    // request of the gateway may arrive, that count cannot
-                    // tell it from one the script sends to the worker
-                    // itself.
-                    ensure!(
-                        send.to.is_none() || !gateway_open,
-                        "{}: a send to a worker itself stands behind an open send to the gateway",
-                        at()
-                    );
-                    gateway_open |= send.open && send.to.is_none();
-                    unwaited |= send.open && send.to.is_none();
                     if send.open {
                         open.insert(name);
                     } else {
                         read.insert(name);
                     }
                 }
-                Step::Until(until) => {
-                    until.gateway_reads.check(&known).with_context(at)?;
-                    unwaited = false;
-                }
+                Step::Until(until) => until.gateway_reads.check(&known).with_context(at)?,
                 Step::Wait(_) => {}
             }
         }
         ensure!(!self.expect.is_empty(), "`expect` expects nothing");
+        // The read sends that no entry reads. An open request is read by
+        // the script itself: it stands open, or the cell fails.
+        let mut unread = read.clone();
         for (index, expectation) in self.expect.iter().enumerate() {
             let at = || format!("entry {} of the expected answers", index + 1);
             match expectation {
@@ -596,6 +563,7 @@ impl Cell {
                         at()
                     );
                     ensure!(read.contains(of), "{}: no send is named `{of}`", at());
+                    unread.remove(of);
                     for (worker, count) in &answers.worker {
                         known(worker).with_context(at)?;
                         ensure!(
@@ -628,12 +596,8 @@ impl Cell {
                             at()
                         );
                     }
-                    if answers.says_nothing() {
-                        bail!("{}: it expects nothing of the answers", at());
-                    }
                 }
                 Expectation::Received(counts) => {
-                    ensure!(!unwaited, "{}: {UNWAITED}", at());
                     ensure!(!counts.is_empty(), "{}: it names no worker", at());
                     for (worker, count) in counts {
                         known(worker).with_context(at)?;
@@ -645,7 +609,6 @@ impl Cell {
                     }
                 }
                 Expectation::Metric(metric) => {
-                    ensure!(!unwaited, "{}: {UNWAITED}", at());
                     ensure!(
                         metric.is.is_some() || metric.min.is_some() || metric.max.is_some(),
                         "{}: the metric `{}` has none of `is`, `min` and `max`",
@@ -666,6 +629,10 @@ impl Cell {
                     }
                 }
             }
+        }
+        // A send that no entry reads would pass whatever its answers are.
+        if let Some(name) = unread.first() {
+            bail!("no entry of the expected answers reads the send `{name}`");
         }
         Ok(())
     }

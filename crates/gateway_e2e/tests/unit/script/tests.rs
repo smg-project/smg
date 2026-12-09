@@ -209,10 +209,14 @@ async fn an_open_request_that_ended_by_itself_short_of_a_whole_answer_fails_the_
     let whole = serving(|_| json!({}));
     end_of(vec![client.post(&whole)]).await.unwrap();
 
-    // One that got no answer at all, and one whose answer ends short of the
-    // length its head states.
+    // One that got no answer at all, one that was refused, and one whose
+    // answer ends short of the length its head states.
     for (answer, said) in [
         ("", "`backlog`: open request 2 ended with no answer: "),
+        (
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n",
+            "`backlog`: open request 2 ended with status 503 Service Unavailable",
+        ),
         (
             "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npart",
             "`backlog`: open request 2 ended with its answer cut: ",
@@ -249,7 +253,7 @@ async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
     let mut bed = bed();
     with_admin(&mut bed, "busy", &admin, "http:7002");
     let client = http::client().unwrap();
-    until_counted(&mut bed, &client, "busy", 3, 3)
+    until_counted(&mut bed, &client, &mut JoinSet::new(), Some("busy"), 3, 3)
         .await
         .unwrap();
     // Three reads were below the three requests asked and the fourth held
@@ -258,11 +262,51 @@ async fn a_send_to_a_worker_itself_waits_until_that_worker_has_counted_it() {
     assert_eq!(bed.received(&client, busy).await.unwrap(), 4);
 }
 
+#[tokio::test]
+async fn an_open_send_to_the_gateway_waits_until_the_workers_together_have_counted_it() {
+    // Each worker's own count rises by one with each read of it, from 0.
+    let counting = |listener: &'static str| {
+        serving(move |read| json!({ "workers": [{ "worker": listener, "requests": read }] }))
+    };
+    let mut bed = bed();
+    with_admin(&mut bed, "idle", &counting("http:7001"), "http:7001");
+    with_admin(&mut bed, "busy", &counting("http:7002"), "http:7002");
+    let client = http::client().unwrap();
+    // The two together count none, then two, then the four asked.
+    until_counted(&mut bed, &client, &mut JoinSet::new(), None, 4, 4)
+        .await
+        .unwrap();
+    assert_eq!(counted(&bed, &client, None).await.unwrap(), 6);
+    assert_eq!(counted(&bed, &client, Some("idle")).await.unwrap(), 4);
+}
+
+#[tokio::test]
+async fn an_open_request_that_was_refused_fails_its_step_at_once_and_by_its_name() {
+    // A worker whose count stays at none, and a server that refuses every
+    // request: the request reaches no worker, and the wait for the count
+    // ends with the refusal, not with its time.
+    let admin = serving(|_| json!({ "workers": [{ "worker": "http:7002", "requests": 0 }] }));
+    let mut bed = bed();
+    with_admin(&mut bed, "busy", &admin, "http:7002");
+    let client = http::client().unwrap();
+    let refusing = hanging_up("HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n");
+    let mut open = JoinSet::new();
+    open.spawn(held_open("backlog".to_string(), 1, client.post(&refusing)));
+    let refused = until_counted(&mut bed, &client, &mut open, Some("busy"), 1, 1)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        format!("{refused:#}"),
+        "`backlog`: open request 2 ended with status 429 Too Many Requests"
+    );
+}
+
 #[test]
-fn a_read_send_to_a_worker_itself_takes_the_rise_of_that_workers_count() {
+fn a_send_to_a_worker_itself_takes_the_rise_of_that_workers_count() {
+    // An open send's requests are all counted when its step ends.
     assert_eq!(own_rise("busy", 5, 8, 3).unwrap(), 3);
-    // A request the worker refused ahead of its generation route is none
-    // it counted.
+    // A request of a read send that the worker refused ahead of its
+    // generation route is none it counted.
     assert_eq!(own_rise("busy", 5, 7, 3).unwrap(), 2);
     assert_eq!(own_rise("busy", 5, 5, 3).unwrap(), 0);
     // A rise above what the step sent, and a count that fell: a request of

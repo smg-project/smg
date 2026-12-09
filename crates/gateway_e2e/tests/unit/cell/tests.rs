@@ -97,7 +97,7 @@ fn a_cell_file_reads_into_its_words() {
     };
     assert_eq!(
         answers.status,
-        Some(Statuses::Counted(BTreeMap::from([
+        Statuses::Counted(BTreeMap::from([
             (200, Bound::exactly(18)),
             (
                 429,
@@ -106,7 +106,7 @@ fn a_cell_file_reads_into_its_words() {
                     max: Some(2)
                 }
             ),
-        ])))
+        ]))
     );
     assert_eq!(answers.code.as_deref(), Some("rate_limited"));
     assert_eq!(
@@ -158,7 +158,7 @@ expect: [{ answers: { of: one, status: 200 } }]
     let Expectation::Answers(answers) = &cell.expect[0] else {
         panic!("the expectation is of answers");
     };
-    assert_eq!(answers.status, Some(Statuses::Every(200)));
+    assert_eq!(answers.status, Statuses::Every(200));
 }
 
 #[test]
@@ -389,52 +389,47 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
         "{by_value}"
     );
     assert!(!by_value.contains("kept close"), "{by_value}");
-    let nothing_expected = "
+    // An entry that states no status would pass whatever the answers carry,
+    // and so would a read send that no entry reads.
+    let no_status = "
 shows: A cell.
 workers: [{ name: only }]
-script: [{ send: { as: one } }]
-expect: [{ answers: { of: one } }]
+script: [{ send: { as: one } }, { send: { as: two } }]
+expect: [{ answers: { of: one, one_worker: true } }, { answers: { of: two, status: 200 } }]
 ";
-    assert!(refusal(nothing_expected).contains("it expects nothing of the answers"));
-    let no_expectation = nothing_expected.replace("[{ answers: { of: one } }]", "[]");
+    let refused = refusal(no_status);
+    assert!(refused.contains("missing field `status`"), "{refused}");
+    let unread = no_status.replace("{ answers: { of: one, one_worker: true } }, ", "");
+    let refused = refusal(&unread);
+    assert!(
+        refused.contains("no entry of the expected answers reads the send `one`"),
+        "{refused}"
+    );
+    let no_expectation = unread.replace("[{ answers: { of: two, status: 200 } }]", "[]");
     assert!(refusal(&no_expectation).contains("`expect` expects nothing"));
+}
 
-    // A worker's one count cannot tell a request the script sends it from a
-    // request of the gateway that is still on its way.
-    let behind_an_open_send = "
+#[test]
+fn a_send_to_a_worker_and_a_count_stand_behind_an_open_send_to_the_gateway() {
+    // An open send's step ends when its requests have arrived, so nothing
+    // of the gateway is on its way behind it: a worker's count tells the
+    // script's own requests, and what the script's end reads has settled.
+    // So the cell file asks for no step between them.
+    let cell = parse(
+        "
 shows: A cell.
 workers: [{ name: only }]
 script:
-  - send: { as: held, open: true }
-  - send: { as: direct, to: only }
-expect: [{ received: { only: 1 } }]
-";
-    assert!(refusal(behind_an_open_send).contains(
-        "step 2 of the script: a send to a worker itself stands behind an open send to the gateway"
-    ));
-
-    // The requests of an open send to the gateway are on their way when
-    // the script goes on. With no `until` behind the send, a worker's count
-    // and a metric would be read before they have arrived.
-    let unwaited = "
-shows: A cell.
-workers: [{ name: only }]
-script:
-  - send: { as: first }
   - send: { as: held, count: 2, open: true }
-  - wait: { ms: 5 }
-expect: [{ received: { only: 3 } }]
-";
-    let said = "the script ends behind an open send to the gateway with no `until` behind it";
-    assert!(refusal(unwaited).contains(&format!("entry 1 of the expected answers: {said}")));
-    let metric = "[{ metric: { name: smg_worker_requests_total, min: 3 } }]";
-    assert!(refusal(&unwaited.replace("[{ received: { only: 3 } }]", metric)).contains(said));
-    // An `until` behind the send waits for them, and the answers of an
-    // earlier send are read whatever is on its way.
-    let until = "until: { gateway_reads: { worker: only, running: 2 } }";
-    parse(&unwaited.replace("wait: { ms: 5 }", until)).unwrap();
-    let answers = "[{ answers: { of: first, status: 200 } }]";
-    parse(&unwaited.replace("[{ received: { only: 3 } }]", answers)).unwrap();
+  - send: { as: direct, to: only }
+expect:
+  - answers: { of: direct, status: 200 }
+  - received: { only: 2 }
+  - metric: { name: smg_worker_requests_total, min: 2 }
+",
+    )
+    .unwrap();
+    assert_eq!((cell.script.len(), cell.expect.len()), (2, 3));
 }
 
 #[test]
@@ -456,7 +451,7 @@ expect:
     let Expectation::Answers(answers) = &cell.expect[0] else {
         panic!("the entry is one of answers");
     };
-    let Some(Statuses::Counted(statuses)) = &answers.status else {
+    let Statuses::Counted(statuses) = &answers.status else {
         panic!("the statuses are counted");
     };
     assert!(statuses[&200].holds(0) && statuses[&429].holds(8));
