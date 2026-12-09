@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    pin::pin,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
@@ -20,10 +21,10 @@ use smg_worker::{
     },
     registry::WorkerId,
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use wfaas::{
     StateStore, WorkflowData, WorkflowDefinition, WorkflowEngine, WorkflowError, WorkflowId,
-    WorkflowStatus,
+    WorkflowInstanceId, WorkflowStatus,
 };
 
 use crate::{
@@ -490,16 +491,18 @@ fn update_wait() -> Duration {
     run_bound(&create_worker_update_workflow())
 }
 
-/// How long a WASM module registration job waits for its run. A job that
-/// gave up earlier would report a failure while its run went on to
-/// register the module.
+/// The slice of a WASM module registration job's wait for its run: the job
+/// logs a run still going at the end of each and waits on to its end
+/// (`run_workflow_to_its_end`). The component check compiles in one call
+/// its step timeout cannot cut short, so a run can last past this bound.
 fn wasm_registration_wait() -> Duration {
     run_bound(&create_wasm_module_registration_workflow())
 }
 
-/// How long an MCP server registration job waits for its run. A job that
-/// gave up earlier would report a failure while its run went on to
-/// register the server.
+/// The slice of an MCP server registration job's wait for its run: the job
+/// logs a run still going at the end of each and waits on to its end
+/// (`run_workflow_to_its_end`). The backoff between the connection's
+/// attempts is not in this bound.
 fn mcp_registration_wait() -> Duration {
     run_bound(&create_mcp_registration_workflow())
 }
@@ -519,9 +522,26 @@ fn run_bound<D: WorkflowData>(workflow: &WorkflowDefinition<D>) -> Duration {
         .sum()
 }
 
-/// Start the `workflow` definition on `engine` with `data`, log the
-/// instance under `label`, and wait for it to end within `timeout`.
-/// `what` names the workflow in the start failure and in the log line.
+/// Start the `workflow` definition on `engine` with `data` and log the
+/// instance under `label`. `what` names the workflow in the start failure
+/// and in the log line.
+async fn start_run<D: WorkflowData, S: StateStore<D> + 'static>(
+    engine: &WorkflowEngine<D, S>,
+    workflow: &'static str,
+    what: &str,
+    label: &str,
+    data: D,
+) -> Result<WorkflowInstanceId, String> {
+    let instance_id = engine
+        .start_workflow(WorkflowId::new(workflow), data)
+        .await
+        .map_err(|e| format!("Failed to start {what} workflow: {e:?}"))?;
+    debug!("Started {what} workflow for {label} (instance: {instance_id})");
+    Ok(instance_id)
+}
+
+/// Start the `workflow` definition on `engine` with `data` (`start_run`)
+/// and wait for it to end within `timeout`.
 async fn run_workflow<D: WorkflowData, S: StateStore<D> + 'static>(
     engine: &WorkflowEngine<D, S>,
     workflow: &'static str,
@@ -530,14 +550,42 @@ async fn run_workflow<D: WorkflowData, S: StateStore<D> + 'static>(
     data: D,
     timeout: Duration,
 ) -> Result<String, String> {
-    let instance_id = engine
-        .start_workflow(WorkflowId::new(workflow), data)
-        .await
-        .map_err(|e| format!("Failed to start {what} workflow: {e:?}"))?;
-    debug!("Started {what} workflow for {label} (instance: {instance_id})");
+    let instance_id = start_run(engine, workflow, what, label, data).await?;
     engine
         .wait_for_completion(instance_id, label, timeout)
         .await
+}
+
+/// Start the `workflow` definition on `engine` with `data` (`start_run`)
+/// and wait for it to end, however long that takes: the end the job
+/// reports is the end of its run. A run still going after each `slice` is
+/// logged and waited for again.
+async fn run_workflow_to_its_end<D: WorkflowData, S: StateStore<D> + 'static>(
+    engine: &WorkflowEngine<D, S>,
+    workflow: &'static str,
+    what: &str,
+    label: &str,
+    data: D,
+    slice: Duration,
+) -> Result<String, String> {
+    let instance_id = start_run(engine, workflow, what, label, data).await?;
+    // The engine's own bound stays out of reach: its timeout takes the state
+    // of a run that has just ended out of the store, and the next slice
+    // would then read no end.
+    let mut end = pin!(engine.wait_for_terminal_state(instance_id, label, Duration::MAX));
+    let mut waited = Duration::ZERO;
+    loop {
+        match tokio::time::timeout(slice, &mut end).await {
+            Ok(state) => return wfaas::completion_outcome(&state?, label),
+            Err(_) => {
+                waited += slice;
+                warn!(
+                    "{what} workflow for {label} still running after {}s (instance: {instance_id})",
+                    waited.as_secs()
+                );
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -836,7 +884,7 @@ impl JobHost for AppContext {
                 let workflow_data =
                     create_wasm_registration_workflow_data(*config.clone(), Arc::clone(context));
 
-                run_workflow(
+                run_workflow_to_its_end(
                     &engines.wasm_registration,
                     "wasm_module_registration",
                     "WASM module registration",
@@ -1008,7 +1056,7 @@ impl JobHost for AppContext {
                 let workflow_data =
                     create_mcp_workflow_data((**config).clone(), Arc::clone(context));
 
-                run_workflow(
+                run_workflow_to_its_end(
                     &engines.mcp,
                     "mcp_registration",
                     "MCP registration",
