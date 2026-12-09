@@ -713,6 +713,24 @@ fn the_frames_count_of_gateways_is_pinned() {
     assert!(!member, "the count stands on the envelope");
 }
 
+/// The word by which a gateway says that it reads its counts, by name and
+/// number: a field of its `Hello`, a plain `bool`. A build before the word
+/// writes none, which reads as a gateway that says no such word: its
+/// session is sent no frame for a count alone.
+#[test]
+fn the_hellos_word_of_reading_counts_is_pinned() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    let hello = message(controller, "Hello").expect("the hello is a message");
+    let found: Vec<(String, i32, Type, bool, bool)> = fields(hello)
+        .into_iter()
+        .filter(|(name, _, _, _, _)| name == "reads_counts")
+        .collect();
+    let pinned = ("reads_counts".to_owned(), 18, Type::Bool, false, false);
+    assert_eq!(found, [pinned], "the word's field moved");
+}
+
 /// A request's hard demands on its frame, by name and number: the field of
 /// the request, the message whole, and the places a request's media by
 /// reference may be processed. The field and the places are named by their

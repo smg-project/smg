@@ -268,6 +268,14 @@ message Hello {
   // worker: a Hello past either is refused RESOURCE_EXHAUSTED and makes no
   // session.
   repeated VetoAssertion vetoes = 17;
+  // The gateway says it where it reads each frame of its session behind
+  // the Welcome, and its own engine parts by the count of gateways
+  // (ControllerFrame.gateways). The leader tells such a session each count
+  // that moves, by a frame that states no member. A gateway that says no
+  // such word is sent no frame for a count alone: every frame that goes to
+  // it anyway states the count. A controller of a build before this word
+  // reads past it, and states no count.
+  bool reads_counts = 18;
   // Never assigned; kept out of use so a later field takes a fresh number.
   reserved 12 to 15;
 }
@@ -529,9 +537,10 @@ message SpecAck {
 // A frame states one member of `frame` at the most. One that states none
 // tells its envelope alone: the leading controller sends such a frame where
 // its count of gateways moved and no other frame is due, to a session whose
-// gateway answers pushes. It is never a session's first frame: the Welcome
-// is. A reader of any build takes it: it reads the frame's term, and
-// nothing of a member that it does not know.
+// Hello says that its gateway reads its counts (Hello.reads_counts). It is
+// never a session's first frame: the Welcome is. A reader of any build
+// takes it: it reads the frame's term, and nothing of a member that it does
+// not know.
 message ControllerFrame {
   uint64 seq = 1;
   uint64 term = 2;
@@ -550,13 +559,11 @@ message ControllerFrame {
   // new Hello (Welcome.grace_period_ms). The leader states it on every
   // frame, the Welcome first, on a session of any version. A count that
   // moved is told within a tenth of the grace period, by a frame that
-  // states no member where no other frame is due. That frame goes to a
-  // session whose gateway answers pushes alone: its Hello stated a
-  // generation (Hello.generation), or it sent a SpecAck, and that answer
-  // is told the count that moved ahead of it. Such a gateway reads its
-  // frames, and its engine parts by the count. A client that reads no
-  // frame behind its Welcome answers no push: no frame of a count fills
-  // its stream's window.
+  // states no member where no other frame is due. That frame goes only to a
+  // session whose Hello says that its gateway reads its counts
+  // (Hello.reads_counts): such a gateway reads its frames, and its engine
+  // parts by the count. A client that reads no frame behind its Welcome
+  // says no such word: no frame of a count fills its stream's window.
   //
   // 0 states no count, and the count stated before stands. A controller
   // states 0 for one grace period behind each take of its lease: its own

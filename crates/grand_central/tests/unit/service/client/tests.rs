@@ -97,6 +97,9 @@ fn the_hello_is_the_first_frame_and_states_the_floor_twice() {
         (hello.protocol_min, hello.protocol_max),
         (PROTOCOL_FLOOR, PROTOCOL_VERSION)
     );
+    // This hello is the reference client's whole: it says no word of
+    // reading counts, and a link adds that word to its own.
+    assert!(!hello.reads_counts, "{hello:?}");
     // The list goes whole, and the count is its length.
     assert_eq!((hello.veto_count, hello.vetoes), (1, standing));
 }

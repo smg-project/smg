@@ -534,6 +534,11 @@ impl Shared {
     /// the gateway's tickets, those of an earlier process under the
     /// gateway's name among them.
     ///
+    /// The hello says that the link reads its counts
+    /// (`Hello.reads_counts`), always: its reader reads every frame of the
+    /// session. So its controller tells the session each count of gateways
+    /// that moves, whether or not it ever pushes a document.
+    ///
     /// Each side and each pin states the key of its worker, where the
     /// link's keys hold it ([`Keys`]): read under the keys' own lock,
     /// behind the state's.
@@ -558,6 +563,7 @@ impl Shared {
             said.lease_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
             said.pin_count = u32::try_from(pins.len()).unwrap_or(u32::MAX);
             said.resume = states_all;
+            said.reads_counts = true;
         }
         let mut pages = Vec::new();
         let (mut page, mut size) = (HelloPage::default(), 0);

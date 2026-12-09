@@ -58,9 +58,9 @@
 //! document's `share: auto` leaves to the gateways that decide alone. The
 //! count is the table's rows: a gateway counts from its `Welcome` until the
 //! sweep lets it go. It moves at a `Welcome` and at a pass of the sweep,
-//! and the sessions are told at a pass alone, one frame a session
-//! ([`Gateways::counts`]). No count is stated by a replica that does not
-//! lead, nor for one grace period behind a take.
+//! and a session whose gateway reads its counts is told at a pass alone,
+//! one frame a pass ([`Gateways::counts`]). No count is stated by a
+//! replica that does not lead, nor for one grace period behind a take.
 
 use std::{
     collections::BTreeSet,
@@ -223,7 +223,8 @@ pub(crate) struct Gateways {
     /// comes or goes and at each pass of the sweep, and read under none.
     stated: AtomicU32,
     /// How many passes of the sweep found the count moved: each standing
-    /// session reads the word ([`Self::counts`]) and states the count anew.
+    /// session reads the word ([`Self::counts`]), and one whose gateway
+    /// reads its counts states the count anew.
     passes: watch::Sender<u64>,
 }
 
@@ -509,11 +510,11 @@ impl Gateways {
     }
 
     /// A receiver of the passes of the sweep that found the count moved
-    /// ([`Self::sweep`]). A standing session waits on it, and states the
-    /// count anew where its last frame stated another ([`Self::stated`]):
-    /// one frame a session a pass, whatever came and went meanwhile. A
-    /// count told where it moved would wake every session at each `Hello`
-    /// of a wave of gateways.
+    /// ([`Self::sweep`]). A standing session waits on it, and one whose
+    /// gateway reads its counts states the count anew where its last frame
+    /// stated another ([`Self::stated`]): one frame a session a pass,
+    /// whatever came and went meanwhile. A count told where it moved would
+    /// wake every session at each `Hello` of a wave of gateways.
     pub(crate) fn counts(&self) -> watch::Receiver<u64> {
         self.passes.subscribe()
     }

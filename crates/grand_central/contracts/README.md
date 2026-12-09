@@ -39,8 +39,8 @@ clock, a lease's issue instant), and each file's comments name them.
   A `ControllerFrame` may state `gateways`, the leading controller's count of
   its gateways, and its reader keeps the count stated before when the field is
   0. Such a frame may state no member: it tells its envelope alone, a count
-  that moved, to a session whose gateway answers pushes (its `Hello` states
-  a generation, or it sent a `SpecAck`).
+  that moved, to a session whose `Hello` says that its gateway reads its
+  counts (`reads_counts`).
   The field has presence: a controller that states its count writes it on
   every frame, a 0 too, and one of an earlier build writes it on none. Under a
   `Welcome` without the field its reader counts itself alone, whatever count

@@ -887,7 +887,7 @@ The `client` feature turns on `follower` and `controller` together.
 - It dials and asks `Leader`, opens a session and sends one decision at a time.
 
 - It reads the session's frames at each report: a pushed spec leaves the stream's window then.
-  It answers no push, so a controller sends it no frame of a count.
+  Its `Hello` says no `reads_counts`, so a controller sends it no count frame.
   A client that reports nothing reads none.
   A gateway that stays holds a `Link`, which reads every frame.
 
@@ -980,9 +980,9 @@ The call takes no principal.
   Where no other frame is due, a frame with no member tells it.
   Such a frame is never a session's first, and a reader of any build takes it: it reads the frame's term and no member.
 
-- That frame goes only to a session whose gateway answers pushes: its `Hello` states a generation, or it sent a `SpecAck`.
-  Its answer is told the count that moved ahead of it.
-  A client that reads no frame answers no push: no count frame fills its stream's window.
+- That frame goes only to a session whose `Hello` says `reads_counts`: its gateway reads its counts.
+  A `Link` says so always, and is told each moved count with or without a pushed spec.
+  A client that reads no frame says no such word: no count frame fills its window.
 
 - A count of 0 states none, and the count stated before stands.
   A standby's `NotLeader` states 0, and so does a leader for one grace period behind its take.

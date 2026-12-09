@@ -103,9 +103,8 @@ use crate::{
 /// controller leaves to it at one part in that many. No count is stated
 /// while the link read none: the count `engine` holds stands, and so it
 /// does while no session stands. A controller tells a count that moved to
-/// a session that answers pushes alone: the call's answer to each push
-/// ([`Link::spec_ack`]) is that answer, and the link's later hellos state
-/// the generation it took.
+/// a session whose hello says that its gateway reads its counts
+/// (`Hello.reads_counts`): every hello of the link says so.
 ///
 /// A controller of a build before the field states no count, and its
 /// welcome shows it: the link reads one host from that welcome on.

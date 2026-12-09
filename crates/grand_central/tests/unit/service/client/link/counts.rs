@@ -294,3 +294,20 @@ async fn the_reader_that_awaits_a_welcome_lets_its_sessions_stream_go() {
     assert_eq!(kept(&link), 0, "the reader stays for a welcome");
     drop(decide);
 }
+
+/// Each hello of a link says that it reads its counts
+/// (`Hello.reads_counts`): the link's reader reads every frame of its
+/// session. So its controller tells it each count that moves, whether or
+/// not a document is ever pushed to it. A link that holds nothing and took
+/// no document says so too.
+#[test]
+fn every_hello_of_a_link_says_that_it_reads_its_counts() {
+    let link = Link::idle();
+    let mut frames = link.shared.hello(GATEWAY, LEADER_TERM, 0).into_iter();
+    let first = frames.next().expect("the hello");
+    let Some(gateway_frame::Frame::Hello(hello)) = first.frame else {
+        panic!("the first frame is the hello: {first:?}");
+    };
+    assert!(hello.reads_counts, "{hello:?}");
+    assert_eq!(hello.generation, 0, "it took no document");
+}

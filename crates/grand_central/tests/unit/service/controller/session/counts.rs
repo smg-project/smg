@@ -40,30 +40,20 @@ async fn let_go(bed: &Bed, gone: usize) {
         .expect("the sweep lets the gateway go");
 }
 
-/// The `Hello` of a gateway whose holder took a pushed document before: it
-/// states that document's generation, as a link's does. Its session is
-/// told each count that moves.
+/// The `Hello` of a gateway that reads its counts, as a link's says
+/// (`Hello.reads_counts`): its session is told each count that moves. It
+/// states no generation, as a link that took no document states none.
 fn reading(name: &str) -> proto::GatewayFrame {
     let mut said = hello(name);
     if let Some(Frame::Hello(hello)) = said.frame.as_mut() {
-        hello.generation = 7;
+        hello.reads_counts = true;
     }
     said
 }
 
-/// A gateway's answer to the push of the generation 1: it took it.
-fn took() -> proto::GatewayFrame {
-    let ack = proto::SpecAck {
-        generation: 1,
-        accepted: true,
-        error: String::new(),
-    };
-    frame(0, Some(Frame::SpecAck(ack)))
-}
-
 /// The session of the gateway `name`, welcomed under term 1: its `Welcome`
 /// is the session's first frame, and states `count` gateways. Its `Hello`
-/// states a generation ([`reading`]).
+/// says that its gateway reads its counts ([`reading`]).
 async fn counted_in(bed: &Bed, name: &'static str, count: u32) -> Opened {
     let mut session = open_as(bed.addr, name).await;
     session.send(reading(name)).await;
@@ -176,9 +166,9 @@ async fn a_frame_with_a_member_states_the_count_and_the_pass_behind_it_tells_not
 
 /// A session of the older protocol version is stated the count as any
 /// session is: by its `Welcome`, and by a frame with no member at the pass
-/// that finds the count moved, where its gateway answers pushes. A build
-/// of that age reads past the count, and reads the term alone of a frame
-/// with no member.
+/// that finds the count moved, where its `Hello` says that its gateway
+/// reads its counts. A build of that age reads past the count, and reads
+/// the term alone of a frame with no member.
 #[tokio::test]
 async fn a_session_of_the_older_version_is_stated_the_count_too() {
     let bed = counting().await;
@@ -230,9 +220,9 @@ async fn a_leader_states_no_count_for_one_grace_period_behind_its_take() {
 }
 
 /// A pass of the sweep that finds the count moved wakes each session, and
-/// the session asks the fence first. Under a later term it ends as at an
-/// election's step, and is told no count: the term's own first period
-/// states none.
+/// one whose gateway reads its counts asks the fence first. Under a later
+/// term it ends as at an election's step, and is told no count: the term's
+/// own first period states none.
 #[tokio::test]
 async fn a_pass_under_a_later_term_ends_the_session_and_tells_it_no_count() {
     let mut bed = counting().await;
@@ -254,14 +244,15 @@ async fn a_pass_under_a_later_term_ends_the_session_and_tells_it_no_count() {
     );
 }
 
-/// A session whose gateway answers no push is told no count that moved:
-/// its `Hello` states no generation and it sends no `SpecAck`, as the
-/// reference client of any build does, which reads no frame behind its
-/// `Welcome`. So no frame of a count fills such a client's window, and its
-/// reports are applied on. A frame with a member states the count to it,
-/// as to any session.
+/// A session whose `Hello` says no word of reading counts is told no count
+/// that moved, whatever else it says. The reference client of any build
+/// says none, and reads no frame behind its `Welcome`. A link of a build
+/// before the word says none either, though it states a generation and
+/// answers each push: neither stands for the word. So no frame of a count
+/// fills such a client's window, and its reports are applied on. A frame
+/// with a member states the count to it, as to any session.
 #[tokio::test]
-async fn a_session_that_answers_no_push_is_told_no_count_and_its_reports_run() {
+async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
     let bed = counting().await;
     let gateway = told(GATEWAY).gateway();
     let store = Arc::clone(&bed.store);
@@ -269,13 +260,19 @@ async fn a_session_that_answers_no_push_is_told_no_count_and_its_reports_run() {
     let issued = lease(gateway, 1, Instant::now());
     store.issue(issued).expect("a lease");
 
+    // The Hello of a build before the word: it states the generation that
+    // its holder took, and no word of reading counts.
     let mut silent = open_as(bed.addr, GATEWAY).await;
-    silent.send(hello(GATEWAY)).await;
+    let mut older = hello(GATEWAY);
+    if let Some(Frame::Hello(hello)) = older.frame.as_mut() {
+        hello.generation = 7;
+    }
+    silent.send(older).await;
     let welcome = silent.frame().await;
     assert_eq!((welcome.seq, welcome.gateways), (1, Some(1)), "{welcome:?}");
 
     // Two gateways come, a pass behind each: the count moved twice, and a
-    // session whose gateway reads is told so.
+    // session whose gateway reads its counts is told so.
     let mut second = counted_in(&bed, "gateway-b", 2).await;
     assert_eq!(pass(&bed), 0);
     let _third = counted_in(&bed, "gateway-c", 3).await;
@@ -287,11 +284,31 @@ async fn a_session_that_answers_no_push_is_told_no_count_and_its_reports_run() {
     // count.
     applied(&bed, &spec(false));
     let push = silent.frame().await;
-    assert!(
-        matches!(push.frame, Some(controller_frame::Frame::Spec(_))),
-        "{push:?}"
-    );
+    let Some(controller_frame::Frame::Spec(pushed)) = &push.frame else {
+        panic!("a push: {push:?}");
+    };
     assert_eq!((push.seq, push.gateways), (2, Some(3)));
+
+    // Its answer to the push stands for no word: a gateway comes behind
+    // it, and the pass tells the reading session alone.
+    let ack = proto::SpecAck {
+        generation: pushed.generation,
+        accepted: true,
+        error: String::new(),
+    };
+    silent.send(frame(0, Some(Frame::SpecAck(ack)))).await;
+    let _fourth = counted_in(&bed, "gateway-d", 4).await;
+    assert_eq!(pass(&bed), 0);
+    let told_push = second.frame().await;
+    assert_eq!((told_push.seq, told_push.gateways), (3, Some(3)));
+    assert_eq!(second.frame().await, count_alone(4, 4));
+    applied(&bed, &spec(true));
+    let next = silent.frame().await;
+    assert!(
+        matches!(next.frame, Some(controller_frame::Frame::Spec(_))),
+        "{next:?}"
+    );
+    assert_eq!((next.seq, next.gateways), (3, Some(4)));
 
     // Its report is applied behind all of that. A second Hello is refused
     // by name: the report ahead of it was read, and ended no session.
@@ -306,28 +323,36 @@ async fn a_session_that_answers_no_push_is_told_no_count_and_its_reports_run() {
     );
 }
 
-/// A session whose `Hello` states no generation is told the counts from
-/// its first `SpecAck` on: first the count that moved ahead of that answer,
-/// in a frame with no member, then each later one at its pass.
+/// A link that starts fresh under a controller that holds no document is
+/// told the first count behind the leader's first grace period. Its
+/// `Hello` states no generation, no document is pushed to it and it sends
+/// no answer: its `Hello` says that it reads its counts, and that word
+/// alone has its session told. The `Welcome` inside the period states no
+/// count, and the link holds none until the pass behind the period.
+#[cfg(feature = "follower")]
 #[tokio::test]
-async fn a_session_is_told_the_counts_from_its_first_answer_to_a_push() {
-    let bed = counting().await;
-    let mut first = open_as(bed.addr, GATEWAY).await;
-    first.send(hello(GATEWAY)).await;
-    let welcome = first.frame().await;
-    assert_eq!((welcome.seq, welcome.gateways), (1, Some(1)), "{welcome:?}");
-    applied(&bed, &spec(false));
-    let push = first.frame().await;
-    assert_eq!((push.seq, push.gateways), (2, Some(1)), "{push:?}");
+async fn a_fresh_link_is_told_the_first_count_under_a_controller_with_no_document() {
+    use tonic::transport::Endpoint;
 
-    // A gateway comes ahead of the answer. Its pass tells the first session
-    // nothing, and the answer is told the count.
-    let _second = counted_in(&bed, "gateway-b", 2).await;
-    assert_eq!(pass(&bed), 0);
-    first.send(took()).await;
-    assert_eq!(first.frame().await, count_alone(3, 2));
+    use crate::service::client::Link;
 
-    let _third = counted_in(&bed, "gateway-c", 3).await;
-    assert_eq!(pass(&bed), 0);
-    assert_eq!(first.frame().await, count_alone(4, 3));
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let endpoint = Endpoint::from_shared(format!("http://{}", bed.addr)).expect("a URI");
+    let link = Box::pin(Link::connect(endpoint, GATEWAY))
+        .await
+        .expect("the link's session opens");
+    assert_eq!(link.welcome().generation, 0, "no document stands");
+    let mut counts = link.gateways();
+    assert_eq!(
+        *counts.borrow_and_update(),
+        0,
+        "the Welcome states no count"
+    );
+
+    // The pass behind the period finds the count moved from none to one.
+    assert_eq!(bed.shared.gateways.sweep(Instant::now() + GRACE_PERIOD), 0);
+    let told = timeout(Duration::from_secs(20), counts.wait_for(|held| *held == 1));
+    let held = told.await.expect("a count within 20 s").map(|held| *held);
+    assert_eq!(held.ok(), Some(1));
 }

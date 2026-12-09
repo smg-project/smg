@@ -314,10 +314,11 @@ impl Interceptor for Principal {
 /// behind the welcome and at each change of it. Left unread, those frames
 /// fill the stream's window: the controller waits there, and reads no
 /// report of the session meanwhile. A count of gateways that moved it
-/// tells in a frame of its own to a session that answers pushes alone
-/// (`ControllerFrame.gateways`), and this client answers none. A client
-/// that reports nothing reads no frame. A [`Link`] reads every frame as it
-/// comes: a host that stays holds one.
+/// tells in a frame of its own (`ControllerFrame.gateways`), and only to a
+/// session whose hello says that its gateway reads its counts
+/// (`Hello.reads_counts`): this client says no such word. A client that
+/// reports nothing reads no frame. A [`Link`] reads every frame as it
+/// comes, and says the word: a host that stays holds one.
 #[derive(Debug)]
 struct Session {
     /// The queue toward the controller. Its drop ends the gateway's side of
