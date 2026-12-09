@@ -76,19 +76,25 @@ macro_rules! over_the_table {
     };
 }
 
+mod encode;
 mod engine_id;
 mod expectations;
 mod lives;
 mod ranks;
+mod references;
 mod removal;
 mod term;
+mod vision;
 mod window;
 
 #[cfg(feature = "controller")]
 pub(crate) use self::{
+    encode::check_encode,
     expectations::{check_event_signal, check_expectations},
     ranks::{check_one_row, check_rank_rows},
+    references::check_references,
     removal::{check_guard, check_health_scope, check_maker, check_provider},
+    vision::check_vision,
     window::check_window,
 };
 
@@ -296,6 +302,21 @@ pub(crate) trait Rows: MembershipWriter {
         expect: Precondition,
         rows: &[Stated<'_>],
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused>;
+
+    /// The row under `id` as the door's store states it: a door over a
+    /// store alone reads the store's table, a holder's door reads its
+    /// holder's facts with the status the log told. One body of checks
+    /// runs at both doors and reads at each a row as the store's table
+    /// stated it. A reader reached through a trait object carries no
+    /// caller's line, so no rule by a line's text could part the checks.
+    fn read(&self, id: WorkerId) -> Option<WorkerRow>;
+
+    /// The row under the registration key `url`, as [`Self::read`] reads
+    /// one.
+    fn read_under(&self, url: &str) -> Option<WorkerRow>;
+
+    /// Every row with the epoch it stands at, by registration key.
+    fn read_all(&self) -> (u64, Vec<WorkerRow>);
 }
 
 impl Rows for StoreDoor {
@@ -306,6 +327,18 @@ impl Rows for StoreDoor {
         rows: &[Stated<'_>],
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
         lay(self, maker, expect, rows)
+    }
+
+    fn read(&self, id: WorkerId) -> Option<WorkerRow> {
+        self.store.row(id)
+    }
+
+    fn read_under(&self, url: &str) -> Option<WorkerRow> {
+        self.store.by_key(url)
+    }
+
+    fn read_all(&self) -> (u64, Vec<WorkerRow>) {
+        self.store.all_rows()
     }
 }
 
@@ -933,15 +966,14 @@ mod decided {
         assert_eq!(paired, [false, false, true, true]);
     }
 
-    /// A refresh that turns a worker's vision off starts another life,
-    /// as one that changes a demand fact does: the door reads the bit
-    /// as a hard demand. The row that took images is gone when the
-    /// write is answered. Once the holder has laid the new row, a
-    /// request that needs vision is decided over nobody, and one that
-    /// needs none is placed on the new life, which is handed the old
-    /// one's status.
+    /// A registration that turns a worker's vision off is written in
+    /// place, as one that changes a demand fact is: the door reads the
+    /// bit as a hard demand, and the worker keeps its id and its
+    /// status. Once the holder has laid the row again, a request that
+    /// needs vision is decided over nobody, and one that needs none is
+    /// placed on the same worker.
     #[test]
-    fn a_changed_vision_is_another_life_and_the_new_one_takes_no_image() {
+    fn a_changed_vision_is_written_in_place_and_the_worker_takes_no_image() {
         let (store, door) = door();
         let maker = Registrant::provider("pool", "first").expect("a maker");
         let seeing = |vision| WorkerFacts {
@@ -951,7 +983,7 @@ mod decided {
         };
         door.found(&maker, Precondition::Any, URL, &|_| seeing(true))
             .expect("registered");
-        // Its checks are on: a check's word makes the first life ready.
+        // Its checks are on: a check's word makes the row ready.
         let pending = store.by_key(URL).expect("the registered row");
         store
             .set_status(pending.id, WorkerStatus::Ready, pending.revision)
@@ -981,17 +1013,14 @@ mod decided {
         assert_eq!(target.targets.first().map(|target| target.id), Some(old.id));
 
         let wrote = door.found(&maker, Precondition::Any, URL, &|_| seeing(false));
-        let row = store.by_key(URL).expect("the replaced row");
-        assert_eq!(
-            wrote,
-            Ok(MembershipWriteOutcome::Another {
-                old: old.id,
-                new: row.id
-            })
-        );
-        assert_eq!(store.row(old.id), None);
+        assert_eq!(wrote, Ok(MembershipWriteOutcome::InPlace(old.id)));
+        let row = store.by_key(URL).expect("the row that stands");
         assert!(!row.facts.vision);
-        assert_eq!(row.status, WorkerStatus::Ready, "handed on by the store");
+        assert_eq!(
+            (row.id, row.status, row.revision),
+            (old.id, WorkerStatus::Ready, old.revision + 1),
+            "the row's own id and status"
+        );
 
         let refused = decide(true);
         assert!(
@@ -1000,6 +1029,6 @@ mod decided {
         );
         let plain = decide(false);
         let target = plain.decision.pick().expect("the request needs no vision");
-        assert_eq!(target.targets.first().map(|target| target.id), Some(row.id));
+        assert_eq!(target.targets.first().map(|target| target.id), Some(old.id));
     }
 }

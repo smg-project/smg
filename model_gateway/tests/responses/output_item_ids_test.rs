@@ -241,7 +241,7 @@ fn assert_item_ids(object: &Value, stored: &Value, events: &[Value]) {
 async fn a_function_call_item_has_an_id_of_its_own_beside_its_call_id() {
     let script = Script {
         chunks: &["<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}\n</tool_call>"],
-        tool_parser: Some("qwen"),
+        tool_parser: Some("qwen3"),
         reasoning_parser: None,
         hosted_server: None,
         request_fields: json!({"input":"Hello","tools": [{
@@ -291,7 +291,7 @@ async fn inline_codex_calls_keep_their_identity_in_regular_responses() {
             r#"<tool_call>{"name":"apply_patch","arguments":{"input":"*** Begin Patch\n*** Add File: note.txt\n+Done\n*** End Patch"}}</tool_call>"#,
             r#"<tool_call>{"name":"collaboration.send_message","arguments":{"target":"/root","message":"Applied patch"}}</tool_call>"#,
         ],
-        tool_parser: Some("qwen"),
+        tool_parser: Some("qwen3"),
         reasoning_parser: None,
         hosted_server: None,
         request_fields: json!({"input": [
@@ -338,32 +338,39 @@ async fn inline_codex_calls_keep_their_identity_in_regular_responses() {
     }
 }
 
+/// The model calls the hosted search tool of the server at `url`; the
+/// request's inline tool settings ask for a low search context size.
+#[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
+fn hosted_search_script(url: &str) -> Script {
+    Script {
+        chunks: &[
+            r#"<tool_call>{"name":"brave_web_search","arguments":{"query":"Rust release notes"}}</tool_call>"#,
+        ],
+        tool_parser: Some("qwen3"),
+        reasoning_parser: None,
+        hosted_server: Some(
+            serde_json::from_value(json!({
+                "name":"brave", "protocol":"streamable", "url":url,
+                "builtin_type":"web_search_preview", "builtin_tool_name":"brave_web_search"
+            }))
+            .unwrap(),
+        ),
+        request_fields: json!({"input":[
+            {"type":"additional_tools","role":"developer","tools":[
+                {"type":"web_search_preview","search_context_size":"low"}
+            ]},
+            {"role":"user","content":"Search for the Rust release notes."}
+        ]}),
+    }
+}
+
 #[tokio::test]
 async fn inline_search_settings_reach_the_hosted_tool_in_regular_responses() {
     for stream in [false, true] {
         let mut mcp = common::mock_mcp_server::MockMCPServer::start()
             .await
             .unwrap();
-        let script = Script {
-            chunks: &[
-                r#"<tool_call>{"name":"brave_web_search","arguments":{"query":"Rust release notes"}}</tool_call>"#,
-            ],
-            tool_parser: Some("qwen"),
-            reasoning_parser: None,
-            hosted_server: Some(
-                serde_json::from_value(json!({
-                    "name":"brave", "protocol":"streamable", "url":mcp.url(),
-                    "builtin_type":"web_search_preview", "builtin_tool_name":"brave_web_search"
-                }))
-                .unwrap(),
-            ),
-            request_fields: json!({"input":[
-                {"type":"additional_tools","role":"developer","tools":[
-                    {"type":"web_search_preview","search_context_size":"low"}
-                ]},
-                {"role":"user","content":"Search for the Rust release notes."}
-            ]}),
-        };
+        let script = hosted_search_script(&mcp.url());
         let (response, _, _) = answer(&script, stream).await;
         assert!(kinds(&response).contains(&"web_search_call"), "{response}");
         let arguments = mcp.last_search_args();
@@ -371,4 +378,31 @@ async fn inline_search_settings_reach_the_hosted_tool_in_regular_responses() {
         assert_eq!(arguments["search_context_size"], "low");
         mcp.stop().await;
     }
+}
+
+/// A hosted call streams the progress events of its own kind and no argument
+/// event: those go out for a server call that passes through alone.
+#[tokio::test]
+async fn a_hosted_call_streams_its_progress_events_and_no_argument_event() {
+    let mut mcp = common::mock_mcp_server::MockMCPServer::start()
+        .await
+        .unwrap();
+    let script = hosted_search_script(&mcp.url());
+    let (response, _, events) = answer(&script, true).await;
+    mcp.stop().await;
+    assert!(kinds(&response).contains(&"web_search_call"), "{response}");
+    let types: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event["type"].as_str())
+        .collect();
+    for progress in ["in_progress", "searching", "completed"] {
+        let name = format!("response.web_search_call.{progress}");
+        assert!(types.contains(&name.as_str()), "{name}: {types:?}");
+    }
+    assert!(
+        !types
+            .iter()
+            .any(|kind| kind.starts_with("response.mcp_call_arguments.")),
+        "{types:?}"
+    );
 }

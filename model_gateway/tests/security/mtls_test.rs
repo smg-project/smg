@@ -7,10 +7,12 @@
 //! - TLS-only mode (server authentication only)
 //! - TLS failure without CA certificate
 
-use std::{io::BufReader, time::Duration};
+use std::time::Duration;
 
-use rustls::{ClientConfig, RootCertStore};
-use rustls_pemfile::{certs, pkcs8_private_keys};
+use rustls::{
+    pki_types::{pem::PemObject, CertificateDer, PrivatePkcs8KeyDer},
+    ClientConfig, RootCertStore,
+};
 use serde_json::json;
 
 use crate::common::{
@@ -36,9 +38,9 @@ fn create_mtls_client(
     ensure_crypto_provider();
 
     // Read CA certificate
-    let ca_file = std::fs::File::open(&test_certs.ca_cert_path)?;
-    let mut ca_reader = BufReader::new(ca_file);
-    let ca_certs: Vec<_> = certs(&mut ca_reader).filter_map(|r| r.ok()).collect();
+    let ca_certs: Vec<_> = CertificateDer::pem_file_iter(&test_certs.ca_cert_path)?
+        .filter_map(|r| r.ok())
+        .collect();
 
     let mut root_store = RootCertStore::empty();
     for cert in ca_certs {
@@ -46,16 +48,12 @@ fn create_mtls_client(
     }
 
     // Read client certificate
-    let cert_file = std::fs::File::open(&test_certs.client_cert_path)?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let client_certs: Vec<_> = certs(&mut cert_reader).filter_map(|r| r.ok()).collect();
+    let client_certs: Vec<_> = CertificateDer::pem_file_iter(&test_certs.client_cert_path)?
+        .filter_map(|r| r.ok())
+        .collect();
 
     // Read client key
-    let key_file = std::fs::File::open(&test_certs.client_key_path)?;
-    let mut key_reader = BufReader::new(key_file);
-    let client_key = pkcs8_private_keys(&mut key_reader)
-        .next()
-        .ok_or("No private key found")??;
+    let client_key = PrivatePkcs8KeyDer::from_pem_file(&test_certs.client_key_path)?;
 
     // Build client config with client certificate
     let client_config = ClientConfig::builder()
@@ -78,9 +76,9 @@ fn create_tls_client(
     ensure_crypto_provider();
 
     // Read CA certificate
-    let ca_file = std::fs::File::open(&test_certs.ca_cert_path)?;
-    let mut ca_reader = BufReader::new(ca_file);
-    let ca_certs: Vec<_> = certs(&mut ca_reader).filter_map(|r| r.ok()).collect();
+    let ca_certs: Vec<_> = CertificateDer::pem_file_iter(&test_certs.ca_cert_path)?
+        .filter_map(|r| r.ok())
+        .collect();
 
     let mut root_store = RootCertStore::empty();
     for cert in ca_certs {
@@ -466,24 +464,25 @@ mod certificate_tests {
         let test_certs = TestCertificates::generate().expect("Failed to generate certificates");
 
         // Verify CA certificate can be parsed by rustls
-        let ca_file = std::fs::File::open(&test_certs.ca_cert_path).unwrap();
-        let mut ca_reader = BufReader::new(ca_file);
-        let ca_certs: Vec<_> = certs(&mut ca_reader).filter_map(|r| r.ok()).collect();
+        let ca_certs: Vec<_> = CertificateDer::pem_file_iter(&test_certs.ca_cert_path)
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
         assert!(!ca_certs.is_empty(), "CA certificate should be parseable");
 
         // Verify client certificate can be parsed
-        let cert_file = std::fs::File::open(&test_certs.client_cert_path).unwrap();
-        let mut cert_reader = BufReader::new(cert_file);
-        let client_certs: Vec<_> = certs(&mut cert_reader).filter_map(|r| r.ok()).collect();
+        let client_certs: Vec<_> = CertificateDer::pem_file_iter(&test_certs.client_cert_path)
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
         assert!(
             !client_certs.is_empty(),
             "Client certificate should be parseable"
         );
 
         // Verify client key can be parsed
-        let key_file = std::fs::File::open(&test_certs.client_key_path).unwrap();
-        let mut key_reader = BufReader::new(key_file);
-        let keys: Vec<_> = pkcs8_private_keys(&mut key_reader)
+        let keys: Vec<_> = PrivatePkcs8KeyDer::pem_file_iter(&test_certs.client_key_path)
+            .unwrap()
             .filter_map(|r| r.ok())
             .collect();
         assert!(!keys.is_empty(), "Client key should be parseable");

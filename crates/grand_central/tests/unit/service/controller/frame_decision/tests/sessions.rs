@@ -2,9 +2,11 @@
 //! their binding. They hold the session verdict each side's lease keeps, the
 //! claims a decision makes for a key, and where each claim leaves. They also
 //! hold two counts the leases on file keep on each side's worker: the keys
-//! it carries, and a key's requests under a rule's cap.
+//! it carries, and a key's requests under a rule's cap. One case holds that
+//! a controller takes a rule that issues a session id.
 
 use super::*;
+use crate::{document::spec::SpecError, service::controller::Controller};
 
 /// A served pair under a sessions rule keeps a session verdict a side on
 /// file. The first request of a key claims a worker on each side. The
@@ -710,7 +712,7 @@ fn ruled_pair_plan_with(set: impl FnOnce(&mut SessionsSpec)) -> AppliedSpec {
         serde_json::from_str(document).expect("a document of this build");
     let rule = document.bindings[0].sessions.as_mut();
     set(rule.expect("the pair's rule"));
-    staged(&document, &StageRegistry::builtin().without_lifecycle())
+    staged(&document, &StageRegistry::builtin())
 }
 
 /// A decode call the rule places on another decode than its pair's first
@@ -1105,4 +1107,38 @@ fn a_served_decode_calls_dispatch_keeps_the_decode_a_later_request_followed() {
             assert_eq!(pins_of(&store, key), alone(d1), "sent nowhere");
         }
     }
+}
+
+/// A controller issues no session id, and says the word by its clients'
+/// word: a decision takes the key its client's frame states, and a client
+/// that issues ids states the issued id there. So it takes a rule that
+/// says `issue_session_id` over whatever catalog it is handed. A host that
+/// does not say the word refuses the same spec by the field's path, in
+/// the words of a host that issues none: so it refuses its controller's
+/// push of it.
+#[test]
+fn a_controller_takes_a_rule_that_issues_a_session_id_over_any_catalog() {
+    let spec: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "view": { "headers": ["x-session-id"] },
+          "profiles": { "live": { "pick": "random" } },
+          "bindings": [
+            { "match": { "model": "*" }, "profile": "live",
+              "sessions": { "sticky_header": "x-session-id", "issue_session_id": true } }
+          ]
+        }"#,
+    )
+    .expect("a policy document");
+    let says = StageRegistry::builtin().issuing_session_ids();
+    for handed in [StageRegistry::builtin(), says] {
+        let served = Controller::served_catalog(handed);
+        assert!(spec.validate_in(&served, &[]).is_ok());
+    }
+    let refused = match spec.validate_in(&StageRegistry::builtin(), &[]) {
+        Err(SpecError::NotInBuild { path, what }) => (path, what),
+        other => panic!("not refused as lacking: {:?}", other.err()),
+    };
+    let at = "bindings[0].sessions.issue_session_id".to_owned();
+    assert_eq!(refused, (at, "issuing a session id"));
 }

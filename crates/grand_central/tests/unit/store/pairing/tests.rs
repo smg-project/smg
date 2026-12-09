@@ -56,6 +56,12 @@ impl Worker {
         self
     }
 
+    /// State the prepared-input contract `contract`.
+    fn contract(mut self, contract: &str) -> Self {
+        self.descriptor.prepared_input = Some(contract.to_string());
+        self
+    }
+
     /// Report the layout fact a key spells `short` as `value`.
     fn layout(mut self, short: &str, value: &str) -> Self {
         let at = LAYOUT_FACTS
@@ -152,6 +158,105 @@ fn off_compares_nothing_of_the_handoff() {
     // The same two differ on the first thing a comparing mode reads.
     for mode in COMPARING {
         assert_eq!(verdict(&prefill, &decode, mode), Some(Mismatch::Runtime));
+    }
+}
+
+#[test]
+fn a_prepared_input_contract_pairs_with_its_own_alone_in_every_mode() {
+    let stated = |contract: &str| worker("rt-a").transport("tx-a").contract(contract);
+    let none = worker("rt-a").transport("tx-a");
+    let refused = [
+        (stated("c-a"), stated("c-b")),
+        (stated("c-a"), none.clone()),
+        (none.clone(), stated("c-a")),
+    ];
+    for mode in MODES {
+        assert_eq!(verdict(&stated("c-a"), &stated("c-a"), mode), None);
+        assert_eq!(verdict(&none, &none, mode), None);
+        for (prefill, decode) in &refused {
+            let said = verdict(prefill, decode, mode);
+            assert_eq!(said, Some(Mismatch::PreparedInput), "{mode:?}");
+        }
+    }
+}
+
+#[test]
+fn a_prepared_input_contract_is_judged_ahead_of_what_a_mode_judges() {
+    // Two contracts refuse a pair that equal protocols would settle, and
+    // one whose runtimes differ is refused on the contracts first.
+    let prefill = worker("rt-a").protocol("x").contract("c-a");
+    let decode = worker("rt-b").protocol("x").contract("c-b");
+    for mode in MODES {
+        let said = verdict(&prefill, &decode, mode);
+        assert_eq!(said, Some(Mismatch::PreparedInput), "{mode:?}");
+    }
+    // Equal contracts settle nothing else: the mode judges the handoff.
+    let prefill = worker("rt-a").transport("tx-a").contract("c-a");
+    let decode = worker("rt-a").transport("tx-b").contract("c-a");
+    for mode in COMPARING {
+        assert_eq!(verdict(&prefill, &decode, mode), Some(Mismatch::Transport));
+    }
+    assert_eq!(verdict(&prefill, &decode, Pairing::Off), None);
+}
+
+#[test]
+fn the_wire_fact_is_judged_ahead_of_a_prepared_input_contract() {
+    let prefill = worker("rt-a").contract("c-a");
+    let decode = worker("rt-b").contract("c-b");
+    let plain = |worker: &Worker| worker.clone().wires(WireModes::HTTP);
+    for mode in MODES {
+        let said = wire_verdict(&prefill, &decode, mode);
+        assert_eq!(said, Some(Mismatch::Runtime), "{mode:?}");
+        // The plain side has no such fact: the contracts are judged first.
+        let said = wire_verdict(&plain(&prefill), &plain(&decode), mode);
+        assert_eq!(said, Some(Mismatch::PreparedInput), "{mode:?}");
+    }
+}
+
+#[test]
+fn a_blank_contract_states_none_and_pairs_with_none() {
+    // The door normalizes what a worker states: a blank contract is none.
+    let mut blank = worker("rt-a").contract("  ");
+    assert!(!blank.descriptor.is_normalized());
+    blank.descriptor.normalize();
+    assert_eq!(blank.descriptor.prepared_input, None);
+    let none = worker("rt-a");
+    for mode in [Pairing::Off, Pairing::Lenient] {
+        assert_eq!(verdict(&blank, &none, mode), None);
+        assert_eq!(verdict(&none, &blank, mode), None);
+    }
+    // A contract between blanks is the contract.
+    let mut padded = worker("rt-a").contract(" c-a ");
+    assert!(!padded.descriptor.is_normalized());
+    padded.descriptor.normalize();
+    let stated = worker("rt-a").contract("c-a");
+    assert_eq!(verdict(&padded, &stated, Pairing::Off), None);
+}
+
+#[test]
+fn prepared_input_contracts_class_the_workers_apart_in_every_mode() {
+    let of = |contract: Option<&str>| {
+        let reports = worker("rt-a").transport("tx-a");
+        match contract {
+            Some(contract) => reports.contract(contract),
+            None => reports,
+        }
+    };
+    let prefills = [of(Some("c-a")), of(None), of(Some("c-b")), of(Some("c-a"))];
+    let decodes = [
+        of(None),
+        of(Some("c-a")),
+        of(Some("c-b")),
+        of(Some("c-a")),
+        of(None),
+    ];
+    for mode in MODES {
+        let classes = derived(&prefills, &decodes, mode);
+        assert_eq!(class_of(&classes), [1, 2, 3, 1], "{mode:?}");
+        assert_eq!(decode_class_of(&classes), [1, 2, 3, 2, 1], "{mode:?}");
+        // Each prefill class lists the decodes that state what it states
+        // and no other: its own contract, or none.
+        assert_eq!(table_of(&classes), [vec![2], vec![1], vec![3]], "{mode:?}");
     }
 }
 
@@ -331,6 +436,7 @@ fn a_mismatch_reads_as_the_component_it_names() {
     assert_eq!(read(Mismatch::Transport), "transport");
     assert_eq!(read(Mismatch::Version), "version");
     assert_eq!(read(Mismatch::KvLayout("page_size")), "page_size");
+    assert_eq!(read(Mismatch::PreparedInput), "prepared_input");
     assert_eq!(read(Mismatch::Unknown("transport")), "unknown transport");
     assert_eq!(read(Mismatch::Unknown("runtime")), "unknown runtime");
 }
@@ -353,14 +459,41 @@ fn a_key_names_the_group_a_worker_pairs_in() {
     let bare = Member::new(WorkerId(1), WireModes::GRPC, "rt-a", None);
     assert_eq!(key(&bare), "rt-a/?/?");
     assert_eq!(mismatch(&bare, &named.member(2), Pairing::Lenient), None);
-    // An operator's protocol is the whole key.
+    // An operator's protocol is the whole name of the group: the key of a
+    // worker that states no prepared-input contract.
     assert_eq!(key(&named.protocol("x").member(1)), "x");
+}
+
+#[test]
+fn a_key_names_a_prepared_input_contract_by_its_first_twelve_bytes() {
+    let stated = worker("rt-a")
+        .transport("tx-a")
+        .contract("abcdefghijkl-one");
+    assert_eq!(key(&stated.member(1)), "rt-a/tx-a/?+prepared=abcdefghijkl");
+    // Behind an operator's protocol too, and whole where it is shorter.
+    let under_protocol = stated.clone().protocol("x");
+    assert_eq!(key(&under_protocol.member(1)), "x+prepared=abcdefghijkl");
+    let short = worker("rt-a").contract("c-a");
+    assert_eq!(key(&short.member(1)), "rt-a/?/?+prepared=c-a");
+    // One byte and seven characters of two bytes: the twelfth byte ends no
+    // character, and the cut stands at the eleventh.
+    let wide = worker("rt-a").contract("a\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}");
+    let cut = "rt-a/?/?+prepared=a\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}";
+    assert_eq!(key(&wide.member(1)), cut);
+    // Two contracts that share twelve bytes print alike and do not pair.
+    let other = worker("rt-a")
+        .transport("tx-a")
+        .contract("abcdefghijkl-two");
+    assert_eq!(key(&other.member(2)), key(&stated.member(1)));
+    let said = verdict(&stated, &other, Pairing::Off);
+    assert_eq!(said, Some(Mismatch::PreparedInput));
 }
 
 #[test]
 fn a_normalized_descriptor_holds_no_blank_value() {
     let written = PairingDescriptor {
         protocol: Some(String::new()),
+        prepared_input: Some(" c ".to_string()),
         transport: Some(" a ".to_string()),
         version: Some(" ".to_string()),
         kv_layout: [
@@ -377,6 +510,7 @@ fn a_normalized_descriptor_holds_no_blank_value() {
         read,
         PairingDescriptor {
             protocol: None,
+            prepared_input: Some("c".to_string()),
             transport: Some("a".to_string()),
             version: None,
             kv_layout: [Some("16".to_string()), None, None, Some("f".to_string())],
@@ -589,7 +723,8 @@ fn a_worker_nobody_pairs_with_is_class_zero_and_takes_no_number() {
 
 #[test]
 fn off_is_one_class_on_the_plain_side_and_one_a_known_runtime_on_the_other() {
-    // The plain side: off sorts nothing, every prefill lists every decode.
+    // The plain side: off sorts nothing of the handoff, and no worker here
+    // states a prepared-input contract. Every prefill lists every decode.
     let plain = |runtime: &'static str, transport: &str| {
         worker(runtime).transport(transport).wires(WireModes::HTTP)
     };

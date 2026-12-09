@@ -315,43 +315,34 @@ async fn set_stored_status(
 }
 
 /// The end of a background response the client asked not to store: its
-/// terminal object is written over the record under its id (which keeps its
-/// input items), where a retained response is persisted with its conversation
-/// items. The result is polled from the record for [`UNSTORED_RETENTION`],
-/// then the record is retired; nothing of it reaches the conversation and
-/// history side. A record that is already terminal (closed by a cancel, here
-/// or on another gateway) stays as it is.
+/// terminal object `raw` is written over the record under `id` (which keeps
+/// its input items), where a retained response is persisted with its
+/// conversation items. The result is polled from the record for
+/// [`UNSTORED_RETENTION`], then the record is retired; nothing of it reaches
+/// the conversation and history side. A record that is already terminal
+/// (closed by a cancel, here or on another gateway) stays as it is.
 pub(crate) async fn finish_unstored(
     storage: &Arc<dyn ResponseStorage>,
-    response: &ResponsesResponse,
+    id: &str,
+    mut raw: Value,
     request_context: Option<StorageRequestContext>,
 ) {
-    let mut raw = match serde_json::to_value(response) {
-        Ok(mut raw) => {
-            super::utils::exact_sampling_numbers(&mut raw, response);
-            raw
-        }
-        Err(e) => {
-            warn!(response_id = %response.id, error = %e, "Failed to serialize the background response");
-            return;
-        }
-    };
     raw["store"] = json!(false);
-    match transition(storage, &response.id, request_context, |_| raw).await {
+    match transition(storage, id, request_context, |_| raw).await {
         Ok(Transition::Moved(_)) => debug!(
-            response_id = %response.id,
+            response_id = %id,
             "Unstored background response finished; its record is kept for the polling window"
         ),
         Ok(Transition::Terminal(stored)) => debug!(
-            response_id = %response.id,
+            response_id = %id,
             stored = stored["status"].as_str().unwrap_or(""),
             "Background response record had already been closed; the result is not stored"
         ),
         Ok(Transition::Missing) => {
-            warn!(response_id = %response.id, "No record under the background response id to finish");
+            warn!(response_id = %id, "No record under the background response id to finish");
         }
         Err(e) => warn!(
-            response_id = %response.id,
+            response_id = %id,
             error = %e,
             "Failed to store the terminal object of the background response"
         ),
@@ -967,16 +958,22 @@ impl BackgroundStream {
     /// when the stream failed without storing a terminal object), or until a
     /// cancel, which marks the record `cancelled` and drops the work (and the
     /// engine stream with it); the stream then ends without a terminal event,
-    /// as the public API's streams have none for a cancel.
-    pub async fn run<F>(
+    /// as the public API's streams have none for a cancel. `work` is boxed
+    /// here, once, before the task is made: each step of the lifecycle
+    /// ([`drive`]) moves the work it is handed into a new place of the task's
+    /// future, and the future keeps room for it at every one. Measured in an
+    /// optimized build, that future was 53,376 B by value over a work of
+    /// 12,648 B, and 3,440 B boxed whatever the work.
+    pub fn run<F>(
         self,
         storage: Arc<dyn ResponseStorage>,
         request_context: Option<StorageRequestContext>,
         work: F,
-    ) where
+    ) -> impl Future<Output = ()>
+    where
         F: Future<Output = Result<(), Value>>,
     {
-        drive(storage, request_context, self.slot, work).await;
+        drive(storage, request_context, self.slot, Box::pin(work))
     }
 }
 

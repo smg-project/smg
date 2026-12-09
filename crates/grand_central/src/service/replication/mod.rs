@@ -1,4 +1,4 @@
-//! Replication to standbys (design 5.4): the log of the store's replicated
+//! Replication to standbys (design 10.3): the log of the store's replicated
 //! writes, which a standby follows to become the leader's twin.
 //!
 //! One invariant: **the log is the store's own history.** Every replicated

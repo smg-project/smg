@@ -55,7 +55,7 @@
 use std::{
     collections::BTreeSet,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Weak,
     },
     time::{Duration, Instant},
@@ -71,8 +71,9 @@ use tracing::{info, warn};
 
 use crate::{
     engine::view::WorkerId,
-    service::{elector::Fence, proto::gateway_veto::Kind},
+    service::{elector::Fence, proto::gateway_veto::Kind, protocol::frame_ranges::VETOES_MAX},
     store::{GatewayId, MemoryStore, VetoWrite},
+    worker_host::SentTrees,
 };
 
 /// A worker's ends, one a kind's number: most hold one or two.
@@ -101,15 +102,33 @@ fn hold_of(ends: &[(i32, Instant)]) -> Option<Instant> {
 /// would be a peer's to choose. The contract names two.
 pub(crate) const KINDS_MAX: usize = 8;
 
-/// How many vetoes one gateway holds at most, over all its workers: what a
-/// `Hello` lists whole. A frame is held to it, so every state a session
-/// reaches is one its next `Hello` can carry.
-pub(crate) const VETOES_MAX: usize = 4_096;
-
 /// How many bytes of a gateway's reason the table keeps of an answer that
 /// refused a pushed policy spec: a peer's text takes no more of the
 /// controller's memory.
 pub(crate) const ANSWER_ERROR_MAX: usize = 256;
+
+/// How many bytes of a zone the table keeps of a `Hello`: a worker's zone
+/// is held to the same length. A longer zone is kept as none: a peer's
+/// text takes no more of the controller's memory.
+pub(crate) const ZONE_MAX: usize = 256;
+
+/// A gateway of the table as an operator's snapshot reads it: its row's
+/// plain fields, copied under the table's lock ([`Gateways::seen`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Seen {
+    pub(crate) gateway: GatewayId,
+    /// The verified subject.
+    pub(crate) subject: String,
+    /// The generation of the latest session's last answer that accepted a
+    /// pushed policy spec, and `0` before the first.
+    pub(crate) accepted: u64,
+    /// When the gateway's last session ended, and `None` while one stands.
+    pub(crate) gone: Option<Instant>,
+    /// What the latest session's `Hello` said: zero and empty where the
+    /// row holds none.
+    pub(crate) protocol: u32,
+    pub(crate) zone: String,
+}
 
 /// A gateway's answer to a policy spec its session pushed, as its `SpecAck`
 /// states it.
@@ -185,6 +204,9 @@ pub(crate) struct Gateways {
     fence: Arc<Fence>,
     store: Arc<MemoryStore>,
     table: Mutex<Table>,
+    /// The replica's trees of sent prefixes, where its worker objects keep
+    /// any ([`Self::keeping`]): their pass rides the sweep's clock.
+    trees: Option<Arc<SentTrees>>,
 }
 
 #[derive(Default)]
@@ -229,6 +251,19 @@ struct Row {
     /// The last answer the gateway's standing session gave to a pushed
     /// policy spec: `None` from each `Welcome` until the first.
     answered: Option<SpecAnswer>,
+    /// The generation of the last answer of that session that accepted,
+    /// and `0` from each `Welcome` until the first: a refusal moves
+    /// nothing. Behind the session's end it stays that session's.
+    accepted: u64,
+    /// What the latest session's `Hello` said: the protocol version the
+    /// session speaks, and the gateway's zone, empty where it stated none
+    /// or one over [`ZONE_MAX`] bytes. Zero and empty from a `Welcome`
+    /// until the session's word ([`SessionPlace::said`]). The version is
+    /// one word that the row shares with each presence a decide stream
+    /// holds: written under the table's lock, and read there under none
+    /// ([`Presence::speaks`]).
+    protocol: Arc<AtomicU32>,
+    zone: String,
     /// This row's entry in [`Table::deadlines`].
     deadline: Option<Instant>,
     /// The membership epoch at the note's last walk for rows that left
@@ -335,6 +370,15 @@ impl SessionPlace {
         self.gateways.answer(self.gateway, self.session, answer)
     }
 
+    /// Keeps what this session's `Hello` said with the gateway's row, while
+    /// this session is the gateway's standing one. That is the protocol
+    /// version it speaks and the zone it stated, empty where it stated
+    /// none. An operator's snapshot tells both.
+    pub(crate) fn said(&self, protocol: u32, zone: &str) {
+        self.gateways
+            .say(self.gateway, self.session, protocol, zone);
+    }
+
     /// The gateway's standing vetoes as its `Hello` lists them, whole: a
     /// veto the list omits is lifted. Returns how many ends are kept.
     pub(crate) fn restore(&self, vetoes: &[(WorkerId, i32, Instant)], now: Instant) -> usize {
@@ -352,22 +396,37 @@ impl Drop for SessionPlace {
     }
 }
 
-/// A gateway's presence as a decide stream holds it.
+/// A gateway's presence as a decide stream holds it: its end, and the
+/// row's word of the protocol version the gateway's standing session
+/// speaks.
 #[derive(Clone)]
-pub(crate) struct Presence(watch::Receiver<()>);
+pub(crate) struct Presence {
+    end: watch::Receiver<()>,
+    speaks: Arc<AtomicU32>,
+}
 
 impl Presence {
     /// Whether the presence ended: one load, where a poll of
     /// [`Presence::ended`] takes the watch's lock.
     pub(crate) fn is_ended(&self) -> bool {
-        self.0.is_closed()
+        self.end.is_closed()
     }
 
     /// Resolves when the presence ended.
     pub(crate) async fn ended(&mut self) {
         // No value is ever sent: the row holds the sender and goes with
         // the presence.
-        while self.0.changed().await.is_ok() {}
+        while self.end.changed().await.is_ok() {}
+    }
+
+    /// The protocol version the gateway's standing session speaks, as
+    /// its `Hello` said it: `0` from that session's `Welcome` until the
+    /// word. A decide stream reads off it whether its gateway takes
+    /// tickets, at each frame's receipt. One load, under no lock: a
+    /// session that replaces another writes the row's word, and every
+    /// stream of the gateway reads that word at its next frame.
+    pub(crate) fn speaks(&self) -> u32 {
+        self.speaks.load(Ordering::Acquire)
     }
 }
 
@@ -384,7 +443,16 @@ impl Gateways {
             fence,
             store,
             table: Mutex::new(Table::default()),
+            trees: None,
         }
+    }
+
+    /// The table whose sweep also runs the pass of `trees`, the replica's
+    /// trees of sent prefixes ([`Self::run`]).
+    #[must_use]
+    pub(crate) fn keeping(mut self, trees: Option<Arc<SentTrees>>) -> Self {
+        self.trees = trees;
+        self
     }
 
     /// The grace period, as a `Welcome` tells it.
@@ -510,6 +578,9 @@ impl Gateways {
             held: 0,
             next_end: None,
             answered: None,
+            accepted: 0,
+            protocol: Arc::default(),
+            zone: String::new(),
             deadline: None,
             left_at: None,
             ended: watch::channel(()).0,
@@ -527,6 +598,9 @@ impl Gateways {
         // The new session is pushed the policy spec anew and answers for
         // itself: nothing the session before it said stands.
         row.answered = None;
+        row.accepted = 0;
+        row.protocol.store(0, Ordering::Release);
+        row.zone.clear();
         row.superseded = Arc::new(Replaced::default());
         let superseded = Arc::clone(&row.superseded);
         let deadline = self.deadline(row, now);
@@ -546,12 +620,17 @@ impl Gateways {
         let mut table = self.table.lock();
         self.observe(&mut table, self.fence.leader_term(now), now);
         let row = table.rows.get(&gateway)?;
-        (!self.over(row, now)).then(|| Presence(row.ended.subscribe()))
+        (!self.over(row, now)).then(|| Presence {
+            end: row.ended.subscribe(),
+            speaks: Arc::clone(&row.protocol),
+        })
     }
 
-    /// The subject of `gateway` where the table holds its row, standing or
-    /// inside its grace period: the name an operator's snapshot tells a
-    /// lease's gateway by. One hold of the table's lock, for one row.
+    /// The subject of `gateway` where the table holds its row: the name an
+    /// operator's snapshot tells a lease's gateway by. The row is one whose
+    /// session stands or one inside its grace period. It is also one whose
+    /// period is over, until the sweep takes it. One hold of the table's
+    /// lock, for one row.
     pub(crate) fn subject(&self, gateway: GatewayId) -> Option<String> {
         let table = self.table.lock();
         table.rows.get(&gateway).map(|row| row.subject.clone())
@@ -607,7 +686,10 @@ impl Gateways {
     /// ([`MemoryStore::expire`]): a file of leases whose decider waits for
     /// a job issues nothing, so nothing else would end its due leases. So
     /// does the upkeep of the engine that decides under the store's
-    /// standing document: that engine runs no task of its own.
+    /// standing document: that engine runs no task of its own. And so does
+    /// the pass of the replica's trees of sent prefixes: what is due is
+    /// asked here under that document, and its work is handed to a thread
+    /// that may block, so no tick waits for a tree.
     pub(crate) async fn run(&self, mut stop: watch::Receiver<bool>) {
         let mut tick = tokio::time::interval((self.grace / 10).max(Duration::from_millis(1)));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -628,8 +710,18 @@ impl Gateways {
                     // process: a session key past its end leaves its
                     // table, and so does the record of sent prefixes of a
                     // model no worker is left in. A replica runs it
-                    // whether it leads or not.
-                    self.store.deciding(|world| world.applied().sweep(now));
+                    // whether it leads or not. Its trees of sent prefixes
+                    // are asked what is due under the same document: the
+                    // workers that left, and each tree whose cadence is
+                    // past.
+                    let due = self.store.deciding(|world| {
+                        world.applied().sweep(now);
+                        let trees = self.trees.as_ref()?;
+                        trees.due(world.spec(), now)
+                    });
+                    if let Some(pass) = due {
+                        drop(tokio::task::spawn_blocking(move || pass.run()));
+                    }
                 }
                 _ = stop.wait_for(|stop| *stop) => break,
             }
@@ -760,9 +852,55 @@ impl Gateways {
         };
         let changed = row.answered.as_ref() != Some(&answer);
         if changed {
+            // A refusal moves nothing: the gateway runs what it last took.
+            if answer.accepted {
+                row.accepted = answer.generation;
+            }
             row.answered = Some(answer);
         }
         changed
+    }
+
+    /// What the `Hello` of the session `session` of `gateway` said, under
+    /// the table's lock: kept with the row where that session stands. A
+    /// zone over [`ZONE_MAX`] bytes is kept as none.
+    fn say(&self, gateway: GatewayId, session: u64, protocol: u32, zone: &str) {
+        let mut table = self.table.lock();
+        let Some(row) = Self::standing(&mut table, gateway, session) else {
+            return;
+        };
+        row.protocol.store(protocol, Ordering::Release);
+        row.zone.clear();
+        if zone.len() <= ZONE_MAX {
+            row.zone.push_str(zone);
+        }
+    }
+
+    /// Every gateway the table holds at `now`, standing or inside its
+    /// grace period, as an operator's snapshot reads it. One hold of the
+    /// table's lock.
+    ///
+    /// The take's rule is applied first ([`Self::observe`]), as a `Hello`,
+    /// a decide stream's read and the sweep apply it. Behind a take, a gone
+    /// gateway's period starts at this read, once a term. A read that finds
+    /// the fence closed notes it, as a decide stream's read does.
+    ///
+    /// Then each row's plain fields are copied and nothing else: no order,
+    /// no row of the answer. A row whose period is over, the sweep not yet
+    /// passed, is not told.
+    pub(crate) fn seen(&self, now: Instant) -> Vec<Seen> {
+        let mut table = self.table.lock();
+        self.observe(&mut table, self.fence.leader_term(now), now);
+        let held = table.rows.iter().filter(|(_, row)| !self.over(row, now));
+        held.map(|(&gateway, row)| Seen {
+            gateway,
+            subject: row.subject.clone(),
+            accepted: row.accepted,
+            gone: row.gone,
+            protocol: row.protocol.load(Ordering::Acquire),
+            zone: row.zone.clone(),
+        })
+        .collect()
     }
 
     /// Each present gateway's last answer to a pushed policy spec, by its
@@ -895,6 +1033,13 @@ impl Gateways {
     fn end(&self, gone: Vec<(GatewayId, Row)>) {
         let gateways: Vec<GatewayId> = gone.iter().map(|(gateway, _)| *gateway).collect();
         let leases = self.store.drop_gateways(&gateways);
+        // The tickets each gateway held go with it, in the engine's file.
+        self.store.with_snapshot(|world| {
+            let front = world.front();
+            for &gateway in &gateways {
+                front.let_go(gateway);
+            }
+        });
         for ((_, row), leases) in gone.iter().zip(leases) {
             info!(
                 gateway = %row.subject,

@@ -35,7 +35,7 @@ use crate::{
     },
     engine::{
         affinity_feed::{Feed, Walk},
-        decision::Overlap,
+        decision::{Overlap, MAX_TARGETS},
         framework::{ScoreFront, ScoreSpread, Scorer, TieBand},
         prefix_pass::{keep_prefix_pass, take_prefix_pass, withdraw_prefix_pass, PrefixStageId},
         view::{
@@ -107,27 +107,27 @@ const DEFAULT_BLOCK_SIZE: u32 = 16;
 /// The matched share under which a request is balanced instead of pinned,
 /// when the document names no threshold. The warm-up slice counts a hit as
 /// a miss at or under the same share when it names none.
-pub const DEFAULT_THRESHOLD: f32 = 0.3;
+pub(crate) const DEFAULT_THRESHOLD: f32 = 0.3;
 
 /// How long after admission a worker counts as warming, in seconds, when
 /// the document names no time.
-pub const DEFAULT_WARMUP_SECS: u64 = 60;
+pub(crate) const DEFAULT_WARMUP_SECS: u64 = 60;
 
 /// The share of misses offered to warming workers when the document names
 /// none.
-pub const DEFAULT_WARMUP_SHARE: f32 = 0.25;
+pub(crate) const DEFAULT_WARMUP_SHARE: f32 = 0.25;
 
 /// The index growth after which a worker is warm, in blocks, when the
 /// document names none.
-pub const DEFAULT_WARMUP_BLOCKS: u64 = 1024;
+pub(crate) const DEFAULT_WARMUP_BLOCKS: u64 = 1024;
 
 /// The share of the fleet's median index under which a worker is thin, when
 /// the document names none.
-pub const DEFAULT_WARMUP_THIN_RATIO: f32 = 0.5;
+pub(crate) const DEFAULT_WARMUP_THIN_RATIO: f32 = 0.5;
 
 /// One hit in this many is diverted to a thin worker when the document
 /// names no count.
-pub const DEFAULT_WARMUP_DIVERT_EVERY: u64 = 8;
+pub(crate) const DEFAULT_WARMUP_DIVERT_EVERY: u64 = 8;
 
 /// The gates the affinity stages of one profile share: the spill gate of
 /// `prefix-affinity`, the fleet KV gate of `kv-pressure`, and the block size
@@ -301,10 +301,8 @@ impl Gates {
 
     /// A lent tree's match of `matched` units in tokens, for the held
     /// prefix's price ([`TreeMatch`]): its whole blocks of the tree's unit
-    /// at the view's block size, as the classic policy prices a tree's
-    /// match. That policy's block of text is as many characters as a block
-    /// has tokens, where a request's window of text is four times as many
-    /// bytes: the price is the one count of a tree's match still rounded.
+    /// (tokens for a token tree, UTF-8 bytes for a string tree) at the view's
+    /// block size, as the classic policy prices a tree's match.
     fn tokens_in_tree(&self, matched: u32, kind: HashKind) -> f32 {
         let block = self.block_size.max(1);
         tokens_within((matched / block * block) as f32, kind)
@@ -312,8 +310,7 @@ impl Gates {
 }
 
 /// `units` of a request hashed in `kind` in tokens: tokens, and under the
-/// text kind bytes, or a string tree's characters, at
-/// [`TEXT_BYTES_PER_TOKEN`] a token.
+/// text kind UTF-8 bytes at [`TEXT_BYTES_PER_TOKEN`] a token.
 fn tokens_within(units: f32, kind: HashKind) -> f32 {
     match kind {
         HashKind::Token => units,
@@ -510,10 +507,11 @@ fn under_gate(out: &mut [f32], best: u32) -> u32 {
 /// is drawn among them, nor where nobody holds anything, nor under the
 /// fleet KV gate. The draw weighs every holder of the request, as the
 /// classic policy reads each holder under its temperature: a stage that
-/// draws answers no row by row ([`Scorer::row_wise`]), so its profile
-/// takes no sample, the pool is read whole, and no draw's rows reach the
-/// stage. A stage with no temperature holds none of this: its passes are
-/// the ones it had.
+/// draws says so ([`Scorer::weighs_every_holder`]). Its profile keeps its
+/// sample and is named every holder. A request named no more of them than
+/// the sample is decided behind the draw, where each joins the rows
+/// drawn, and a request named more is read whole. A stage with no
+/// temperature holds none of this: its passes are the ones it had.
 ///
 /// Under a decay the same type (`TEMPERED`) stands a holder at its match
 /// divided by `1 + decay * x`, as the classic policy decays an overlap:
@@ -522,7 +520,7 @@ fn under_gate(out: &mut [f32], best: u32) -> u32 {
 /// with no report is not decayed. The holders of the highest standing take
 /// the ceiling, and under a temperature the standing that leads is drawn:
 /// one pass of its own does both (`rank_decayed`). A decay weighs every
-/// holder too, so the stage answers no row by row under one. A stage with
+/// holder too, and the stage says the same word under one. A stage with
 /// no decay holds none of it.
 #[derive(Debug)]
 pub struct PrefixAffinity<const TEMPERED: bool = false> {
@@ -537,6 +535,10 @@ pub struct PrefixAffinity<const TEMPERED: bool = false> {
     /// The decay of a holder's match by its waiting backlog: read under
     /// `TEMPERED` alone.
     decay: f32,
+    /// The stage reads an accounting time above zero
+    /// ([`PrefixAffinityParams::accounting_time`]): read under `TEMPERED`
+    /// alone. The time itself is the engine's to read.
+    accounts: bool,
 }
 
 impl PrefixAffinity {
@@ -565,6 +567,11 @@ impl PrefixAffinity<true> {
 /// that lie apart.
 const ID_SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
 
+/// The bit of a row's slot that says its match takes no decay: under an
+/// accounting time, a depth the record states past the index's. No match
+/// reaches it.
+const SPARED: u32 = 1 << 31;
+
 impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     fn built(params: &PrefixAffinityParams, gates: Gates) -> Self {
         Self {
@@ -576,6 +583,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             // A decay past the largest number stands at the largest: the
             // division then stays a number for a holder at the floor.
             decay: params.decay.unwrap_or(0.0).clamp(0.0, f32::MAX),
+            accounts: params.accounting_time() != 0,
         }
     }
 
@@ -645,7 +653,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
 
     /// The blocks of the request a candidate holds by this stage's source,
     /// `whole` being what a predicted placement's share is taken of
-    /// ([`Gates::whole`]).
+    /// ([`Gates::whole`]). Under an accounting time a predicted placement
+    /// counts at any share, as a hit of the index does: the classic policy
+    /// stands a placement it booked in for the blocks the index holds,
+    /// whatever its depth.
     fn matched(&self, held: AffinityFacts, whole: Whole) -> u32 {
         let index = match self.source {
             AffinitySource::Predictor => 0,
@@ -658,7 +669,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             // divided for it.
             AffinitySource::Predictor | AffinitySource::Merged
                 if held.predicted_blocks > 0
-                    && whole.clears(held.predicted_blocks, self.threshold) =>
+                    && (whole.clears(held.predicted_blocks, self.threshold)
+                        || (TEMPERED && self.accounts)) =>
             {
                 held.predicted_blocks
             }
@@ -789,35 +801,45 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// taken once and both tested, and the score is chosen by a table. A
     /// pool read whole keeps [`Self::rank`]: its rows come in the host's
     /// order decision after decision, its tests are predicted, and this
-    /// body costs it more instructions a row. Out of line, apart from
-    /// [`Self::rank_named`]: in one function with the passes of a pool
-    /// read whole, a pass behind a draw costs more instructions.
+    /// body costs it more instructions a row. Under a temperature the
+    /// match that takes the ceiling is drawn as that pass draws it
+    /// ([`Self::drawn`]): every holder joined the rows drawn
+    /// ([`Scorer::weighs_every_holder`]), so the draw weighs each. Out of
+    /// line, apart from [`Self::rank_named`]: in one function with the
+    /// passes of a pool read whole, a pass behind a draw costs more
+    /// instructions. `FRONT` is the entry that says the stage's word
+    /// ([`Self::front_named`]): its pass counts the rows it writes the
+    /// ceiling, and the plain entry's pass holds no count.
     #[inline(never)]
-    fn rank_drawn(
+    fn rank_drawn<const FRONT: bool>(
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
         kept: &[u32],
         out: &mut [f32],
         named: AffinityRows<'_>,
-    ) -> TieBand {
-        // A stage that draws answers no row by row: its profile takes no
-        // sample, so no draw's rows reach it. One that decays has taken
-        // its own pass.
-        debug_assert!(
-            !(TEMPERED && self.temperature > 0.0),
-            "no draw's rows reach a stage that draws"
-        );
+    ) -> (TieBand, u32) {
         let whole = self.gates.whole(facts);
         // Nobody holding anything, the deepest match is zero without a
         // pass.
         let mut best = 0;
+        // The shallowest match above zero: read where the stage draws.
+        let mut low = u32::MAX;
         if !named.holders.is_empty() {
             for (o, &i) in out.iter_mut().zip(kept) {
                 let matched = self.matched(named.entry(i), whole);
                 *o = f32::from_bits(matched);
                 best = best.max(matched);
+                if TEMPERED && matched > 0 {
+                    low = low.min(matched);
+                }
             }
+        }
+        // Holders of two matches or more: the one that takes the ceiling
+        // is drawn among every holder, each of which stands among the
+        // rows handed.
+        if TEMPERED && low < best {
+            best = self.drawn(facts, candidates, kept, out, low, best);
         }
         let avg = spill_mean(named.mean_in_flight, facts, candidates, kept);
         let held = if self.priced(facts) {
@@ -827,14 +849,18 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             0.0
         };
         let (holder, anyone) = (self.gates.spill(avg, held), self.gates.spill(avg, 0.0));
+        let mut ceilings = 0u32;
         for (o, &i) in out.iter_mut().zip(kept) {
             let load = facts.in_flight(&candidates[i as usize]) as f32;
             // A match above zero was read into this slot.
             let deepest = (best > 0) & (o.to_bits() == best);
-            let own = usize::from(deepest & !holder.over(load));
-            *o = [0.0, 0.5, 1.0, 1.0][own << 1 | usize::from(!anyone.over(load))];
+            let own = deepest & !holder.over(load);
+            if FRONT {
+                ceilings += u32::from(own);
+            }
+            *o = [0.0, 0.5, 1.0, 1.0][usize::from(own) << 1 | usize::from(!anyone.over(load))];
         }
-        TieBand(0.0)
+        (TieBand(0.0), ceilings)
     }
 
     /// A lent tree's match as this stage reads it ([`AffinityRows::tree`]):
@@ -872,9 +898,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// [`Self::rank_drawn`] reads, and a pool read whole walks the holders
     /// beside its rows; the score is chosen by that body's table. Out of
     /// line, as [`Self::rank_named`] is: the passes over any other naming
-    /// keep the code they had.
+    /// keep the code they had. `FRONT` counts the rows written the
+    /// ceiling, as [`Self::rank_drawn`] says.
     #[inline(never)]
-    fn rank_tree(
+    fn rank_tree<const FRONT: bool>(
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
@@ -882,7 +909,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         named: AffinityRows<'_>,
         tree: TreeMatch,
-    ) -> TieBand {
+    ) -> (TieBand, u32) {
         let (units, price) = self.followed(tree, facts.hash_kind);
         let avg = spill_mean(named.mean_in_flight, facts, candidates, kept);
         // A decode worker prefills nothing again: its held prefix is not
@@ -895,13 +922,17 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         };
         let (holder, anyone) = (self.gates.spill(avg, held), self.gates.spill(avg, 0.0));
         let (drawn, mut walk) = (named.drawn(), named.walk());
+        let mut ceilings = 0u32;
         for (o, &i) in out.iter_mut().zip(kept) {
             let load = facts.in_flight(&candidates[i as usize]) as f32;
             let holds = units > 0 && if drawn { named.names(i) } else { walk.names(i) };
-            let own = usize::from(holds & !holder.over(load));
-            *o = [0.0, 0.5, 1.0, 1.0][own << 1 | usize::from(!anyone.over(load))];
+            let own = holds & !holder.over(load);
+            if FRONT {
+                ceilings += u32::from(own);
+            }
+            *o = [0.0, 0.5, 1.0, 1.0][usize::from(own) << 1 | usize::from(!anyone.over(load))];
         }
-        TieBand(0.0)
+        (TieBand(0.0), ceilings)
     }
 
     /// The stage's scores under a decay, whatever feeds the decision. A
@@ -941,17 +972,32 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             .and_then(|named| Some((named, self.followed(named.tree?, facts.hash_kind))));
         let whole = self.gates.whole(facts);
         // Each kept row's match into its slot, bit for bit, and the least
-        // backlog among the holders that report.
+        // backlog among the holders that report. Under an accounting time a
+        // depth the record states past the index's is a placement the
+        // engines have not reported. It takes no decay, and the worker
+        // sets the floor by what the index holds of it alone.
         let mut least: Option<u32> = None;
         for (o, &i) in out.iter_mut().zip(kept) {
-            let matched = match tree {
-                Some((named, (units, _))) if named.names(i) => units,
-                Some(_) => 0,
-                None if feed.is_empty() => 0,
-                None => self.matched(feed.entry(i), whole),
+            let (matched, floors, spared) = match tree {
+                Some((named, (units, _))) if named.names(i) => (units, units > 0, false),
+                Some(_) => (0, false, false),
+                None if feed.is_empty() => (0, false, false),
+                None if self.accounts => {
+                    let held = feed.entry(i);
+                    let matched = self.matched(held, whole).min(SPARED - 1);
+                    (
+                        matched,
+                        held.overlap_blocks > 0,
+                        matched > held.overlap_blocks,
+                    )
+                }
+                None => {
+                    let matched = self.matched(feed.entry(i), whole);
+                    (matched, matched > 0, false)
+                }
             };
-            *o = f32::from_bits(matched);
-            if matched > 0 {
+            *o = f32::from_bits(if spared { matched | SPARED } else { matched });
+            if floors {
                 if let Some(row) = load(&candidates[i as usize]) {
                     let waiting = row.waiting_uncached_tokens;
                     least = Some(least.map_or(waiting, |least| least.min(waiting)));
@@ -963,14 +1009,14 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let block = f64::from(self.gates.block_size_of(facts));
         let request = f64::from(self.gates.request_blocks(facts));
         let decay = f64::from(self.decay);
-        let standing = |matched: u32, candidate: &Candidate| -> f64 {
+        let standing = |slot: u32, candidate: &Candidate| -> f64 {
             let undecayed = if tree.is_some() {
                 1.0
             } else {
-                f64::from(matched)
+                f64::from(slot & !SPARED)
             };
             match (least, load(candidate)) {
-                (Some(least), Some(row)) => {
+                (Some(least), Some(row)) if slot & SPARED == 0 => {
                     let backlog = f64::from(row.waiting_uncached_tokens) - f64::from(least);
                     undecayed / (1.0 + decay * (backlog / block / request))
                 }
@@ -979,9 +1025,9 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         };
         let (mut top, mut low) = (f64::NEG_INFINITY, f64::INFINITY);
         for (o, &i) in out.iter().zip(kept) {
-            let matched = o.to_bits();
-            if matched > 0 {
-                let stands = standing(matched, &candidates[i as usize]);
+            let slot = o.to_bits();
+            if slot > 0 {
+                let stands = standing(slot, &candidates[i as usize]);
                 top = top.max(stands);
                 low = low.min(stands);
             }
@@ -994,12 +1040,12 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             let stream = Draw::for_stage(facts.seed, "prefix-affinity").state();
             let mut highest = f64::NEG_INFINITY;
             for (o, &i) in out.iter().zip(kept) {
-                let matched = o.to_bits();
-                if matched == 0 {
+                let slot = o.to_bits();
+                if slot == 0 {
                     continue;
                 }
                 let candidate = &candidates[i as usize];
-                let stands = standing(matched, candidate);
+                let stands = standing(slot, candidate);
                 let own = candidate.id.0.wrapping_mul(ID_SPREAD);
                 let key = tempered_key((stands - top) * scale, Draw::new(stream ^ own).next_u64());
                 if key > highest {
@@ -1015,8 +1061,9 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         for (o, &i) in out.iter_mut().zip(kept) {
             let candidate = &candidates[i as usize];
             let count = facts.in_flight(candidate) as f32;
-            let matched = o.to_bits();
-            let leads = matched > 0 && standing(matched, candidate) == lead;
+            let slot = o.to_bits();
+            let matched = slot & !SPARED;
+            let leads = slot > 0 && standing(slot, candidate) == lead;
             // A holder that leads is held to the gate at its own match's
             // price, as the classic policy gates each holder of the group.
             let held = match tree {
@@ -1049,21 +1096,84 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// beside the kept rows. The rows behind a draw and the rows of a lent
     /// tree's match do not come here: their one caller hands them to
     /// [`Self::rank_drawn`] and to [`Self::rank_tree`]. Out of line: see
-    /// [`Scorer::score`] of this stage.
+    /// [`Scorer::score`] of this stage. `FRONT` hands back the count of
+    /// the rows written the ceiling, as [`Self::rank_drawn`] says.
     #[inline(never)]
-    fn rank_named(
+    fn rank_named<const FRONT: bool>(
         &self,
         facts: &RequestFacts<'_>,
         candidates: &[Candidate],
         kept: &[u32],
         out: &mut [f32],
         named: AffinityRows<'_>,
-    ) -> TieBand {
-        self.rank(facts, candidates, kept, out, Feed::Named(named), || {
+    ) -> (TieBand, u32) {
+        let (band, ceilings) = self.rank(facts, candidates, kept, out, Feed::Named(named), || {
             let mut walk = named.walk();
             move |i: u32| walk.entry(i)
-        })
-        .0
+        });
+        (band, if FRONT { ceilings } else { 0 })
+    }
+
+    /// The stage's scores over the rows a host named, by their naming.
+    /// The rows of a lent tree's match are scored by the match's own two
+    /// numbers, any other naming by what each row holds. Behind a draw
+    /// the rows stand in the draw's order: each is read by a search,
+    /// once, and no cursor is kept. The count of the rows written the
+    /// ceiling comes back beside the band where `FRONT`, and zero where
+    /// not.
+    #[inline(always)]
+    fn rank_rows<const FRONT: bool>(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+        named: AffinityRows<'_>,
+    ) -> (TieBand, u32) {
+        match named.tree {
+            Some(tree) => self.rank_tree::<FRONT>(facts, candidates, kept, out, named, tree),
+            None if named.drawn() => self.rank_drawn::<FRONT>(facts, candidates, kept, out, named),
+            None => self.rank_named::<FRONT>(facts, candidates, kept, out, named),
+        }
+    }
+
+    /// The front's answer over the rows a host named: the scores of the
+    /// plain entry and the stage's word of them. The stage says its count
+    /// of the rows at the ceiling only where the count is under a
+    /// decision's targets ([`MAX_TARGETS`]) and not every row. A decision
+    /// by rank puts so few rows in front only for a caller of the first
+    /// target, who would read the word off the scores
+    /// ([`ScoreFront::of`]), and asks a caller of more as if nothing were
+    /// said. A count of the targets or more, and rows that stand alike,
+    /// stay unsaid: said, they would change which rows a caller of more
+    /// is asked of. Under the fleet's KV gate every row stands alike. Out
+    /// of line, so the pass over a column keeps the code it had.
+    #[inline(never)]
+    fn front_named(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+        named: AffinityRows<'_>,
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    ) -> (TieBand, ScoreFront) {
+        if self.gates.kv_imbalanced(candidates, kept, load) {
+            self.unjudge();
+            return (neutral(out), ScoreFront::Unsaid);
+        }
+        let (band, ceilings) = if self.decays() {
+            // One pass of its own, whatever feeds the decision.
+            self.rank_decayed(facts, candidates, kept, out, load)
+        } else {
+            self.rank_rows::<true>(facts, candidates, kept, out, named)
+        };
+        let said = if (ceilings as usize) < MAX_TARGETS.min(out.len()) {
+            ScoreFront::At(ceilings)
+        } else {
+            ScoreFront::Unsaid
+        };
+        (band, said)
     }
 }
 
@@ -1086,14 +1196,34 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
     }
 
     /// Row by row, unless the fleet's KV gate is configured: that gate
-    /// reads every row. Nor where the stage draws under a temperature or
-    /// decays under a decay: each weighs every holder of the request, as
-    /// the classic policy reads each holder under its selection
-    /// temperature and under its decay, and a sample's rows name the
-    /// deepest holders alone. The profile of such a stage takes no sample,
-    /// and its pool is read whole.
+    /// reads every row.
     fn row_wise(&self) -> bool {
-        !self.gates.kv_configured() && !(TEMPERED && self.temperature > 0.0) && !self.decays()
+        !self.gates.kv_configured()
+    }
+
+    /// Yes: the spill gate holds a holder against the mean of the requests
+    /// in flight of the rows handed, and a configured KV gate reads the
+    /// hottest and the coldest of them.
+    fn orders_by_its_rows(&self) -> bool {
+        true
+    }
+
+    /// Yes where the stage draws under a temperature or decays under a
+    /// decay: each weighs every holder of the request, as the classic
+    /// policy reads each holder under its selection temperature and under
+    /// its decay, and a sample's cap names the deepest holders alone.
+    /// Behind a draw the stage is then handed every holder beside the
+    /// rows drawn, and takes its draw and its decay's floor over them.
+    /// Yes under an accounting time too: a placement the engines have not
+    /// reported may be deeper than every holder a sample's cap names, and
+    /// the classic policy reads its sample beside the holders under its
+    /// accounting. The stage is then handed each worker the index or the
+    /// record of sent prefixes names for the request.
+    /// Under the fleet's KV gate the stage is not row-wise
+    /// ([`Self::row_wise`]): its profile then reads the pool whole,
+    /// whatever is said here.
+    fn weighs_every_holder(&self) -> bool {
+        (TEMPERED && (self.temperature > 0.0 || self.accounts)) || self.decays()
     }
 
     /// A holder of the deepest match, a row under the gate, a row over it.
@@ -1202,7 +1332,9 @@ impl<const TEMPERED: bool> Scorer for PrefixAffinity<TEMPERED> {
 
 impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
     /// The pass counts the rows it writes the ceiling. Under the fleet's
-    /// KV gate every row stands alike. The rows a host named say nothing.
+    /// KV gate every row stands alike. Of the rows a host named the stage
+    /// says a count under a decision's targets alone
+    /// ([`PrefixAffinity::front_named`]).
     fn score_front_with(
         &self,
         facts: &RequestFacts<'_>,
@@ -1212,11 +1344,8 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> (TieBand, ScoreFront) {
-        if facts.named_alone().is_some() {
-            return (
-                self.score_with(facts, candidates, asked, out, load),
-                ScoreFront::Unsaid,
-            );
+        if let Some(named) = facts.named_alone() {
+            return self.front_named(facts, candidates, asked, out, named, load);
         }
         if self.gates.kv_imbalanced(candidates, asked, load) {
             self.unjudge();
@@ -1240,8 +1369,9 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
         (band, said)
     }
 
-    // The front's named path calls this whole scorer. Keep it out of
-    // the pass over a column.
+    // Out of line: the plain entry's whole body, one call behind the
+    // trait's method, so a change around that caller leaves this code
+    // as it is.
     #[inline(never)]
     fn score_with(
         &self,
@@ -1264,15 +1394,9 @@ impl<const TEMPERED: bool> ReadsLoad for PrefixAffinity<TEMPERED> {
         // answer out of line, so a pass over a column keeps the code it
         // had: one entry a candidate, and a kept row reads its own.
         if let Some(named) = facts.named_alone() {
-            // The rows of a lent tree's match are scored by the match's
-            // own two numbers, any other naming by what each row holds.
-            // Behind a draw the rows stand in the draw's order: each is
-            // read by a search, once, and no cursor is kept.
-            return match named.tree {
-                Some(tree) => self.rank_tree(facts, candidates, kept, out, named, tree),
-                None if named.drawn() => self.rank_drawn(facts, candidates, kept, out, named),
-                None => self.rank_named(facts, candidates, kept, out, named),
-            };
+            return self
+                .rank_rows::<false>(facts, candidates, kept, out, named)
+                .0;
         }
         let column = facts.affinity;
         self.rank(facts, candidates, kept, out, Feed::Column(column), || {
@@ -1339,6 +1463,14 @@ impl Scorer for KvPressure {
 /// has anything in flight. When the stage takes a request its worker scores
 /// `1.0` and every other `0.0`; otherwise every row scores alike. A fleet
 /// with no warming worker returns before any counter moves.
+///
+/// The stage takes its turn where the classic policy warms: on that
+/// policy's road of cache events, which a request with token ids takes
+/// over a model whose index holds a block. A request hashed by its text
+/// scores every row alike, and so does one that states no prompt: the
+/// stage tells a miss by the blocks the index's events state, and such a
+/// request states none on any row. Over a column none of whose workers
+/// the index holds a block for, nobody warms.
 #[derive(Debug)]
 pub struct WarmupSlice {
     secs_micros: u64,
@@ -1503,6 +1635,17 @@ impl WarmupSlice {
     /// How a pass tells a warming row over a host's column: `None` when
     /// nobody warms. It takes one pass over the column. The fleet's median
     /// is read only where its smallest index is thin against its largest.
+    ///
+    /// Nobody warms over a column none of whose workers the index holds a
+    /// block for, whatever their ages. A column says nothing of its
+    /// model's index, and a list whose model's index holds no block is on
+    /// the classic policy's tree roads, which warm nobody: a pair's side
+    /// reads such a column. One other list reads the same: its workers
+    /// hold no block while workers outside it do. The classic policy is on
+    /// its road of cache events there and slices a miss to a young worker,
+    /// and this pass does not. A host that names its rows knows its index,
+    /// and rules such a list by the rule it is handed
+    /// ([`Scorer::warm_up_rule`]): its young rows warm.
     #[inline(always)]
     fn ruled(&self, column: &[AffinityFacts]) -> Option<Warm<'static>> {
         let mut smallest = u32::MAX;
@@ -1513,7 +1656,7 @@ impl WarmupSlice {
             largest = largest.max(held.indexed_blocks);
             young += usize::from(self.is_young(held));
         }
-        if largest == 0 && young == 0 {
+        if largest == 0 {
             return None;
         }
         // Even the largest index is too low a level to make anyone thin
@@ -1538,10 +1681,11 @@ impl WarmupSlice {
     /// A thin worker is one whatever the fleet's age; workers warming only
     /// because they are young are ones only when the fleet is not all
     /// young. A host that named the rows ruled the same where it derived
-    /// them, or named none (the in-process engine, for a single request
-    /// under an index that holds no block): the pass walks its list beside
-    /// the kept rows of a pool read whole, and searches it a row behind a
-    /// draw (`DRAWN`).
+    /// them, but over a list of no size, whose young rows it names and a
+    /// column's pass does not ([`Self::ruled`]). Or it named none (the
+    /// in-process engine, for a single request under an index that holds
+    /// no block): the pass walks its list beside the kept rows of a pool
+    /// read whole, and searches it a row behind a draw (`DRAWN`).
     fn warming<'a, const DRAWN: bool>(
         &'a self,
         warm: Warm<'a>,
@@ -1690,6 +1834,13 @@ impl Scorer for WarmupSlice {
         !self.gates.kv_configured()
     }
 
+    /// Yes: the spill gate holds a warming worker against the mean of the
+    /// requests in flight of the rows handed, and a configured KV gate
+    /// reads the hottest and the coldest of them.
+    fn orders_by_its_rows(&self) -> bool {
+        true
+    }
+
     /// The row that takes the request scores alone, or every row alike.
     fn spread(&self) -> ScoreSpread {
         ScoreSpread::Levels(1.0)
@@ -1773,7 +1924,17 @@ impl ReadsLoad for WarmupSlice {
         out: &mut [f32],
         load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
     ) -> TieBand {
-        if self.share <= 0.0 || self.gates.kv_imbalanced(candidates, kept, load) {
+        // A request that gives no token ids takes no turn: one hashed by
+        // its text, and one that states no prompt, neither a size nor a
+        // block. The classic policy warms on its road of cache events
+        // alone, and sends such a request to its string tree. The stage
+        // tells a miss by the blocks the index's events state, so the
+        // request would be a miss on every row, whatever was sent. Token
+        // ids under one block state their size and keep their turn, as
+        // that policy warms them.
+        let no_ids = facts.hash_kind == HashKind::Text
+            || (facts.prompt_size() == 0 && facts.block_hashes.is_empty());
+        if self.share <= 0.0 || no_ids || self.gates.kv_imbalanced(candidates, kept, load) {
             return neutral(out);
         }
         // The rows a host named answer out of line, so a pass over a column

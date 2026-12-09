@@ -1,26 +1,30 @@
 //! The read of a local worker's data-parallel (DP) shape, as a step of its
 //! registration.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use async_trait::async_trait;
 use tracing::{debug, warn};
-use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
+use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use super::{
     data::{DpInfo, WorkerKind, WorkerRegistrationWorkflowData},
-    host::{require_host, WorkflowHost},
+    host::{is_pool_tls_superseded, require_host, WorkflowHost, POOL_TLS_SUPERSEDED},
     reach::http_base_url,
     registration::DISCOVER_DP_STEP,
     runtimes::reports_dp,
 };
 use crate::{
-    identity::{basic::ConnectionMode, endpoint::Endpoint},
+    connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
+    identity::{
+        basic::{ConnectionMode, RuntimeType},
+        endpoint::{grpc_base_url, Endpoint},
+    },
     load::{
         counts::FetchFailure,
         monitor::{NativeLoads, WorkerMonitor, ENGINE_LOADS_ROUTE},
     },
-    worker::WorkerSpec,
+    worker::{WorkerSpec, WorkerType},
     UNKNOWN_MODEL_ID,
 };
 
@@ -92,26 +96,78 @@ fn zmq_dp_info(config: &WorkerSpec, labels: &HashMap<String, String>) -> DpInfo 
     }
 }
 
-/// The DP shape the labels hold for the worker at `url`. Labels that name no
-/// size hold none: an engine that runs one rank, or one that cannot take a
-/// rank pin. A size that cannot be used holds none either, and is logged:
-/// the engine named ranks the registration cannot register.
-fn dp_info_of(labels: &HashMap<String, String>, url: &str) -> Option<DpInfo> {
+/// Use a configured width only when the engine reports none. A reported width
+/// of one is authoritative, and malformed metadata still registers a plain worker.
+fn dp_info_of(
+    labels: &HashMap<String, String>,
+    url: &str,
+    fallback: Option<usize>,
+) -> Option<DpInfo> {
     match dp_info_from_labels(labels) {
         Ok(Some(info)) => Some(info),
-        Ok(None) => {
-            debug!(
-                "No DP size among the labels of {}; registering as a single non-DP worker",
-                Endpoint::redacted_str(url)
-            );
-            None
-        }
+        Ok(None) => fallback.filter(|&n| n > 1).map(|dp_size| DpInfo {
+            dp_size,
+            model_id: model_id_from_labels(labels),
+        }),
         Err(e) => {
             warn!(
                 "Unusable DP info for {} ({e}); registering as a single non-DP worker",
                 Endpoint::redacted_str(url)
             );
             None
+        }
+    }
+}
+
+/// A vLLM servicer may manage only part of a DP group, including a slice
+/// starting above rank zero. Before creating workers at ranks 0..count from a
+/// configured count, read its own ranks under the registration probe deadline.
+///
+/// Propagates `Err` only when `policy_guard` becomes stale (policy superseded);
+/// ordinary connect or RPC failures log a warning and fall back to `Ok(None)`.
+async fn vllm_fallback_width<H: WorkflowHost>(
+    host: &H,
+    url: &str,
+    count: usize,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
+) -> Result<Option<usize>, String> {
+    let check_guard = || {
+        if policy_guard.is_some_and(|guard| !guard.is_current()) {
+            return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
+        }
+        Ok(())
+    };
+    check_guard()?;
+    let read = async {
+        let connection = host
+            .engine_connector()
+            .connect_grpc(&grpc_base_url(url), RuntimeType::Vllm)
+            .await?;
+        check_guard()?;
+        let loads = connection
+            .get_loads()
+            .await
+            .map_err(|error| error.to_string())?;
+        if loads.loads.len() == count && loads.names_dp_ranks(count) {
+            Ok(())
+        } else {
+            Err(format!(
+                "GetLoads did not report ranks 0 through {}",
+                count - 1
+            ))
+        }
+    };
+    let deadline = Duration::from_secs(host.registration_settings().health_check_timeout_secs);
+    let result = tokio::time::timeout(deadline, read)
+        .await
+        .map_err(|expired| expired.to_string())
+        .and_then(|answer| answer);
+    match result {
+        Ok(()) => Ok(Some(count)),
+        Err(reason) if reason.contains(POOL_TLS_SUPERSEDED) => Err(reason),
+        Err(reason) => {
+            warn!(worker = %Endpoint::redacted_str(url), count, %reason, "Configured engine count could not be confirmed; registering one worker");
+            Ok(None)
         }
     }
 }
@@ -147,10 +203,8 @@ fn plain_worker_warning(url: &str, ranks: usize, read: &str) -> String {
     )
 }
 
-/// Reads a local worker's DP shape into `dp_info`, on every registration:
-/// how many ranks the worker runs, and the model they serve. A worker left
-/// with no shape registers as one plain worker, and nothing the read finds
-/// fails the registration.
+/// Reads a local worker's DP shape when the host exposes ranks for its role.
+/// A grouped role needs no rank pin or rank-specific load probe.
 ///
 /// A gRPC worker's shape stands in the labels the metadata read left. An
 /// HTTP worker's stands there too, and counts where its runtime's row of the
@@ -179,31 +233,60 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
         }
 
         let config = &context.data.config;
+        let host = require_host(context.data.host.as_ref())?;
+        let rank_aware = host
+            .registration_settings()
+            .dp_aware_for(config.worker_type);
         let labels = &context.data.discovered_labels;
-
         let dp_info = match context.data.connection_mode {
-            // A gRPC worker reports its DP size in its server info, already
-            // flattened into the discovered labels. A missing label means
-            // the engine cannot honor a rank pin: the worker registers as
-            // one plain worker.
-            Some(ConnectionMode::Grpc) => dp_info_of(labels, &config.url),
-            // A ZMQ worker has no metadata route to read: its DP shape is
-            // the spec's own `dp_size` (N engines dialing one socket set),
-            // which the creation expands into rank workers. Engines that
-            // only declare their count at the handshake are not known yet:
-            // the worker registers as one worker, grouped where they
-            // declare several, and no routing policy chooses among them.
-            Some(ConnectionMode::Zmq) => {
-                if config.dp_size.is_none() {
-                    debug!(
-                        "No DP size for ZMQ worker {}: it registers as one worker; give the \
-                         engine count (--zmq-engine-count, or `dp_size` on the worker spec) \
-                         to register one worker per engine",
-                        Endpoint::redacted_str(&config.url)
-                    );
-                }
-                Some(zmq_dp_info(config, labels))
+            // HTTP prefill can still choose a rank for a bootstrap room within
+            // a grouped worker. It needs the reported width, without the load
+            // probe that verifies a set of independently registered workers.
+            Some(ConnectionMode::Http)
+                if !rank_aware && config.worker_type == WorkerType::Prefill =>
+            {
+                context
+                    .data
+                    .detected_runtime_type
+                    .as_deref()
+                    .filter(|runtime| reports_dp(runtime))
+                    .and_then(|_| dp_info_of(labels, &config.url, None))
             }
+            _ if !rank_aware => None,
+            // A gRPC worker reports its DP size in its server info, already
+            // flattened into the discovered labels. The vLLM wire accepts rank
+            // pins independently of its width report. Other servicers either
+            // have no pin or advertise a width as their pin capability.
+            Some(ConnectionMode::Grpc) => {
+                let policy_guard = context.data.check_pool_tls_guard(DISCOVER_DP_STEP)?;
+                let fallback = match (
+                    context.data.detected_runtime_type.as_deref(),
+                    config.dp_size,
+                ) {
+                    (Some("vllm"), Some(count))
+                        if count > 1
+                            && !labels.contains_key("dp_size")
+                            && !labels.contains_key("attn_dp_size") =>
+                    {
+                        vllm_fallback_width(
+                            host.as_ref(),
+                            &config.url,
+                            count,
+                            policy_guard.as_ref(),
+                        )
+                        .await
+                        .map_err(|message| WorkflowError::StepFailed {
+                            step_id: StepId::new(DISCOVER_DP_STEP),
+                            message,
+                        })?
+                    }
+                    _ => None,
+                };
+                dp_info_of(labels, &config.url, fallback)
+            }
+            // An explicitly sized ZMQ endpoint can expose its ranks immediately.
+            // A link whose engines declare the count learns it at the handshake.
+            Some(ConnectionMode::Zmq) => Some(zmq_dp_info(config, labels)),
             _ => {
                 // Over HTTP the DP size stands in the server info of the
                 // runtimes whose row of the table says so, which the
@@ -211,15 +294,16 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                 // reports it there, and a runtime nobody detected has no row.
                 let runtime = context.data.detected_runtime_type.as_deref();
                 if runtime.is_some_and(reports_dp) {
-                    match dp_info_of(labels, &config.url) {
+                    match dp_info_of(labels, &config.url, config.dp_size) {
                         // Rank workers read their loads rank by rank. One
                         // read says whether the engine's route names them
                         // all: an outcome, never an error. A host that
                         // keeps its own load source for the engine reads
                         // them there, and the route is not asked.
                         Some(info) if info.dp_size > 1 => {
-                            let host = require_host(context.data.host.as_ref())?;
-                            let client = context.data.http_client(DISCOVER_DP_STEP)?;
+                            let (client, request_base_url) =
+                                context.data.http_target(DISCOVER_DP_STEP)?;
+                            let request_url = request_base_url.as_deref().unwrap_or(&config.url);
                             let read = WorkerMonitor::<H::Generation>::read_engine_loads(
                                 host.engine_connector().as_ref(),
                                 // The runtime the creation gives the worker.
@@ -229,7 +313,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                                 &client,
                                 // The base the metadata read asked, which a
                                 // poll asks too: a bare address is HTTP.
-                                &http_base_url(&config.url),
+                                &http_base_url(request_url),
                                 config.api_key.as_deref(),
                             )
                             .await;
@@ -271,8 +355,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
         Ok(StepResult::Success)
     }
 
-    fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        true
+    fn is_retryable(&self, error: &WorkflowError) -> bool {
+        !is_pool_tls_superseded(error)
     }
 }
 

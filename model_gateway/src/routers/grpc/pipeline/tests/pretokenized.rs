@@ -138,7 +138,7 @@ impl Bed {
         .await;
         let worker_registry = Arc::new(WorkerRegistry::new());
         register_worker_with_labels(&worker_registry, port, WorkerType::Regular, labels);
-        let deps = PipelineDeps::pair(
+        let deps = PipelineDeps::new(
             worker_registry.clone(),
             Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
             None,
@@ -417,6 +417,58 @@ async fn an_id_past_the_vocabulary_is_refused_before_any_worker_call() {
     );
     assert!(bed.seen_ids().is_empty(), "no worker is spoken to");
     assert_eq!(bed.tokenizer.encodes(), 0);
+}
+
+/// A stop token id is judged by the bound of the prompt's ids, on the generate and the
+/// completions request alike: one the model does not know is refused before any worker call,
+/// naming the id and the bound.
+#[tokio::test]
+async fn a_stop_token_id_past_the_vocabulary_is_refused_before_any_worker_call() {
+    let unknown = VOCAB as u32 + 500;
+    let generate = Bed::new(Endpoint::Chat).await;
+    let completion = Bed::new(Endpoint::Completion).await;
+
+    let answers = [
+        (
+            &generate,
+            generate
+                .generate(json!({
+                    "model": MODEL,
+                    "input_ids": [1, 2, 3],
+                    "sampling_params": {"max_new_tokens": 8, "stop_token_ids": [7, unknown]},
+                    "stream": false,
+                }))
+                .await,
+        ),
+        (
+            &completion,
+            completion
+                .complete(json!({
+                    "model": MODEL,
+                    "prompt": [1, 2, 3],
+                    "max_tokens": 8,
+                    "stop_token_ids": [7, unknown],
+                    "stream": false,
+                }))
+                .await,
+        ),
+    ];
+
+    for (bed, (status, body)) in answers {
+        let body = json_body(&body);
+        assert_eq!(status, http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "stop_token_ids_invalid_id", "{body}");
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(&format!("'{unknown}' is not a token of this model")),
+            "the refusal names the id: {body}"
+        );
+        assert!(
+            message.contains(&format!("holds {VOCAB} tokens")),
+            "the refusal names the vocabulary: {body}"
+        );
+        assert!(bed.seen_ids().is_empty(), "no worker is spoken to");
+    }
 }
 
 /// The engine's embedding table is padded past the tokenizer's last id and the engine samples

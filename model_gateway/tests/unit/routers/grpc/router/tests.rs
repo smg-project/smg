@@ -27,7 +27,7 @@ use super::*;
 use crate::{
     config::{
         test_support::{epd_routing_mode, pd_routing_mode, regular_routing_mode},
-        GroupedDpSticky, ParserChoice, RoutingMode,
+        GroupedDpSticky, RoutingMode,
     },
     rate_limit::{
         RateLimitBackend, ReserveOutcome, ReserveRequest, SharedReservationHandle, UsageSettlement,
@@ -37,7 +37,7 @@ use crate::{
         common::stages::RateLimitOutcome,
         test_engine::serve_on_loopback,
         testing::{
-            grpc_config, grpc_ctx, grpc_ctx_from, grpc_ctx_over_stores, grpc_ctx_with_parsers,
+            grpc_config, grpc_ctx, grpc_ctx_from, grpc_ctx_over_stores, grpc_ctx_with_tool_parser,
             mcp_orchestrator, unreadable_model_dir,
         },
     },
@@ -179,7 +179,6 @@ fn pipelines_of(router: &GrpcRouter) -> Vec<&RequestPipeline> {
         Some(&router.pipeline),
         Some(&router.messages_pipeline),
         Some(&router.completion_pipeline),
-        router.harmony_pipeline.as_ref(),
         router.embedding_pipeline.as_ref(),
         router.classify_pipeline.as_ref(),
         router.decisions_pipeline.as_ref(),
@@ -1274,77 +1273,6 @@ async fn epd_router_501s_responses_and_cancel() {
     assert_eq!(cancel.status(), StatusCode::NOT_IMPLEMENTED);
 }
 
-/// The router keeps its pick of the chat pipeline: in the regular mode a model whose worker's
-/// card marks the Harmony family by an architecture, a model type or a part of its id goes to
-/// the Harmony pipeline, a model with no worker by its name alone, and every other model to the
-/// regular pipeline; the EPD mode builds no Harmony pipeline, so every chat request takes its
-/// one chat pipeline.
-#[tokio::test]
-async fn the_chat_pipeline_is_picked_by_what_the_cards_of_a_models_workers_say() {
-    fn chat(model: &str) -> Arc<ChatCompletionRequest> {
-        Arc::new(
-            serde_json::from_value(
-                json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}),
-            )
-            .expect("a chat request"),
-        )
-    }
-    let ctx = grpc_ctx(regular_routing_mode()).await;
-    for (at, card) in [
-        ModelCard::new("openai/gpt-oss-20b"),
-        ModelCard::new("by-architecture").with_architectures(vec!["GptOssForCausalLM".to_string()]),
-        ModelCard::new("by-model-type").with_hf_model_type("gpt_oss"),
-        ModelCard::new("plain"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let worker = BasicWorkerBuilder::new(format!("grpc://worker-{at}:30000"))
-            .worker_type(WorkerType::Regular)
-            .connection_mode(ConnectionMode::Grpc)
-            .model(card)
-            .health_config(HealthCheckConfig {
-                disable_health_check: true,
-                ..Default::default()
-            })
-            .build();
-        ctx.worker_registry
-            .register(Arc::new(worker))
-            .expect("register worker");
-    }
-    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
-    let harmony = router
-        .harmony_pipeline
-        .as_ref()
-        .expect("the regular mode builds the Harmony pipeline");
-    let takes_harmony = |model: &str| {
-        let Ok((_, _, pipeline)) = router.chat_request_for_pipeline(chat(model), model) else {
-            panic!("the chat request of {model} is refused");
-        };
-        std::ptr::eq(pipeline, harmony)
-    };
-    for model in [
-        "openai/gpt-oss-20b",
-        "by-architecture",
-        "by-model-type",
-        "acme/GPT-OSS-tune",
-    ] {
-        assert!(takes_harmony(model), "{model}");
-    }
-    for model in ["plain", "acme/unregistered"] {
-        assert!(!takes_harmony(model), "{model}");
-    }
-
-    let ctx = grpc_ctx(epd_routing_mode()).await;
-    let router = GrpcRouter::new(&ctx, Mode::EncodePrefillDecode).expect("epd router");
-    assert!(router.harmony_pipeline.is_none());
-    let model = "openai/gpt-oss-20b";
-    let Ok((_, _, pipeline)) = router.chat_request_for_pipeline(chat(model), model) else {
-        panic!("the chat request of {model} is refused");
-    };
-    assert!(std::ptr::eq(pipeline, &router.pipeline));
-}
-
 /// A Responses request addressed to an alias must reach the Responses
 /// layer under the canonical model ID. That layer builds its SSE events
 /// and tool-call responses from this request rather than from the pipeline
@@ -1838,18 +1766,68 @@ async fn chat(
     model: &str,
     headers: &HeaderMap,
 ) -> (StatusCode, Option<String>, serde_json::Value) {
+    chat_bearing(router, model, headers, "x-smg-parser").await
+}
+
+/// [`chat`], with the response header `named` in the parser header's place.
+async fn chat_bearing(
+    router: &GrpcRouter,
+    model: &str,
+    headers: &HeaderMap,
+    named: &str,
+) -> (StatusCode, Option<String>, serde_json::Value) {
     let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-    let body: ChatCompletionRequest = serde_json::from_value(json!({
-        "model": model, "separate_reasoning": true,
+    let response = router
+        .route_chat(
+            Some(headers),
+            &tenant_meta,
+            Arc::new(chat_request(model, false)),
+            model,
+        )
+        .await;
+    let status = response.status();
+    let parser = response
+        .headers()
+        .get(named)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let body = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes)}));
+    (status, parser, body)
+}
+
+/// The request of [`chat`] for `model`, streamed or not.
+fn chat_request(model: &str, stream: bool) -> ChatCompletionRequest {
+    serde_json::from_value(json!({
+        "model": model, "separate_reasoning": true, "stream": stream,
         "messages": [{"role": "user", "content": "hi"}],
         "tools": [{"type": "function", "function": {
             "name": "lookup",
             "parameters": {"type": "object", "properties": {"q": {"type": "integer"}}}
         }}]
     }))
-    .expect("chat request");
+    .expect("chat request")
+}
+
+/// [`chat`] streamed: the status, the `x-smg-parser` response header, and
+/// the stream's chunks folded into the plain answer's shape (the deltas of
+/// the message joined in order, each call's name and arguments joined under
+/// its index, the last finish reason), so one set of checks reads both.
+async fn chat_streamed(
+    router: &GrpcRouter,
+    model: &str,
+    headers: &HeaderMap,
+) -> (StatusCode, Option<String>, serde_json::Value) {
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let response = router
-        .route_chat(Some(headers), &tenant_meta, Arc::new(body), model)
+        .route_chat(
+            Some(headers),
+            &tenant_meta,
+            Arc::new(chat_request(model, true)),
+            model,
+        )
         .await;
     let status = response.status();
     let parser = response
@@ -1859,9 +1837,46 @@ async fn chat(
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("body");
-    let body = serde_json::from_slice(&bytes)
-        .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes)}));
-    (status, parser, body)
+    let (mut thought, mut content, mut finish) = (String::new(), String::new(), json!(null));
+    let mut calls: Vec<(String, String)> = Vec::new();
+    for data in String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+    {
+        let chunk: serde_json::Value = serde_json::from_str(data).expect("chunk json");
+        let Some(choice) = chunk["choices"].get(0) else {
+            continue;
+        };
+        let delta = &choice["delta"];
+        thought.push_str(delta["reasoning_content"].as_str().unwrap_or_default());
+        content.push_str(delta["content"].as_str().unwrap_or_default());
+        for call in delta["tool_calls"].as_array().into_iter().flatten() {
+            let index = call["index"].as_u64().unwrap_or_default() as usize;
+            if calls.len() <= index {
+                calls.resize_with(index + 1, Default::default);
+            }
+            let function = &call["function"];
+            calls[index]
+                .0
+                .push_str(function["name"].as_str().unwrap_or_default());
+            calls[index]
+                .1
+                .push_str(function["arguments"].as_str().unwrap_or_default());
+        }
+        if !choice["finish_reason"].is_null() {
+            finish = choice["finish_reason"].clone();
+        }
+    }
+    let tool_calls: Vec<serde_json::Value> = calls
+        .into_iter()
+        .map(|(name, arguments)| json!({"function": {"name": name, "arguments": arguments}}))
+        .collect();
+    let answer = json!({"choices": [{
+        "message": {"reasoning_content": thought, "content": content, "tool_calls": tool_calls},
+        "finish_reason": finish,
+    }]});
+    (status, parser, answer)
 }
 
 /// One Responses turn for `model` through `router` under `headers`, with
@@ -1873,6 +1888,18 @@ async fn responses(
     model: &str,
     headers: &HeaderMap,
     stream: bool,
+) -> (StatusCode, Option<String>, String) {
+    responses_bearing(router, model, headers, stream, "x-smg-parser").await
+}
+
+/// [`responses`], with the response header `named` in the parser header's
+/// place.
+async fn responses_bearing(
+    router: &GrpcRouter,
+    model: &str,
+    headers: &HeaderMap,
+    stream: bool,
+    named: &str,
 ) -> (StatusCode, Option<String>, String) {
     let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     let body: ResponsesRequest = serde_json::from_value(json!({
@@ -1887,7 +1914,7 @@ async fn responses(
     let status = response.status();
     let parser = response
         .headers()
-        .get("x-smg-parser")
+        .get(named)
         .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -1909,11 +1936,10 @@ const V13_OUTPUT_ID: u32 = 101;
 const V13_CHAT_TEMPLATE: &str =
     "{% for message in messages %}[INST]{{ message.content }}[/INST]{% endfor %}";
 
-/// One gateway serving two families under `--parser symphony
-/// --tool-call-parser mistral_v13`, in both modes: the fleet-wide name's
+/// One gateway serving two families under `--tool-call-parser mistral_v13`, in both modes: the fleet-wide name's
 /// table reads the model the registry knows, whose workers label no parser,
 /// ahead of the registry's own table, as it reads the model the registry
-/// does not know; both answers name Symphony.
+/// does not know; both answers carry the thought, content and call.
 #[tokio::test]
 async fn the_fleet_wide_names_read_a_model_the_registry_knows_ahead_of_its_table() {
     assert_eq!(
@@ -1922,12 +1948,7 @@ async fn the_fleet_wide_names_read_a_model_the_registry_knows_ahead_of_its_table
     );
     assert_eq!(::symphony::formats::table_for(UNKNOWN_MODEL), None);
     for mode in [Mode::Regular, Mode::PrefillDecode] {
-        let ctx = grpc_ctx_with_parsers(
-            routing_mode(mode),
-            ParserChoice::Symphony,
-            Some("mistral_v13"),
-        )
-        .await;
+        let ctx = grpc_ctx_with_tool_parser(routing_mode(mode), Some("mistral_v13")).await;
         for model in [KNOWN_MODEL, UNKNOWN_MODEL] {
             register_tokenizer_for(&ctx, model, V13_CHAT_TEMPLATE, (V13_OUTPUT, V13_OUTPUT_ID))
                 .await;
@@ -1947,11 +1968,7 @@ async fn the_fleet_wide_names_read_a_model_the_registry_knows_ahead_of_its_table
         for model in [KNOWN_MODEL, UNKNOWN_MODEL] {
             let (status, parser, answer) = chat(&router, model, &HeaderMap::new()).await;
             assert_eq!(status, StatusCode::OK, "{mode:?} {model}: {answer}");
-            assert_eq!(
-                parser.as_deref(),
-                Some("symphony"),
-                "{mode:?} {model}: {answer}"
-            );
+            assert_eq!(parser.as_deref(), None, "{mode:?} {model}: {answer}");
             let message = &answer["choices"][0]["message"];
             assert_eq!(
                 message["reasoning_content"], "plan",
@@ -1981,12 +1998,7 @@ async fn the_fleet_wide_names_read_a_model_the_registry_knows_ahead_of_its_table
 /// the caller got wrong.
 #[tokio::test]
 async fn an_answer_above_the_receive_bound_reads_502_through_the_router() {
-    let ctx = grpc_ctx_with_parsers(
-        routing_mode(Mode::Regular),
-        ParserChoice::Symphony,
-        Some("mistral_v13"),
-    )
-    .await;
+    let ctx = grpc_ctx_with_tool_parser(routing_mode(Mode::Regular), Some("mistral_v13")).await;
     register_tokenizer_for(
         &ctx,
         KNOWN_MODEL,
@@ -2008,15 +2020,11 @@ async fn an_answer_above_the_receive_bound_reads_502_through_the_router() {
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{answer}");
 }
 
-/// One gateway under `--parser symphony` with no parser names: the model the registry does
-/// not know is read by the legacy parsers, its answer says so, and the request is counted
-/// once, under `no_table` and no table; a second request counts a second; the model the
-/// registry knows is read by its table and counts nothing. The count is the pipeline's one
-/// per request, where request building decides the reader.
+/// A served name absent from the table registry preserves ordinary content.
 #[tokio::test]
-async fn a_request_the_legacy_parsers_read_under_symphony_is_counted_once_through_the_pipeline() {
-    let ctx =
-        grpc_ctx_with_parsers(routing_mode(Mode::Regular), ParserChoice::Symphony, None).await;
+async fn an_unknown_model_returns_its_content_under_symphony() {
+    let unknown = "acme/unlisted-checkpoint";
+    let ctx = grpc_ctx_with_tool_parser(routing_mode(Mode::Regular), None).await;
     register_tokenizer_for(
         &ctx,
         KNOWN_MODEL,
@@ -2026,15 +2034,12 @@ async fn a_request_the_legacy_parsers_read_under_symphony_is_counted_once_throug
     .await;
     register_tokenizer_for(
         &ctx,
-        UNKNOWN_MODEL,
+        unknown,
         V13_CHAT_TEMPLATE,
         (V13_OUTPUT, V13_OUTPUT_ID),
     )
     .await;
-    for (model, output_id) in [
-        (KNOWN_MODEL, TABLE_OUTPUT_ID),
-        (UNKNOWN_MODEL, V13_OUTPUT_ID),
-    ] {
+    for (model, output_id) in [(KNOWN_MODEL, TABLE_OUTPUT_ID), (unknown, V13_OUTPUT_ID)] {
         let port = spawn_engine(vec![output_id]).await;
         register_worker(
             &ctx,
@@ -2044,50 +2049,20 @@ async fn a_request_the_legacy_parsers_read_under_symphony_is_counted_once_throug
         );
     }
     let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
-    // A recorder of this test's own: the runtime is single-threaded, so it sees every
-    // record of the requests below.
-    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
-    let guard = metrics::set_default_local_recorder(&recorder);
-    let fallback_lines = |scrape: &str| -> Vec<String> {
-        scrape
-            .lines()
-            .filter(|line| line.starts_with("smg_symphony_fallback_total"))
-            .map(str::to_string)
-            .collect()
-    };
-    for count in [" 1", " 2"] {
-        let (status, parser, answer) = chat(&router, UNKNOWN_MODEL, &HeaderMap::new()).await;
-        assert_eq!(status, StatusCode::OK, "{answer}");
-        assert_eq!(parser.as_deref(), Some("legacy"), "{answer}");
-        let lines = fallback_lines(&handle.render());
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].contains("reason=\"no_table\"")
-                && lines[0].contains("table=\"none\"")
-                && lines[0].ends_with(count),
-            "{}",
-            lines[0]
-        );
-    }
+    let (status, parser, answer) = chat(&router, unknown, &HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(parser.as_deref(), None, "{answer}");
+    assert_eq!(answer["choices"][0]["message"]["content"], V13_OUTPUT);
     let (status, parser, answer) = chat(&router, KNOWN_MODEL, &HeaderMap::new()).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!(parser.as_deref(), Some("symphony"), "{answer}");
-    let lines = fallback_lines(&handle.render());
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].ends_with(" 2"), "{}", lines[0]);
-    drop(guard);
+    assert_eq!(parser.as_deref(), None, "{answer}");
 }
 
-/// A Responses turn names the parser that read it as the chat route does,
-/// on its JSON answer and on its SSE answer, in both modes: Symphony under
-/// the default (the registry's table for the model), the legacy parsers
-/// under the request's `X-SMG-Parser: legacy`; the chat answer of the same
-/// request says the same.
+/// Chat and Responses omit parser-selection metadata on buffered and streamed responses.
 #[tokio::test]
-async fn a_responses_answer_names_the_parser_the_chat_route_names() {
+async fn chat_and_responses_omit_the_parser_header() {
     for mode in [Mode::Regular, Mode::PrefillDecode] {
-        let ctx = grpc_ctx_with_parsers(routing_mode(mode), ParserChoice::Symphony, None).await;
+        let ctx = grpc_ctx_with_tool_parser(routing_mode(mode), None).await;
         register_tokenizer_for(
             &ctx,
             KNOWN_MODEL,
@@ -2105,35 +2080,464 @@ async fn a_responses_answer_names_the_parser_the_chat_route_names() {
             );
         }
         let router = GrpcRouter::new(&ctx, mode).expect("router");
-        let mut legacy = HeaderMap::new();
-        legacy.insert("x-smg-parser", HeaderValue::from_static("legacy"));
-        for (headers, reader) in [(HeaderMap::new(), "symphony"), (legacy, "legacy")] {
-            let (status, parser, answer) = chat(&router, KNOWN_MODEL, &headers).await;
-            assert_eq!(status, StatusCode::OK, "{mode:?} {reader}: {answer}");
-            assert_eq!(
-                parser.as_deref(),
-                Some(reader),
-                "{mode:?} chat under {reader}: {answer}"
-            );
-            for stream in [false, true] {
-                let (status, parser, answer) =
-                    responses(&router, KNOWN_MODEL, &headers, stream).await;
-                assert_eq!(
-                    status,
-                    StatusCode::OK,
-                    "{mode:?} {reader}, stream {stream}: {answer}"
-                );
-                assert_eq!(
-                    parser.as_deref(),
-                    Some(reader),
-                    "{mode:?} responses under {reader}, stream {stream}: {answer}"
-                );
-                assert!(
-                    answer.contains("lookup"),
-                    "{mode:?} {reader}, stream {stream}: {answer}"
+        let (status, header, answer) = chat(&router, KNOWN_MODEL, &HeaderMap::new()).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert!(header.is_none());
+        for stream in [false, true] {
+            let (status, header, answer) =
+                responses(&router, KNOWN_MODEL, &HeaderMap::new(), stream).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert!(header.is_none());
+        }
+    }
+}
+
+/// The marked card selects the Responses format for buffered and streamed requests,
+/// including requests with a different gateway default or the retired parser header.
+#[tokio::test]
+async fn a_responses_turn_of_the_model_the_cards_mark_is_read_by_its_table() {
+    let mut legacy = HeaderMap::new();
+    legacy.insert("x-smg-parser", HeaderValue::from_static("legacy"));
+    for (tool_parser, headers) in [
+        (None, HeaderMap::new()),
+        (Some("plain"), HeaderMap::new()),
+        (None, legacy),
+    ] {
+        for mode in [Mode::Regular, Mode::PrefillDecode] {
+            let ctx = grpc_ctx_with_tool_parser(routing_mode(mode), tool_parser).await;
+            register_tokenizer_for(
+                &ctx,
+                MARKED_MODEL,
+                MARKED_CHAT_TEMPLATE,
+                (MARKED_OUTPUT, MARKED_OUTPUT_ID),
+            )
+            .await;
+            for worker_type in roles(mode) {
+                let port = spawn_engine(vec![MARKED_OUTPUT_ID]).await;
+                register_worker(
+                    &ctx,
+                    &format!("grpc://127.0.0.1:{port}"),
+                    *worker_type,
+                    ModelCard::new(MARKED_MODEL),
                 );
             }
+            let router = GrpcRouter::new(&ctx, mode).expect("router");
+            for stream in [false, true] {
+                let (status, parser, body) =
+                    responses(&router, MARKED_MODEL, &headers, stream).await;
+                let case = format!("{tool_parser:?} {headers:?} {mode:?} stream={stream}: {body}");
+                assert_eq!(status, StatusCode::OK, "{case}");
+                assert_eq!(parser, None, "{case}");
+                let response: serde_json::Value = if stream {
+                    let frame = body
+                        .split("\n\n")
+                        .find(|frame| frame.starts_with("event: response.completed\n"))
+                        .unwrap_or_else(|| panic!("no completed event: {case}"));
+                    sse_event(frame, "response.completed")["response"].clone()
+                } else {
+                    serde_json::from_str(&body).expect("response json")
+                };
+                let output = response["output"].as_array().cloned().unwrap_or_default();
+                let kinds: Vec<&str> = output
+                    .iter()
+                    .map(|item| item["type"].as_str().unwrap_or_default())
+                    .collect();
+                assert_eq!(kinds, ["reasoning", "function_call"], "{case}");
+                assert_eq!(output[0]["content"][0]["text"], "plan", "{case}");
+                assert_eq!(output[1]["name"], "lookup", "{case}");
+                let arguments: serde_json::Value =
+                    serde_json::from_str(output[1]["arguments"].as_str().unwrap_or_default())
+                        .unwrap_or_else(|_| json!({}));
+                assert_eq!(arguments, json!({"q": 1}), "{case}");
+            }
         }
+    }
+}
+
+/// A Responses turn bears the session id its request was issued, under the
+/// header the chat route writes it under, on its JSON answer and on its SSE
+/// answer. The gateway's engine runs a spec whose sessions rule issues ids
+/// under `x-talk`. A request states the gateway's own id of it and brings no
+/// key: its chat answer says the id, and each Responses answer of the same
+/// own id says the same one. A request that brings the id back is issued
+/// none, and its answers bear no such header.
+#[tokio::test]
+async fn a_responses_answer_bears_the_session_id_the_chat_route_bears() {
+    use smg_grand_central::document::PolicySpec;
+
+    use crate::{
+        config::RouterConfig, middleware::request_id::OWN_REQUEST_ID,
+        routers::common::placement::tests::engine_on,
+    };
+
+    let mode = Mode::Regular;
+    let ctx = grpc_ctx(routing_mode(mode)).await;
+    register_tokenizer_for(
+        &ctx,
+        KNOWN_MODEL,
+        CHAT_TEMPLATE,
+        (TABLE_OUTPUT, TABLE_OUTPUT_ID),
+    )
+    .await;
+    let port = spawn_engine(vec![TABLE_OUTPUT_ID]).await;
+    let url = format!("grpc://127.0.0.1:{port}");
+    register_worker(&ctx, &url, WorkerType::Regular, ModelCard::new(KNOWN_MODEL));
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = json!({"sticky_header": "x-talk", "issue_session_id": true});
+    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let settings = RouterConfig::default();
+    let spec = settings.hosted_policy(&document, &settings.stage_table(None));
+    engine_on(
+        &ctx.policy_registry,
+        spec.expect("the gateway's check takes the word"),
+    );
+    let router = GrpcRouter::new(&ctx, mode).expect("router");
+
+    let mut keyless = HeaderMap::new();
+    keyless.insert(&OWN_REQUEST_ID, HeaderValue::from_static("req-1"));
+    let (status, id, answer) = chat_bearing(&router, KNOWN_MODEL, &keyless, "x-talk").await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let id = id.expect("the chat answer bears the issued id");
+    assert_eq!(id.len(), 32, "{id}");
+    let mut keyed = keyless.clone();
+    keyed.insert("x-talk", HeaderValue::from_str(&id).expect("a value"));
+    for stream in [false, true] {
+        let (status, issued, answer) =
+            responses_bearing(&router, KNOWN_MODEL, &keyless, stream, "x-talk").await;
+        assert_eq!(status, StatusCode::OK, "stream {stream}: {answer}");
+        assert_eq!(issued.as_deref(), Some(id.as_str()), "stream {stream}");
+        let (status, issued, answer) =
+            responses_bearing(&router, KNOWN_MODEL, &keyed, stream, "x-talk").await;
+        assert_eq!(status, StatusCode::OK, "stream {stream}, keyed: {answer}");
+        assert_eq!(issued, None, "stream {stream}, keyed");
+    }
+}
+
+/// A served name whose id holds the part a table's row is marked by
+/// (`symphony::formats::table_for_card`).
+const MARKED_MODEL: &str = "acme/gpt-oss-test";
+/// The output the marked table reads: a thought and one call of the declared
+/// `lookup` tool.
+const MARKED_OUTPUT: &str = "<|channel|>analysis<|message|>plan<|end|><|start|>assistant\
+                             <|channel|>commentary to=functions.lookup <|constrain|>json\
+                             <|message|>{\"q\": 1}<|call|>";
+const MARKED_OUTPUT_ID: u32 = 102;
+/// A chat template whose generation prompt ends at the turn opener the marked
+/// table replays from.
+const MARKED_CHAT_TEMPLATE: &str = "{% for message in messages %}<|start|>{{ message.role }}\
+                                    <|message|>{{ message.content }}<|end|>{% endfor %}\
+                                    {% if add_generation_prompt %}<|start|>assistant{% endif %}";
+
+/// The marked table separates the thought and tool call on regular and PD workers.
+#[tokio::test]
+async fn a_model_with_a_marked_card_uses_its_table() {
+    assert_eq!(
+        ::symphony::formats::table_for_card::<&str>(&[], None, MARKED_MODEL)
+            .map(|table| table.name()),
+        Some("gpt_oss")
+    );
+    for mode in [Mode::Regular, Mode::PrefillDecode] {
+        let ctx = grpc_ctx_with_tool_parser(routing_mode(mode), None).await;
+        register_tokenizer_for(
+            &ctx,
+            MARKED_MODEL,
+            MARKED_CHAT_TEMPLATE,
+            (MARKED_OUTPUT, MARKED_OUTPUT_ID),
+        )
+        .await;
+        for worker_type in roles(mode) {
+            let port = spawn_engine(vec![MARKED_OUTPUT_ID]).await;
+            register_worker(
+                &ctx,
+                &format!("grpc://127.0.0.1:{port}"),
+                *worker_type,
+                ModelCard::new(MARKED_MODEL),
+            );
+        }
+        let router = GrpcRouter::new(&ctx, mode).expect("router");
+        for stream in [false, true] {
+            let (status, parser, answer) = if stream {
+                chat_streamed(&router, MARKED_MODEL, &HeaderMap::new()).await
+            } else {
+                chat(&router, MARKED_MODEL, &HeaderMap::new()).await
+            };
+            let at = format!("{mode:?}, stream {stream}: {answer}");
+            assert_eq!(status, StatusCode::OK, "{at}");
+            assert_eq!(parser.as_deref(), None, "{at}");
+            let message = &answer["choices"][0]["message"];
+            assert_eq!(message["reasoning_content"], "plan", "{at}");
+            assert_eq!(
+                message["tool_calls"].as_array().map(Vec::len),
+                Some(1),
+                "{at}"
+            );
+            let call = &message["tool_calls"][0]["function"];
+            assert_eq!(call["name"], "lookup", "{at}");
+            let arguments: serde_json::Value =
+                serde_json::from_str(call["arguments"].as_str().unwrap_or_default())
+                    .unwrap_or_else(|_| json!({}));
+            assert_eq!(arguments["q"], 1, "{at}");
+            assert_eq!(answer["choices"][0]["finish_reason"], "tool_calls", "{at}");
+        }
+    }
+}
+
+/// One Messages request for the marked model through `router`, streamed or
+/// not, with the `lookup` tool declared: the status, the `x-smg-parser`
+/// response header, and the message. A stream's events are folded into the
+/// whole message's shape (each block as its start event opens it, its
+/// thinking and text deltas joined into it, a `tool_use` block's input read
+/// from its joined `input_json_delta` parts, the stop reason of the
+/// `message_delta`), so one set of checks reads both.
+async fn marked_message(
+    router: &GrpcRouter,
+    stream: bool,
+) -> (StatusCode, Option<String>, serde_json::Value) {
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body = json!({
+        "model": MARKED_MODEL, "max_tokens": 64, "stream": stream,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{
+            "name": "lookup",
+            "input_schema": {"type": "object", "properties": {"q": {"type": "integer"}}}
+        }]
+    });
+    let response = router
+        .route_messages(
+            None,
+            &tenant_meta,
+            Arc::new(message_request(body)),
+            MARKED_MODEL,
+        )
+        .await;
+    let status = response.status();
+    let parser = response
+        .headers()
+        .get("x-smg-parser")
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let text = String::from_utf8_lossy(&bytes);
+    if !stream {
+        let message: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_else(|_| json!(text));
+        return (status, parser, message);
+    }
+    let (mut content, mut inputs, mut stop_reason) = (Vec::new(), Vec::new(), json!(null));
+    for data in text.lines().filter_map(|line| line.strip_prefix("data: ")) {
+        let event: serde_json::Value = serde_json::from_str(data).expect("event json");
+        let delta = &event["delta"];
+        match event["type"].as_str() {
+            Some("content_block_start") => {
+                content.push(event["content_block"].clone());
+                inputs.push(String::new());
+            }
+            Some("content_block_delta") => {
+                let index = event["index"].as_u64().unwrap_or_default() as usize;
+                let (Some(block), Some(input)) = (content.get_mut(index), inputs.get_mut(index))
+                else {
+                    continue;
+                };
+                match delta["type"].as_str() {
+                    Some("thinking_delta") => {
+                        let joined = format!(
+                            "{}{}",
+                            block["thinking"].as_str().unwrap_or_default(),
+                            delta["thinking"].as_str().unwrap_or_default()
+                        );
+                        block["thinking"] = json!(joined);
+                    }
+                    Some("text_delta") => {
+                        let joined = format!(
+                            "{}{}",
+                            block["text"].as_str().unwrap_or_default(),
+                            delta["text"].as_str().unwrap_or_default()
+                        );
+                        block["text"] = json!(joined);
+                    }
+                    Some("input_json_delta") => {
+                        input.push_str(delta["partial_json"].as_str().unwrap_or_default());
+                    }
+                    _ => {}
+                }
+            }
+            Some("message_delta") => stop_reason = delta["stop_reason"].clone(),
+            _ => {}
+        }
+    }
+    for (block, input) in content.iter_mut().zip(&inputs) {
+        if !input.is_empty() {
+            block["input"] = serde_json::from_str(input).unwrap_or_else(|_| json!(input));
+        }
+    }
+    let message = json!({"content": content, "stop_reason": stop_reason});
+    (status, parser, message)
+}
+
+/// The marked model's table reads both buffered and streamed Messages responses,
+/// including when the gateway has a different default format.
+#[tokio::test]
+async fn a_message_of_the_model_the_cards_mark_is_read_by_its_table() {
+    for tool_parser in [None, Some("plain")] {
+        for mode in [Mode::Regular, Mode::PrefillDecode] {
+            for stream in [false, true] {
+                let ctx = grpc_ctx_with_tool_parser(routing_mode(mode), tool_parser).await;
+                register_tokenizer_for(
+                    &ctx,
+                    MARKED_MODEL,
+                    MARKED_CHAT_TEMPLATE,
+                    (MARKED_OUTPUT, MARKED_OUTPUT_ID),
+                )
+                .await;
+                for worker_type in roles(mode) {
+                    let port = spawn_engine(vec![MARKED_OUTPUT_ID]).await;
+                    register_worker(
+                        &ctx,
+                        &format!("grpc://127.0.0.1:{port}"),
+                        *worker_type,
+                        ModelCard::new(MARKED_MODEL),
+                    );
+                }
+                let router = GrpcRouter::new(&ctx, mode).expect("router");
+                let (status, parser, message) = marked_message(&router, stream).await;
+                let case = format!("{tool_parser:?} {mode:?} stream={stream}: {message}");
+                assert_eq!(status, StatusCode::OK, "{case}");
+                assert_eq!(parser, None, "{case}");
+                let content = &message["content"];
+                assert_eq!(content.as_array().map(Vec::len), Some(2), "{case}");
+                assert_eq!(content[0]["type"], "thinking", "{case}");
+                assert_eq!(content[0]["thinking"], "plan", "{case}");
+                assert_eq!(content[1]["type"], "tool_use", "{case}");
+                assert_eq!(content[1]["name"], "lookup", "{case}");
+                assert_eq!(content[1]["input"], json!({"q": 1}), "{case}");
+                assert_eq!(message["stop_reason"], "tool_use", "{case}");
+            }
+        }
+    }
+}
+
+/// The marked table's two stop tokens as one token each of a tokenizer, under
+/// ids that are not the ones the table names for the format's own encoding.
+const MARKED_STOPS: [(&str, u32); 2] = [("<|call|>", 7_012), ("<|return|>", 7_002)];
+
+/// A chat of the marked model through the router in the
+/// encode/prefill/decode mode asks its prefill and its decode worker with
+/// the stop tokens the marked table names (`Format::engine_stops`): a text
+/// turn takes the pair by the stages every model takes, and the table's stops
+/// ride on the request both sides get. Each is sent as the id the model's
+/// tokenizer holds its text under; a tokenizer that holds the texts as no
+/// single token sends the ids the table names, those of the format's own
+/// encoding. Each stop falls back by itself: a tokenizer that holds one of
+/// the two texts sends its own id for that one and the table's id for the
+/// other.
+#[tokio::test]
+async fn a_chat_of_the_marked_model_asks_its_pair_with_the_tables_stops_in_the_epd_mode() {
+    let no_stops: [(&str, u32); 0] = [];
+    for (held, sent) in [
+        (MARKED_STOPS.as_slice(), [7_012, 7_002]),
+        (no_stops.as_slice(), [200_012, 200_002]),
+        (&MARKED_STOPS[..1], [7_012, 200_002]),
+    ] {
+        the_pair_is_asked_with_the_stops(MARKED_MODEL, None, held, &sent).await;
+    }
+}
+
+/// A model no card marks and the registry does not know, which the marked
+/// table reads where the gateway's `--tool-call-parser` names the table.
+const NAMED_MODEL: &str = "acme/plain-test";
+
+/// A chat of a model the marked table reads by the gateway's
+/// `--tool-call-parser` alone asks its pair with the ids the model's tokenizer
+/// holds the table's stop texts under and with no other: the ids the table
+/// names are those of the format's own encoding, some other token of this
+/// model's vocabulary, so a tokenizer that holds neither text sends no stop
+/// token id and one that holds one of the two sends that one.
+#[tokio::test]
+async fn a_chat_of_a_model_a_flag_names_the_table_for_asks_its_pair_with_its_own_ids_alone() {
+    assert_eq!(
+        ::symphony::formats::table_for_card::<&str>(&[], None, NAMED_MODEL),
+        None
+    );
+    assert_eq!(::symphony::formats::table_for(NAMED_MODEL), None);
+    let no_stops: [(&str, u32); 0] = [];
+    let none: &[u32] = &[];
+    for (held, sent) in [
+        (MARKED_STOPS.as_slice(), &[7_012, 7_002][..]),
+        (no_stops.as_slice(), none),
+        (&MARKED_STOPS[..1], &[7_012][..]),
+    ] {
+        the_pair_is_asked_with_the_stops(NAMED_MODEL, Some("gpt_oss"), held, sent).await;
+    }
+}
+
+/// A chat of `model` through the router in the encode/prefill/decode mode,
+/// the gateway started with `flag` as its `--tool-call-parser` and the model's
+/// tokenizer holding the texts of `held` as one token each: the marked table
+/// reads the answer, and the prefill and the decode worker are asked with the
+/// stop token ids `sent`.
+async fn the_pair_is_asked_with_the_stops(
+    model: &str,
+    flag: Option<&str>,
+    held: &[(&str, u32)],
+    sent: &[u32],
+) {
+    let mode = Mode::EncodePrefillDecode;
+    let ctx = grpc_ctx_with_tool_parser(routing_mode(mode), flag).await;
+    let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> = Arc::new(
+        llm_tokenizer::mock::MockTokenizer::new()
+            .with_chat_template(MARKED_CHAT_TEMPLATE)
+            .expect("chat template")
+            .with_deferred_chat_ids(vec![11, 12, 13])
+            .with_tokens(&[(MARKED_OUTPUT, MARKED_OUTPUT_ID)])
+            .with_tokens(held),
+    );
+    ctx.tokenizer_registry
+        .load(model, model, "mock", || async move { Ok(tokenizer) })
+        .await
+        .expect("register the tokenizer");
+    let mut asked = Vec::new();
+    for worker_type in roles(mode) {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let engine = ScriptedEngine {
+            output_ids: vec![MARKED_OUTPUT_ID],
+            seen: Some(seen.clone()),
+            fail: None,
+        };
+        let service = Server::builder().add_service(TokenSpeedSchedulerServer::new(engine));
+        let port = serve_on_loopback(service).await.0.port();
+        register_worker(
+            &ctx,
+            &format!("grpc://127.0.0.1:{port}"),
+            *worker_type,
+            ModelCard::new(model),
+        );
+        asked.push((*worker_type, seen));
+    }
+    let router = GrpcRouter::new(&ctx, mode).expect("router");
+    let (status, parser, answer) = chat(&router, model, &HeaderMap::new()).await;
+    assert_eq!(status, StatusCode::OK, "{model} under {held:?}: {answer}");
+    assert_eq!(parser.as_deref(), None, "{model} under {held:?}: {answer}");
+    assert_eq!(
+        answer["choices"][0]["finish_reason"], "tool_calls",
+        "{model} under {held:?}: {answer}"
+    );
+    for (worker_type, seen) in asked {
+        if matches!(worker_type, WorkerType::Encode) {
+            continue;
+        }
+        let stops = seen
+            .lock()
+            .expect("the recorded request")
+            .take()
+            .and_then(|request| request.sampling_params)
+            .map(|params| params.stop_token_ids);
+        assert_eq!(
+            stops.as_deref(),
+            Some(sent),
+            "{worker_type:?} of {model} under {held:?}: {answer}"
+        );
     }
 }
 
@@ -2198,7 +2602,7 @@ fn max_tokens_zero_records_the_requests_media_and_count_tokens_does_not() {
 /// A streamed regular Responses request persists from a task of its own (the
 /// stream's transform), where the middleware's storage-context task-local is
 /// gone: the route hands this request's context on in the `ResponsesContext`,
-/// as the Harmony and the background routes do, and every write of the
+/// as the background route does, and every write of the
 /// persist reaches the store under it. A hook on the stores reads the context
 /// each operation ran under.
 #[tokio::test]
@@ -2333,12 +2737,226 @@ async fn a_router_built_inside_a_storage_context_scope_stores_no_request_context
     let router = with_request_context(scope, async { GrpcRouter::new(&ctx, Mode::Regular) })
         .await
         .expect("regular router");
-    for context in [&router.responses_context, &router.harmony_responses_context] {
-        let context = context.as_ref().expect("a responses context");
-        assert!(
-            context.request_context.is_none(),
-            "the router stored a construction-time storage context: {:?}",
-            context.request_context
+    let context = router
+        .responses_context
+        .as_ref()
+        .expect("a responses context");
+    assert!(
+        context.request_context.is_none(),
+        "the router stored a construction-time storage context: {:?}",
+        context.request_context
+    );
+}
+
+/// The gRPC routers of one context fetch media under the one resolved
+/// setting, so they hold one media connector between them, not one each.
+#[tokio::test]
+async fn the_grpc_routers_of_one_context_hold_one_media_connector() {
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let connector = |mode| {
+        let router = GrpcRouter::new(&ctx, mode).expect("router");
+        let multimodal = router
+            .shared_components
+            .multimodal
+            .as_ref()
+            .expect("multimodal components");
+        Arc::clone(&multimodal.media_connector)
+    };
+    let regular = connector(Mode::Regular);
+    for mode in [Mode::PrefillDecode, Mode::EncodePrefillDecode] {
+        assert!(Arc::ptr_eq(&regular, &connector(mode)), "{mode:?}");
+    }
+}
+
+/// Where the multimodal components of a router fail, the context holds no
+/// media connector: each router builds its own and fails as the first did.
+#[tokio::test]
+async fn a_failed_components_build_leaves_no_media_connector_behind() {
+    let mut config = grpc_config(regular_routing_mode()).build_unchecked();
+    config.multimodal_max_inflight_bytes = Some(0);
+    let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+    let error = |mode| match GrpcRouter::new(&ctx, mode) {
+        Ok(_) => panic!("the {mode:?} router came up"),
+        Err(error) => error,
+    };
+    let first = error(Mode::Regular);
+    assert!(first.starts_with("multimodal components: "), "{first}");
+    for mode in [Mode::PrefillDecode, Mode::EncodePrefillDecode] {
+        assert_eq!(error(mode), first, "{mode:?}");
+    }
+    assert!(ctx.media_connector.get().is_none());
+}
+
+#[cfg(feature = "gateway-api")]
+#[tokio::test]
+async fn inference_pool_scope_enforced_on_count_tokens_and_max_tokens_zero() {
+    use smg_worker::{
+        connection::backend_tls::BackendTlsPolicyConfig,
+        inference_pool::{
+            InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL,
+        },
+        labels::DISCOVERY_PROVIDER_LABEL,
+        test_support::no_health_check,
+    };
+
+    use crate::routers::inference_pool::{InferencePoolScope, PoolTlsContext};
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> = Arc::new(
+        llm_tokenizer::mock::MockTokenizer::new().with_deferred_chat_ids(vec![11, 12, 13]),
+    );
+    ctx.tokenizer_registry
+        .load("m", "m", "mock", || async move { Ok(tokenizer) })
+        .await
+        .expect("register tokenizer");
+    let pool_worker = BasicWorkerBuilder::new("grpc://127.0.0.1:9111")
+        .model(ModelCard::new("m"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .health_config(no_health_check())
+        .label(INFERENCE_POOL_LABEL, "ml/pool-a")
+        .label(DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_DISCOVERY_PROVIDER)
+        .build();
+    ctx.worker_registry
+        .register(Arc::new(pool_worker))
+        .expect("register pool worker");
+
+    let regular_router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let pd_router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("pd router");
+
+    let meta_with = |scope: Arc<InferencePoolScope>| {
+        TenantRequestMeta::new(TenantKey::new("tenant-a")).with_extension(scope)
+    };
+    let max_tokens_zero = || -> Arc<CreateMessageRequest> {
+        Arc::new(
+            serde_json::from_value(json!({
+                "model": "m",
+                "max_tokens": 0,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .expect("messages request"),
+        )
+    };
+
+    let valid_scope = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-a").expect("pool key"),
+        None,
+    ));
+    let empty_scope = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-empty").expect("pool key"),
+        None,
+    ));
+    let tls_ctx = Arc::new(
+        PoolTlsContext::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![],
+            use_well_known_roots: true,
+            sni_hostname: Some("backend.internal".to_string()),
+            subject_alt_names: vec![],
+            client_identity: None,
+        })
+        .expect("pool tls context"),
+    );
+    let tls_scope = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-a").expect("pool key"),
+        Some(tls_ctx),
+    ));
+
+    // Valid pool succeeds on both `/v1/messages/count_tokens` and `max_tokens: 0`.
+    let resp = regular_router
+        .route_messages_count_tokens(
+            None,
+            &meta_with(Arc::clone(&valid_scope)),
+            count_request("m"),
+            "m",
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = regular_router
+        .route_messages(
+            None,
+            &meta_with(Arc::clone(&valid_scope)),
+            max_tokens_zero(),
+            "m",
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Empty pool fails closed with 503 inference_pool_unavailable on both paths.
+    for resp in [
+        regular_router
+            .route_messages_count_tokens(
+                None,
+                &meta_with(Arc::clone(&empty_scope)),
+                count_request("m"),
+                "m",
+            )
+            .await,
+        regular_router
+            .route_messages(
+                None,
+                &meta_with(Arc::clone(&empty_scope)),
+                max_tokens_zero(),
+                "m",
+            )
+            .await,
+    ] {
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&resp),
+            "inference_pool_unavailable"
+        );
+    }
+
+    // BackendTLSPolicy on gRPC InferencePool fails closed with 502 backend_tls_unsupported.
+    for resp in [
+        regular_router
+            .route_messages_count_tokens(
+                None,
+                &meta_with(Arc::clone(&tls_scope)),
+                count_request("m"),
+                "m",
+            )
+            .await,
+        regular_router
+            .route_messages(
+                None,
+                &meta_with(Arc::clone(&tls_scope)),
+                max_tokens_zero(),
+                "m",
+            )
+            .await,
+    ] {
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            error::extract_error_code_from_response(&resp),
+            "backend_tls_unsupported"
+        );
+    }
+
+    // Disaggregated gRPC fails closed with 503 inference_pool_unsupported_mode.
+    for resp in [
+        pd_router
+            .route_messages_count_tokens(
+                None,
+                &meta_with(Arc::clone(&valid_scope)),
+                count_request("m"),
+                "m",
+            )
+            .await,
+        pd_router
+            .route_messages(
+                None,
+                &meta_with(Arc::clone(&valid_scope)),
+                max_tokens_zero(),
+                "m",
+            )
+            .await,
+    ] {
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&resp),
+            "inference_pool_unsupported_mode"
         );
     }
 }

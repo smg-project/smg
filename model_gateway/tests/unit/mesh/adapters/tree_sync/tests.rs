@@ -1,3 +1,8 @@
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
 use smg_mesh::{MeshKV, StreamConfig, StreamRouting};
 
 use super::*;
@@ -764,6 +769,7 @@ async fn paging_drops_entries_above_wire_ceiling() {
         TreeKind::String,
         TREE_REPAIR_PAGE_BYTE_CAP,
         0,
+        &|| true,
     );
     let pages: Vec<_> = pager.collect();
     // The huge entry is dropped; only `small` survives. We
@@ -804,6 +810,7 @@ async fn paging_pages_never_exceed_wire_ceiling() {
         TreeKind::String,
         TREE_REPAIR_PAGE_BYTE_CAP,
         0,
+        &|| true,
     );
     let pages: Vec<_> = pager.collect();
     for (i, p) in pages.iter().enumerate() {
@@ -828,6 +835,7 @@ async fn paging_empty_stream_emits_one_is_last_page() {
         TreeKind::String,
         TREE_REPAIR_PAGE_BYTE_CAP,
         0,
+        &|| true,
     );
     let pages: Vec<_> = pager.collect();
     assert_eq!(pages.len(), 1);
@@ -859,6 +867,7 @@ async fn paging_chunks_by_byte_cap_and_marks_last() {
         TreeKind::String,
         4 * 1024,
         0,
+        &|| true,
     );
     let pages: Vec<_> = pager.collect();
     assert!(pages.len() >= 2, "small cap must produce multiple pages");
@@ -908,6 +917,7 @@ async fn paging_oversized_single_entry_still_emits_one_per_page() {
         TreeKind::String,
         1024, // cap < entry size
         0,
+        &|| true,
     );
     let pages: Vec<_> = pager.collect();
     assert_eq!(pages.len(), 1, "single entry yields exactly one page");
@@ -933,6 +943,7 @@ async fn paging_cursor_resume_yields_same_total() {
         TreeKind::String,
         4 * 1024,
         0,
+        &|| true,
     )
     .flat_map(|p| p.entries)
     .collect();
@@ -947,6 +958,7 @@ async fn paging_cursor_resume_yields_same_total() {
         TreeKind::String,
         4 * 1024,
         5,
+        &|| true,
     )
     .flat_map(|p| p.entries)
     .collect();
@@ -972,6 +984,7 @@ async fn paging_cursor_encodes_cumulative_count() {
         TreeKind::String,
         4 * 1024,
         0,
+        &|| true,
     );
     let pages: Vec<_> = pager.collect();
     let mut running_total = 0usize;
@@ -1008,7 +1021,7 @@ async fn responder_publishes_pages_targeted_at_requester() {
         TreeKind::String,
         None,
     );
-    adapter.respond_to_repair_request(request);
+    adapter.respond_to_repair_request(request, || true);
 
     let publishes = drain_page_publishes(&mesh);
     assert!(
@@ -1049,7 +1062,7 @@ async fn responder_emits_empty_ack_for_unknown_model() {
         TreeKind::String,
         None,
     );
-    adapter.respond_to_repair_request(request);
+    adapter.respond_to_repair_request(request, || true);
 
     let publishes = drain_page_publishes(&mesh);
     assert_eq!(publishes.len(), 1, "exactly one ACK page");
@@ -1110,22 +1123,28 @@ async fn responder_handles_two_distinct_sessions_independently() {
 
     let session_a = Uuid::now_v7();
     let session_b = Uuid::now_v7();
-    adapter.respond_to_repair_request(make_request(
-        session_a,
-        "node-a",
-        "node-b",
-        "model-1",
-        TreeKind::String,
-        None,
-    ));
-    adapter.respond_to_repair_request(make_request(
-        session_b,
-        "node-a",
-        "node-c",
-        "model-2",
-        TreeKind::Token,
-        None,
-    ));
+    adapter.respond_to_repair_request(
+        make_request(
+            session_a,
+            "node-a",
+            "node-b",
+            "model-1",
+            TreeKind::String,
+            None,
+        ),
+        || true,
+    );
+    adapter.respond_to_repair_request(
+        make_request(
+            session_b,
+            "node-a",
+            "node-c",
+            "model-2",
+            TreeKind::Token,
+            None,
+        ),
+        || true,
+    );
 
     let publishes = drain_page_publishes(&mesh);
     let mut by_session: std::collections::HashMap<Uuid, Vec<TreeRepairPage>> =
@@ -1159,14 +1178,17 @@ async fn responder_resumes_from_request_cursor() {
 
     // Resume at offset 4 → response covers the last 2 entries.
     let cursor = bincode::serialize(&4u64).unwrap();
-    adapter.respond_to_repair_request(make_request(
-        Uuid::now_v7(),
-        "node-a",
-        "node-b",
-        "model-1",
-        TreeKind::String,
-        Some(cursor),
-    ));
+    adapter.respond_to_repair_request(
+        make_request(
+            Uuid::now_v7(),
+            "node-a",
+            "node-b",
+            "model-1",
+            TreeKind::String,
+            Some(cursor),
+        ),
+        || true,
+    );
 
     let publishes = drain_page_publishes(&mesh);
     let mut all_entries: Vec<RepairEntry> = Vec::new();
@@ -1664,4 +1686,242 @@ async fn variant_mismatch_is_skipped_not_panic() {
     // token entry no.
     let calls = applied_pages(&tree);
     assert_eq!(calls.len(), 1);
+}
+
+/// The walks a [`HeldWalkTree`] opened, the pulls that reached the gate and
+/// the walks that ended, and the gate that holds each walk at its first
+/// entry until the case lets it go, in the order the walks opened.
+#[derive(Debug, Default)]
+struct WalkGate {
+    started: AtomicUsize,
+    waiting: AtomicUsize,
+    ended: AtomicUsize,
+    let_go: parking_lot::Mutex<usize>,
+    wake: parking_lot::Condvar,
+}
+
+impl WalkGate {
+    fn started(&self) -> usize {
+        self.started.load(Ordering::SeqCst)
+    }
+
+    fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::SeqCst)
+    }
+
+    fn ended(&self) -> usize {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    /// Lets the next held walk go, in the order the walks opened.
+    fn let_go_next(&self) {
+        *self.let_go.lock() += 1;
+        self.wake.notify_all();
+    }
+
+    fn let_go_all(&self) {
+        *self.let_go.lock() = usize::MAX;
+        self.wake.notify_all();
+    }
+}
+
+/// Opens its gate when dropped, so a case that fails still lets every held
+/// walk end.
+struct LetGoOnDrop(Arc<WalkGate>);
+
+impl Drop for LetGoOnDrop {
+    fn drop(&mut self) {
+        self.0.let_go_all();
+    }
+}
+
+/// One repair walk of a [`HeldWalkTree`]: two entries of more than half a
+/// page each, so that each fills a page; the first waits for the gate.
+struct HeldWalk {
+    gate: Arc<WalkGate>,
+    walk: usize,
+    entries: std::vec::IntoIter<RepairEntry>,
+}
+
+impl Iterator for HeldWalk {
+    type Item = RepairEntry;
+
+    fn next(&mut self) -> Option<RepairEntry> {
+        self.gate.waiting.fetch_add(1, Ordering::SeqCst);
+        let mut let_go = self.gate.let_go.lock();
+        while *let_go <= self.walk {
+            self.gate.wake.wait(&mut let_go);
+        }
+        drop(let_go);
+        self.entries.next()
+    }
+}
+
+impl Drop for HeldWalk {
+    fn drop(&mut self) {
+        self.gate.ended.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Test-only [`TreeHandle`] whose every repair walk is a [`HeldWalk`].
+#[derive(Debug, Default)]
+struct HeldWalkTree(Arc<WalkGate>);
+
+impl TreeHandle for HeldWalkTree {
+    fn apply_known_remote_insert(&self, _: &str, _: TreeKind, _: u64, _: &str) -> bool {
+        false
+    }
+
+    fn open_repair_stream(
+        &self,
+        _model_id: &str,
+        _tree_kind: TreeKind,
+    ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+        let half_page = TREE_REPAIR_PAGE_BYTE_CAP / 2 + 1;
+        Some(Box::new(HeldWalk {
+            gate: Arc::clone(&self.0),
+            walk: self.0.started.fetch_add(1, Ordering::SeqCst),
+            entries: vec![
+                string_entry(&"a".repeat(half_page), &[("w1", 1)]),
+                string_entry(&"b".repeat(half_page), &[("w1", 1)]),
+            ]
+            .into_iter(),
+        }))
+    }
+
+    fn apply_repair_page(&self, _: &TreeRepairPage) -> usize {
+        0
+    }
+}
+
+/// Waits up to ten seconds for `count` to read at least `at_least` and
+/// returns the count it read last.
+async fn count_within(count: impl Fn() -> usize, at_least: usize) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while count() < at_least && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    count()
+}
+
+#[tokio::test]
+async fn a_repair_retry_replaces_the_walk_in_flight() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = Arc::new(HeldWalkTree::default());
+    let gate = Arc::clone(&tree.0);
+    let _let_go = LetGoOnDrop(Arc::clone(&gate));
+    let adapter = adapter_over(&mesh, tree, empty_peers());
+    let ask = |session_id: Uuid| {
+        let request = make_request(
+            session_id,
+            "node-a",
+            "node-b",
+            "model-1",
+            TreeKind::String,
+            None,
+        );
+        [Bytes::from(bincode::serialize(&request).unwrap())]
+    };
+    let page = |session_id: Uuid, page_index: u32| {
+        format!("{REPAIR_PAGE_PREFIX}{session_id}:{page_index}")
+    };
+
+    // node-b asks and its walk waits at the gate; its retry, a new session
+    // for the same tree, lands while that walk runs and is walked too.
+    let first = Uuid::now_v7();
+    adapter.handle_incoming_repair_request(&ask(first));
+    assert_eq!(count_within(|| gate.waiting(), 1).await, 1);
+    let retry = Uuid::now_v7();
+    adapter.handle_incoming_repair_request(&ask(retry));
+    assert_eq!(
+        count_within(|| gate.started(), 2).await,
+        2,
+        "the retry is walked"
+    );
+
+    // The first walk ends after the page it was on; the retry is walked to
+    // its last page.
+    gate.let_go_next();
+    assert_eq!(count_within(|| gate.ended(), 1).await, 1);
+    gate.let_go_next();
+    assert_eq!(count_within(|| gate.ended(), 2).await, 2);
+    let sent: BTreeSet<String> = drain_page_publishes(&mesh)
+        .into_iter()
+        .map(|(_, key, _)| key)
+        .collect();
+    assert_eq!(
+        sent,
+        BTreeSet::from([page(first, 0), page(retry, 0), page(retry, 1)])
+    );
+}
+
+/// Test-only [`TreeHandle`] whose repair walk yields `entries` entries of
+/// more than half a page each, so that a page budget holds two of them,
+/// and counts the entries its walks pulled.
+#[derive(Debug, Default)]
+struct CountingTree {
+    entries: usize,
+    pulled: Arc<AtomicUsize>,
+}
+
+impl TreeHandle for CountingTree {
+    fn apply_known_remote_insert(&self, _: &str, _: TreeKind, _: u64, _: &str) -> bool {
+        false
+    }
+
+    fn open_repair_stream(
+        &self,
+        _model_id: &str,
+        _tree_kind: TreeKind,
+    ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+        let pulled = Arc::clone(&self.pulled);
+        let half_page = TREE_REPAIR_PAGE_BYTE_CAP / 2 + 1;
+        Some(Box::new((0..self.entries).map(move |_| {
+            pulled.fetch_add(1, Ordering::SeqCst);
+            string_entry(&"a".repeat(half_page), &[("w1", 1)])
+        })))
+    }
+
+    fn apply_repair_page(&self, _: &TreeRepairPage) -> usize {
+        0
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_repair_walk_stops_ahead_of_and_inside_its_skip() {
+    let mesh = MeshKV::new("node-a".into());
+    let tree = Arc::new(CountingTree {
+        entries: 10,
+        ..CountingTree::default()
+    });
+    let pulled = Arc::clone(&tree.pulled);
+    let adapter = adapter_over(&mesh, tree, empty_peers());
+    // The cursor skips four page budgets of entries.
+    let resume = || {
+        make_request(
+            Uuid::now_v7(),
+            "node-a",
+            "node-b",
+            "model-1",
+            TreeKind::String,
+            Some(bincode::serialize(&8u64).unwrap()),
+        )
+    };
+
+    adapter.respond_to_repair_request(resume(), || false);
+    assert_eq!(
+        pulled.load(Ordering::SeqCst),
+        0,
+        "a walk replaced before it starts pulls no entry"
+    );
+
+    // The key holds at the first read and is gone at the next.
+    let reads = AtomicUsize::new(0);
+    let first_read_only = || reads.fetch_add(1, Ordering::SeqCst) == 0;
+    adapter.respond_to_repair_request(resume(), first_read_only);
+    assert!(
+        pulled.load(Ordering::SeqCst) <= 2,
+        "a walk replaced inside its skip pulls at most a page budget of entries"
+    );
+    assert!(drain_page_publishes(&mesh).is_empty());
 }

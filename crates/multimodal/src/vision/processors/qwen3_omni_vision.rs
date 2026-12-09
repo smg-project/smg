@@ -290,6 +290,21 @@ mod tests {
         );
     }
 
+    /// The image bounds and the merge size follow the config: each of
+    /// `min_pixels`, `max_pixels` and `merge_size` moves away from its default.
+    #[test]
+    fn image_bounds_and_merge_size_follow_the_config() {
+        let config = PreProcessorConfig::from_json(
+            r#"{"min_pixels":65536,"max_pixels":1048576,"merge_size":4}"#,
+        )
+        .unwrap();
+        let processor = Qwen3OmniVisionProcessor::from_config_for(&config, Modality::Image);
+
+        assert_eq!(processor.inner.min_pixels(), 65_536);
+        assert_eq!(processor.inner.max_pixels(), 1_048_576);
+        assert_eq!(processor.inner.merge_size(), 4);
+    }
+
     #[test]
     fn empty_config_uses_omni_half_normalization() {
         let image = DynamicImage::ImageRgb8(RgbImage::new(32, 32));
@@ -565,5 +580,23 @@ mod tests {
             ],
             "7b326af783d7764c38e712448f0bf1d6ced4cfa7affdc30dd0066c93afa03ad6",
         );
+    }
+
+    #[test]
+    fn a_pixel_budget_past_the_image_decoders_allocation_limit_is_refused_on_the_plan() {
+        // A pixel floor this large plans an ordinary image far past the limit
+        // the image decoder admits for one decoded image; the plan alone is
+        // read, no buffer is built.
+        let config =
+            PreProcessorConfig::from_json(r#"{"min_pixels":268435456,"max_pixels":268435456}"#)
+                .unwrap();
+        let processor = Qwen3OmniVisionProcessor::from_config_for(&config, Modality::Image);
+        assert!(processor.calculate_num_tokens(640, 480).is_err());
+        // A config that plans within the limit reads as before.
+        let within = Qwen3OmniVisionProcessor::from_config_for(
+            &PreProcessorConfig::default(),
+            Modality::Image,
+        );
+        assert!(within.calculate_num_tokens(640, 480).is_ok());
     }
 }

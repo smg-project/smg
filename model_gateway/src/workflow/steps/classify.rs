@@ -13,6 +13,7 @@ use openai_protocol::worker::{ProviderType, WorkerSpec};
 use reqwest::Client;
 use smg_worker::{
     identity::{basic::RuntimeType, endpoint::Endpoint},
+    inference_pool::is_inference_pool_spec,
     workflow::{http_base_url, try_grpc_reachable, try_http_reachable, WorkerKind, WorkflowHost},
 };
 use tracing::debug;
@@ -32,8 +33,8 @@ const LOCAL_OWNED_BY: &[&str] = &["sglang", "vllm", "trtllm", "nvidia"];
 
 /// Fetch `/v1/models` and check the `owned_by` field of the first model.
 /// Returns `Some("sglang")`, `Some("vllm")`, etc. if recognized as a local
-/// backend, or `None` if the response is missing, not parsable, or the
-/// `owned_by` value does not match a known local backend.
+/// backend, or `None` if the response is missing, a redirect, not parsable,
+/// or the `owned_by` value does not match a known local backend.
 async fn probe_models_owned_by(
     url: &str,
     timeout_secs: u64,
@@ -49,7 +50,9 @@ async fn probe_models_owned_by(
         req = req.bearer_auth(key);
     }
     let resp = req.send().await.ok()?;
-    if resp.status().is_server_error() {
+    // The client follows no redirect: a redirect answer lists no model.
+    let status = resp.status();
+    if status.is_server_error() || status.is_redirection() {
         return None;
     }
     let body: serde_json::Value = resp.json().await.ok()?;
@@ -67,9 +70,10 @@ async fn probe_models_owned_by(
     }
 }
 
-/// The kind a spec states with no probe: an explicit runtime says it, and a
-/// spec that names no runtime at a known provider's URL is external. `None`
-/// for a spec the probes classify: it ends local whatever they answer.
+/// The kind a spec states with no probe: an explicit runtime says it, a
+/// discovery-owned `InferencePool` worker is always a cluster-local backend,
+/// and a spec that names no runtime at a known provider's URL is external.
+/// `None` for a spec the probes classify: it ends local whatever they answer.
 fn stated_kind(config: &WorkerSpec) -> Option<WorkerKind> {
     if config.runtime_type.is_specified() {
         return Some(if config.runtime_type == RuntimeType::External {
@@ -77,6 +81,9 @@ fn stated_kind(config: &WorkerSpec) -> Option<WorkerKind> {
         } else {
             WorkerKind::Local
         });
+    }
+    if is_inference_pool_spec(config) {
+        return Some(WorkerKind::Local);
     }
     ProviderType::from_url(&config.url).map(|_| WorkerKind::External)
 }
@@ -136,10 +143,10 @@ impl StepExecutor<WorkerWorkflowData> for ClassifyWorkerTypeStep {
         // Unspecified + unknown URL — probe the endpoint
         let app_context = require_app_context(context.data.host.as_ref())?;
         let timeout = CLASSIFY_PROBE_TIMEOUT_SECS;
-        let client = &app_context.client;
+        let client = app_context.current_client();
 
         // 4. /health → Local (only local backends expose this)
-        if try_http_reachable(&config.url, timeout, client)
+        if try_http_reachable(&config.url, timeout, &client)
             .await
             .is_ok()
         {
@@ -170,7 +177,7 @@ impl StepExecutor<WorkerWorkflowData> for ClassifyWorkerTypeStep {
 
         // 6. /v1/models with recognized local owned_by → Local
         if let Some(owned_by) =
-            probe_models_owned_by(&config.url, timeout, client, config.api_key.as_deref()).await
+            probe_models_owned_by(&config.url, timeout, &client, config.api_key.as_deref()).await
         {
             debug!(
                 "Worker {} /v1/models owned_by={} → Local",

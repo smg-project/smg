@@ -67,6 +67,20 @@ impl EngineBuilder {
         counts.find(|count| count.settings == settings).cloned()
     }
 
+    /// The count of sends under `settings` for a reader that is no stage of
+    /// a profile, an admission's load limit: the count an earlier
+    /// reader asked for under the same two ([`Self::sent_under`]), or a new
+    /// one, which the engine then tells each send as it tells every count.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn count_sent(&mut self, settings: SentSettings) -> Arc<DispatchCredit> {
+        let count = self.sent_under(settings);
+        count.unwrap_or_else(|| {
+            let count = Arc::new(DispatchCredit::new(settings));
+            self.sent_credits.push(Arc::clone(&count));
+            count
+        })
+    }
+
     /// How many profiles the build holds: the place the next one takes.
     pub(crate) fn len(&self) -> usize {
         self.profiles.len()
@@ -106,7 +120,14 @@ impl Engine {
     /// by that limit, and no call changes it after: an engine made in code
     /// ([`Engine::new`]) checks none. The build's pickers are its stage
     /// table's, and the engine is told so here
-    /// ([`Engine::made_by_a_catalog`]): one made in code is not.
+    /// ([`Engine::made_by_a_catalog`]): one made in code is not. Its
+    /// scorers are that table's too: the profiles whose scorers a single
+    /// request's place leaves unasked are said here
+    /// ([`Engine::leave_unasked`]). Whether a decision stamps the age of
+    /// each row's report is said here as well
+    /// ([`Engine::reads_report_age`]): nothing reads one over the stock
+    /// stage table, whose number is zero. A stage of a host's own and a
+    /// plugin each give their table another number.
     pub(crate) fn built(
         build: EngineBuilder,
         bindings: Vec<Binding>,
@@ -116,11 +137,14 @@ impl Engine {
         let mut engine = Self::new(build.profiles, bindings, generation, needs);
         engine.max_report_age_ms = build.max_report_age_ms;
         engine.sent_credits = build.sent_credits;
+        engine.count_sends();
         engine.made_by_a_catalog();
+        engine.leave_unasked(&build.sent_of);
         #[cfg(feature = "in-process")]
         {
             engine.sent_of = build.sent_of;
             engine.stage_table = Some(build.stage_table);
+            engine.rows_said(build.stage_table != 0);
         }
         engine
     }

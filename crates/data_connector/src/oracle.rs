@@ -18,11 +18,12 @@ use serde_json::Value;
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 use super::core::{
-    make_item_id, sql_string_list, ConditionalStore, Conversation, ConversationId,
-    ConversationItem, ConversationItemId, ConversationItemStorage, ConversationItemStorageError,
-    ConversationMetadata, ConversationStorage, ConversationStorageError, Failure, ListParams,
-    NewConversation, NewConversationItem, ResponseId, ResponseStorage, ResponseStorageError,
-    SortOrder, StoredResponse, TERMINAL_RESPONSE_STATUSES,
+    id_held_by_another_record, make_item_id, sql_string_list, unmoved_store_outcome,
+    ConditionalStore, Conversation, ConversationId, ConversationItem, ConversationItemId,
+    ConversationItemStorage, ConversationItemStorageError, ConversationMetadata,
+    ConversationStorage, ConversationStorageError, Failure, ListParams, NewConversation,
+    NewConversationItem, ResponseId, ResponseStorage, ResponseStorageError, SortOrder,
+    StoredResponse, TERMINAL_RESPONSE_STATUSES,
 };
 use crate::{
     common::{
@@ -1272,6 +1273,32 @@ fn build_item_from_oracle_row(row: &Row, si: &TableConfig) -> Result<Conversatio
 pub(super) struct OracleResponseStorage {
     store: OracleStore,
     select_base: String,
+    /// The statement of `store_response`, built once in `new` and shared by
+    /// every store and every clone of the storage.
+    store_statement: Arc<BuiltStatement>,
+}
+
+/// A statement a storage builds once from its schema, with the names of its
+/// binds in the columns' order.
+struct BuiltStatement {
+    sql: String,
+    binds: Vec<String>,
+}
+
+/// The statement of [`ResponseStorage::store_response`] under `schema`. Its
+/// columns are those [`ResponseRow::columns_and_binds`] lays for every row
+/// under every hook (the id, the logical fields the table keeps, each
+/// configured extra column with a value or without), so they are read from a
+/// blank row here and the one text serves every store.
+fn response_store_statement(schema: &SchemaConfig) -> BuiltStatement {
+    let s = &schema.responses;
+    let blank = ResponseRow::default();
+    let extra_cols = resolve_extra_column_values(s, &HashMap::new());
+    let (columns, _) = blank.columns_and_binds(s, &extra_cols);
+    let table = s.qualified_table(schema.owner.as_deref());
+    let tenant = (!s.is_skipped("tenant")).then(|| s.col("tenant"));
+    let (sql, binds) = store_response_sql(&table, &columns, tenant);
+    BuiltStatement { sql, binds }
 }
 
 /// The query behind `find_response_by_output_item`: `raw_response` holds the
@@ -1298,7 +1325,18 @@ fn find_by_output_item_sql(schema: &SchemaConfig, select_base: &str) -> Option<S
 impl OracleResponseStorage {
     pub fn new(store: OracleStore) -> Self {
         let select_base = build_response_select_base(&store.schema);
-        Self { store, select_base }
+        let store_statement = Arc::new(response_store_statement(&store.schema));
+        Self {
+            store,
+            select_base,
+            store_statement,
+        }
+    }
+
+    /// The statement of `store_response`: the one `new` built, so a store
+    /// formats no text.
+    fn store_statement(&self) -> Arc<BuiltStatement> {
+        Arc::clone(&self.store_statement)
     }
 
     pub(crate) fn init_schema(conn: &Connection, schema: &SchemaConfig) -> Result<(), String> {
@@ -1516,6 +1554,7 @@ fn identifier_filter<'a>(
 
 /// The responses row of a stored response, its JSON fields serialized once:
 /// what both writers (the store and the conditional store) bind.
+#[derive(Default)]
 struct ResponseRow {
     id: String,
     previous_response_id: Option<String>,
@@ -1616,8 +1655,27 @@ fn named_binds<'a>(binds: &'a [String], params: &[&'a dyn ToSql]) -> Vec<(&'a st
 /// (every row under the id is updated, a row is inserted when none
 /// matches), so a configured table that pre-exists without the primary key
 /// the store would create works too.
-fn store_response_sql(table: &str, columns: &[&str]) -> (String, Vec<String>) {
-    merge_on_id_sql(table, columns, true)
+/// A row under the id is updated only while its `tenant` column holds the
+/// tenant of the write, so the merge moves no row for an id another tenant
+/// holds.
+fn store_response_sql(
+    table: &str,
+    columns: &[&str],
+    tenant: Option<&str>,
+) -> (String, Vec<String>) {
+    merge_on_id_sql(table, columns, true, tenant)
+}
+
+/// The condition that the `tenant` column (under `prefix`, the alias of the
+/// table and its dot or nothing) holds the tenant of the write, bound by name
+/// in the columns' order; no tenant is equal to no tenant alone. None where
+/// the write has no such column.
+fn same_tenant_sql(prefix: &str, columns: &[&str], tenant: Option<&str>) -> Option<String> {
+    let tenant = tenant?;
+    let bind = columns.iter().position(|col| *col == tenant)? + 1;
+    Some(format!(
+        "({prefix}{tenant} = :v{bind} OR ({prefix}{tenant} IS NULL AND :v{bind} IS NULL))"
+    ))
 }
 
 /// The statement of [`ConversationItemStorage::create_item`], with the names
@@ -1628,14 +1686,42 @@ fn store_response_sql(table: &str, columns: &[&str]) -> (String, Vec<String>) {
 /// VALUES, outside the source, as there (the content may be a CLOB), and the
 /// merge needs no index on the id.
 fn create_item_sql(table: &str, columns: &[&str]) -> (String, Vec<String>) {
-    merge_on_id_sql(table, columns, false)
+    merge_on_id_sql(table, columns, false, None)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The statement texts `merge_on_id_sql` built on this thread: the work a
+    /// unit test counts, with the harness running each test on a thread of
+    /// its own.
+    static MERGE_TEXTS_BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one statement text built on this thread.
+#[cfg(test)]
+fn count_merge_text_built() {
+    MERGE_TEXTS_BUILT.with(|count| count.set(count.get() + 1));
+}
+
+/// The statement texts this thread built so far.
+#[cfg(test)]
+fn merge_texts_built() -> u64 {
+    MERGE_TEXTS_BUILT.with(std::cell::Cell::get)
 }
 
 /// A MERGE on the first of `columns` (the id) with one named bind per column
 /// (`v1..vn`; the id's is the one-row source): a row under the id takes the
-/// other columns' values when `update_matched` and is left as it is
+/// other columns' values when `update_matched` (while its `tenant` column
+/// holds the tenant of the write, where one is named) and is left as it is
 /// otherwise; no row inserts one.
-fn merge_on_id_sql(table: &str, columns: &[&str], update_matched: bool) -> (String, Vec<String>) {
+fn merge_on_id_sql(
+    table: &str,
+    columns: &[&str],
+    update_matched: bool,
+    tenant: Option<&str>,
+) -> (String, Vec<String>) {
+    #[cfg(test)]
+    count_merge_text_built();
     let binds: Vec<String> = (1..=columns.len()).map(|i| format!("v{i}")).collect();
     let id_col = columns.first().copied().unwrap_or("id");
     let id_bind = binds.first().cloned().unwrap_or_else(|| "v1".to_string());
@@ -1653,7 +1739,13 @@ fn merge_on_id_sql(table: &str, columns: &[&str], update_matched: bool) -> (Stri
     let matched = if updates.is_empty() {
         String::new()
     } else {
-        format!(" WHEN MATCHED THEN UPDATE SET {}", updates.join(", "))
+        let guard = same_tenant_sql("t.", columns, tenant)
+            .map(|same| format!(" WHERE {same}"))
+            .unwrap_or_default();
+        format!(
+            " WHEN MATCHED THEN UPDATE SET {}{guard}",
+            updates.join(", ")
+        )
     };
     let sql = format!(
         "MERGE INTO {table} t USING (SELECT :{id_bind} AS {id_col} FROM dual) s \
@@ -1841,23 +1933,29 @@ impl ResponseStorage for OracleResponseStorage {
         let return_id = response.id.clone();
         let row = ResponseRow::new(response)?;
         let schema = self.store.schema.clone();
+        let statement = self.store_statement();
         // Capture extra columns before spawn_blocking (task-locals don't propagate)
         let hook_extra = current_extra_columns().unwrap_or_default();
+        let tenant_checked = !schema.responses.is_skipped("tenant");
 
-        self.store
+        let merged = self
+            .store
             .execute(move |conn| {
                 let s = &schema.responses;
-                let table = s.qualified_table(schema.owner.as_deref());
                 let extra_cols = resolve_extra_column_values(s, &hook_extra);
-                let (columns, params) = row.columns_and_binds(s, &extra_cols);
+                let (_, params) = row.columns_and_binds(s, &extra_cols);
 
-                let (sql, binds) = store_response_sql(&table, &columns);
-                conn.execute_named(&sql, &named_binds(&binds, &params))
-                    .map(|_| ())
-                    .map_err(map_oracle_error)
+                let stmt = conn
+                    .execute_named(&statement.sql, &named_binds(&statement.binds, &params))
+                    .map_err(map_oracle_error)?;
+                stmt.row_count().map_err(map_oracle_error)
             })
             .await
             .map_err(ResponseStorageError::from_failure)?;
+        // A row under the id the merge left as it was: another tenant holds it.
+        if tenant_checked && merged == 0 {
+            return Err(id_held_by_another_record());
+        }
 
         Ok(return_id)
     }
@@ -1867,6 +1965,8 @@ impl ResponseStorage for OracleResponseStorage {
         response: StoredResponse,
     ) -> Result<ConditionalStore, ResponseStorageError> {
         let read_back = response.id.clone();
+        let writer =
+            (!self.store.schema.responses.is_skipped("tenant")).then(|| response.tenant.clone());
         let row = ResponseRow::new(response)?;
         let schema = self.store.schema.clone();
         let hook_extra = current_extra_columns().unwrap_or_default();
@@ -1878,8 +1978,20 @@ impl ResponseStorage for OracleResponseStorage {
                 let table = s.qualified_table(schema.owner.as_deref());
                 let extra_cols = resolve_extra_column_values(s, &hook_extra);
                 let (columns, params) = row.columns_and_binds(s, &extra_cols);
-                let open = oracle_open_predicate_for(s);
-                let (sql, binds) = update_if_open_sql(&table, &columns, open.as_deref());
+                let tenant = (!s.is_skipped("tenant")).then(|| s.col("tenant"));
+                let condition = [
+                    oracle_open_predicate_for(s),
+                    same_tenant_sql("", &columns, tenant),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" AND ");
+                let (sql, binds) = update_if_open_sql(
+                    &table,
+                    &columns,
+                    (!condition.is_empty()).then_some(condition.as_str()),
+                );
                 let stmt = conn
                     .execute_named(&sql, &named_binds(&binds, &params))
                     .map_err(map_oracle_error)?;
@@ -1887,7 +1999,14 @@ impl ResponseStorage for OracleResponseStorage {
             })
             .await
             .map_err(ResponseStorageError::from_failure)?;
-        self.conditional_store_outcome(updated, &read_back).await
+        if updated > 0 {
+            return Ok(ConditionalStore::Stored);
+        }
+        // Nothing moved: the record is closed, gone or another tenant's.
+        unmoved_store_outcome(
+            self.get_response(&read_back).await?,
+            writer.as_ref().map(Option::as_deref),
+        )
     }
 
     async fn update_response_object_if_open(

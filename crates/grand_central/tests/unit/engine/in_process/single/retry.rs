@@ -1,6 +1,7 @@
 //! The cases of a retry: the pass and the rotation it is put to, the ranks
-//! of an engine it tried, the list of tried workers it reads, its lease, and
-//! the lent tree it is decided inside.
+//! of an engine it tried, the list of tried workers it reads, its lease, the
+//! lent tree it is decided inside, and the turn it takes over a list at
+//! rest.
 
 use super::*;
 
@@ -80,6 +81,49 @@ fn a_retry_turns_the_untried_workers_rotation_and_no_turn_of_the_list() {
         let mut shares = vec![workers; workers];
         shares[0] = 0;
         assert_eq!(retries, shares, "{said}: the retries");
+    }
+}
+
+/// A retry that states its number alone takes no turn of the list either:
+/// the worker it tried has left its list, so it names none. A request
+/// stated ahead says of itself that it is not plain
+/// ([`RequestMaker::plain`]), so the entry makes it and decides it whole,
+/// and the draw leaves a retry. The first attempts between such retries
+/// take the list's workers one after the other, and the retries go round
+/// every worker of the list, at every size. The call that places a request
+/// answers such a retry the same
+/// (`a_retry_whose_tried_worker_left_the_list_takes_no_turn_of_it`, among
+/// the placing call's cases).
+#[test]
+fn a_retry_stated_by_its_number_alone_takes_no_turn_of_the_list() {
+    for workers in [4, DRAW_FROM, 64] {
+        let engine = preset("round_robin");
+        let list = pool(workers);
+        let members = PublishedList::new(Arc::clone(&list));
+        let mut retry = request();
+        retry.facts.attempt = 1;
+        let (first, retry) = (
+            Asks::of(request(), Some(&members)),
+            Asks::of(retry, Some(&members)),
+        );
+        // As many first attempts as turn the list once for each worker but
+        // one, and a retry behind each: the retries go a whole number of
+        // times round the list.
+        let requests = workers * (workers - 1);
+        let (mut firsts, mut retries) = (Vec::new(), vec![0_usize; workers]);
+        for _ in 0..requests {
+            firsts.push(placed(&engine, &first).place as usize);
+            // No place is answered a retry: it is decided whole.
+            let decided = decided(&engine, &retry);
+            let pick = decided.decision.pick().expect("a pick");
+            retries[pick.targets.first().expect("the target").position as usize] += 1;
+        }
+        let in_turn: Vec<usize> = (0..requests)
+            .map(|turn| (firsts[0] + turn) % workers)
+            .collect();
+        assert_eq!(firsts, in_turn, "{workers} workers: the first attempts");
+        let shares = vec![workers - 1; workers];
+        assert_eq!(retries, shares, "{workers} workers: the retries");
     }
 }
 
@@ -380,4 +424,74 @@ fn a_retry_over_ranks_is_decided_inside_the_lent_tree() {
     let first = sent(&[]);
     let again = sent(&[worker_id(list[first].as_ref())]);
     assert_ne!(engine_of[again], engine_of[first]);
+}
+
+/// Under the rotation a retry over a list at rest is answered through the
+/// engine's entry with no record written and no worker object read: the
+/// workers it has not tried take their set's turn off the list's fixed
+/// rows, at every size. Once a worker of the list moved, the next retry
+/// is the whole pass's over every record, written once each, and the list
+/// rests again when the worker does. No target is the worker tried on
+/// either road.
+#[test]
+fn a_retry_over_a_list_at_rest_writes_no_record() {
+    use crate::engine::records::RECORDS_WRITTEN;
+    for workers in [4, DRAW_FROM, 64] {
+        let engine = preset("round_robin");
+        let list = pool(workers);
+        let members = PublishedList::new(Arc::clone(&list));
+        let tried = [worker_id(list[0].as_ref())];
+        let mut retry = request();
+        retry.facts.tried = &tried;
+        retry.facts.attempt = 1;
+        let retry = Asks::of(retry, Some(&members));
+        let written = || {
+            RECORDS_WRITTEN.with(|written| written.set(0));
+            let decided = decided(&engine, &retry);
+            let pick = decided.decision.pick().expect("a pick");
+            assert!(pick.targets.iter().all(|target| target.id != tried[0]));
+            RECORDS_WRITTEN.with(Cell::get)
+        };
+        assert_eq!([written(), written()], [0, 0], "{workers} workers at rest");
+        assert!(list[1].set_overloaded(true));
+        assert_eq!(written(), workers as u32, "{workers} workers, one moved");
+        assert!(list[1].set_overloaded(false));
+        assert_eq!(written(), 0, "{workers} workers at rest again");
+    }
+}
+
+/// Under a document that holds a profile of another kind beside the
+/// rotation, a retry leaves a first attempt's road at no size of its
+/// list. The rotation's retry is decided as it was, every record written
+/// once, at rest too: its set's turn off the fixed rows is asked under a
+/// document of rotations alone. So a retry under the other profile pays
+/// nothing for that turn.
+#[test]
+fn a_retry_under_a_document_of_two_kinds_is_decided_as_it_was() {
+    use crate::engine::records::RECORDS_WRITTEN;
+    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    document.generation = 1;
+    let two = PolicySpec::preset("power_of_two").expect("a built-in preset");
+    let two = two.profiles.into_values().next().expect("its profile");
+    document.profiles.insert("two".to_owned(), two);
+    let mut other = document.bindings[0].clone();
+    other.profile = Some("two".to_owned());
+    "another-model".clone_into(&mut other.matcher.model);
+    document.bindings.insert(0, other);
+    let engine = InProcess::new(AppliedSpec::validate(&document).expect("the document validates"));
+    for workers in [4, DRAW_FROM, 64] {
+        let list = pool(workers);
+        let members = PublishedList::new(Arc::clone(&list));
+        let tried = [worker_id(list[0].as_ref())];
+        let mut retry = request();
+        retry.facts.tried = &tried;
+        retry.facts.attempt = 1;
+        let retry = Asks::of(retry, Some(&members));
+        RECORDS_WRITTEN.with(|written| written.set(0));
+        let decided = decided(&engine, &retry);
+        let pick = decided.decision.pick().expect("a pick");
+        assert!(pick.targets.iter().all(|target| target.id != tried[0]));
+        let written = RECORDS_WRITTEN.with(Cell::get);
+        assert_eq!(written, workers as u32, "{workers} workers at rest");
+    }
 }

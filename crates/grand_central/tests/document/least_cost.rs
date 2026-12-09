@@ -7,12 +7,12 @@
 )]
 
 use smg_grand_central::{
-    document::{PolicySpec, SpecError, API_VERSION},
+    document::{CostMargin, PolicySpec, SpecError, API_VERSION},
     engine::{
-        Candidate, Constraints, Engine, LoadRow, Pick, PoolFacts, RequestFacts, Scratch, Target,
-        WorkerId,
+        Candidate, Constraints, Engine, LoadRow, Pick, PoolFacts, RequestFacts, Scorer, Scratch,
+        Target, TieBand, WorkerId,
     },
-    stages::Lifecycle,
+    stages::{score_costs, Lifecycle, StageRegistry},
     tracking::{Lease, Side},
 };
 
@@ -765,11 +765,14 @@ fn terms_need_a_known_field_and_a_bounded_nonzero_coefficient() {
         "terms",
         "at least one field with its coefficient",
     );
+    // The last is an admission's load limit's own name: no stage's rule
+    // takes it.
     for name in [
         "load.quue",
         "load.live_rate",
         "load.max_running",
         "sent.queued",
+        "sent.uncached_tokens",
     ] {
         refused(
             &format!("terms: {{{name}: 3}}"),
@@ -931,4 +934,74 @@ fn the_least_cost_document_refuses_unknown_parameters() {
             "{params}"
         );
     }
+}
+
+#[derive(Debug)]
+struct OwnCost;
+
+impl Lifecycle for OwnCost {}
+
+impl Scorer for OwnCost {
+    fn name(&self) -> &'static str {
+        "own-cost"
+    }
+
+    fn score(
+        &self,
+        _: &RequestFacts<'_>,
+        rows: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+    ) -> TieBand {
+        let mut next = 0;
+        let mut margin = CostMargin::default();
+        margin.absolute = 12.0;
+        let band = score_costs(out, margin, |i| {
+            assert_eq!(i, next);
+            next += 1;
+            f64::from(rows[kept[i] as usize].in_flight) * 4.0
+        });
+        assert_eq!(next, out.len());
+        band
+    }
+}
+
+#[test]
+fn a_registered_scorer_uses_the_same_tie_and_a_zero_band() {
+    let rows = [row(0, 9, None), row(1, 12, None), row(2, 16, None)];
+    let mut out = [0.0; 3];
+    let band = OwnCost.score(&RequestFacts::default(), &rows, &[0, 1, 2], &mut out);
+    assert_eq!(band, TieBand(0.0));
+    assert_eq!(out, [1.0, 1.0, 0.0]);
+
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .scorer("own-cost", || Box::new(OwnCost))
+        .expect("a new name");
+    let own = parse("own-cost", "best")
+        .expect("a policy document")
+        .validate_in(&catalog, &[])
+        .expect("the scorer is registered");
+    let builtin = engine("terms: {candidate.in_flight: 4}, margin: {absolute: 12}");
+    let mut scratch = Scratch::new();
+    assert_eq!(
+        decide(&own, &rows, 19, &mut scratch),
+        decide(&builtin, &rows, 19, &mut scratch)
+    );
+}
+
+#[test]
+fn a_cost_callback_can_score_another_slice() {
+    let mut outer = [0.0; 2];
+    score_costs(&mut outer, CostMargin::default(), |i| {
+        let mut inner = [0.0; 3];
+        score_costs(&mut inner, CostMargin::default(), |j| [14.0, 27.0, 14.0][j]);
+        assert_eq!(inner, [1.0, 0.0, 1.0]);
+        [12.0, 9.0][i]
+    });
+    assert_eq!(outer, [0.0, 1.0]);
+    assert_eq!(
+        score_costs(&mut [], CostMargin::default(), |_| panic!("no positions")),
+        TieBand(0.0)
+    );
 }

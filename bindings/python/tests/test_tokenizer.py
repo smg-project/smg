@@ -828,15 +828,15 @@ def test_a_gpt_oss_checkpoint_is_refused_whatever_the_model_id(tmp_path: Path) -
         write_checkpoint(tmp_path, config={"architectures": ["GptOssForCausalLM"]}),
         model="my-model",
     )
-    with pytest.raises(ValueError, match="SMG renders gpt-oss models with Harmony"):
+    with pytest.raises(ValueError, match="does not render requests for gpt-oss models yet"):
         tokenizer.apply_chat_template(CONVERSATION)
     assert tokenizer.encode("hello") == [HELLO]
 
 
 def test_a_gpt_oss_model_id_is_refused(checkpoint: Path) -> None:
-    with pytest.raises(ValueError, match=r"Harmony.*\(model openai/gpt-oss-20b\)"):
+    with pytest.raises(ValueError, match=r"gpt-oss models yet \(model openai/gpt-oss-20b\)"):
         Tokenizer(checkpoint, model="openai/gpt-oss-20b").apply_chat_template(CONVERSATION)
-    with pytest.raises(ValueError, match=r"Harmony.*\(model GPT-OSS-120B\)"):
+    with pytest.raises(ValueError, match=r"gpt-oss models yet \(model GPT-OSS-120B\)"):
         Tokenizer(checkpoint).render_chat({"model": "GPT-OSS-120B", "messages": CONVERSATION})
 
 

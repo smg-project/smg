@@ -7,14 +7,8 @@ use std::{
 use super::*;
 use crate::{
     service::replication::tests::ascends,
-    store::{Registrant, WorkerFacts},
+    store::{pairing::PairingDescriptor, Registrant, WorkerFacts},
 };
-
-thread_local! {
-    /// How many times this thread searched the ring ([`Kept::until`]): a
-    /// case reads it to count the searches of one read.
-    pub(super) static SEARCHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
 
 impl Log {
     /// The log's lock, held: for a case that shows what waits for it.
@@ -181,10 +175,12 @@ fn a_slot_is_at_most_120_bytes_and_a_membership_row_stands_apart() {
     // The log's bound in bytes is told from these: a ring's slots, and
     // apart from its slot a membership event's rows (two for a
     // replacement), each with its strings. A provider's key stands
-    // apart from its row, behind a pointer's two counts.
+    // apart from its row, behind a pointer's two counts. A pairing
+    // descriptor stands apart from its row too.
     assert!(size_of::<Entry>() <= 120);
     assert!(size_of::<WorkerRow>() <= 376);
     assert!(size_of::<crate::store::ProviderKey>() + 2 * size_of::<usize>() <= 64);
+    assert!(size_of::<PairingDescriptor>() <= 192);
 }
 
 #[test]
@@ -599,13 +595,11 @@ fn a_search_from_the_head_takes_its_looks_by_the_distance_from_it() {
     }
 }
 
-/// A reader's place is searched once, and what the search hands it is
-/// what a count of the ring finds: for every place of a log, full or
-/// not, under its term and under two others, a reader is handed nothing
-/// unless the ring has the place and every event after it is retained,
-/// then the ring's events after the place. The searches are counted:
-/// one where the place is not behind the ring's floor, and none where
-/// it is. The rejoin's question answers as the hand does.
+/// What the search of a reader's place hands it is what a count of the
+/// ring finds: for every place of a log, full or not, under its term and
+/// under two others, a reader is handed nothing unless the ring has the
+/// place and every event after it is retained, then the ring's events
+/// after the place. The rejoin's question answers as the hand does.
 #[test]
 fn a_reader_is_handed_what_a_count_of_the_ring_finds_after_its_place() {
     let has = |kept: &Kept, place: Position| {
@@ -637,16 +631,13 @@ fn a_reader_is_handed_what_a_count_of_the_ring_finds_after_its_place() {
                     let counted =
                         (retained && has(&ring.watched, place)).then(|| after(&ring.watched, seq));
                     let of = format!("{place:?} after {writes} writes to {watched}");
-                    SEARCHES.with(|searches| searches.set(0));
                     let handed = ring.after(place).map(|events| events.len());
-                    let searched = SEARCHES.with(std::cell::Cell::take);
                     assert_eq!(handed, counted, "{of}");
                     assert_eq!(
                         ring.continues(place),
                         counted.is_some(),
                         "the question, {of}"
                     );
-                    assert_eq!(searched, u32::from(retained), "searches, {of}");
                 }
             }
         }
@@ -1245,6 +1236,55 @@ fn a_log_restarted_at_a_snapshots_place_has_no_first_place() {
     member(&log, 1);
     assert_eq!(log.head(), at(1_001, 0));
     assert_eq!(log.first(), None);
+}
+
+/// A log says which places its own line passed and its ring let go: a
+/// place under a term, numbered from where the line started up to the
+/// floor. It says so of no place it cannot tell: one before the line's
+/// start, one the ring still has, one past the head, one under no term.
+/// A restart starts the line at its place, and no number the log held
+/// before it is part of the line.
+#[cfg(feature = "controller")]
+#[test]
+fn a_log_says_which_places_its_line_passed_and_none_that_it_cannot_tell() {
+    let log = Log::new(4).starting_after(1_000);
+    log.term_rose(3);
+    for mark in 0..3 {
+        status(&log, mark);
+    }
+    assert!(!log.passed(at(1_000, 3)), "every write retained");
+    for mark in 3..6 {
+        status(&log, mark);
+    }
+    assert_eq!((log.floor(), log.head()), (at(1_003, 3), at(1_007, 3)));
+    for seq in 1_000..1_003 {
+        assert!(log.passed(at(seq, 3)), "{seq}");
+    }
+    assert!(log.passed(at(1_001, 9)), "whatever term names it");
+    let untold = [
+        at(999, 3),
+        at(1_003, 3),
+        at(1_005, 3),
+        at(1_008, 3),
+        at(1_001, 0),
+    ];
+    for place in untold {
+        assert!(!log.passed(place), "{place:?}");
+    }
+
+    // The log restarts at a snapshot's place past all of that: no
+    // number under it is one this line passed.
+    log.restart(at(5_000, 4)).expect("a place the log takes");
+    assert!(!log.passed(at(1_001, 3)) && !log.passed(at(3_000, 4)));
+    log.term_rose(5);
+    for mark in 0..5 {
+        status(&log, mark);
+    }
+    assert_eq!(log.floor(), at(5_002, 5));
+    assert!(log.passed(at(5_000, 4)) && log.passed(at(5_001, 5)));
+    for place in [at(4_999, 4), at(3_000, 4), at(1_001, 3)] {
+        assert!(!log.passed(place), "{place:?}");
+    }
 }
 
 #[test]

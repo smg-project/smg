@@ -1,4 +1,4 @@
-//! The pair classes (design 4.1 and 5.1): which decodes a prefill may hand
+//! The pair classes (design 4.1 and 5.3): which decodes a prefill may hand
 //! its KV blocks to, derived by whoever holds the worker objects of a
 //! model's two lists, and read by every pair decision as a class on its
 //! rows and a table of classes.
@@ -16,6 +16,9 @@
 //! three modes ([`Pairing`]): a runtime, an operator's protocol, a KV
 //! transport, four KV layout facts and an engine version, each a fact its
 //! worker reports or leaves unknown. The mode judges the KV handoff alone.
+//! A prepared-input contract is no part of what a mode judges: two workers
+//! pair only where both state the same contract or neither states one, in
+//! every mode.
 //! What a wire cannot carry at all is that wire's fact and no mode switches
 //! it off ([`runtime_specific`]): where a pair's requests are built for one
 //! runtime, two known runtimes never pair.
@@ -86,6 +89,20 @@ pub struct PairingDescriptor {
     /// The protocol an operator set. Two workers that both set one are
     /// compared on it whole.
     pub protocol: Option<String>,
+    /// The prepared-input contract the worker states: a worker that hands a
+    /// partner a request's prepared inputs, or takes them from one, names
+    /// the contract it does so by. Two workers pair only where both state
+    /// the same contract or neither states one, in every mode.
+    ///
+    /// `None` states no contract, and the rule reads a worker that has
+    /// none. The rule reads this field of the descriptor a member hands
+    /// it. A host that keeps worker objects hands it the contract of the
+    /// worker object alone, whatever a row's descriptor states here, and
+    /// its mapping of a worker's descriptor states none. A host that
+    /// derives its pair classes itself states here the contract it reads
+    /// of its worker: of a worker object, through the worker crate's
+    /// reader of it.
+    pub prepared_input: Option<String>,
     /// The KV transport.
     pub transport: Option<String>,
     /// The engine's version, compared under [`Pairing::Strict`] alone.
@@ -100,6 +117,7 @@ impl PairingDescriptor {
     /// door makes a worker's descriptor so, once a write.
     pub fn normalize(&mut self) {
         normalize(&mut self.protocol);
+        normalize(&mut self.prepared_input);
         normalize(&mut self.transport);
         normalize(&mut self.version);
         self.kv_layout.iter_mut().for_each(normalize);
@@ -107,7 +125,13 @@ impl PairingDescriptor {
 
     /// Whether no value is blank or stands between blanks.
     pub(super) fn is_normalized(&self) -> bool {
-        [&self.protocol, &self.transport, &self.version]
+        let stated = [
+            &self.protocol,
+            &self.prepared_input,
+            &self.transport,
+            &self.version,
+        ];
+        stated
             .into_iter()
             .chain(&self.kv_layout)
             .flatten()
@@ -132,6 +156,7 @@ pub(super) fn normalize(value: &mut Option<String>) {
 /// The descriptor of a worker that has none: it reports nothing.
 static NO_DESCRIPTOR: PairingDescriptor = PairingDescriptor {
     protocol: None,
+    prepared_input: None,
     transport: None,
     version: None,
     kv_layout: [None, None, None, None],
@@ -223,6 +248,9 @@ pub enum Mismatch {
     Version,
     /// Both sides report the named KV layout fact and disagree.
     KvLayout(&'static str),
+    /// One side states a prepared-input contract and the other states
+    /// another or none: refused in every mode.
+    PreparedInput,
     /// A component one side does not report, or a runtime or a transport
     /// that neither side names, refused under [`Pairing::Strict`] alone.
     Unknown(&'static str),
@@ -238,6 +266,7 @@ impl fmt::Display for Mismatch {
             Self::Transport => f.write_str("transport"),
             Self::Version => f.write_str("version"),
             Self::KvLayout(fact) => f.write_str(fact),
+            Self::PreparedInput => f.write_str("prepared_input"),
             Self::Unknown(component) => write!(f, "unknown {component}"),
         }
     }
@@ -304,8 +333,14 @@ fn runtimes(prefill: &Member<'_>, decode: &Member<'_>) -> Agreement {
     Agreement::of(prefill.known_runtime(), decode.known_runtime())
 }
 
-/// The first component the KV handoff of `prefill` to `decode` fails on
-/// under `mode`, if any.
+/// The first component `prefill` and `decode` cannot pair on under `mode`,
+/// if any: their prepared-input contracts first, then the KV handoff as the
+/// mode judges it.
+///
+/// A prepared-input contract is judged in every mode, off too: a worker
+/// that states one pairs with a worker that states the same one and with no
+/// other, and a worker that states none pairs with a worker that states
+/// none.
 ///
 /// Runtime, transport and each KV layout fact are hard facts: a known
 /// difference refuses the pair in every mode but off, a fact one side
@@ -317,6 +352,10 @@ fn runtimes(prefill: &Member<'_>, decode: &Member<'_>) -> Agreement {
 /// report it unevenly and a rolling upgrade mixes versions, so it counts
 /// under strict alone, and only when both sides report one.
 pub fn mismatch(prefill: &Member<'_>, decode: &Member<'_>, mode: Pairing) -> Option<Mismatch> {
+    let (mine, theirs) = (prefill.descriptor, decode.descriptor);
+    if mine.prepared_input != theirs.prepared_input {
+        return Some(Mismatch::PreparedInput);
+    }
     if mode == Pairing::Off {
         return None;
     }
@@ -329,7 +368,6 @@ pub fn mismatch(prefill: &Member<'_>, decode: &Member<'_>, mode: Pairing) -> Opt
     ) {
         return Some(mismatch);
     }
-    let (mine, theirs) = (prefill.descriptor, decode.descriptor);
     match Agreement::of(mine.protocol.as_deref(), theirs.protocol.as_deref()) {
         Agreement::Agree => return None,
         Agreement::Differ => return Some(Mismatch::Explicit),
@@ -377,7 +415,8 @@ pub const fn runtime_specific(wires: WireModes) -> bool {
 
 /// Why `prefill` and `decode`, two workers on one side of
 /// [`runtime_specific`], cannot pair under `mode`: the wire's own fact
-/// first, then the mode's rule over the handoff ([`mismatch`]).
+/// first, then the rule of [`mismatch`]: the two workers' prepared-input
+/// contracts, and the handoff as the mode judges it.
 ///
 /// The mode says how much of the KV handoff is compared, and off compares
 /// none of it. A known runtime difference on a runtime-specific wire is not
@@ -395,26 +434,40 @@ pub fn wire_mismatch(prefill: &Member<'_>, decode: &Member<'_>, mode: Pairing) -
 /// worker does not report and `unspecified` for an unknown runtime. The
 /// version is left out: it counts under strict alone, and a rolling upgrade
 /// would show two keys for workers that pair.
+///
+/// A worker that states a prepared-input contract has `+prepared=` and the
+/// contract's first twelve bytes behind that name, cut at a character's
+/// boundary. The key is text for a report and no more: two workers of one
+/// group whose contracts differ behind those bytes print alike and do not
+/// pair, and the rule compares the contracts whole, never two keys.
 pub fn key(member: &Member<'_>) -> String {
     let descriptor = member.descriptor;
-    if let Some(protocol) = &descriptor.protocol {
-        return protocol.clone();
+    let mut key = if let Some(protocol) = &descriptor.protocol {
+        protocol.clone()
+    } else {
+        let layout: Vec<String> = LAYOUT_FACTS
+            .iter()
+            .zip(&descriptor.kv_layout)
+            .filter_map(|(&(short, _), value)| {
+                value.as_ref().map(|value| format!("{short}={value}"))
+            })
+            .collect();
+        format!(
+            "{}/{}/{}",
+            member.known_runtime().unwrap_or("unspecified"),
+            descriptor.transport.as_deref().unwrap_or("?"),
+            if layout.is_empty() {
+                "?".to_string()
+            } else {
+                layout.join(",")
+            },
+        )
+    };
+    if let Some(contract) = &descriptor.prepared_input {
+        key.push_str("+prepared=");
+        key.push_str(&contract[..contract.floor_char_boundary(12)]);
     }
-    let layout: Vec<String> = LAYOUT_FACTS
-        .iter()
-        .zip(&descriptor.kv_layout)
-        .filter_map(|(&(short, _), value)| value.as_ref().map(|value| format!("{short}={value}")))
-        .collect();
-    format!(
-        "{}/{}/{}",
-        member.known_runtime().unwrap_or("unspecified"),
-        descriptor.transport.as_deref().unwrap_or("?"),
-        if layout.is_empty() {
-            "?".to_string()
-        } else {
-            layout.join(",")
-        },
-    )
+    key
 }
 
 /// The pair classes of one model's prefill and decode pools, which of them

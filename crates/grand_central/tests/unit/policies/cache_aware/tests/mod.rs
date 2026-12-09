@@ -5,10 +5,11 @@ use crate::{
         decision::OverlapSource,
         framework::{Engine, Scratch},
         prefix_pass::tests::forget_prefix_pass,
-        view::{AffinityHolder, Constraints, Health, LoadRow, PoolFacts},
+        view::{AffinityHolder, Cap, Constraints, Health, LoadRow, PoolFacts},
     },
 };
 
+mod accounted;
 mod decayed;
 mod prefix_affinity;
 mod tempered;
@@ -583,6 +584,7 @@ fn named<'a>(holders: &'a [AffinityHolder], warming: &'a [u32], thin: bool) -> A
         thin,
         mean_in_flight: None,
         tree: None,
+        cap: Cap::Unsaid,
     }
 }
 
@@ -911,12 +913,11 @@ fn the_spill_gate_reads_the_drawn_rows_mean_where_the_engine_set_one() {
 }
 
 /// Behind a draw the rows handed stand in the draw's order, and both
-/// stages read the rows a host named by a search: no pass looks behind
-/// a cursor, where the walk of a whole read asked in that order does,
-/// and the two read the same scores.
+/// stages read the rows a host named as the walk of a whole read asked
+/// in that order reads them: the two read the same scores. That a read
+/// behind a draw keeps no cursor is the feed's own case.
 #[test]
-fn behind_a_draw_the_stages_search_the_rows_named_and_keep_no_cursor() {
-    use crate::engine::affinity_feed::LOOKS_BEHIND;
+fn behind_a_draw_the_stages_read_the_rows_named_as_a_whole_read_does() {
     let pool: Vec<Held> = (0..6).map(|row| candidate(row, 2, 0)).collect();
     let pool = rows(&pool);
     // A draw's order. The holders are shallow, so the slice takes the
@@ -932,18 +933,15 @@ fn behind_a_draw_the_stages_search_the_rows_named_and_keep_no_cursor() {
     let (prefix, slice) = (affinity(None), warmup(1.0, 0));
     for stage in [&prefix as &dyn Scorer, &slice] {
         let [by_walk, by_search] = [whole, drawn].map(|named| {
-            LOOKS_BEHIND.with(|looks| looks.set(0));
             let facts = RequestFacts {
                 named: Some(named),
                 ..facts(16)
             };
             let mut out = vec![0.0; order.len()];
             stage.score(&facts, &pool, &order, &mut out);
-            (out, LOOKS_BEHIND.with(std::cell::Cell::get))
+            out
         });
-        assert_eq!(by_search.0, by_walk.0, "{}", stage.name());
-        assert!(by_walk.1 > 0, "{}: a walk looks behind", stage.name());
-        assert_eq!(by_search.1, 0, "{}: a search keeps no cursor", stage.name());
+        assert_eq!(by_search, by_walk, "{}", stage.name());
     }
 }
 
@@ -1153,23 +1151,31 @@ fn the_ranks_say_the_word_their_scores_read_as() {
     assert_eq!((slices, word), ([1.0; 3], ScoreFront::Alike));
     let (_, word) = affinity(None).score_front(&unfed, &three, &kept(3), &kept(3), &mut holds);
     assert_eq!((holds, word), ([0.5; 3], ScoreFront::At(0)));
-    // The rows a host named say nothing, and score as by the plain
-    // entry: the second row holds the request and the third warms.
+    // Of the rows a host named the holders' stage says its one row, a
+    // count under a decision's targets, and the slice says nothing. Both
+    // score as by the plain entry: the second row holds the request and
+    // the third warms.
     let holders = [holder(1, 8)];
     let naming = RequestFacts {
         named: Some(named(&holders, &[2], true)),
         ..facts(16)
     };
-    let pairs: [[Box<dyn Scorer>; 2]; 2] = [
-        [Box::new(affinity(None)), Box::new(affinity(None))],
-        [Box::new(warmup(0.25, 0)), Box::new(warmup(0.25, 0))],
+    let pairs: [([Box<dyn Scorer>; 2], ScoreFront); 2] = [
+        (
+            [Box::new(affinity(None)), Box::new(affinity(None))],
+            ScoreFront::At(1),
+        ),
+        (
+            [Box::new(warmup(0.25, 0)), Box::new(warmup(0.25, 0))],
+            ScoreFront::Unsaid,
+        ),
     ];
-    for [plain, said] in &pairs {
+    for ([plain, said], word) in &pairs {
         let (mut by_score, mut by_front) = ([0.0; 3], [0.0; 3]);
         let band = plain.score(&naming, &three, &kept(3), &mut by_score);
         assert_eq!(
             said.score_front(&naming, &three, &kept(3), &kept(3), &mut by_front),
-            (band, ScoreFront::Unsaid),
+            (band, *word),
             "{}",
             plain.name()
         );
@@ -1197,6 +1203,13 @@ fn the_ranks_say_the_word_their_scores_read_as() {
         affinity: &usage,
         ..facts(16)
     };
+    // Over the rows a host named the gate's answer stays unsaid: the
+    // first row holds the request.
+    let first = [holder(0, 8)];
+    let pressed_named = RequestFacts {
+        named: Some(named(&first, &[], false)),
+        ..facts(16)
+    };
     for stage in &gated {
         let mut out = [0.0; 2];
         let (_, word) = stage.score_front(&pressed, &two, &kept(2), &kept(2), &mut out);
@@ -1206,5 +1219,134 @@ fn the_ranks_say_the_word_their_scores_read_as() {
             "{}",
             stage.name()
         );
+        let mut out = [0.0; 2];
+        let (_, word) = stage.score_front(&pressed_named, &two, &kept(2), &kept(2), &mut out);
+        assert_eq!(
+            (out, word),
+            ([1.0, 1.0], ScoreFront::Unsaid),
+            "{}, the rows named",
+            stage.name()
+        );
     }
+}
+
+/// Of the rows a host named the holders' stage says its count of the rows
+/// at its ceiling where that count is under a decision's targets
+/// ([`MAX_TARGETS`]) and not every row, and nothing of any other rows. It
+/// scores a row alike by either entry. Seeded pools of one to twelve rows,
+/// a part of them kept, are read by each naming: the holders with what
+/// each holds, the same behind a draw, and a lent tree's match. Nobody,
+/// some or every row holds the request, at one of two depths, and one row
+/// in two reports a backlog. Three builds of the stage are asked: the
+/// plain one, one under a decay, and one under a decay and a temperature.
+#[test]
+fn the_holders_stage_says_a_count_under_the_targets_of_rows_a_host_named() {
+    let spill = || {
+        Some(SpillParams {
+            abs: Some(64),
+            rel: Some(1.5),
+            ..SpillParams::default()
+        })
+    };
+    // The stage's second type, under a decay and the temperature named.
+    let decaying = |temperature: Option<f32>| {
+        let params = PrefixAffinityParams {
+            decay: Some(0.5),
+            temperature,
+            spill: spill(),
+            ..PrefixAffinityParams::default()
+        };
+        PrefixAffinity::tempered(&params, Gates::of(Some(&params), None, Some(16)))
+    };
+    // Two builds of each stage, one asked by each entry.
+    let stages: [[Box<dyn Scorer>; 2]; 3] = [
+        [Box::new(affinity(spill())), Box::new(affinity(spill()))],
+        [Box::new(decaying(None)), Box::new(decaying(None))],
+        [Box::new(decaying(Some(0.5))), Box::new(decaying(Some(0.5)))],
+    ];
+    let mut draw = Draw::new(0x2155);
+    // The words said, a stage and a naming: no row at the ceiling, one,
+    // two or three, and nothing.
+    let mut words = [[[0u32; 4]; 3]; 3];
+    for round in 0..3_000u64 {
+        let n = 1 + draw.below(12) as u32;
+        let odds = [0, 1, 2, 8][draw.below(4)];
+        let pool: Vec<Held> = (0..n)
+            .map(|i| {
+                let holds = odds != 0 && draw.below(odds) == 0;
+                let depth = [8, 4][draw.below(2)];
+                let (row, held) =
+                    sized(i, draw.below(12) as u32, if holds { depth } else { 0 }, 64);
+                // One row in two reports a backlog, of up to four requests'
+                // tokens: what a decay reads.
+                let load = (draw.below(2) == 0).then(|| LoadRow {
+                    waiting_uncached_tokens: 64 * draw.below(16) as u32,
+                    live_rate: 1000,
+                    ..LoadRow::default()
+                });
+                (Candidate { load, ..row }, held)
+            })
+            .collect();
+        let rows = rows(&pool);
+        let each: Vec<AffinityHolder> = pool
+            .iter()
+            .filter(|(_, held)| held.overlap_blocks > 0)
+            .map(|(row, held)| holder(row.position, held.overlap_blocks))
+            .collect();
+        // One row in four is left out, and never every row.
+        let mut kept: Vec<u32> = (0..n).filter(|_| draw.below(4) != 0).collect();
+        if kept.is_empty() {
+            kept.push(draw.below(n as usize) as u32);
+        }
+        let whole = named(&each, &[], false);
+        let namings = [
+            whole,
+            AffinityRows {
+                mean_in_flight: Some(draw.below(12) as f32),
+                ..whole
+            },
+            AffinityRows {
+                tree: Some(TreeMatch::new(8, 16)),
+                ..whole
+            },
+        ];
+        for (stage, [plain, said]) in stages.iter().enumerate() {
+            for (naming, named) in namings.into_iter().enumerate() {
+                let facts = RequestFacts {
+                    named: Some(named),
+                    seed: round,
+                    ..facts(16)
+                };
+                let at = format!("stage {stage}, naming {naming}, round {round}");
+                let mut by_score = vec![0.0; kept.len()];
+                let mut by_front = vec![0.0; kept.len()];
+                let band = plain.score(&facts, &rows, &kept, &mut by_score);
+                let (front_band, word) =
+                    said.score_front(&facts, &rows, &kept, &kept, &mut by_front);
+                assert_eq!(by_front, by_score, "{at}");
+                assert_eq!(front_band, band, "{at}");
+                // The word the scores read as is said where it is a count
+                // under the targets, and nothing is said of any other.
+                let read = ScoreFront::of(plain.spread(), &by_score);
+                let expected = match read {
+                    ScoreFront::At(count) if (count as usize) < MAX_TARGETS => read,
+                    _ => ScoreFront::Unsaid,
+                };
+                assert_eq!(word, expected, "{at}: {by_score:?}");
+                let which = match word {
+                    ScoreFront::At(0) => 0,
+                    ScoreFront::At(1) => 1,
+                    ScoreFront::At(_) => 2,
+                    _ => 3,
+                };
+                words[stage][naming][which] += 1;
+            }
+        }
+    }
+    // Each stage said each of its words under each naming in some rounds,
+    // and nothing in others.
+    assert!(
+        words.iter().flatten().flatten().all(|&rounds| rounds > 20),
+        "{words:?}"
+    );
 }

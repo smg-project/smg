@@ -2022,17 +2022,18 @@ async fn test_sweep_reclaims_state_after_waiter_timeout() {
     ));
 }
 
-#[tokio::test]
-async fn test_waiter_timeout_reclaims_already_terminal_state() {
+#[tokio::test(start_paused = true)]
+async fn test_waiter_reads_the_end_of_a_run_that_ends_in_its_last_sleep() {
     let engine: WorkflowEngine<TestWorkflowData> = WorkflowEngine::new();
     let notify = Arc::new(Notify::new());
 
     let workflow = blocked_workflow("timeout_terminal", Arc::clone(&notify));
     let instance_id = started(&engine, workflow).await.unwrap();
 
-    // The waiter sees Running at t=0 and sleeps 100ms, past its 50ms timeout;
-    // the workflow terminates mid-sleep (notify at t=20ms), so the timeout
-    // branch runs against an already-terminal state and must reclaim it.
+    // On the paused clock the order holds under any load: the waiter sees
+    // Running at t=0 and sleeps 100ms, past its 50ms timeout; the workflow
+    // terminates mid-sleep (notify at t=20ms), so the read after the sleep
+    // finds it ended: the waiter answers its end and reclaims it.
     let (result, ()) = tokio::join!(
         engine.wait_for_completion(instance_id, "test", Duration::from_millis(50)),
         async {
@@ -2040,10 +2041,10 @@ async fn test_waiter_timeout_reclaims_already_terminal_state() {
             notify.notify_one();
         }
     );
-    let err = result.unwrap_err();
+    let message = result.expect("the run ended before the read past the timeout");
     assert!(
-        err.contains("timeout"),
-        "expected timeout error, got: {err}"
+        message.contains("completed"),
+        "expected the end of the run, got: {message}"
     );
     assert!(matches!(
         engine.get_status(instance_id).await,

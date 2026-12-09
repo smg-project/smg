@@ -162,10 +162,9 @@ impl GossipController {
         loop {
             log::trace!("Round {} Status:{:?}", round, self.state.read());
             self.reap_finished_streams().await;
-            let targets = self.probe_targets();
-            let peer = self.peer_to_dial(&targets, round);
+            let probe_round = round;
             round += 1;
-            self.periodic_gc(round, &targets, &mut retry_managers);
+            self.periodic_gc(round, &mut retry_managers);
             self.collect_stream_batch();
 
             tokio::select! {
@@ -175,7 +174,10 @@ impl GossipController {
                 }
 
                 () = tokio::time::sleep(ROUND_PERIOD) => {
-                    let Some(peer) = peer else {
+                    // Pick the peer after the round wait so a member marked
+                    // Down or Leaving during the sleep is not probed.
+                    let targets = self.probe_targets();
+                    let Some(peer) = self.peer_to_dial(&targets, probe_round) else {
                         log::debug!("No peer address available to connect");
                         continue;
                     };
@@ -283,18 +285,14 @@ impl GossipController {
     /// must not restart every minute. The dialer's channels to addresses the
     /// table no longer names go with them (the join peers' addresses stay
     /// too).
-    fn periodic_gc(
-        &self,
-        round: u64,
-        targets: &BTreeMap<String, NodeState>,
-        retry_managers: &mut HashMap<String, RetryManager>,
-    ) {
+    fn periodic_gc(&self, round: u64, retry_managers: &mut HashMap<String, RetryManager>) {
         if round.is_multiple_of(5) {
             if let Some(mesh_kv) = &self.mesh_kv {
                 mesh_kv.chunk_assembler().gc(Duration::from_secs(30));
             }
         }
         if round.is_multiple_of(60) {
+            let targets = self.probe_targets();
             retry_managers
                 .retain(|peer_name, _| targets.contains_key(peer_name) || is_join_peer(peer_name));
             let members: Vec<SocketAddr> = self
@@ -371,14 +369,20 @@ impl GossipController {
     /// table: an `Alive` or `Leaving` status and the address it advertises
     /// go in and the entry comes back, with one info line when the status
     /// held for the member changed (the member's own word); any other
-    /// status is left to the verdict path and `None` comes back.
+    /// status is left to the verdict path and `None` comes back. An answer
+    /// under `self_name`, the name of this node, is left out as well: this
+    /// node alone writes its own entry.
     pub(crate) fn record_in_table(
         state: &ClusterState,
+        self_name: &str,
         node_update: &NodeUpdate,
     ) -> Option<NodeState> {
         if node_update.status != NodeStatus::Alive as i32
             && node_update.status != NodeStatus::Leaving as i32
         {
+            return None;
+        }
+        if node_update.name == self_name {
             return None;
         }
         let mut s = state.write();
@@ -423,12 +427,12 @@ impl GossipController {
     /// name the answer may supply. The peer's own answer goes into the table
     /// as a direct answer's does, so a member held `Suspected` after an
     /// earlier break is `Alive` again on the first relay that reaches it, as
-    /// long as it still holds itself `Alive` (a verdict that reached it
-    /// through a peer is what it answers with). No sync stream is started
+    /// long as it still holds itself `Alive`. No sync stream is started
     /// here: the direct probe has just failed on this node's link to the
     /// peer, and the stream would dial that same link.
     pub(crate) fn record_relayed_answer(
         state: &ClusterState,
+        self_name: &str,
         peer_name: &str,
         relay_address: &str,
         node_update: &NodeUpdate,
@@ -443,7 +447,7 @@ impl GossipController {
             return false;
         }
         log::debug!("Received NodeUpdate through the relay: {:?}", node_update);
-        Self::record_in_table(state, node_update);
+        Self::record_in_table(state, self_name, node_update);
         true
     }
 
@@ -452,7 +456,8 @@ impl GossipController {
     /// started at the freshest address over the link that has just answered.
     async fn record_answer(&self, node_update: NodeUpdate) {
         log::debug!("Received NodeUpdate from peer: {:?}", node_update);
-        let Some(updated_peer) = Self::record_in_table(&self.state, &node_update) else {
+        let Some(updated_peer) = Self::record_in_table(&self.state, &self.self_name, &node_update)
+        else {
             return;
         };
 
@@ -470,6 +475,30 @@ impl GossipController {
                 // Connection failure doesn't affect ping flow, will retry in next cycle
             }
         }
+    }
+
+    /// The entry a failed probe of `probed` broadcasts, made from `entry`,
+    /// the member's entry as the table holds it behind the probe:
+    /// `Suspected`, or `Down` where the probe read it `Suspected`, one
+    /// version past the entry the probe read. `None` where `entry` no
+    /// longer stands at the version and status the probe read (a word the
+    /// table took while the probe ran stands, and the next round probes the
+    /// member again while it is still one to probe) or where `entry` is
+    /// already `Down` or `Leaving`, so a failed probe never turns `Down` or
+    /// `Leaving` back into `Suspected`.
+    pub(crate) fn probe_verdict(entry: &NodeState, probed: &NodeState) -> Option<NodeState> {
+        if entry.version != probed.version || entry.status != probed.status {
+            return None;
+        }
+        let next_status = match status_of(entry) {
+            NodeStatus::Init | NodeStatus::Alive => NodeStatus::Suspected,
+            NodeStatus::Suspected => NodeStatus::Down,
+            NodeStatus::Down | NodeStatus::Leaving => return None,
+        };
+        let mut verdict = entry.clone();
+        verdict.status = next_status as i32;
+        verdict.version = verdict.version.saturating_add(1);
+        Some(verdict)
     }
 
     async fn connect_to_peer(&self, peer: NodeState) -> Result<()> {
@@ -527,6 +556,7 @@ impl GossipController {
                     if let Ok(node_update) = relayed {
                         if !Self::record_relayed_answer(
                             &self.state,
+                            &self.self_name,
                             &peer_name,
                             &node.address,
                             &node_update,
@@ -541,44 +571,57 @@ impl GossipController {
                     let mut target = read_state.read().clone();
 
                     // Broadcast only the unreachable node's status is enough.
-                    if let Some(mut unreachable_node) = target.remove(&peer_name) {
-                        if unreachable_node.status == NodeStatus::Suspected as i32 {
-                            unreachable_node.status = NodeStatus::Down as i32;
-                        } else {
-                            unreachable_node.status = NodeStatus::Suspected as i32;
+                    match target.remove(&peer_name) {
+                        Some(entry) => match Self::probe_verdict(&entry, &peer) {
+                            Some(unreachable_node) => {
+                                // Broadcast target nodes should include self.
+                                let target_nodes: Vec<NodeState> = target
+                                    .values()
+                                    .filter(|v| {
+                                        v.name.ne(&peer_name)
+                                            && v.status == NodeStatus::Alive as i32
+                                            && v.status != NodeStatus::Leaving as i32
+                                    })
+                                    .cloned()
+                                    .collect();
+
+                                log::info!(
+                                    "Broadcasting node status to {} alive nodes, new_state: {:?}",
+                                    target_nodes.len(),
+                                    unreachable_node
+                                );
+
+                                let (success_count, total_count) = broadcast_node_states(
+                                    vec![unreachable_node],
+                                    target_nodes,
+                                    None, // Use default timeout
+                                    Arc::clone(&self.dialer),
+                                )
+                                .await;
+
+                                log::info!(
+                                    "Broadcast node status: {}/{} successful",
+                                    success_count,
+                                    total_count
+                                );
+                            }
+                            None => {
+                                log::debug!(
+                                    "Skipping failure verdict for {}: table holds {:?} at version {} (probed {:?} at version {})",
+                                    peer_name,
+                                    status_of(&entry),
+                                    entry.version,
+                                    status_of(&peer),
+                                    peer.version,
+                                );
+                            }
+                        },
+                        None => {
+                            log::debug!(
+                                "Skipping failure verdict for {}: not in the membership table",
+                                peer_name,
+                            );
                         }
-                        unreachable_node.version += 1;
-
-                        // Broadcast target nodes should include self.
-                        let target_nodes: Vec<NodeState> = target
-                            .values()
-                            .filter(|v| {
-                                v.name.ne(&peer_name)
-                                    && v.status == NodeStatus::Alive as i32
-                                    && v.status != NodeStatus::Leaving as i32
-                            })
-                            .cloned()
-                            .collect();
-
-                        log::info!(
-                            "Broadcasting node status to {} alive nodes, new_state: {:?}",
-                            target_nodes.len(),
-                            unreachable_node
-                        );
-
-                        let (success_count, total_count) = broadcast_node_states(
-                            vec![unreachable_node],
-                            target_nodes,
-                            None, // Use default timeout
-                            Arc::clone(&self.dialer),
-                        )
-                        .await;
-
-                        log::info!(
-                            "Broadcast node status: {}/{} successful",
-                            success_count,
-                            total_count
-                        );
                     }
                     return Err(anyhow::anyhow!(
                         "Failed to connect to peer {peer_name}: direct ping and ping-req both failed"

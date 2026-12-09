@@ -16,8 +16,8 @@ const SIDES: [Phase; 3] = [Phase::Prefill, Phase::Decode, Phase::Encode];
 
 /// What a side's stage read of the signal `held`: the side, each worker it
 /// was asked about, and the value read. A worker is kept by its id and not
-/// by its row's position: the engine numbers anew the rows it admits for a
-/// request's items and the encoders it offers a key.
+/// by its row's position: the engine numbers anew the encoders it offers a
+/// key.
 type SideRead = Arc<Mutex<Vec<(Phase, WorkerId, Option<f64>)>>>;
 
 /// The side of each decision a stage scored, with whether its facts carried
@@ -139,7 +139,7 @@ const SEES: &str = r#"{"score":["sees-side"],"pick":"best"}"#;
 /// capacity.
 const ROOM: &str = r#"{"filter":[{"has-room":{
     "used":{"signal.kv_tokens_used":1,"request.prompt_tokens":1},
-    "capacity":"signal.kv_tokens_capacity"}}],"score":["least-requests"],"pick":"best"}"#;
+    "capacity_per_worker":"signal.kv_tokens_capacity"}}],"score":["least-requests"],"pick":"best"}"#;
 /// A side's profile that reads no report.
 const PLAIN: &str = r#"{"score":["least-requests"],"pick":"best"}"#;
 
@@ -369,8 +369,9 @@ fn the_encode_side_reads_its_values_behind_a_binding_that_takes_the_encode_phase
 }
 
 /// A request whose items narrow its rows reads each admitted worker's own
-/// value, on all three sides: the engine numbers the rows it admits anew,
-/// and their cells with them. Here the first prefill names a class of no
+/// value, on all three sides: a side of the pair is read where its rows
+/// stand, and the engine numbers the encoders it offers anew, and their
+/// cells with them. Here the first prefill names a class of no
 /// encoder, the last decode alone takes the images the request asks of its
 /// decode, and the class of the two prefills left holds the second and the
 /// fourth encoder.

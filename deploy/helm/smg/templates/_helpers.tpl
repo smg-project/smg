@@ -141,9 +141,11 @@ the ConfigMap's key under /etc/smg/discovery, where the router pod mounts it.
 Admission config validation -- the values the gateway would refuse at
 start-up or ignore with a warning: the tenant rate limit enabled without its
 YAML (the gateway requires --tenant-rate-limit-config with the flag), and a
-rate-limit or scheduler ConfigMap without its feature enabled (the gateway
-ignores --tenant-rate-limit-config and --priority-scheduler-config without
-their enabled flags). Renders nothing.
+scheduler ConfigMap without the scheduler enabled (--priority-scheduler-config
+is ignored without --priority-scheduler-enabled). A rate-limit ConfigMap
+without its flag is not refused: the chart rendered it before this check, the
+gateway reads the limit as off and leaves the file unread, and a refusal would
+fail the upgrade of a release that names it. Renders nothing.
 */}}
 {{- define "smg.validateAdmission" -}}
 {{- if and (.Values.router.tenantRateLimit).enabled (not ((.Values.router.tenantRateLimit).configMap).name) -}}
@@ -151,9 +153,6 @@ their enabled flags). Renders nothing.
 {{- end -}}
 {{- if and ((.Values.router.priorityScheduler).configMap).name (not .Values.router.priorityScheduler.enabled) -}}
 {{- fail "router.priorityScheduler.configMap.name without router.priorityScheduler.enabled: the gateway ignores --priority-scheduler-config without --priority-scheduler-enabled" -}}
-{{- end -}}
-{{- if and ((.Values.router.tenantRateLimit).configMap).name (not .Values.router.tenantRateLimit.enabled) -}}
-{{- fail "router.tenantRateLimit.configMap.name without router.tenantRateLimit.enabled: the gateway ignores --tenant-rate-limit-config without --tenant-rate-limit-enabled" -}}
 {{- end -}}
 {{- end -}}
 
@@ -233,6 +232,40 @@ consul provider has a TLS Secret.
 {{- end }}
 
 {{/*
+The root of the controller's certificate -- the name of the existing Secret
+router.grandCentralCaCert names, and empty when it names none: the router
+then dials its controller in clear. The router pod mounts the Secret's one
+key as /etc/smg/grand-central-ca/ca.crt, and smg.routerArgs passes that
+path. Refused at render: a root with no router.grandCentralAddress, which
+the gateway refuses at its start, and a Secret named with an empty key. The
+value is absent when an upgrade reuses the values of a release from before
+it, and so is its key when such an upgrade names the Secret alone: a key
+that is absent is not empty (smg.grandCentralCaKey).
+*/}}
+{{- define "smg.grandCentralCaSecret" -}}
+{{- $root := .Values.router.grandCentralCaCert | default dict -}}
+{{- with $root.existingSecret -}}
+{{- if not $.Values.router.grandCentralAddress -}}
+{{- fail "router.grandCentralCaCert.existingSecret needs router.grandCentralAddress: the root proves a controller's certificate, and the gateway refuses it with no controller's address" -}}
+{{- end -}}
+{{- if and (kindIs "string" $root.secretKey) (not $root.secretKey) -}}
+{{- fail "router.grandCentralCaCert.existingSecret needs router.grandCentralCaCert.secretKey: the key of that Secret which holds the root as a PEM file. Leave the value out for ca.crt" -}}
+{{- end -}}
+{{- . -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The key of that Secret which holds the root: router.grandCentralCaCert.secretKey,
+and ca.crt where the value is absent or null, as an upgrade that reuses the
+values of an older release leaves it.
+*/}}
+{{- define "smg.grandCentralCaKey" -}}
+{{- $root := .Values.router.grandCentralCaCert | default dict -}}
+{{- $root.secretKey | default "ca.crt" -}}
+{{- end }}
+
+{{/*
 Router CLI arguments -- builds the full args list from values.
 Called from the router Deployment template.
 */}}
@@ -242,12 +275,9 @@ Called from the router Deployment template.
 - "--port"
 - {{ .Values.router.port | quote }}
 {{- /* The admin listener's values the gateway would refuse at start are
-     refused here: a host without the port, and a port another rendered
-     listener holds (the data and metrics ports; the mesh port when the
-     mesh is on). */}}
-{{- if and .Values.router.adminHost (not .Values.router.adminPort) -}}
-{{- fail "router.adminHost without router.adminPort: the gateway refuses --admin-host without --admin-port" -}}
-{{- end -}}
+     refused here: a port another rendered listener holds (the data and
+     metrics ports; the mesh port when the mesh is on). A host without the
+     port renders nothing: --admin-host goes out only with --admin-port. */}}
 {{- if .Values.router.adminPort }}
 {{- $admin := int .Values.router.adminPort -}}
 {{- $taken := "" -}}
@@ -270,21 +300,56 @@ Called from the router Deployment template.
 {{- end }}
 - "--policy"
 - {{ .Values.router.policy | quote }}
+{{- /* A router under a controller: the address of the controller's gateway
+     listener. The gateway takes the address with Grand Central on alone, and
+     the chart has no other value for that switch, so the switch goes with
+     it. What the gateway refuses beside the address (worker URLs, a
+     discovery provider, the mesh) it refuses at its start. Absent when an
+     upgrade reuses the values of a release from before this value. */}}
+{{- with .Values.router.grandCentralAddress }}
+- "--grand-central"
+- "on"
+- "--grand-central-address"
+- {{ . | quote }}
+{{- end }}
+{{- /* The root of that controller's certificate, where an existing Secret
+     holds one: the file the pod mounts its key as. With none the dial to
+     the controller is plain. */}}
+{{- if include "smg.grandCentralCaSecret" . }}
+- "--grand-central-ca-cert-path"
+- "/etc/smg/grand-central-ca/ca.crt"
+{{- end }}
+{{- with .Values.router.engineCount }}
+- "--engine-count"
+- {{ . | quote }}
+{{- end }}
 {{- with .Values.router.disaggregation }}
 {{- $mode := .mode | default "" }}
 {{- /* The role flags of disaggregated serving, typed: a role given without
      its mode would be ignored by the gateway with a warning, so the chart
      refuses it at render; the encode role exists only under epd. */}}
-{{- if and (not $mode) (or .prefillPolicy .decodePolicy .encodePolicy .prefill .decode .encode) -}}
+{{- if and (not $mode) (or .prefillPolicy .decodePolicy .encodePolicy .prefillEngineCount .decodeEngineCount .encodeEngineCount .prefill .decode .encode (ne .prefillDpAware nil) (ne .decodeDpAware nil) (ne .encodeDpAware nil)) -}}
 {{- fail "router.disaggregation names a role (a policy or workers) without router.disaggregation.mode: set mode to pd or epd" -}}
 {{- end }}
-{{- if and (ne $mode "epd") (or .encodePolicy .encode) -}}
+{{- if and (ne $mode "epd") (or .encodePolicy .encodeEngineCount .encode (ne .encodeDpAware nil)) -}}
 {{- fail (printf "router.disaggregation.encodePolicy and router.disaggregation.encode need router.disaggregation.mode=epd (mode is %q)" $mode) -}}
 {{- end }}
 {{- if eq $mode "pd" }}
 - "--pd-disaggregation"
 {{- else if eq $mode "epd" }}
 - "--epd-disaggregation"
+{{- end }}
+{{- with .prefillEngineCount }}
+- "--prefill-engine-count"
+- {{ . | quote }}
+{{- end }}
+{{- with .decodeEngineCount }}
+- "--decode-engine-count"
+- {{ . | quote }}
+{{- end }}
+{{- with .encodeEngineCount }}
+- "--encode-engine-count"
+- {{ . | quote }}
 {{- end }}
 {{- if .prefillPolicy }}
 - "--prefill-policy"
@@ -297,6 +362,18 @@ Called from the router Deployment template.
 {{- if .encodePolicy }}
 - "--encode-policy"
 - {{ .encodePolicy | quote }}
+{{- end }}
+{{- if ne .prefillDpAware nil }}
+- "--prefill-dp-aware"
+- {{ .prefillDpAware | quote }}
+{{- end }}
+{{- if ne .decodeDpAware nil }}
+- "--decode-dp-aware"
+- {{ .decodeDpAware | quote }}
+{{- end }}
+{{- if ne .encodeDpAware nil }}
+- "--encode-dp-aware"
+- {{ .encodeDpAware | quote }}
 {{- end }}
 {{- range .prefill }}
 - "--prefill"
@@ -666,10 +743,6 @@ Called from the router Deployment template.
 {{- if .Values.router.toolCallParser }}
 - "--tool-call-parser"
 - {{ .Values.router.toolCallParser | quote }}
-{{- end }}
-{{- if .Values.router.parser }}
-- "--parser"
-- {{ .Values.router.parser | quote }}
 {{- end }}
 {{- if include "smg.authSecretName" . }}
 - "--api-key-file"

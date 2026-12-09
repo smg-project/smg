@@ -1,3 +1,11 @@
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    task::{Wake, Waker},
+};
+
 use axum::{
     http::{header::CONTENT_TYPE, Method, StatusCode},
     routing::post,
@@ -240,4 +248,167 @@ async fn a_complete_sse_answer_passes_untouched() {
     );
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&bytes[..], b"data: [DONE]\n\n");
+}
+
+/// The timer of a flowing stream is asked once: a quiet poll behind a frame,
+/// before the timer's deadline and on the task it was armed for, leaves it
+/// alone, and the keep-alive frame still leaves one interval behind the last
+/// frame.
+#[tokio::test(start_paused = true)]
+async fn a_flowing_stream_polls_its_timer_once_an_interval() {
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut keep_alive = KeepAlive::new(Duration::from_secs(SECS), Bytes::from_static(COMMENT));
+    for _ in 0..8 {
+        keep_alive.frame_out(b"data: x\n\n");
+        assert!(keep_alive.poll_silence(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    assert_eq!(
+        keep_alive.timer_polls, 1,
+        "a quiet poll before the deadline polled the armed timer again"
+    );
+    tokio::time::advance(Duration::from_secs(SECS)).await;
+    assert_eq!(
+        keep_alive.poll_silence(&mut cx),
+        Poll::Ready(Bytes::from_static(COMMENT))
+    );
+}
+
+/// A fired timer owes its old waker nothing: the quiet poll behind a
+/// keep-alive frame asks the timer again, once, and a silent stream gets a
+/// frame every interval.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_poll_behind_a_keep_alive_frame_arms_the_timer_again() {
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut keep_alive = KeepAlive::new(Duration::from_secs(SECS), Bytes::from_static(COMMENT));
+    assert!(keep_alive.poll_silence(&mut cx).is_pending());
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(SECS)).await;
+        assert_eq!(
+            keep_alive.poll_silence(&mut cx),
+            Poll::Ready(Bytes::from_static(COMMENT))
+        );
+        let asked = keep_alive.timer_polls;
+        assert!(keep_alive.poll_silence(&mut cx).is_pending());
+        assert_eq!(
+            keep_alive.timer_polls,
+            asked + 1,
+            "the quiet poll behind a keep-alive frame asked the timer once"
+        );
+    }
+}
+
+/// Counts its wakes.
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A quiet poll behind a frame, past the timer's deadline, asks the fired
+/// timer and arms it again: the task is woken one interval behind that frame.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_poll_past_the_deadline_arms_the_timer_again() {
+    let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut keep_alive = KeepAlive::new(Duration::from_secs(SECS), Bytes::from_static(COMMENT));
+    assert!(keep_alive.poll_silence(&mut cx).is_pending());
+    tokio::time::advance(Duration::from_secs(SECS)).await;
+    keep_alive.frame_out(b"data: x\n\n");
+    assert!(keep_alive.poll_silence(&mut cx).is_pending());
+    tokio::time::advance(Duration::from_secs(SECS)).await;
+    assert_eq!(
+        wakes.0.load(Ordering::Relaxed),
+        2,
+        "the fired timer was not armed again"
+    );
+    assert_eq!(
+        keep_alive.poll_silence(&mut cx),
+        Poll::Ready(Bytes::from_static(COMMENT))
+    );
+}
+
+/// A stream polled on another task is woken there: a quiet poll under
+/// another task's waker asks the timer again, under a waker that wakes that
+/// task.
+#[tokio::test(start_paused = true)]
+async fn a_quiet_poll_on_another_task_arms_the_timer_there() {
+    let first = Arc::new(Wakes(AtomicUsize::new(0)));
+    let second = Arc::new(Wakes(AtomicUsize::new(0)));
+    let mut keep_alive = KeepAlive::new(Duration::from_secs(SECS), Bytes::from_static(COMMENT));
+    let waker = Waker::from(first.clone());
+    assert!(keep_alive
+        .poll_silence(&mut Context::from_waker(&waker))
+        .is_pending());
+    keep_alive.frame_out(b"data: x\n\n");
+    let waker = Waker::from(second.clone());
+    assert!(keep_alive
+        .poll_silence(&mut Context::from_waker(&waker))
+        .is_pending());
+    tokio::time::advance(Duration::from_secs(SECS)).await;
+    // The deadline wakes the task that polled the stream last, alone.
+    assert_eq!(
+        (
+            first.0.load(Ordering::Relaxed),
+            second.0.load(Ordering::Relaxed)
+        ),
+        (0, 1)
+    );
+}
+
+/// A burst longer than a task's budget ends in a poll the runtime turns away,
+/// the first poll of the timer with it: the runtime wakes the waker the timer
+/// was asked under, so the quiet poll behind the rest of the burst asks it
+/// again and the silent stream gets its keep-alive on time. The body is read
+/// in a task of its own, as a served one is: a task's waker and the copy the
+/// keep-alive holds are one waker to `will_wake`.
+#[tokio::test(start_paused = true)]
+async fn a_timer_turned_away_on_a_spent_budget_is_asked_again() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case needs a task's waker and joins the task"
+    )]
+    let read = tokio::spawn(a_burst_past_the_budget_then_silence());
+    read.await.unwrap();
+}
+
+async fn a_burst_past_the_budget_then_silence() {
+    const BURST: usize = 200;
+    let (tx, rx) = mpsc::channel(BURST);
+    let response = SseKeepAlive::every_secs(SECS).apply(sse(rx), false);
+    let mut body = at_the_edge(response).into_body();
+    for _ in 0..BURST {
+        tx.try_send(Ok(Bytes::from_static(b"data: x\n\n"))).unwrap();
+    }
+    // One poll of the task takes frames until the runtime turns it away.
+    let mut taken = 0;
+    std::future::poll_fn(|cx| {
+        while let Poll::Ready(Some(Ok(_))) = Pin::new(&mut body).poll_frame(cx) {
+            taken += 1;
+        }
+        Poll::Ready(())
+    })
+    .await;
+    assert!(taken < BURST, "the burst did not outlast the task budget");
+    for _ in taken..BURST {
+        assert!(matches!(next_within(&mut body, 1).await, Read::Frame(_)));
+    }
+    // One more frame on a fresh budget, then silence.
+    tokio::task::yield_now().await;
+    send(&tx, b"data: y\n\n").await;
+    assert!(matches!(next_within(&mut body, 1).await, Read::Frame(_)));
+    let quiet_since = Instant::now();
+    assert_eq!(
+        next_within(&mut body, 4 * SECS).await,
+        Read::Frame(Bytes::from_static(COMMENT))
+    );
+    assert!(
+        quiet_since.elapsed() < Duration::from_secs(SECS + 1),
+        "the keep-alive came late"
+    );
 }

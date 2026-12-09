@@ -6,7 +6,13 @@
 //! the process is touched (`utils::isolation`). The panic is the test trap's,
 //! sprung by a marker in the output ([`arm_test_trap`]).
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use axum::{
     body::{to_bytes, Body},
@@ -19,6 +25,7 @@ use symphony::{formats::qwen3, CallSyntax};
 
 use super::{
     super::*,
+    completion_failure::CountsDecodedTokens,
     eof::{chat_spec, chunk, complete, dispatch, processor, scripted_stream, CharacterTokenizer},
     symphony_chat::{assigned, assigned_message, scraped, series_line},
 };
@@ -88,11 +95,7 @@ async fn reader_panicked_body(response: Response) -> Value {
 }
 
 fn whole_reader() -> ResponseProcessor {
-    ResponseProcessor::new(
-        ToolParserFactory::new(),
-        ReasoningParserFactory::new(),
-        utils::ParserResolver::disabled(),
-    )
+    ResponseProcessor::new()
 }
 
 /// The one `panicked` output of the qwen3 table in `scrape`.
@@ -116,7 +119,7 @@ async fn a_reader_panic_ends_the_chat_stream_with_an_error_event_and_done() {
     let dispatch = dispatch();
     let source = utils::StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_CHAT);
     let (payloads, scrape) = scraped(async {
-        let response = Arc::new(processor(true))
+        let response = Arc::new(processor())
             .process_streaming_response(
                 context::ExecutionResult::Single {
                     stream,
@@ -202,7 +205,7 @@ async fn a_reader_panic_ends_the_messages_stream_with_its_error_event() {
     let dispatch = dispatch();
     let source = utils::StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_MESSAGES);
     let (payloads, scrape) = scraped(async {
-        let response = Arc::new(processor(true))
+        let response = Arc::new(processor())
             .process_messages_streaming_response(
                 context::ExecutionResult::Single {
                     stream,
@@ -250,7 +253,6 @@ async fn a_reader_panic_answers_the_whole_message_with_a_500_under_its_code() {
         },
         assigned_message(qwen3(CallSyntax::Json), PROMPT, false),
         dispatch(),
-        tokenizer,
         &mut decoder,
     ))
     .await;
@@ -273,7 +275,7 @@ async fn a_reading_that_does_not_panic_is_untouched_by_the_isolation() {
         scripted_stream(vec![chunk(0, "Hello world"), complete(0, "stop")], "0").await;
     let dispatch = dispatch();
     let source = utils::StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_CHAT);
-    let response = Arc::new(processor(true))
+    let response = Arc::new(processor())
         .process_streaming_response(
             context::ExecutionResult::Single {
                 stream,
@@ -306,5 +308,156 @@ async fn a_reading_that_does_not_panic_is_untouched_by_the_isolation() {
             .iter()
             .all(|payload| !payload.contains("\"error\"")),
         "{payloads:?}"
+    );
+}
+
+/// A long whole answer is read a chunk of tokens at a time under the
+/// isolation: on the test's one thread another task finds the output partly
+/// decoded, which it cannot while the read holds the thread to its end.
+#[tokio::test(flavor = "current_thread")]
+async fn another_task_runs_while_a_long_whole_chat_answer_is_read() {
+    const TOKENS: usize = 2_000;
+    let counting = Arc::new(CountsDecodedTokens::default());
+    let watched = Arc::clone(&counting);
+    let partly = Arc::new(AtomicBool::new(false));
+    let saw = Arc::clone(&partly);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test aborts the task before it ends"
+    )]
+    let other = tokio::spawn(async move {
+        loop {
+            if (1..TOKENS).contains(&watched.decoded.load(Ordering::Relaxed)) {
+                saw.store(true, Ordering::Relaxed);
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    let (stream, server) = scripted_stream(vec![whole(&"a".repeat(TOKENS))], "0").await;
+    let tokenizer: Arc<dyn Tokenizer> = counting;
+    let mut decoder =
+        StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), false);
+    let result = whole_reader()
+        .process_non_streaming_chat_response(
+            context::ExecutionResult::Single {
+                stream,
+                dispatch_start: Instant::now(),
+            },
+            assigned(chat_spec(true), qwen3(CallSyntax::Json), PROMPT),
+            dispatch(),
+            tokenizer,
+            &mut decoder,
+            false,
+        )
+        .await;
+    other.abort();
+    server.abort();
+    let (response, _) = result.unwrap_or_else(|response| panic!("{}", response.status()));
+    let answer = serde_json::to_value(&response).expect("an answer");
+    assert_eq!(
+        answer["choices"][0]["message"]["content"]
+            .as_str()
+            .map(str::len),
+        Some(TOKENS)
+    );
+    assert!(
+        partly.load(Ordering::Relaxed),
+        "the read of a long answer held the thread to its end"
+    );
+}
+
+/// A byte-fallback tokenizer can hold part of an output token. The reader
+/// accounts for those tokens from the decoder's spans in a single pass.
+#[tokio::test]
+async fn a_whole_byte_fallback_answer_counts_thinking_without_replaying_its_tokens() {
+    const THOUGHT: usize = 1_000;
+    for character in ['a', '😀'] {
+        let output = format!(
+            "<think>\u{FFFD}{}</think>{}",
+            character.to_string().repeat(THOUGHT - 1),
+            "b".repeat(1_000)
+        );
+        let counting = Arc::new(CountsDecodedTokens::with_byte_fallback());
+        let (stream, server) = scripted_stream(vec![whole(&output)], "0").await;
+        let tokenizer: Arc<dyn Tokenizer> = counting.clone();
+        let mut decoder =
+            StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), false);
+        let result = ResponseProcessor::new()
+            .process_non_streaming_chat_response(
+                context::ExecutionResult::Single {
+                    stream,
+                    dispatch_start: Instant::now(),
+                },
+                chat_spec(false),
+                dispatch(),
+                tokenizer,
+                &mut decoder,
+                false,
+            )
+            .await;
+        server.abort();
+        let (response, _) = result.unwrap_or_else(|response| panic!("{}", response.status()));
+        let answer = serde_json::to_value(&response).expect("an answer");
+        assert_eq!(
+            counting.eager.load(Ordering::Relaxed),
+            0,
+            "the reader already has the spans of the original tokens"
+        );
+        assert_eq!(
+            answer["usage"]["completion_tokens_details"]["reasoning_tokens"], THOUGHT,
+            "{answer}"
+        );
+    }
+}
+
+/// A long whole message is read a chunk of tokens at a time under the
+/// isolation, as a long whole chat answer is: on the test's one thread
+/// another task finds the output partly decoded, which it cannot while the
+/// read holds the thread to its end.
+#[tokio::test(flavor = "current_thread")]
+async fn another_task_runs_while_a_long_whole_message_is_read() {
+    const TOKENS: usize = 2_000;
+    let counting = Arc::new(CountsDecodedTokens::default());
+    let watched = Arc::clone(&counting);
+    let partly = Arc::new(AtomicBool::new(false));
+    let saw = Arc::clone(&partly);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test aborts the task before it ends"
+    )]
+    let other = tokio::spawn(async move {
+        loop {
+            if (1..TOKENS).contains(&watched.decoded.load(Ordering::Relaxed)) {
+                saw.store(true, Ordering::Relaxed);
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    let (stream, server) = scripted_stream(vec![whole(&"a".repeat(TOKENS))], "0").await;
+    let tokenizer: Arc<dyn Tokenizer> = counting;
+    let mut decoder =
+        StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), false);
+    let result = whole_reader()
+        .process_non_streaming_messages_response(
+            context::ExecutionResult::Single {
+                stream,
+                dispatch_start: Instant::now(),
+            },
+            assigned_message(qwen3(CallSyntax::Json), PROMPT, false),
+            dispatch(),
+            &mut decoder,
+        )
+        .await;
+    other.abort();
+    server.abort();
+    let (message, _) = result.unwrap_or_else(|response| panic!("{}", response.status()));
+    let answer = serde_json::to_value(&message).expect("a message");
+    assert_eq!(
+        answer["content"][0]["text"].as_str().map(str::len),
+        Some(TOKENS)
+    );
+    assert!(
+        partly.load(Ordering::Relaxed),
+        "the read of a long message held the thread to its end"
     );
 }

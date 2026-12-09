@@ -1,5 +1,6 @@
 mod completion_failure;
 mod delta_slicing;
+mod departure;
 pub(crate) mod eof;
 mod failure;
 mod frame_buffer;
@@ -18,6 +19,7 @@ mod pd_usage;
 mod sse_bytes;
 mod symphony_chat;
 mod symphony_choice;
+mod symphony_stop_sequence;
 mod thinking_display;
 mod usage;
 mod usage_chunk;
@@ -291,13 +293,36 @@ fn text_delta_frames_write_the_bytes_of_the_serialized_choice() {
 /// escaped and non-ASCII, with and without the frame's room owed.
 #[test]
 fn generate_event_frames_write_the_bytes_of_the_serialized_event() {
-    /// The event as serde serializes it from the raw text: the oracle.
+    /// The event as serde serializes it from the raw text and the rows of
+    /// its logprob lists: the oracle.
     #[derive(Serialize)]
     struct SerializedEvent<'a> {
         text: &'a str,
         output_ids: &'a [u32],
-        meta_info: &'a GenerateMetaInfo<'a>,
+        meta_info: SerializedMetaInfo<'a>,
         index: u32,
+    }
+    /// The `meta_info` as serde serializes it, the logprob pair flattened
+    /// into the object and written from its rows: the shape an event writes
+    /// by hand, the pair from the texts kept for it.
+    #[derive(Serialize)]
+    struct SerializedMetaInfo<'a> {
+        id: &'a str,
+        finish_reason: &'a Option<GenerateFinishReason>,
+        prompt_tokens: u32,
+        weight_version: &'a str,
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        logprobs: Option<SerializedLogprobs<'a>>,
+        completion_tokens: u32,
+        cached_tokens: u32,
+        reasoning_tokens: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        e2e_latency: Option<f64>,
+    }
+    #[derive(Serialize)]
+    struct SerializedLogprobs<'a> {
+        input_token_logprobs: Option<&'a [Vec<Option<f64>>]>,
+        output_token_logprobs: Option<&'a [Vec<Option<f64>>]>,
     }
     let chunks = [
         "Hello",
@@ -367,12 +392,24 @@ fn generate_event_frames_write_the_bytes_of_the_serialized_event() {
                         Some(12345.678),
                     ),
                 ] {
-                    let logprobs =
-                        logprob_lists.map(|(with_input, with_output)| GenerateLogprobs {
-                            input_token_logprobs: with_input.then_some(input_logprobs.as_slice()),
-                            output_token_logprobs: with_output
-                                .then_some(output_logprobs.as_slice()),
-                        });
+                    let lists = logprob_lists.map(|(with_input, with_output)| {
+                        (
+                            with_input.then_some(input_logprobs.as_slice()),
+                            with_output.then_some(output_logprobs.as_slice()),
+                        )
+                    });
+                    // The texts an event copies, made as a stream makes them:
+                    // the prompt's rows at once, the output rows chunk by chunk.
+                    let input_text = prompt_logprobs_text(lists.and_then(|(input, _)| input));
+                    let mut output_text = LogprobRowsText::default();
+                    for row in &output_logprobs {
+                        output_text.extend(std::slice::from_ref(row));
+                    }
+                    let logprobs = lists.map(|(_, output)| GenerateLogprobs {
+                        input_token_logprobs: &input_text,
+                        output_token_logprobs: output
+                            .map_or(NO_LOGPROB_ROWS, |_| output_text.as_bytes()),
+                    });
                     let event = GenerateEvent {
                         text: &escaped,
                         output_ids: &ids,
@@ -395,7 +432,20 @@ fn generate_event_frames_write_the_bytes_of_the_serialized_event() {
                         &SerializedEvent {
                             text: &raw,
                             output_ids: &ids,
-                            meta_info: &event.meta_info,
+                            meta_info: SerializedMetaInfo {
+                                id,
+                                finish_reason: &event.meta_info.finish_reason,
+                                prompt_tokens: 10,
+                                weight_version,
+                                logprobs: lists.map(|(input, output)| SerializedLogprobs {
+                                    input_token_logprobs: input,
+                                    output_token_logprobs: output,
+                                }),
+                                completion_tokens: step as u32 + 1,
+                                cached_tokens: 3,
+                                reasoning_tokens: 1,
+                                e2e_latency,
+                            },
                             index,
                         },
                     )
@@ -417,6 +467,44 @@ fn generate_event_frames_write_the_bytes_of_the_serialized_event() {
             }
         }
     }
+}
+
+/// The text kept for a choice's output logprob rows is the list serde writes
+/// for the rows so far at every step: appended chunk by chunk (a chunk with
+/// no row, a row with no value, values serde writes as `null`) and started
+/// over by a cumulative chunk; the prompt's text is the value serde writes
+/// for its rows, `null` with none.
+#[test]
+fn the_kept_logprob_texts_are_the_bytes_serde_writes_for_the_rows() {
+    let chunks: [&[Vec<Option<f64>>]; 6] = [
+        &[],
+        &[vec![Some(-0.5)]],
+        &[vec![], vec![None, Some(-1.0e-7), Some(f64::NEG_INFINITY)]],
+        &[],
+        &[vec![Some(f64::NAN), Some(0.0), Some(-123_456.789)]],
+        &[vec![Some(-0.1), Some(-0.2), Some(-0.3)], vec![None]],
+    ];
+    let mut text = LogprobRowsText::default();
+    let mut rows: Vec<Vec<Option<f64>>> = Vec::new();
+    assert_eq!(text.as_bytes(), b"[]");
+    for (step, chunk) in chunks.iter().enumerate() {
+        text.extend(chunk);
+        rows.extend_from_slice(chunk);
+        let expected = serde_json::to_vec(&rows).expect("the rows serialize");
+        assert_eq!(text.as_bytes(), expected.as_slice(), "delta step {step}");
+        assert_eq!(
+            prompt_logprobs_text(Some(rows.as_slice())).as_ref(),
+            expected.as_slice(),
+            "the prompt rows of step {step}"
+        );
+    }
+    // A cumulative chunk starts the list over.
+    text.clear();
+    assert_eq!(text.as_bytes(), b"[]");
+    text.extend(chunks[5]);
+    let expected = serde_json::to_vec(chunks[5]).expect("the rows serialize");
+    assert_eq!(text.as_bytes(), expected.as_slice());
+    assert_eq!(prompt_logprobs_text(None).as_ref(), NO_LOGPROB_ROWS);
 }
 
 #[test]

@@ -597,6 +597,7 @@ mod tests {
         };
         let video = MediaContentPart::VideoUrl {
             url: "data:video/mp4;base64,AAAA".to_string().into(),
+            detail: None,
             uuid: None,
             fps: None,
             max_long_side_pixel: None,
@@ -763,6 +764,7 @@ mod tests {
         fn video_part() -> MediaContentPart {
             MediaContentPart::VideoUrl {
                 url: "data:video/mp4;base64,AAAA".to_string().into(),
+                detail: None,
                 uuid: None,
                 fps: Some(0.5),
                 max_long_side_pixel: None,

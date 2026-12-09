@@ -128,14 +128,34 @@ impl RoundRobin {
         Self::key_of(rows.iter())
     }
 
+    /// The key of a set of no row: where the fold of a set's identity
+    /// starts ([`Self::key_with`]).
+    pub(crate) const KEY_OF_NONE: u64 = 0xcbf2_9ce4_8422_2325;
+
+    /// The word a row is named by in a set's key: its id, with its DP rank
+    /// on the id's top bits.
+    #[inline(always)]
+    pub(crate) fn name_of(row: &Candidate) -> u64 {
+        row.id.0 ^ (u64::from(row.dp_rank) << 48)
+    }
+
+    /// `key` with one member more behind those folded into it, by the word
+    /// that names the member: the one fold of a set's identity. A whole
+    /// decision folds the rows it kept ([`Self::set_key`]). An engine in a
+    /// host's own process folds a list's every row once, and its pass over
+    /// a list the rows of the workers that pass. Each folds its rows' names
+    /// ([`Self::name_of`]) in the list's order, so one set of rows turns
+    /// one rotation, whichever of them names it.
+    #[inline(always)]
+    pub(crate) fn key_with(key: u64, name: u64) -> u64 {
+        (key ^ name).wrapping_mul(0x0000_0100_0000_01b3)
+    }
+
     #[inline(always)]
     fn key_of<'a>(rows: impl Iterator<Item = &'a Candidate>) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for c in rows {
-            h ^= c.id.0 ^ (u64::from(c.dp_rank) << 48);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h
+        rows.fold(Self::KEY_OF_NONE, |key, row| {
+            Self::key_with(key, Self::name_of(row))
+        })
     }
 
     /// The key's bucket and its tag in place: the mixed key's top bits and

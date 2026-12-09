@@ -8,10 +8,18 @@ use std::{
     },
 };
 
+use http::{header::LOCATION, StatusCode};
+use tonic::service::Routes;
+
 use super::*;
 use crate::{
+    connection::client_factory::worker_client_builder,
     test_support::{RefusedAddress, ScriptedAnswers, ScriptedConnector},
-    workflow::host::testing::worker_client,
+    worker::HttpPoolConfig,
+    workflow::host::{
+        testing::{worker_client, ProbingHost},
+        WorkflowHost,
+    },
 };
 
 struct DropFlag(Arc<AtomicBool>);
@@ -20,6 +28,38 @@ impl Drop for DropFlag {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
     }
+}
+
+/// `app` served on a listener of its own, over HTTP/1.1 and over HTTP/2 by
+/// prior knowledge, at the address answered: one that states no scheme.
+async fn serve(app: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("an address");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server lives for the duration of the test process"
+    )]
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    address.to_string()
+}
+
+/// A worker-directed client that speaks HTTP/2 by prior knowledge, as the
+/// detection step's probe does where the host speaks HTTP/2 to its workers.
+fn http2_client() -> Arc<Client> {
+    ProbingHost::new(true, ScriptedConnector::default())
+        .worker_client_cache()
+        .get(&HttpPoolConfig::default(), true)
+        .expect("a client")
+}
+
+/// A health route that answers 200 under the one header `name: value`.
+fn health_under(name: &'static str, value: &'static str) -> axum::Router {
+    let answer = move || async move { ([(name, value)], "ok") };
+    axum::Router::new().route("/health", axum::routing::get(answer))
 }
 
 #[test]
@@ -57,6 +97,73 @@ async fn a_failed_http_probe_goes_without_the_clients_url() {
         .expect_err("nothing listens at the address");
 
     assert!(!err.contains("s3cret"), "{err}");
+}
+
+/// A gRPC server answers the health route's GET with the HTTP status 200
+/// and states its refusal in its headers: the case's server is a gRPC
+/// server's own router, with no service. Its port is no HTTP worker's,
+/// asked over HTTP/2 by prior knowledge or over HTTP/1.1. The refusal says
+/// why and names no part of the request.
+#[tokio::test]
+async fn a_grpc_servers_answer_is_no_http_workers() {
+    let address = serve(Routes::default().into_axum_router()).await;
+
+    for client in [http2_client(), worker_client()] {
+        let refusal = try_http_reachable(&address, 1, &client)
+            .await
+            .expect_err("a gRPC server answered");
+        assert_eq!(
+            refusal,
+            "Health check failed: the answer is a gRPC server's, by its headers"
+        );
+    }
+}
+
+/// Either header marks a 2xx answer as a gRPC server's: a gRPC content
+/// type, whatever codec it names and in any case, or a gRPC status, a
+/// healthy one too. A health route that answers 200 under neither is an
+/// HTTP worker's, as it was: so is one whose content type only begins like
+/// the gRPC one, and one whose header only ends like the status's name.
+#[tokio::test]
+async fn either_grpc_header_marks_an_answer_and_no_other_does() {
+    let client = worker_client();
+    for (name, value, grpc) in [
+        ("content-type", "application/grpc", true),
+        ("content-type", "application/grpc+proto", true),
+        ("content-type", "Application/gRPC-Web", true),
+        ("grpc-status", "0", true),
+        ("content-type", "application/json", false),
+        ("content-type", "application/grp", false),
+        ("x-grpc-status", "12", false),
+    ] {
+        let address = serve(health_under(name, value)).await;
+        let reached = try_http_reachable(&address, 1, &client).await;
+        assert_eq!(reached.is_err(), grpc, "{name}: {value}");
+    }
+}
+
+/// A health route that answers every request with `status`, and a
+/// `Location` where `status` is a redirect.
+fn health_answering(status: StatusCode) -> axum::Router {
+    axum::Router::new().fallback(move || async move { (status, [(LOCATION, "/elsewhere")]) })
+}
+
+/// A worker client follows no redirect, so a health route that answers with
+/// one has given no health answer: the probe fails on it, as on any answer
+/// but a 2xx, and passes on a 2xx.
+#[tokio::test]
+async fn a_redirect_answer_of_the_health_route_is_not_reachable() {
+    let client = worker_client_builder().build().expect("a worker client");
+    let redirecting = serve(health_answering(StatusCode::TEMPORARY_REDIRECT)).await;
+    let healthy = serve(health_answering(StatusCode::OK)).await;
+
+    let err = try_http_reachable(&redirecting, 5, &client)
+        .await
+        .expect_err("a redirect is no health answer");
+    assert!(err.contains("307"), "{err}");
+    try_http_reachable(&healthy, 5, &client)
+        .await
+        .expect("a 2xx is a health answer");
 }
 
 #[test]
@@ -215,7 +322,7 @@ async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
     grpc_health_answer(&connector, url, 5, another)
         .await
         .expect_err("another runtime's service does not answer there");
-    let err = do_grpc_health_check(&connector, url, 5, runtime)
+    let err = do_grpc_health_check(&connector, url, 5, runtime, None)
         .await
         .expect_err("an engine reporting not healthy must not pass the probe");
     assert_eq!(
@@ -236,10 +343,168 @@ async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
         healthy: true,
         message: String::new(),
     }));
-    do_grpc_health_check(&connector, url, 5, runtime)
+    do_grpc_health_check(&connector, url, 5, runtime, None)
         .await
         .expect("a healthy engine passes the probe");
     try_grpc_reachable(&connector, url, 5)
         .await
         .expect("a healthy engine is reachable");
+}
+
+/// Revoking a plaintext `InferencePool` policy while `connect_grpc` is in
+/// flight must abort before sending the `health_answer` RPC in both
+/// `grpc_health_answer_guarded` and `try_grpc_reachable_guarded`, returning
+/// `POOL_TLS_SUPERSEDED` so registration fails closed without retrying.
+#[tokio::test]
+async fn grpc_health_probe_aborts_before_health_rpc_when_policy_revoked_during_connect() {
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+
+    use async_trait::async_trait;
+
+    use crate::{
+        common_proto::KvEventBatch,
+        connection::{
+            backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+            engine::{AdminAnswer, EngineConnection, ZmqLink},
+        },
+        inference_pool::InferencePoolKey,
+        worker::{ProfileOptions, WorkerLoadResponse},
+    };
+
+    #[derive(Debug)]
+    struct CountingHealthEngine {
+        health_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl EngineConnection for CountingHealthEngine {
+        fn carries_admin_calls(&self) -> bool {
+            false
+        }
+
+        fn is_alive(&self) -> bool {
+            true
+        }
+
+        async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+            self.health_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(HealthAnswer {
+                healthy: true,
+                message: String::new(),
+            })
+        }
+
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: u64,
+        ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+
+        async fn subscribe_load_records(
+            &self,
+        ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+    }
+
+    #[derive(Debug)]
+    struct RevokingConnector {
+        registry: Arc<PoolBackendTlsRegistry>,
+        health_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl EngineConnector for RevokingConnector {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            self.registry
+                .replace_snapshot(HashMap::new(), HashSet::new());
+            Ok(Arc::new(CountingHealthEngine {
+                health_calls: Arc::clone(&self.health_calls),
+            }))
+        }
+
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("a gRPC connector".to_string())
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool_key = InferencePoolKey::new("ml", "grpc-pool").unwrap();
+    let health_calls = Arc::new(AtomicUsize::new(0));
+    let connector = RevokingConnector {
+        registry: Arc::clone(&registry),
+        health_calls: Arc::clone(&health_calls),
+    };
+
+    // 1. Direct `grpc_health_answer_guarded` (used by DetectRuntimeStep).
+    registry.replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
+    let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&registry), pool_key.clone());
+    let err = grpc_health_answer_guarded(
+        &connector,
+        "grpc://10.0.0.9:50051",
+        5,
+        GRPC_RUNTIMES[0],
+        Some(&guard),
+    )
+    .await
+    .expect_err("revoking plaintext during connect_grpc must abort before health_answer");
+    assert!(err.contains(POOL_TLS_SUPERSEDED), "{err}");
+    assert_eq!(
+        health_calls.load(Ordering::SeqCst),
+        0,
+        "health_answer RPC must never be sent after mid-connect revocation"
+    );
+
+    // 2. Per-runtime fan-out in `try_grpc_reachable_guarded` (DetectConnectionModeStep).
+    registry.replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
+    let guard = PoolTlsPolicyGuard::plaintext(registry, pool_key);
+    let err = try_grpc_reachable_guarded(&connector, "grpc://10.0.0.9:50051", 5, Some(&guard))
+        .await
+        .expect_err("revoking plaintext during fan-out connect must abort before health_answer");
+    assert!(err.contains(POOL_TLS_SUPERSEDED), "{err}");
+    assert_eq!(
+        health_calls.load(Ordering::SeqCst),
+        0,
+        "no health_answer RPC may be sent during try_grpc_reachable_guarded after revocation"
+    );
 }

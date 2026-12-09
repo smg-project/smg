@@ -10,7 +10,7 @@ fn a_width_of_four_makes_four_rows_in_one_write() {
 }
 
 fn check_four_rows(open: Open) -> Result<(), &'static str> {
-    let (store, door) = open();
+    let (_, door) = open();
     let mut facts = ranked(4);
     facts.rotate_left(2);
     for row in &mut facts[..2] {
@@ -20,7 +20,7 @@ fn check_four_rows(open: Open) -> Result<(), &'static str> {
     assert_eq!(answer.len(), 4);
     let mut lives = Vec::new();
     for (index, stated) in facts.iter().enumerate() {
-        let row = store.by_key(&stated.key).ok_or("the registered rank")?;
+        let row = door.read_under(&stated.key).ok_or("the registered rank")?;
         assert_eq!(answer[index], MembershipWriteOutcome::Registered(row.id));
         assert_eq!(row.facts.key, stated.key);
         assert_eq!(row.facts.engine, URL);
@@ -105,7 +105,7 @@ fn narrower(store: &MemoryStore, door: &dyn Rows) -> Result<(Vec<WorkerRow>, u64
     find_rows(door, &maker, &four).map_err(|_| "registered four ranks")?;
     let old: Vec<_> = four
         .iter()
-        .map(|facts| store.by_key(&facts.key).ok_or("the old rank"))
+        .map(|facts| door.read_under(&facts.key).ok_or("the old rank"))
         .collect::<Result<_, _>>()?;
     let alias = WorkerFacts {
         key: format!("{URL}@03"),
@@ -115,7 +115,7 @@ fn narrower(store: &MemoryStore, door: &dyn Rows) -> Result<(Vec<WorkerRow>, u64
     door.found_one(&maker, &alias.key, &|_| alias.clone())
         .map_err(|_| "the alias registered")?;
     // The door numbers the alias's life: what it wrote must stand.
-    let alias = store.by_key(&alias.key).ok_or("the alias row")?.facts;
+    let alias = door.read_under(&alias.key).ok_or("the alias row")?.facts;
     let epoch = store.epoch();
     let two = ranked(2);
     assert_eq!(
@@ -130,14 +130,17 @@ fn narrower(store: &MemoryStore, door: &dyn Rows) -> Result<(Vec<WorkerRow>, u64
     // Four writes and no more: each moves the epoch by one.
     assert_eq!(store.epoch(), epoch + 4, "four changes after this epoch");
     for row in &old[..2] {
-        let resized = store.row(row.id).ok_or("the resized rank")?;
+        let resized = door.read(row.id).ok_or("the resized rank")?;
         assert_eq!(resized.facts.dp_size, 2);
         assert_eq!(resized.facts.incarnation, row.facts.incarnation);
     }
     assert!(four[2..]
         .iter()
-        .all(|facts| store.by_key(&facts.key).is_none()));
-    assert_eq!(store.by_key(&alias.key).map(|row| row.facts), Some(alias));
+        .all(|facts| door.read_under(&facts.key).is_none()));
+    assert_eq!(
+        door.read_under(&alias.key).map(|row| row.facts),
+        Some(alias)
+    );
     Ok((old, epoch))
 }
 
@@ -155,7 +158,7 @@ fn check_partial_removal(open: Open) -> Result<(), &'static str> {
     find_rows(&*door, &maker, &four).map_err(|_| "registered four ranks")?;
     let old: Vec<_> = four
         .iter()
-        .map(|facts| store.by_key(&facts.key).ok_or("the old rank"))
+        .map(|facts| door.read_under(&facts.key).ok_or("the old rank"))
         .collect::<Result<_, _>>()?;
     for row in &old[..2] {
         door.gone(Remover::Registrant(&maker), &row.facts.key, standing(row))
@@ -186,7 +189,7 @@ fn check_partial_removal(open: Open) -> Result<(), &'static str> {
     );
     assert!(four[2..]
         .iter()
-        .all(|facts| store.by_key(&facts.key).is_none()));
+        .all(|facts| door.read_under(&facts.key).is_none()));
     Ok(())
 }
 
@@ -196,26 +199,32 @@ fn a_plain_worker_that_comes_back_ranked_loses_its_plain_row() {
 }
 
 fn check_ranked_then_plain(open: Open) -> Result<(), &'static str> {
-    let (store, door) = open();
+    let (_, door) = open();
     let maker = Registrant::Control;
     find_rows(&*door, &maker, &[stated()]).map_err(|_| "registered the plain row")?;
-    let plain = store.by_key(URL).ok_or("the plain row")?;
+    let plain = door.read_under(URL).ok_or("the plain row")?;
     let four = ranked(4);
     let answer = find_rows(&*door, &maker, &four).map_err(|_| "registered four ranks")?;
     assert_eq!(answer.len(), 5);
     assert_eq!(answer[4], MembershipWriteOutcome::Removed(plain.id));
-    assert_eq!(store.by_key(URL), None);
+    assert_eq!(door.read_under(URL), None);
     let ids: Vec<_> = four
         .iter()
-        .map(|facts| store.by_key(&facts.key).map(|row| row.id).ok_or("the rank"))
+        .map(|facts| {
+            door.read_under(&facts.key)
+                .map(|row| row.id)
+                .ok_or("the rank")
+        })
         .collect::<Result<_, _>>()?;
     let answer = find_rows(&*door, &maker, &[stated()]).map_err(|_| "plain again")?;
-    let fresh = store.by_key(URL).ok_or("the new plain row")?;
+    let fresh = door.read_under(URL).ok_or("the new plain row")?;
     let expected: Vec<_> = std::iter::once(MembershipWriteOutcome::Registered(fresh.id))
         .chain(ids.into_iter().map(MembershipWriteOutcome::Removed))
         .collect();
     assert_eq!(answer, expected);
-    assert!(four.iter().all(|facts| store.by_key(&facts.key).is_none()));
+    assert!(four
+        .iter()
+        .all(|facts| door.read_under(&facts.key).is_none()));
     assert_ne!(plain.id, fresh.id);
     Ok(())
 }
@@ -229,7 +238,7 @@ fn one_row_under_the_engines_own_url_is_the_engine_at_any_width() {
 /// their count and no rank: one row under the engine's own URL, which
 /// is no rank of that width.
 fn check_whole_row(open: Open) -> Result<(), &'static str> {
-    let (store, door) = open();
+    let (_, door) = open();
     let maker = Registrant::Control;
     let whole = WorkerFacts {
         dp_size: 4,
@@ -237,7 +246,7 @@ fn check_whole_row(open: Open) -> Result<(), &'static str> {
     };
     let answer =
         find_rows(&*door, &maker, std::slice::from_ref(&whole)).map_err(|_| "registered")?;
-    let row = store.by_key(URL).ok_or("the engine's one row")?;
+    let row = door.read_under(URL).ok_or("the engine's one row")?;
     assert_eq!(answer, [MembershipWriteOutcome::Registered(row.id)]);
     assert_eq!((row.facts.dp_rank, row.facts.dp_size), (0, 4));
     // The same facts again write nothing, and another width is laid in
@@ -254,12 +263,12 @@ fn check_whole_row(open: Open) -> Result<(), &'static str> {
         find_rows(&*door, &maker, &[wider]),
         Ok(vec![MembershipWriteOutcome::InPlace(row.id)])
     );
-    assert_eq!(store.by_key(URL).map(|row| row.facts.dp_size), Some(8));
+    assert_eq!(door.read_under(URL).map(|row| row.facts.dp_size), Some(8));
     // Four ranks retire it, as they retire a row of one.
     let answer = find_rows(&*door, &maker, &ranked(4)).map_err(|_| "four ranks")?;
     assert_eq!(answer.len(), 5);
     assert_eq!(answer[4], MembershipWriteOutcome::Removed(row.id));
-    assert_eq!(store.by_key(URL), None);
+    assert_eq!(door.read_under(URL), None);
     Ok(())
 }
 
@@ -269,17 +278,17 @@ fn another_makers_row_of_the_engine_refuses_the_registration_whole() {
 }
 
 fn check_other_maker(open: Open) -> Result<(), &'static str> {
-    let (store, door) = open();
+    let (_, door) = open();
     let provider = Registrant::provider("pool", "private/key").map_err(|_| "the provider")?;
     find_rows(&*door, &Registrant::Control, &[stated()]).map_err(|_| "the control registration")?;
-    let before = store.all_rows();
+    let before = door.read_all();
     assert_eq!(
         find_rows(&*door, &provider, &ranked(4)),
         Err(MembershipWriteRefused::NotRegistrant(
             "the row was made by a control call: its maker alone changes it".to_owned()
         ))
     );
-    assert_eq!(store.all_rows(), before);
+    assert_eq!(door.read_all(), before);
     Ok(())
 }
 
@@ -420,8 +429,8 @@ pub(crate) fn check_one_row(open: Open) {
     );
 
     // One rank's row is changed where it stands, and the other stays.
-    let other = store.by_key(&ranks[0].key).expect("the low rank");
-    let seen = standing(&store.by_key(&ranks[1].key).expect("the high rank"));
+    let other = door.read_under(&ranks[0].key).expect("the low rank");
+    let seen = standing(&door.read_under(&ranks[1].key).expect("the high rank"));
     let resized = WorkerFacts {
         max_running: Some(8),
         ..ranks[1].clone()
@@ -434,9 +443,10 @@ pub(crate) fn check_one_row(open: Open) {
         ),
         "{wrote:?}"
     );
-    assert_eq!(store.by_key(&ranks[0].key), Some(other));
+    assert_eq!(door.read_under(&ranks[0].key), Some(other));
     assert_eq!(
-        store.by_key(&ranks[1].key).map(|row| row.facts.max_running),
+        door.read_under(&ranks[1].key)
+            .map(|row| row.facts.max_running),
         Some(Some(8))
     );
 }
@@ -468,7 +478,7 @@ fn check_same_add(open: Open) -> Result<(), &'static str> {
         return Err("one rank unmoved and two registered");
     };
     assert_eq!(first, MembershipWriteOutcome::Registered(*stood));
-    assert_eq!(store.all_rows().1.len(), 3);
+    assert_eq!(door.read_all().1.len(), 3);
     let epoch = store.epoch();
     assert_eq!(add(), Err(MembershipWriteRefused::Stands));
     assert_eq!(store.epoch(), epoch);
@@ -485,7 +495,7 @@ fn an_add_over_a_standing_rank_that_is_not_its_own_writes_nothing() {
 /// width each refuse it whole as a row that stands, and nothing is
 /// written.
 fn check_add_not_its_own(open: Open) -> Result<(), &'static str> {
-    let (store, door) = open();
+    let (_, door) = open();
     let three = ranked(3);
     door.found(
         &Registrant::Control,
@@ -494,11 +504,11 @@ fn check_add_not_its_own(open: Open) -> Result<(), &'static str> {
         &|_| three[2].clone(),
     )
     .map_err(|_| "the last rank alone")?;
-    let before = store.all_rows();
+    let before = door.read_all();
     let refused = |maker: &Registrant, facts: &[WorkerFacts]| {
         let add = find_rows_over(&*door, maker, Precondition::Absent, facts);
         assert_eq!(add, Err(MembershipWriteRefused::Stands));
-        assert_eq!(store.all_rows(), before);
+        assert_eq!(door.read_all(), before);
     };
 
     // The add states a label the standing rank does not.

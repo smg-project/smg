@@ -159,7 +159,7 @@ class MockAnswers:
     @property
     def harmony(self) -> bool:
         """The class's model answers on the Harmony channels (a gpt-oss model:
-        the gateway picks that pipeline by the model's name), so a stated text
+        the gateway reads it by the table its model card marks), so a stated text
         rides on the final channel unless the answer states its channels."""
         return self.worker is not None and "gpt-oss" in self.worker.model_id.lower()
 
@@ -181,7 +181,7 @@ class MockAnswers:
         carries an earlier one's text (a conversation's second turn) meets no
         sibling's leftover. On a Harmony model the text rides on the final
         channel (the mock's tokenizer turns the channel markers into the
-        special tokens the gateway's Harmony pipeline reads), closed with the
+        special tokens the model's table reads), closed with the
         model's own end unless the answer ends on a ``matched_stop`` or on
         ``length``, when the channel stays open as an engine leaves it; a text
         that opens with a channel marker states its channels itself

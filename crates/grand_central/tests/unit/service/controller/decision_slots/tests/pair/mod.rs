@@ -2,8 +2,10 @@
 //! stands alone, and of the frames a pair plan has no decision for.
 
 use super::*;
+use crate::engine::decision::Target;
 
 mod decode;
+mod kept;
 
 /// The pair plan's document of the cases, as generation 1: a request of
 /// the prefill or the decode phase under one pair binding, each side by
@@ -171,6 +173,52 @@ async fn a_pair_at_its_prefill_is_answered_a_lease_a_side_under_one_id() {
         on_file(&bed, id(2)),
         (Some(DecodeMark), Some(LeaseState::Chosen))
     );
+}
+
+/// A pair one of whose sides holds no worker yet is decided over no worker:
+/// one side alone is no pair. Under an unproven list a pair's frame for a
+/// model whose prefill registered ahead of its decode is answered `Busy`
+/// with no reason, and no shed is counted. The decode registers, and the
+/// pair is picked. With no decode once the list is proven, the frame is
+/// shed for no endpoint, under no stage's name.
+#[tokio::test]
+async fn a_pair_whose_decode_is_still_to_register_is_answered_busy_under_an_unproven_list() {
+    const LATE: &str = "model-b";
+    let asks = |id| phased(frame_for(LATE, id, 1), proto::Phase::Prefill);
+    // A leader that took its lead over no row, and the model's prefill
+    // alone behind that.
+    let prefill_alone = || {
+        let journaled = journaled_at(&LeasePlace::Process, 0, 1);
+        journaled.0.lead_taken();
+        journaled.0.lead_opened(Instant::now());
+        let spec = pair_plan(&StageRegistry::builtin(), "random");
+        let bed = bed_over(journaled, Some(spec), true, (1, 8), []);
+        let (store, objects) = (&bed.store, &bed.reads.objects);
+        let prefill = ready(store, objects, "p9", LATE, Role::Prefill, WireModes::NONE);
+        (bed, prefill)
+    };
+    let (mut bed, prefill) = prefill_alone();
+    assert_eq!(busy(&bed.ask(asks(1)).await), Reason::Unspecified);
+    assert_eq!(bed.counts.busy[0].load(Ordering::Relaxed), 1);
+    assert!(sheds(&bed.store).is_empty(), "no shed left");
+    let (store, objects) = (&bed.store, &bed.reads.objects);
+    let decode = ready(store, objects, "d9", LATE, Role::Decode, WireModes::NONE);
+    let answer = bed.ask(asks(2)).await;
+    let Outcome::Pick(pick) = outcome(&answer) else {
+        panic!("a pick: {answer:?}");
+    };
+    let first = pick.targets.first().expect("a target");
+    let beside = first.pair.as_ref().expect("its decode");
+    assert_eq!(
+        (WorkerId(first.id), WorkerId(beside.decode_id)),
+        (prefill, decode)
+    );
+    // No decode, and the proof.
+    let (mut bed, _) = prefill_alone();
+    bed.store.list_proven();
+    let none = declined(proto::ShedReason::NoEndpoints, "none");
+    assert_eq!(*outcome(&bed.ask(asks(1)).await), none);
+    assert_eq!(sheds(&bed.store).len(), 1);
 }
 
 /// The bed of a pair plan with the row of its one worker of `role` taken
@@ -505,6 +553,15 @@ async fn a_pairs_answer_that_does_not_leave_gives_up_both_sides_of_its_lease() {
 /// and each side by `pick`: a side's decision claims the worker it picked
 /// for the side's key.
 fn ruled_pair_plan(catalog: &StageRegistry, pick: &str) -> AppliedSpec {
+    ruled_pair_plan_under(catalog, pick, |_| {})
+}
+
+/// [`ruled_pair_plan`] with the rule as `turned` leaves it.
+fn ruled_pair_plan_under(
+    catalog: &StageRegistry,
+    pick: &str,
+    turned: impl FnOnce(&mut spec::SessionsSpec),
+) -> AppliedSpec {
     let document = format!(
         r#"{{
               "apiVersion": "smg.policy/v1",
@@ -522,7 +579,9 @@ fn ruled_pair_plan(catalog: &StageRegistry, pick: &str) -> AppliedSpec {
     let mut document: PolicySpec =
         serde_json::from_str(&document).expect("a document of this build");
     let rule = document.bindings[0].sessions.as_mut();
-    rule.expect("the pair's rule").assignment = crate::document::Assignment::Delegate;
+    let rule = rule.expect("the pair's rule");
+    rule.assignment = crate::document::Assignment::Delegate;
+    turned(rule);
     let digest = document.digest().expect("the document digests");
     AppliedSpec::validate_digested(&document, digest, catalog, &[])
         .expect("the catalog holds the stage")
@@ -623,13 +682,13 @@ impl Picker for BurstsAtPrefill {
 /// Here a pair's answer is cut for its budget, both sides issued, and a
 /// stage panics at the prefill's release. The fault is the store's count
 /// of a lease's words and none of the decisions', and the answer leaves
-/// as the `Busy` it was cut for. The lease is off the file and the
-/// prefill's claim is gone. The file tells a pair's release a side at a
-/// time, so the decode side stays untold: no stage hears its end, and its
-/// claim stands. That last state is a limit of the telling, not what a
-/// give-up is meant to leave.
+/// as the `Busy` it was cut for. The lease is off the file and both
+/// sides' claims are gone: the file lends a release that names no side
+/// over two live sides as one word, and the session table hears both
+/// ahead of any stage. No call of that telling behind the one that
+/// panicked is made, so no stage hears the decode side's end.
 #[tokio::test]
-async fn a_stage_that_panics_at_a_pairs_give_up_is_held_and_its_decode_stays_untold() {
+async fn a_stage_that_panics_at_a_pairs_give_up_is_held_and_both_claims_go() {
     let short = Duration::from_secs(1);
     let heard = Arc::new(Mutex::new(Vec::new()));
     let kept = Arc::clone(&heard);
@@ -642,7 +701,6 @@ async fn a_stage_that_panics_at_a_pairs_give_up_is_held_and_its_decode_stays_unt
     let steps = [Duration::ZERO, short].map(Step::At);
     let spec = ruled_pair_plan(&catalog, "bursts");
     let mut bed = bed(Some(spec), true, (2, 8), steps);
-    let decode = side_of(&bed, Role::Decode);
     let frame = budgeted(phased(keyed(7, 1_001), proto::Phase::Prefill), short);
     let keys = side_keys(&frame);
     let answer = bed.ask(frame).await;
@@ -651,8 +709,185 @@ async fn a_stage_that_panics_at_a_pairs_give_up_is_held_and_its_decode_stays_unt
     assert_eq!((bed.store.lifecycle_faults(), faults), (1, 0));
     assert_eq!(bed.counts.outlasted.load(Ordering::Relaxed), 1);
     assert_eq!(bed.store.live(GATEWAY), 0);
-    assert_eq!(*heard.lock(), [Side::Prefill], "the decode's end is untold");
+    assert_eq!(
+        *heard.lock(),
+        [Side::Prefill],
+        "no stage hears the decode's end"
+    );
     let pins = keys.map(|session| pins_of(&bed.store, session));
-    let left = [Some([WorkerId(0); 2]), Some([decode, WorkerId(0)])];
-    assert_eq!(pins, left, "the prefill's claim goes, the decode's stands");
+    let left = [Some([WorkerId(0); 2]); 2];
+    assert_eq!(pins, left, "both claims go");
+}
+
+/// What the engine told a stage of a pair's sides, word by word: the
+/// word's kind and the side it is of.
+pub(super) type SideWords = Vec<(&'static str, Side)>;
+
+/// The `random` picker, keeping each word the engine tells it of a lease
+/// by the side it is of.
+#[derive(Debug)]
+pub(super) struct Worded(pub(super) Arc<Mutex<SideWords>>);
+
+impl Lifecycle for Worded {
+    fn on_decision_issued(&self, lease: &Lease, _: &Decision) {
+        self.0.lock().push(("issued", lease.side));
+    }
+
+    fn on_dispatched(&self, _: &Lease, _: &Target, side: Side, _: u32) {
+        self.0.lock().push(("dispatched", side));
+    }
+
+    fn on_released(&self, lease: &Lease, _: ReleaseReason) {
+        self.0.lock().push(("released", lease.side));
+    }
+
+    fn hears(&self) -> EventSet {
+        EventSet::of([
+            EventKind::Issued,
+            EventKind::Dispatched,
+            EventKind::Released,
+        ])
+    }
+}
+
+impl Picker for Worded {
+    fn name(&self) -> &'static str {
+        "worded"
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        Random.pick(facts, candidates, kept, scores, band, out);
+    }
+}
+
+/// The service tells no stage the issue or the dispatch of a pair's side
+/// its sessions rule keeps from the profile, and tells the other side
+/// whole. A key's first pair is each side's profile's to place: the stage
+/// hears both issues and both dispatches. The key's next pair follows its
+/// pin on each side the rule covers. Under `untold` such a side is filed
+/// under the word, and the stage hears neither its issue nor its dispatch.
+/// Under `told`, the default, it hears both. A side the rule leaves out is
+/// its profile's under either word. A release is told of every side.
+#[tokio::test]
+async fn the_service_tells_no_stage_the_issue_of_a_pairs_side_its_rule_keeps() {
+    use crate::{
+        document::RulePlaced,
+        service::controller::lifecycle::tests::{a_dispatched, a_released},
+    };
+    let covers = [
+        (None, [true, true]),
+        (Some(vec!["prefill".to_owned()]), [true, false]),
+        (Some(vec!["decode".to_owned()]), [false, true]),
+    ];
+    let both = [Side::Prefill, Side::Decode];
+    for kept in [RulePlaced::Untold, RulePlaced::Told] {
+        for (sides, covered) in &covers {
+            let told = Arc::new(Mutex::new(SideWords::new()));
+            let hears = Arc::clone(&told);
+            let mut catalog = StageRegistry::builtin();
+            catalog
+                .picker("worded", move || Box::new(Worded(Arc::clone(&hears))))
+                .expect("a free name");
+            let spec = ruled_pair_plan_under(&catalog, "worded", |rule| {
+                rule.rule_placed = kept;
+                rule.sides.clone_from(sides);
+            });
+            let mut bed = bed(Some(spec), true, (2, 8), []);
+            let at = bed.script.taken;
+            let hand = Hand::new(GATEWAY);
+            let pair = |seed: u64| phased(keyed(7, seed), proto::Phase::Prefill);
+            let sent = |bed: &Bed, id: u64| {
+                for side in [proto::Side::Prefill, proto::Side::Decode] {
+                    let frame = proto::Dispatched {
+                        side: side.into(),
+                        ..a_dispatched(id)
+                    };
+                    lifecycle::dispatched(&bed.store, &hand, &frame, at).expect("the frame reads");
+                }
+            };
+
+            // A new key: each side is its profile's.
+            // A pair's two leases stand under one id.
+            let id_of = |answer: &proto::DecideAnswer| {
+                let sides = sides_of(answer);
+                sides.first().expect("a lease a side").0
+            };
+            let first = bed.ask(pair(1_001)).await;
+            sent(&bed, id_of(&first));
+            let whole = ["issued", "dispatched"];
+            let whole = whole
+                .into_iter()
+                .flat_map(|word| both.map(|side| (word, side)));
+            let whole: SideWords = whole.collect();
+            settled(|| told.lock().len() >= whole.len()).await;
+            assert_eq!(*told.lock(), whole, "{kept:?}, sides {sides:?}: a new key");
+            told.lock().clear();
+
+            // The key's next pair follows its pin on each side the rule
+            // covers.
+            let next = bed.ask(pair(1_002)).await;
+            let id = id_of(&next);
+            let keeps = |side: usize| kept == RulePlaced::Untold && covered[side];
+            let filed = bed.store.get(GATEWAY, LeaseId(id));
+            let filed = filed.expect("the lease is on file");
+            assert_eq!(filed.untold, keeps(0), "{kept:?}, sides {sides:?}");
+            sent(&bed, id);
+            lifecycle::released(&bed.store, &hand, &a_released(id)).expect("the frame reads");
+            let mut words = SideWords::new();
+            for word in ["issued", "dispatched"] {
+                let told = both.into_iter().enumerate();
+                let told = told.filter(|(at, _)| !keeps(*at));
+                words.extend(told.map(|(_, side)| (word, side)));
+            }
+            words.extend(both.map(|side| ("released", side)));
+            settled(|| told.lock().len() >= words.len()).await;
+            assert_eq!(*told.lock(), words, "{kept:?}, sides {sides:?}");
+        }
+    }
+}
+
+/// A served pair's side counts a whole block of a prompt by the size its
+/// frame states, the size its gateway hashed the prompt by, and not by
+/// the controller's own word of the model's blocks. Under the pair presets
+/// of `cache_aware` the bed's workers register no block size, so the
+/// controller's own size is the view's 16 tokens. A frame of one hash that
+/// states 48 tokens and blocks of 64 holds no whole block: the record of
+/// sent prefixes takes no place for it, though 48 tokens are three of the
+/// controller's blocks. A frame of one hash that states 12 tokens and
+/// blocks of 8 holds a block: each side's worker takes a place, though 12
+/// tokens are under one of the controller's blocks.
+#[tokio::test]
+async fn a_served_pairs_side_counts_a_whole_block_by_its_frames_own_size() {
+    let pair = PolicySpec::pair_presets("cache_aware", "cache_aware");
+    let mut document = pair.expect("the pair presets");
+    document.generation = 1;
+    let mut bed = bed(Some(applied(&document)), true, (1, 8), []);
+    let mut sides = [side_of(&bed, Role::Prefill), side_of(&bed, Role::Decode)];
+    sides.sort_unstable();
+    // A pair's frame of one hash that states `tokens` and blocks of `size`.
+    let stating = |id: u8, tokens: u32, size: u32| {
+        let mut frame = pair_frame(id, false);
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.block_hashes = vec![u64::from(id)];
+        facts.prompt_tokens = tokens;
+        facts.block_size = size;
+        frame
+    };
+    let answer = bed.ask(stating(1, 48, 64)).await;
+    assert!(matches!(outcome(&answer), Outcome::Pick(_)), "{answer:?}");
+    let held = sent_prefixes(&bed).unwrap_or_default();
+    assert_eq!(held, Vec::new(), "no whole block of 64 tokens");
+    let answer = bed.ask(stating(2, 12, 8)).await;
+    assert!(matches!(outcome(&answer), Outcome::Pick(_)), "{answer:?}");
+    let mut held = sent_prefixes(&bed).expect("the model's record");
+    held.sort_unstable();
+    assert_eq!(held, sides, "a whole block of 8 tokens");
 }

@@ -114,6 +114,72 @@ fn the_entry_clears_what_the_decision_before_placed() {
     assert_eq!((placed.encoders().len(), placed.one()), (1, false));
 }
 
+/// The bed's decision into a room and a `placed` the caller holds, as a
+/// caller that judged no demand asks it
+/// ([`Engine::decide_encode_pair_into`]).
+fn decide_in_room(bed: &Bed, engine: &Engine, placed: &mut EncodePlaced, room: &mut Decision) {
+    let (facts, pool) = bed.asked();
+    let encode = EncodePool {
+        encoders: &bed.encoders,
+        facts: &bed.facts,
+        prefill_classes: &bed.prefill_classes,
+        affinity: &bed.encode_affinity,
+        ..EncodePool::default()
+    };
+    let items = EncodeItems {
+        keys: &bed.keys,
+        one: bed.one,
+        references: bed.references,
+        decode_images: bed.decode_images,
+        ring: None,
+    };
+    let cx = Constraints::default();
+    engine.decide_encode_pair_into(
+        &facts,
+        &pool,
+        bed.pools(),
+        encode,
+        items,
+        &cx,
+        &cx,
+        &cx,
+        None,
+        &mut Scratch::new(),
+        placed,
+        room,
+    );
+}
+
+/// The pass writes its caller's room whole on every road, whatever the
+/// room held. Over a room that holds the decision before, a pick, a shed
+/// behind the pair and a pair's own answer each stand as the entry that
+/// answers a value answers them.
+#[test]
+fn the_pass_writes_its_callers_room_whole_whatever_it_held() {
+    let mut engine = engine();
+    for profile in engine.profiles.iter_mut().map(own) {
+        profile.filters.push(Box::new(RefusesTheKey));
+    }
+    refold(&mut engine);
+    // Both items placed; the second item's stage turns the request away
+    // behind its pair; no item, which is its pair's alone.
+    let mut kept = Bed::new();
+    kept.keys = vec![Identity::hashed(11), Identity::hashed(13)];
+    let mut turned = Bed::new();
+    turned.keys = vec![Identity::hashed(11), Identity::hashed(12)];
+    let mut bare = Bed::new();
+    bare.keys.clear();
+    let mut placed = EncodePlaced::new();
+    let mut room = undecided();
+    for bed in [&kept, &turned, &bare, &turned, &kept] {
+        let valued = decide_into(bed, &engine, &mut placed);
+        decide_in_room(bed, &engine, &mut placed, &mut room);
+        assert_eq!(room, valued, "the room holds a row of another decision");
+    }
+    assert!(room.pick().is_some(), "a pick, not {room:?}");
+    assert_eq!(placed.encoders().len(), 2);
+}
+
 /// The encode side's stages are asked under the encode phase: a stage that
 /// keeps an encoder under that phase alone leaves the item placed.
 #[test]
@@ -147,13 +213,14 @@ impl framework::Filter for ReadsHeld {
     }
 }
 
-/// Every pool a decision reads has its cells, and a side the admission
-/// narrows carries its admitted rows' cells. Here the admission leaves out
-/// the first prefill and the first decode, so each side's admitted row
-/// stands at position 0, where the host's cells hold its neighbour's
-/// value. The request's own cells name no pool. Each row that is asked
-/// reads its own value: a prefill 10 and its place, a decode 20 and its
-/// place, an encoder 30 and its place.
+/// Every pool a decision reads has its cells. Here the pass leaves out
+/// the first prefill and the first decode, and each side's admitted row
+/// is read at its own place in its host's list, with the host's cells.
+/// The one open encoder stands second in its pool and first among the
+/// encoders offered, which carry their own rows' cells. The request's own
+/// cells name no pool. Each row that is asked reads its own value: a
+/// prefill 10 and its place, a decode 20 and its place, an encoder 30 and
+/// its place.
 #[test]
 fn each_admitted_row_and_each_encoder_reads_its_own_cells() {
     let read = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -260,9 +327,10 @@ fn cells_of_no_signal_are_lent_to_the_encoders_offered_as_cells() {
     }
 }
 
-/// The decision of a bed whose admission narrows both sides, as the case
-/// above lays it, with `prefill` and `decode` cells handed for two rows a
-/// side.
+/// The decision of a bed laid as the case above lays it, but with no
+/// encoder open, with `prefill` and `decode` cells handed for two rows a
+/// side. The pass answers for its encoders ahead of its pair's decision,
+/// so the pair's own assertion of the cells is never reached here.
 #[cfg(debug_assertions)]
 fn decided_over_cells(prefill: usize, decode: usize) {
     let cell = SignalCell {
@@ -281,7 +349,7 @@ fn decided_over_cells(prefill: usize, decode: usize) {
     ];
     bed.encoders = vec![
         unready(row(0, Role::Encode, 0, 0)),
-        row(1, Role::Encode, 0, 3),
+        unready(row(1, Role::Encode, 0, 3)),
     ];
     bed.facts = vec![pushing(1), pushing(2)];
     bed.decode_images = true;
@@ -293,9 +361,9 @@ fn decided_over_cells(prefill: usize, decode: usize) {
 }
 
 /// A debug build refuses a side's cells of another shape at the entry,
-/// whatever the admission. The copy for the admitted rows pads a short
-/// set with cells of no value, and the pair's own assertion then reads
-/// the copy.
+/// before a stage of the encode side is asked. The pair's own assertion
+/// stands behind the pass's answers for its encoders, and the bed holds
+/// no open encoder: the entry's assertion alone refuses here.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "the signal cells are those of the rows the decision was given")]
@@ -311,8 +379,8 @@ fn a_debug_build_refuses_the_decodes_cells_of_another_shape_at_the_encode_entry(
 }
 
 /// A release build asserts no shape, so the host's cells may end before an
-/// admitted row. The scratch is one a side for every pass: a pass's cells
-/// are its own rows' alone.
+/// encoder offered. The rows admitted are one list for every pass: a
+/// pass's cells are its own rows' alone.
 #[test]
 fn an_admitted_row_outside_the_hosts_cells_takes_cells_of_no_value() {
     let cell = |value| SignalCell {
@@ -395,14 +463,9 @@ fn decided_widths(bed: &Bed, table: PairTable<'_>) -> (Decision, [usize; 4]) {
         .encode
         .as_deref()
         .expect("the entry leaves its side in the scratch");
-    let (encoders, decodes) = (&side.encoders, &side.decode_classes);
-    let sets = [
-        &encoders.open,
-        &encoders.member,
-        &decodes.registered,
-        &decodes.vision,
-    ];
-    (decision, sets.map(|set| set.words.len()))
+    let [open, member] = side.encoders.widths();
+    let [registered, vision] = side.decode_classes.widths();
+    (decision, [open, member, registered, vision])
 }
 
 #[test]
@@ -530,14 +593,8 @@ fn an_encode_class_equal_to_the_count_of_the_encoders_stands_in_the_bits() {
         .as_deref()
         .expect("the entry leaves its side in the scratch");
     let encoders = &side.encoders;
-    assert_eq!(
-        (
-            encoders.open.words.len(),
-            encoders.far_open.len(),
-            encoders.far_member.len()
-        ),
-        (2, 0, 0)
-    );
+    let [far_open, far_member] = encoders.far_lens();
+    assert_eq!((encoders.widths()[0], far_open, far_member), (2, 0, 0));
     // The class is a member in the bits' second word, and is read there.
     // Beside a decode that takes no image, a request that asks one of its
     // decode is left the decode's gap: an encoder serves its prefill.
@@ -591,8 +648,7 @@ fn a_tables_decode_classes_stand_in_the_tables_own_width() {
     let classes = index_of(&decodes, PairTable::new(&ends, &listed));
     assert!(classes.holds(70));
     assert!(classes.holds_vision(70));
-    let sets = [&classes.registered, &classes.vision];
-    assert_eq!(sets.map(|set| set.words.len()), [2, 2]);
+    assert_eq!(classes.widths(), [2, 2]);
     // A number above the table's count is no class of it, and no list
     // keeps it.
     let (ends, listed) = ([1], [1]);

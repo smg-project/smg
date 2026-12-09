@@ -1,0 +1,70 @@
+name: Fork PR policy
+
+on:
+  workflow_run:
+    workflows: [API Review Events]
+    types: [completed]
+  schedule:
+    - cron: '23 * * * *'
+
+permissions: {}
+
+jobs:
+  enforce:
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      closed: ${{ steps.policy.outputs.result }}
+    if: >-
+      github.repository == 'smg-project/smg' &&
+      (github.event_name == 'schedule' ||
+       (github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.path == '.github/workflows/api-review-events.yml' &&
+        github.event.workflow_run.head_repository.id &&
+        github.event.workflow_run.head_repository.id != github.event.repository.id))
+    # Serialize the check and comment across PR events and the hourly sweep.
+    concurrency:
+      group: fork-pr-policy
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/fork_pr_policy.cjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/github-script@v9
+        id: policy
+        with:
+          script: return await require('./scripts/fork_pr_policy.cjs')({github, context, core});
+
+  refresh-api-review:
+    needs: enforce
+    if: ${{ !cancelled() && needs.enforce.outputs.closed != '' && needs.enforce.outputs.closed != '[]' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      # Closing with GITHUB_TOKEN does not fire the pull_request closed workflow.
+      # The approval check belongs to the commit shared with the replacement PR.
+      - uses: actions/github-script@v9
+        env:
+          CLOSED_PRS: ${{ needs.enforce.outputs.closed }}
+        with:
+          retries: 3
+          script: |
+            for (const number of JSON.parse(process.env.CLOSED_PRS)) {
+              try {
+                await github.rest.actions.createWorkflowDispatch({
+                  ...context.repo, workflow_id: 'api-review-approval.yml',
+                  ref: context.payload.repository.default_branch,
+                  inputs: {pull_request: String(number)},
+                });
+              } catch (error) {
+                core.setFailed(`API review refresh for PR #${number}: ${error.message}`);
+              }
+            }

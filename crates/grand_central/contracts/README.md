@@ -13,7 +13,7 @@ rewrites it; the test fails on any other difference).
 |---|---|---|
 | `policy_plugin.proto` | package `smg.policy.v1`: the view (`RequestFacts`, `Candidate`, `LoadRow`, `Constraints`, `PoolFacts`, `Identity`), the decision (`Decision`, `Pick`, `Target`, `Pair`, `Shed`, `Queue`, `Trace`, `Lease`, `Busy`), the lifecycle (`LifecycleEvent`) and the `PolicyPlugin` service a user policy serves over gRPC | 4.1, 4.2, 4.3, 4.5, appendix A |
 | `grand_central.proto` | the same package: the `GrandCentral` service of the standalone controller in its three scopes (gateway, control, replication), its frames, credits, worker events, snapshots, spec operations, leadership and the replication log; imports the file above | 5.1 to 5.5, 8, appendix A |
-| `smg-policy.wit` | package `smg:policy@1.2.0`: the `types` and `host` interfaces and the two worlds a WebAssembly policy targets, `policy` (the view as records) and `policy-packed` (the view as bytes) | 4.5, appendix B |
+| `smg-policy.wit` | package `smg:policy@1.3.0`: the `types` and `host` interfaces and the two worlds a WebAssembly policy targets, `policy` (the view as records) and `policy-packed` (the view as bytes) | 4.5, appendix B |
 
 Section numbers are the Grand Central design's. The in-process form of
 every view, decision and lifecycle message is the crate's own type in
@@ -34,6 +34,8 @@ clock, a lease's issue instant), and each file's comments name them.
   its default band when the field is absent.
   A `DecideRequest`'s facts may state `session_key_from_rid`, and the controller
   reads a session key as a header's when the field is absent.
+  They may state `ring_positions`, and the controller's own ring places the
+  request when the list is absent or empty.
   An empty filter mask is a present, empty `survivors` message and
   sheds the request; it is never a decline. `Hello` carries the protocol
   range and `Welcome` the chosen version; the controller speaks N and N-1 and
@@ -44,7 +46,7 @@ clock, a lease's issue instant), and each file's comments name them.
   lifecycle wires (budgets, ages and vetoes are durations relative to receipt);
   the control scope's audit records carry wall-clock instants on purpose.
 - The WIT package carries the world version. The engine accepts
-  `smg:policy@1.x` within a stated range and the spec may pin `abi: 1.2`. The
+  `smg:policy@1.x` within a stated range and the spec may pin `abi: 1.3`. The
   component model types a record, variant, flags or function by its exact
   shape, so within `1.x` no type or signature changes: a `1.y` release adds
   host functions, interfaces or worlds a module may leave unused, a module's
@@ -52,8 +54,11 @@ clock, a lease's issue instant), and each file's comments name them.
   major. The world is pre-release until a shipped release carries it: until
   then a shape changes in place under the next minor and the range's floor
   rises with it (1.1 added `left` to `membership`, 1.2 gave `score` its
-  answer record, and a 1.0 or 1.1 module is refused). The loader's error
-  names the module's version and the accepted range.
+  answer record, 1.3 added `preempted` to `release-reason`, and a 1.0, 1.1
+  or 1.2 module is refused). The loader's error names the module's version
+  and the accepted range. A plugin spec's pin is held against the module's
+  own version: one that pins `abi: 1.2` is refused with 1.3 named, whichever
+  version its module was built against.
 - Both are pre-release until the first shipped release that carries them; the
   rules above bind from then on.
 - `tests/plugin/contracts.rs` pins the names: the RPC list of each service with its

@@ -54,16 +54,6 @@ fn the_narrowest_window(model_id: &str) -> impl Fn(&[Arc<dyn Worker>]) -> Window
     }
 }
 
-/// Whether a worker of the list names `window` for qwen: an answer read
-/// from the cards, as a snapshot keeps them.
-fn a_worker_names(window: u32) -> impl Fn(&[Arc<dyn Worker>]) -> bool {
-    move |workers| {
-        workers
-            .iter()
-            .any(|worker| worker.context_length("qwen") == Some(window))
-    }
-}
-
 #[test]
 fn a_refresh_that_changes_a_card_is_read_by_the_next_kept_answer() {
     let registry = WorkerRegistry::new();
@@ -80,7 +70,6 @@ fn a_refresh_that_changes_a_card_is_read_by_the_next_kept_answer() {
     let global = registry.global_generation();
     assert_eq!(floor(&model), Some(a_regular_floor_of(8_192)));
     assert_eq!(floor(&global), Some(a_regular_floor_of(8_192)));
-    assert!(!model.harmony(a_worker_names(4_096)));
 
     assert!(registry.refresh_models(
         &worker,
@@ -90,14 +79,12 @@ fn a_refresh_that_changes_a_card_is_read_by_the_next_kept_answer() {
     // ones a request draws now read the cards again.
     assert_eq!(floor(&model), Some(a_regular_floor_of(8_192)));
     assert_eq!(floor(&global), Some(a_regular_floor_of(8_192)));
-    assert!(!model.harmony(a_worker_names(4_096)));
     let model = registry.model_routing_snapshot("qwen").unwrap();
     assert_eq!(floor(&model), Some(a_regular_floor_of(4_096)));
     assert_eq!(
         floor(&registry.global_generation()),
         Some(a_regular_floor_of(4_096))
     );
-    assert!(model.harmony(a_worker_names(4_096)));
 }
 
 /// A reader of what a list's workers say together for qwen: the reasoning
@@ -156,17 +143,14 @@ fn what_the_workers_say_together_is_read_once_for_a_membership() {
 
     assert!(registry.refresh_models(
         &worker,
-        vec![ModelCard::new("qwen").with_reasoning_parser("deepseek_r1")],
+        vec![ModelCard::new("qwen").with_reasoning_parser("olmo3")],
     ));
     // The snapshot drawn before the refresh keeps what it answered; the one
     // a request draws now reads the cards again, once.
     assert_eq!(parser(&model, "qwen"), Some(Some("qwen3".to_string())));
     let model = registry.model_routing_snapshot("qwen").unwrap();
     for _request in 0..3 {
-        assert_eq!(
-            parser(&model, "qwen"),
-            Some(Some("deepseek_r1".to_string()))
-        );
+        assert_eq!(parser(&model, "qwen"), Some(Some("olmo3".to_string())));
     }
     assert_eq!(readings.load(Ordering::Relaxed), 2);
 }

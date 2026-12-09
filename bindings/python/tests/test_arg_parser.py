@@ -25,6 +25,49 @@ from smg.smg_rs import (
 class TestRouterArgs:
     """Test RouterArgs dataclass and its methods."""
 
+    @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_role_engine_counts_and_hidden_legacy_flags(self, use_prefix):
+        prefix = "--router-" if use_prefix else "--"
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+        args = RouterArgs.from_cli_args(
+            parser.parse_args(
+                [
+                    f"{prefix}engine-count",
+                    "2",
+                    f"{prefix}prefill-engine-count",
+                    "4",
+                    f"{prefix}decode-engine-count",
+                    "16",
+                    f"{prefix}encode-engine-count",
+                    "1",
+                ]
+            ),
+            use_router_prefix=use_prefix,
+        )
+        assert (
+            args.engine_count,
+            args.prefill_engine_count,
+            args.decode_engine_count,
+            args.encode_engine_count,
+        ) == (
+            2,
+            4,
+            16,
+            1,
+        )
+        legacy = RouterArgs.from_cli_args(
+            parser.parse_args(
+                [f"{prefix}zmq-engine-count", "4", f"{prefix}decode-zmq-engine-count", "16"]
+            ),
+            use_router_prefix=use_prefix,
+        )
+        assert (legacy.zmq_engine_count, legacy.decode_zmq_engine_count) == (4, 16)
+        assert legacy.engine_count is None and legacy.decode_engine_count is None
+        assert "zmq-engine-count" not in parser.format_help()
+        with pytest.raises(SystemExit):
+            parser.parse_args([f"{prefix}encode-engine-count", "0"])
+
     @pytest.mark.parametrize("role", ["prefill", "decode"])
     def test_pd_readiness_capacity_flags(self, role):
         """Both roles expose fixed-denominator percentage and absolute gates."""
@@ -727,6 +770,41 @@ class TestParseRouterArgs:
             with pytest.raises(SystemExit):
                 parse_router_args([flag, raw])
 
+    def test_media_fetch_retry_flags(self):
+        """Media fetch retry flags default to None, validate bounds, and reach the binding."""
+        defaults = parse_router_args([])
+        assert defaults.mm_fetch_max_retries is None
+        assert defaults.mm_fetch_initial_backoff_ms is None
+        assert defaults.mm_fetch_max_backoff_ms is None
+
+        assert parse_router_args(["--mm-fetch-max-retries", "0"]).mm_fetch_max_retries == 0
+        args = parse_router_args(
+            [
+                "--mm-fetch-max-retries",
+                "3",
+                "--mm-fetch-initial-backoff-ms",
+                "100",
+                "--mm-fetch-max-backoff-ms",
+                "2000",
+            ]
+        )
+        assert args.mm_fetch_max_retries == 3
+        assert args.mm_fetch_initial_backoff_ms == 100
+        assert args.mm_fetch_max_backoff_ms == 2000
+        with patch("smg.router._Router") as native:
+            Router.from_args(args)
+        assert native.call_args.kwargs["mm_fetch_max_retries"] == 3
+        assert native.call_args.kwargs["mm_fetch_initial_backoff_ms"] == 100
+        assert native.call_args.kwargs["mm_fetch_max_backoff_ms"] == 2000
+
+        for raw in ("-1", "invalid", "1.5"):
+            with pytest.raises(SystemExit):
+                parse_router_args(["--mm-fetch-max-retries", raw])
+        for flag in ("--mm-fetch-initial-backoff-ms", "--mm-fetch-max-backoff-ms"):
+            for raw in ("0", "-1", "invalid", "1.5"):
+                with pytest.raises(SystemExit):
+                    parse_router_args([flag, raw])
+
     def test_rdma_listen_ip_takes_an_ip_address_only(self):
         """The RDMA listener address is parsed as the router validates it: a plain IPv4
         or IPv6 literal (padding dropped, blank is unset); a non-address, a hostname, a
@@ -991,6 +1069,7 @@ class TestParseRouterArgs:
                 "--router-tenant-rate-limit-enabled",
                 "--router-tenant-rate-limit-config",
                 "/etc/smg/rate-limit.yaml",
+                "--router-tenant-token-metrics-enabled",
             ]
         )
 
@@ -1000,6 +1079,7 @@ class TestParseRouterArgs:
         assert router_args.tenant_api_keys == [("team-red", "secret-red")]
         assert router_args.tenant_rate_limit_enabled is True
         assert router_args.tenant_rate_limit_config == "/etc/smg/rate-limit.yaml"
+        assert router_args.tenant_token_metrics_enabled is True
 
     def test_prefixed_disable_overload_protection_flag(self):
         """The --router-prefixed disable flag reaches the same field."""
@@ -1386,6 +1466,12 @@ class TestParseRouterArgs:
                 "/ca/one.pem",
                 "--ca-cert-paths",
                 "/ca/two.pem",
+                "--tls-client-ca-paths",
+                "/client-ca/one.pem",
+                "--tls-client-ca-paths",
+                "/client-ca/two.pem",
+                "--tls-client-auth",
+                "optional",
                 "--mesh-peer-urls",
                 "peer1:39527",
                 "--mesh-peer-urls",
@@ -1421,6 +1507,8 @@ class TestParseRouterArgs:
         assert router_args.request_id_headers == ["x-request-id", "x-trace-id"]
         assert router_args.cors_allowed_origins == ["http://a", "http://b"]
         assert router_args.ca_cert_paths == ["/ca/one.pem", "/ca/two.pem"]
+        assert router_args.tls_client_ca_paths == ["/client-ca/one.pem", "/client-ca/two.pem"]
+        assert router_args.tls_client_auth == "optional"
         assert router_args.mesh_peer_urls == ["peer1:39527", "peer2:39527"]
         assert router_args.prometheus_duration_buckets == [0.1, 0.5]
         assert router_args.control_plane_api_keys == [
@@ -1458,9 +1546,29 @@ class TestParseRouterArgs:
         assert router_args.worker_urls == []
         assert router_args.cors_allowed_origins == []
         assert router_args.ca_cert_paths == []
+        assert router_args.tls_client_ca_paths == []
         assert router_args.mesh_peer_urls == []
         assert router_args.control_plane_api_keys == []
         assert router_args.jwt_role_mapping == {}
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--tls-client-ca-paths"],
+            [
+                "--tls-cert-path",
+                "server.crt",
+                "--tls-key-path",
+                "server.key",
+                "--tls-client-ca-paths",
+            ],
+            ["--tls-client-ca-paths", "--port", "8080"],
+        ],
+    )
+    def test_tls_client_ca_paths_rejects_empty_flag(self, argv):
+        """Bare --tls-client-ca-paths must fail parsing rather than disabling mTLS."""
+        with pytest.raises(SystemExit):
+            parse_router_args(argv)
 
     def test_prefixed_repeated_selector_accumulates(self):
         """Repeated --router-selector occurrences accumulate in prefixed mode."""
@@ -2059,56 +2167,46 @@ class TestControlPlaneApiKeyEntryErrors:
         assert "'bad'" not in text
 
 
-class TestParserFlag:
-    """--parser picks the gateway's chat parser: symphony by default, or legacy."""
-
-    def test_defaults_to_symphony_and_takes_legacy(self):
-        parser = argparse.ArgumentParser()
-        RouterArgs.add_cli_args(parser)
-        assert RouterArgs().parser == "symphony"
-        assert RouterArgs.from_cli_args(parser.parse_args([])).parser == "symphony"
-        chosen = RouterArgs.from_cli_args(parser.parse_args(["--parser", "legacy"]))
-        assert chosen.parser == "legacy"
-        chosen = RouterArgs.from_cli_args(parser.parse_args(["--parser", "symphony"]))
-        assert chosen.parser == "symphony"
-
-    def test_refuses_an_unknown_parser(self):
-        parser = argparse.ArgumentParser()
-        RouterArgs.add_cli_args(parser)
-        with pytest.raises(SystemExit):
-            parser.parse_args(["--parser", "fast"])
-
-
 class TestParserNames:
-    """--tool-call-parser and --reasoning-parser take the legacy parsers' names, Symphony's tables'
-    names, and every name a table answers to: a legacy parser's of either kind, and one a
-    launcher passes for a model family whose table has no older parser."""
+    """The CLI accepts the Symphony registry's public names."""
 
-    def test_a_tables_name_without_a_legacy_parser_is_a_choice_of_both_flags(self):
-        for choices in (get_available_tool_call_parsers(), get_available_reasoning_parsers()):
-            assert choices == sorted(set(choices))
-            assert "muse" in choices
-            assert "muse_spark" in choices
-            assert "hf" in choices
-        # A legacy parser's name a table answers to is a choice of both flags; one no table
-        # answers to stays a choice of its own flag only.
-        assert "qwen_xml" in get_available_tool_call_parsers()
-        assert "qwen_xml" in get_available_reasoning_parsers()
-        assert "minimax" in get_available_tool_call_parsers()
-        assert "pythonic" in get_available_tool_call_parsers()
-        assert "pythonic" not in get_available_reasoning_parsers()
+    def test_parser_flags_accept_registered_formats_and_the_tokenizer_template(self):
+        choices = get_available_tool_call_parsers()
+        assert choices == get_available_reasoning_parsers() == sorted(set(choices))
+        assert {"sarashina", "muse_spark", "qwen3_tagged", "hf"} <= set(choices)
+        assert {"muse", "qwen_xml", "base", "deepseek_r1", "pythonic", "passthrough"}.isdisjoint(
+            choices
+        )
         parser = argparse.ArgumentParser()
         RouterArgs.add_cli_args(parser)
         args = RouterArgs.from_cli_args(
             parser.parse_args(
-                ["--parser", "symphony", "--reasoning-parser", "muse", "--tool-call-parser", "muse"]
+                ["--reasoning-parser", "muse_spark", "--tool-call-parser", "sarashina"]
             )
         )
-        assert (args.parser, args.tool_call_parser, args.reasoning_parser) == (
-            "symphony",
-            "muse",
-            "muse",
-        )
+        assert (args.tool_call_parser, args.reasoning_parser) == ("sarashina", "muse_spark")
+        for flags in (
+            ["--tool-call-parser", "qwen_xml"],
+            ["--reasoning-parser", "base"],
+            ["--parser", "legacy"],
+        ):
+            with pytest.raises(SystemExit):
+                parser.parse_args(flags)
+
+    def test_combined_launcher_inherits_only_backend_names_registered_by_symphony(self):
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--tool-call-parser")
+        parser.add_argument("--reasoning-parser")
+        RouterArgs.add_cli_args(parser, use_router_prefix=True)
+
+        def parse(*flags):
+            return RouterArgs.from_cli_args(parser.parse_args(flags), use_router_prefix=True)
+
+        backend = ["--tool-call-parser", "qwen3_xml", "--reasoning-parser", "qwen3"]
+        settings = parse(*backend)
+        assert (settings.tool_call_parser, settings.reasoning_parser) == (None, "qwen3")
+        settings = parse(*backend, "--router-tool-call-parser", "qwen3_tagged")
+        assert (settings.tool_call_parser, settings.reasoning_parser) == ("qwen3_tagged", "qwen3")
 
 
 class TestDrainSettleSecs:
@@ -2811,6 +2909,27 @@ class TestGrandCentral:
         address = "controller:30100"
         keywords = _rust_router_kwargs(grand_central="on", grand_central_address=address)
         assert keywords["grand_central_address"] == address
+
+    def test_the_root_of_a_controllers_dial_is_unset_by_default(self):
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.grand_central_ca_cert_path is None
+        assert _rust_router_kwargs()["grand_central_ca_cert_path"] is None
+
+    def test_the_root_of_a_controllers_dial_survives_parsing(self):
+        root = "/etc/smg/controller/ca.crt"
+        parsed = parse_router_args(["--grand-central-ca-cert-path", root])
+        assert parsed.grand_central_ca_cert_path == root
+        prefixed = _prefixed(["--router-grand-central-ca-cert-path", root])
+        assert prefixed.grand_central_ca_cert_path == root
+
+    def test_the_root_of_a_controllers_dial_reaches_the_native_constructor(self):
+        root = "/etc/smg/controller/ca.crt"
+        keywords = _rust_router_kwargs(
+            grand_central="on",
+            grand_central_address="controller:30100",
+            grand_central_ca_cert_path=root,
+        )
+        assert keywords["grand_central_ca_cert_path"] == root
 
     def test_an_omitted_policy_stays_unset_through_parsing_and_keyword_conversion(self):
         assert parse_router_args([]).policy is None

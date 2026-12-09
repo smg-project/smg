@@ -1,0 +1,959 @@
+//! The checks of a document's `admissions` and of the bindings that name
+//! one: an admission's name and each of its fields by the field's path, its
+//! rate limits, the name a binding writes, a load limit's side against the
+//! plan of each binding that names its admission, and the words the
+//! bindings of one model state alike. A word that left the layout is
+//! refused first, by its old path, in a sentence that names its new place
+//! ([`check_old_words`]). An admission that a binding names is on. One
+//! that no binding names is off, and is checked for its shape as any other
+//! is. The engine over worker lists runs one that is on, and says what of
+//! it this build lacks where it builds the load limits
+//! ([`admitted_of`](super::load_limits::admitted_of)). A build without that
+//! engine runs none: one that is on is refused there by name, behind every
+//! check of shape. That engine counts a limit of one that is on, in every
+//! host that runs it. Without it the limit is refused at its `rate_limits`.
+//! Every build refuses a limit in `enforce` whose amount times `share` is
+//! under 1, at its `mode`, and seconds of burst outside 1 to 60, at that
+//! word.
+
+use std::{collections::BTreeMap, fmt};
+
+use super::{
+    check_bounds, named_as_a_signal, named_term, profile::capacity_of, At, Deferred, Named,
+    SIGNAL_NAME_FORM,
+};
+use crate::{
+    document::spec::{
+        Admission, AdmissionLoadLimit, AdmissionMode, AdmissionQueue, AdmissionRateLimit,
+        AdmissionScheduler, BindingAdmission, BindingSpec, Bounds, Capacity, PlanName, PolicySpec,
+        ProfileSpec, QueueOrder, RateLimitBy, SpecError, Written, COST_PARAMETER_LIMIT,
+        MAX_ADMISSIONS, MAX_ADMISSION_LIMITS, MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES,
+        MAX_ADMISSION_WAIT_MS, SIDES,
+    },
+    engine::framework::{Binding, OfOneModel, RequestMatch},
+    load::signals::SignalColumn,
+    stages::cost_terms::signal_named,
+};
+
+/// What a build without the engine over worker lists lacks under an
+/// admission that a binding names: no engine keeps its load limits.
+const ADMISSION_ON: &str = "an admission that a binding names";
+
+/// What this build lacks under a host that states no priority band: every
+/// request there is in band 0, so an admission that a binding names would
+/// hold none or all.
+const ON_WITH_NO_BANDS: &str =
+    "an admission that a binding names, under a host that states no priority band";
+
+/// What this build lacks under a host that does not hold requests: a held
+/// request would be refused where the document says that it waits.
+const ENFORCE_WITH_NO_HOLD: &str = "an admission in `enforce`, under a host that holds no request";
+
+/// Why a binding's reserved block that is switched on is refused: the
+/// block v1 reserved stays off, and a binding names an admission of the
+/// document's `admissions` instead.
+const RESERVED_ADMISSION_ON: &str =
+    "the block is reserved and stays off: name an admission of `admissions` instead";
+
+/// What the retry range is held to: both of its ends are written.
+const BOTH_ENDS: &str = "a range with both min and max";
+
+/// What a load limit that is refused its own term is told
+/// ([`AdmissionLoadLimit::UNCACHED_TOKENS`]): which load limit takes the name.
+/// The standalone service takes it there too, so the reason names the
+/// build and no host.
+const UNCACHED_ELSEWHERE: &str =
+    "a name this load limit takes: a load limit of the `single` side reads it, in a build with the engine over worker lists";
+
+/// What a build lacks under an admission that a binding names and that
+/// states a limit: without the engine over worker lists no engine counts a
+/// limit.
+const LIMIT_ON: &str = "a rate limit of an admission that a binding names";
+
+/// What no build runs: a limit in `enforce` with an amount that the
+/// admission's `share` brings under 1. Its budget in this host holds less
+/// than one request, or than one token: a request has room there on a
+/// full counter alone, and each one behind it waits more than a minute of
+/// refill.
+const ENFORCED_UNDER_ONE: &str = "a rate limit in `enforce` whose amount times `share` is under 1";
+
+/// What this build lacks under a host that states no request's tenant: a
+/// limit by tenant would count nobody there.
+const BY_TENANT_WITH_NO_TENANT: &str = "a rate limit by tenant, under a host that states no tenant";
+
+/// What this build lacks under a host that states no request's tenant: an
+/// order by tenant would find every ticket in the one line there.
+const TENANT_FAIR_WITH_NO_TENANT: &str = "an order by tenant, under a host that states no tenant";
+
+/// What an admission with a load limit is held to: it states a scheduler.
+const NO_SCHEDULER: &str =
+    "a scheduler with one queue or more: an admission with a load limit states one";
+
+/// What a scheduler is held to in an admission with no load limit: such an
+/// admission holds no request.
+const SCHEDULER_WITH_NO_LOAD_LIMIT: &str =
+    "left out: a scheduler holds requests for a load limit, and the admission states none";
+
+/// What a scheduler's list of queues is held to.
+const QUEUES_LISTED: &str = "a list of 1 to 4 queues: this build holds four at the most";
+
+/// What the ranges of a scheduler's queues are held to: from the lowest
+/// queue to the highest they make one range.
+const NO_GAP: &str = "queues whose ranges leave no band between them";
+
+/// What a scheduler that writes no cap is held to: its queues' sizes sum
+/// to a cap that one host keeps.
+const SIZES_OVER_A_CAP: &str =
+    "a cap for queues whose sizes sum over 65535: write one from 1 to 65535";
+
+/// The words that left an admission's layout, each with what a document
+/// that still writes it is told: where the word is written now. They are
+/// refused in this order, ahead of every check of the new layout.
+const OLD_WORDS: [(&str, &str); 7] = [
+    (
+        "enabled",
+        "left out: an admission is on where a binding names it, and off where none does",
+    ),
+    ("mode", "left out: the word is written `scheduler.mode`"),
+    (
+        "priority",
+        "left out: each queue states its own range, `scheduler.queues[N].priority`",
+    ),
+    (
+        "queue_size",
+        "left out: a queue under `scheduler.queues` states its `size` and holds the bands of its `priority`, every band where it states none; an admission of the old layout that wrote no `priority` held the bands under 0, and its queue writes `priority: { max: -1 }`; the cap over all queues is `scheduler.size`",
+    ),
+    (
+        "queue_timeout_ms",
+        "left out: a queue states its `timeout_ms` under `scheduler.queues`",
+    ),
+    (
+        "retry_after_s",
+        "left out: the word is written `scheduler.retry_after_s`",
+    ),
+    (
+        "bands",
+        "left out: the list is written `scheduler.queues`, and an entry's `queue_size`, `queue_timeout_ms` and `queue_order` are a queue's `size`, `timeout_ms` and `order`",
+    ),
+];
+
+/// What an admission that wrote `enabled: false` is told where a binding
+/// names it. The old layout held such an admission off. A binding's name
+/// now turns an admission on, so the sentence says what keeps it off.
+const OFF_UNDER_A_NAME: &str =
+    "left out: an admission is on where a binding names it, and off where none does; this one was off, and a binding names it: it turns on when the word goes, so take its name out of each binding to keep it off";
+
+/// What a load limit that still writes the old word of its capacity is
+/// told, and a rule of `has-room` that does.
+pub(super) const CAPACITY_LEFT: &str = "left out: the word is written `capacity_per_worker`";
+
+/// What a load limit that leaves its capacity out is held to, and a rule of
+/// `has-room` that does: the word has no default.
+pub(super) const NO_CAPACITY: &str =
+    "a finite number above zero, or a declared signal written signal.<name>";
+
+/// What a refusal shows where a field with no default is left out.
+pub(super) const UNSET: &str = "unset";
+
+/// What an amount of a limit is held to.
+const LIMIT_AMOUNT: &str = "a whole number from 1 to 4294967295";
+
+/// What a limit's seconds of burst are held to.
+const LIMIT_BURST: &str = "a whole number of seconds from 1 to 60";
+
+/// What a limit is held to: one of its five amounts is written.
+const NO_AMOUNT: &str =
+    "a rate limit that states `requests_per_minute`, `tokens_per_minute` or a kind's `_tokens_per_minute`";
+
+/// The one word two bindings of one plan state apart: each names another
+/// admission. Two names would keep two orders over one pool.
+const SECOND_ADMISSION: &str = "a second admission among a model's bindings of one plan";
+
+/// The second word: two bindings of one admission state other labels, so
+/// they read other workers.
+const OTHER_LABELS: &str = "an admission whose bindings of one model state other `match.labels`";
+
+/// The third word: the profiles of one side keep two tallies of sends.
+const OTHER_TALLY: &str =
+    "an admission whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`";
+
+/// The word that gives a queue's bands the right to put a placed request
+/// of a lower band out, as a queue of a scheduler writes it
+/// ([`AdmissionQueue::can_preempt`](crate::document::spec::AdmissionQueue::can_preempt)).
+const CAN_PREEMPT: &str = "can_preempt";
+
+/// Which load limits of an admission take the load limit's own term
+/// ([`AdmissionLoadLimit::UNCACHED_TOKENS`]), by its host and by the plans
+/// of the bindings that name it.
+#[derive(Clone, Copy)]
+enum Sizing {
+    /// None: the host's engine sizes no request by its estimate.
+    Nowhere,
+    /// A load limit of the `single` side alone: a binding of the plan
+    /// `single` names the admission, or none names it, or the host's
+    /// requests are made of frames. A load limit of a pair's side is no
+    /// side of the plan `single`, and a host of frames sizes no pair and no
+    /// request with an item to encode: it judges each ahead of its
+    /// decision, at its whole prompt.
+    Single,
+    /// A load limit of the `single` side, and of a pair's two sides: the
+    /// prefills by the estimate, the decodes at the whole prompt. Bindings
+    /// of the plans `pd-pair` and `epd` alone name the admission, and the
+    /// host's requests are not made of frames. A request with an item to
+    /// encode is sized as its pair is, and no count takes an encoder's
+    /// send: a load limit of the encoders' pool takes no such name.
+    Sides,
+}
+
+impl Sizing {
+    /// Whether a load limit of `side` takes the name.
+    fn takes(self, side: &str) -> bool {
+        match self {
+            Self::Nowhere => false,
+            Self::Single => side == SIDES[0],
+            Self::Sides => side != SIDES[3],
+        }
+    }
+}
+
+/// What a host says on its catalog that an admission asks of it.
+#[derive(Clone, Copy)]
+pub(super) struct Host {
+    /// Whether the host states each request's priority band.
+    pub(super) states_bands: bool,
+    /// Whether the host holds a request on a ticket until its turn.
+    pub(super) holds_requests: bool,
+    /// Whether the host states each request's tenant.
+    pub(super) states_tenants: bool,
+    /// Whether the host's engine sizes a held request by its estimate of
+    /// the prompt left to prefill: the engine over worker lists does, in a
+    /// host's own process and in the standalone service. It is the build's
+    /// word, and no catalog's: a build without that engine sizes none. A
+    /// load limit of such a host takes the name of the load limit's own
+    /// term ([`AdmissionLoadLimit::UNCACHED_TOKENS`]), on the sides that
+    /// the host sizes ([`Sizing`]).
+    pub(super) sizes_by_estimate: bool,
+    /// Whether the host's requests are made of frames. Such a host trues
+    /// up each request at its end, as a host's own process does: a single
+    /// request, a pair and a request with an item to encode.
+    /// Its engine sizes no pair by an estimate ([`Sizing`]).
+    pub(super) asks_by_frames: bool,
+}
+
+/// Checks the admissions `spec` lists: their count, each name, which is
+/// written as a signal's, and each field by its path. `signals` are the
+/// document's, resolved. An admission that is on is noted in `deferred`
+/// by what `host` says, then by a limit in `enforce` whose budget is under
+/// one request or one token, then by a limit where the build counts none,
+/// and last by the lack of a build without the engine over worker lists.
+/// No host is refused a kind's budget: one that counts a limit trues up
+/// each request at its end, which corrects each kind.
+pub(super) fn check_admissions(
+    spec: &PolicySpec,
+    signals: &[SignalColumn],
+    host: Host,
+    deferred: &mut Deferred,
+) -> Result<(), SpecError> {
+    if spec.admissions.len() > MAX_ADMISSIONS {
+        return Err(SpecError::TooManyListed {
+            path: "admissions",
+            count: spec.admissions.len(),
+            max: MAX_ADMISSIONS,
+        });
+    }
+    for (name, admission) in &spec.admissions {
+        if !named_as_a_signal(name) {
+            return Err(SpecError::BadField {
+                path: "admissions".to_owned(),
+                value: name.clone(),
+                reason: SIGNAL_NAME_FORM,
+            });
+        }
+        let at = At::new(format!("admissions.{name}"));
+        // A host of frames sizes no pair and no request with an item to
+        // encode: it judges each ahead of its decision, at its whole prompt.
+        let sides = !host.asks_by_frames && named_by_sided_plans_alone(spec, name);
+        let sizing = match (host.sizes_by_estimate, sides) {
+            (false, _) => Sizing::Nowhere,
+            (true, false) => Sizing::Single,
+            (true, true) => Sizing::Sides,
+        };
+        // An admission that a binding names is on. One that none names is
+        // off: it is checked for its shape, and asks nothing of a host.
+        let named = spec.names_admission(name);
+        check_admission(admission, spec, signals, &at, sizing, named)?;
+        if !named {
+            continue;
+        }
+        // The band is the hold's word: an admission with no load limit asks
+        // none.
+        if !admission.load_limits.is_empty() && !host.states_bands {
+            deferred.note(at.0.clone(), ON_WITH_NO_BANDS);
+        }
+        if admission.holds() && !host.holds_requests {
+            deferred.note(at.sub("scheduler").field("mode"), ENFORCE_WITH_NO_HOLD);
+        }
+        let unstated =
+            |limit: &AdmissionRateLimit| !host.states_tenants && limit.by == RateLimitBy::Tenant;
+        if let Some(index) = admission.rate_limits.iter().position(unstated) {
+            let path = format!("{}.rate_limits[{index}].by", at.0);
+            deferred.note(path, BY_TENANT_WITH_NO_TENANT);
+        }
+        // The same rule for a queue's order by tenant: the first queue of
+        // the list that says it.
+        let fair = |queue: &AdmissionQueue| queue.order == Some(QueueOrder::TenantFair);
+        let mut queues = admission.scheduler.iter().flat_map(|held| &held.queues);
+        if let Some(index) = queues.position(fair).filter(|_| !host.states_tenants) {
+            let path = format!("{}.scheduler.queues[{index}].order", at.0);
+            deferred.note(path, TENANT_FAIR_WITH_NO_TENANT);
+        }
+        // A limit in `enforce` refuses the request it has no room for. One
+        // whose budget in this host is under one request, or under one
+        // token, has room for a request on a full counter alone, and keeps
+        // each one behind it out for more than a minute of refill: the
+        // spec stays refused.
+        let under_one = |amount: Option<u32>| {
+            amount.is_some_and(|amount| f64::from(amount) * admission.share < 1.0)
+        };
+        let starved = |limit: &AdmissionRateLimit| {
+            let amounts = limit.amounts();
+            limit.mode == AdmissionMode::Enforce
+                && amounts.iter().any(|(_, amount)| under_one(*amount))
+        };
+        if let Some(index) = admission.rate_limits.iter().position(starved) {
+            let path = format!("{}.rate_limits[{index}].mode", at.0);
+            deferred.note(path, ENFORCED_UNDER_ONE);
+        }
+        if !admission.rate_limits.is_empty() && cfg!(not(feature = "in-process")) {
+            deferred.note(at.field("rate_limits"), LIMIT_ON);
+        }
+        if cfg!(not(feature = "in-process")) {
+            deferred.note(at.0.clone(), ADMISSION_ON);
+        }
+    }
+    Ok(())
+}
+
+/// Whether bindings of the plans `pd-pair` and `epd` alone name the
+/// admission `name`, and one does: its load limits then read a pair's two
+/// sides, an encode request's pair among them, and no side of the plan
+/// `single`.
+fn named_by_sided_plans_alone(spec: &PolicySpec, name: &str) -> bool {
+    let mut plans = spec.bindings.iter().filter_map(|binding| {
+        let names = matches!(
+            &binding.admission,
+            Some(BindingAdmission::Named(named)) if named == name
+        );
+        names.then(|| binding.plan.unwrap_or_default())
+    });
+    let sided = |plan| matches!(plan, PlanName::PdPair | PlanName::Epd);
+    plans.next().is_some_and(sided) && plans.all(sided)
+}
+
+/// One admission's fields. A word that left the layout is refused first
+/// ([`check_old_words`]). A load limit and a scheduler come together: an
+/// admission with a load limit states a scheduler, whose words are held to
+/// their ranges, and one with none is refused a scheduler. An admission
+/// that a binding names (`named`) states a load limit, a rate limit or
+/// both.
+fn check_admission(
+    admission: &Admission,
+    spec: &PolicySpec,
+    signals: &[SignalColumn],
+    at: &At,
+    sizing: Sizing,
+    named: bool,
+) -> Result<(), SpecError> {
+    check_old_words(admission, at, named)?;
+    let load_limits = admission.load_limits.len();
+    if load_limits > MAX_ADMISSION_LOAD_LIMITS {
+        let written = format!("{load_limits} load limits");
+        return Err(at.bad("load_limits", written, "a list of at most 4 load limits"));
+    }
+    if load_limits != 0 {
+        check_hold(admission, spec, signals, at, sizing)?;
+    } else if admission.scheduler.is_some() {
+        // No load limit, no hold: a scheduler would say nothing.
+        return Err(at.bad("scheduler", "written", SCHEDULER_WITH_NO_LOAD_LIMIT));
+    }
+    if !(admission.share > 0.0 && admission.share <= 1.0) {
+        return Err(at.bad("share", admission.share, "a number above 0, at most 1"));
+    }
+    check_limits(&admission.rate_limits, at)?;
+    if named && load_limits == 0 && admission.rate_limits.is_empty() {
+        return Err(SpecError::BadField {
+            path: at.0.clone(),
+            value: "on, with no load limit and no rate limit".to_owned(),
+            reason: "an admission that states a load limit, a rate limit or both",
+        });
+    }
+    Ok(())
+}
+
+/// The words that left the layout, in an admission that still writes one
+/// ([`OLD_WORDS`], then a load limit's `capacity`): the first is refused by
+/// its old path, with the value as the document writes it, in a sentence
+/// that names the word's new place. It is refused wherever it is written,
+/// at its old default too. The check stands ahead of every check of the
+/// new layout: a document in the old layout is told where its word went,
+/// never that a word of the new layout is unset. An admission that wrote
+/// `enabled: false` and that a binding names (`named`) was off, and is on
+/// once the word is out: it is told what keeps it off
+/// ([`OFF_UNDER_A_NAME`]).
+fn check_old_words(admission: &Admission, at: &At, named: bool) -> Result<(), SpecError> {
+    let written = [
+        &admission.enabled,
+        &admission.mode,
+        &admission.priority,
+        &admission.queue_size,
+        &admission.queue_timeout_ms,
+        &admission.retry_after_s,
+        &admission.bands,
+    ];
+    for ((word, reason), written) in OLD_WORDS.into_iter().zip(written) {
+        if let Some(Written(written)) = written {
+            let off = named && word == "enabled" && written == "false";
+            let reason = if off { OFF_UNDER_A_NAME } else { reason };
+            return Err(at.bad(word, written, reason));
+        }
+    }
+    for (index, load_limit) in admission.load_limits.iter().enumerate() {
+        if let Some(Written(written)) = &load_limit.capacity {
+            let at = At::new(format!("{}.load_limits[{index}]", at.0));
+            return Err(at.bad("capacity", written, CAPACITY_LEFT));
+        }
+    }
+    Ok(())
+}
+
+/// A count of the entries of a list, for a refusal's words.
+fn entries(count: usize) -> String {
+    if count == 1 {
+        "1 entry".to_owned()
+    } else {
+        format!("{count} entries")
+    }
+}
+
+/// A range as a document writes it, for a refusal's words.
+fn written<T: fmt::Display>(range: &Bounds<T>) -> String {
+    match (&range.min, &range.max) {
+        (Some(min), Some(max)) => format!("{{ min: {min}, max: {max} }}"),
+        (Some(min), None) => format!("{{ min: {min} }}"),
+        (None, Some(max)) => format!("{{ max: {max} }}"),
+        (None, None) => "{}".to_owned(),
+    }
+}
+
+/// An admission's limits under `at`: four at the most, each with an amount,
+/// each amount a whole number from 1, and its seconds of burst from 1 to
+/// 60.
+fn check_limits(limits: &[AdmissionRateLimit], at: &At) -> Result<(), SpecError> {
+    if limits.len() > MAX_ADMISSION_LIMITS {
+        let written = format!("{} rate limits", limits.len());
+        return Err(at.bad("rate_limits", written, "a list of at most 4 rate limits"));
+    }
+    for (index, limit) in limits.iter().enumerate() {
+        let at = At::new(format!("{}.rate_limits[{index}]", at.0));
+        let amounts = limit.amounts();
+        if amounts.iter().all(|(_, amount)| amount.is_none()) {
+            return Err(SpecError::BadField {
+                path: at.0,
+                value: "no amount".to_owned(),
+                reason: NO_AMOUNT,
+            });
+        }
+        for (name, amount) in amounts {
+            if amount == Some(0) {
+                return Err(at.bad(name, 0, LIMIT_AMOUNT));
+            }
+        }
+        let seconds = limit.burst_s;
+        if !(1..=AdmissionRateLimit::MOST_BURST_SECONDS).contains(&seconds) {
+            return Err(at.bad(AdmissionRateLimit::BURST_SECONDS, seconds, LIMIT_BURST));
+        }
+    }
+    Ok(())
+}
+
+/// The words of the hold in an admission with a load limit: its load
+/// limits, of which one counts the engine's own sends, then its scheduler:
+/// the retry range, the cap and the queues.
+fn check_hold(
+    admission: &Admission,
+    spec: &PolicySpec,
+    signals: &[SignalColumn],
+    at: &At,
+    sizing: Sizing,
+) -> Result<(), SpecError> {
+    let mut counts_sends = false;
+    for (index, load_limit) in admission.load_limits.iter().enumerate() {
+        let at = At::new(format!("{}.load_limits[{index}]", at.0));
+        counts_sends |= check_load_limit(load_limit, spec, signals, &at, sizing)?;
+    }
+    // A report states a send late. A load limit that counts the engine's own
+    // sends holds the room a send takes until a report states it.
+    if !counts_sends {
+        return Err(at.bad(
+            "load_limits",
+            "no `sent.` term",
+            "a list with a load limit that names a `sent.` term: a load limit counts the engine's own sends",
+        ));
+    }
+    // A load limit and a scheduler come together.
+    let Some(scheduler) = &admission.scheduler else {
+        return Err(at.bad("scheduler", UNSET, NO_SCHEDULER));
+    };
+    let at = at.sub("scheduler");
+    // The retry range has no default: it is an operator's promise, and one
+    // left out is refused by its path.
+    let range_at = at.sub("retry_after_s");
+    match &scheduler.retry_after_s {
+        Some(range) => check_retry_range(range, &range_at)?,
+        None => {
+            return Err(SpecError::BadField {
+                path: range_at.0,
+                value: UNSET.to_owned(),
+                reason: BOTH_ENDS,
+            });
+        }
+    }
+    if scheduler.size == Some(0) {
+        return Err(at.bad("size", 0, "a whole number from 1 to 65535"));
+    }
+    check_queues(scheduler, &at)
+}
+
+/// The bands of a queue, both inclusive: every band where it states no
+/// `priority`.
+pub(super) fn bands_of(queue: &AdmissionQueue) -> (i32, i32) {
+    let range = queue.priority.as_ref();
+    let least = range.and_then(|range| range.min).unwrap_or(i32::MIN);
+    (least, range.and_then(|range| range.max).unwrap_or(i32::MAX))
+}
+
+/// The queues of a scheduler, under `at`: from one to four, each a range
+/// of bands, with no band in two of them and none between two of them,
+/// each of a queue's words in its range, and an order that the queue may
+/// state ([`refused_order`]). A queue states its size and its longest
+/// wait: neither has a default. A written cap bounds each queue's size,
+/// and where none is written the sizes sum to one that a host keeps. The
+/// queues' reserves sum under 1, and a queue reserves only where another
+/// queue's band lies under it. It takes the right to put a request out
+/// there alone too ([`CAN_PREEMPT`]).
+fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError> {
+    let listed = scheduler.queues.len();
+    if listed == 0 || listed > MAX_ADMISSION_QUEUES {
+        return Err(at.bad("queues", entries(listed), QUEUES_LISTED));
+    }
+    // The lowest band that a queue holds: no held band lies under it.
+    let lowest = scheduler.queues.iter().map(|queue| bands_of(queue).0);
+    let lowest = lowest.min().unwrap_or(i32::MIN);
+    for (index, queue) in scheduler.queues.iter().enumerate() {
+        let at = At::new(format!("{}.queues[{index}]", at.0));
+        if let Some(range) = &queue.priority {
+            check_bounds(range, &at.sub("priority"))?;
+        }
+        let (least, most) = bands_of(queue);
+        let mut earlier = scheduler.queues.iter().take(index).map(bands_of);
+        if earlier.any(|(min, max)| least <= max && min <= most) {
+            let reason = "a range that shares no band with an earlier queue";
+            let range = queue.priority.as_ref();
+            let range = range.map_or_else(|| "every band".to_owned(), written);
+            return Err(at.bad("priority", range, reason));
+        }
+        // A queue's size and its longest wait have no default: each is an
+        // operator's promise, and one left out is refused by its path.
+        match (queue.size, scheduler.size) {
+            (None, _) => return Err(at.bad("size", UNSET, "a whole number from 1 to 65535")),
+            (Some(0), None) => return Err(at.bad("size", 0, "a whole number from 1 to 65535")),
+            (Some(size), Some(cap)) if size == 0 || size > cap => {
+                let reason = "a whole number from 1 to the scheduler's `size`";
+                return Err(at.bad("size", size, reason));
+            }
+            (Some(_), _) => {}
+        }
+        let reason = "a whole number from 1 to 3599999";
+        let wait = match queue.timeout_ms {
+            Some(ms) if (1..=MAX_ADMISSION_WAIT_MS).contains(&ms) => ms,
+            Some(ms) => return Err(at.bad("timeout_ms", ms, reason)),
+            None => return Err(at.bad("timeout_ms", UNSET, reason)),
+        };
+        if !(0.0..1.0).contains(&queue.reserved_share) {
+            let reason = "a number from 0 to under 1";
+            return Err(at.bad("reserved_share", queue.reserved_share, reason));
+        }
+        // A reserve keeps room from the held bands under its queue: where
+        // none lies under it, no request would read it.
+        if queue.reserved_share > 0.0 && least == lowest {
+            let reason = "above 0 only where a held band lies under the queue";
+            return Err(at.bad("reserved_share", queue.reserved_share, reason));
+        }
+        // The right puts a request of the held bands under its queue out:
+        // where none lies under it, there is nobody to put out.
+        if queue.can_preempt && least == lowest {
+            let reason = "`true` only where a held band lies under the queue";
+            return Err(at.bad(CAN_PREEMPT, queue.can_preempt, reason));
+        }
+        // A ticket ends at its longest wait: a threshold at or over the
+        // queue's wait is an age that no ticket reaches.
+        let never = |ms: &u32| *ms == 0 || *ms >= wait;
+        if let Some(ms) = queue.starvation_threshold_ms.filter(never) {
+            let reason = "a whole number from 1 to under the queue's `timeout_ms`";
+            return Err(at.bad("starvation_threshold_ms", ms, reason));
+        }
+        let ages = queue.starvation_threshold_ms.is_some();
+        let refused = queue.order.and_then(|order| refused_order(order, ages));
+        if let Some((written, reason)) = refused {
+            return Err(at.bad("order", written, reason));
+        }
+    }
+    // From the lowest queue to the highest the ranges make one range: the
+    // engine holds one range of bands, and a band between two queues would
+    // read no queue's words.
+    let mut ranges: Vec<_> = scheduler.queues.iter().map(bands_of).enumerate().collect();
+    ranges.sort_unstable_by_key(|&(_, (least, _))| least);
+    for pair in ranges.windows(2) {
+        let [(under, (_, most)), (over, (least, _))] = *pair else {
+            continue;
+        };
+        if most.checked_add(1).is_some_and(|next| next < least) {
+            let gap = format!("a gap between queues[{under}] and queues[{over}]");
+            return Err(at.bad("queues", gap, NO_GAP));
+        }
+    }
+    // Where no cap is written, the cap is the sum of the queues' sizes:
+    // a host keeps it in the cap's own kind of number.
+    if scheduler.size.is_none() && scheduler.cap() > u32::from(u16::MAX) {
+        return Err(at.bad("size", UNSET, SIZES_OVER_A_CAP));
+    }
+    // The lowest band keeps a part of every load limit: the reserves
+    // together stay under the whole of it. They are summed as the hold sums
+    // them, the highest queue first, so the part it keeps is above zero.
+    let shares = scheduler.queues.iter();
+    let mut shares: Vec<_> = shares
+        .map(|queue| (bands_of(queue).0, queue.reserved_share))
+        .collect();
+    shares.sort_unstable_by_key(|&(least, _)| core::cmp::Reverse(least));
+    let reserved: f64 = shares.iter().map(|&(_, share)| share).sum();
+    if reserved >= 1.0 {
+        let reason = "queues whose `reserved_share` sum under 1";
+        return Err(at.bad("queues", reserved, reason));
+    }
+    Ok(())
+}
+
+/// Why a queue may not state `order`, with the word as it is written:
+/// `None` for an order the queue may state. Every order but `fifo` lets a
+/// ticket pass an earlier one of its band, and only a starved ticket ends
+/// that, so such an order needs the queue's threshold (`ages`). Every
+/// order that the word lists is built.
+const fn refused_order(order: QueueOrder, ages: bool) -> Option<(&'static str, &'static str)> {
+    match order {
+        QueueOrder::Fifo => None,
+        QueueOrder::FirstFit | QueueOrder::BestFit | QueueOrder::SmallestFirst if ages => None,
+        QueueOrder::FirstFit => Some((
+            "first-fit",
+            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
+        )),
+        QueueOrder::BestFit => Some((
+            "best-fit",
+            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
+        )),
+        QueueOrder::SmallestFirst => Some((
+            "smallest-first",
+            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
+        )),
+        QueueOrder::TenantFair if ages => None,
+        QueueOrder::TenantFair => Some((
+            "tenant-fair",
+            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
+        )),
+    }
+}
+
+/// The range a refusal's retry hint is drawn from: both ends written, each
+/// a second or more, the least at or under the most.
+fn check_retry_range(range: &Bounds<u16>, at: &At) -> Result<(), SpecError> {
+    let (Some(min), Some(max)) = (range.min, range.max) else {
+        return Err(SpecError::BadField {
+            path: at.0.clone(),
+            value: written(range),
+            reason: BOTH_ENDS,
+        });
+    };
+    for (name, seconds) in [("min", min), ("max", max)] {
+        if seconds == 0 {
+            return Err(at.bad(name, 0, "a whole number of seconds from 1 to 65535"));
+        }
+    }
+    check_bounds(range, at)
+}
+
+/// One load limit under `at`: its side, its sum, its capacity and its
+/// two shares. The answer is whether the load limit counts the engine's own
+/// sends: whether its sum names a `sent.` term.
+///
+/// A load limit reads the workers of a pool and nothing of one request, so
+/// a name of a request's own value or of a candidate's is refused. A report
+/// that grew stale closes the load limit's gate, so a load limit that reads
+/// a load report needs the view's age limit, and one that reads a signal
+/// needs that signal's.
+fn check_load_limit(
+    load_limit: &AdmissionLoadLimit,
+    spec: &PolicySpec,
+    signals: &[SignalColumn],
+    at: &At,
+    sizing: Sizing,
+) -> Result<bool, SpecError> {
+    if let Some(side) = &load_limit.pool {
+        if !SIDES.contains(&side.as_str()) {
+            let reason = "a side: single, prefill, decode or encode";
+            return Err(at.bad("pool", side, reason));
+        }
+    }
+    if load_limit.used.is_empty() {
+        return Err(at.bad("used", "{}", "at least one field with its coefficient"));
+    }
+    let own = sizing.takes(load_limit.pool.as_deref().unwrap_or(SIDES[0]));
+    let mut counts_sends = false;
+    for (name, &coefficient) in &load_limit.used {
+        if name.starts_with("request.") || name.starts_with("candidate.") {
+            let reason =
+                "a value of the pool's workers: a load limit reads none of a request or of a candidate";
+            return Err(at.bad("used", name, reason));
+        }
+        // The load limit's own term is a `sent.` term that no stage's rule
+        // takes, so the names' one resolver does not know it. A load limit of
+        // the `single` side takes it where the host's engine sizes a request
+        // by its estimate, and so does one of a pair's side where bindings of
+        // the plans `pd-pair` and `epd` alone name its admission and the
+        // host's requests are not made of frames ([`Sizing`]). Any other load
+        // limit is refused the name at the path and by the fault of a name
+        // the resolver does not know, with a reason that says which load
+        // limit takes it.
+        let term = if name != AdmissionLoadLimit::UNCACHED_TOKENS {
+            Some(named_term(signals, at, "used", name)?)
+        } else if own {
+            None
+        } else {
+            return Err(at.bad("used", name, UNCACHED_ELSEWHERE));
+        };
+        let sends = match &term {
+            None => true,
+            Some(Named::Field(field)) => field.reads_sent(),
+            Some(Named::Signal(_)) => false,
+        };
+        let limit = COST_PARAMETER_LIMIT;
+        if coefficient == 0.0 || !(-limit..=limit).contains(&coefficient) {
+            let reason = "a finite number other than zero, of magnitude at most 1e15";
+            return Err(at.sub("used").bad(name, coefficient, reason));
+        }
+        if sends && coefficient < 0.0 {
+            let reason = "a number above zero: a `sent.` term counts sends";
+            return Err(at.sub("used").bad(name, coefficient, reason));
+        }
+        match term {
+            Some(Named::Field(field)) if field.reads_load() => needs_view_age(spec)?,
+            Some(Named::Field(_)) | None => {}
+            Some(Named::Signal(_)) => needs_signal_age(spec, name)?,
+        }
+        counts_sends |= sends;
+    }
+    // One worker's capacity has no default: a load limit that leaves it
+    // out is refused by its path.
+    let Some(capacity) = &load_limit.capacity_per_worker else {
+        return Err(at.bad("capacity_per_worker", UNSET, NO_CAPACITY));
+    };
+    capacity_of(capacity, signals, at, "capacity_per_worker")?;
+    if let Capacity::Field(name) = capacity {
+        needs_signal_age(spec, name)?;
+    }
+    if !(0.0..1.0).contains(&load_limit.headroom) {
+        return Err(at.bad(
+            "headroom",
+            load_limit.headroom,
+            "a number from 0 to under 1",
+        ));
+    }
+    if !(load_limit.reopen > 0.0 && load_limit.reopen <= 1.0) {
+        return Err(at.bad("reopen", load_limit.reopen, "a number above 0, at most 1"));
+    }
+    Ok(counts_sends)
+}
+
+/// A load limit that reads a load report needs the view's age limit of reports.
+fn needs_view_age(spec: &PolicySpec) -> Result<(), SpecError> {
+    if spec.view.max_report_age_ms.is_some() {
+        return Ok(());
+    }
+    Err(SpecError::BadField {
+        path: "view.max_report_age_ms".to_owned(),
+        value: UNSET.to_owned(),
+        reason:
+            "an age limit: an admission's load limit reads a load report, and a stale one closes its gate",
+    })
+}
+
+/// A load limit that reads the signal `written` names (`signal.<name>`) needs
+/// that signal's age limit. A name that is no declared signal's was
+/// refused where the load limit names it.
+fn needs_signal_age(spec: &PolicySpec, written: &str) -> Result<(), SpecError> {
+    let Some(name) = signal_named(written) else {
+        return Ok(());
+    };
+    match spec.signals.get(name) {
+        Some(signal) if signal.max_age_ms.is_none() => Err(SpecError::BadField {
+            path: format!("signals.{name}.max_age_ms"),
+            value: UNSET.to_owned(),
+            reason: "an age limit: an admission's load limit reads the signal, and a stale value closes its gate",
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// A binding's `admission` under `at`, the binding's own path. The block v1
+/// reserved stays off. A name is an admission the document lists, and each
+/// load limit of that admission reads a side of the binding's plan: a load
+/// limit that names no pool reads the one side of `single`.
+pub(super) fn check_binding_admission(
+    binding: &BindingSpec,
+    admissions: &BTreeMap<String, Admission>,
+    at: &At,
+) -> Result<(), SpecError> {
+    let name = match &binding.admission {
+        Some(BindingAdmission::Named(name)) => name,
+        Some(BindingAdmission::Reserved(block)) if block.enabled => {
+            return Err(SpecError::Reserved {
+                path: at.sub("admission").field("enabled"),
+                reason: RESERVED_ADMISSION_ON,
+            });
+        }
+        Some(BindingAdmission::Reserved(_)) | None => return Ok(()),
+    };
+    let Some(admission) = admissions.get(name) else {
+        let reason = "an admission the document lists under `admissions`";
+        return Err(at.bad("admission", format!("{name:?}"), reason));
+    };
+    let plan = binding.plan.unwrap_or_default();
+    let reason = "an admission whose every load limit reads a side of the binding's plan";
+    for (index, load_limit) in admission.load_limits.iter().enumerate() {
+        let side = match (&load_limit.pool, plan) {
+            (Some(side), _) => side.as_str(),
+            (None, PlanName::Single) => "single",
+            (None, _) => {
+                let written = format!("{name:?}, whose load_limits[{index}] names no pool");
+                return Err(at.bad("admission", written, reason));
+            }
+        };
+        if !plan.sides().contains(&side) {
+            let written = format!("{name:?}, whose load_limits[{index}] reads the {side} pool");
+            return Err(at.bad("admission", written, reason));
+        }
+    }
+    Ok(())
+}
+
+/// The profile a binding names for `side`: its one profile, or the side's
+/// own under `profiles`.
+pub(super) fn profile_of<'a>(binding: &'a BindingSpec, side: &str) -> Option<&'a str> {
+    let one = binding.profile.as_deref().filter(|_| side == "single");
+    one.or_else(|| binding.profiles.get(side).map(String::as_str))
+}
+
+/// Whether the profiles `earlier` and `later` name for one side keep one
+/// tally of sends, on each side both name: the same `sent_ttl_ms` and the
+/// same `sent_report_delay_ms`.
+pub(super) fn keep_one_tally(
+    earlier: &BindingSpec,
+    later: &BindingSpec,
+    profiles: &BTreeMap<String, ProfileSpec>,
+) -> bool {
+    let tally = |binding: &BindingSpec, side: &str| {
+        let profile = profiles.get(profile_of(binding, side)?)?;
+        Some((profile.sent_ttl_ms, profile.sent_report_delay_ms))
+    };
+    SIDES.iter().all(|side| {
+        let (first, second) = (tally(earlier, side), tally(later, side));
+        first.is_none() || second.is_none() || first == second
+    })
+}
+
+/// Holds the bindings that take requests of one model to state an
+/// admission's three words alike ([`OfOneModel`]). Those of one plan name
+/// one admission among them: each names it, or names none. The bindings of
+/// one admission state the same `match.labels`, and their profiles of one
+/// side keep one tally of sends. An admission with no load limit keeps no
+/// order: a binding that names one counts as naming none here.
+///
+/// A word that differs is refused at the later binding's `admission`, with
+/// the place of the earlier one. `specs` and `bindings` are the document's
+/// bindings and the built ones, place for place, `asked` what each asks of
+/// a request, `held` the mask of labels each holds its workers to, and
+/// `profiles` the document's.
+///
+/// The labels are read by that mask, as the engine keeps them: two
+/// bindings that list the same labels in another order state the same.
+///
+/// Two bindings that name an admission are read against each other, and
+/// whether they take requests of one model is asked of the two that state
+/// a word apart alone.
+pub(super) fn check_admissions_alike(
+    specs: &[BindingSpec],
+    bindings: &[Binding],
+    asked: &[RequestMatch],
+    held: &[u64],
+    profiles: &BTreeMap<String, ProfileSpec>,
+    admissions: &BTreeMap<String, Admission>,
+) -> Result<(), SpecError> {
+    // The bindings that name an admission with a load limit, each by its place
+    // and the name.
+    let keeps_order = |name: &String| {
+        admissions
+            .get(name)
+            .is_some_and(|admission| !admission.load_limits.is_empty())
+    };
+    let mut named = Vec::new();
+    for (at, binding) in specs.iter().enumerate() {
+        match &binding.admission {
+            Some(BindingAdmission::Named(name)) if keeps_order(name) => {
+                named.push((at, name.as_str()));
+            }
+            _ => {}
+        }
+    }
+    if named.len() < 2 {
+        return Ok(());
+    }
+    let of_one_model = OfOneModel::of(bindings, asked);
+    for (place, &(first, name)) in named.iter().enumerate() {
+        for &(second, other) in &named[place + 1..] {
+            let (earlier, later) = (&specs[first], &specs[second]);
+            let one_plan = earlier.plan.unwrap_or_default() == later.plan.unwrap_or_default();
+            let what = if name != other {
+                one_plan.then_some(SECOND_ADMISSION)
+            } else if held[first] != held[second] {
+                Some(OTHER_LABELS)
+            } else if keep_one_tally(earlier, later, profiles) {
+                None
+            } else {
+                Some(OTHER_TALLY)
+            };
+            let Some(what) = what else {
+                continue;
+            };
+            if of_one_model.share(first, second) {
+                return Err(SpecError::NotAlikeInBuild {
+                    path: format!("bindings[{second}].admission"),
+                    what,
+                    other: first,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/unit/document/spec/validate/admission/tests.rs"]
+mod tests;

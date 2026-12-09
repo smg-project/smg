@@ -109,3 +109,23 @@ fn a_float_absent_or_unknown_format_keeps_the_float_array() {
         );
     }
 }
+
+/// The text of `base64_of` is the encoding of all the bytes of the vector at
+/// every length: the lengths that are no multiple of three (their encoding
+/// pads), those inside one part of 48 values and those across parts.
+#[test]
+fn base64_of_is_the_encoding_of_all_the_bytes_at_every_length() {
+    let values: Vec<f32> = (0..200u16).map(|i| f32::from(i) * 0.37 - 11.0).collect();
+    for len in 0..=values.len() {
+        let vector = &values[..len];
+        let bytes: Vec<u8> = vector
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        assert_eq!(
+            base64_of(vector),
+            BASE64_STANDARD.encode(&bytes),
+            "length {len}"
+        );
+    }
+}
