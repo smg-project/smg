@@ -155,7 +155,7 @@ The `least-cost` weight is at most 1e15.
 |---|---|---|---|---|
 | `load_limits` | list of load limits | At most 4; only with a `scheduler` | `[]` | What the workers can hold: the limits that the scheduler holds requests for. |
 | `scheduler` | map | See below; only with a load limit | Unset; required with a load limit | The queues that hold requests while a load limit is full. |
-| `share` | number or `auto` | Above 0, at most 1; `auto` is one part of as many as the host counts | `1` | The part of a load limit's room and a rate limit's budget one host may use. |
+| `share` | number or `auto` | Above 0, at most 1; `auto` is one part of as many as the host counts, and the whole in a host that states no count | `auto` | The part of a load limit's room and a rate limit's budget one host may use. |
 | `rate_limits` | list of rate limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 
 An admission that a binding names is on.

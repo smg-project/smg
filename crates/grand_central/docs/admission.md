@@ -16,7 +16,7 @@ None of it is built, so this page still states the step as main has it.
 | [A scheduler by band](#a-scheduler-by-band) | A scheduler has up to eight queues, each of one priority value. A queue's `limit_percent` replaces `reserved_share`, and `starvation_threshold_ms` keeps one job. |
 | The same section, on preemption | A queue's `preemptible` says how far an eviction reaches. An evicted request whose client received nothing is put back in its queue, where main answers 503. |
 | [The order inside a band](#the-order-inside-a-band) | The five orders stand. Inside a queue the priority number plays no part, and no order needs `starvation_threshold_ms`. |
-| [Under a controller](#under-a-controller) | `share`, for gateways that each hold alone, is `auto` by default: a gateway takes one part in as many as there are gateways. |
+| [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here a gateway states no count of gateways, and takes the whole. |
 | [The SMG gateway](#the-smg-gateway) | The prefill admission does not stay the gateway's. Under a spec the gateway's own prefill admission and decode admission do not apply. |
 | The same section, on its answers | A full queue and a wait that ran out answer 503 by default, and a block `refusal` may state another status. |
 | [The road for the gateway's flags](#the-road-for-the-gateways-flags) | Rows 42 and 43 are replaced: a load limit bounds one worker, the scheduler's queue is the one wait, and a gateway refuses the five flags beside a spec. |
@@ -1464,11 +1464,11 @@ A fleet of several gateways that each run the spec pays four things:
 - Under `share`, a gateway with nothing held leaves its part unused.
   And the scheduler's cap bounds each gateway, not the fleet.
 
-**A share of `auto`** is one part of as many as there are hosts that decide alone under the spec.
+**A share of `auto`**, the default, is one part of as many as there are hosts that decide alone under the spec.
 A number keeps its meaning.
 
 - **The count is the host's to state**, through `InProcess::set_hosts`: ahead of its first request, and again as it moves.
-  Its catalog says `stating_hosts`, and under a catalog that does not the validator refuses `auto`.
+  Its catalog says `stating_hosts`.
 
 - **The engine follows at its next upkeep.**
   It states the amounts of the document that it runs anew, in place: nothing is applied twice, and the generation stands.
@@ -1483,10 +1483,14 @@ A number keeps its meaning.
 - **A count that is late errs by one part.**
   Until every host has heard of a new one the parts sum to the whole and one new part, and behind one that left to one part less.
 
+- **A host that states no count is one host alone.**
+  Its catalog does not say `stating_hosts`: `auto` reads the whole there, and the host says so in one line at a document's start.
+  Several such hosts each take the whole, so their operator writes a number.
+
 - **A controller takes `auto` as it takes a number**: it judges at the whole, as ever.
 
 - **Built: the engine's side.**
-  An SMG gateway states no count in this build, so its validator refuses `auto`.
+  An SMG gateway states no count in this build, so it is one host alone.
 
 ## The SMG gateway
 
@@ -1609,7 +1613,7 @@ A flag passes three steps, each in a release of its own:
 - At the whole `share` no request books its part: a part reaches a load limit at the request's send.
   Requests that arrive together are each judged against the same room, so `would-hold` reads low under a burst.
 
-- At a `share` under 1 a request that passes keeps its part booked until its send, as under `enforce`.
+- At a `share` under 1, and under `auto` in a host that states its count, a request that passes keeps its part booked until its send, as under `enforce`.
   The count then reads what `enforce` would hold, under a burst and at that share.
 
 - A pair that `PairLists::decide` decides is counted at a `share` under 1, and keeps no booking.
@@ -1791,7 +1795,7 @@ Log lines come at an edge, and none at a request:
   Where the spec keeps a booking, its send reads one word more of its pick.
 
 - **Under a spec that keeps a booking**, a word that a host tells of a lease takes the road of every other spec, and a booking ends on it.
-  Such a spec turns on an admission under `enforce`, or one under `count-only` at a `share` under 1.
+  Such a spec turns on an admission under `enforce`, or one under `count-only` at a `share` under 1 or where `auto` follows a count.
 
 - **What that word costs a request that booked nothing**, counted.
   The word says whether its request booked a part.
@@ -2211,7 +2215,7 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
 12. An admission's fields: `load_limits` and `share`, and the hold's words `mode`, `priority`, `timeout_ms`, `size` and `retry_after_s`, which decision 57 placed under `scheduler` and its queues.
     Recommended: as [The spec](#the-spec) lists them.
 
-13. Each default: `mode: count-only`, `headroom: 0`, `reopen: 0.9` and `share: 1`.
+13. Each default: `mode: count-only`, `headroom: 0`, `reopen: 0.9` and `share: auto`.
     Recommended: these.
     The longest wait, a queue's size and the retry range have none: they are an operator's promises.
     Since decision 57 a queue's range has none either: a queue that states no `priority` takes every band.

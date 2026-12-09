@@ -130,7 +130,7 @@ An SMG gateway, the standalone service and a host that links the library run one
 
 Under `mode: count-only` the engine judges and counts, and holds no request.
 Under `count-only` at the whole `share` a judged request books no part of a load limit ahead of its send.
-At a `share` under 1 a request that passes keeps its part booked until its send.
+At a `share` under 1, and under `auto` in a host that states its count of hosts, a request that passes keeps its part booked until its send.
 The standalone service judges at the whole `share`, whatever the spec states.
 
 Under `enforce` the engine holds a request, where the host says it holds requests.
@@ -476,16 +476,15 @@ Each refusal that prints "is not in this build" has an item here.
   That admission's `mode: enforce` prints "an admission in `enforce`, under a host that holds no request": it needs `StageRegistry::holding_requests`.
   A rate limit `by: tenant` prints "a rate limit by tenant, under a host that states no tenant": it needs `StageRegistry::stating_tenants`.
   A queue's `order: tenant-fair` prints "an order by tenant, under a host that states no tenant": it needs `StageRegistry::stating_tenants`.
-  An admission's `share: auto` prints "a `share` of `auto`, under a host that states no count of hosts": it needs `StageRegistry::stating_hosts`.
 
 - A plugin at two places of one profile: a profile names a plugin once, as a filter, as a scorer or as its picker.
   The refusal prints "a plugin at two places of one profile" at the second place's path.
 
-- A rate limit in `enforce` whose amount times its admission's `share` is under 1, in an admission that a binding names.
+- A rate limit in `enforce` whose amount times its admission's `share`, written as a number, is under 1, in an admission that a binding names.
   The refusal prints "a rate limit in `enforce` whose amount times `share` is under 1" at `admissions.NAME.rate_limits[N].mode`.
 
-- An admission's `share: auto` in an SMG gateway: the gateway states no count of hosts in this build.
-  The refusal prints "a `share` of `auto`, under a host that states no count of hosts" at `admissions.NAME.share`.
+- A count of hosts on an SMG gateway: the gateway states none in this build.
+  An admission's `share: auto`, written or left out, reads the whole there: the gateway is one host alone, and says so in one line at a document's start.
 
 - An admission with a load limit that its bindings do not state alike.
   Among the bindings of one plan that take one model's requests, one such admission is named at the most, and its bindings there state the same `match.labels`.

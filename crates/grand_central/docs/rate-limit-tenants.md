@@ -312,7 +312,8 @@ The gateway's access log names each request's tenant where `--access-log-fields`
 
 Several gateways can ask one standalone Grand Central service, the *controller*: [Run the service](service.md) covers it.
 With no controller, each gateway counts alone.
-`share` is the part of each budget that one gateway may hand out, and its default is 1.
+`share` is the part of each budget that one gateway may hand out: a number, or `auto`, the default.
+In this build a gateway states no count of gateways, so `auto` reads the whole.
 Set the admission's `share` to one over the number of gateways, or together they hand out that many budgets.
 
 A request can ask more than one gateway's part of a budget.
@@ -366,7 +367,7 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 | `admissions.NAME.rate_limits` | A fifth limit. |
 | `admissions.NAME.rate_limits[N]` | A limit that sets no amount. |
 | `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that a binding names, where the program that runs Grand Central tells it no tenant. An SMG gateway always tells one. |
-| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount times `share` is under 1. |
+| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount times a `share` written as a number is under 1. |
 | `admissions.NAME` | An admission that a binding names, with no load limit and no rate limit. |
 | `admissions.NAME.scheduler` | A scheduler in an admission with no load limit: it holds requests for one. |
 
@@ -378,5 +379,5 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 | A tenant spends a minute's budget in one burst. | That is allowed where the limit writes no `burst_s`. Write one to bound it; a load limit of the same admission still protects the pool. |
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key; a limit `by: admission` bounds them together. |
 | A client leaves its stream before the end. | The end states no count, so the answer's tokens are not charged. The request's other amounts still bound its caller. |
-| A controller gives no answer. | Each gateway limits alone, by `share`; at a `share` of 1, each hands out a whole budget. |
+| A controller gives no answer. | Each gateway limits alone, by `share`; at the default, as at a `share` of 1, each hands out a whole budget. |
 | The controller changes leader. | A tenant can spend one bucket more in that minute: the new leader's buckets start full. With no `burst_s` written, that is one budget more. |
