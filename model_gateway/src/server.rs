@@ -2160,7 +2160,8 @@ pub(crate) async fn start_observability_guarded(
 ) -> Result<(Arc<ProbeState>, ObservabilityGuard), Box<dyn std::error::Error>> {
     // Under a controller the state holds the follower of its worker list:
     // readiness waits for the first snapshot. It holds the policy registry
-    // too, for the pairing mode in force.
+    // too, for the pairing mode in force and the wait for a first count of
+    // gateways.
     let probe_state = ProbeState::following(
         app_context.inflight_tracker.clone(),
         app_context.worker_follower.as_ref(),
@@ -2244,9 +2245,11 @@ pub(crate) async fn start_observability_guarded(
 /// discovery, as `ServerConfig::minimal` leaves them. Where the gateway's
 /// table then promised a standing engine a count, the router settings' own
 /// are read (`RouterConfig::router_watch`), as the command line reads
-/// them. The table reads its promise from the same settings, so no start
-/// promises a count that no watch states. With no engine nothing is read
-/// there, and such a start runs no mesh-router discovery.
+/// them, for the count alone: beside a mesh that such a caller runs, the
+/// watch writes no member, as no discovery wrote one before. The table
+/// reads its promise from the same settings, so no start promises a count
+/// that no watch states. With no engine nothing is read there, and such a
+/// start runs no mesh-router discovery.
 async fn start_discovery(
     service_discovery_config: Option<RuntimeDiscoveryConfig>,
     mesh_discovery_config: Option<MeshDiscoveryConfig>,
@@ -2274,9 +2277,11 @@ async fn start_discovery(
 
     // The engine that is promised a count and the watch that the router
     // settings name for it: both, or neither. With no engine nothing is
-    // read of them.
+    // read of them. That watch states the count alone: where the server's
+    // settings name no watch, a mesh that runs beside it hands it no state.
     let told = |engine| Some((engine, app_context.router_config.router_watch()?));
     let (engine, watch) = app_context.policy_registry.engine().and_then(told).unzip();
+    let mesh_cluster_state = mesh_cluster_state.filter(|_| mesh_discovery_config.is_some());
     let mesh_discovery_config = mesh_discovery_config.or(watch);
     if let Some(mesh_discovery_config) = mesh_discovery_config {
         let hosts = engine.map(|engine| -> Box<dyn Fn(NonZeroU32) + Send> {

@@ -335,8 +335,9 @@ pub struct ProbeState {
     /// process exits, and the follower's task ends with its context.
     follower: Option<Weak<ListFollower>>,
     /// The policy registry of the gateway's own server, which the pairing
-    /// mode in force is read off ([`Self::pairing_in_force`]). It is held
-    /// weakly, as the follower is.
+    /// mode in force and the engine's wait for a first count of gateways
+    /// are read off ([`Self::pairing_in_force`], [`Self::awaits_hosts`]).
+    /// It is held weakly, as the follower is.
     policies: Option<Weak<PolicyRegistry>>,
 }
 
@@ -362,7 +363,9 @@ impl ProbeState {
     /// readiness then waits for the follower's first snapshot
     /// ([`Self::readiness_response`]). And over the policy registry the
     /// gateway's routes read, for the pairing mode in force
-    /// ([`Self::pairing_in_force`]). With neither it is [`Self::new`].
+    /// ([`Self::pairing_in_force`]) and for the engine's wait for a first
+    /// count of gateways ([`Self::awaits_hosts`]): a state with no registry
+    /// waits for no count. With neither it is [`Self::new`].
     pub(crate) fn following(
         inflight_tracker: Arc<InFlightRequestTracker>,
         follower: Option<&Arc<ListFollower>>,

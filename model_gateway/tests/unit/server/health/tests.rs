@@ -1706,6 +1706,41 @@ mod under_a_share_of_auto {
         assert!(tasks.0.is_empty(), "no task");
         assert!(logs_contain("Skipping router discovery"));
     }
+
+    /// The watch that the router settings name, where the server's settings
+    /// hold none, is for the count alone. A caller may run a mesh beside
+    /// it, with peers of its own and no discovery: the watch takes no state
+    /// of that mesh, so it writes no member of it, and the start says the
+    /// count's lines and no line of the mesh's discovery. The case runs
+    /// where no client's settings can be inferred, as on a hosted runner:
+    /// there the start says, by the count's line, that the watch failed.
+    /// Where a host holds such settings the start would watch that cluster,
+    /// so the case ends ahead of it.
+    #[traced_test]
+    #[tokio::test]
+    async fn the_router_settings_watch_takes_no_state_of_a_callers_mesh() {
+        if kube::Config::infer().await.is_ok() {
+            return;
+        }
+        let mut config = counting();
+        config.health_check.disable_health_check = true;
+        let spec = sharing(&config, 1, None);
+        let context = AppContext::from_config(config, 30, None, None).await;
+        let context = Arc::new(context.expect("a context"));
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+        context.policy_registry.set_engine(engine);
+        let mesh: smg_mesh::ClusterState = Arc::default();
+        let live = Some(Arc::clone(&mesh));
+        let tasks = start_discovery(None, None, &context, live, Some(39527)).await;
+        assert!(tasks.0.is_empty(), "no client's settings: no watch runs");
+        assert!(logs_contain(
+            "Failed to start router discovery for the count of gateways"
+        ));
+        for line in ["Mesh router discovery", "mesh router discovery"] {
+            assert!(!logs_contain(line), "no line of the mesh's discovery");
+        }
+        assert!(mesh.read().is_empty(), "no member written");
+    }
 }
 
 /// A gateway under a controller (`--grand-central-address`): readiness waits
