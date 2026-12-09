@@ -3,13 +3,15 @@
 //! read and a subscriber follows the events, at 1,024 workers over 16
 //! models and a seventeenth that comes and goes. Every round holds the
 //! writers still and checks the promises; a promise counts a round only
-//! where what it claims occurred in that round.
+//! where what it claims occurred in that round. A run fails where a check
+//! breaks, or where what a check claims occurred in none of its rounds.
 //!
 //! The seed fixes each thread's choices, not the interleaving. `CHURN_SEED`
-//! (hex) repeats the first run's choices; `CHURN_RUNS` (2) and `CHURN_SECS`
-//! (5 a run) set the runs. The last line, `RESULT metric=...`, gives the
-//! promises held in every round of every run, and their spread over the
-//! runs.
+//! (hex after `0x`, as a run prints it) repeats the first run's choices;
+//! `CHURN_RUNS` (2) and `CHURN_SECS` (5 a run) set the runs. A value set
+//! that does not read fails the test. The last line, `RESULT metric=...`,
+//! gives the promises held in every round of every run, and their spread
+//! over the runs.
 
 #![cfg(feature = "test-util")]
 #![expect(
@@ -29,9 +31,11 @@ use std::{
 
 use parking_lot::{Mutex, RwLock};
 use smg_worker::{
+    health::{circuit_breaker::CircuitBreakerConfig, resilience::resolve_resilience},
     identity::basic::{ConnectionMode, Worker},
     model_card::ModelCard,
     registry::{event::WorkerEvent, Generation, WorkerId},
+    settings::RetryConfig,
     test_support::{no_health_check, BasicWorkerBuilder, WorkerRegistry},
     worker::{WorkerSpec, WorkerStatus, WorkerType},
 };
@@ -49,6 +53,15 @@ const RARE_ONE_IN: usize = 128;
 const URLS: usize = 1_280;
 /// URLs three writes in four go to, so that writers meet on one URL.
 const HOT_URLS: usize = 64;
+/// Two URLs past the others, that no other write takes. Writer 0 moves one
+/// worker of `PAIR_MODEL` between them, one write in `PAIR_ONE_IN` of its
+/// own: its removal from one returns before its registration at the other
+/// starts, so no membership holds workers at both (promise 1).
+const PAIR: [usize; 2] = [URLS, URLS + 1];
+const PAIR_MODEL: usize = 0;
+const PAIR_ONE_IN: u64 = 2;
+/// The retry count every worker carries (promise 4).
+const RETRIES: u32 = 3;
 /// The port of the first URL. The URLs are names only: nothing listens.
 const PORT_BASE: usize = 30_000;
 const WRITERS: usize = 6;
@@ -69,19 +82,21 @@ const NOTES_A_CHECK: u64 = 4;
 const CHECKS: [&str; 7] = [
     "U  a worker an upsert hands in enters (a Registered or Replaced event carries it)",
     "P1 a generation is a membership that existed: it holds every worker that stood through \
-     the read, none gone before the round, no URL twice, none of another model",
+     the read, none gone before the round, no URL twice, none of another model, not both \
+     workers of the pair",
     "P2 one live worker a URL, found by that URL",
     "P3 a worker returned by its removal is not routable",
     "P4 a removed worker is in no model's entry, a live one in its model's; a model left \
-     without workers has no retry settings, one with workers has theirs",
-    "P5 a worker's events start with Registered, nothing follows Removed, they tell the membership",
+     without workers has no retry settings, one with workers the retry count they carry",
+    "P5 a worker's events start with Registered, nothing follows Removed, a Replaced or Removed \
+     starts from the life the last event left, they tell the membership",
     "P6 every call returns within its bound, nothing panics, every thread parks and stops",
 ];
 
 /// What each check claims occurred in a round it counts.
 const CLAIMS: [&str; 7] = [
     "an upsert ran and every event was read",
-    "a read overlapped a write of its model",
+    "a read overlapped a write that changed its model",
     "two writes met on a URL",
     "a removal returned a worker",
     "a write ran",
@@ -113,9 +128,10 @@ struct Events {
     installed: HashSet<u64>,
     /// Models a `Registered` or `Replaced` event laid a worker in this round.
     models_entered: HashSet<usize>,
-    /// Ids registered and not removed.
-    live: HashSet<WorkerId>,
-    /// Ids removed this round.
+    /// Ids registered and not removed, each with the life its last event
+    /// left it at.
+    live: HashMap<WorkerId, Option<u64>>,
+    /// Ids removed in the run: no event registers one again.
     removed: HashSet<WorkerId>,
     /// Whether the subscriber fell behind this round.
     lagged_round: bool,
@@ -155,8 +171,11 @@ struct Shared {
     touched: Vec<AtomicUsize>,
     view: RwLock<Arc<View>>,
     next_life: AtomicU64,
-    /// Writes in flight a model, and writers on a URL.
-    writing: Vec<AtomicUsize>,
+    /// Writes that changed each model's entry, counted as each returns: a
+    /// registration, upsert or replacement that laid a worker of the model,
+    /// or a removal that returned one.
+    changed: Vec<AtomicU64>,
+    /// Writers on a URL.
     on_url: Vec<AtomicUsize>,
     meetings: AtomicU64,
     overlapped_reads: AtomicU64,
@@ -195,15 +214,24 @@ impl Shared {
 
     fn worker(&self, url: usize, model: usize) -> Arc<dyn Worker> {
         let life = self.next_life.fetch_add(1, Ordering::Relaxed);
-        // Every worker carries a retry override, so a model with workers has
-        // retry settings, and one left without workers must lose them.
+        // Every worker carries a retry override, resolved as a registration
+        // resolves it, so a model with workers has their retry count, and
+        // one left without workers must lose its settings.
         let mut spec = WorkerSpec::new(self.urls[url].as_str());
-        spec.resilience.max_retries = Some(3);
+        spec.resilience.max_retries = Some(RETRIES);
+        let (resilience, _breaker) = resolve_resilience(
+            &RetryConfig::default(),
+            &CircuitBreakerConfig::default(),
+            true,
+            true,
+            &spec.resilience,
+        );
         let worker = BasicWorkerBuilder::from_spec(spec)
             .worker_type(WorkerType::Regular)
             .connection_mode(ConnectionMode::Http)
             .model(ModelCard::new(self.models[model].as_str()))
             .health_config(no_health_check())
+            .resilience(resilience)
             .label(LIFE, life.to_string())
             .build();
         worker.set_status(WorkerStatus::Ready);
@@ -237,13 +265,15 @@ fn url_of(worker: &Arc<dyn Worker>) -> Option<usize> {
     port.checked_sub(PORT_BASE)
 }
 
-fn removed(shared: &Shared, gone: Option<Arc<dyn Worker>>) {
-    if let Some(gone) = gone {
-        shared.removals.fetch_add(1, Ordering::Relaxed);
-        if gone.is_available() {
-            shared.broke(3, format!("{} is routable after its removal", gone.url()));
-        }
+/// Promise 3 on what a removal returned; the model of the worker it
+/// returned, whose entry it changed.
+fn removed(shared: &Shared, gone: Option<Arc<dyn Worker>>) -> Option<usize> {
+    let gone = gone?;
+    shared.removals.fetch_add(1, Ordering::Relaxed);
+    if gone.is_available() {
+        shared.broke(3, format!("{} is routable after its removal", gone.url()));
     }
+    model_of(&gone)
 }
 
 fn write(shared: &Shared, me: usize, rng: &mut Rng) {
@@ -258,20 +288,17 @@ fn write(shared: &Shared, me: usize, rng: &mut Rng) {
     // read knows the URL's worker stood through it.
     shared.touched[url].store(shared.round.load(Ordering::SeqCst), Ordering::SeqCst);
     let standing = shared.registry.get_by_url(&shared.urls[url]);
-    let standing_model = standing.as_ref().and_then(model_of);
     if shared.on_url[url].fetch_add(1, Ordering::SeqCst) > 0 {
         shared.meetings.fetch_add(1, Ordering::Relaxed);
     }
-    shared.writing[model].fetch_add(1, Ordering::SeqCst);
-    if let Some(other) = standing_model {
-        shared.writing[other].fetch_add(1, Ordering::SeqCst);
-    }
     let registry = &shared.registry;
     let address = shared.urls[url].as_str();
-    match rng.below(32) {
+    // A model whose entry the write changed, known once it returns: the
+    // model of the worker it laid, or of the worker its removal returned.
+    let changed = match rng.below(32) {
         0..=3 => {
             let worker = shared.worker(url, model);
-            shared.timed(|| registry.register(worker));
+            shared.timed(|| registry.register(worker)).map(|_| model)
         }
         4..=15 => {
             let worker = shared.worker(url, model);
@@ -287,40 +314,61 @@ fn write(shared: &Shared, me: usize, rng: &mut Rng) {
             if let Some(life) = life {
                 shared.upserted[me].lock().push(life);
             }
+            Some(model)
         }
-        16..=27 => {
-            if let Some(id) = registry.get_id_by_url(address) {
-                let worker = shared.worker(url, model);
-                shared.timed(|| registry.replace(&id, worker));
-            }
-        }
-        28 => {
-            if let Some(id) = registry.get_id_by_url(address) {
-                removed(shared, shared.timed(|| registry.remove(&id)));
-            }
-        }
-        29 | 30 => {
-            if let (Some(victim), Some(id)) = (standing, registry.get_id_by_url(address)) {
-                removed(
-                    shared,
-                    shared.timed(|| registry.remove_if(&id, |w| Arc::ptr_eq(w, &victim))),
-                );
-            }
-        }
-        _ => {
-            removed(shared, shared.timed(|| registry.remove_by_url(address)));
-        }
+        16..=27 => registry.get_id_by_url(address).and_then(|id| {
+            let worker = shared.worker(url, model);
+            shared
+                .timed(|| registry.replace(&id, worker))
+                .then_some(model)
+        }),
+        28 => registry
+            .get_id_by_url(address)
+            .and_then(|id| removed(shared, shared.timed(|| registry.remove(&id)))),
+        29 | 30 => match (standing, registry.get_id_by_url(address)) {
+            (Some(victim), Some(id)) => removed(
+                shared,
+                shared.timed(|| registry.remove_if(&id, |w| Arc::ptr_eq(w, &victim))),
+            ),
+            _ => None,
+        },
+        _ => removed(shared, shared.timed(|| registry.remove_by_url(address))),
+    };
+    if let Some(model) = changed {
+        shared.changed[model].fetch_add(1, Ordering::SeqCst);
     }
-    if let Some(other) = standing_model {
-        shared.writing[other].fetch_sub(1, Ordering::SeqCst);
-    }
-    shared.writing[model].fetch_sub(1, Ordering::SeqCst);
     shared.on_url[url].fetch_sub(1, Ordering::SeqCst);
     shared.writes.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Moves the worker of the pair from the URL of the pair at `at` to the
+/// other: the removal returns before the registration starts, so no
+/// membership holds workers at both. The new worker is built first, so
+/// that its registration follows the removal at once.
+fn move_pair(shared: &Shared, at: &mut usize) {
+    let (from, to) = (PAIR[*at], PAIR[1 - *at]);
+    let worker = shared.worker(to, PAIR_MODEL);
+    let round = shared.round.load(Ordering::SeqCst);
+    shared.touched[from].store(round, Ordering::SeqCst);
+    shared.touched[to].store(round, Ordering::SeqCst);
+    let registry = &shared.registry;
+    if let Some(model) = removed(
+        shared,
+        shared.timed(|| registry.remove_by_url(&shared.urls[from])),
+    ) {
+        shared.changed[model].fetch_add(1, Ordering::SeqCst);
+    }
+    if shared.timed(|| registry.register(worker)).is_some() {
+        shared.changed[PAIR_MODEL].fetch_add(1, Ordering::SeqCst);
+    }
+    shared.writes.fetch_add(2, Ordering::Relaxed);
+    *at = 1 - *at;
+}
+
 fn writer(shared: &Shared, me: usize, seed: u64) {
     let mut rng = Rng(seed);
+    let mut written = 0_u64;
+    let mut pair_at = 0;
     while !shared.stop.load(Ordering::SeqCst) {
         if shared.hold.load(Ordering::SeqCst) {
             shared.parked.fetch_add(1, Ordering::SeqCst);
@@ -330,7 +378,12 @@ fn writer(shared: &Shared, me: usize, seed: u64) {
             shared.parked.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
-        write(shared, me, &mut rng);
+        if me == 0 && written.is_multiple_of(PAIR_ONE_IN) {
+            move_pair(shared, &mut pair_at);
+        } else {
+            write(shared, me, &mut rng);
+        }
+        written += 1;
     }
 }
 
@@ -346,9 +399,16 @@ fn whose(model: Option<usize>) -> String {
 fn check_members(shared: &Shared, view: &View, members: &[Arc<dyn Worker>], model: Option<usize>) {
     let mut urls = HashSet::with_capacity(members.len());
     let mut lives = HashSet::with_capacity(members.len());
+    let mut pair = [false; 2];
     for member in members {
         if !urls.insert(member.url()) {
             shared.broke(1, format!("{} is twice in {}", member.url(), whose(model)));
+        }
+        if let Some(side) = PAIR
+            .iter()
+            .position(|&end| shared.urls[end] == member.url())
+        {
+            pair[side] = true;
         }
         if model.is_some() && model_of(member) != model {
             shared.broke(1, format!("{} in {}", member.model_id(), whose(model)));
@@ -372,6 +432,17 @@ fn check_members(shared: &Shared, view: &View, members: &[Arc<dyn Worker>], mode
             );
         }
         lives.insert(life);
+    }
+    if pair == [true; 2] {
+        shared.broke(
+            1,
+            format!(
+                "the workers at {} and {}, that never stood together, are both in {}",
+                shared.urls[PAIR[0]],
+                shared.urls[PAIR[1]],
+                whose(model)
+            ),
+        );
     }
     // Read after the generation: a URL that no write touched since the
     // view's check kept its worker through the read.
@@ -405,11 +476,12 @@ fn reader(shared: &Shared, seed: u64) {
             rng.below(MODELS)
         };
         let name = shared.models[model].as_str();
-        let busy_before = shared.writing[model].load(Ordering::SeqCst) > 0;
+        let changed_before = shared.changed[model].load(Ordering::SeqCst);
         let generation = shared.timed(|| registry.generation(name));
         let by_model = shared.timed(|| registry.get_by_model(name));
-        let busy_after = shared.writing[model].load(Ordering::SeqCst) > 0;
-        if busy_before || busy_after {
+        // A write that changed the model and returned within the read
+        // overlapped it.
+        if shared.changed[model].load(Ordering::SeqCst) > changed_before {
             shared.overlapped_reads.fetch_add(1, Ordering::Relaxed);
         }
         check_members(shared, &view, generation.members(), Some(model));
@@ -441,24 +513,40 @@ fn take_event(shared: &Shared, state: &mut Events, event: WorkerEvent) {
                     format!("{} registered again after its Removed", worker_id.as_str()),
                 );
             }
-            if !state.live.insert(worker_id.clone()) && !state.lagged_round {
+            let life = life_of(&worker);
+            if state.live.insert(worker_id.clone(), life).is_some() && !state.lagged_round {
                 shared.broke(5, format!("{} registered twice", worker_id.as_str()));
             }
-            if let Some(life) = life_of(&worker) {
+            if let Some(life) = life {
                 state.installed.insert(life);
             }
             if let Some(model) = model_of(&worker) {
                 state.models_entered.insert(model);
             }
         }
-        WorkerEvent::Replaced { worker_id, new, .. } => {
-            if !state.lagged_round && !state.live.contains(&worker_id) {
-                shared.broke(
+        WorkerEvent::Replaced {
+            worker_id,
+            old,
+            new,
+        } => {
+            let life = life_of(&new);
+            match state.live.insert(worker_id.clone(), life) {
+                _ if state.lagged_round => {}
+                None => shared.broke(
                     5,
                     format!("{} replaced outside its life", worker_id.as_str()),
-                );
+                ),
+                Some(left) if left != life_of(&old) => shared.broke(
+                    5,
+                    format!(
+                        "{} replaced from life {:?}, its events left it at {left:?}",
+                        worker_id.as_str(),
+                        life_of(&old)
+                    ),
+                ),
+                Some(_) => {}
             }
-            if let Some(life) = life_of(&new) {
+            if let Some(life) = life {
                 state.installed.insert(life);
             }
             if let Some(model) = model_of(&new) {
@@ -466,19 +554,29 @@ fn take_event(shared: &Shared, state: &mut Events, event: WorkerEvent) {
             }
         }
         WorkerEvent::StatusChanged { worker_id, .. } => {
-            if !state.lagged_round && !state.live.contains(&worker_id) {
+            if !state.lagged_round && !state.live.contains_key(&worker_id) {
                 shared.broke(
                     5,
                     format!("{} changed status outside its life", worker_id.as_str()),
                 );
             }
         }
-        WorkerEvent::Removed { worker_id, .. } => {
-            if !state.live.remove(&worker_id) && !state.lagged_round {
-                shared.broke(
+        WorkerEvent::Removed { worker_id, worker } => {
+            match state.live.remove(&worker_id) {
+                _ if state.lagged_round => {}
+                None => shared.broke(
                     5,
                     format!("{} removed outside its life", worker_id.as_str()),
-                );
+                ),
+                Some(left) if left != life_of(&worker) => shared.broke(
+                    5,
+                    format!(
+                        "{} removed at life {:?}, its events left it at {left:?}",
+                        worker_id.as_str(),
+                        life_of(&worker)
+                    ),
+                ),
+                Some(_) => {}
             }
             state.removed.insert(worker_id);
         }
@@ -622,7 +720,7 @@ fn check_round(shared: &Shared, by_model_before: &[usize], next_round: usize) ->
     }
 
     // P4: a model left without workers has no retry settings, and one with
-    // workers has the settings they carry.
+    // workers has the retry count they carry.
     let mut by_model = vec![0_usize; shared.models.len()];
     for (_, worker) in &live {
         if let Some(count) = model_of(worker).and_then(|model| by_model.get_mut(model)) {
@@ -630,32 +728,47 @@ fn check_round(shared: &Shared, by_model_before: &[usize], next_round: usize) ->
         }
     }
     for (name, &workers) in shared.models.iter().zip(&by_model) {
-        match (workers, registry.get_retry_config(name)) {
-            (0, Some(_)) => shared.broke(
+        let retries = registry
+            .get_retry_config(name)
+            .map(|retry| retry.max_retries);
+        if workers == 0 && retries.is_some() {
+            shared.broke(
                 4,
                 format!("{name} has no worker and keeps its retry settings"),
-            ),
-            (_, None) if workers > 0 => shared.broke(
+            );
+        } else if workers > 0 && retries != Some(RETRIES) {
+            shared.broke(
                 4,
-                format!("{name} has {workers} workers and no retry settings"),
-            ),
-            _ => {}
+                format!("{name} has {workers} workers and retry count {retries:?}, not {RETRIES}"),
+            );
         }
     }
 
     // U and P5 from the events.
-    let live_ids: HashSet<WorkerId> = live.iter().map(|(id, _)| id.clone()).collect();
+    let lives: HashMap<WorkerId, Option<u64>> = live
+        .iter()
+        .map(|(id, worker)| (id.clone(), life_of(worker)))
+        .collect();
     let mut state = shared.events.lock();
     let complete = !state.lagged_round;
     if complete {
-        if state.live != live_ids {
+        let differ = state
+            .live
+            .iter()
+            .filter(|&(id, life)| lives.get(id) != Some(life))
+            .count()
+            + lives
+                .keys()
+                .filter(|&id| !state.live.contains_key(id))
+                .count();
+        if differ > 0 {
             shared.broke(
                 5,
                 format!(
-                    "the events leave {} ids live, the registry holds {}, {} in one alone",
+                    "the events leave {} workers live, the registry holds {}, {differ} differ \
+                     by id or life",
                     state.live.len(),
-                    live_ids.len(),
-                    state.live.symmetric_difference(&live_ids).count()
+                    lives.len()
                 ),
             );
         }
@@ -679,10 +792,9 @@ fn check_round(shared: &Shared, by_model_before: &[usize], next_round: usize) ->
             && (by_model_before.get(model).is_some_and(|&before| before > 0)
                 || state.models_entered.contains(&model))
     });
-    state.live = live_ids;
+    state.live = lives;
     state.installed.clear();
     state.models_entered.clear();
-    state.removed.clear();
     state.lagged_round = false;
     drop(state);
     for log in &shared.upserted {
@@ -742,6 +854,10 @@ struct Run {
     /// Promises of the six that broke in no round, with what they claim
     /// occurring in at least one.
     kept: usize,
+    /// The checks, U among them, that the run did not exercise: what they
+    /// claim occurred in no round, or for P4 no model was left without
+    /// workers.
+    uncovered: Vec<&'static str>,
     breaks: u64,
     interleaved: bool,
 }
@@ -749,12 +865,12 @@ struct Run {
 fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
     eprintln!(
         "run {run} of {runs}: seed {seed:#018x}, {WORKERS} workers at the start over {MODELS} \
-         models and one that comes and goes, {URLS} URLs ({HOT_URLS} hot), {WRITERS} writers, \
-         {READERS} readers, {run_for:?}"
+         models and one that comes and goes, {URLS} URLs ({HOT_URLS} hot) and the pair's two, \
+         {WRITERS} writers, {READERS} readers, {run_for:?}"
     );
     let shared = Arc::new(Shared {
         registry: WorkerRegistry::new(),
-        urls: (0..URLS)
+        urls: (0..URLS + PAIR.len())
             .map(|url| format!("http://127.0.0.1:{}", PORT_BASE + url))
             .collect(),
         models: (0..=MODELS)
@@ -766,10 +882,12 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
         quiet_round: AtomicUsize::new(0),
         drained_round: AtomicUsize::new(0),
         round: AtomicUsize::new(1),
-        touched: (0..URLS).map(|_| AtomicUsize::new(0)).collect(),
+        touched: (0..URLS + PAIR.len())
+            .map(|_| AtomicUsize::new(0))
+            .collect(),
         view: RwLock::new(Arc::new(View::default())),
         next_life: AtomicU64::new(0),
-        writing: (0..=MODELS).map(|_| AtomicUsize::new(0)).collect(),
+        changed: (0..=MODELS).map(|_| AtomicU64::new(0)).collect(),
         on_url: (0..URLS).map(|_| AtomicUsize::new(0)).collect(),
         meetings: AtomicU64::new(0),
         overlapped_reads: AtomicU64::new(0),
@@ -807,6 +925,12 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
         let shared = Arc::clone(&shared);
         handles.push(thread::spawn(move || subscriber(&shared, events)));
     }
+    // The registrations' events fill the subscriber's buffer: the writers
+    // start once it read them all, so that the first round does not start
+    // behind.
+    shared.wait_for("the subscriber did not read the registrations", || {
+        shared.events.lock().seen >= WORKERS as u64
+    });
     let mut seeds = Rng(seed);
     for me in 0..WRITERS {
         let shared = Arc::clone(&shared);
@@ -899,13 +1023,16 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
         );
     }
 
+    // The live workers come from the last check, not from the registry: a
+    // thread that did not stop may hold a shard a count would wait on.
+    let live_at_last_check: usize = by_model_before.iter().sum();
     let state = shared.events.lock();
     eprintln!(
         "rounds {rounds}; writes {}, of them {} upserts and {} removals; reads {}; \
-         writes that met another on their URL {}; reads that overlapped a write of their model {}; \
-         events read {}, missed {} (rounds with every event read: {complete_rounds}); \
-         rounds that left a model without workers {emptied_rounds}; slowest call {} us; \
-         live workers at the end {}",
+         writes that met another on their URL {}; reads that overlapped a write that changed \
+         their model {}; events read {}, missed {} (rounds with every event read: \
+         {complete_rounds}); rounds that left a model without workers {emptied_rounds}; \
+         slowest call {} us; live workers at the last check {live_at_last_check}",
         shared.writes.load(Ordering::SeqCst),
         shared.upserts.load(Ordering::SeqCst),
         shared.removals.load(Ordering::SeqCst),
@@ -915,10 +1042,10 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
         state.seen,
         state.lagged,
         shared.slowest_call_us.load(Ordering::SeqCst),
-        shared.registry.len(),
     );
     drop(state);
     let mut kept = 0;
+    let mut uncovered = Vec::new();
     for (check, name) in CHECKS.iter().enumerate() {
         let failed = shared.failed[check].load(Ordering::SeqCst);
         let covered = if counted[check] == 0 {
@@ -928,7 +1055,9 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
         } else {
             String::new()
         };
-        if check > 0 && failed == 0 && covered.is_empty() {
+        if !covered.is_empty() {
+            uncovered.push(CHECKS[check][..2].trim_end());
+        } else if check > 0 && failed == 0 {
             kept += 1;
         }
         eprintln!(
@@ -950,6 +1079,7 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
         seed,
         rounds,
         kept,
+        uncovered,
         breaks: shared
             .failed
             .iter()
@@ -960,22 +1090,31 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
     }
 }
 
-fn from_env<T: std::str::FromStr>(name: &str) -> Option<T> {
-    std::env::var(name).ok()?.parse().ok()
+/// The value of `name` where it is set, as `read` reads it. A value set
+/// that does not read fails the test: the variables are there to repeat a
+/// run.
+fn from_env<T>(name: &str, read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    let value = std::env::var_os(name)?;
+    let read = value.to_str().and_then(|value| read(value.trim()));
+    assert!(read.is_some(), "{name}={value:?} does not read");
+    read
 }
 
 #[test]
 fn membership_promises_hold_under_churn() {
-    let first_seed = std::env::var("CHURN_SEED")
-        .ok()
-        .and_then(|seed| u64::from_str_radix(seed.trim_start_matches("0x"), 16).ok())
-        .unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |since| since.as_nanos() as u64)
-        });
-    let runs = from_env::<usize>("CHURN_RUNS").unwrap_or(2).max(1);
-    let run_for = Duration::from_secs(from_env("CHURN_SECS").unwrap_or(5));
+    let first_seed = from_env("CHURN_SEED", |seed| {
+        u64::from_str_radix(seed.strip_prefix("0x")?, 16).ok()
+    })
+    .unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos() as u64)
+    });
+    let runs = from_env("CHURN_RUNS", |runs| runs.parse::<usize>().ok())
+        .unwrap_or(2)
+        .max(1);
+    let run_for =
+        Duration::from_secs(from_env("CHURN_SECS", |secs| secs.parse::<u64>().ok()).unwrap_or(5));
 
     let mut seeds = Rng(!first_seed);
     let outcomes: Vec<Run> = (1..=runs)
@@ -1008,6 +1147,12 @@ fn membership_promises_hold_under_churn() {
             run.breaks, 0,
             "a check broke under churn (seed {:#018x})",
             run.seed
+        );
+        assert!(
+            run.uncovered.is_empty(),
+            "what a check claims occurred in no round (seed {:#018x}): {}",
+            run.seed,
+            run.uncovered.join(", ")
         );
     }
 }
