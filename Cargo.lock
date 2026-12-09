@@ -2692,6 +2692,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "grand-central-perf"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "gateway-perf",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "granit-parser"
 version = "0.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

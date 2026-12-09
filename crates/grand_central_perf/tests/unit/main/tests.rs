@@ -1,0 +1,144 @@
+use gateway_perf::cells::Results;
+use grand_central_perf::cells::{CellRecord, RESULTS_FILE};
+
+use super::*;
+
+fn run_of(words: &[&str]) -> RunCmd {
+    let line = ["grand-central-perf", "run"]
+        .into_iter()
+        .chain(words.iter().copied());
+    match Cli::try_parse_from(line).unwrap().command {
+        Cmd::Run(cmd) => cmd,
+        other => panic!("not a run: {other:?}"),
+    }
+}
+
+#[test]
+fn a_run_takes_its_lists_by_commas() {
+    let cmd = run_of(&[
+        "--base",
+        "/b",
+        "--head",
+        "/h",
+        "--cells",
+        "plain,turn-fifo",
+        "--sizes",
+        "8,512",
+        "--counts",
+        "2000,6000",
+        "--counters",
+        "off",
+        "--cores",
+        "2-5",
+    ]);
+    assert_eq!(cmd.cells, ["plain", "turn-fifo"]);
+    assert_eq!(cmd.sizes, [8, 512]);
+    assert_eq!(cmd.counts, [2000, 6000]);
+    assert_eq!(cmd.counters, Counters::Off);
+    assert_eq!(cmd.cores.as_deref(), Some("2-5"));
+    // A run that names no repeats takes its gate file's.
+    assert_eq!(cmd.repeats, None);
+    assert_eq!(run_of(&["--repeats", "5"]).repeats, Some(5));
+
+    let plain = run_of(&[]);
+    assert!(plain.cells.is_empty() && plain.sizes.is_empty() && plain.counts.is_empty());
+    assert_eq!(plain.counters, Counters::Auto);
+    assert!(plain.base.is_none() && plain.gates.is_none());
+}
+
+#[test]
+fn a_report_gives_a_finished_runs_code_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = |records: &[CellRecord]| {
+        let results = serde_json::to_string(&Results::default()).unwrap();
+        fs::write(dir.path().join(RESULTS_FILE), results).unwrap();
+        let records = serde_json::to_string(records).unwrap();
+        fs::write(dir.path().join(CELLS_FILE), records).unwrap();
+        let cmd = ReportCmd {
+            out: dir.path().to_path_buf(),
+            gates: None,
+            bars: None,
+        };
+        run_report(&cmd).unwrap()
+    };
+    let sound = CellRecord {
+        side: "pr".to_string(),
+        cell: "plain".to_string(),
+        ..CellRecord::default()
+    };
+    assert_eq!(report(std::slice::from_ref(&sound)), 0);
+    // A run that failed by a cell's warning fails again where it is printed again.
+    let warned = CellRecord {
+        warnings: vec!["the long run ended before its memory was read".to_string()],
+        ..sound
+    };
+    assert_eq!(report(&[warned]), 2);
+}
+
+#[test]
+fn the_cells_of_a_side_with_no_table_are_the_harness_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let cmd = CellsCmd {
+        dir: Some(dir.path().to_path_buf()),
+    };
+    assert_eq!(run_cells_table(&cmd).unwrap(), 0);
+    let absent = CellsCmd {
+        dir: Some(dir.path().join("absent")),
+    };
+    assert!(run_cells_table(&absent).is_err());
+}
+
+#[test]
+fn a_run_refuses_lengths_and_sizes_that_cannot_count() {
+    let refused = |words: &[&str]| {
+        let line = ["grand-central-perf", "run"]
+            .into_iter()
+            .chain(words.iter().copied());
+        Cli::try_parse_from(line).is_err()
+    };
+    assert!(refused(&["--repeats", "0"]));
+    assert!(refused(&["--sizes", "8,0"]));
+    assert!(refused(&["--counts", "few"]));
+    assert!(refused(&["--counters", "guess"]));
+    // One length, or two the wrong way round, is refused before a folder is opened.
+    for counts in ["2000", "6000,2000", "2000,2000", "0,2000", "1,2,3"] {
+        let error = run_settings(&run_of(&["--counts", counts])).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("--counts"),
+            "{counts}: {error:#}"
+        );
+    }
+}
+
+#[test]
+fn a_base_takes_a_revision_and_folders_of_its_own() {
+    let line = [
+        "grand-central-perf",
+        "base",
+        "main",
+        "--out",
+        "/o",
+        "--target",
+        "/t",
+    ];
+    let Cmd::Base(cmd) = Cli::try_parse_from(line).unwrap().command else {
+        panic!("not a base");
+    };
+    assert_eq!(cmd.rev, "main");
+    assert_eq!(cmd.out, Some(PathBuf::from("/o")));
+    assert_eq!(cmd.target, Some(PathBuf::from("/t")));
+    assert!(Cli::try_parse_from(["grand-central-perf", "base"]).is_err());
+}
+
+#[test]
+fn a_folder_is_the_one_given_or_the_harness_own_under_the_checkout() {
+    let repo = Path::new("/checkout");
+    assert_eq!(
+        folder(None, repo, "head"),
+        Path::new("/checkout/target/grand-central-perf/head")
+    );
+    assert_eq!(
+        folder(Some(&PathBuf::from("/given")), repo, "head"),
+        Path::new("/given")
+    );
+}
