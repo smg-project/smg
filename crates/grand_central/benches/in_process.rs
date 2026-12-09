@@ -86,7 +86,8 @@
 //! through its first ticket's band. `--order W` names the order by its
 //! `order` word, in an entry that ages: for one caller's ticket,
 //! and for the callers of `enforced-queue`, which take no `--bands` and
-//! keep the other bands' cap and wait. `--put-out N` has the queue of the
+//! keep the other bands' cap and wait. `--no-threshold 1` has that entry
+//! state the order alone, with no such age. `--put-out N` has the queue of the
 //! requests' band let that band put a placed request out (`can_preempt`),
 //! or asks the call that takes a host's wait for it: the bench's `waited`
 //! file says what each `N` is. `--own-ceiling 1` has an admission that
@@ -2322,6 +2323,9 @@ struct Run {
     /// requests (`--order`), beside the age at which its first ticket is
     /// starved: the bench's `admitted` file reads it.
     order: Option<String>,
+    /// Whether that queue states the order alone, with no starvation
+    /// threshold beside it (`--no-threshold 1`).
+    no_threshold: bool,
     /// Which queues of the cell's admission state a ceiling of their own
     /// (`limit_percent`): 1 the queue of the band of the cell's requests
     /// and the ones under it, 2 the queues under that band alone, 0 none.
@@ -2453,6 +2457,7 @@ fn run() -> Run {
         ages: false,
         first_fit: false,
         order: None,
+        no_threshold: false,
         own_ceiling: 0,
         pooled: false,
         put_out: 0,
@@ -2553,6 +2558,7 @@ fn run() -> Run {
             "--live-gates" => run.live_gates = number() != 0,
             "--new-keys" => run.new_keys = number() != 0,
             "--no-room" => run.no_room = number() as usize,
+            "--no-threshold" => run.no_threshold = number() != 0,
             "--order" => run.order = Some(value.clone()),
             "--other-models" => run.other_models = number() as usize,
             "--other-profile" => run.other_profile = Some(value.clone()),

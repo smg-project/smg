@@ -1,8 +1,9 @@
 //! The order inside a band under an entry that says `best-fit`: at every
 //! turn the ticket of the band's first 32 whose part leaves the least room
 //! on the measure load limit goes, and a tie goes to the earliest. Each
-//! turn reads those tickets again. Nobody passes a starved ticket, and
-//! behind a booking that lost its room the pass goes on.
+//! turn reads those tickets again. The reach ends at the first ticket
+//! that waited half its queue's longest wait. Behind a booking that lost
+//! its room the pass goes on.
 //!
 //! Each filing of the cases takes one look at its own part
 //! ([`File::fits_behind`]). A case that counts the looks of a turn sets the
@@ -11,26 +12,28 @@
 use super::*;
 use crate::engine::framework::admission::BandTerms;
 
-/// The age the cases' entry states: half a second.
+/// Half the one-second wait. From this age no ticket of the band passes
+/// one that waited it.
 const AGE: Duration = Duration::from_millis(500);
 
 /// The band of the cases' tickets.
 const BAND: i32 = -100;
 
 /// A document whose one room counts tokens, has none free and holds 64
-/// tickets. Its one entry names the cases' band, ages at half a second and
-/// says `best-fit`.
+/// tickets. Its `best-fit` entry names the cases' band and states a
+/// one-second wait with no starvation threshold.
 fn packing() -> Spec {
     packing_over(BAND)
 }
 
 /// [`packing`] whose entry names every band from `lowest` to the cases'
-/// band: each of them goes by `best-fit`.
+/// band. Each goes by `best-fit` until its earliest ticket has waited
+/// half a second.
 fn packing_over(lowest: i32) -> Spec {
     let entry = BandTerms {
         bands: (lowest, BAND),
-        queue_timeout_ms: 10_000,
-        starvation_threshold_ms: 500,
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
         queue_size: 64,
         queue_order: QueueOrder::BestFit,
         limit_percent: 100,
@@ -257,12 +260,11 @@ fn a_later_fill_ends_at_the_bands_last_ticket() {
     assert_eq!(spec.pool().booked.get(), 24);
 }
 
-/// Nobody passes a starved ticket. At its threshold the band's earliest
-/// ticket is starved: it is tried first, and where it does not fit the
-/// band is `fifo` again, and no look is taken. A millisecond under that
-/// age the order chooses behind it.
+/// At half its longest wait the band's earliest ticket goes by arrival.
+/// It does not fit, so both tickets wait and the pass takes no look.
+/// A millisecond earlier the fitting ticket passes it.
 #[test]
-fn nobody_passes_a_starved_ticket() {
+fn nobody_passes_a_ticket_that_waited_half_its_wait() {
     let spec = packing();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let [first, small] = filed(&tickets, &spec, now, [64, 8]);
@@ -270,45 +272,45 @@ fn nobody_passes_a_starved_ticket() {
     spec.pool().looks.set(0);
     spec.pool().free.set(32);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, small), None, "the first one is starved");
+    assert_eq!(stands(&tickets, small), None, "half the wait");
     assert_eq!(stands(&tickets, first), None, "and it does not fit");
     assert_eq!(spec.pool().looks.get(), 0, "no look is taken behind it");
 
     let under = now + AGE - Duration::from_millis(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
-    assert_eq!(stands(&tickets, small), Some(Wait::Now), "not starved yet");
+    assert_eq!(
+        stands(&tickets, small),
+        Some(Wait::Now),
+        "under half the wait"
+    );
 }
 
-/// The reach ends at a starved ticket wherever it stands in the band: the
-/// tickets ahead of it are read, and none behind it. Here the band's
-/// second ticket is starved and fits no room, and the third would fill
-/// the room. It waits behind the starved one, and the first takes the
-/// turn.
+/// The second ticket waited half its longest wait and ends the reach.
+/// The first takes the turn. The third would fill the room but gets no look.
 #[test]
-fn the_reach_ends_at_a_starved_ticket_inside_it() {
+fn the_reach_ends_at_a_ticket_that_waited_half_its_wait() {
     let spec = packing();
     let (tickets, now) = (Tickets::default(), Instant::now());
     // The first ticket was filed half a second behind the second one's
     // clock: an older leader's number stands so in a new leader's file.
     let first = filed_at(&tickets, &spec, 8, 1, now + AGE);
-    let starved = filed_at(&tickets, &spec, 64, 2, now);
+    let second = filed_at(&tickets, &spec, 64, 2, now);
     let third = filed_at(&tickets, &spec, 32, 3, now + AGE);
 
     spec.pool().looks.set(0);
     spec.pool().free.set(32);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(stands(&tickets, third), None, "nobody passes ticket 2");
-    assert_eq!(stands(&tickets, starved), None, "and it does not fit");
+    assert_eq!(stands(&tickets, second), None, "and it does not fit");
     assert_eq!(stands(&tickets, first), Some(Wait::Now), "it stands ahead");
     assert_eq!(spec.pool().looks.get(), 1, "the first alone is read");
     assert_eq!(spec.pool().booked.get(), 8);
 }
 
-/// A ticket a millisecond under its entry's threshold ends no reach: the
-/// pass reads on behind it. Here the same three tickets wait, and the
-/// third fills the room: it takes the turn ahead of the two earlier ones.
+/// A ticket a millisecond short of half its longest wait leaves the third
+/// ticket in reach. It fills the room and takes the turn.
 #[test]
-fn a_ticket_under_its_threshold_ends_no_reach() {
+fn the_reach_extends_past_a_ticket_that_waited_less_than_half_its_wait() {
     let spec = packing();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let first = filed_at(&tickets, &spec, 8, 1, now + AGE);

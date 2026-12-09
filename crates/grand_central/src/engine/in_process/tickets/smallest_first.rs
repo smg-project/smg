@@ -18,7 +18,8 @@
 //! of a ticket that waited longer, as an older leader's number does where
 //! it comes back to a new leader's file. While it stands first in its band
 //! no pass by size runs, so the band's earliest ticket answers for every
-//! age behind it, and nobody passes a starved ticket.
+//! age behind it, and nobody passes a ticket that waited half of its
+//! queue's longest wait.
 
 use std::{cmp::Reverse, collections::BTreeSet, time::Instant};
 

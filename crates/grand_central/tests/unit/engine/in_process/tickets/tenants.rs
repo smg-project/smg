@@ -1,14 +1,16 @@
 //! The order `tenant-fair` in the file of tickets: under an entry whose
 //! queue says it, a band's tenants take turns in a ring, each with its
 //! earliest ticket where that ticket fits. Requests of no tenant take
-//! turns as one tenant, nobody passes a starved ticket, and bands stay
-//! strict among themselves. The rings' own cases stand with them
+//! turns as one tenant. The band goes by arrival once its earliest ticket
+//! has waited half its queue's longest wait. Each ring gives turns within
+//! its band. The rings' own cases stand with them
 //! (tests/unit/engine/in_process/tickets/tenant_fair/tests.rs).
 
 use super::*;
 use crate::engine::framework::admission::BandTerms;
 
-/// The age the cases' entries state: half a second.
+/// Half the one-second wait. From this age no ticket of the band passes
+/// one that waited it.
 const AGE: Duration = Duration::from_millis(500);
 
 /// A part too large for the cases' rooms, which take one of eight tokens
@@ -28,7 +30,8 @@ const BAND: i32 = -100;
 
 /// A document whose one room has no free place, takes a part of eight
 /// tokens at the most and holds 64 tickets. It lists one entry for each
-/// range of `entries`, which ages at half a second and states the order.
+/// range of `entries`. Each states its order and a one-second wait with
+/// no starvation threshold. From [`AGE`] a ticket is passed no more.
 fn ordered(entries: &[((i32, i32), QueueOrder)]) -> Spec {
     putting_out(entries, &[])
 }
@@ -38,8 +41,8 @@ fn ordered(entries: &[((i32, i32), QueueOrder)]) -> Spec {
 fn putting_out(entries: &[((i32, i32), QueueOrder)], rights: &[bool]) -> Spec {
     let listed = entries.iter().map(|&(bands, queue_order)| BandTerms {
         bands,
-        queue_timeout_ms: 10_000,
-        starvation_threshold_ms: 500,
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
         queue_size: 64,
         queue_order,
         limit_percent: 100,
@@ -56,8 +59,8 @@ fn putting_out(entries: &[((i32, i32), QueueOrder)], rights: &[bool]) -> Spec {
     Spec::default().with(ADMISSION, MODEL, pool)
 }
 
-/// The document of most cases: one entry for [`BAND`] that says
-/// `tenant-fair`.
+/// The [`ordered`] document for [`BAND`]. Its `tenant-fair` pass runs
+/// while the earliest ticket has waited less than half a second.
 fn fair() -> Spec {
     ordered(&[((BAND, BAND), QueueOrder::TenantFair)])
 }
@@ -472,45 +475,58 @@ fn a_key_with_no_record_leaves_the_order_in_the_turns_by_arrival() {
     assert_eq!(lined(&tickets), Some(0), "the pass dropped the key's line");
 }
 
-/// Nobody passes a starved ticket. At its threshold the band's earliest
-/// ticket is starved: it is tried first, and where it does not fit no
-/// tenant takes a turn by the ring. A millisecond under that age the
-/// next tenant's ticket goes.
+/// At half its longest wait the band's earliest ticket goes by arrival.
+/// It does not fit, so the next tenant waits too. A millisecond earlier
+/// the next tenant takes the turn by the ring.
 #[test]
-fn no_tenant_takes_a_turn_while_the_bands_earliest_ticket_is_starved() {
+fn no_tenant_passes_the_bands_earliest_ticket_once_it_has_waited_half_its_wait() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
     let [first, small] = filed(&tickets, &spec, now, [large(1, A), of_tenant(2, B)]);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, small), None, "the first one is starved");
+    assert_eq!(stands(&tickets, small), None, "half the wait");
     assert_eq!(stands(&tickets, first), None, "and it does not fit");
     assert_eq!(spec.pool().looks.get(), 0, "no look is taken behind it");
 
     let under = now + AGE - Duration::from_millis(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
-    assert_eq!(stands(&tickets, small), Some(Wait::Now), "not starved yet");
+    assert_eq!(
+        stands(&tickets, small),
+        Some(Wait::Now),
+        "under half the wait"
+    );
 }
 
-/// A starved ticket's turn moves no tenant: its tenant keeps its place in
-/// the ring with its next ticket, ahead of a tenant that joined later. A
-/// turn by the ring would have sent it behind that tenant.
+/// The entry's first ticket is starved at 500 ms. It takes the room
+/// before the ring gives a turn. Its tenant keeps its place with its next
+/// ticket, ahead of the other tenant. Half the wait is five seconds.
 #[test]
 fn a_starved_turn_keeps_its_tenants_place() {
-    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
-    let [old] = filed(&tickets, &spec, now, [of_tenant(1, A)]);
-    let later = now + AGE / 2;
+    let entry = BandTerms {
+        bands: (BAND, BAND),
+        queue_timeout_ms: 10_000,
+        starvation_threshold_ms: 500,
+        queue_size: TERMS.queue_size,
+        queue_order: QueueOrder::TenantFair,
+        ..BandTerms::NOTHING
+    };
+    let pool = Pool {
+        entries: BandEntries::of([entry]),
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let [first] = filed(&tickets, &spec, now, [of_tenant(1, A)]);
+    let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
+    let later = now + threshold / 2;
     let [next, other] = filed(&tickets, &spec, later, [of_tenant(2, A), of_tenant(3, B)]);
-    // At the first ticket's threshold it alone is starved, and takes the
-    // room for one by its arrival.
+    let at = now + threshold;
     assert_eq!(
-        next_turn(&tickets, &spec, &[old, next, other], now + AGE),
-        Some(old)
+        next_turn(&tickets, &spec, &[first, next, other], at),
+        Some(first)
     );
-    assert_eq!(
-        next_turn(&tickets, &spec, &[next, other], now + AGE),
-        Some(next)
-    );
-    assert_eq!(next_turn(&tickets, &spec, &[other], now + AGE), Some(other));
+    assert_eq!(next_turn(&tickets, &spec, &[next, other], at), Some(next));
+    assert_eq!(next_turn(&tickets, &spec, &[other], at), Some(other));
 }
 
 /// Bands stay strict. Where no tenant of the order's first band has a
@@ -603,14 +619,15 @@ fn a_ticket_filed_under_another_order_goes_by_its_arrival() {
     assert_eq!(next_turn(&tickets, &spec, &[theirs], now), Some(theirs));
 }
 
-/// No ticket passes a starved one behind a leader change. A new leader
-/// files an older leader's ticket under its own number, ahead of the
-/// tickets it minted itself, and counts its age from that filing: the
-/// band's earliest ticket is then younger than the one behind it. Such a
-/// ticket joins no line, and the ring gives no turn while it is the
-/// band's earliest. Here it does not fit, the second ticket is starved,
-/// and the third one, which fits, waits. In a line, the older ticket had
-/// the pass ask it its age, and the third ticket took a turn by the ring.
+/// No ticket passes one that waited half its wait behind a leader change.
+/// A new leader files an older leader's ticket under its own number,
+/// ahead of the tickets it minted itself, and counts its age from that
+/// filing: the band's earliest ticket is then younger than the one behind
+/// it. Such a ticket joins no line, and the ring gives no turn while it is
+/// the band's earliest. Here it does not fit, the second ticket waited
+/// half its wait, and the third one, which fits, waits. In a line, the
+/// older ticket had the pass ask it its age, and the third ticket took a
+/// turn by the ring.
 #[test]
 fn an_older_leaders_ticket_joins_no_line_and_no_tenant_passes_behind_it() {
     let (older, term) = (2 << LeaseId::MINTED_UNDER, 3 << LeaseId::MINTED_UNDER);
@@ -632,7 +649,10 @@ fn an_older_leaders_ticket_joins_no_line_and_no_tenant_passes_behind_it() {
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     let waits = [first, second, third].map(|id| stands(&tickets, id));
-    assert_eq!(waits, [None; 3], "the second is starved: nobody passes it");
+    assert_eq!(
+        waits, [None; 3],
+        "nobody passes the second at half its wait"
+    );
 }
 
 /// An order keeps rings from the first ticket that joins a line, and none

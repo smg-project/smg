@@ -127,6 +127,14 @@ impl BandTerms {
         self.bands.0 <= band && band <= self.bands.1
     }
 
+    /// The age from which no ticket of the entry's bands passes one that
+    /// waited it, in milliseconds: half of the longest wait (the queue's
+    /// `timeout_ms`), rounded up to a whole millisecond. No word of the
+    /// queue states it.
+    pub(crate) const fn passed_until_ms(&self) -> u32 {
+        self.queue_timeout_ms.div_ceil(2)
+    }
+
     /// Whether `order` gives every turn of its band, the earliest
     /// ticket's too. `fifo` and `first-fit` do not: under them a band's
     /// earliest ticket takes its turn by arrival where it fits. That is
@@ -148,6 +156,9 @@ pub(crate) struct BandEntries {
     /// Whether one of them states the age at which its first ticket is
     /// starved ([`Self::ages`]).
     ages: bool,
+    /// Whether one of them ages or says an order other than `fifo`
+    /// ([`Self::passes`]): one byte, so a turn reads no second word.
+    passes: bool,
     /// The entries that state that age, each by its place among `entries`,
     /// the lowest band's first ([`Self::ageing`]). A place behind the last
     /// of them names no entry: no count of them is kept.
@@ -230,6 +241,7 @@ impl BandEntries {
         entries: [BandTerms::NOTHING; Self::MOST],
         listed: 0,
         ages: false,
+        passes: false,
         aged: [u8::MAX; Self::MOST],
         level_tops: [0; Self::MOST],
         lowered: 0,
@@ -280,6 +292,7 @@ impl BandEntries {
             aged.sort_unstable_by_key(|&at| table.get(usize::from(at)).map(|entry| entry.bands.0));
         }
         entries.apart = entries.chosen != 0;
+        entries.passes = entries.ages || entries.chosen != 0;
         let own = table.map(|entry| (entry.bands, entry.limit_percent));
         entries.lowering(own.into_iter().take(usize::from(entries.listed)))
     }
@@ -426,18 +439,29 @@ impl BandEntries {
         self.listed == 0
     }
 
-    /// Whether an entry ages: the one word of the entries that a turn's
-    /// choice reads. Where none does, an order's turns are chosen as
-    /// under a document whose queues give none.
+    /// Whether an entry ages: it states the age at which its first ticket
+    /// is starved. The word of the entries that an arrival reads ahead of
+    /// its own booking, and by which the tickets' counter writes the end
+    /// `aged`. Where none does, no ticket goes ahead of a higher band.
     pub(crate) const fn ages(&self) -> bool {
         self.ages
+    }
+
+    /// Whether a turn runs a pass ahead of its order's own turns: an entry
+    /// ages ([`Self::ages`]), whose starved tickets go first, or says an
+    /// order other than `fifo` ([`Self::chooses`]), whose band has a pass.
+    /// The one word of the entries that a turn's choice reads. Where
+    /// neither stands, an order's turns are chosen as under a document
+    /// whose queues give none.
+    pub(crate) const fn passes(&self) -> bool {
+        self.passes
     }
 
     /// Whether an entry says an order other than `fifo`: the word of the
     /// entries that the filing of a ticket reads. Where none does, no
     /// ticket passes another, as under a document whose queues give none. A
     /// band reads its own entry's order ([`Self::order_of`]). Such an
-    /// entry ages: the validator refuses one that states no threshold.
+    /// entry need not age: an order asks for no threshold.
     pub(crate) const fn chooses(&self) -> bool {
         self.chosen != 0
     }
@@ -476,12 +500,13 @@ impl BandEntries {
     }
 
     /// The order of the tickets of `band` (its queue's `order`), with the age
-    /// at which one of them is starved, in milliseconds: the words of the
+    /// from which no ticket of the band passes one that waited it, in
+    /// milliseconds ([`BandTerms::passed_until_ms`]): the words of the
     /// entry that names the band. A band that no entry names is `fifo`,
     /// and reads no age.
     pub(crate) fn order_of(&self, band: i32) -> (QueueOrder, u32) {
         self.of_band(band).map_or((QueueOrder::Fifo, 0), |entry| {
-            (entry.queue_order, entry.starvation_threshold_ms)
+            (entry.queue_order, entry.passed_until_ms())
         })
     }
 
@@ -555,12 +580,16 @@ impl BandEntries {
         aged.map_while(|&at| self.entries.get(usize::from(at)))
     }
 
+    /// The entries the document's queues give, in the document's order.
+    pub(crate) fn stated(&self) -> impl Iterator<Item = &BandTerms> {
+        self.entries.iter().take(usize::from(self.listed))
+    }
+
     /// What the entry that names `band` says: `None` for a band that no
     /// entry names. No band stands in two entries, so the first that
     /// names it is the one.
     pub(crate) fn of_band(&self, band: i32) -> Option<&BandTerms> {
-        let mut listed = self.entries.iter().take(usize::from(self.listed));
-        listed.find(|entry| entry.names(band))
+        self.stated().find(|entry| entry.names(band))
     }
 }
 

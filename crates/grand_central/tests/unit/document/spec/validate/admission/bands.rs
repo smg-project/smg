@@ -273,43 +273,34 @@ fn a_queues_threshold_stands_under_its_longest_wait() {
     assert!(written(&unaged)[0].get("starvation_threshold_ms").is_none());
 }
 
-/// A queue states the order of its bands' waiting tickets. `fifo` is the
-/// default, and a queue may write it with no other word. `first-fit`,
-/// `best-fit`, `smallest-first` and `tenant-fair` let a ticket pass an
-/// earlier one, so each is taken only beside the queue's threshold. The
-/// document writes the word back as it was written, and a queue that
-/// states none writes none.
+/// A queue may state any order with a threshold or with none. The
+/// document writes both words as stated and omits each word left out.
 #[test]
-fn a_queues_order_but_fifo_needs_its_threshold() {
+fn a_queue_states_any_order_with_a_threshold_or_with_none() {
     let ordered = |order: &str, starves: Option<u32>| {
         let mut words = json!({ "order": order });
         if let Some(starves) = starves {
             words["starvation_threshold_ms"] = json!(starves);
         }
-        queues(json!([queue_with(json!({ "min": 0, "max": 0 }), words)]))
+        json!([queue_with(json!({ "min": 0, "max": 0 }), words)])
     };
-    let path = "admissions.held.scheduler.queues[0].order";
-    let plain = ordered("fifo", None);
-    assert!(plain.validate().is_ok());
-    assert_eq!(listed(&plain)[0].order, Some(QueueOrder::Fifo));
-    assert!(ordered("fifo", Some(500)).validate().is_ok());
-
-    let passing = [
+    let orders = [
+        ("fifo", QueueOrder::Fifo),
         ("first-fit", QueueOrder::FirstFit),
         ("best-fit", QueueOrder::BestFit),
         ("smallest-first", QueueOrder::SmallestFirst),
         ("tenant-fair", QueueOrder::TenantFair),
     ];
-    for (word, order) in passing {
-        let stated = ordered(word, Some(500));
-        assert!(stated.validate().is_ok(), "{word}");
-        assert_eq!(listed(&stated)[0].order, Some(order));
-        assert_eq!(written(&stated)[0]["order"], word);
-
-        let unaged = ordered(word, None);
-        assert_eq!(refused_field(&unaged), bad(path, word));
-        let words = refusal(&unaged).to_string();
-        assert!(words.contains("`starvation_threshold_ms`"), "{words}");
+    for (word, order) in orders {
+        for threshold in [Some(500), None] {
+            let words = ordered(word, threshold);
+            let stated = queues(words.clone());
+            assert!(stated.validate().is_ok(), "{words}");
+            let held = listed(&stated);
+            assert_eq!(held[0].order, Some(order));
+            assert_eq!(held[0].starvation_threshold_ms, threshold);
+            assert_eq!(written(&stated), words);
+        }
     }
 
     let unordered = queues(json!([queue(json!({ "min": 0, "max": 0 }))]));
@@ -324,7 +315,7 @@ fn a_queues_order_but_fifo_needs_its_threshold() {
 /// every host takes the same admission where no binding names it.
 #[test]
 fn a_host_that_states_no_tenant_refuses_the_tenant_fair_order() {
-    let fair = json!({ "order": "tenant-fair", "starvation_threshold_ms": 500 });
+    let fair = json!({ "order": "tenant-fair" });
     let listed = json!([
         queue(json!({ "min": 1, "max": 100 })),
         queue_with(json!({ "min": 0, "max": 0 }), fair.clone()),

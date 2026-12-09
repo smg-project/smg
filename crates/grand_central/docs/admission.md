@@ -13,9 +13,9 @@ None of it is built, so this page still states the step as main has it.
 | [The values and the pool](#the-values-and-the-pool) | The words `pool`, `used`, `capacity_per_worker`, `headroom` and `reopen` go or are renamed. |
 | [The sums and the workers that count](#the-sums-and-the-workers-that-count) | One test, each worker by itself: the scheduler holds a request only while every worker of its role is overloaded. Here a load limit is summed over a pool's workers. |
 | [What a load limit is not](#what-a-load-limit-is-not) | "No threshold in a spec" ends. The two overload thresholds become two limits built into `has-capacity`, and a spec may write others. |
-| [A scheduler by band](#a-scheduler-by-band) | A scheduler has up to eight queues, each of one priority value, and `starvation_threshold_ms` keeps one job. |
+| [A scheduler by band](#a-scheduler-by-band) | A scheduler has up to eight queues, each of one priority value. |
 | The same section, on preemption | A queue's `preemptible` says how far an eviction reaches. An evicted request whose client received nothing is put back in its queue, where main answers 503. |
-| [The order inside a band](#the-order-inside-a-band) | The five orders stand. Inside a queue the priority number plays no part, and no order needs `starvation_threshold_ms`. |
+| [The order inside a band](#the-order-inside-a-band) | The five orders stand. Inside a queue the priority number plays no part. |
 | [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here a gateway states no count of gateways, and takes the whole. |
 | [The SMG gateway](#the-smg-gateway) | The prefill admission does not stay the gateway's. Under a spec the gateway's own prefill admission and decode admission do not apply. |
 | The same section, on its answers | A full queue and a wait that ran out answer 503 by default, and a block `refusal` may state another status. |
@@ -877,6 +877,7 @@ Decision 57 gave the block these three parts.
 - **Ageing.**
   A queue's first ticket in the order is starved once it has waited the queue's threshold.
   Where room opens, starved tickets are tried first, the lowest band's before the others, each against the load limit's whole ceiling.
+  A queue without a threshold has no starved ticket under any order.
 
 - **A starved ticket that fits** goes ahead of every higher band, and ahead of an arriving request.
   Where none fits, the order goes on without them.
@@ -1032,26 +1033,29 @@ The fragment leaves out the scheduler's `mode`, `retry_after_s` and `size`, and 
 Built: the word in a queue of `scheduler.queues`, with `fifo`, `first-fit`, `best-fit`, `smallest-first` and `tenant-fair`, as far as [Build order](#build-order) says.
 
 Bands stay strict among themselves, but for a starved ticket.
-The word stands in a queue of `scheduler.queues`, beside the threshold that it needs, and its default is `fifo`.
+The word stands in a queue of `scheduler.queues`, with a threshold or with none, and its default is `fifo`.
+Under every other order a ticket may pass an earlier one of its band until that one has waited half the queue's `timeout_ms`.
+That half is rounded up to a whole millisecond and counted from the earlier ticket's issue.
 Decisions 35, 36, 52, 53, 58 and 59 are this section's.
 
 | `order` | The ticket that goes next | What it reads | Its bound and its cost | Its risk | Recommended |
 |---|---|---|---|---|---|
 | `fifo` | The earliest. No ticket passes it. | The order of arrival. | One look a turn. | A large first ticket holds back small ones that would fit. | Built: it is the hold's order, and the default. |
-| `first-fit` | The earliest candidate. | Each ticket's part, which a ticket keeps. | The band's first 32 tickets: a look at the first, then at each part that can fit on the measure. The measure is read anew behind each ticket that goes. | Small tickets pass a large one until it has waited its entry's threshold. | Built. |
+| `first-fit` | The earliest candidate. | Each ticket's part, which a ticket keeps. | The band's first 32 tickets: a look at the first, then at each part that can fit on the measure. The measure is read anew behind each ticket that goes. | Small tickets may pass a large one until it has waited half the queue's `timeout_ms`. | Built. |
 | `best-fit` | The candidate that leaves the least room on the measure load limit. Behind its pass, the band's earliest ticket where it fits. | The same parts, and each load limit's room. | The same 32 tickets: one read of the measure a turn, then 32 looks at the most. | Large tickets go first: the wait at the head that `first-fit` ends. | Built. |
-| `smallest-first` | The smallest candidate. Behind its pass, the band's earliest ticket where it fits. | Each ticket's part: its tokens left to prefill where a load limit reads them, and else its prompt's tokens. | The band's 32 smallest tickets, one look each, from a second order by size: at a filing two searches, one insert and one lookup more. | Large prompts wait until they have waited their entry's threshold. A prompt's size is not its work: nobody knows the output's. | Built. |
+| `smallest-first` | The smallest candidate. Behind its pass, the band's earliest ticket where it fits. | Each ticket's part: its tokens left to prefill where a load limit reads them, and else its prompt's tokens. | The band's 32 smallest tickets, one look each, from a second order by size: at a filing two searches, one insert and one lookup more. | Smaller prompts may pass a large one until it has waited half the queue's `timeout_ms`. A prompt's size is not its work: nobody knows the output's. | Built. |
 | `tenant-fair` | Tenants by turns: the next tenant whose earliest ticket is a candidate. Behind the pass, the band's earliest ticket where it fits. | Each ticket's tenant, which its host must state, and that ticket's part. | A ring of the tenants that wait: one look at a tenant's earliest ticket, a pass's turns and 32 more at the most. | One tenant can still fill the queue, so it needs a size by tenant too. | Built. |
 
 **One criterion of fit serves every order.**
 A ticket is a *candidate* where its part fits every load limit of its admission now, each load limit by its own size, under its band's ceiling.
-An order's reach is 32 tickets of one band, and no ticket passes a starved one.
+An order's reach is 32 tickets of one band, and no ticket passes one that has waited half the queue's `timeout_ms`.
 `fifo` asks it of the first ticket alone, and `first-fit` takes the earliest candidate.
 `first-fit` and `best-fit` reach the band's first 32 tickets, `smallest-first` its 32 smallest, and `tenant-fair` the earliest ticket of each of 32 tenants.
 
 Under `best-fit`, `smallest-first` and `tenant-fair` the order's pass goes first at every turn.
 Behind it the band's earliest tickets take their turns by arrival, each while it fits: behind the order's reach the band goes by arrival.
 The first one that does not fit ends the turn: no lower band goes, and the ticket is tried again at the next turn.
+Once the band's earliest ticket has waited half the queue's `timeout_ms`, the pass gives no turn, and the band goes by arrival.
 
 An order of one ticket has nothing to choose among: where it is woken, `first-fit`, `best-fit` and `smallest-first` run no pass over it.
 Its ticket is tried by arrival, and takes the turn that a pass would give it.
@@ -1063,7 +1067,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   The booking judges again: where the room went to another request it books nothing, and the pass goes on.
 
 - **A pass** reads the first 32 tickets of one band, in their order, and gives each one that fits its turn.
-  It ends at the first ticket that waited its entry's threshold, and at a measure load limit that stands at its ceiling.
+  It ends at the first ticket that has waited half the queue's `timeout_ms`, and at a measure load limit that stands at its ceiling.
 
 - **Behind its first look a pass reads the measure load limit**, as `best-fit` does.
   A later ticket gets a look only where its part can fit on the measure.
@@ -1101,8 +1105,8 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   A ticket whose booking lost its room is passed for the rest of the pass.
   The pass ends at the first choice with no candidate, or once 32 bookings were lost.
 
-- The reach ends at the first ticket that waited its entry's threshold, as the walk of `first-fit` does.
-  So no ticket passes a starved one, behind a leader change too.
+- As under `first-fit`, the reach ends at the first ticket that has waited half the queue's `timeout_ms`, even after a leader change.
+  While the band's earliest ticket has waited that long, the band goes by arrival.
 
 - Its cost, where room opens: one read of the measure, then each of the 32 tickets' parts set against it.
   Only a ticket that can fit on the measure and would leave less than the choice so far gets a look: 32 looks a turn at the most.
@@ -1146,7 +1150,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   Where a ticket took its turn the pass runs again, over the 32 smallest that then wait.
 
 - A starved ticket is found in the order of arrival, as under every order.
-  While the band's earliest ticket is starved, or is not filed by size, no pass by size runs, and the band is `fifo`.
+  The band goes by arrival while its earliest ticket has waited half the queue's `timeout_ms` or is not filed by size.
   Behind a first ticket filed by size, no ticket has waited longer.
 
 - Behind the turn by arrival of a ticket not filed by size, the band's next tickets go by arrival too, each while it fits.
@@ -1161,7 +1165,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 - A pass takes no look at a ticket that states the part of the one it last found too large, on the same pools.
   The same part gets the same answer, since a pass's turns only take room.
 
-- Large prompts wait: one goes once it has waited its entry's threshold, or once nothing smaller waits.
+- Smaller prompts that fit may pass a large one until it has waited half the queue's `timeout_ms`.
   A prompt's size is not its work: nobody knows the output's.
 
 **`tenant-fair`, as built.**
@@ -1189,7 +1193,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   It ends at the ring's end, or once 32 tenants gave no turn.
 
 - A starved ticket is found in the band's order of arrival, as under every order.
-  While the band's earliest ticket is starved, or stands in no line, no tenant takes a turn by the ring, and the band is `fifo`.
+  The band goes by arrival while its earliest ticket has waited half the queue's `timeout_ms` or stands in no tenant's line.
 
 - The band keeps the ring and each waiting tenant's line, beside its order of arrival.
   A ticket's record keeps no tenant: a ticket of any other order grows by nothing.
@@ -1213,9 +1217,10 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   Behind the turn by arrival of a ticket in no line, the band's next tickets go by arrival too, each while it fits.
   The ring gives turns again at the next turn.
 
-- **Every order but `fifo` needs ageing.**
-  The validator refuses one in a band with no `starvation_threshold_ms`.
-  No ticket of its band passes a starved one, so past the threshold the band is `fifo` again.
+- **The two ages are independent.**
+  The validator accepts each order with or without `starvation_threshold_ms`.
+  The queue's first waiting ticket is starved at the threshold and tried ahead of higher bands when room opens.
+  Inside a band, passing stops for each ticket at half the queue's `timeout_ms`, with no separate setting.
 
 - **An order changes who goes, and never how much room is handed out.**
   A ticket that passes books its part as any turn does.
@@ -2165,6 +2170,7 @@ The cells to count, head against parent:
   `--admission enforced-stopped` times an order that is woken at a full load limit and stops at its first ticket.
 
 - Any other order: `--order W` lists an entry that says the order `W` and ages, so `--order first-fit` is `--bands 3`.
+  `--no-threshold 1` has that entry state the order alone.
 
 - A queue's own ceiling: `--own-ceiling 1` has the queue of the requests' band state one, and `--own-ceiling 2` the queues under that band alone, under an `--admission` that holds that band.
 
@@ -2323,7 +2329,7 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
 36. The orders that are built.
     Recommended: all five, `fifo` and `first-fit` first, and every order but `fifo` with a reach of 32: tickets, or under `tenant-fair` tenants.
     Each of the five orders is built.
-    Every order but `fifo` requires a threshold.
+    No order needs a threshold.
 
 Decisions 37 to 45 are the rows of [The road for the gateway's flags](#the-road-for-the-gateways-flags).
 Each row's last cell is its recommendation.
@@ -2365,7 +2371,7 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
 
 53. The meaning of `best-fit`: the candidate that leaves the least room on the tightest load limit that sizes a request.
     Recommended: define it so, and build it.
-    The value `best-fit` of `order` is built, in a queue that states a threshold, as decision 36 says.
+    The value `best-fit` of `order` is built, as decision 36 says.
 
 54. The word in the place of `lines`.
     Recommended: the first candidate of [A word for lines](#a-word-for-lines).

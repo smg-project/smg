@@ -1,16 +1,18 @@
 //! The order inside a band, in the file of tickets: under a queue's entry
 //! that says `first-fit`, the earliest ticket of the order's first band
-//! that fits takes its turn where the first one does not. Nobody
-//! passes a starved ticket, and bands stay strict among themselves.
+//! that fits takes its turn where the first one does not. The walk ends
+//! at the first ticket that waited half its queue's longest wait. It
+//! stays within the band.
 //!
 //! Where an entry says an order other than `fifo`, each filing takes one
 //! look at its own part ([`File::fits_behind`]). A case that counts the
 //! looks of a turn sets the count to nothing behind its filings.
 
 use super::*;
-use crate::engine::{framework::admission::BandTerms, in_process::tickets::order::Starved};
+use crate::engine::{framework::admission::BandTerms, in_process::tickets::order::Waited};
 
-/// The age the cases' entries state: half a second.
+/// Half the one-second wait. From this age no ticket of the band passes
+/// one that waited it.
 const AGE: Duration = Duration::from_millis(500);
 
 /// A part too large for the cases' rooms, which take one of eight tokens
@@ -20,20 +22,22 @@ const LARGE: Part = Part {
     uncached: 0,
 };
 
-/// One entry for the bands from `bands.0` to `bands.1`, which ages at half
-/// a second, reads the room whole and is `fifo`.
+/// A `fifo` entry for `bands` that reads the room whole. Its longest
+/// wait is one second and it states no starvation threshold. The band's
+/// order reads [`AGE`] as half that wait.
 fn entry(bands: (i32, i32)) -> BandTerms {
     BandTerms {
         bands,
-        queue_timeout_ms: 10_000,
-        starvation_threshold_ms: 500,
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
         queue_size: 64,
         queue_order: QueueOrder::Fifo,
         limit_percent: 100,
     }
 }
 
-/// [`entry`] with the order `first-fit`.
+/// [`entry`] with the order `first-fit`. A ticket that waited half a
+/// second ends the walk.
 fn first_fit(bands: (i32, i32)) -> BandTerms {
     BandTerms {
         queue_order: QueueOrder::FirstFit,
@@ -43,7 +47,7 @@ fn first_fit(bands: (i32, i32)) -> BandTerms {
 
 /// A document whose one room has no free place, takes a part of eight
 /// tokens at the most and holds 64 tickets. It lists an entry for each
-/// range of `entries`, with whether the entry's order is `first-fit`.
+/// range of `entries`, using [`first_fit`] or the `fifo` [`entry`].
 fn fitting(entries: &[((i32, i32), bool)]) -> Spec {
     let listed = entries.iter().map(|&(bands, chooses)| {
         if chooses {
@@ -82,8 +86,8 @@ fn again(band: i32, id: u64) -> Asked<'static> {
 }
 
 /// A document whose one room counts tokens and holds 64 tickets, under one
-/// entry for band -100 that says `first-fit`: a part fits by its size, and
-/// the room's measure states the tokens that are left.
+/// [`first_fit`] entry for band -100. A part fits by its size, and the
+/// room's measure states the tokens that are left.
 fn sized() -> Spec {
     let pool = Pool {
         by_tokens: Cell::new(true),
@@ -308,11 +312,10 @@ fn a_turn_that_fills_the_room_leaves_one_look_behind_it() {
     assert_eq!(spec.pool().booked.get(), 64);
 }
 
-/// Nobody passes a starved ticket. At its threshold the band's first
-/// ticket is starved: it is tried first, and where it does not fit the
-/// band is `fifo` again. A millisecond under that age a ticket passes it.
+/// A fitting ticket passes the first one a millisecond before half its
+/// longest wait. At half the wait the first ticket ends the walk.
 #[test]
-fn nobody_passes_a_starved_ticket() {
+fn nobody_passes_a_ticket_that_waited_half_its_wait() {
     let spec = fitting(&[((-100, -100), true)]);
     let (tickets, now) = (Tickets::default(), Instant::now());
     let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
@@ -321,42 +324,79 @@ fn nobody_passes_a_starved_ticket() {
     spec.pool().looks.set(0);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, small), None, "the first one is starved");
+    assert_eq!(stands(&tickets, small), None, "half the wait");
     assert_eq!(stands(&tickets, first), None, "and it does not fit");
     assert_eq!(spec.pool().looks.get(), 0, "no look is taken behind it");
 
     let under = now + AGE - Duration::from_millis(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
-    assert_eq!(stands(&tickets, small), Some(Wait::Now), "not starved yet");
+    assert_eq!(
+        stands(&tickets, small),
+        Some(Wait::Now),
+        "under half the wait"
+    );
 }
 
-/// A pass ends at a starved ticket wherever it stands in the reach: the
-/// tickets ahead of it are read, and none behind it.
+/// The first ticket is starved at 100 ms and does not fit the whole room.
+/// A fitting ticket passes it at 100 and 4,999 ms. At half the ten-second
+/// wait the first ticket ends the walk.
 #[test]
-fn a_pass_ends_at_a_starved_ticket_inside_the_reach() {
+fn a_threshold_ends_no_pass() {
+    let entry = BandTerms {
+        queue_timeout_ms: 10_000,
+        starvation_threshold_ms: 100,
+        queue_size: TERMS.queue_size,
+        ..first_fit((-100, -100))
+    };
+    for (ms, passes) in [(100, true), (4_999, true), (5_000, false)] {
+        let pool = Pool {
+            entries: BandEntries::of([entry]),
+            largest: Cell::new(PART.tokens),
+            ..Pool::with_room(0)
+        };
+        let spec = Spec::default().with(ADMISSION, MODEL, pool);
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
+        let at = now + Duration::from_millis(ms);
+        let small = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, at));
+
+        spec.pool().free.set(1);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), at);
+        assert_eq!(stands(&tickets, first), None, "it does not fit");
+        assert_eq!(
+            stands(&tickets, small),
+            passes.then_some(Wait::Now),
+            "{ms} ms"
+        );
+    }
+}
+
+/// The second ticket waited half its longest wait. The walk looks at
+/// the ticket ahead of it and stops before the fitting ticket behind it.
+#[test]
+fn a_ticket_that_waited_half_its_wait_ends_the_walk_inside_the_reach() {
     let spec = fitting(&[((-100, -100), true)]);
     let (tickets, now) = (Tickets::default(), Instant::now());
     // The first ticket was filed half a second behind the second one's
     // clock: an older leader's number stands so in a new leader's file.
     let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now + AGE));
-    let starved = held(tickets.admit(&large(-100, 2), spec.pool(), &spec, now));
+    let second = held(tickets.admit(&large(-100, 2), spec.pool(), &spec, now));
     let small = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now + AGE));
 
     spec.pool().looks.set(0);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(spec.pool().looks.get(), 1, "the first alone is read");
-    for id in [first, starved, small] {
+    for id in [first, second, small] {
         assert_eq!(stands(&tickets, id), None, "nobody passes ticket 2");
     }
 }
 
-/// A ticket is asked its age ahead of the measure. A starved ticket whose
-/// part asks more than the measure's room ends the pass as any starved
-/// one does: the measure would have given it no look and let the pass go
-/// on, and the small ticket behind it would have passed it.
+/// The walk checks the ticket's age before measuring its part. A ticket
+/// that waited half its longest wait ends the walk even when its part
+/// asks more than the room left on the measure.
 #[test]
-fn a_starved_ticket_over_the_measures_room_ends_the_pass() {
+fn a_ticket_that_waited_half_its_wait_ends_the_walk_before_its_part_is_measured() {
     let spec = sized();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let file = |tokens, seed, at| {
@@ -373,7 +413,7 @@ fn a_starved_ticket_over_the_measures_room_ends_the_pass() {
     // The first ticket was filed half a second behind the second one's
     // clock, as in the case above.
     let first = file(64, 1, now + AGE);
-    let starved = file(32, 2, now);
+    let second = file(32, 2, now);
     let small = file(8, 3, now + AGE);
 
     spec.pool().looks.set(0);
@@ -381,29 +421,32 @@ fn a_starved_ticket_over_the_measures_room_ends_the_pass() {
     spec.pool().booked.set(56);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(spec.pool().looks.get(), 1, "the first alone is read");
-    for id in [first, starved, small] {
+    for id in [first, second, small] {
         assert_eq!(stands(&tickets, id), None, "nobody passes ticket 2");
     }
 }
 
-/// What says a ticket starved answers as the clock's own subtraction
-/// does: at the threshold and a step on both sides of it, with no
-/// threshold at all, with one that the clock holds no time for, and for a
+/// What says that a ticket waited an age answers as the clock's own
+/// subtraction does: at the age and a step on both sides of it, with no
+/// age at all, with one that the clock holds no time for, and for a
 /// ticket issued behind the pass's instant.
 #[test]
 fn a_tickets_age_is_one_compare_of_two_times() {
     let now = Instant::now() + Duration::from_secs(3600);
     let step = Duration::from_nanos(1);
     let ages = [Duration::ZERO, step, AGE - step, AGE, AGE + step];
-    for threshold in [Duration::ZERO, AGE, Duration::MAX] {
-        let starved = Starved::of((-100, now, threshold));
-        let issues = ages.map(|age| now - age).into_iter().chain([now + AGE]);
+    for age in [Duration::ZERO, AGE, Duration::MAX] {
+        let waited = Waited::of((-100, now, age));
+        let issues = ages
+            .map(|offset| now - offset)
+            .into_iter()
+            .chain([now + AGE]);
         for issued in issues {
-            let waited = now.saturating_duration_since(issued);
+            let elapsed = now.saturating_duration_since(issued);
             assert_eq!(
-                starved.at(issued),
-                waited >= threshold,
-                "waited {waited:?}, the threshold {threshold:?}"
+                waited.at(issued),
+                elapsed >= age,
+                "waited {elapsed:?}, age {age:?}"
             );
         }
     }
@@ -487,11 +530,11 @@ fn an_arrival_that_fits_is_chosen_behind_its_filing() {
     );
 }
 
-/// The pass behind a filing is the order's own. It passes no starved
-/// ticket, reaches no further, reads no band but the order's first, and
-/// runs on the room of the document in force alone. Each line states what
-/// became of the ticket filed, and the looks its filing took: its own comes
-/// first.
+/// The pass behind a filing is the order's own. It passes no ticket that
+/// waited half its wait, reaches no further, reads no band but the order's
+/// first, and runs on the room of the document in force alone. Each line
+/// states what became of the ticket filed, and the looks its filing took:
+/// its own comes first.
 #[test]
 fn the_pass_behind_a_filing_keeps_the_rules_of_a_pass() {
     let now = Instant::now();
@@ -501,7 +544,7 @@ fn the_pass_behind_a_filing_keeps_the_rules_of_a_pass() {
         (stands(tickets, id), spec.pool().looks.get())
     };
 
-    // Behind a starved ticket: the pass ends there.
+    // The first ticket waited half its longest wait, so the pass ends there.
     let (spec, tickets) = (fitting(&[((-100, -100), true)]), Tickets::default());
     let _first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
     spec.pool().free.set(1);
@@ -617,24 +660,48 @@ fn an_ask_that_states_its_waiting_ticket_runs_no_pass() {
 }
 
 /// The entries say `first-fit` where one of them does: the one word that
-/// an order and a filing read of them. A band reads its own entry's
-/// order, with the entry's threshold, and a band that no entry names is
-/// `fifo`.
+/// an order and a filing read of them. A turn runs its pass where an entry
+/// ages or says an order other than `fifo`. A band reads its own entry's
+/// order, with half the entry's wait, rounded up, and a band that no entry
+/// names is `fifo`.
 #[test]
 fn the_entries_say_first_fit_where_one_of_them_does() {
     let (low, high) = ((-100, -100), (-50, -50));
     assert!(!BandEntries::NONE.chooses());
+    assert!(!BandEntries::NONE.passes());
     let plain = BandEntries::of([entry(low), entry(high)]);
     assert!(!plain.chooses() && !plain.walks());
+    assert!(!plain.passes());
 
     let second = BandEntries::of([entry(low), first_fit(high)]);
     assert!(second.chooses());
+    assert!(second.passes() && !second.ages());
     assert!(second.walks(), "its first tickets go by arrival");
     assert!(!second.every_turn());
-    let threshold = 500;
-    assert_eq!(second.order_of(-50), (QueueOrder::FirstFit, threshold));
-    assert_eq!(second.order_of(-100), (QueueOrder::Fifo, threshold));
+    assert_eq!(second.order_of(-50), (QueueOrder::FirstFit, 500));
+    assert_eq!(second.order_of(-100), (QueueOrder::Fifo, 500));
     assert_eq!(second.order_of(0), (QueueOrder::Fifo, 0), "no entry");
+
+    let ageing = BandEntries::of([BandTerms {
+        queue_timeout_ms: 1_001,
+        starvation_threshold_ms: 500,
+        ..entry(low)
+    }]);
+    assert!(ageing.passes() && ageing.ages());
+    assert_eq!(ageing.order_of(-100), (QueueOrder::Fifo, 501));
+}
+
+/// Half the entry's longest wait is rounded up even at the shortest and
+/// longest waits a queue may state.
+#[test]
+fn half_a_wait_is_rounded_up_to_a_whole_millisecond() {
+    for (wait, half) in [(1, 1), (2, 1), (3, 2), (3_599_999, 1_800_000)] {
+        let terms = BandTerms {
+            queue_timeout_ms: wait,
+            ..BandTerms::NOTHING
+        };
+        assert_eq!(terms.passed_until_ms(), half, "{wait} ms");
+    }
 }
 
 /// A look writes no sum, so its room may go to another request ahead of

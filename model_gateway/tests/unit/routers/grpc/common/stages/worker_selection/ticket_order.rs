@@ -1,7 +1,7 @@
 //! The order of the tickets that a controller holds, over the gRPC stage.
-//! A queue of an admission's scheduler states the age past which a band's
-//! first ticket is starved, and the queue's order. The controller's
-//! spec states each, and the controller turns its tickets by them. A
+//! A queue of an admission's scheduler may state the age at which its
+//! first waiting ticket is starved. The order cases state the queue's
+//! order alone, and the controller turns its tickets by that order. A
 //! starved ticket takes the next room ahead of a higher band's ticket.
 //! Under `first-fit` a request that fits is placed while its band's first
 //! one waits. Under `best-fit` the request that leaves the least room is
@@ -212,15 +212,9 @@ async fn a_starved_pair_of_its_controller_takes_the_room_ahead_of_a_higher_band(
 
 /// [`banded_spec`] whose load limit sizes a request by its tokens, ten
 /// tokens a worker in the place of one send, on eight tickets a queue.
-/// Its queue of the band -100 says `order` as its order, under a
-/// threshold of half a minute: no ticket of a case is starved. The
-/// threshold stands under the minute that a ticket waits at the longest,
-/// as the validator asks.
+/// Its queue of the band -100 states `order` without a starvation threshold.
 fn sized_spec(order: &str) -> PolicySpec {
-    let words = serde_json::json!({
-        "starvation_threshold_ms": 30_000,
-        "order": order,
-    });
+    let words = serde_json::json!({ "order": order });
     let mut text = serde_json::to_value(banded_spec(words)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
     let sized = serde_json::json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 10 }]);

@@ -495,7 +495,7 @@ What the queue leaves over that part stays free for the bands above, and no queu
 A queue may state `starvation_threshold_ms` too: once its bands' first ticket has waited that long, it goes ahead of every higher band where it fits.
 Such a ticket is tried against each load limit's whole ceiling, whatever its queue's `limit_percent`.
 
-A queue that ages may also state `order`.
+A queue may also state `order`, with a threshold or with none.
 Under `first-fit` the earliest ticket of a band that fits goes where the band's first one does not.
 Under `best-fit` the ticket that fills the tightest load limit best goes, at every turn of the band.
 Under `smallest-first` the smallest ticket of a band that fits goes first.
@@ -563,7 +563,7 @@ admissions:                          # at most 16
           timeout_ms:                # required; the longest that a ticket of the queue waits
           limit_percent: 100         # the percent of each load limit's ceiling the queue's bands may fill
           starvation_threshold_ms:   # unset = no ageing
-          order: fifo                # fifo | first-fit | best-fit | smallest-first | tenant-fair; each but fifo needs starvation_threshold_ms
+          order: fifo                # fifo | first-fit | best-fit | smallest-first | tenant-fair
           can_preempt: false         # true only over another queue's band
 ```
 
@@ -616,7 +616,7 @@ A queue states what the scheduler keeps for a range of bands:
 | `timeout_ms` | The longest a ticket of those bands waits, from 1 to 3599999. | Required |
 | `limit_percent` | The percent of every load limit under which those bands' requests pass, but for a starved ticket: a whole number, 1 to 100, at most that of the queue above. | `100` |
 | `starvation_threshold_ms` | The age at which the first waiting ticket of those bands is starved, from 1 to under the queue's `timeout_ms`. | Unset: no ageing |
-| `order` | Which waiting ticket of a band goes next: `fifo`, or `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` in a queue that ages. | `fifo` |
+| `order` | Which waiting ticket of a band goes next: `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. | `fifo` |
 | `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower band out, before its first data frame. `true` only over another queue's band. | `false` |
 
 - `used` names no value of a request or of a candidate.
@@ -748,8 +748,12 @@ A queue states what the scheduler keeps for a range of bands:
 - A ticket stands in no line where it was filed while the queue said another order, or ahead of a waiting one behind a controller's change of leader.
   While such a ticket is the band's earliest, the ring gives no turn.
 
-- No ticket passes one that waited the queue's `starvation_threshold_ms`: past that age the band is `fifo` again.
-  So a queue that says `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` states a threshold, and the validator refuses one that states none.
+- Inside a band, no ticket passes one that has waited half the queue's `timeout_ms`.
+  That half is rounded up to a whole millisecond and counted from the earlier ticket's issue.
+  No field sets that age: an order needs no `starvation_threshold_ms`.
+
+- `first-fit` and `best-fit` stop reading at the first ticket that has waited that long.
+  Under `best-fit`, `smallest-first` and `tenant-fair`, the band goes by arrival while its earliest ticket has waited that long.
 
 - Bands stay strict among themselves: no lower band goes where no ticket of the first band fits.
   A request that arrives takes a ticket behind the waiting ones of its band, and the order may then choose it.

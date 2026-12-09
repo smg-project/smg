@@ -103,8 +103,10 @@
 //! reads on reads the 32 that stand. The run names its order (`--order`):
 //! the order's entry holds the tickets that stand, under the longest wait
 //! a queue states, and ages a millisecond under that wait, so none of them
-//! is shed or starved. The count beside `enforced-issue` under the same
-//! order is what a full reach costs a filing and a wake.
+//! is shed or starved. No ticket of the run waits half of that wait
+//! either, the age from which a ticket is passed no more. The count beside
+//! `enforced-issue` under the same order is what a full reach costs a
+//! filing and a wake.
 //!
 //! `--admission enforced-mix` has many callers take the tickets of one load
 //! limit, by the clock (`--seconds`, the bench's `threads` file). The
@@ -149,16 +151,21 @@
 //! `enforced-stopped` a pass over the one ticket that waits.
 //!
 //! `--order W`: the admission lists one queue for band 0 that says the
-//! order `W` by its word (`order`) and ages at 400 milliseconds, as
-//! every order but `fifo` asks. Under a run that times one caller's ticket
-//! the entry keeps the cap and the wait of `--bands`, so `--order
-//! first-fit` is the document of `--bands 3`. The entry of `enforced-reach`
-//! holds the tickets that stand instead, and ages a millisecond under its
-//! wait. Under `enforced-queue` the entry takes the other bands' cap and
-//! wait, which hold a ticket of every caller: the turns a second beside the
-//! same run under another order are what an order costs a queue with every
-//! caller in it. An order that the validator refuses stops the run in the
-//! validator's words.
+//! order `W` by its word (`order`) and ages at 400 milliseconds, so its
+//! cell pays the pass of the starved tickets too. Under a run that times
+//! one caller's ticket the entry keeps the cap and the wait of `--bands`,
+//! so `--order first-fit` is the document of `--bands 3`. The entry of
+//! `enforced-reach` holds the tickets that stand instead, and ages a
+//! millisecond under its wait. Under `enforced-queue` the entry takes the
+//! other bands' cap and wait, which hold a ticket of every caller: the
+//! turns a second beside the same run under another order are what an
+//! order costs a queue with every caller in it. An order that the
+//! validator refuses stops the run in the validator's words.
+//!
+//! `--no-threshold 1`: the queue of `--order W` states its order alone,
+//! with no `starvation_threshold_ms`. The count beside the same run
+//! without the switch is what the threshold costs a ticket under that
+//! order. A run that names its order takes the switch.
 //!
 //! `--sizes K`: the plain prompt is cut into `K` equal parts, and each
 //! request of a run of `enforced-queue` states its first part, its first
@@ -442,6 +449,10 @@ pub(super) fn fits(run: &Run) {
         "--order: its entry is the one entry of the requests' band, beside no --bands"
     );
     assert!(
+        !run.no_threshold || run.order.is_some(),
+        "--no-threshold: a run that names its order (--order)"
+    );
+    assert!(
         run.ticketed != Ticketed::Reach || run.order.is_some(),
         "--admission enforced-reach: a run that names its order (--order), whose entry holds the tickets that stand"
     );
@@ -689,18 +700,18 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         };
         // A queue of its own for the band of the run's requests, inside
         // the cap and under the wait that the other bands' queues state
-        // below. Where it ages, its threshold stands under its own wait. A
-        // queue that says `first-fit` ages too, as the validator asks. And
+        // below. Where it ages, its threshold stands under its own wait. And
         // one for the band over it under `--own-ceiling 1`, or for the band
         // under it under `--own-ceiling 2`.
         let mut own: Vec<(i32, String)> = Vec::new();
-        // The queue of a run that names its order. It ages, as every order
-        // but `fifo` asks. One caller's keeps the cap and the wait of
+        // The queue of a run that names its order. It ages too, but under
+        // `--no-threshold 1`. One caller's keeps the cap and the wait of
         // `--bands`. The queue of `enforced-queue` takes the cap and the
         // wait of the other bands, which hold a ticket of every caller. The
         // queue of `enforced-reach` holds the tickets that stand, under the
         // longest wait a queue states, and ages a millisecond under it: no
-        // ticket that stands is shed or starved while the run lasts.
+        // ticket that stands is shed or starved while the run lasts, and
+        // none waits half of that wait, from which it is passed no more.
         if let Some(order) = &run.order {
             let stands = run.ticketed == Ticketed::Reach;
             let sized = if stands {
@@ -710,8 +721,12 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             } else {
                 r#""size":4,"timeout_ms":500"#.to_owned()
             };
-            let age = if stands { LONGEST_MS - 1 } else { 400 };
-            let words = format!(r#"{sized},"starvation_threshold_ms":{age},"order":"{order}""#);
+            let words = if run.no_threshold {
+                format!(r#"{sized},"order":"{order}""#)
+            } else {
+                let age = if stands { LONGEST_MS - 1 } else { 400 };
+                format!(r#"{sized},"starvation_threshold_ms":{age},"order":"{order}""#)
+            };
             own.push((0, words));
         }
         if run.bands {
@@ -1177,6 +1192,7 @@ pub(super) fn word(run: &Run) -> String {
         _ => String::new(),
     };
     let order = match &run.order {
+        Some(order) if run.no_threshold => format!(" order={order} no-threshold"),
         Some(order) => format!(" order={order}"),
         None => String::new(),
     };

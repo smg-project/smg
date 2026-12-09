@@ -194,7 +194,7 @@ Every other load limit refuses it.
 | `timeout_ms` | integer | 1 to 3599999 | Required | The longest that a request of the queue's bands waits. |
 | `limit_percent` | integer | 1 to 100; at most the `limit_percent` of the queue above | `100` | The percent of every load limit's ceiling under which a request of the queue's bands passes, but for a starved ticket. |
 | `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age at which the first waiting request of the queue's bands is tried ahead of every higher band, against each load limit's whole ceiling. |
-| `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`; each but `fifo` needs `starvation_threshold_ms` | `fifo` | Which waiting request of a band goes next: the first, the earliest that fits, the tightest fit, the smallest that fits, or the next tenant's earliest that fits. |
+| `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair` | `fifo` | Which waiting request of a band goes next: the first, the earliest that fits, the tightest fit, the smallest that fits, or the next tenant's earliest that fits. |
 | `can_preempt` | boolean | `true` only where another queue's band lies under the queue | `false` | Whether a request of the queue's bands that would wait puts one placed request of a lower band out, before that request's first data frame. |
 
 A request whose band no queue takes is never held.

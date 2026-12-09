@@ -1893,7 +1893,10 @@ impl AdmissionRateLimit {
 
 /// The order in which the waiting tickets of one band take their turns
 /// where room opens, as a queue of an admission's scheduler states it.
-/// Bands stay strict among themselves, but for a starved ticket.
+/// Bands stay strict among themselves, but for a starved ticket. Under
+/// every order but `fifo` a ticket may pass an earlier one of its band,
+/// until that one waited half of the queue's `timeout_ms`, rounded up to
+/// a whole millisecond: from then on no ticket passes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -1902,21 +1905,18 @@ pub enum QueueOrder {
     #[default]
     Fifo,
     /// The earliest of the band's first 32 tickets whose part fits goes.
-    /// No ticket passes a starved one.
     FirstFit,
     /// Of the band's first 32 tickets whose part fits, the one that leaves
     /// the least room on the tightest load limit goes, at every turn of
-    /// the band. A tie goes to the earliest. No ticket passes a starved
-    /// one.
+    /// the band. A tie goes to the earliest.
     BestFit,
     /// The smallest of the band's 32 smallest tickets whose part fits
     /// goes: by its tokens left to prefill where a load limit of the
     /// admission reads them, and else by its prompt's tokens. A tie goes
-    /// to the earliest. No ticket passes a starved one.
+    /// to the earliest.
     SmallestFirst,
     /// Tenants take turns in a ring: the next tenant whose earliest ticket
     /// fits goes, and requests of no tenant take turns as one tenant.
-    /// No ticket passes a starved one.
     TenantFair,
 }
 
@@ -1964,14 +1964,14 @@ pub struct AdmissionQueue {
     /// queue's bands is starved: where room opens, it is tried ahead of
     /// every higher band, against each load limit's whole ceiling: its
     /// queue's `limit_percent` does not hold it back. From 1 to under the
-    /// queue's `timeout_ms`. Left out, the queue's tickets do not age.
+    /// queue's `timeout_ms`. Left out, the queue's tickets do not age:
+    /// that is its one job, and no order needs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
     pub starvation_threshold_ms: Option<u32>,
     /// The order of the waiting tickets of each of the queue's bands:
-    /// `fifo`, or `first-fit`, `best-fit`, `smallest-first` or
-    /// `tenant-fair`, each of which needs the queue's
-    /// `starvation_threshold_ms`. Left out, it is `fifo`.
+    /// `fifo`, `first-fit`, `best-fit`, `smallest-first` or
+    /// `tenant-fair`. Left out, it is `fifo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<QueueOrder>,
     /// Whether a request of the queue's bands that would wait may put one

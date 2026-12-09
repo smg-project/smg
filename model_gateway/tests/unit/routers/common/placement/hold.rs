@@ -35,8 +35,8 @@
 //! Three cases are of a band's queue order, under a load limit that sizes
 //! a request by its tokens. Room opens for a small request alone, behind a
 //! large one of its band. Under `fifo` it waits, and under `first-fit` it
-//! is placed while the large one waits. Past the queue's threshold no
-//! request passes the large one. The orders that choose among the tickets
+//! is placed while the large one waits. Past half the queue's longest wait
+//! no request passes the large one. The orders that choose among the tickets
 //! that fit have their cases in a file of their own ([`queue_orders`]).
 //!
 //! Twelve helpers serve the cases of other modules too. [`holding_spec`]
@@ -821,12 +821,9 @@ static IDS: [u32; 8] = [0; 8];
 
 /// [`banded_spec`] whose load limit sizes a request by its tokens: ten
 /// tokens a worker, in the place of one send. Its queue of the band -100
-/// states a threshold of ten seconds, and `order` as its order.
+/// states `order` without a starvation threshold.
 fn ordered_spec(order: &str) -> PolicySpec {
-    let words = serde_json::json!({
-        "starvation_threshold_ms": 10_000,
-        "order": order,
-    });
+    let words = serde_json::json!({ "order": order });
     let mut text = serde_json::to_value(banded_spec(words)).expect("the spec's text");
     let sized = serde_json::json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 10 }]);
     text["admissions"]["batch"]["load_limits"] = sized;
@@ -897,9 +894,9 @@ async fn under_fifo_a_small_request_waits_behind_a_large_one_that_does_not_fit()
 }
 
 /// Under `first-fit` the small request is placed while the large one
-/// waits. Room opens for the small request alone, under the queue's
-/// threshold: its turn comes past the band's first ticket, and it is
-/// placed with its ticket. The large request still waits.
+/// waits. Room opens for the small request alone before the large ticket
+/// has waited half the queue's longest wait. The small request passes it
+/// and is placed with its ticket. The large request still waits.
 #[tokio::test(start_paused = true)]
 async fn under_first_fit_a_small_request_is_placed_while_a_large_one_waits() {
     let (registry, policies) = ordered("first-fit");
@@ -912,21 +909,20 @@ async fn under_first_fit_a_small_request_is_placed_while_a_large_one_waits() {
     assert!(placed.is_ok(), "the small request is placed at its turn");
 }
 
-/// Past the queue's threshold no request passes the large one. The two
-/// requests wait eleven seconds, a second past the threshold: under a
-/// paused clock a ticket's age reads a moment short of the time slept.
-/// Room then opens for the small request alone, and neither goes: the
-/// large request is starved, and under `first-fit` no ticket passes a
-/// starved one.
+/// Under `first-fit` no request passes the large ticket once it has waited
+/// half the minute its queue allows ([`banded_spec`]). The two requests
+/// wait thirty-one seconds, a second past that half. Under a paused clock
+/// a ticket's age reads a moment short of the time slept. Room then opens
+/// for the small request alone, and both still wait.
 #[tokio::test(start_paused = true)]
-async fn past_its_threshold_no_request_passes_a_large_one_under_first_fit() {
+async fn past_half_its_wait_no_request_passes_a_large_one_under_first_fit() {
     let (registry, policies) = ordered("first-fit");
     let ([_stays, leaves], [mut large, mut small]) = small_behind_large(&registry, &policies);
-    tokio::time::sleep(Duration::from_secs(11)).await;
+    tokio::time::sleep(Duration::from_secs(31)).await;
     drop(leaves);
     tokio::time::sleep(PAST_A_PASS).await;
     let waits = futures::poll!(&mut small).is_pending();
-    assert!(waits, "no request passes the starved one");
+    assert!(waits, "no request passes the large one after half its wait");
     let waits = futures::poll!(&mut large).is_pending();
     assert!(waits, "the large request does not fit");
 }

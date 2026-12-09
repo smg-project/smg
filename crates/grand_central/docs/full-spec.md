@@ -475,7 +475,6 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | `scheduler`, required with a load limit | `scheduler`, written only where requests wait | Load limits may stand with no scheduler. |
 | `scheduler.queues`, 1 to 4 | `scheduler.queues`, 1 to 8 | More queues. |
 | `queues[].priority`, a range of `min` and `max` | `queues[].priority`, one value | A queue holds its priority and every number under it, down to the next queue. |
-| `queues[].starvation_threshold_ms`, which every order but `fifo` needs | `queues[].starvation_threshold_ms`, optional on every queue | One job: the queue's first request goes ahead of higher priorities. |
 | No key | `queues[].preemptible` | New: how far an eviction reaches into a queue's requests. An evicted request is put back in its queue. |
 | `tenants` | `tenants` | A tenant that a binding, a canary or a rate limit names is listed there. |
 | No key | `tenants.<id>.priority` | New: a tenant's own priority, for a request whose header states none. |

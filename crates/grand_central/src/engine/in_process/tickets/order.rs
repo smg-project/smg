@@ -28,35 +28,39 @@ pub(super) type Key = (Reverse<i32>, u64);
 pub(super) const REACH: usize = 32;
 
 /// What a pass asks its order with: the band, the pass's one instant, and
-/// the age at which a ticket of the band's entry is starved.
+/// the age from which no ticket of the band passes one that waited it:
+/// half of its queue's longest wait
+/// ([`BandEntries::order_of`](crate::engine::framework::admission::BandEntries::order_of)).
 pub(super) type Asks = (i32, Instant, Duration);
 
-/// Which tickets are starved at a pass's instant: those issued at that
-/// instant less their entry's threshold, or earlier. An order that asks
-/// each ticket of its reach its age takes this once a pass, and compares
-/// two times a ticket: the clock's own subtraction is a call a ticket.
+/// Which tickets waited an age at a pass's instant: those issued at that
+/// instant less the age, or earlier. An order that asks each ticket of
+/// its reach its age takes this once a pass, and compares two times a
+/// ticket: the clock's own subtraction is a call a ticket. The pass of
+/// the starved tickets asks an entry's first ticket the same way, by the
+/// age that its queue states.
 #[derive(Clone, Copy)]
-pub(super) struct Starved {
-    /// Whether the threshold is no time at all: every ticket is starved.
+pub(super) struct Waited {
+    /// Whether the age is no time at all: every ticket waited it.
     all: bool,
-    /// The latest issue time of a starved ticket. `None` where the clock
-    /// holds no time that early: no ticket is starved.
+    /// The latest issue time of a ticket that waited the age. `None`
+    /// where the clock holds no time that early: no ticket waited it.
     by: Option<Instant>,
 }
 
-impl Starved {
-    /// By a pass's asks: its instant less the threshold.
+impl Waited {
+    /// By a pass's asks: its instant less the age.
     #[inline(always)]
-    pub(super) fn of((_, now, threshold): Asks) -> Self {
+    pub(super) fn of((_, now, age): Asks) -> Self {
         Self {
-            all: threshold.is_zero(),
-            by: now.checked_sub(threshold),
+            all: age.is_zero(),
+            by: now.checked_sub(age),
         }
     }
 
-    /// Whether a ticket issued at `issued` is starved: whether it waited
-    /// the threshold or longer, as the clock's own subtraction answers
-    /// (`now.saturating_duration_since(issued) >= threshold`).
+    /// Whether a ticket issued at `issued` waited the age or longer, as
+    /// the clock's own subtraction answers
+    /// (`now.saturating_duration_since(issued) >= age`).
     #[inline(always)]
     pub(super) fn at(self, issued: Instant) -> bool {
         self.all || self.by.is_some_and(|by| issued <= by)
@@ -178,7 +182,7 @@ impl Order {
     /// it minted itself, and counts its age from that filing: such a
     /// ticket waited less than the ones behind it. In a line it would
     /// stand as the band's earliest ticket that the ring's pass asks its
-    /// age ([`super::File::pass`]), and a tenant would pass a starved
+    /// age ([`super::File::pass`]), and a tenant would pass an older
     /// ticket behind it. It joins none, and the ring gives no turn while
     /// it is the band's earliest. So every ticket behind a band's
     /// earliest one that stands in a line waited no longer than it.
@@ -466,8 +470,9 @@ pub(super) trait Chooses: Sized {
     /// ticket's too: what the entries say of its word
     /// ([`BandTerms::every_turn`](crate::engine::framework::admission::BandTerms::every_turn)).
     /// The pass of such an order goes ahead of the earliest ticket's own
-    /// turn, and asks that ticket its age first. While it is starved the
-    /// band is `fifo`, and the order is asked nothing.
+    /// turn, and asks that ticket its age first. Once it waited half of
+    /// its queue's longest wait the band is `fifo`, and the order is asked
+    /// nothing.
     const EVERY_TURN: bool;
 
     /// Where a pass over `band` of `order` starts. It is read ahead of

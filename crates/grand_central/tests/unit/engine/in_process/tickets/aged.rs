@@ -77,6 +77,38 @@ fn a_starved_ticket_takes_the_next_room_ahead_of_a_higher_band() {
     assert_eq!(ended(spec.pool()), [(-100, TicketEnd::Aged, AGE)]);
 }
 
+/// A lower `first-fit` entry states no threshold. Its ticket fits the
+/// room a millisecond before its deadline. It takes the room only when
+/// the higher ticket that does not fit leaves.
+#[test]
+fn a_ticket_of_an_entry_with_no_threshold_goes_ahead_of_no_higher_band() {
+    let lower = BandTerms {
+        queue_order: QueueOrder::FirstFit,
+        ..entry((-100, -11), 0)
+    };
+    let spec = ageing(&[lower, entry((-10, -1), 0)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let large = Asked {
+        part: Part { tokens: 64, ..PART },
+        ..asked(-10, 2)
+    };
+    let high = held(tickets.admit(&large, spec.pool(), &spec, now));
+
+    spec.pool().largest.set(PART.tokens);
+    spec.pool().free.set(1);
+    let wait = Duration::from_millis(lower.queue_timeout_ms.into());
+    let last = wait - Duration::from_millis(1);
+    for age in [Duration::ZERO, AGE, wait / 2, last] {
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now + age);
+        assert_eq!(stands(&tickets, low), None, "at {age:?}");
+        assert_eq!(stands(&tickets, high), None, "it does not fit");
+        assert_eq!(spec.pool().booked.get(), 0);
+    }
+    tickets.give_up(high, &spec, now + last);
+    assert_eq!(stands(&tickets, low), Some(Wait::Now), "it fits");
+}
+
 /// A starved ticket reads the room whole, whatever its own entry's ceiling
 /// and that of the entry over it. The highest entry states three quarters
 /// of the room here, up to the highest band there is, and the starved

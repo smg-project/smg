@@ -553,8 +553,8 @@ pub(super) fn bands_of(queue: &AdmissionQueue) -> (i32, i32) {
 
 /// The queues of a scheduler, under `at`: from one to four, each a range
 /// of bands, with no band in two of them and none between two of them,
-/// each of a queue's words in its range, and an order that the queue may
-/// state ([`refused_order`]). A queue states its size and its longest
+/// and each of a queue's words in its range. A queue may state any order,
+/// with a threshold or with none. A queue states its size and its longest
 /// wait: neither has a default. A written cap bounds each queue's size,
 /// and where none is written the sizes sum to one that a host keeps. A
 /// queue's own ceiling (`limit_percent`) is above 0 and at most 100, and
@@ -620,11 +620,6 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
             let reason = "a whole number from 1 to under the queue's `timeout_ms`";
             return Err(at.bad("starvation_threshold_ms", ms, reason));
         }
-        let ages = queue.starvation_threshold_ms.is_some();
-        let refused = queue.order.and_then(|order| refused_order(order, ages));
-        if let Some((written, reason)) = refused {
-            return Err(at.bad("order", written, reason));
-        }
     }
     // From the lowest queue to the highest the ranges make one range: the
     // engine holds one range of bands, and a band between two queues would
@@ -663,35 +658,6 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
         }
     }
     Ok(())
-}
-
-/// Why a queue may not state `order`, with the word as it is written:
-/// `None` for an order the queue may state. Every order but `fifo` lets a
-/// ticket pass an earlier one of its band, and only a starved ticket ends
-/// that, so such an order needs the queue's threshold (`ages`). Every
-/// order that the word lists is built.
-const fn refused_order(order: QueueOrder, ages: bool) -> Option<(&'static str, &'static str)> {
-    match order {
-        QueueOrder::Fifo => None,
-        QueueOrder::FirstFit | QueueOrder::BestFit | QueueOrder::SmallestFirst if ages => None,
-        QueueOrder::FirstFit => Some((
-            "first-fit",
-            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
-        )),
-        QueueOrder::BestFit => Some((
-            "best-fit",
-            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
-        )),
-        QueueOrder::SmallestFirst => Some((
-            "smallest-first",
-            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
-        )),
-        QueueOrder::TenantFair if ages => None,
-        QueueOrder::TenantFair => Some((
-            "tenant-fair",
-            "an order of a queue with no `starvation_threshold_ms`: state one, or write `fifo`",
-        )),
-    }
 }
 
 /// The range a refusal's retry hint is drawn from: both ends written, each

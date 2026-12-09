@@ -83,7 +83,7 @@ use tracing::info;
 use self::{
     best_fit::BestFit,
     first_fit::FirstFit,
-    order::{Asks, Chooses, Look, Order, Starved},
+    order::{Asks, Chooses, Look, Order, Waited},
     smallest_first::SmallestFirst,
     tenant_fair::TenantFair,
 };
@@ -1044,6 +1044,17 @@ impl Ticket {
         self.waiter.end(NOW);
     }
 
+    /// Whether no ticket of its band passes this one any more, at a pass
+    /// whose asks gave `waited`: it waited half of its queue's longest
+    /// wait, from its issue in this file. The orders that walk a band ask
+    /// each ticket here; the pass of an order that gives every turn asks
+    /// the band's earliest one by the clock's own subtraction
+    /// ([`File::pass`]).
+    #[inline(always)]
+    fn passed_no_more(&self, waited: Waited) -> bool {
+        waited.at(self.issued)
+    }
+
     /// The end the ticket counts where it ends by `end`: aged in the place
     /// of a turn's, where its turn came to it starved ([`Counts::Aged`]).
     fn counted_as(&self, end: TicketEnd) -> TicketEnd {
@@ -1236,12 +1247,14 @@ impl File {
     /// others wait. So it is on load limits no request asked yet, where a
     /// ticket waits across a pushed document ([`Tickets::applied`]).
     ///
-    /// Under a document whose queues age, the starved tickets
-    /// are tried ahead of the order ([`Self::starved`]), where a turn
-    /// books its part: a turn with nothing booked is no starved ticket's.
-    /// `ages` is that word of the room's entries ([`BandEntries::ages`]).
-    /// The caller reads it off the room it holds by its type: read here
-    /// it is a call through the room's table at every turn.
+    /// Under a document one of whose queues ages or says an order other
+    /// than `fifo`, a pass goes ahead of the order ([`Self::starved`]),
+    /// where a turn books its part: a turn with nothing booked is no
+    /// starved ticket's. `passes` is that word of the room's entries
+    /// ([`BandEntries::passes`]). The caller reads it off the room it
+    /// holds by its type: read here it is a call through the room's table
+    /// at every turn. The starved tickets of the queues that age are
+    /// tried first.
     /// Where an entry says an order other than `fifo`
     /// ([`BandEntries::walks`]), that pass goes on: the order's first
     /// tickets take their turns there too, with the tickets that may pass
@@ -1254,7 +1267,7 @@ impl File {
     /// to band by arrival, and a booking that failed in the pass books in
     /// them where a request ended in between: a lower band would then go
     /// by arrival, past its own order. One test of the pass's answer,
-    /// which a turn under entries that age pays: the pass told the room
+    /// which a turn that runs the pass pays: the pass told the room
     /// whether a ticket waits still, and the turn returns.
     ///
     /// Where the order keeps tickets by size, the turns below are given
@@ -1270,7 +1283,7 @@ impl File {
         admission: &str,
         model: &str,
         room: &dyn Room,
-        ages: bool,
+        passes: bool,
         lent: u64,
         now: Instant,
     ) {
@@ -1285,7 +1298,7 @@ impl File {
         };
         let unstaffed = room.unstaffed();
         let unlisted = !unstaffed && !order.is_empty() && room.unlisted();
-        if ages && !unstaffed && !unlisted && !order.is_empty() {
+        if passes && !unstaffed && !unlisted && !order.is_empty() {
             let waiting = (&mut *order, &mut held.waiting);
             if Self::starved::<true>(&mut self.tickets, &mut self.turned, waiting, room, now) {
                 return;
@@ -1400,7 +1413,7 @@ impl File {
     /// orders gives every turn ([`BandEntries::every_turn`]), the turn's
     /// pass ends with the turns of such a document
     /// ([`Self::turns_ahead`]): one test of the entries at its end, which
-    /// a turn under entries that age pays. An arrival's pass
+    /// a turn that runs the pass pays. An arrival's pass
     /// ([`Self::starved_ahead`]) does not go on: the arrival files a
     /// ticket, and its order may then choose it.
     ///
@@ -1415,8 +1428,8 @@ impl File {
     /// copy of them out of line, and each pass paid about fifty
     /// instructions for the call, counted with Callgrind.
     ///
-    /// Out of line: an order under a document whose entries do not age
-    /// runs none of it.
+    /// Out of line: an order under a document whose entries neither age
+    /// nor say an order other than `fifo` runs none of it.
     #[cold]
     #[inline(never)]
     fn starved<const TURN: bool>(
@@ -1455,9 +1468,9 @@ impl File {
                 };
                 let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
                 // One compare of two times, as an order's pass asks its
-                // tickets ([`Starved`]): the clock's own subtraction is a
+                // tickets ([`Waited`]): the clock's own subtraction is a
                 // call.
-                let starved = Starved::of((band.0, now, threshold)).at(ticket.issued);
+                let starved = Waited::of((band.0, now, threshold)).at(ticket.issued);
                 // Booked under each load limit's whole ceiling: a starved
                 // ticket takes the room that its queue's own ceiling
                 // (`limit_percent`) keeps from its band.
@@ -1576,7 +1589,7 @@ impl File {
             let first = order.range(run).next();
             let first = first.and_then(|(_, id)| self.tickets.get(id));
             let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
-            let starved = Starved::of((highest, now, threshold));
+            let starved = Waited::of((highest, now, threshold));
             first.is_some_and(|first| starved.at(first.issued))
         });
         (!starved).then_some((ticket.part, ticket.pools, ticket.band))
@@ -1594,8 +1607,7 @@ impl File {
     /// not in the turns that follow this call: a ticket that passes books
     /// room, and a ticket ahead of it that fits is owed that room first.
     /// So bands stay strict, and the pass is the band's where the order
-    /// stops. An entry that says such an order ages: the validator refuses
-    /// one that states no threshold.
+    /// stops.
     ///
     /// An order of one ticket runs no pass: there is nothing to choose
     /// among, and the turns that follow this call try that ticket by
@@ -1741,8 +1753,8 @@ impl File {
         let Some(&(Reverse(band), _)) = waiting.0.first() else {
             return;
         };
-        let (by, threshold) = room.entries().order_of(band);
-        let asks = (band, now, Duration::from_millis(threshold.into()));
+        let (by, until) = room.entries().order_of(band);
+        let asks = (band, now, Duration::from_millis(until.into()));
         match by {
             QueueOrder::FirstFit => Self::pass::<FirstFit>(tickets, turned, waiting, room, asks),
             QueueOrder::BestFit => Self::pass::<BestFit>(tickets, turned, waiting, room, asks),
@@ -1768,7 +1780,8 @@ impl File {
     /// alone. A ticket that stands ahead of one that waited longer is not
     /// filed by size ([`Self::files_by_size`]): while it stands first no
     /// pass by size runs, and the band goes by arrival. So nobody passes
-    /// a starved ticket that stands behind a younger one.
+    /// a ticket that waited half of its longest wait and stands behind a
+    /// younger one.
     ///
     /// Out of line: the pass keeps the numbers of its band's reach, and in
     /// line they stood in the frame that every order's pass shares.
@@ -1798,12 +1811,12 @@ impl File {
     /// The order hears what became of each ticket it gave
     /// ([`Chooses::went`]).
     ///
-    /// Nobody passes a starved ticket. Under an order that gives its
-    /// band's every turn, the band's earliest ticket is asked its age
-    /// here, once a pass: one that waited its entry's
-    /// `starvation_threshold_ms` ends the pass, and the band is `fifo`
-    /// until none is starved. That test subtracts two clock times, a
-    /// call, where every other age test compares two ([`Starved`]): in
+    /// No ticket passes one that waited half of its queue's longest wait
+    /// ([`BandEntries::order_of`]). Under an order that gives its band's
+    /// every turn, the band's earliest ticket is asked its age here, once
+    /// a pass: one that waited so long ends the pass, and the band is
+    /// `fifo` until none has. That test subtracts two clock times, a
+    /// call, where every other age test compares two ([`Waited`]): in
     /// line here, the compare moved the compiler's lay of the pass, and
     /// a full reach under `best-fit` read 80 instructions more in it,
     /// counted with Callgrind.
@@ -1818,11 +1831,11 @@ impl File {
         room: &dyn Room,
         asks: Asks,
     ) {
-        let (band, now, threshold) = asks;
+        let (band, now, until) = asks;
         if C::EVERY_TURN {
             let first = order.first().and_then(|at| tickets.get(&at.1));
-            let starved = |first: &Ticket| now.saturating_duration_since(first.issued) >= threshold;
-            if first.is_some_and(starved) {
+            let waited = |first: &Ticket| now.saturating_duration_since(first.issued) >= until;
+            if first.is_some_and(waited) {
                 return;
             }
         }
@@ -1890,8 +1903,8 @@ impl File {
     /// ticket of its band, so it takes a ticket, and its order may then
     /// choose it. The pass gives the earliest tickets that fit their turns:
     /// the new one among them, where it stands inside its band's reach and
-    /// behind no starved one. Its request reads the ticket, and then that
-    /// turn.
+    /// behind no ticket that is passed no more. Its request reads the
+    /// ticket, and then that turn.
     ///
     /// A look at the new part comes first: a ticket that would not fit
     /// asks no pass. On the room of the document in force alone, as an
@@ -2036,12 +2049,12 @@ impl File {
             let Some(order) = held.and_then(|held| held.orders.get_mut(&*model)) else {
                 continue;
             };
-            // The word itself, of an entry that ages as every entry that
-            // says it does: a document that says `best-fit` or
-            // `tenant-fair` and not this word reads no order again.
+            // The word itself, of any entry: a document that says
+            // `best-fit` or `tenant-fair` and not this word reads no order
+            // again.
             let says = entries.is_some_and(|entries| {
                 let by_size = |entry: &BandTerms| entry.queue_order == QueueOrder::SmallestFirst;
-                entries.ageing().any(by_size)
+                entries.stated().any(by_size)
             });
             if !says && !order.keeps_by_size() {
                 continue;
@@ -2162,12 +2175,12 @@ impl File {
             }
             return;
         }
-        let ages = room.entries().ages();
+        let passes = room.entries().passes();
         self.wake(
             &ticket.admission,
             &ticket.model,
             &room,
-            ages,
+            passes,
             rooms.number(),
             now,
         );
@@ -2216,8 +2229,8 @@ impl File {
         }
         for (admission, model, pools) in self.orders() {
             if let Some(room) = rooms.room(&admission, &model, pools) {
-                let ages = room.entries().ages();
-                self.wake(&admission, &model, &room, ages, lent, now);
+                let passes = room.entries().passes();
+                self.wake(&admission, &model, &room, passes, lent, now);
             }
         }
     }
@@ -2247,8 +2260,8 @@ impl File {
                     room: owing,
                     left: Cell::new(true),
                 };
-                let ages = owing.hold().entries.ages();
-                self.wake(&admission, &model, &handed, ages, lent, now);
+                let passes = owing.hold().entries.passes();
+                self.wake(&admission, &model, &handed, passes, lent, now);
                 if handed.left.get() {
                     if let Some(list) = owing.put_out_list() {
                         list.owe();
@@ -2857,9 +2870,9 @@ impl Tickets {
             room,
             left: Cell::new(true),
         };
-        let ages = room.hold().entries.ages();
+        let passes = room.hold().entries.passes();
         let mut file = self.file.lock();
-        file.wake(room.name(), model, &handed, ages, rooms.number(), now);
+        file.wake(room.name(), model, &handed, passes, rooms.number(), now);
         !handed.left.get()
     }
 
