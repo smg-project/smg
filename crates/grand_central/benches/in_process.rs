@@ -1070,6 +1070,22 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // The pick of two's pair with `prefix-affinity` as the one scorer of
+    // each side. A side that reads who holds the prompt is not asked by its
+    // draw: each side's column is filled from the engine's record of sent
+    // prefixes. The cell's turns carry one prompt and its picks spread, so
+    // the record soon lists most workers of both lists: the cell counts a
+    // column's fill over that many holders. It takes the one call alone
+    // (`--entry place`), which hashes the prompt: by the engine's entry its
+    // request would state no block, the record would list nobody and the
+    // fill would read no holder.
+    Cell {
+        name: "pair_power_of_two_prefix_affinity",
+        document: || pair_two_by("prefix-affinity"),
+        fits: |run| assert!(run.entry == "place", "the one call hashes the prompt"),
+        request: pair::request,
+        ..Cell::PLAIN
+    },
     // A pick of two's pair under the rule a gateway's routing settings
     // write for the sticky override, with a session that comes back: a
     // request with a session key is its rule's, and no draw is asked of
@@ -1910,8 +1926,9 @@ fn two_by(scorer: &str) -> PolicySpec {
     document
 }
 
-/// The document of the `pair_power_of_two_requests` and
-/// `pair_power_of_two_fewest_sessions` cells: the pair of that profile,
+/// The document of the `pair_power_of_two_requests`,
+/// `pair_power_of_two_fewest_sessions` and
+/// `pair_power_of_two_prefix_affinity` cells: the pair of that profile,
 /// `scorer` as the one scorer of each side.
 fn pair_two_by(scorer: &str) -> PolicySpec {
     let mut document = pair::of("power_of_two");

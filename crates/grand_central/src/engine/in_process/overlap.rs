@@ -1545,8 +1545,8 @@ struct Table {
     /// neither.
     by_address: Box<[(u64, u32)]>,
     /// The list's workers by id, each with its row: where a worker of the
-    /// record stands. Empty where the list keeps no record.
-    by_id: Box<[(WorkerId, u32)]>,
+    /// record stands ([`rows_by_id`]). Empty where the list keeps no record.
+    by_id: FxHashMap<WorkerId, u32>,
     /// The list's warming rows, ascending, each with the instant its naming
     /// ends on the decision clock.
     warming: Box<[(u32, u64)]>,
@@ -1661,6 +1661,21 @@ fn rows_by_address(workers: &[Arc<dyn Worker>]) -> Box<[(u64, u32)]> {
     by_address.into()
 }
 
+/// A list's workers by id, each with its row: where a worker of the record
+/// stands ([`Table::row_by_id`]). A fill asks it of every worker the record
+/// lists, of its own list and of any other, so the map answers in one read.
+/// Two rows of one id keep the row a search of the ids in ascending order
+/// finds, which is the row the map is made from.
+fn rows_by_id(ids: &[WorkerId]) -> FxHashMap<WorkerId, u32> {
+    let mut ascending: Vec<(WorkerId, u32)> = ids.iter().copied().zip(0u32..).collect();
+    ascending.sort_unstable_by_key(|&(id, _)| id);
+    let found = |&(id, _): &(WorkerId, u32)| {
+        let at = ascending.binary_search_by_key(&id, |&(id, _)| id).ok()?;
+        Some((id, ascending.get(at)?.1))
+    };
+    ascending.iter().filter_map(found).collect()
+}
+
 /// Sets the bit of `at`.
 fn set(mask: &mut [u64], at: usize) {
     if let Some(word) = mask.get_mut(at / 64) {
@@ -1743,7 +1758,7 @@ impl Table {
             placed: None,
             block: spec.block_size(),
             by_address: Box::default(),
-            by_id: Box::default(),
+            by_id: FxHashMap::default(),
             warming: Box::default(),
             ruled: WarmUpState::default(),
             first_end: u64::MAX,
@@ -1965,9 +1980,7 @@ impl Table {
             if lent_tokens || table.sent_text.is_some() {
                 table.by_address = rows_by_address(workers);
             }
-            let mut by_id: Vec<(WorkerId, u32)> = ids.iter().copied().zip(0u32..).collect();
-            by_id.sort_unstable_by_key(|&(id, _)| id);
-            table.by_id = by_id.into();
+            table.by_id = rows_by_id(ids);
         }
         // A warming row catches up to what the index holds: under an index
         // that holds no block a single request is named none, as the classic
@@ -2181,8 +2194,7 @@ impl Table {
 
     /// The row of the worker `id`, where it is of the list.
     fn row_by_id(&self, id: WorkerId) -> Option<u32> {
-        let at = self.by_id.binary_search_by_key(&id, |&(id, _)| id).ok()?;
-        Some(self.by_id[at].1)
+        self.by_id.get(&id).copied()
     }
 
     /// The row of the worker `id` where the record of sent prefixes speaks

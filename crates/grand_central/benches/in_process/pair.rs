@@ -849,12 +849,14 @@ pub(super) fn shadow_each_side(document: &mut PolicySpec) {
 }
 
 /// Runs the cell of `run` where it is a pair's, one named `pair_...`, and
-/// says whether it did. The cell's request reads nothing the cell makes
+/// says whether it did. What the cell asks of a run is asked first, as of a
+/// single request's cell. The cell's request reads nothing the cell makes
 /// behind its engine, and none is made ahead of that.
 pub(super) fn runs(run: &Run) -> bool {
     let Cell {
         behind,
         document,
+        fits,
         name,
         request,
         validated,
@@ -863,6 +865,7 @@ pub(super) fn runs(run: &Run) -> bool {
     if !name.starts_with("pair_") {
         return false;
     }
+    fits(run);
     let other = run.shadow == Shadowed::Other;
     assert!(!other, "a pair's cell names no shadow at another model");
     assert!(run.other_models == 0, "a pair's cell states no other model");
