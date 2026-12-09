@@ -489,7 +489,8 @@ impl RouterConfig {
     /// mesh and without it, so the gateway's table promises its engine a
     /// count where these settings stand, and nowhere else. The command
     /// line starts the watch with them. So does a start whose server
-    /// settings hold none, for an engine that is promised a count.
+    /// settings hold none, or name no router selector, for an engine that
+    /// is promised a count.
     ///
     /// Under a controller's address the gateway runs no discovery, and
     /// nothing states its engine a count: a table that promised one there

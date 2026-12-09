@@ -376,10 +376,11 @@ fn a_list_read_again_drops_the_router_pods_that_went() {
     assert_eq!(heard(Event::InitDone), NonZeroU32::new(1));
 }
 
-/// A list that holds no router pod is said in a warning, which names the
-/// selector and the namespace that the watch reads and says what the
-/// gateway does meanwhile. The count reads 1 all the same. A list that
-/// holds a router pod writes no such line.
+/// A list that holds no router pod that has not ended is said in a
+/// warning, which names the selector and the namespace that the watch
+/// reads and says what the gateway does meanwhile. The count reads 1 all
+/// the same. A list that holds a running router pod writes no such line,
+/// and a list of one failed pod writes it.
 #[traced_test]
 #[test]
 fn a_list_of_no_router_pod_is_said_in_a_warning() {
@@ -389,13 +390,15 @@ fn a_list_of_no_router_pod_is_said_in_a_warning() {
     let mut heard = |event: Event<Pod>| routers.heard(&event, &config);
 
     assert_eq!(heard(Event::Init), None);
-    assert_eq!(heard(Event::InitApply(r1)), None);
+    assert_eq!(heard(Event::InitApply(r1.clone())), None);
     assert_eq!(heard(Event::InitDone), NonZeroU32::new(1));
     assert!(!logs_contain("matches no pod"), "a list of one router pod");
     assert_eq!(heard(Event::Init), None);
+    assert_eq!(heard(Event::InitApply(in_phase(r1, "Failed"))), None);
     assert_eq!(heard(Event::InitDone), None, "the count read 1 before");
     assert!(logs_contain(
-        "The router selector 'role=router' matches no pod (namespace: routers): the count of \
-         gateways reads 1, so this gateway takes the whole of a share of auto"
+        "The router selector 'role=router' matches no pod that has not ended (namespace: \
+         routers): the count of gateways reads 1, so this gateway takes the whole of a share of \
+         auto"
     ));
 }

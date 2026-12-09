@@ -162,15 +162,16 @@ impl RouterPods {
     /// answered before its end.
     ///
     /// A list that ends with no pod held is said in a warning that names
-    /// the selector and the namespace. A gateway that runs as a pod stands
-    /// under its own selector, so such a list is likely a wrong selector or
-    /// namespace. The count reads 1 all the same.
+    /// the selector and the namespace: the list held no pod, or only pods
+    /// that ended. A gateway that runs as a pod stands under its own
+    /// selector, so such a list is likely a wrong selector or namespace.
+    /// The count reads 1 all the same.
     fn heard(&mut self, event: &Event<Pod>, config: &MeshDiscoveryConfig) -> Option<NonZeroU32> {
         match event {
             Event::Init => self.held.clear(),
             Event::InitDone if self.held.is_empty() => warn!(
-                "The router selector '{}' matches no pod (namespace: {}): the count of \
-                 gateways reads 1, so this gateway takes the whole of a share of auto",
+                "The router selector '{}' matches no pod that has not ended (namespace: {}): the \
+                 count of gateways reads 1, so this gateway takes the whole of a share of auto",
                 config.label_selector(),
                 config.namespace.as_deref().unwrap_or("any")
             ),
