@@ -1535,7 +1535,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
         // placing call's first half reads them.
         let unsent = budget.is_zero() || !link.stands() || Self::sendable(&link, request).is_err();
         let answer = if unsent {
-            DecodeAnswer::Kept(None)
+            DecodeAnswer::NotSent
         } else {
             let (mut asked, left_out) = wire::request(request, None);
             asked.decode_of = Some(lease.0);
@@ -1872,7 +1872,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
             return turn.and(Err(DecodeRefused::NotChosen));
         };
         let issued = match answer {
-            DecodeAnswer::Kept(_) => return Ok(false),
+            DecodeAnswer::NotSent | DecodeAnswer::Kept(_) => return Ok(false),
             DecodeAnswer::Lost => None,
             DecodeAnswer::Picked(issued) => issued.lease.map(|leased| (issued, leased)),
         };
@@ -1928,8 +1928,12 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
 /// ([`DecisionGuard::decode_answered`]).
 #[cfg(feature = "follower")]
 pub(crate) enum DecodeAnswer {
-    /// No issue stands: the frame did not leave, the controller refused
-    /// the call, or its decision picked nobody and is kept here.
+    /// No frame left: it was not written, or the link sent it nowhere (no
+    /// credit, an ask under its id in flight, or a send that failed). No
+    /// issue stands.
+    NotSent,
+    /// No issue stands: the controller refused the call, or its decision
+    /// picked nobody and is kept here.
     Kept(Option<Decision>),
     /// The frame left and no answer was read, or its session ended under
     /// the call: an issue may stand.
@@ -1956,12 +1960,12 @@ impl DecodeAnswer {
     ) -> Self {
         let told = match link.ask_cut(asked, left_out, wait).await {
             Ok((told, _)) => told,
+            Err(DecisionUnavailable::Busy(_)) => return Self::Kept(None),
             Err(
-                DecisionUnavailable::Busy(_)
-                | DecisionUnavailable::InFlight
+                DecisionUnavailable::InFlight
                 | DecisionUnavailable::NoCredit
                 | DecisionUnavailable::Unsent(_),
-            ) => return Self::Kept(None),
+            ) => return Self::NotSent,
             Err(DecisionUnavailable::Late | DecisionUnavailable::Ended) => return Self::Lost,
         };
         match wire::decided_asking(&told, now, wire::Asks::DecodeOf(lease.0)) {

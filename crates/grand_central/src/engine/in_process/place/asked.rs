@@ -1752,6 +1752,40 @@ impl<G: Generation> Asked<'_, G> {
         cause.as_ref()
     }
 
+    /// What the controller made of the ask, for a host that counts its
+    /// asks' round trips. `Some(true)` where its answer was read: a pick,
+    /// its shed or its queue, or its [`DecisionUnavailable::Busy`].
+    /// `Some(false)` where no answer came inside the wait
+    /// ([`DecisionUnavailable::Late`]). `None` where no frame left or no
+    /// answer can be told:
+    ///
+    /// - the call asks no controller of the request by its own rule;
+    /// - the link sent nothing ([`DecisionUnavailable::NoCredit`],
+    ///   [`DecisionUnavailable::InFlight`]), or the request could not be
+    ///   sent or its answer read ([`DecisionUnavailable::Unsent`]);
+    /// - [`DecisionUnavailable::Ended`]: no session stood, or the one that
+    ///   did ended under the ask, which the link does not tell apart.
+    ///
+    /// A request that waits on its first ask, kept behind a hold, sends
+    /// no frame of its own and reads as that ask's answer reads.
+    #[must_use]
+    pub fn heard(&self) -> Option<bool> {
+        match &self.answer {
+            Ok(_) | Err((Some(DecisionUnavailable::Busy(_)), _)) => Some(true),
+            Err((Some(DecisionUnavailable::Late), _)) => Some(false),
+            Err((
+                None
+                | Some(
+                    DecisionUnavailable::Ended
+                    | DecisionUnavailable::NoCredit
+                    | DecisionUnavailable::InFlight
+                    | DecisionUnavailable::Unsent(_),
+                ),
+                _,
+            )) => None,
+        }
+    }
+
     /// Whether the controller's answer is its own refusal of the request:
     /// its shed, or its queue. `false` for an answer that picks. `false`
     /// too where the controller gave no answer, as where it left the
@@ -2279,10 +2313,26 @@ impl<'k, G: Generation> DecodeAsked<'k, G> {
         Self {
             objects,
             over: Some((link, lease)),
-            answer: ask.is_none().then_some(DecodeAnswer::Kept(None)),
+            answer: ask.is_none().then_some(DecodeAnswer::NotSent),
             ask: ask.map(|frame| (frame, Instant::now())),
             wait,
             refused: None,
+        }
+    }
+
+    /// What the controller made of the call, read behind its wait, for a
+    /// host that counts its asks: `None` where no frame left (a placement
+    /// the host's own engine made, a call out of turn, or a frame that was
+    /// not written or that the link sent nowhere), `Some(true)` where the
+    /// controller's answer was read (a pick, a decision of nobody, or its
+    /// refusal), and `Some(false)` where the frame left and no answer came
+    /// in the wait, or the session ended under it.
+    #[must_use]
+    pub fn heard(&self) -> Option<bool> {
+        match self.answer.as_ref()? {
+            DecodeAnswer::NotSent => None,
+            DecodeAnswer::Lost => Some(false),
+            DecodeAnswer::Kept(_) | DecodeAnswer::Picked(_) => Some(true),
         }
     }
 
