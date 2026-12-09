@@ -133,7 +133,7 @@ Each step is a map of one key: `send`, `wait` or `until`.
 A send states `body` or `prompt_tokens`, not both.
 A send `to` a worker stands ahead of every open send to the gateway.
 A worker counts its requests in one count, which cannot tell a request of the script from a request of the gateway that is still on its way.
-An open request that ends with no answer at all fails the cell.
+An open request that ends by itself with no answer at all, or with its answer cut, fails the cell.
 
 **`wait`** pauses the script: `wait: { ms: 200 }`.
 

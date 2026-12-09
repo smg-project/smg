@@ -42,10 +42,11 @@ pub(crate) fn with_admin(bed: &mut Bed, name: &str, admin: &str, listener: &str)
     worker.listener = listener.to_string();
 }
 
-/// A server on a loopback port that answers every request with status 200
-/// and the JSON body `answer` gives for the request's number, from 0. It
-/// serves until the test's process ends. Its address is returned.
-pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> String {
+/// A server on a loopback port that reads each request, writes the text
+/// `answer` gives for the request's number, from 0, and ends the
+/// connection. It serves until the test's process ends. Its address is
+/// returned.
+fn writing(answer: impl Fn(usize) -> String + Send + 'static) -> String {
     let listener = TcpListener::bind((HOST, 0)).unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     thread::spawn(move || {
@@ -55,29 +56,30 @@ pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> Strin
             // takes all of it.
             let mut request = [0_u8; 4096];
             let _ = stream.read(&mut request);
-            let body = answer(number).to_string();
-            let answer = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-                 connection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(answer.as_bytes());
+            let _ = stream.write_all(answer(number).as_bytes());
         }
     });
     address
 }
 
-/// A server on a loopback port that ends every connection with no answer,
-/// until the test's process ends. Its address is returned.
-pub(crate) fn hanging_up() -> String {
-    let listener = TcpListener::bind((HOST, 0)).unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            drop(stream);
-        }
-    });
-    address
+/// A server that answers every request with status 200 and the JSON body
+/// `answer` gives for the request's number, from 0.
+pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> String {
+    writing(move |number| {
+        let body = answer(number).to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    })
+}
+
+/// A server that writes `answer` to every request and hangs up. With no
+/// text a request gets no answer at all. With a head that states more body
+/// than follows it, a request gets an answer that is cut.
+pub(crate) fn hanging_up(answer: &'static str) -> String {
+    writing(move |_| answer.to_string())
 }
 
 /// The gateway's worker list, in the shape the gateway answers it.

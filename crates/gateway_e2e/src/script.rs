@@ -172,33 +172,44 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
             .insert(worker.name.clone(), gateways_share(&worker.name, all, own)?);
     }
     seen.metrics = metrics::parse(&http::get_text(client, &bed.metrics).await?);
-    none_lost(&mut open)?;
-    open.shutdown().await;
+    end_open(&mut open).await?;
     Ok(seen)
 }
 
 /// Sends a request that stays open. Its answer is read to the end, so that
 /// a streamed answer is not cut at its first bytes, and each part is let go
 /// before the next is read. The request ends with the cell at the latest.
-/// One that ends with no answer is an error that names it.
+/// One that ends by itself with no answer, or with its answer cut, is an
+/// error that names it.
 async fn held_open(name: String, number: usize, request: RequestBuilder) -> Result<()> {
-    let mut response = request
-        .send()
+    let ended = |how: &str| format!("`{name}`: open request {} ended with {how}", number + 1);
+    let mut response = request.send().await.with_context(|| ended("no answer"))?;
+    while response
+        .chunk()
         .await
-        .with_context(|| format!("`{name}`: open request {} ended with no answer", number + 1))?;
-    while let Ok(Some(_)) = response.chunk().await {}
+        .with_context(|| ended("its answer cut"))?
+        .is_some()
+    {}
     Ok(())
 }
 
-/// Fails for an open request that has ended with no answer: it did not
-/// stand open, as its cell counts on. A request that is still open, or that
-/// was answered, is none.
-fn none_lost(open: &mut JoinSet<Result<()>>) -> Result<()> {
-    while let Some(ended) = open.try_join_next() {
-        // A task that did not end by itself says nothing of its request.
-        ended.unwrap_or(Ok(()))?;
+/// Ends the requests that are still open, and fails for one that had ended
+/// by itself with no answer or with its answer cut: it did not stand open,
+/// as its cell counts on. A request that was answered to its end is none.
+/// Every request is read here, so none ends unseen behind the check.
+async fn end_open(open: &mut JoinSet<Result<()>>) -> Result<()> {
+    open.abort_all();
+    let mut first = Ok(());
+    while let Some(ended) = open.join_next().await {
+        let ended = match ended {
+            Ok(ended) => ended,
+            // A request that was still open: it was ended just above.
+            Err(stopped) if stopped.is_cancelled() => continue,
+            Err(failed) => Err(failed.into()),
+        };
+        first = first.and(ended);
     }
-    Ok(())
+    first
 }
 
 /// Waits until a worker's own count holds the open requests a step sent to

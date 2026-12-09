@@ -367,22 +367,28 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "path: \"@other.example/v1/completions\"",
             "does not begin with `/`",
         ),
-        // A header that no request can carry, by its name and by its value:
-        // such a request would never leave.
+        // A header that no request can carry, by its name: such a request
+        // would never leave.
         (
             "headers: { x-key: \"key-${n}\" }",
             "headers: { \"x key\": \"key-${n}\" }",
-            "`x key` with the value \"key-${n}\" is no header a request can carry",
-        ),
-        (
-            "headers: { x-key: \"key-${n}\" }",
-            "headers: { x-key: \"key\\n${n}\" }",
-            "`x-key` with the value \"key\\n${n}\" is no header a request can carry",
+            "`x key` is no name a header can carry",
         ),
     ] {
         let refusal = refusal(&edited(from, to));
         assert!(refusal.contains(said), "{to}: {refusal}");
     }
+    // And by its value, which the refusal does not repeat: it may be a
+    // credential.
+    let by_value = refusal(&edited(
+        "headers: { x-key: \"key-${n}\" }",
+        "headers: { authorization: \"a word kept close\\n\" }",
+    ));
+    assert!(
+        by_value.contains("the value of the header `authorization` is none a request can carry"),
+        "{by_value}"
+    );
+    assert!(!by_value.contains("kept close"), "{by_value}");
     let nothing_expected = "
 shows: A cell.
 workers: [{ name: only }]

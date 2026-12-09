@@ -166,7 +166,7 @@ fn a_load_is_held_against_the_bounds_a_step_names() {
 #[tokio::test]
 async fn requests_sent_together_are_answered_in_their_own_order_and_one_hung_up_on_has_no_answer() {
     // A server that ends every connection with no answer.
-    let address = hanging_up();
+    let address = hanging_up("");
     let client = http::client().unwrap();
     let lost = || client.post(format!("{address}/v1/chat/completions"));
     let answers = together(vec![lost(), lost(), lost()]).await;
@@ -179,32 +179,49 @@ async fn requests_sent_together_are_answered_in_their_own_order_and_one_hung_up_
 }
 
 #[tokio::test]
-async fn an_open_request_that_ended_with_no_answer_fails_the_run() {
+async fn an_open_request_that_ended_by_itself_short_of_a_whole_answer_fails_the_run() {
     let client = http::client().unwrap();
     // A listener that takes a connection and reads nothing: a request to it
     // stays open.
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let silent = format!("http://{}", listener.local_addr().unwrap());
-    let mut open = JoinSet::new();
-    open.spawn(held_open("held".to_string(), 0, client.post(&silent)));
-    none_lost(&mut open).unwrap();
+    // The requests of `ended`, and beside them one that is still open at
+    // the end: how the end of the open requests reads them.
+    let end_of = |ended: Vec<RequestBuilder>| {
+        let held = client.post(&silent);
+        async move {
+            let mut open = JoinSet::new();
+            open.spawn(held_open("held".to_string(), 0, held));
+            for (number, request) in ended.into_iter().enumerate() {
+                let request = open.spawn(held_open("backlog".to_string(), number, request));
+                while !request.is_finished() {
+                    sleep(POLL).await;
+                }
+            }
+            let end = end_open(&mut open).await;
+            assert!(open.is_empty());
+            end
+        }
+    };
+    // A request that is still open is ended there, and so is none that
+    // failed. Neither is one that was answered to its end.
+    end_of(Vec::new()).await.unwrap();
+    let whole = serving(|_| json!({}));
+    end_of(vec![client.post(&whole)]).await.unwrap();
 
-    let lost = open.spawn(held_open(
-        "backlog".to_string(),
-        2,
-        client.post(hanging_up()),
-    ));
-    while !lost.is_finished() {
-        sleep(POLL).await;
+    // One that got no answer at all, and one whose answer ends short of the
+    // length its head states.
+    for (answer, said) in [
+        ("", "`backlog`: open request 2 ended with no answer: "),
+        (
+            "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\npart",
+            "`backlog`: open request 2 ended with its answer cut: ",
+        ),
+    ] {
+        let requests = vec![client.post(&whole), client.post(hanging_up(answer))];
+        let ended = format!("{:#}", end_of(requests).await.unwrap_err());
+        assert!(ended.starts_with(said), "{ended}");
     }
-    let ended = format!("{:#}", none_lost(&mut open).unwrap_err());
-    assert!(
-        ended.starts_with("`backlog`: open request 3 ended with no answer: "),
-        "{ended}"
-    );
-    // The request that is still open is none that ended.
-    none_lost(&mut open).unwrap();
-    open.shutdown().await;
 }
 
 #[tokio::test]

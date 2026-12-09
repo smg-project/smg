@@ -686,11 +686,15 @@ impl SendStep {
         for (name, value) in &self.headers {
             // A request with a header that is none would never leave. What
             // fills a placeholder is an address or a number, so the text
-            // as written tells.
+            // as written tells. The refusal names the header and leaves
+            // its value out: a value may be a credential.
             ensure!(
-                HeaderName::from_bytes(name.as_bytes()).is_ok()
-                    && HeaderValue::from_bytes(value.as_bytes()).is_ok(),
-                "`{name}` with the value {value:?} is no header a request can carry"
+                HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                "`{name}` is no name a header can carry"
+            );
+            ensure!(
+                HeaderValue::from_bytes(value.as_bytes()).is_ok(),
+                "the value of the header `{name}` is none a request can carry"
             );
             filled(value, true)?;
         }
