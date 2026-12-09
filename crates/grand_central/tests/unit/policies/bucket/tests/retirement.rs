@@ -113,16 +113,16 @@ fn the_table_keeps_the_partitions_of_so_many_models_that_list_nobody() {
 #[test]
 fn a_partition_emptied_once_more_is_not_retired_by_its_first_stamp() {
     let mut pool = Pool::new();
-    let mut last = 0;
+    // The table hands each emptying the stamp one past its last.
+    let (first, second) = (1, 2);
     assert_eq!(pool.drop_emptying_stamp(), None, "it bears none yet");
-    let first = pool.stamp_emptying(&mut last);
+    pool.stamp_emptying(first);
     assert_eq!(
         pool.drop_emptying_stamp(),
         Some(first),
         "it lists a worker again"
     );
-    let second = pool.stamp_emptying(&mut last);
-    assert!(second > first, "a later stamp");
+    pool.stamp_emptying(second);
     assert!(!pool.leave_if_stamped(first));
     assert!(!pool.has_left());
     assert!(pool.leave_if_stamped(second));

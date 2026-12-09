@@ -443,7 +443,9 @@ impl Bucket {
         }
         pool.shrink_window();
         let mut emptied = self.emptied.lock();
-        let stamp = pool.stamp_emptying(&mut emptied.stamp);
+        emptied.stamp += 1;
+        let stamp = emptied.stamp;
+        pool.stamp_emptying(stamp);
         emptied.kept.push_back(KeptEmptied {
             model: model.into(),
             partition: Arc::clone(partition),
@@ -665,14 +667,13 @@ impl Pool {
         self.window.shrink_to_fit();
     }
 
-    /// Take the stamp of the emptying that left the partition listing
-    /// nobody: the one behind `last`, the table's last, which is raised to
-    /// it. The stamp taken: the table keeps the partition by it
-    /// ([`Bucket::keep_emptied`]).
-    fn stamp_emptying(&mut self, last: &mut u64) -> u64 {
-        *last += 1;
-        self.emptied = *last;
-        *last
+    /// Take `stamp`, the stamp of the emptying that left the partition
+    /// listing nobody: the table's newest, which the table raised for it
+    /// and keeps the partition by ([`Bucket::keep_emptied`]). No emptying
+    /// is stamped zero, which says that the partition bears no stamp.
+    fn stamp_emptying(&mut self, stamp: u64) {
+        debug_assert!(stamp != 0, "zero says that it bears no stamp");
+        self.emptied = stamp;
     }
 
     /// Mark the partition as one that left the table, where it still bears
