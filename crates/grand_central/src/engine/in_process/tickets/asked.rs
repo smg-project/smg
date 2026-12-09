@@ -508,6 +508,14 @@ impl InProcess {
     /// ([`Self::asked_waiting`]). Its controller counts the request once
     /// a frame: again where a new frame leaves.
     ///
+    /// The ticket and the shed at a cap are the host's own answers, so
+    /// each names the scheduler's `refusal` block of that admission in
+    /// the cell that the request lends
+    /// ([`PlaceRequest::refusal_block_kept`]), as where the host's own
+    /// engine files a request: for the wait that runs out, and for the
+    /// full queue. The close's shed is no refusal of the scheduler's, and
+    /// names none.
+    ///
     /// A host that holds no request decides by itself. So does one whose
     /// document names no such admission for the model, or names it by
     /// some of the model's bindings alone: a request's own binding is
@@ -540,6 +548,10 @@ impl InProcess {
             queue_size: hold.queue_size,
             retry_after: hold.retry_after_s,
         };
+        // The scheduler's `refusal` block of that admission, in the cell
+        // that the request lends: said where this mint holds the request,
+        // and where it sheds it at a cap.
+        let told = move || super::super::refusal::told_scheduler(own, stated, name);
         // The host answers the request itself from here: its first
         // decision of it, where a cut of its band is counted.
         own.count_cut(stated, request.priority);
@@ -588,6 +600,10 @@ impl InProcess {
             // The host refuses its own ticket here: the shed is its own
             // answer, and is counted as one.
             self.count_shed(reason, emptied_by);
+            // A full queue is the scheduler's refusal; the close is not.
+            if emptied_by == ADMISSION {
+                told();
+            }
             return Some(Unplaced::Shed {
                 reason,
                 emptied_by,
@@ -619,6 +635,8 @@ impl InProcess {
         file.held.insert(id, held);
         drop(file);
         admitted.judged(admission, request.priority, Judged::Held);
+        // For the refusal that the ticket's wait may end in.
+        told();
         let wait = longest.as_micros();
         let ticket = Ticket {
             id,

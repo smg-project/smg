@@ -542,6 +542,16 @@ A route reads a limit's refusal and its hint through one typed read of the crate
 The gateway's own retries leave the answer alone: they try a worker's 429 again, and this one is the spec's word.
 Every other shed is answered as before.
 
+**A limit may state how its refusal is answered**, in a block `refusal`: a `status` from 400 to 599, and `headers` added as written.
+The engine hands the request's host the block of the limit whose amount had no room, beside the refusal.
+The host lends a cell on its request, `PlaceRequest::refusal_block_kept`, and reads the block there: `PlaceRequest::refusal_block`.
+A limit that writes none hands 429 and no header.
+A refusal names an amount and no limit, so the limits in `enforce` of one admission that state one amount answer alike.
+
+That is built in the crate, for a host that says `answering_refusal_blocks` on its catalog.
+The SMG gateway does not say it: its start refuses a spec whose admission that is on writes a block.
+A controller does not say it either, and a call that asks a controller hands no block of that controller's refusal.
+
 **The refusal names the amount that had no room.**
 It is requests, tokens, output tokens, uncached tokens or cached tokens, and the first in that order where several had none.
 The gateway's message carries the word, under the same code.

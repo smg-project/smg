@@ -88,6 +88,7 @@ pub(super) mod put_out;
 // words.
 #[cfg(feature = "controller")]
 pub(crate) use put_out::{consenting, sent_no_byte, take_offered, Consenting};
+pub(super) mod refusal;
 pub(super) mod request;
 pub(super) mod request_hold;
 mod sample;

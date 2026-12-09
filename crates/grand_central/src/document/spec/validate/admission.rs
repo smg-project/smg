@@ -20,8 +20,10 @@
 use std::{collections::BTreeMap, fmt};
 
 use super::{
-    check_bounds, named_as_a_signal, named_term, profile::capacity_of, At, Deferred, Named,
-    SIGNAL_NAME_FORM,
+    check_bounds, named_as_a_signal, named_term,
+    profile::capacity_of,
+    refusal::{check_one_block_an_amount, check_refusal, written_at},
+    At, Deferred, Named, SIGNAL_NAME_FORM,
 };
 use crate::{
     document::spec::{
@@ -49,6 +51,11 @@ const ON_WITH_NO_BANDS: &str =
 /// What this build lacks under a host that does not hold requests: a held
 /// request would be refused where the document says that it waits.
 const ENFORCE_WITH_NO_HOLD: &str = "an admission in `enforce`, under a host that holds no request";
+
+/// What this build lacks under a host that does not answer by a `refusal`
+/// block: the answer there would keep the host's own status and drop the
+/// block's headers.
+const BLOCK_WITH_NO_ANSWER: &str = "a `refusal` block, under a host that does not answer by it";
 
 /// What the retry range is held to: both of its ends are written.
 const BOTH_ENDS: &str = "a range with both min and max";
@@ -227,6 +234,10 @@ pub(super) struct Host {
     /// request, a pair and a request with an item to encode.
     /// Its engine sizes no pair by an estimate ([`Sizing`]).
     pub(super) asks_by_frames: bool,
+    /// Whether the host answers a refused request by the `refusal` block
+    /// of the place that refused it
+    /// ([`StageRegistry::answering_refusal_blocks`](crate::stages::StageRegistry::answering_refusal_blocks)).
+    pub(super) answers_refusal_blocks: bool,
 }
 
 /// Checks the admissions `spec` lists: their count, each name, which is
@@ -281,6 +292,11 @@ pub(super) fn check_admissions(
         }
         if admission.holds() && !host.holds_requests {
             deferred.note(at.sub("scheduler").field("mode"), ENFORCE_WITH_NO_HOLD);
+        }
+        // A written block is its host's to answer by: the first place of
+        // the admission that writes one.
+        if let Some(path) = written_at(admission, &at).filter(|_| !host.answers_refusal_blocks) {
+            deferred.note(path, BLOCK_WITH_NO_ANSWER);
         }
         let unstated =
             |limit: &AdmissionRateLimit| !host.states_tenants && limit.by == RateLimitBy::Tenant;
@@ -462,8 +478,9 @@ fn check_limits(limits: &[AdmissionRateLimit], at: &At) -> Result<(), SpecError>
         if !(1..=AdmissionRateLimit::MOST_BURST_SECONDS).contains(&seconds) {
             return Err(at.bad(AdmissionRateLimit::BURST_SECONDS, seconds, LIMIT_BURST));
         }
+        check_refusal(&limit.refusal, &at)?;
     }
-    Ok(())
+    check_one_block_an_amount(limits, at)
 }
 
 /// The words of the hold in an admission with a load limit: its load
@@ -511,6 +528,7 @@ fn check_hold(
     if scheduler.size == Some(0) {
         return Err(at.bad("size", 0, "a whole number from 1 to 65535"));
     }
+    check_refusal(&scheduler.refusal, &at)?;
     check_queues(scheduler, &at)
 }
 

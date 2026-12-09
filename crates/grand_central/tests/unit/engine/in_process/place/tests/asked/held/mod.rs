@@ -14,6 +14,8 @@
 //! as let go, which no ticket of the host's own enters, and the word a
 //! host reads ahead of that ticket. They cover the wait and the size that
 //! a queue of the admission's scheduler states for that ticket's band.
+//! They cover the scheduler's `refusal` block, which a host reads beside
+//! its own ticket and beside its own shed at the admission's cap.
 
 use serde_json::json;
 
@@ -38,6 +40,7 @@ mod own_bands;
 mod own_counts;
 mod own_ticket;
 mod pauses;
+mod refusal_block;
 mod room;
 mod waits;
 mod would_refuse;
