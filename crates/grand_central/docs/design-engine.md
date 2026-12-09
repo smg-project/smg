@@ -664,6 +664,16 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    Where the rule refuses no worker, the request takes the road a request with no rule takes, and the list's turn.
    The rule is asked of its pick all the same.
 
+   A hard demand holds a first attempt that states no rule the same way, where the one call for a request asks a pick, a draw or a key ahead of its maker (step 2).
+   Where every worker of the list meets the demand, the request is asked again as one that states none, and takes the short path where that makes it plain.
+   A request so placed by a pick names no routing value in its placement, as a plain request's names none (step 2).
+   Where a worker fails the demand and another meets it, under the built-in `round-robin` the pick is made among the workers that meet it: those that are eligible take turns by a rotation of their own, and the request takes no turn of the whole list.
+   It is the worker the full path names, held to the same workers.
+   Under a spec a binding of which names a routing-value source, such a request takes the full path, and its placement names the value.
+   Under any other picker a request whose demand a worker fails takes the full path among the workers that meet it.
+   So does one whose place asks more of a request than its profile's pick: the charge of an admission, a binding's labels, a key of a sessions rule.
+   So do a retry, a request that states a rule too, one whose demand no worker meets, and a list's first request, whose decision makes the list's records.
+
    A scorer holds a single request the same way where it orders by its rows (`Scorer::orders_by_its_rows`).
    Such a scorer's order of two rows can turn on a third: it sets a row against a figure over every row it is handed, their mean or their least.
    The rule is asked of every worker of the list ahead of the first decision, and every decision of the call is made among the workers the rule takes.

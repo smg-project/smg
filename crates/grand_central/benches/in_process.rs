@@ -175,7 +175,7 @@
 //! row. `--runtimes N` has the host state a fact of each worker beside its
 //! object: the number of one of `N` runtimes by the worker's place, as a
 //! gateway that dials several runtimes states it; `0`, the default, states
-//! nothing. The two cells named `on_runtime` hold each request to the first
+//! nothing. The cells named `on_runtime` hold each request to the first
 //! runtime, and state two runtimes where the run names no count: half the
 //! list then takes the request, and under `--runtimes 1` the whole list
 //! does. The cells named `..._retry` state each request's second attempt
@@ -1389,9 +1389,30 @@ const CELLS: &[Cell] = &[
         document: || preset("random"),
         ..Cell::PLAIN
     },
+    // `random_on_runtime` beside a rotation's profile that no binding
+    // names. The document turns a set, so the one call for a request reads
+    // the list's word of the place ahead of the request's decision, and
+    // holds no request there.
+    Cell {
+        name: "random_beside_turns_on_runtime",
+        document: random_beside_turns,
+        behind: states_runtimes,
+        request: on_runtime,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "random_by_size",
         document: || sized("random"),
+        ..Cell::PLAIN
+    },
+    // The `random` cell with the request of `round_robin_on_runtime`: a
+    // demand half the list fails, under a picker that takes no turns. The
+    // one call for a request asks such a request its decision.
+    Cell {
+        name: "random_on_runtime",
+        document: || preset("random"),
+        behind: states_runtimes,
+        request: on_runtime,
         ..Cell::PLAIN
     },
     // `random` under the rule a gateway's routing settings write for the
@@ -1519,6 +1540,18 @@ const CELLS: &[Cell] = &[
 /// A built-in preset as a cell's document.
 fn preset(name: &str) -> PolicySpec {
     PolicySpec::preset(name).expect("a preset's name")
+}
+
+/// The `random_beside_turns_on_runtime` cell's document: the `random`
+/// preset with the profile of the `round_robin` preset beside its own,
+/// which no binding names. Such a document turns a set by the crate's own
+/// rotation, and places no request by it.
+fn random_beside_turns() -> PolicySpec {
+    let mut document = preset("random");
+    let turns = preset("round_robin").profiles.into_values().next();
+    let turns = turns.expect("the preset's profile");
+    document.profiles.insert("turns".to_owned(), turns);
+    document
 }
 
 /// The preset `name` under a hash index whose view holds a boundary at
@@ -2056,8 +2089,10 @@ fn plain(seed: u64) -> Request<'static> {
 
 /// A request held to a runtime, as a request pinned to a wire states it:
 /// only a worker that states the first runtime's number takes it
-/// ([`published`]). Such a request is not plain: the engine makes it
-/// and decides it whole.
+/// ([`published`]). Such a request is not plain: the engine's own entry
+/// makes it and decides it whole. The one call for a request picks it
+/// among the workers on the runtime under the crate's own rotation, and
+/// asks it its decision under any other picker.
 fn on_runtime(seed: u64) -> Request<'static> {
     let mut request = plain(seed);
     request.constraints.demands.runtime = 1;
@@ -2066,8 +2101,8 @@ fn on_runtime(seed: u64) -> Request<'static> {
 
 /// A request that sets up a realtime session: only a worker that takes
 /// such a session takes it ([`published`]). It is the demand a decision
-/// judges last. Such a request is not plain: the engine makes it and
-/// decides it whole.
+/// judges last. Such a request is not plain, and is asked as the request
+/// of [`on_runtime`] is.
 fn on_realtime(seed: u64) -> Request<'static> {
     let mut request = plain(seed);
     request.constraints.demands.realtime = true;
