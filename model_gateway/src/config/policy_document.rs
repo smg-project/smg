@@ -451,7 +451,9 @@ impl RouterConfig {
     /// hosts ([`StageRegistry::stating_hosts`]) where the router settings
     /// name the gateway's watch of router pods (`router_watch`), which
     /// counts them. Over any other table the engine reads its host as one
-    /// host alone, which takes the whole of a share.
+    /// host alone, which takes the whole of a share. The reader of a
+    /// controller's pushes says that word on its own copy of the table: a
+    /// spec that the controller pushes follows the controller's count.
     pub fn stage_table(&self, own: Option<StageRegistry>) -> StageRegistry {
         let trusted = self.tenant_resolution.trust_tenant_header;
         let scheduler = self.priority_scheduler_enabled.then_some(BESIDE_SCHEDULER);
@@ -493,8 +495,9 @@ impl RouterConfig {
     /// is promised a count.
     ///
     /// Under a controller's address the gateway runs no discovery, and
-    /// nothing states its engine a count: a table that promised one there
-    /// would keep the gateway from ever reading ready.
+    /// this watch states its engine no count: a table that promised one
+    /// of the gateway's own there would keep it from ever reading ready.
+    /// The count there is the controller's, for the spec that it pushes.
     pub(crate) fn router_watch(&self) -> Option<MeshDiscoveryConfig> {
         let named = self.discovery.as_ref();
         named.and_then(MeshDiscoveryConfig::from_discovery)

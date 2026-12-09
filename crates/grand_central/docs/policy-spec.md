@@ -497,7 +497,8 @@ Its `/readiness` then answers 503 until a first count is in force, where an admi
 Any other gateway states none of its own, so it is one host alone under its own spec: one with no router selector, and one under a controller's address.
 
 Beneath a controller, `auto` in a spec that the controller pushes parts by the controller's count of its gateways.
-No gateway case proves that path yet: [What works where](what-works-where.md) has the row.
+A gateway with no count yet reads not ready there: its `/readiness` answers 503 until its controller's first count, at most 12 seconds behind a new leader's take.
+No gateway case measures that part yet: [What works where](what-works-where.md) has the row.
 
 Under `enforce` the engine holds a request of a held band that finds no room.
 A load limit is crossed, its part does not fit, or a ticket of its model waits ahead.

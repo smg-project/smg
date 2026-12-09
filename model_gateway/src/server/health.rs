@@ -143,8 +143,9 @@ pub(crate) const NO_LIST_FROM_THE_CONTROLLER: &str =
 
 /// The reason `/readiness` gives while the engine's document divides a
 /// share by the count of gateways and no count is in force in the engine
-/// yet. The gateway's watch of router pods states one, and the engine's
-/// upkeep behind it puts it in force.
+/// yet. The gateway's watch of router pods states one, or its controller
+/// does for a spec that it pushes, and the engine's upkeep behind it puts
+/// it in force.
 pub(crate) const NO_COUNT_OF_GATEWAYS: &str =
     "no count of gateways yet for `share: auto` (--router-selector)";
 
@@ -385,8 +386,8 @@ impl ProbeState {
     /// state keeps nothing of it: a ready gateway turns back to waiting
     /// where such a document comes into force ahead of any count, since it
     /// would hand out nothing of its own part meanwhile. Never under a
-    /// document that divides no share by the count, never where the
-    /// gateway's table promises no count, and never with no engine.
+    /// document that divides no share by the count, never where no table
+    /// promised the engine a count, and never with no engine.
     fn awaits_hosts(&self) -> bool {
         let policies = self.policies.as_ref().and_then(Weak::upgrade);
         let engine = policies.and_then(|policies| policies.engine());

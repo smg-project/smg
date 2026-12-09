@@ -2239,7 +2239,8 @@ pub(crate) async fn start_observability_guarded(
 /// no mesh it runs for the count alone, under log lines and a task name of
 /// its own: the mesh's lines stand for a gateway that runs a mesh. With
 /// neither it is skipped with a warning. A gateway under a controller's
-/// address runs no discovery, and nothing states it a count.
+/// address runs no discovery: its controller tells it the count, for the
+/// spec that the controller pushes.
 ///
 /// The server's settings may hold no settings of the mesh-router
 /// discovery, as `ServerConfig::minimal` leaves them, or settings that

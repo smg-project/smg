@@ -573,7 +573,7 @@ Three things skew the `count-only` counts:
 
 - `share` is the part of a load limit's room that one gateway may use, and [Several gateways](#several-gateways) explains it.
   At the whole `share`, requests that arrive together are checked against the same room, so `would-hold` reads low under a burst.
-  With no router selector, `auto` reads the whole.
+  With no router selector or controller, `auto` reads the whole.
 - No request waits under `count-only`, so a request that fits counts as `passed`.
   Under `enforce` it would wait behind a request already held for its model.
 - Work that `enforce` would have held stays on the workers, and keeps the load limits crossed for longer.

@@ -1525,21 +1525,23 @@ A number keeps its meaning.
 - **What such a gateway decides alone meanwhile**: a rate limit has room for no request, and where it refuses one, the retry hint is one second.
   A load limit has room for one request at a time, where the room holds it.
 
-- **Such a gateway is ready all the while**: a gateway's readiness asks nothing of the count in this build.
+- **Such a gateway reads not ready meanwhile**, where an admission that a binding names follows the count: its `/readiness` answers 503 until the first count is in force.
+  So a balancer that asks `/readiness` sends a fresh gateway no request for those 12 seconds at the most.
+  The answer's reason says that no count of gateways is in force yet.
 
 - **A controller that states no count leaves its gateway one host alone** from its `Welcome`: a build before the field writes none on any frame, and one that states its count writes a 0 too.
   The gateway then takes the whole, as it did before the field, whatever count it held, and its log says so in one line.
   A count that comes later takes its place, so a gateway and its controller upgrade in either order.
 
 - **A gateway whose controller left ahead of its first count is one host alone one grace period later**, where no controller welcomed it since.
-  So an outage of the controller keeps no request out for good.
+  So an outage of the controller keeps no request out for good, and the gateway's readiness waits for the count no longer.
 
 - **A gateway that started under its controller's own spec applies it once more** at its first push, where its start read `auto` as one host alone.
   The spec then follows the count, and the gateway shows one more applied generation.
   A spec with no `auto`, and each later push of the spec in force, is no change.
 
-- **Built: the engine's side, and the controller's count.**
-  Beneath a controller a pushed spec's `auto` follows the controller's count; no gateway case proves that path yet.
+- **No gateway case measures the part beneath a controller yet.**
+  One case holds the readiness of a fresh gateway under a new leader: [What works where](what-works-where.md) has the row.
 
 ## The SMG gateway
 
