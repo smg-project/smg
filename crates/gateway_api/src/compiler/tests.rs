@@ -115,6 +115,60 @@ fn accepted_chain_routes_to_a_native_pool() {
         "True",
         reasons::ACCEPTED,
     );
+    // Default config has `config_maps_watched = false`, so frontend client
+    // cert validation is not advertised until ConfigMap watching is enabled.
+    let features: Vec<&str> = class
+        .supported_features
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
+    assert_eq!(features, vec!["Gateway", "HTTPRoute", "ReferenceGrant"]);
+
+    // Watching only ConfigMaps advertises frontend client-cert validation
+    // without claiming BackendTLSPolicy support.
+    let mut cm_only = Fixture::new();
+    cm_only.config.config_maps_watched = true;
+    cm_only.config.backend_tls_policies_watched = false;
+    let cm_only_features: Vec<String> = cm_only.compile().status.gateway_classes["smg"]
+        .supported_features
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    assert_eq!(
+        cm_only_features,
+        vec![
+            "Gateway",
+            "GatewayFrontendClientCertificateValidation",
+            "HTTPRoute",
+            "ReferenceGrant",
+        ]
+    );
+
+    // Watching both ConfigMaps and BackendTLSPolicies advertises both features.
+    let mut watched = Fixture::new();
+    watched.config.config_maps_watched = true;
+    watched.config.backend_tls_policies_watched = true;
+    let watched_features: Vec<String> = watched.compile().status.gateway_classes["smg"]
+        .supported_features
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    assert_eq!(
+        watched_features,
+        vec![
+            "BackendTLSPolicy",
+            "Gateway",
+            "GatewayFrontendClientCertificateValidation",
+            "HTTPRoute",
+            "ReferenceGrant",
+        ]
+    );
+    assert!(
+        !watched_features
+            .iter()
+            .any(|f| f == "GatewayFrontendClientCertificateValidationInsecureFallback"),
+        "InsecureFallback must not be advertised in {watched_features:?}"
+    );
     assert_eq!(
         cond(class.conditions.as_deref().unwrap(), types::ACCEPTED).observed_generation,
         Some(1)
@@ -428,8 +482,26 @@ spec:
 }
 
 #[test]
-fn frontend_client_validation_refuses_https_listeners() {
+fn frontend_client_validation_resolves_ca_and_fails_closed() {
+    use k8s_openapi::api::core::v1::ConfigMap;
+
+    let make_cm = |ns: &str, name: &str, ca_crt: Option<&str>| {
+        let mut cm = ConfigMap::default();
+        cm.metadata.namespace = Some(ns.to_owned());
+        cm.metadata.name = Some(name.to_owned());
+        if let Some(pem) = ca_crt {
+            cm.data = Some(BTreeMap::from([("ca.crt".to_owned(), pem.to_owned())]));
+        }
+        Arc::new(cm)
+    };
+
+    let (ca1_pem, _) = test_cert_pair("ca1.example.com");
+    let (ca2_pem, _) = test_cert_pair("ca2.example.com");
+
+    // 1. ConfigMaps not watched -> fails closed with InvalidCACertificateRef & Programmed=False,
+    //    while cleartext HTTP listeners are unaffected.
     let mut f = Fixture::new();
+    f.config.config_maps_watched = false;
     f.inputs.gateways = vec![obj("
 metadata: {name: gw, namespace: ml}
 spec:
@@ -452,21 +524,23 @@ spec:
         &listeners[1].conditions,
         types::ACCEPTED,
         "False",
-        reasons::UNSUPPORTED_VALUE,
+        reasons::NO_VALID_CA_CERTIFICATE,
     );
+    assert_cond(
+        &listeners[1].conditions,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::INVALID_CA_CERTIFICATE_REF,
+    );
+    assert!(cond(&listeners[1].conditions, types::RESOLVED_REFS)
+        .message
+        .contains("does not watch ConfigMaps"));
     assert_cond(
         &listeners[1].conditions,
         types::PROGRAMMED,
         "False",
         reasons::INVALID,
     );
-    assert_cond(
-        gw.conditions.as_deref().unwrap(),
-        types::ACCEPTED,
-        "True",
-        reasons::LISTENERS_NOT_VALID,
-    );
-    // Cleartext HTTP has no client certificates to validate.
     let programmed: Vec<&str> = state
         .routes
         .listeners()
@@ -475,7 +549,466 @@ spec:
         .collect();
     assert_eq!(programmed, vec!["http"]);
 
-    // An empty `frontend` asks for nothing.
+    // 2. Missing ConfigMap with watch enabled -> InvalidCACertificateRef, Programmed=False.
+    f.config.config_maps_watched = true;
+    let state = f.compile();
+    let listeners = state.status.gateways[&ObjectKey::new("ml", "gw")]
+        .listeners
+        .as_ref()
+        .unwrap();
+    assert_cond(
+        &listeners[1].conditions,
+        types::ACCEPTED,
+        "False",
+        reasons::NO_VALID_CA_CERTIFICATE,
+    );
+    assert_cond(
+        &listeners[1].conditions,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::INVALID_CA_CERTIFICATE_REF,
+    );
+    assert!(cond(&listeners[1].conditions, types::RESOLVED_REFS)
+        .message
+        .contains("does not exist"));
+    assert_cond(
+        &listeners[1].conditions,
+        types::PROGRAMMED,
+        "False",
+        reasons::INVALID,
+    );
+
+    // 3. Empty ca.crt and malformed PEM both fail closed with InvalidCACertificateRef.
+    for bad_cm in [
+        make_cm("ml", "client-ca", None),
+        make_cm("ml", "client-ca", Some("")),
+        make_cm("ml", "client-ca", Some("not valid pem")),
+    ] {
+        f.inputs.config_maps = vec![bad_cm];
+        let state = f.compile();
+        let listeners = state.status.gateways[&ObjectKey::new("ml", "gw")]
+            .listeners
+            .as_ref()
+            .unwrap();
+        assert_cond(
+            &listeners[1].conditions,
+            types::ACCEPTED,
+            "False",
+            reasons::NO_VALID_CA_CERTIFICATE,
+        );
+        assert_cond(
+            &listeners[1].conditions,
+            types::RESOLVED_REFS,
+            "False",
+            reasons::INVALID_CA_CERTIFICATE_REF,
+        );
+        assert_cond(
+            &listeners[1].conditions,
+            types::PROGRAMMED,
+            "False",
+            reasons::INVALID,
+        );
+        assert_eq!(state.routes.listeners().len(), 1);
+    }
+
+    // 4. Valid ConfigMap with default AllowValidOnly -> Programmed=True and CompiledClientValidation populated.
+    f.inputs.config_maps = vec![make_cm("ml", "client-ca", Some(&ca1_pem))];
+    let state = f.compile();
+    let listeners = state.status.gateways[&ObjectKey::new("ml", "gw")]
+        .listeners
+        .as_ref()
+        .unwrap();
+    assert_cond(
+        &listeners[1].conditions,
+        types::ACCEPTED,
+        "True",
+        reasons::ACCEPTED,
+    );
+    assert_cond(
+        &listeners[1].conditions,
+        types::RESOLVED_REFS,
+        "True",
+        reasons::RESOLVED_REFS,
+    );
+    assert_cond(
+        &listeners[1].conditions,
+        types::PROGRAMMED,
+        "True",
+        reasons::PROGRAMMED,
+    );
+    let https = state
+        .routes
+        .listeners()
+        .iter()
+        .find(|l| l.name == "https")
+        .unwrap();
+    let validation = https
+        .tls
+        .as_ref()
+        .unwrap()
+        .client_validation
+        .as_ref()
+        .unwrap();
+    assert_eq!(validation.ca_pems, vec![ca1_pem.as_bytes().to_vec()]);
+
+    // 5. Digest is deterministic and order-independent over multiple caCertificateRefs.
+    f.inputs.config_maps = vec![
+        make_cm("ml", "ca-a", Some(&ca1_pem)),
+        make_cm("ml", "ca-b", Some(&ca2_pem)),
+    ];
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: cert}]}
+  tls:
+    frontend:
+      default:
+        validation:
+          mode: AllowValidOnly
+          caCertificateRefs:
+          - {group: '', kind: ConfigMap, name: ca-a}
+          - {group: '', kind: ConfigMap, name: ca-b}")];
+    let digest_ab = f.compile().routes.listeners()[0]
+        .tls
+        .as_ref()
+        .unwrap()
+        .client_validation
+        .as_ref()
+        .unwrap()
+        .digest;
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: cert}]}
+  tls:
+    frontend:
+      default:
+        validation:
+          mode: AllowValidOnly
+          caCertificateRefs:
+          - {group: '', kind: ConfigMap, name: ca-b}
+          - {group: '', kind: ConfigMap, name: ca-a}")];
+    let digest_ba = f.compile().routes.listeners()[0]
+        .tls
+        .as_ref()
+        .unwrap()
+        .client_validation
+        .as_ref()
+        .unwrap()
+        .digest;
+    assert_eq!(digest_ab, digest_ba);
+
+    // Duplicate caCertificateRefs canonicalize to the same digest and single PEM.
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: cert}]}
+  tls:
+    frontend:
+      default:
+        validation:
+          mode: AllowValidOnly
+          caCertificateRefs:
+          - {group: '', kind: ConfigMap, name: ca-a}
+          - {group: '', kind: ConfigMap, name: ca-a}
+          - {group: '', kind: ConfigMap, name: ca-b}")];
+    let deduped_state = f.compile();
+    let deduped_val = deduped_state.routes.listeners()[0]
+        .tls
+        .as_ref()
+        .unwrap()
+        .client_validation
+        .as_ref()
+        .unwrap();
+    assert_eq!(deduped_val.digest, digest_ab);
+    assert_eq!(deduped_val.ca_pems.len(), 2);
+
+    // Combined PEM bundle [CA_A + CA_B] equals separate [CA_A, CA_B] by parsed DER set.
+    let combined_pem = format!("{ca1_pem}\n{ca2_pem}");
+    let combined_val = CompiledClientValidation::new(vec![combined_pem.into_bytes()]);
+    let split_val = CompiledClientValidation::new(vec![
+        ca1_pem.as_bytes().to_vec(),
+        ca2_pem.as_bytes().to_vec(),
+    ]);
+    assert_eq!(combined_val.digest, split_val.digest);
+    assert_eq!(combined_val, split_val);
+
+    // 5b. Partial CA failure (>=1 valid ref + >=1 invalid ref): Accepted=True,
+    //     ResolvedRefs=False, Programmed=False (fail closed).
+    f.inputs.config_maps = vec![make_cm("ml", "ca-a", Some(&ca1_pem))];
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: cert}]}
+  tls:
+    frontend:
+      default:
+        validation:
+          mode: AllowValidOnly
+          caCertificateRefs:
+          - {group: '', kind: ConfigMap, name: missing-ca}
+          - {group: '', kind: ConfigMap, name: ca-a}")];
+    let partial_state = f.compile();
+    let partial_listeners = partial_state.status.gateways[&ObjectKey::new("ml", "gw")]
+        .listeners
+        .as_ref()
+        .unwrap();
+    assert_cond(
+        &partial_listeners[0].conditions,
+        types::ACCEPTED,
+        "True",
+        reasons::ACCEPTED,
+    );
+    assert_cond(
+        &partial_listeners[0].conditions,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::INVALID_CA_CERTIFICATE_REF,
+    );
+    assert_cond(
+        &partial_listeners[0].conditions,
+        types::PROGRAMMED,
+        "False",
+        reasons::INVALID,
+    );
+    assert!(partial_state.routes.listeners().is_empty());
+
+    // 6. Wrong kind (Secret) -> InvalidCACertificateKind, Programmed=False.
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: cert}]}
+  tls:
+    frontend:
+      default:
+        validation:
+          caCertificateRefs: [{group: '', kind: Secret, name: client-ca}]")];
+    let state = f.compile();
+    let listeners = state.status.gateways[&ObjectKey::new("ml", "gw")]
+        .listeners
+        .as_ref()
+        .unwrap();
+    assert_cond(
+        &listeners[0].conditions,
+        types::ACCEPTED,
+        "False",
+        reasons::NO_VALID_CA_CERTIFICATE,
+    );
+    assert_cond(
+        &listeners[0].conditions,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::INVALID_CA_CERTIFICATE_KIND,
+    );
+    assert_cond(
+        &listeners[0].conditions,
+        types::PROGRAMMED,
+        "False",
+        reasons::INVALID,
+    );
+    assert!(state.routes.listeners().is_empty());
+
+    // 7. Cross-namespace ConfigMap ref requires a matching ReferenceGrant.
+    f.inputs.config_maps = vec![make_cm("certs", "shared-ca", Some(&ca1_pem))];
+    f.inputs.gateways = vec![obj(
+        "
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: cert}]}
+  tls:
+    frontend:
+      default:
+        validation:
+          caCertificateRefs: [{group: '', kind: ConfigMap, name: shared-ca, namespace: certs}]",
+    )];
+    let state = f.compile();
+    let listeners = state.status.gateways[&ObjectKey::new("ml", "gw")]
+        .listeners
+        .as_ref()
+        .unwrap();
+    assert_cond(
+        &listeners[0].conditions,
+        types::ACCEPTED,
+        "False",
+        reasons::NO_VALID_CA_CERTIFICATE,
+    );
+    assert_cond(
+        &listeners[0].conditions,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::REF_NOT_PERMITTED,
+    );
+    assert_cond(
+        &listeners[0].conditions,
+        types::PROGRAMMED,
+        "False",
+        reasons::INVALID,
+    );
+    assert!(state.routes.listeners().is_empty());
+
+    // Adding a ReferenceGrant in `certs` permits Gateway -> ConfigMap.
+    f.inputs.reference_grants = vec![obj("
+metadata: {name: allow-ca, namespace: certs}
+spec:
+  from: [{group: gateway.networking.k8s.io, kind: Gateway, namespace: ml}]
+  to: [{group: '', kind: ConfigMap, name: shared-ca}]")];
+    let state = f.compile();
+    let listeners = state.status.gateways[&ObjectKey::new("ml", "gw")]
+        .listeners
+        .as_ref()
+        .unwrap();
+    assert_cond(
+        &listeners[0].conditions,
+        types::RESOLVED_REFS,
+        "True",
+        reasons::RESOLVED_REFS,
+    );
+    assert_cond(
+        &listeners[0].conditions,
+        types::PROGRAMMED,
+        "True",
+        reasons::PROGRAMMED,
+    );
+    assert_eq!(state.routes.listeners().len(), 1);
+    assert_eq!(
+        state.routes.listeners()[0]
+            .tls
+            .as_ref()
+            .unwrap()
+            .client_validation
+            .as_ref()
+            .unwrap()
+            .ca_pems,
+        vec![ca1_pem.as_bytes().to_vec()]
+    );
+
+    // 8. AllowInsecureFallback fails closed with Accepted=False / UnsupportedValue.
+    f.inputs.reference_grants.clear();
+    f.inputs.config_maps = vec![make_cm("ml", "client-ca", Some(&ca1_pem))];
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: cert}]}
+  tls:
+    frontend:
+      default:
+        validation:
+          mode: AllowInsecureFallback
+          caCertificateRefs: [{group: '', kind: ConfigMap, name: client-ca}]")];
+    let state = f.compile();
+    let listeners = state.status.gateways[&ObjectKey::new("ml", "gw")]
+        .listeners
+        .as_ref()
+        .unwrap();
+    assert_cond(
+        &listeners[0].conditions,
+        types::ACCEPTED,
+        "False",
+        reasons::UNSUPPORTED_VALUE,
+    );
+    assert_cond(
+        &listeners[0].conditions,
+        types::PROGRAMMED,
+        "False",
+        reasons::INVALID,
+    );
+    assert!(state.routes.listeners().is_empty());
+
+    // 9. perPort overrides default (different CA on 8443, validation disabled on 9443).
+    f.inputs.config_maps = vec![
+        make_cm("ml", "default-ca", Some(&ca1_pem)),
+        make_cm("ml", "port-ca", Some(&ca2_pem)),
+    ];
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https-default
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: cert}]}
+  - name: https-custom
+    port: 8443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: cert}]}
+  - name: https-open
+    port: 9443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: cert}]}
+  tls:
+    frontend:
+      default:
+        validation:
+          caCertificateRefs: [{group: '', kind: ConfigMap, name: default-ca}]
+      perPort:
+      - port: 8443
+        tls:
+          validation:
+            caCertificateRefs: [{group: '', kind: ConfigMap, name: port-ca}]
+      - port: 9443
+        tls: {}")];
+    let state = f.compile();
+    assert_eq!(state.routes.listeners().len(), 3);
+    let by_name = |name: &str| {
+        state
+            .routes
+            .listeners()
+            .iter()
+            .find(|l| l.name == name)
+            .unwrap()
+            .tls
+            .as_ref()
+            .unwrap()
+            .client_validation
+            .as_ref()
+    };
+    assert_eq!(
+        by_name("https-default").unwrap().ca_pems,
+        vec![ca1_pem.as_bytes().to_vec()]
+    );
+    assert_eq!(
+        by_name("https-custom").unwrap().ca_pems,
+        vec![ca2_pem.as_bytes().to_vec()]
+    );
+    assert_eq!(by_name("https-open"), None);
+
+    // 10. An empty `frontend` asks for nothing.
     f.inputs.gateways = vec![obj("
 metadata: {name: gw, namespace: ml}
 spec:
@@ -486,7 +1019,155 @@ spec:
     protocol: HTTPS
     tls: {certificateRefs: [{name: cert}]}
   tls: {frontend: {}}")];
-    assert_eq!(f.compile().routes.listeners().len(), 1);
+    let state = f.compile();
+    assert_eq!(state.routes.listeners().len(), 1);
+    assert_eq!(
+        state.routes.listeners()[0]
+            .tls
+            .as_ref()
+            .unwrap()
+            .client_validation,
+        None
+    );
+
+    // 11. Empty caCertificateRefs fails closed with Accepted=False/NoValidCACertificate
+    //     and ResolvedRefs=False/InvalidCACertificateRef.
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: cert}]}
+  tls:
+    frontend:
+      default:
+        validation:
+          caCertificateRefs: []")];
+    let state = f.compile();
+    let listeners = state.status.gateways[&ObjectKey::new("ml", "gw")]
+        .listeners
+        .as_ref()
+        .unwrap();
+    assert_cond(
+        &listeners[0].conditions,
+        types::ACCEPTED,
+        "False",
+        reasons::NO_VALID_CA_CERTIFICATE,
+    );
+    assert_cond(
+        &listeners[0].conditions,
+        types::RESOLVED_REFS,
+        "False",
+        reasons::INVALID_CA_CERTIFICATE_REF,
+    );
+    assert_cond(
+        &listeners[0].conditions,
+        types::PROGRAMMED,
+        "False",
+        reasons::INVALID,
+    );
+    assert!(state.routes.listeners().is_empty());
+
+    // 12. Duplicate perPort entries for the same port fail closed.
+    f.inputs.config_maps = vec![make_cm("ml", "default-ca", Some(&ca1_pem))];
+    f.inputs.gateways = vec![obj("
+metadata: {name: gw, namespace: ml}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: cert}]}
+  tls:
+    frontend:
+      perPort:
+      - port: 443
+        tls:
+          validation:
+            caCertificateRefs: [{group: '', kind: ConfigMap, name: default-ca}]
+      - port: 443
+        tls: {}")];
+    let state = f.compile();
+    let listeners = state.status.gateways[&ObjectKey::new("ml", "gw")]
+        .listeners
+        .as_ref()
+        .unwrap();
+    assert_cond(
+        &listeners[0].conditions,
+        types::ACCEPTED,
+        "False",
+        reasons::INVALID,
+    );
+    assert_cond(
+        &listeners[0].conditions,
+        types::PROGRAMMED,
+        "False",
+        reasons::INVALID,
+    );
+    assert!(state.routes.listeners().is_empty());
+
+    // 13. Cross-Gateway HTTPS listeners sharing a port with different
+    //     client_validation conflict with ProtocolConflict (older Gateway wins).
+    f.inputs.config_maps = vec![
+        make_cm("ml", "ca-a", Some(&ca1_pem)),
+        make_cm("ml", "ca-b", Some(&ca2_pem)),
+    ];
+    f.inputs.gateways = vec![
+        obj("
+metadata: {name: old-gw, namespace: ml, creationTimestamp: '2024-01-01T00:00:00Z'}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    hostname: a.example.com
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: cert}]}
+  tls:
+    frontend:
+      default:
+        validation:
+          caCertificateRefs: [{group: '', kind: ConfigMap, name: ca-a}]"),
+        obj("
+metadata: {name: new-gw, namespace: ml, creationTimestamp: '2025-01-01T00:00:00Z'}
+spec:
+  gatewayClassName: smg
+  listeners:
+  - name: https
+    hostname: b.example.com
+    port: 443
+    protocol: HTTPS
+    tls: {certificateRefs: [{name: cert}]}
+  tls:
+    frontend:
+      default:
+        validation:
+          caCertificateRefs: [{group: '', kind: ConfigMap, name: ca-b}]"),
+    ];
+    let state = f.compile();
+    let new_conds = &state.status.gateways[&ObjectKey::new("ml", "new-gw")]
+        .listeners
+        .as_ref()
+        .unwrap()[0]
+        .conditions;
+    assert_cond(
+        new_conds,
+        types::CONFLICTED,
+        "True",
+        reasons::PROTOCOL_CONFLICT,
+    );
+    assert_cond(new_conds, types::PROGRAMMED, "False", reasons::INVALID);
+    let programmed_gws: Vec<&str> = state
+        .routes
+        .listeners()
+        .iter()
+        .map(|l| l.gateway.name.as_str())
+        .collect();
+    assert_eq!(programmed_gws, vec!["old-gw"]);
 }
 
 #[test]

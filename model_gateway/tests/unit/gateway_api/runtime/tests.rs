@@ -124,6 +124,7 @@ fn snapshot_to_listener_set_maps_http_multi_sni_https_and_fails_closed() {
                 Some("api.example.com".to_owned()),
                 Some(ListenerTls {
                     certificate_refs: vec![api_sec.clone()],
+                    client_validation: None,
                 }),
                 vec![],
             ),
@@ -135,6 +136,7 @@ fn snapshot_to_listener_set_maps_http_multi_sni_https_and_fails_closed() {
                 Some("*.example.com".to_owned()),
                 Some(ListenerTls {
                     certificate_refs: vec![wild_sec.clone()],
+                    client_validation: None,
                 }),
                 vec![],
             ),
@@ -146,6 +148,7 @@ fn snapshot_to_listener_set_maps_http_multi_sni_https_and_fails_closed() {
                 None,
                 Some(ListenerTls {
                     certificate_refs: vec![def_sec.clone()],
+                    client_validation: None,
                 }),
                 vec![],
             ),
@@ -159,6 +162,7 @@ fn snapshot_to_listener_set_maps_http_multi_sni_https_and_fails_closed() {
                 Some("other.test".to_owned()),
                 Some(ListenerTls {
                     certificate_refs: vec![api_sec.clone()],
+                    client_validation: None,
                 }),
                 vec![],
             ),
@@ -171,6 +175,7 @@ fn snapshot_to_listener_set_maps_http_multi_sni_https_and_fails_closed() {
                 Some("bad.example.com".to_owned()),
                 Some(ListenerTls {
                     certificate_refs: vec![bad_sec.clone()],
+                    client_validation: None,
                 }),
                 vec![],
             ),
@@ -183,6 +188,7 @@ fn snapshot_to_listener_set_maps_http_multi_sni_https_and_fails_closed() {
                 Some("missing.example.com".to_owned()),
                 Some(ListenerTls {
                     certificate_refs: vec![missing_sec],
+                    client_validation: None,
                 }),
                 vec![],
             ),
@@ -204,6 +210,7 @@ fn snapshot_to_listener_set_maps_http_multi_sni_https_and_fails_closed() {
                 Some("api.example.com".to_owned()),
                 Some(ListenerTls {
                     certificate_refs: vec![api_sec.clone()],
+                    client_validation: None,
                 }),
                 vec![],
             ),
@@ -649,6 +656,7 @@ fn runtime_options_from_router_config_and_gateway_port_filtering() {
                 Some("API.Example.COM.".to_owned()),
                 Some(ListenerTls {
                     certificate_refs: vec![cert_key.clone()],
+                    client_validation: None,
                 }),
                 vec![],
             ),
@@ -660,6 +668,7 @@ fn runtime_options_from_router_config_and_gateway_port_filtering() {
                 Some("api.example.com".to_owned()),
                 Some(ListenerTls {
                     certificate_refs: vec![cert_key.clone()],
+                    client_validation: None,
                 }),
                 vec![],
             ),
@@ -802,6 +811,7 @@ fn failed_https_listener_is_excluded_from_dispatcher_route_table() {
                 Some("*.example.com".to_owned()),
                 Some(ListenerTls {
                     certificate_refs: vec![wild_sec.clone()],
+                    client_validation: None,
                 }),
                 vec![entry("wildcard-route")],
             ),
@@ -813,6 +823,7 @@ fn failed_https_listener_is_excluded_from_dispatcher_route_table() {
                 Some("admin.example.com".to_owned()),
                 Some(ListenerTls {
                     certificate_refs: vec![wrong_sec.clone()],
+                    client_validation: None,
                 }),
                 vec![entry("admin-mismatched-route")],
             ),
@@ -824,6 +835,7 @@ fn failed_https_listener_is_excluded_from_dispatcher_route_table() {
                 Some("secret.example.com".to_owned()),
                 Some(ListenerTls {
                     certificate_refs: vec![missing_sec],
+                    client_validation: None,
                 }),
                 vec![entry("secret-missing-route")],
             ),
@@ -1410,4 +1422,130 @@ async fn inference_pool_integration_with_host_none_keeps_router_and_withholds_lo
         router.oneshot(blocked).await.unwrap().status(),
         StatusCode::NOT_FOUND
     );
+}
+
+#[test]
+fn plan_listeners_propagates_frontend_client_validation_and_fails_closed_on_conflict_or_bad_ca() {
+    use smg_gateway_api::compiler::CompiledClientValidation;
+
+    let gw = ObjectKey::new("default", "gw");
+    let cert_a = generate_cert("a.example.com", 501);
+    let cert_b = generate_cert("b.example.com", 502);
+    let ca_cert = generate_cert("ca.example.com", 503);
+    let ca_other = generate_cert("ca2.example.com", 504);
+
+    let sec_a = ObjectKey::new("default", "sec-a");
+    let sec_b = ObjectKey::new("default", "sec-b");
+    let valid_ca = CompiledClientValidation::new(vec![ca_cert.cert_pem.clone()]);
+    let other_ca = CompiledClientValidation::new(vec![ca_other.cert_pem.clone()]);
+    let bad_ca = CompiledClientValidation::new(vec![b"not valid pem".to_vec()]);
+
+    let state = CompiledGatewayState {
+        routes: RouteTable::new(vec![
+            // Port 443: two listeners sharing identical valid client_validation -> bound with it.
+            CompiledListener::new(
+                gw.clone(),
+                "https-a".to_owned(),
+                443,
+                RouteListenerProtocol::Https,
+                Some("a.example.com".to_owned()),
+                Some(ListenerTls {
+                    certificate_refs: vec![sec_a.clone()],
+                    client_validation: Some(valid_ca.clone()),
+                }),
+                vec![],
+            ),
+            CompiledListener::new(
+                gw.clone(),
+                "https-b".to_owned(),
+                443,
+                RouteListenerProtocol::Https,
+                Some("b.example.com".to_owned()),
+                Some(ListenerTls {
+                    certificate_refs: vec![sec_b.clone()],
+                    client_validation: Some(valid_ca.clone()),
+                }),
+                vec![],
+            ),
+            // Port 8443: conflicting client_validation across listeners -> omitted fail-closed.
+            CompiledListener::new(
+                gw.clone(),
+                "conflict-a".to_owned(),
+                8443,
+                RouteListenerProtocol::Https,
+                Some("a.example.com".to_owned()),
+                Some(ListenerTls {
+                    certificate_refs: vec![sec_a.clone()],
+                    client_validation: Some(valid_ca.clone()),
+                }),
+                vec![],
+            ),
+            CompiledListener::new(
+                gw.clone(),
+                "conflict-b".to_owned(),
+                8443,
+                RouteListenerProtocol::Https,
+                Some("b.example.com".to_owned()),
+                Some(ListenerTls {
+                    certificate_refs: vec![sec_b.clone()],
+                    client_validation: Some(other_ca),
+                }),
+                vec![],
+            ),
+            // Port 9443: invalid CA PEM -> omitted fail-closed.
+            CompiledListener::new(
+                gw.clone(),
+                "bad-ca".to_owned(),
+                9443,
+                RouteListenerProtocol::Https,
+                Some("a.example.com".to_owned()),
+                Some(ListenerTls {
+                    certificate_refs: vec![sec_a.clone()],
+                    client_validation: Some(bad_ca),
+                }),
+                vec![],
+            ),
+            // Port 10443: duplicate hostname where first listener has None and
+            // second asks for client_validation -> must fail closed (never
+            // silently drop the stricter second listener via duplicate skip).
+            CompiledListener::new(
+                gw.clone(),
+                "dup-open".to_owned(),
+                10443,
+                RouteListenerProtocol::Https,
+                Some("a.example.com".to_owned()),
+                Some(ListenerTls {
+                    certificate_refs: vec![sec_a.clone()],
+                    client_validation: None,
+                }),
+                vec![],
+            ),
+            CompiledListener::new(
+                gw,
+                "dup-mtls".to_owned(),
+                10443,
+                RouteListenerProtocol::Https,
+                Some("a.example.com".to_owned()),
+                Some(ListenerTls {
+                    certificate_refs: vec![sec_a.clone()],
+                    client_validation: Some(valid_ca.clone()),
+                }),
+                vec![],
+            ),
+        ]),
+        tls_certificates: BTreeMap::from([(sec_a, cert_a), (sec_b, cert_b)]),
+        ..Default::default()
+    };
+
+    let (bindings, scoped) = plan_listeners(&state, None, &BTreeSet::new());
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].port, 443);
+    match &bindings[0].protocol {
+        ListenerProtocol::Https(sni) => {
+            assert_eq!(sni.client_validation, Some(valid_ca));
+            assert_eq!(sni.certificates.len(), 2);
+        }
+        ListenerProtocol::Http => panic!("expected HTTPS binding"),
+    }
+    assert_eq!(scoped.routes.listeners().len(), 2);
 }

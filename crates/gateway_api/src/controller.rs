@@ -96,10 +96,11 @@ pub struct GatewayControllerConfig {
     /// Note this reflects every Secret in scope into memory, so prefer a
     /// namespace-scoped controller in clusters with many unrelated Secrets.
     pub watch_tls_secrets: bool,
-    /// Whether to watch `ConfigMap` resources for `BackendTLSPolicy` CA refs
-    /// (opt-in for RBAC safety). Automatically enables
-    /// `compiler.config_maps_watched`; without it a policy's ConfigMap CA ref
-    /// reports that ConfigMaps are not watched (and its targets fail closed).
+    /// Whether to watch `ConfigMap` resources for `BackendTLSPolicy` and
+    /// `Gateway.spec.tls.frontend` CA refs (opt-in for RBAC safety).
+    /// Automatically enables `compiler.config_maps_watched`; without it a
+    /// ConfigMap CA ref reports that ConfigMaps are not watched (and its
+    /// listener/targets fail closed).
     pub watch_config_maps: bool,
     /// How long to wait after a change for more before recompiling.
     pub debounce: Duration,
@@ -107,6 +108,18 @@ pub struct GatewayControllerConfig {
     /// a replica that gains leadership writes status within this period.
     /// Also the longest wait between retries of a failing status write.
     pub resync_period: Duration,
+}
+
+impl GatewayControllerConfig {
+    /// Returns the effective [`CompilerConfig`] after applying the
+    /// controller's watch flags.
+    pub(crate) fn effective_compiler_config(&self) -> CompilerConfig {
+        let mut compiler = self.compiler.clone();
+        compiler.require_secret_objects |= self.watch_tls_secrets;
+        compiler.config_maps_watched = self.watch_config_maps;
+        compiler.backend_tls_policies_watched = self.watch_backend_tls_policies;
+        compiler
+    }
 }
 
 impl Default for GatewayControllerConfig {
@@ -717,9 +730,7 @@ impl GatewayController {
         changed: bool,
         write: bool,
     ) -> Vec<StatusWrite> {
-        let mut compiler = self.config.compiler.clone();
-        compiler.require_secret_objects |= self.config.watch_tls_secrets;
-        compiler.config_maps_watched |= self.config.watch_config_maps;
+        let compiler = self.config.effective_compiler_config();
         let state = Arc::new(compile(&compiler, inputs, &Time(Timestamp::now())));
         if changed {
             *fingerprint = Some(digest);
@@ -1399,5 +1410,89 @@ mod tests {
             .insert("ca.crt".to_owned(), "CA-B".to_owned());
         inputs.config_maps = vec![Arc::new(cm)];
         assert_ne!(inputs_fingerprint(&inputs), second);
+    }
+
+    #[test]
+    fn controller_config_gates_backend_tls_policy_feature_on_policy_watch() {
+        use crate::crds::GatewayClassSpec;
+
+        let gc = GatewayClass::new(
+            "smg",
+            GatewayClassSpec {
+                controller_name: CompilerConfig::default().controller_name,
+                ..Default::default()
+            },
+        );
+        let inputs = GatewayInputs {
+            gateway_classes: vec![Arc::new(gc)],
+            ..Default::default()
+        };
+        let now = Time(Timestamp::now());
+
+        let cm_only = GatewayControllerConfig {
+            watch_config_maps: true,
+            watch_backend_tls_policies: false,
+            ..Default::default()
+        };
+        let state = compile(&cm_only.effective_compiler_config(), &inputs, &now);
+        let features: Vec<&str> = state.status.gateway_classes["smg"]
+            .supported_features
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(
+            features,
+            vec![
+                "Gateway",
+                "GatewayFrontendClientCertificateValidation",
+                "HTTPRoute",
+                "ReferenceGrant",
+            ]
+        );
+
+        let both = GatewayControllerConfig {
+            watch_config_maps: true,
+            watch_backend_tls_policies: true,
+            ..Default::default()
+        };
+        let state = compile(&both.effective_compiler_config(), &inputs, &now);
+        let features: Vec<&str> = state.status.gateway_classes["smg"]
+            .supported_features
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(
+            features,
+            vec![
+                "BackendTLSPolicy",
+                "Gateway",
+                "GatewayFrontendClientCertificateValidation",
+                "HTTPRoute",
+                "ReferenceGrant",
+            ]
+        );
+
+        // Disabled controller watches override pre-set compiler flags so
+        // unwatched features are never advertised.
+        let unwatched = GatewayControllerConfig {
+            compiler: CompilerConfig {
+                config_maps_watched: true,
+                backend_tls_policies_watched: true,
+                ..CompilerConfig::default()
+            },
+            watch_config_maps: false,
+            watch_backend_tls_policies: false,
+            ..Default::default()
+        };
+        let effective = unwatched.effective_compiler_config();
+        assert!(!effective.config_maps_watched);
+        assert!(!effective.backend_tls_policies_watched);
+        let state = compile(&effective, &inputs, &now);
+        let features: Vec<&str> = state.status.gateway_classes["smg"]
+            .supported_features
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(features, vec!["Gateway", "HTTPRoute", "ReferenceGrant"]);
     }
 }

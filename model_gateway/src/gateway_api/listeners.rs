@@ -12,28 +12,55 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
-    fmt, io,
+    fmt,
+    future::Future,
+    io,
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener},
-    sync::Arc,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
+    task::{Context, Poll},
     time::Duration,
 };
 
 use arc_swap::ArcSwap;
-use axum::{Extension, Router};
-use axum_server::{accept::NoDelayAcceptor, tls_rustls::RustlsConfig, Handle};
-use futures::future::join_all;
+use axum::{
+    body::Body,
+    http::{header::CONNECTION, HeaderValue, StatusCode, Version},
+    response::{IntoResponse, Response},
+    Extension, Router,
+};
+use axum_server::{
+    accept::{Accept, NoDelayAcceptor},
+    tls::TlsInfo,
+    tls_rustls::RustlsConfig,
+    Handle,
+};
+use bytes::Bytes;
+use futures::{future::join_all, task::AtomicWaker};
+use futures_util::future::{ready, Either, Ready};
+use http_body::{Body as HttpBody, Frame, SizeHint};
 use rustls::{
     crypto::ring,
-    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
-    server::{ClientHello, NoServerSessionStorage, ResolvesServerCert},
+    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, UnixTime},
+    server::{
+        danger::ClientCertVerifier, ClientHello, NoServerSessionStorage, ResolvesServerCert,
+        WebPkiClientVerifier,
+    },
     sign::CertifiedKey,
-    ServerConfig,
+    RootCertStore, ServerConfig,
 };
+use sha2::{Digest, Sha256};
+use smg_gateway_api::compiler::CompiledClientValidation;
 use thiserror::Error;
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{watch, Mutex},
     task::JoinHandle,
 };
+use tower::Service;
 use tracing::{info, warn};
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
@@ -50,6 +77,8 @@ pub enum ListenerError {
     EmptyCertificateChain,
     #[error("invalid certificate PEM: {0}")]
     InvalidCertificatePem(String),
+    #[error("invalid client CA certificate PEM: {0}")]
+    InvalidClientCaPem(String),
     #[error("invalid private key PEM: {0}")]
     InvalidPrivateKey(String),
     #[error("certificate public key does not match private key: {0}")]
@@ -98,13 +127,549 @@ impl fmt::Debug for PemKeyPair {
     }
 }
 
-/// Desired SNI certificate table for an HTTPS listener.
+/// Desired SNI certificate table (and optional frontend client-certificate
+/// validation) for an HTTPS listener.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SniTableConfig {
     /// Hostname (`api.example.com`) or wildcard (`*.example.com`) entries.
     pub certificates: BTreeMap<String, PemKeyPair>,
     /// Optional fallback certificate used when SNI matches no entry.
     pub default: Option<PemKeyPair>,
+    /// Optional frontend client-certificate validation CA bundle (GEP-91).
+    pub client_validation: Option<CompiledClientValidation>,
+}
+
+/// Verified peer client-certificate identity extracted once per mTLS
+/// connection and injected into request extensions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientCertIdentity {
+    /// RFC 4514 string representation of the leaf certificate Subject DN.
+    pub subject: String,
+    /// URI Subject Alternative Names (including any SPIFFE ID).
+    pub uri_sans: Vec<String>,
+    /// Lowercased DNS Subject Alternative Names.
+    pub dns_sans: Vec<String>,
+    /// SHA-256 fingerprint of the leaf certificate DER bytes.
+    pub sha256: [u8; 32],
+}
+
+impl ClientCertIdentity {
+    /// Parses a verified leaf certificate's DER bytes into a
+    /// [`ClientCertIdentity`].
+    pub fn from_der(der: &[u8]) -> Result<Self, ListenerError> {
+        let (rem, cert) = X509Certificate::from_der(der)
+            .map_err(|err| ListenerError::InvalidCertificatePem(err.to_string()))?;
+        if !rem.is_empty() {
+            return Err(ListenerError::InvalidCertificatePem(format!(
+                "trailing {} bytes after client DER certificate",
+                rem.len()
+            )));
+        }
+        let subject = cert.subject().to_string();
+        let san_ext = cert
+            .subject_alternative_name()
+            .map_err(|err| ListenerError::InvalidCertificatePem(err.to_string()))?;
+        let mut uri_sans = Vec::new();
+        let mut dns_sans = Vec::new();
+        if let Some(ext) = san_ext {
+            for name in &ext.value.general_names {
+                match name {
+                    GeneralName::URI(uri) if !uri.is_empty() => {
+                        uri_sans.push((*uri).to_owned());
+                    }
+                    GeneralName::DNSName(dns) if dns.is_ascii() && !dns.is_empty() => {
+                        dns_sans.push(dns.to_ascii_lowercase());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let sha256: [u8; 32] = Sha256::digest(der).into();
+        Ok(Self {
+            subject,
+            uri_sans,
+            dns_sans,
+            sha256,
+        })
+    }
+
+    /// Returns the first SPIFFE URI SAN (`spiffe://...`), if present.
+    pub fn spiffe_uri(&self) -> Option<&str> {
+        self.uri_sans
+            .iter()
+            .map(String::as_str)
+            .find(|uri| uri.starts_with("spiffe://"))
+    }
+
+    /// Returns the lowercase hexadecimal SHA-256 fingerprint of the leaf
+    /// certificate DER.
+    pub fn sha256_hex(&self) -> String {
+        let mut out = String::with_capacity(64);
+        for byte in self.sha256 {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+}
+
+/// Active frontend client-certificate validation policy shared between
+/// [`ActiveHttpsState`] and every [`ClientCertService`] on that listener.
+#[derive(Clone, Debug)]
+struct ActiveClientValidation {
+    /// Monotonic per-manager generation (starting at `1`, never reused) so a
+    /// freshly accepted connection can skip duplicate chain verification on its
+    /// first request when the active policy has not changed since accept.
+    generation: u64,
+    digest: [u8; 32],
+    verifier: Arc<dyn ClientCertVerifier>,
+}
+
+/// Bounded fallback deadline for closing a stale HTTP/2 connection if the peer
+/// withholds DATA flow-control credit so the `421` body never completes.
+const STALE_H2_FORCE_CLOSE_DEADLINE: Duration = Duration::from_secs(1);
+
+/// Per-connection coordination handle allowing [`ArmCloseOnDropBody`] to force
+/// an HTTP/2 connection closed after its `421 Misdirected Request` response
+/// body has finished queuing and a post-arm transport flush completes — or
+/// after [`STALE_H2_FORCE_CLOSE_DEADLINE`] if the peer withholds HTTP/2 DATA
+/// flow-control credit indefinitely — so pooled HTTP/2 clients do not remain
+/// stuck receiving `421`.
+///
+/// Note: because hyper/axum-server does not expose per-connection HTTP/2
+/// `GOAWAY` control to Tower services, signaling read-EOF closes the HTTP/2
+/// connection as a whole (including any other in-flight streams on that
+/// connection).
+#[derive(Debug)]
+struct StaleCloseHandle {
+    /// Incremented on every non-empty transport write.
+    write_seq: AtomicU64,
+    /// Target `write_seq` at or above which a post-arm `poll_flush` closes the
+    /// stream (`u64::MAX` while unarmed).
+    close_after_seq: AtomicU64,
+    /// Set once a post-arm flush has satisfied `close_after_seq`, or once the
+    /// bounded fallback deadline expires.
+    closed: AtomicBool,
+    /// Set when an HTTP/2 `421` response is created so [`CloseOnStaleStream`]
+    /// starts its bounded fallback deadline independently of DATA credit.
+    deadline_armed: AtomicBool,
+    read_waker: AtomicWaker,
+}
+
+impl Default for StaleCloseHandle {
+    fn default() -> Self {
+        Self {
+            write_seq: AtomicU64::new(0),
+            close_after_seq: AtomicU64::new(u64::MAX),
+            closed: AtomicBool::new(false),
+            deadline_armed: AtomicBool::new(false),
+            read_waker: AtomicWaker::new(),
+        }
+    }
+}
+
+impl StaleCloseHandle {
+    fn current_write_seq(&self) -> u64 {
+        self.write_seq.load(Ordering::Acquire)
+    }
+
+    fn arm_deadline(&self) {
+        if !self.deadline_armed.swap(true, Ordering::SeqCst) {
+            self.read_waker.wake();
+        }
+    }
+
+    fn arm_close_after(&self, seq_before_send: u64) {
+        let target = seq_before_send.saturating_add(1);
+        self.close_after_seq.fetch_min(target, Ordering::SeqCst);
+        // Always wake the connection task so h2 runs a post-arm poll_complete
+        // -> poll_flush cycle; only that post-arm flush sets `closed`, so an
+        // unrelated pre-arm flush on another worker thread cannot cut off the
+        // queued 421 DATA/END_STREAM frame.
+        self.read_waker.wake();
+    }
+
+    fn on_written(&self) {
+        self.write_seq.fetch_add(1, Ordering::Release);
+    }
+
+    fn on_flushed(&self) {
+        let written = self.write_seq.load(Ordering::SeqCst);
+        if written >= self.close_after_seq.load(Ordering::SeqCst)
+            && !self.closed.swap(true, Ordering::SeqCst)
+        {
+            self.read_waker.wake();
+        }
+    }
+
+    fn force_close(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            self.read_waker.wake();
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn is_deadline_armed(&self) -> bool {
+        self.deadline_armed.load(Ordering::Acquire)
+    }
+}
+
+/// Response body wrapper for stale HTTP/2 `421` rejections that arms
+/// [`StaleCloseHandle`] only on drop — after hyper has polled and queued the
+/// final `END_STREAM` frame of the `421` response — and waits for a post-arm
+/// transport flush so unrelated concurrent writes/flushes on a busy HTTP/2
+/// connection cannot cut off the `421` response before it is flushed.
+struct ArmCloseOnDropBody {
+    inner: Body,
+    close: Arc<StaleCloseHandle>,
+    seq_before_send: u64,
+}
+
+impl ArmCloseOnDropBody {
+    fn new(inner: Body, close: Arc<StaleCloseHandle>) -> Self {
+        let seq_before_send = close.current_write_seq();
+        Self {
+            inner,
+            close,
+            seq_before_send,
+        }
+    }
+}
+
+impl HttpBody for ArmCloseOnDropBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let before = self.close.current_write_seq();
+        let poll = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(poll, Poll::Ready(Some(Ok(_)))) {
+            self.seq_before_send = before;
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for ArmCloseOnDropBody {
+    fn drop(&mut self) {
+        self.close.arm_close_after(self.seq_before_send);
+    }
+}
+
+/// Stream wrapper that cleanly reports EOF to the reader once a `421` stale
+/// HTTP/2 response has finished queuing and been flushed (or once the bounded
+/// fallback deadline expires if the peer withholds DATA flow-control credit).
+#[derive(Debug)]
+struct CloseOnStaleStream<S> {
+    inner: S,
+    close: Arc<StaleCloseHandle>,
+    force_close_after: Duration,
+    force_close_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> CloseOnStaleStream<S> {
+    fn new(inner: S, close: Arc<StaleCloseHandle>) -> Self {
+        Self {
+            inner,
+            close,
+            force_close_after: STALE_H2_FORCE_CLOSE_DEADLINE,
+            force_close_deadline: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_deadline(inner: S, close: Arc<StaleCloseHandle>, force_close_after: Duration) -> Self {
+        Self {
+            inner,
+            close,
+            force_close_after,
+            force_close_deadline: None,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CloseOnStaleStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.close.is_closed() {
+            return Poll::Ready(Ok(()));
+        }
+        self.close.read_waker.register(cx.waker());
+        if self.close.is_closed() {
+            return Poll::Ready(Ok(()));
+        }
+        if self.close.is_deadline_armed() {
+            let after = self.force_close_after;
+            let sleep = self
+                .force_close_deadline
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(after)));
+            if sleep.as_mut().poll(cx).is_ready() {
+                self.close.force_close();
+                return Poll::Ready(Ok(()));
+            }
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CloseOnStaleStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &poll {
+            if *n > 0 {
+                self.close.on_written();
+            }
+        }
+        poll
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &poll {
+            if *n > 0 {
+                self.close.on_written();
+            }
+        }
+        poll
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(poll, Poll::Ready(Ok(()))) {
+            self.close.on_flushed();
+        }
+        poll
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Acceptor wrapper placed beneath `RustlsAcceptor` so every accepted TLS
+/// connection lazily extracts [`ClientCertIdentity`] once from
+/// [`axum_server::tls::TlsInfo::peer_certificates`] and injects it into every
+/// request on that connection, while re-verifying peer certificates once per
+/// CA digest change and closing stale keep-alive/HTTP2 connections if
+/// validation fails.
+#[derive(Clone, Debug)]
+struct ClientCertAcceptor<A> {
+    inner: A,
+    active_validation: Arc<ArcSwap<Option<ActiveClientValidation>>>,
+}
+
+impl<A> ClientCertAcceptor<A> {
+    fn new(inner: A, active_validation: Arc<ArcSwap<Option<ActiveClientValidation>>>) -> Self {
+        Self {
+            inner,
+            active_validation,
+        }
+    }
+}
+
+impl<A, I, S> Accept<I, S> for ClientCertAcceptor<A>
+where
+    A: Accept<I, S>,
+    A::Future: Send + 'static,
+    A::Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    A::Service: Send + 'static,
+{
+    type Stream = CloseOnStaleStream<A::Stream>;
+    type Service = ClientCertService<A::Service>;
+    type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
+
+    fn accept(&self, stream: I, service: S) -> Self::Future {
+        // Capture the active policy generation BEFORE the handshake begins so
+        // a concurrent CA rotation can never cause a pre-rotation handshake to
+        // skip re-verification on its first request (`update_in_place` reloads
+        // `RustlsConfig` before publishing the new generation).
+        let accept_gen = (**self.active_validation.load())
+            .as_ref()
+            .map_or(0, |v| v.generation);
+        let active_validation = Arc::clone(&self.active_validation);
+        let inner = self.inner.accept(stream, service);
+        Box::pin(async move {
+            let (stream, service) = inner.await?;
+            let close_handle = Arc::new(StaleCloseHandle::default());
+            Ok((
+                CloseOnStaleStream::new(stream, Arc::clone(&close_handle)),
+                ClientCertService::new(service, accept_gen, active_validation, close_handle),
+            ))
+        })
+    }
+}
+
+/// Cached result of verifying a connection's peer certificate chain against a
+/// specific client-CA trust-store digest.
+#[derive(Clone, Copy, Debug)]
+struct VerificationCacheEntry {
+    digest: [u8; 32],
+    valid: bool,
+}
+
+type VerificationCache = Arc<ArcSwap<Option<VerificationCacheEntry>>>;
+
+/// Per-connection Tower service that parses [`ClientCertIdentity`] at most once
+/// from the connection's `Arc<TlsInfo>` extension, attaches it to every request
+/// served on that connection, and re-verifies the peer certificate chain once
+/// whenever the active client-CA digest changes. Connections whose peer
+/// certificate is missing or no longer trusted are rejected with
+/// `421 Misdirected Request` and closed cleanly (HTTP/1.x `Connection: close`,
+/// HTTP/2 stream close after the `421` body finishes queuing and flushing).
+#[derive(Clone, Debug)]
+struct ClientCertService<S> {
+    inner: S,
+    identity: Arc<OnceLock<Option<ClientCertIdentity>>>,
+    accept_gen: u64,
+    verified_for: VerificationCache,
+    active_validation: Arc<ArcSwap<Option<ActiveClientValidation>>>,
+    close_handle: Arc<StaleCloseHandle>,
+}
+
+impl<S> ClientCertService<S> {
+    fn new(
+        inner: S,
+        accept_gen: u64,
+        active_validation: Arc<ArcSwap<Option<ActiveClientValidation>>>,
+        close_handle: Arc<StaleCloseHandle>,
+    ) -> Self {
+        Self {
+            inner,
+            identity: Arc::new(OnceLock::new()),
+            accept_gen,
+            verified_for: Arc::new(ArcSwap::from_pointee(None)),
+            active_validation,
+            close_handle,
+        }
+    }
+}
+
+impl<S, B> Service<http::Request<B>> for ClientCertService<S>
+where
+    S: Service<http::Request<B>, Response = Response>,
+{
+    type Response = Response;
+    type Error = S::Error;
+    type Future = Either<Ready<Result<Response, S::Error>>, S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut req: http::Request<B>) -> Self::Future {
+        let identity = self.identity.get_or_init(|| {
+            let info = req.extensions().get::<Arc<TlsInfo>>()?;
+            let leaf_der = info.peer_certificates.first()?;
+            match ClientCertIdentity::from_der(leaf_der) {
+                Ok(identity) => Some(identity),
+                Err(err) => {
+                    warn!(error = %err, "failed to parse verified client certificate DER");
+                    None
+                }
+            }
+        });
+        let active = self.active_validation.load();
+        if let Some(active) = (**active).as_ref() {
+            let is_valid = match **self.verified_for.load() {
+                Some(entry) if entry.digest == active.digest => entry.valid,
+                None if self.accept_gen != 0
+                    && self.accept_gen == active.generation
+                    && identity.is_some() =>
+                {
+                    // Handshake already succeeded under this exact active
+                    // verifier generation; seed the cache without verifying
+                    // the peer chain a second time.
+                    self.verified_for
+                        .store(Arc::new(Some(VerificationCacheEntry {
+                            digest: active.digest,
+                            valid: true,
+                        })));
+                    true
+                }
+                _ => {
+                    let valid = if identity.is_none() {
+                        false
+                    } else {
+                        req.extensions()
+                            .get::<Arc<TlsInfo>>()
+                            .and_then(|info| info.peer_certificates.split_first())
+                            .is_some_and(|(leaf, intermediates)| {
+                                let leaf_der = CertificateDer::from(leaf.as_ref());
+                                let intermediate_ders: Vec<CertificateDer<'_>> = intermediates
+                                    .iter()
+                                    .map(|cert| CertificateDer::from(cert.as_ref()))
+                                    .collect();
+                                active
+                                    .verifier
+                                    .verify_client_cert(
+                                        &leaf_der,
+                                        &intermediate_ders,
+                                        UnixTime::now(),
+                                    )
+                                    .is_ok()
+                            })
+                    };
+                    self.verified_for
+                        .store(Arc::new(Some(VerificationCacheEntry {
+                            digest: active.digest,
+                            valid,
+                        })));
+                    valid
+                }
+            };
+            if !is_valid {
+                const MSG: &str =
+                    "client certificate validation policy changed; reconnect required";
+                let resp = if req.version() < Version::HTTP_2 {
+                    let mut resp = (StatusCode::MISDIRECTED_REQUEST, MSG).into_response();
+                    resp.headers_mut()
+                        .insert(CONNECTION, HeaderValue::from_static("close"));
+                    resp
+                } else {
+                    self.close_handle.arm_deadline();
+                    let body =
+                        ArmCloseOnDropBody::new(Body::from(MSG), Arc::clone(&self.close_handle));
+                    let mut resp = Response::new(Body::new(body));
+                    *resp.status_mut() = StatusCode::MISDIRECTED_REQUEST;
+                    resp
+                };
+                return Either::Left(ready(Ok(resp)));
+            }
+        }
+        if let Some(identity) = identity {
+            req.extensions_mut().insert(identity.clone());
+        }
+        Either::Right(self.inner.call(req))
+    }
 }
 
 #[derive(Debug)]
@@ -245,22 +810,39 @@ impl DynamicSniResolver {
         self.table.load().resolve(sni)
     }
 
-    /// Builds a rustls [`ServerConfig`] backed by this dynamic SNI resolver.
+    /// Builds a rustls [`ServerConfig`] backed by this dynamic SNI resolver and
+    /// optional frontend client-certificate validation (`AllowValidOnly`).
     pub fn build_server_config(
         self: &Arc<Self>,
         alpn_protocols: Vec<Vec<u8>>,
+        client_validation: Option<&CompiledClientValidation>,
+    ) -> Result<Arc<ServerConfig>, ListenerError> {
+        let verifier = client_validation.map(build_client_verifier).transpose()?;
+        self.build_server_config_with_verifier(alpn_protocols, verifier)
+    }
+
+    fn build_server_config_with_verifier(
+        self: &Arc<Self>,
+        alpn_protocols: Vec<Vec<u8>>,
+        verifier: Option<Arc<dyn ClientCertVerifier>>,
     ) -> Result<Arc<ServerConfig>, ListenerError> {
         install_crypto_provider();
-        let mut config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        let builder = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
             .with_safe_default_protocol_versions()
-            .map_err(|err| ListenerError::TlsConfig(err.to_string()))?
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::clone(self) as Arc<dyn ResolvesServerCert>);
+            .map_err(|err| ListenerError::TlsConfig(err.to_string()))?;
+        let mut config = match verifier {
+            Some(verifier) => builder
+                .with_client_cert_verifier(verifier)
+                .with_cert_resolver(Arc::clone(self) as Arc<dyn ResolvesServerCert>),
+            None => builder
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::clone(self) as Arc<dyn ResolvesServerCert>),
+        };
         config.alpn_protocols = alpn_protocols;
         // Disable TLS 1.2 session-ID and TLS 1.3 ticket resumption so live
-        // certificate rotations via `DynamicSniResolver::update` take effect
-        // immediately on every new connection rather than reusing cached
-        // sessions issued under a revoked or replaced certificate.
+        // certificate and client-CA rotations take effect immediately on every
+        // new connection rather than reusing cached sessions issued under a
+        // revoked or replaced certificate or CA.
         config.session_storage = Arc::new(NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
         Ok(Arc::new(config))
@@ -326,9 +908,77 @@ impl Default for ListenerSetConfig {
     }
 }
 
+fn build_client_verifier(
+    validation: &CompiledClientValidation,
+) -> Result<Arc<dyn ClientCertVerifier>, ListenerError> {
+    install_crypto_provider();
+    let mut roots = RootCertStore::empty();
+    for pem in &validation.ca_pems {
+        let mut count = 0usize;
+        for item in CertificateDer::pem_slice_iter(pem) {
+            let cert = item.map_err(|err| ListenerError::InvalidClientCaPem(err.to_string()))?;
+            roots
+                .add(cert)
+                .map_err(|err| ListenerError::InvalidClientCaPem(err.to_string()))?;
+            count += 1;
+        }
+        if count == 0 {
+            return Err(ListenerError::InvalidClientCaPem(
+                "client CA PEM contains no certificates".to_owned(),
+            ));
+        }
+    }
+    if roots.is_empty() {
+        return Err(ListenerError::InvalidClientCaPem(
+            "client CA trust store is empty".to_owned(),
+        ));
+    }
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::new(ring::default_provider()))
+        .build()
+        .map_err(|err| ListenerError::TlsConfig(err.to_string()))
+}
+
 enum PreparedProtocol {
     Http,
-    Https(SniTable),
+    Https {
+        table: SniTable,
+        client_validation: Option<ActiveClientValidation>,
+    },
+}
+
+struct ActiveHttpsState {
+    resolver: Arc<DynamicSniResolver>,
+    rustls_cfg: RustlsConfig,
+    /// Shared active client-CA verifier and BLAKE3 digest, or `None` when
+    /// client-certificate validation is disabled. Read by [`ClientCertService`]
+    /// to revalidate existing keep-alive/HTTP2 connections once per CA digest
+    /// change and reject/close stale connections whose peer certs are no longer
+    /// trusted.
+    active_client_validation: Arc<ArcSwap<Option<ActiveClientValidation>>>,
+}
+
+impl ActiveHttpsState {
+    fn update_in_place(
+        &mut self,
+        port: u16,
+        table: SniTable,
+        new_validation: Option<ActiveClientValidation>,
+        reloaded_cfg: Option<Arc<ServerConfig>>,
+    ) {
+        self.resolver.swap_compiled(table);
+        if let Some(new_cfg) = reloaded_cfg {
+            // Reload rustls first so any connection accepted after publishing
+            // the new verifier is guaranteed to negotiate under `new_cfg`.
+            let client_auth = new_validation.is_some();
+            self.rustls_cfg.reload_from_config(new_cfg);
+            self.active_client_validation
+                .store(Arc::new(new_validation));
+            info!(
+                port,
+                client_auth, "hot-reloaded HTTPS listener client-certificate validation"
+            );
+        }
+    }
 }
 
 struct SignalOnDrop(watch::Sender<bool>);
@@ -344,7 +994,17 @@ struct ActiveListener {
     handle: Handle<SocketAddr>,
     join_handle: Option<JoinHandle<()>>,
     done_rx: watch::Receiver<bool>,
-    resolver: Option<Arc<DynamicSniResolver>>,
+    https: Option<ActiveHttpsState>,
+    /// Monotonic generation incremented only when a new TCP socket is bound in
+    /// [`ListenerManager::spawn_listener`].
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by unit tests to prove in-place reload retains the socket"
+        )
+    )]
+    bind_generation: u64,
     /// Once `graceful_shutdown` has been signaled, dropping the handle wrapper
     /// (for example because a caller cancelled `reconcile` or `shutdown_all`)
     /// must NOT call immediate `Handle::shutdown()` and abort in-flight work.
@@ -371,7 +1031,10 @@ struct ReconcilePlan {
     seen_ports: HashSet<u16>,
 }
 
-fn prepare_desired(desired: Vec<ListenerBinding>) -> Result<ReconcilePlan, ListenerError> {
+fn prepare_desired(
+    desired: Vec<ListenerBinding>,
+    next_validation_generation: &AtomicU64,
+) -> Result<ReconcilePlan, ListenerError> {
     let mut prepared = Vec::with_capacity(desired.len());
     let mut seen_ports = HashSet::with_capacity(desired.len());
     for binding in desired {
@@ -380,7 +1043,24 @@ fn prepare_desired(desired: Vec<ListenerBinding>) -> Result<ReconcilePlan, Liste
         }
         let proto = match binding.protocol {
             ListenerProtocol::Http => PreparedProtocol::Http,
-            ListenerProtocol::Https(sni) => PreparedProtocol::Https(SniTable::compile(&sni)?),
+            ListenerProtocol::Https(sni) => {
+                let table = SniTable::compile(&sni)?;
+                let client_validation = sni
+                    .client_validation
+                    .as_ref()
+                    .map(|cv| {
+                        Ok(ActiveClientValidation {
+                            generation: next_validation_generation.fetch_add(1, Ordering::Relaxed),
+                            verifier: build_client_verifier(cv)?,
+                            digest: cv.digest,
+                        })
+                    })
+                    .transpose()?;
+                PreparedProtocol::Https {
+                    table,
+                    client_validation,
+                }
+            }
         };
         prepared.push((binding.port, proto));
     }
@@ -412,6 +1092,8 @@ pub struct ListenerManager {
     /// own pending drain instead of failing with `EADDRINUSE`.
     /// Always acquired after `active` (never before).
     draining: Mutex<Vec<PendingDrain>>,
+    next_bind_generation: AtomicU64,
+    next_validation_generation: AtomicU64,
 }
 
 impl ListenerManager {
@@ -423,6 +1105,8 @@ impl ListenerManager {
             lifecycle: Mutex::new(()),
             active: Mutex::new(HashMap::new()),
             draining: Mutex::new(Vec::new()),
+            next_bind_generation: AtomicU64::new(1),
+            next_validation_generation: AtomicU64::new(1),
         }
     }
 
@@ -444,7 +1128,7 @@ impl ListenerManager {
         let ReconcilePlan {
             prepared,
             seen_ports,
-        } = prepare_desired(desired)?;
+        } = prepare_desired(desired, &self.next_validation_generation)?;
         let _lifecycle = self.lifecycle.lock().await;
 
         let mut removed = Vec::new();
@@ -460,13 +1144,64 @@ impl ListenerManager {
             let mut active = self.active.lock().await;
             let mut draining = self.draining.lock().await;
             draining.retain(|p| !*p.done_rx.borrow());
+            // Pre-build every reloaded rustls `ServerConfig` BEFORE mutating
+            // `active`, `removed`, or `protocol_changed`, so a `TlsConfig`
+            // error never drops an active listener without graceful drain.
+            let mut reloaded_configs: HashMap<u16, Arc<ServerConfig>> = HashMap::new();
+            for (port, proto) in &prepared {
+                let PreparedProtocol::Https {
+                    client_validation, ..
+                } = proto
+                else {
+                    continue;
+                };
+                let existing_https =
+                    active.get(port).and_then(|l| l.https.as_ref()).or_else(|| {
+                        if *port != 0 && !seen_ports.contains(&0) {
+                            active
+                                .get(&0)
+                                .filter(|l| l.local_addr.port() == *port)
+                                .and_then(|l| l.https.as_ref())
+                        } else {
+                            None
+                        }
+                    });
+                let Some(https) = existing_https else {
+                    continue;
+                };
+                let new_digest = client_validation.as_ref().map(|cv| cv.digest);
+                let current_digest = (**https.active_client_validation.load())
+                    .as_ref()
+                    .map(|cv| cv.digest);
+                if new_digest != current_digest {
+                    let new_cfg = https.resolver.build_server_config_with_verifier(
+                        self.config.alpn_protocols.clone(),
+                        client_validation
+                            .as_ref()
+                            .map(|cv| Arc::clone(&cv.verifier)),
+                    )?;
+                    reloaded_configs.insert(*port, new_cfg);
+                }
+            }
+
             let mut unmatched = Vec::new();
 
             for (port, proto) in prepared {
-                match (active.get(&port).map(|l| l.resolver.as_ref()), proto) {
+                match (active.get_mut(&port).map(|l| &mut l.https), proto) {
                     (Some(None), PreparedProtocol::Http) => {}
-                    (Some(Some(resolver)), PreparedProtocol::Https(table)) => {
-                        resolver.swap_compiled(table);
+                    (
+                        Some(Some(https)),
+                        PreparedProtocol::Https {
+                            table,
+                            client_validation,
+                        },
+                    ) => {
+                        https.update_in_place(
+                            port,
+                            table,
+                            client_validation,
+                            reloaded_configs.remove(&port),
+                        );
                     }
                     (Some(_), new_proto) => {
                         if let Some(old) = active.remove(&port) {
@@ -507,16 +1242,26 @@ impl ListenerManager {
                     .iter()
                     .position(|(old_port, old)| *old_port == 0 && old.local_addr.port() == port)
                 {
-                    let (_, old) = removed.swap_remove(pos);
+                    let (_, mut old) = removed.swap_remove(pos);
                     let same_protocol = matches!(
-                        (old.resolver.is_some(), &new_proto),
-                        (false, PreparedProtocol::Http) | (true, PreparedProtocol::Https(_))
+                        (old.https.is_some(), &new_proto),
+                        (false, PreparedProtocol::Http) | (true, PreparedProtocol::Https { .. })
                     );
                     if same_protocol {
-                        if let (Some(resolver), PreparedProtocol::Https(table)) =
-                            (&old.resolver, new_proto)
+                        if let (
+                            Some(https),
+                            PreparedProtocol::Https {
+                                table,
+                                client_validation,
+                            },
+                        ) = (&mut old.https, new_proto)
                         {
-                            resolver.swap_compiled(table);
+                            https.update_in_place(
+                                port,
+                                table,
+                                client_validation,
+                                reloaded_configs.remove(&port),
+                            );
                         }
                         active.insert(port, old);
                     } else {
@@ -647,6 +1392,17 @@ impl ListenerManager {
         self.active.lock().await.get(&port).map(|l| l.local_addr)
     }
 
+    /// Returns the monotonic socket bind generation for `port`, incremented
+    /// only when a new TCP socket is bound.
+    #[cfg(test)]
+    pub(crate) async fn bind_generation(&self, port: u16) -> Option<u64> {
+        self.active
+            .lock()
+            .await
+            .get(&port)
+            .map(|l| l.bind_generation)
+    }
+
     /// Gracefully drains and stops all managed listeners concurrently.
     pub async fn shutdown_all(&self) {
         let timeout = Some(self.config.graceful_shutdown_timeout);
@@ -713,7 +1469,7 @@ impl ListenerManager {
 
         let handle = Handle::new();
         let (done_tx, done_rx) = watch::channel(false);
-        let is_tls = matches!(proto, PreparedProtocol::Https(_));
+        let is_tls = matches!(proto, PreparedProtocol::Https { .. });
         let make_service = self
             .router
             .clone()
@@ -723,7 +1479,7 @@ impl ListenerManager {
         let timeouts = self.config.connection_timeouts;
         let max_connections = self.config.max_connections;
 
-        let (resolver, join_handle) = match proto {
+        let (https, join_handle) = match proto {
             PreparedProtocol::Http => {
                 let server = axum_server::from_tcp(std_listener).map_err(|source| {
                     ListenerError::ServerSetup {
@@ -754,19 +1510,27 @@ impl ListenerManager {
                 });
                 (None, task)
             }
-            PreparedProtocol::Https(table) => {
+            PreparedProtocol::Https {
+                table,
+                client_validation,
+            } => {
                 let resolver = Arc::new(DynamicSniResolver::from_compiled(table));
-                let server_cfg =
-                    resolver.build_server_config(self.config.alpn_protocols.clone())?;
+                let verifier = client_validation
+                    .as_ref()
+                    .map(|cv| Arc::clone(&cv.verifier));
+                let active_client_validation = Arc::new(ArcSwap::from_pointee(client_validation));
+                let server_cfg = resolver.build_server_config_with_verifier(
+                    self.config.alpn_protocols.clone(),
+                    verifier,
+                )?;
                 let rustls_cfg = RustlsConfig::from_config(server_cfg);
-                let server =
-                    axum_server::from_tcp_rustls(std_listener, rustls_cfg).map_err(|source| {
-                        ListenerError::ServerSetup {
-                            addr: local_addr,
-                            source,
-                        }
+                let server = axum_server::from_tcp_rustls(std_listener, rustls_cfg.clone())
+                    .map_err(|source| ListenerError::ServerSetup {
+                        addr: local_addr,
+                        source,
                     })?;
                 let serve_handle = handle.clone();
+                let acceptor_validation = Arc::clone(&active_client_validation);
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "ListenerManager owns the JoinHandle and drains and awaits every listener on removal or shutdown"
@@ -777,7 +1541,10 @@ impl ListenerManager {
                         .map(|acceptor| {
                             ConnectionLimitAcceptor::new(
                                 ConnectionTimeoutAcceptor::new(
-                                    acceptor.acceptor(NoDelayAcceptor::new()),
+                                    acceptor.acceptor(ClientCertAcceptor::new(
+                                        NoDelayAcceptor::new(),
+                                        acceptor_validation,
+                                    )),
                                     timeouts,
                                 ),
                                 BoundedListener::GatewayApi,
@@ -791,17 +1558,33 @@ impl ListenerManager {
                         warn!(%local_addr, error = %err, "dynamic HTTPS listener exited with error");
                     }
                 });
-                (Some(resolver), task)
+                (
+                    Some(ActiveHttpsState {
+                        resolver,
+                        rustls_cfg,
+                        active_client_validation,
+                    }),
+                    task,
+                )
             }
         };
 
-        info!(%local_addr, tls = resolver.is_some(), "started dynamic Gateway API listener");
+        let bind_generation = self.next_bind_generation.fetch_add(1, Ordering::Relaxed);
+        info!(
+            %local_addr,
+            tls = https.is_some(),
+            client_auth = https
+                .as_ref()
+                .is_some_and(|h| h.active_client_validation.load().is_some()),
+            "started dynamic Gateway API listener"
+        );
         Ok(ActiveListener {
             local_addr,
             handle,
             join_handle: Some(join_handle),
             done_rx,
-            resolver,
+            https,
+            bind_generation,
             draining: false,
         })
     }

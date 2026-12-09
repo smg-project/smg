@@ -1861,3 +1861,166 @@ async fn dispatch_with_scheme_rejects_transport_mismatch() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn client_cert_identity_forwarded_to_inference_router_and_not_leaked_upstream() {
+    let identity = ClientCertIdentity {
+        subject: "CN=caller.example.com".to_owned(),
+        uri_sans: vec!["spiffe://cluster.local/ns/ml/sa/caller".to_owned()],
+        dns_sans: vec!["caller.example.com".to_owned()],
+        sha256: [0xab; 32],
+    };
+
+    // 1. Streaming InferencePool route forwards ClientCertIdentity intact.
+    let (mirror_tx, mut mirror_rx) = mpsc::unbounded_channel::<Option<ClientCertIdentity>>();
+    let inference_router = Router::new()
+        .route(
+            "/v1/chat",
+            post(|id: Option<Extension<ClientCertIdentity>>| async move {
+                match id {
+                    Some(Extension(id)) => {
+                        format!("{}|{}", id.subject, id.spiffe_uri().unwrap_or(""))
+                    }
+                    None => "missing".to_owned(),
+                }
+            }),
+        )
+        .route(
+            "/v1/mirrored",
+            post(move |id: Option<Extension<ClientCertIdentity>>| {
+                let mirror_tx = mirror_tx.clone();
+                async move {
+                    let _ = mirror_tx.send(id.map(|Extension(id)| id));
+                    "ok"
+                }
+            }),
+        );
+
+    let mirror_target = BackendTarget::InferencePool {
+        namespace: "default".to_owned(),
+        name: "shadow-pool".to_owned(),
+        app_protocol: AppProtocol::Http,
+        filters: Arc::from([]),
+    };
+    let streaming_entry = make_rule(
+        "/v1/chat",
+        vec![],
+        vec![WeightedBackend {
+            weight: 1,
+            target: Some(BackendTarget::InferencePool {
+                namespace: "default".to_owned(),
+                name: "llama-pool".to_owned(),
+                app_protocol: AppProtocol::Http,
+                filters: Arc::from([]),
+            }),
+        }],
+        RouteTimeouts::default(),
+        None,
+    );
+    let mirrored_entry = make_rule(
+        "/v1/mirrored",
+        vec![RouteFilter::RequestMirror(RequestMirror {
+            target: mirror_target,
+            fraction: MirrorFraction {
+                numerator: 1,
+                denominator: 1,
+            },
+        })],
+        vec![WeightedBackend {
+            weight: 1,
+            target: Some(BackendTarget::InferencePool {
+                namespace: "default".to_owned(),
+                name: "llama-pool".to_owned(),
+                app_protocol: AppProtocol::Http,
+                filters: Arc::from([]),
+            }),
+        }],
+        RouteTimeouts::default(),
+        None,
+    );
+
+    // 2. Service backend route must NOT receive any client-cert headers by default.
+    let captured_headers: Arc<Mutex<HeaderMap>> = Arc::new(Mutex::new(HeaderMap::new()));
+    let svc_headers = Arc::clone(&captured_headers);
+    let upstream = spawn_mock_service(Router::new().route(
+        "/svc",
+        get(move |headers: HeaderMap| {
+            let svc_headers = Arc::clone(&svc_headers);
+            async move {
+                *svc_headers.lock() = headers;
+                "svc-ok"
+            }
+        }),
+    ))
+    .await;
+    let svc_entry = make_rule(
+        "/svc",
+        vec![],
+        vec![service_backend("echo", upstream.port())],
+        RouteTimeouts::default(),
+        None,
+    );
+
+    let dispatcher = build_dispatcher(
+        state_with_entries(vec![streaming_entry, mirrored_entry, svc_entry]),
+        &[make_endpoint_slice("default", "echo", upstream)],
+        Some(inference_router),
+    );
+
+    // Streaming InferencePool request carries ClientCertIdentity.
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat")
+        .header(HOST, "api.example.com")
+        .body(Body::from("hello"))
+        .unwrap();
+    req.extensions_mut().insert(identity.clone());
+    let resp = dispatcher.dispatch(8080, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        body.as_ref(),
+        b"CN=caller.example.com|spiffe://cluster.local/ns/ml/sa/caller"
+    );
+
+    // Mirrored/buffered InferencePool request preserves ClientCertIdentity on BOTH
+    // primary and async mirror (via rebuild_request).
+    let mut mirrored_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/mirrored")
+        .header(HOST, "api.example.com")
+        .body(Body::from("payload"))
+        .unwrap();
+    mirrored_req.extensions_mut().insert(identity.clone());
+    let resp = dispatcher.dispatch(8080, mirrored_req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let first = timeout(Duration::from_secs(2), mirror_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = timeout(Duration::from_secs(2), mirror_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, Some(identity.clone()));
+    assert_eq!(second, Some(identity.clone()));
+
+    // Service backend request must not synthesize XFCC or any client-cert header.
+    let mut svc_req = Request::builder()
+        .method(Method::GET)
+        .uri("/svc")
+        .header(HOST, "api.example.com")
+        .body(Body::empty())
+        .unwrap();
+    svc_req.extensions_mut().insert(identity);
+    let resp = dispatcher.dispatch(8080, svc_req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let seen = captured_headers.lock().clone();
+    for name in seen.keys() {
+        let lower = name.as_str();
+        assert!(
+            !lower.contains("client-cert") && !lower.contains("xfcc"),
+            "unexpected client-cert header forwarded upstream: {lower}"
+        );
+    }
+}

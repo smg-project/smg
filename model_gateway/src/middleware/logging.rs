@@ -50,6 +50,8 @@ use super::{
     request_id::RequestId,
     request_start::{clock_now, RequestStarted},
 };
+#[cfg(feature = "gateway-api")]
+use crate::gateway_api::listeners::ClientCertIdentity;
 use crate::{
     config::AccessLogField,
     observability::{
@@ -311,41 +313,55 @@ impl<B> MakeSpan<B> for RequestSpan {
 
         // Don't try to extract request ID here - it won't be available yet
         // The RequestIdLayer runs after TraceLayer creates the span
-        let span = info_span!(
-            target: "smg::otel-trace",
-            "http_request",
-            method = %request.method(),
-            path = %request.uri().path(),
-            version = ?request.version(),
-            request_id = Empty,  // Will be set later
-            trace_id = Empty,
-            status_code = Empty,
-            latency = Empty,
-            error = Empty,
-            otel.status_code = Empty,
-            // The optional fields of the record (`access_log_fields`),
-            // recorded when selected, never written otherwise.
-            client_addr = Empty,
-            forwarded_for = Empty,
-            user_agent = Empty,
-            tenant = Empty,
-            key_id = Empty,
-            request_bytes = Empty,
-            response_bytes = Empty,
-            response_bytes_sent = Empty,
-            worker = Empty,
-            // What the Symphony reader leaves of an output it did not read
-            // clean (`regular::symphony::telemetry::Mark`), recorded when
-            // the output ends, never for a clean one.
-            symphony.table = Empty,
-            symphony.outcome = Empty,
-            symphony.choice = Empty,
-            symphony.reason = Empty,
-            symphony.bytes = Empty,
-            symphony.malformed_bytes = Empty,
-            symphony.finish = Empty,
-            module = "smg"
+        macro_rules! open_http_span {
+            ($($extra:tt)*) => {
+                info_span!(
+                    target: "smg::otel-trace",
+                    "http_request",
+                    method = %request.method(),
+                    path = %request.uri().path(),
+                    version = ?request.version(),
+                    request_id = Empty,  // Will be set later
+                    trace_id = Empty,
+                    status_code = Empty,
+                    latency = Empty,
+                    error = Empty,
+                    otel.status_code = Empty,
+                    // The optional fields of the record (`access_log_fields`),
+                    // recorded when selected, never written otherwise.
+                    client_addr = Empty,
+                    forwarded_for = Empty,
+                    user_agent = Empty,
+                    tenant = Empty,
+                    key_id = Empty,
+                    request_bytes = Empty,
+                    response_bytes = Empty,
+                    response_bytes_sent = Empty,
+                    worker = Empty,
+                    $($extra)*
+                    // What the Symphony reader leaves of an output it did not read
+                    // clean (`regular::symphony::telemetry::Mark`), recorded when
+                    // the output ends, never for a clean one.
+                    symphony.table = Empty,
+                    symphony.outcome = Empty,
+                    symphony.choice = Empty,
+                    symphony.reason = Empty,
+                    symphony.bytes = Empty,
+                    symphony.malformed_bytes = Empty,
+                    symphony.finish = Empty,
+                    module = "smg"
+                )
+            };
+        }
+        #[cfg(feature = "gateway-api")]
+        let span = open_http_span!(
+            // Verified client-certificate identity from an mTLS Gateway API
+            // listener; recorded only when present, never emitted otherwise.
+            client_cert_subject = Empty,
+            client_cert_spiffe_uri = Empty,
         );
+        #[cfg(not(feature = "gateway-api"))]
+        let span = open_http_span!();
 
         // 0.33 returns a Result; a missing/empty parent context is not actionable here.
         let _ = span.set_parent(parent_cx);
@@ -422,6 +438,13 @@ impl<B> OnRequest<B> for RequestLogger {
         // This will work if RequestIdLayer has already run
         if let Some(request_id) = request.extensions().get::<RequestId>() {
             span.record("request_id", request_id.0.as_str());
+        }
+        #[cfg(feature = "gateway-api")]
+        if let Some(identity) = request.extensions().get::<ClientCertIdentity>() {
+            span.record("client_cert_subject", identity.subject.as_str());
+            if let Some(spiffe) = identity.spiffe_uri() {
+                span.record("client_cert_spiffe_uri", spiffe);
+            }
         }
 
         let method = method_to_static_str(request.method().as_str());

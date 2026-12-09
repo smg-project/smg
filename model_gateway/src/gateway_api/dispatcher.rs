@@ -57,7 +57,10 @@ use tracing::{debug, warn};
 use url::Url;
 
 use crate::{
-    gateway_api::service_proxy::{ListenerScheme, ProxyTarget, ServiceProxy, ServiceProxyClient},
+    gateway_api::{
+        listeners::ClientCertIdentity,
+        service_proxy::{ListenerScheme, ProxyTarget, ServiceProxy, ServiceProxyClient},
+    },
     routers::{
         error::extract_error_code_from_response,
         inference_pool::{InferencePoolScope, PoolTlsContext},
@@ -384,6 +387,38 @@ impl GatewayApiDispatcher {
     /// so a draining plaintext socket can never serve HTTPS-only routes during
     /// a port protocol transition.
     pub async fn dispatch_with_scheme(
+        self: &Arc<Self>,
+        listener_port: u16,
+        expected_scheme: Option<ListenerScheme>,
+        req: Request<Body>,
+    ) -> Response<Body> {
+        let mtls_access = req.extensions().get::<ClientCertIdentity>().map(|id| {
+            (
+                id.subject.clone(),
+                id.spiffe_uri().map(str::to_owned),
+                req.method().clone(),
+                req.uri().path().to_owned(),
+            )
+        });
+        let response = self
+            .dispatch_inner(listener_port, expected_scheme, req)
+            .await;
+        if let Some((subject, spiffe_uri, method, path)) = mtls_access {
+            debug!(
+                target: "smg::gateway_api::access",
+                %method,
+                path = %path,
+                listener_port,
+                status_code = response.status().as_u16(),
+                client_cert_subject = %subject,
+                client_cert_spiffe_uri = spiffe_uri.as_deref(),
+                "handled mTLS Gateway API request"
+            );
+        }
+        response
+    }
+
+    async fn dispatch_inner(
         self: &Arc<Self>,
         listener_port: u16,
         expected_scheme: Option<ListenerScheme>,
@@ -1407,6 +1442,9 @@ fn rebuild_request(parts: &Parts, body_bytes: Bytes) -> Request<Body> {
     *req.headers_mut() = parts.headers.clone();
     if let Some(connect_info) = parts.extensions.get::<ConnectInfo<SocketAddr>>() {
         req.extensions_mut().insert(*connect_info);
+    }
+    if let Some(client_cert) = parts.extensions.get::<ClientCertIdentity>() {
+        req.extensions_mut().insert(client_cert.clone());
     }
     req
 }

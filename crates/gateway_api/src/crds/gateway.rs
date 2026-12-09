@@ -6,7 +6,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, LabelSelector};
 use kube::CustomResource;
 use serde::{Deserialize, Serialize};
 
-use super::common::{RouteGroupKind, SecretObjectReference};
+use super::common::{ObjectReference, RouteGroupKind, SecretObjectReference};
 
 /// The spec of a `Gateway`: the class that implements it and the listeners
 /// it serves.
@@ -111,17 +111,73 @@ pub struct GatewaySpecAddress {
 }
 
 /// TLS configuration of a Gateway as a whole (Gateway API `GatewayTLSConfig`).
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayTlsConfig {
     /// TLS the Gateway uses toward its backends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<GatewayBackendTls>,
-    /// Client certificate validation (mTLS) for the HTTPS listeners, kept as
-    /// written so a Gateway that asks for it can be refused until it is
-    /// supported.
+    /// Client certificate validation (mTLS) for the Gateway's HTTPS listeners
+    /// (GEP-91).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub frontend: Option<serde_json::Value>,
+    pub frontend: Option<FrontendTLSConfig>,
+}
+
+/// Client-certificate validation settings for a Gateway's HTTPS listeners
+/// (Gateway API `FrontendTLSConfig`, GEP-91).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontendTLSConfig {
+    /// Default TLS configuration applied to all HTTPS listeners unless
+    /// overridden by an entry in [`Self::per_port`].
+    #[serde(default, skip_serializing_if = "TLSConfig::is_empty")]
+    pub default: TLSConfig,
+    /// Per-port overrides of [`Self::default`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_port: Vec<TLSPortConfig>,
+}
+
+/// Port-scoped frontend TLS configuration (Gateway API `TLSPortConfig`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TLSPortConfig {
+    /// The listener port this configuration applies to.
+    pub port: i32,
+    /// Frontend TLS configuration for listeners on [`Self::port`].
+    #[serde(default)]
+    pub tls: TLSConfig,
+}
+
+/// Frontend TLS settings applied globally or to a specific port (Gateway API
+/// `TLSConfig`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TLSConfig {
+    /// Client certificate validation settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation: Option<FrontendTLSValidation>,
+}
+
+impl TLSConfig {
+    /// Whether no frontend TLS fields are set.
+    pub fn is_empty(&self) -> bool {
+        self.validation.is_none()
+    }
+}
+
+/// Client certificate validation configuration (Gateway API
+/// `FrontendTLSValidation`, GEP-91).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FrontendTLSValidation {
+    /// References to `ConfigMap` objects containing PEM-encoded CA
+    /// certificates under the `ca.crt` key.
+    #[serde(default)]
+    pub ca_certificate_refs: Vec<ObjectReference>,
+    /// Validation mode: `"AllowValidOnly"` (the default when unset) or
+    /// `"AllowInsecureFallback"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 /// TLS the Gateway uses toward its backends (GEP-3155).
