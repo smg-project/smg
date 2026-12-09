@@ -634,6 +634,15 @@ fn the_bindings_of_one_rule_share_the_rules_sources() {
                          "routing_key":{"sources":[{"header":"x-talk"}]}}]}"#,
     )
     .expect("a well-formed document");
+    // The one builder of the bindings' sources, which the validator's two
+    // checks of the bindings' keys read too.
+    let built = KeySources::of_bindings(&document);
+    let [Some(code), Some(chat), Some(rest)] = &*built else {
+        panic!("three bindings with sources: {built:?}");
+    };
+    assert!(Arc::ptr_eq(&code.sources, &chat.sources));
+    assert!(!Arc::ptr_eq(&code.sources, &rest.sources));
+    // An applied spec holds what that builder made.
     let applied = AppliedSpec::validate(&document).expect("the document validates");
     let of = |model| {
         let sources = applied.key_sources_for(model, Phase::Single);

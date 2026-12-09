@@ -610,20 +610,25 @@ fn a_routing_key_block_is_checked_in_shape() {
         .err()
     };
     assert_eq!(beside(r#"{"ttl_s":600}"#), None);
-    for (sessions, name) in [
-        (r#"{"sticky_header":"x-session-id"}"#, "sticky_header"),
-        (r#"{"headers":["x-session-id"]}"#, "headers"),
-    ] {
-        assert_eq!(
-            beside(sessions),
-            Some(SpecError::BadSessions {
-                index: 0,
-                rule: "sticky".into(),
-                name,
-                reason: "left out while the binding names routing_key",
-            })
-        );
-    }
+    assert_eq!(
+        beside(r#"{"sticky_header":"x-session-id"}"#),
+        Some(SpecError::BadSessions {
+            index: 0,
+            rule: "sticky".into(),
+            name: "sticky_header",
+            reason: "left out while the binding names routing_key",
+        })
+    );
+    // A rule that lists `headers` alone is refused at the rule, whatever
+    // the binding names: no binding can follow it.
+    assert_eq!(
+        beside(r#"{"headers":["x-session-id"]}"#),
+        Some(SpecError::BadField {
+            path: "sessions.sticky.headers".into(),
+            value: r#"["x-session-id"]"#.into(),
+            reason: "left out while the rule names no sticky_header",
+        })
+    );
 }
 
 #[test]

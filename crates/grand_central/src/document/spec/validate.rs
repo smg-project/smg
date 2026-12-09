@@ -1575,10 +1575,7 @@ fn check_keys_alike(document: &PolicySpec, beside: &BesideAPair<'_>) -> Result<(
     if specs.iter().all(|b| b.sessions.is_none()) {
         return Ok(());
     }
-    let sources: Vec<_> = specs
-        .iter()
-        .map(|b| KeySources::of_binding(b, document))
-        .collect();
+    let sources = KeySources::of_bindings(document);
     for (first, earlier) in specs.iter().enumerate() {
         if !beside.asks(first) {
             continue;
@@ -1667,6 +1664,10 @@ fn check_estimated_alike(
         let place = positions.get(name).copied();
         place.and_then(|place| rings.get(usize::from(place))?.as_ref())
     };
+    // Each binding's sources, built at the first binding that matches by the
+    // estimate: the bindings of one rule share its list, and a document with
+    // no such match builds none.
+    let mut sources = None;
     for (first, earlier) in specs.iter().enumerate() {
         let Some((_, most)) = asked.get(first).and_then(|asks| asks.uncached) else {
             continue;
@@ -1674,7 +1675,8 @@ fn check_estimated_alike(
         if let Some(refused) = named(first, earlier) {
             return Err(refused);
         }
-        let own = KeySources::of_binding(earlier, document);
+        let sources = sources.get_or_insert_with(|| KeySources::of_bindings(document));
+        let own = &sources[first];
         // The end where no binding takes the request states no key and no
         // place on a ring.
         if most != u32::MAX && beside.leaves_to_none(first) {
@@ -1696,7 +1698,7 @@ fn check_estimated_alike(
                 let other = first;
                 Err(SpecError::NotAlikeInBuild { path, what, other })
             };
-            if own != KeySources::of_binding(later, document) {
+            if *own != sources[second] {
                 let keyed = earlier.routing_key.is_some() || later.routing_key.is_some();
                 let field = if keyed { "routing_key" } else { "sessions" };
                 return differs(at.field(field), KEY_BY_ESTIMATE);
@@ -1912,15 +1914,12 @@ fn check_sessions(
         reason,
     };
     if by_routing_key {
-        // Under `routing_key` the rule's own spelling is refused by name.
-        for (field, written) in [
-            ("sticky_header", !sessions.sticky_header.is_empty()),
-            ("headers", !sessions.headers.is_empty()),
-        ] {
-            if written {
-                let reason = "left out while the binding names routing_key";
-                return Err(refused(field, reason));
-            }
+        // Under `routing_key` the rule's own spelling is refused by name: its
+        // sticky header, with which its `headers` stand or fall
+        // ([`check_session_headers`]).
+        if !sessions.sticky_header.is_empty() {
+            let reason = "left out while the binding names routing_key";
+            return Err(refused("sticky_header", reason));
         }
     } else if sessions.sticky_header.is_empty() {
         let reason = "named while the binding names no routing_key";
@@ -1947,16 +1946,25 @@ fn check_session_headers(
         check_header_name(header, format!("{}.headers[{i}]", at.0), denied)?;
     }
     check_unique(&sessions.headers, &at.field("headers"))?;
-    if let Some(sticky) = sticky {
-        if !sessions.headers.is_empty() && !sessions.headers.contains(sticky) {
-            return Err(at.bad("sticky_header", sticky, "one of the rule's `headers`"));
+    let Some(sticky) = sticky else {
+        // No binding can follow a rule that lists `headers` and names no
+        // sticky header: one with `routing_key` owes the rule no header at
+        // all, and any other owes it a sticky header.
+        if !sessions.headers.is_empty() {
+            let listed = format!("{:?}", sessions.headers);
+            let reason = "left out while the rule names no sticky_header";
+            return Err(at.bad("headers", listed, reason));
         }
-        if !view.headers.contains(sticky) {
-            return Err(SpecError::HeaderNotAllowed {
-                path: at.field("sticky_header"),
-                name: sticky.clone(),
-            });
-        }
+        return Ok(());
+    };
+    if !sessions.headers.is_empty() && !sessions.headers.contains(sticky) {
+        return Err(at.bad("sticky_header", sticky, "one of the rule's `headers`"));
+    }
+    if !view.headers.contains(sticky) {
+        return Err(SpecError::HeaderNotAllowed {
+            path: at.field("sticky_header"),
+            name: sticky.clone(),
+        });
     }
     for header in &sessions.headers {
         if !view.headers.contains(header) {

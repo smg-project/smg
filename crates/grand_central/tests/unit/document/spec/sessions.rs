@@ -82,6 +82,7 @@ fn a_rule_no_binding_names_is_checked_for_its_shape_and_pins_nothing() {
             "sides",
         ),
         (r#"{"headers":["Bad Header"]}"#, "headers[0]"),
+        (r#"{"headers":["x-session-id"]}"#, "headers"),
     ] {
         let refused = bad_field(&spec_with_spare("spare", rule));
         assert_eq!(refused, format!("sessions.spare.{field}"), "{rule}");

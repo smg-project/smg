@@ -32,7 +32,7 @@
 //! [`RequestFacts::ring_positions`]: crate::engine::RequestFacts::ring_positions
 //! [`RequestFacts::session_key`]: crate::engine::RequestFacts::session_key
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
     document::spec::{BindingSpec, PolicySpec, RoutingKeySpec, SessionsSpec, ViewSpec, KEY_BYTES},
@@ -293,6 +293,24 @@ impl<'a, F: Fn(&str) -> Option<&'a [u8]>> SourceRead<'a> for F {
 }
 
 impl KeySources {
+    /// The sources of each binding of `document`, place for place
+    /// ([`Self::of_binding`]). The bindings that read one sessions rule's own
+    /// headers share the rule's one list: it is built once, however many
+    /// bindings name the rule.
+    pub(crate) fn of_bindings(document: &PolicySpec) -> Box<[Option<Self>]> {
+        let mut by_rule = BTreeMap::new();
+        let bindings = document.bindings.iter();
+        bindings
+            .map(|binding| match (&binding.routing_key, &binding.sessions) {
+                (None, Some(rule)) => by_rule
+                    .entry(rule.as_str())
+                    .or_insert_with(|| Self::of_binding(binding, document))
+                    .clone(),
+                _ => Self::of_binding(binding, document),
+            })
+            .collect()
+    }
+
     /// The sources of `binding`, a binding of `document`: its `routing_key`
     /// block, or the headers of the sessions rule it names where the rule
     /// names them. `None` where the binding names neither: its requests
