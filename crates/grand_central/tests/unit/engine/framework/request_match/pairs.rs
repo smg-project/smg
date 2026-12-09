@@ -1216,6 +1216,14 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     }
 }
 
+fn ruled(bindings: &str) -> PolicySpec {
+    let mut document = document(bindings);
+    document.view.headers = vec!["x-tier".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-tier"}"#).expect("a sessions rule");
+    document.sessions.insert("sticky".to_owned(), rule);
+    document
+}
+
 /// A sessions rule on a pair's binding stands beside a match on the
 /// request under a host that keys a request by the request's own binding:
 /// on the pair's binding that asks, and on one that asks nothing. A decode
@@ -1231,12 +1239,7 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
 #[test]
 fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding() {
     const ONE_KEY: &str = "a sessions key chosen by a fact of the request";
-    const SESSIONS: &str = r#""sessions":{"sticky_header":"x-tier"}"#;
-    let headed = |bindings: &str| {
-        let mut document = document(bindings);
-        document.view.headers = vec!["x-tier".to_owned()];
-        document
-    };
+    const SESSIONS: &str = r#""sessions":"sticky""#;
     let stock = StageRegistry::builtin();
     let by_binding = StageRegistry::builtin().keying_by_binding();
     let rest = format!(r#"{{"match":{{"model":"m"}},{PAIR}}}"#);
@@ -1245,11 +1248,11 @@ fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding
         format!("{{{SIZED},{PAIR},{SESSIONS}}},{rest}"),
         format!(r#"{{{SIZED},{PAIR}}},{{"match":{{"model":"m"}},{PAIR},{SESSIONS}}}"#),
     ] {
-        let validated = headed(&bindings).validate_in(&by_binding, &[]);
+        let validated = ruled(&bindings).validate_in(&by_binding, &[]);
         assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         assert_eq!(
-            refusal(&bindings, &stock),
-            differs("bindings[1].sessions", ONE_KEY, 0),
+            ruled(&bindings).validate_in(&stock, &[]).err(),
+            Some(differs("bindings[1].sessions", ONE_KEY, 0)),
             "{bindings}"
         );
         // A host that asks by the placing calls alone says that word in
@@ -1257,7 +1260,7 @@ fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding
         #[cfg(feature = "in-process")]
         {
             let placing = StageRegistry::builtin().asking_by_placing_calls();
-            let validated = headed(&bindings).validate_in(&placing, &[]);
+            let validated = ruled(&bindings).validate_in(&placing, &[]);
             assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         }
     }
@@ -1265,7 +1268,7 @@ fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding
     // key, and the stock catalog takes the document too.
     let both =
         format!(r#"{{{SIZED},{PAIR},{SESSIONS}}},{{"match":{{"model":"m"}},{PAIR},{SESSIONS}}}"#);
-    let validated = headed(&both).validate_in(&stock, &[]);
+    let validated = ruled(&both).validate_in(&stock, &[]);
     assert!(validated.is_ok(), "{:?}", validated.err());
     // A binding of one profile beside the pair states the rule under each
     // host: it names another model, and shares no request with the pair.
@@ -1273,13 +1276,13 @@ fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding
         r#"{{{SIZED},{PAIR}}},{rest},{{"match":{{"model":"other"}},"profile":"first",{SESSIONS}}}"#
     );
     for catalog in [&stock, &by_binding] {
-        let validated = headed(&single).validate_in(catalog, &[]);
+        let validated = ruled(&single).validate_in(catalog, &[]);
         assert!(validated.is_ok(), "{:?}", validated.err());
     }
     // Under no match a pair's binding states the rule, as before.
     let plain = format!(r#"{{"match":{{"model":"m"}},{PAIR},{SESSIONS}}}"#);
     for catalog in [&stock, &by_binding] {
-        let validated = headed(&plain).validate_in(catalog, &[]);
+        let validated = ruled(&plain).validate_in(catalog, &[]);
         assert!(validated.is_ok(), "{:?}", validated.err());
     }
 }
@@ -1338,12 +1341,13 @@ fn a_decode_decided_again_answers_alike_under_each_of_a_models_pair_bindings() {
 fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding() {
     let text = r#"{"apiVersion":"smg.policy/v1","profiles":{
         "loaded":{"filter":["healthy"],"score":["least-requests"],"pick":"best"}},
+        "sessions":{"sticky":{"sticky_header":"x-tier"}},
         "bindings":[
         {"match":{"model":"m","prompt_tokens":{"min":4096}},"plan":"pd-pair",
          "profile":{"prefill":"loaded","decode":"loaded"}},
         {"match":{"model":"m"},"plan":"pd-pair",
          "profile":{"prefill":"loaded","decode":"loaded"},
-         "sessions":{"sticky_header":"x-tier"}}]}"#;
+         "sessions":"sticky"}]}"#;
     let mut document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     document.view.headers = vec!["x-tier".to_owned()];
     let by_binding = StageRegistry::builtin().keying_by_binding();
@@ -1651,13 +1655,11 @@ fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
     }
     assert_eq!(taken, 7 * 7);
 
-    // The `manual` preset states its sessions rule on its binding. The
+    // The `manual` preset names its sessions rule in its binding. The
     // binding stated twice names one key, so the stock table takes it.
     let manual = PolicySpec::preset("manual").expect("a preset of this build");
     let mut spec = PolicySpec::pair_presets("manual", "manual").expect("two presets");
-    spec.bindings[0]
-        .sessions
-        .clone_from(&manual.bindings[0].sessions);
+    spec.set_rule(0, manual.rule(0).cloned());
     let document = serde_json::to_value(&spec).expect("the spec serializes");
     assert_eq!(lacks(document, "manual under its rule"), None);
 }

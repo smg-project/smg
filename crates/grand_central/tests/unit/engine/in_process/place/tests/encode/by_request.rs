@@ -544,8 +544,11 @@ fn ruled_by_size(long: Option<&str>, rest: Option<&str>) -> &'static InProcess {
     };
     sides.insert("prefill".to_owned(), "long".to_owned());
     document.bindings.insert(0, first);
-    for (binding, rule) in document.bindings.iter_mut().zip([long, rest]) {
-        binding.sessions = rule.map(|rule| serde_json::from_str(rule).expect("a rule"));
+    for (at, rule) in [long, rest].into_iter().enumerate() {
+        document.set_rule(
+            at,
+            rule.map(|rule| serde_json::from_str(rule).expect("a rule")),
+        );
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -726,7 +729,7 @@ fn an_encode_requests_later_decode_runs_under_the_sessions_rule_of_its_requests_
         max: None,
     });
     document.bindings.insert(0, long);
-    document.bindings[1].sessions = Some(serde_json::from_str(BY_TALK).expect("a rule"));
+    document.set_rule(1, Some(serde_json::from_str(BY_TALK).expect("a rule")));
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = hosted(InProcess::new(spec.expect("the document validates")));
@@ -797,8 +800,8 @@ fn a_keyed_encode_request_is_pinned_under_the_rule_of_the_binding_its_tenant_nam
         panic!("expected profiles by side");
     };
     sides.insert("prefill".to_owned(), "tenants".to_owned());
-    first.sessions = Some(serde_json::from_str(BY_TALK).expect("a rule"));
     document.bindings.insert(0, first);
+    document.set_rule(0, Some(serde_json::from_str(BY_TALK).expect("a rule")));
     let catalog = StageRegistry::builtin()
         .stating_tenants()
         .asking_by_placing_calls();
@@ -867,7 +870,7 @@ fn keyed_by_size(rule: Option<&str>) -> &'static InProcess {
     }
     if let Some(rule) = rule {
         let rule = serde_json::from_str(rule).expect("a sessions rule");
-        document.bindings[1].sessions = Some(rule);
+        document.set_rule(1, Some(rule));
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);

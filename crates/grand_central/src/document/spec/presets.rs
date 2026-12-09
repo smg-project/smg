@@ -69,7 +69,12 @@ impl PolicySpec {
             other => return Err(SpecError::UnknownPreset(other.to_string())),
         };
         let manual = name == "manual";
-        let sessions = manual.then(policies::manual::sessions);
+        // The `manual` preset's sticky rule stands under the preset's own
+        // name, as its profile does, and its one binding names it.
+        let mut sessions = BTreeMap::new();
+        if manual {
+            sessions.insert(name.to_string(), policies::manual::sessions());
+        }
         let view = ViewSpec {
             headers: if manual {
                 policies::manual::view_headers()
@@ -89,13 +94,14 @@ impl PolicySpec {
             signals: BTreeMap::new(),
             plugins: BTreeMap::new(),
             profiles,
+            sessions,
             admissions: BTreeMap::new(),
             tenants: BTreeMap::new(),
             plans: PlansSpec::default(),
             bindings: vec![BindingSpec {
                 profile: Some(ProfileNames::One(name.to_string())),
                 routing_key: preset_routing_key(name),
-                sessions,
+                sessions: manual.then(|| name.to_string()),
                 ..BindingSpec::default()
             }],
             explain: ExplainSpec::default(),
@@ -116,6 +122,9 @@ impl PolicySpec {
             .ok_or(SpecError::Empty)?;
         decode_profile.filter.insert(2, "has-room".into());
         spec.profiles.clear();
+        // A pair of presets names no sticky rule: the first preset's own
+        // goes with the binding that named it.
+        spec.sessions.clear();
         spec.profiles.insert("prefill".into(), prefill_profile);
         spec.profiles.insert("decode".into(), decode_profile);
         let mut sides = BTreeMap::new();

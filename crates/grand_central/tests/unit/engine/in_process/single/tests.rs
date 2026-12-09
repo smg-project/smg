@@ -71,12 +71,12 @@ fn preset(name: &str) -> InProcess {
 pub(crate) fn ruled_ahead(mut document: PolicySpec) -> PolicySpec {
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     rule.assignment = Assignment::Delegate;
     let mut ruled = document.bindings[0].clone();
     ruled.matcher.model = "ruled-*".to_owned();
-    ruled.sessions = Some(rule);
     document.bindings.insert(0, ruled);
+    document.set_rule(0, Some(rule));
     document
 }
 
@@ -473,9 +473,9 @@ fn a_refused_turn_falls_to_the_kept_workers_rotation_at_every_size() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     rule.assignment = Assignment::Delegate;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     for workers in [4, DRAW_FROM, 64] {
         let spec = AppliedSpec::validate(&document).expect("the document validates");
         let engine = InProcess::new(spec);
@@ -686,8 +686,8 @@ fn a_pinned_key_under_round_robin_goes_back_to_its_worker() {
         let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
         let manual = PolicySpec::preset("manual").expect("a built-in preset");
         document.view.headers.clone_from(&manual.view.headers);
-        let rule = manual.bindings[0].sessions.clone();
-        document.bindings[0].sessions = Some(rule.expect("its rule"));
+        let rule = manual.rule(0).cloned();
+        document.set_rule(0, Some(rule.expect("its rule")));
         InProcess::new(AppliedSpec::validate(&document).expect("the document validates"))
     };
     let list = pool(4);
@@ -738,9 +738,8 @@ pub(crate) fn under_sessions(kept: RulePlaced) -> PolicySpec {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     let default = PolicySpec::preset("cache_aware").expect("a built-in preset");
     document.profiles = default.profiles;
-    let binding = &mut document.bindings[0];
-    binding.profile = Some("cache_aware".into());
-    let rule = binding.sessions.as_mut().expect("the stock rule");
+    document.bindings[0].profile = Some("cache_aware".into());
+    let rule = document.rule_mut(0).expect("the stock rule");
     rule.assignment = Assignment::Delegate;
     rule.rule_placed = kept;
     document.generation = 1;
@@ -1176,9 +1175,8 @@ fn a_request_its_sessions_rule_places_alone_is_recorded_by_the_rules_word() {
             let mut document = PolicySpec::preset("manual").expect("a built-in preset");
             let default = PolicySpec::preset("cache_aware").expect("a built-in preset");
             document.profiles = default.profiles;
-            let binding = &mut document.bindings[0];
-            binding.profile = Some("cache_aware".into());
-            let rule = binding.sessions.as_mut().expect("the stock rule");
+            document.bindings[0].profile = Some("cache_aware".into());
+            let rule = document.rule_mut(0).expect("the stock rule");
             rule.assignment = assignment;
             rule.rule_placed = kept;
             if shadowed {

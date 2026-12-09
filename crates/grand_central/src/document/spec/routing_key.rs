@@ -33,7 +33,7 @@
 //! [`RequestFacts::session_key`]: crate::engine::RequestFacts::session_key
 
 use crate::{
-    document::spec::{BindingSpec, RoutingKeySpec, SessionsSpec, ViewSpec, KEY_BYTES},
+    document::spec::{BindingSpec, PolicySpec, RoutingKeySpec, SessionsSpec, ViewSpec, KEY_BYTES},
     engine::view::{fingerprint, Identity},
     names::intern,
     policies::consistent_hashing::LentRing,
@@ -289,16 +289,18 @@ impl<'a, F: Fn(&str) -> Option<&'a [u8]>> SourceRead<'a> for F {
 }
 
 impl KeySources {
-    /// The sources of `binding`: its `routing_key` block, or the headers of
-    /// its sessions rule where the rule names them. `None` where the
-    /// binding names neither: its requests carry no key.
-    pub(crate) fn of_binding(binding: &BindingSpec, view: &ViewSpec) -> Option<Self> {
-        let sources = match (&binding.routing_key, &binding.sessions) {
+    /// The sources of `binding`, a binding of `document`: its `routing_key`
+    /// block, or the headers of the sessions rule it names where the rule
+    /// names them. `None` where the binding names neither: its requests
+    /// carry no key. A rule's name that the document does not list reads as
+    /// no rule: the validator refuses that binding.
+    pub(crate) fn of_binding(binding: &BindingSpec, document: &PolicySpec) -> Option<Self> {
+        let (rule, view) = (document.sessions_of(binding), &document.view);
+        let sources = match (&binding.routing_key, rule) {
             (Some(block), _) => Self::of_block(block, view),
             (None, Some(rule)) if !rule.sticky_header.is_empty() => Self::of_rule(rule),
             _ => return None,
         };
-        let rule = binding.sessions.as_ref();
         let issues = rule.is_some_and(|rule| rule.issue_session_id);
         Some(if issues { sources.issuing() } else { sources })
     }

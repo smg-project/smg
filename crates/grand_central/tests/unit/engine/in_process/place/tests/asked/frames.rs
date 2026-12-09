@@ -622,11 +622,12 @@ async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-talk","x-chat"]},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "sessions":{"talk":{"sticky_header":"x-talk"},"chat":{"sticky_header":"x-chat"}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
-           "sessions":{"sticky_header":"x-talk"}},
+           "sessions":"talk"},
           {"match":{"model":"*"},"profile":"turns",
-           "sessions":{"sticky_header":"x-chat"}}]}"#;
+           "sessions":"chat"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let catalog = StageRegistry::builtin().keying_by_binding();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -872,9 +873,10 @@ async fn an_asked_request_is_issued_one_session_id_at_both_halves() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-talk"]},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "sessions":{"sticky":{"sticky_header":"x-talk","issue_session_id":true}},
         "bindings":[
           {"match":{"model":"*"},"profile":"turns",
-           "sessions":{"sticky_header":"x-talk","issue_session_id":true}}]}"#;
+           "sessions":"sticky"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let catalog = StageRegistry::builtin().issuing_session_ids();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);

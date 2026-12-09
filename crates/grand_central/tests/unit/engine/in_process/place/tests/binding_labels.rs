@@ -789,9 +789,7 @@ fn a_keyless_request_under_a_rule_is_decided_among_the_labelled_workers() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    document.bindings[0]
-        .sessions
-        .clone_from(&manual.bindings[0].sessions);
+    document.set_rule(0, manual.rule(0).cloned());
     document.generation = 1;
     let whole_list = holding(&document);
     document.view.labels = vec!["tier=gold".to_owned()];

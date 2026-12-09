@@ -855,8 +855,8 @@ async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
     let pair = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\n\
         profiles:\n  q:\n    pick: random\nbindings:\n  \
         - plan: pd-pair\n    profile:\n      prefill: q\n      decode: q\n";
-    let rule = "    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n";
-    let untold = format!("{rule}      rule_placed: untold\n");
+    let rule = "sessions:\n  sticky:\n    sticky_header: x-session-id\n    inflight_cap: 65535\n";
+    let untold = format!("{rule}    rule_placed: untold\n");
     let start = |document: String| {
         std::fs::write(&path, document).expect("the file");
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
@@ -865,8 +865,8 @@ async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
     };
     for document in [
         pair.to_string(),
-        format!("{pair}{rule}"),
-        format!("{pair}{untold}"),
+        format!("{pair}    sessions: sticky\n{rule}"),
+        format!("{pair}    sessions: sticky\n{untold}"),
     ] {
         let started = start(document).await;
         let controller = started.expect("a pair starts, under a rule and under none");
@@ -1399,7 +1399,7 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
     let started = start(SpecSource::Store(store)).await;
     assert!(started.is_ok(), "the store: {:?}", started.err());
     let file = dir.path().join("spec.yaml");
-    let rule = "    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n";
+    let rule = "sessions:\n  sticky:\n    sticky_header: x-session-id\n    inflight_cap: 65535\n";
     let (tenant, band) = (
         "      tenant: acme\n",
         "      priority:\n        min: 100\n",
@@ -1416,7 +1416,7 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
         format!("{head}{named}{estimated}"),
         paired,
         format!("{head}{long}    {pair}  - {pair}{named}"),
-        format!("{head}{long}    {pair}{rule}  - {pair}"),
+        format!("{head}{long}    {pair}    sessions: sticky\n  - {pair}{rule}"),
         format!("{head}{long}{tenant}    {pair}  - {pair}"),
         format!("{head}{long}{band}    {pair}  - {pair}"),
         format!("{head}{long}    {pair}{canary}  - {pair}"),

@@ -806,7 +806,7 @@ fn two_profiles_that_read_rows_of_their_own_each_place_by_their_own_table() {
     // another prompt, which its pin places and its profile records.
     let mut document = bound("indexed", &held);
     let rule = r#"{"sticky_header":"x-talk"}"#;
-    document.bindings[1].sessions = serde_json::from_str(rule).ok();
+    document.set_rule(1, serde_json::from_str(rule).ok());
     assert!(document.bindings[1].sessions.is_some());
     let engine = taken(&document);
     let members = PublishedList::new(pool(4));

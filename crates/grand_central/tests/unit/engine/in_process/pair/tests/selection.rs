@@ -1846,9 +1846,7 @@ fn a_manual_pair_draws_past_its_vetoed_prefills_at_the_next_decision() {
     let pair = PolicySpec::pair_presets("manual", "manual");
     let mut document = pair.expect("the pair presets");
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    document.bindings[0]
-        .sessions
-        .clone_from(&stock.bindings[0].sessions);
+    document.set_rule(0, stock.rule(0).cloned());
     let host = host_of(document, 4, 4);
     let drawn = |seeds: std::ops::Range<u64>| {
         let prefill = |seed| host.picked(&host.decide(&OPEN, seed, None)).0;

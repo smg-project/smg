@@ -30,10 +30,10 @@ fn under_rule(preset: &str, assignment: Assignment) -> PolicySpec {
     let mut document = PolicySpec::preset(preset).expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let rule = manual.bindings[0].sessions.clone();
+    let rule = manual.rule(0).cloned();
     let mut rule = rule.expect("the stock rule");
     rule.assignment = assignment;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     document.generation = 1;
     document
 }
@@ -430,12 +430,13 @@ fn two_rules(own: &str) -> PolicySpec {
     let mut document = under_rule("round_robin", Assignment::Delegate);
     let mut other = document.bindings[0].clone();
     "ruled-*".clone_into(&mut other.matcher.model);
-    let rule = document.bindings[0].sessions.as_mut();
-    let rule = rule.expect("the stock rule");
+    let mut rule = document.rule(0).cloned().expect("the stock rule");
     own.clone_into(&mut rule.sticky_header);
     rule.headers.clear();
     document.view.headers.push(own.to_owned());
     document.bindings.insert(0, other);
+    document.bindings[1].sessions = Some("own".into());
+    document.set_rule(1, Some(rule));
     document
 }
 

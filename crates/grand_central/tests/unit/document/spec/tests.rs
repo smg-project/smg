@@ -18,6 +18,7 @@ mod fields;
 mod listed;
 mod pickers;
 mod plan_forms;
+mod sessions;
 mod shadows;
 mod stages;
 mod views;
@@ -187,6 +188,41 @@ fn spec_with_pick(pick: &str) -> PolicySpec {
     ))
 }
 
+/// How the crate's cases reach the sticky rule a binding follows. A rule
+/// stands under a name in the document's `sessions` block and its binding
+/// names it: each word here takes the binding's place and goes by that name.
+impl PolicySpec {
+    /// The rule that the binding at `at` names.
+    pub(crate) fn rule(&self, at: usize) -> Option<&SessionsSpec> {
+        self.sessions_of(self.bindings.get(at)?)
+    }
+
+    /// That rule, to change where it stands.
+    pub(crate) fn rule_mut(&mut self, at: usize) -> Option<&mut SessionsSpec> {
+        let name = self.bindings.get(at)?.sessions.as_ref()?;
+        self.sessions.get_mut(name)
+    }
+
+    /// Has the binding at `at` follow `rule`, or none. The rule is written
+    /// under the name the binding says already, and under `rule_<at>` where
+    /// it says none. A binding that drops its rule takes the rule out of
+    /// the document.
+    pub(crate) fn set_rule(&mut self, at: usize, rule: Option<SessionsSpec>) {
+        let binding = &mut self.bindings[at];
+        match rule {
+            Some(rule) => {
+                let name = binding.sessions.get_or_insert_with(|| format!("rule_{at}"));
+                self.sessions.insert(name.clone(), rule);
+            }
+            None => {
+                if let Some(name) = binding.sessions.take() {
+                    self.sessions.remove(&name);
+                }
+            }
+        }
+    }
+}
+
 /// Two profiles, an allow-listed header and the tenants named by the bindings.
 pub(super) fn spec_with_binding(binding: &str) -> PolicySpec {
     let mut spec = doc(&format!(
@@ -201,6 +237,17 @@ pub(super) fn spec_with_binding(binding: &str) -> PolicySpec {
         }
     }
     spec
+}
+
+/// [`spec_with_binding`] over one binding of the fields `binding`, which
+/// follows `rule` under the name `sticky`.
+pub(super) fn spec_with_rule(binding: &str, rule: &str) -> PolicySpec {
+    let mut document = spec_with_binding(&format!(r#"{{{binding},"sessions":"sticky"}}"#));
+    document.set_rule(
+        0,
+        Some(serde_json::from_str(rule).expect("a well-formed rule")),
+    );
+    document
 }
 
 pub(in crate::document) fn spec_with_view(view: &str) -> PolicySpec {
@@ -552,7 +599,8 @@ fn a_kind_line_is_refused_naming_the_decision_and_an_unknown_field_by_name() {
     let err = parse_error(
         r#"{ "apiVersion": "smg.policy/v1",
           "profiles": { "p": { "pick": "random" } },
-          "bindings": [ { "profile": "p", "sessions": { "ttl": 600 } } ] }"#,
+          "sessions": { "sticky": { "ttl": 600 } },
+          "bindings": [ { "profile": "p", "sessions": "sticky" } ] }"#,
     );
     assert!(err.contains("unknown field `ttl`"), "{err}");
 }
@@ -573,7 +621,7 @@ fn a_kind_with_no_value_reads_as_left_out() {
 
 /// A key written twice in one of the document's maps is refused by name
 /// where it is read. This includes profile definitions, index keys,
-/// tenant ids and the sides of a binding's profile map.
+/// tenant ids, sessions rules and the sides of a binding's profile map.
 #[test]
 fn a_map_key_written_twice_is_refused_by_name() {
     let documents = [
@@ -584,6 +632,10 @@ fn a_map_key_written_twice_is_refused_by_name() {
         (
             r#"{"apiVersion":"smg.policy/v1","tenants":{"acme":{},"acme":{"max_priority":1}},"profiles":{"p":{"pick":"random"}}}"#,
             "acme",
+        ),
+        (
+            r#"{"apiVersion":"smg.policy/v1","sessions":{"sticky":{},"sticky":{"ttl_s":1}},"profiles":{"p":{"pick":"random"}}}"#,
+            "sticky",
         ),
         (
             r#"{"apiVersion":"smg.policy/v1","index":{"a*":{},"a*":{"ttl_s":1}},"profiles":{"p":{"pick":"random"}}}"#,
@@ -616,7 +668,7 @@ fn a_map_key_written_twice_is_refused_by_name() {
     assert_eq!(names.of("prefill"), Some("p"));
 }
 
-/// The YAML form of the four maps is refused in the same words: its
+/// The YAML form of the five maps is refused in the same words: its
 /// reader hands a key written twice to the map's own read, which kept
 /// the last of the two before.
 #[test]
@@ -629,6 +681,10 @@ fn a_map_key_written_twice_in_yaml_is_refused_by_name() {
         (
             "apiVersion: smg.policy/v1\ntenants:\n  acme: {}\n  acme: {max_priority: 1}\nprofiles:\n  p: {pick: random}\n",
             "acme",
+        ),
+        (
+            "apiVersion: smg.policy/v1\nsessions:\n  sticky: {}\n  sticky: {ttl_s: 1}\nprofiles:\n  p: {pick: random}\n",
+            "sticky",
         ),
         (
             "apiVersion: smg.policy/v1\nindex:\n  \"a*\": {}\n  \"a*\": {ttl_s: 1}\nprofiles:\n  p: {pick: random}\n",
@@ -1234,6 +1290,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
             "spare": { "pick": "random" }
           },
           "plans": { "pd-pair": { "pairing": "lenient" } },
+          "sessions": { "sticky": { "sticky_header": "x-session-id", "headers": ["x-session-id"], "ttl_s": 600, "sweep_s": 120, "assignment": "delegate", "inflight_cap": 2, "issue_session_id": false } },
           "bindings": [
             { "match": { "model": "pd/*", "tenant": "acme", "priority": { "max": -1 },
                          "header": { "name": "x-tenant-tier", "values": ["gold"] },
@@ -1243,9 +1300,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
             { "match": { "model": "*" }, "profile": "cache_aware", "shadow": "spare",
               "canary": { "profile": "least_load", "percent": 5 }, "override": "allowed",
               "overload": { "enabled": true, "shed_when_all_vetoed": false },
-              "sessions": { "sticky_header": "x-session-id", "headers": ["x-session-id"],
-                            "ttl_s": 600, "sweep_s": 120, "assignment": "delegate",
-                            "inflight_cap": 2, "issue_session_id": false } }
+              "sessions": "sticky" }
           ]
         }"#;
     let spec = doc(text);

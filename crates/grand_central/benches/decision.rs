@@ -212,9 +212,8 @@ fn keyed(group: &mut BenchmarkGroup<'_, WallTime>) {
 
     let mut spec = PolicySpec::preset("manual").expect("the preset");
     let rule = spec
-        .bindings
-        .first_mut()
-        .and_then(|binding| binding.sessions.as_mut())
+        .sessions
+        .get_mut("manual")
         .expect("the preset's sessions rule");
     rule.ttl_s = 1;
     rule.sweep_s = 1;

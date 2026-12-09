@@ -149,8 +149,7 @@ fn a_document_picked_but_for_its_match_asks_the_place_under_a_requests_binding()
     for at in [0, 1] {
         let mut ruled = by_size("passthrough", "round_robin");
         ruled.view.headers.clone_from(&manual.view.headers);
-        let rule = &manual.bindings[0].sessions;
-        ruled.bindings[at].sessions.clone_from(rule);
+        ruled.set_rule(at, manual.rule(0).cloned());
         assert!(ruled.bindings[at].sessions.is_some(), "the preset's rule");
         let (first, picked) = asked_first(hosted_by_binding(&ruled));
         assert!(!picked, "a rule on binding {at}");

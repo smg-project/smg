@@ -1017,7 +1017,7 @@ fn prefixed_by_id(boundaries: &[u32], rule: Option<SessionsSpec>) -> InProcess {
         sources: vec![header, rid],
         strip_lineage: true,
     });
-    binding.sessions = rule;
+    document.set_rule(0, rule);
     engine_of(&document)
 }
 
@@ -1083,16 +1083,13 @@ impl LentRing for Scripted {
 fn a_dispatch_across_a_new_document_settles_its_decisions_claim() {
     let stated = |pair, generation| {
         let mut document = PolicySpec::preset("manual").expect("a built-in preset");
-        let mut rule = document.bindings[0]
-            .sessions
-            .take()
-            .expect("the stock rule");
+        let mut rule = document.rule(0).cloned().expect("the stock rule");
         rule.assignment = Assignment::MinLoad;
         if pair {
             document = PolicySpec::pair_presets("manual", "manual").expect("the pair presets");
         }
         document.generation = generation;
-        document.bindings[0].sessions = Some(rule);
+        document.set_rule(0, Some(rule));
         AppliedSpec::validate(&document).expect("the document validates")
     };
     let members = PublishedList::new(pool(4));

@@ -390,7 +390,7 @@ fn a_request_its_rule_keeps_from_the_profile_books_until_its_send_or_its_release
     let mut document = holding(stock("round_robin"), 1, load_limits, 8);
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
@@ -1141,7 +1141,7 @@ fn a_kept_decode_that_a_call_issues_books_on_to_its_send() {
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let sides = Sides::two();
     let talks = [("x-talk", "talk-1")];
@@ -1233,7 +1233,7 @@ fn a_kept_decode_issued_with_its_prefill_books_on_past_its_prefills_end() {
     let mut document = holding(presets, 1, load_limits, 8);
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let sides = Sides::two();
     let talks = [("x-talk", "talk-1")];
@@ -1309,7 +1309,7 @@ fn a_kept_side_books_on_to_its_send_under_count_only_at_a_share_under_one() {
     let mut document = logging(presets, 1, load_limits, 0.5);
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = log_hosted(&document);
     let sides = Sides::two();
     let talks = [("x-talk", "talk-1")];
@@ -1857,7 +1857,7 @@ fn a_kept_decode_issued_with_its_prefill_books_on_past_its_prefills_release() {
     let mut document = holding(presets, 1, load_limits, 8);
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
-    document.bindings[0].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     // The sides of a split placement outlive the call that placed it:
     // the lists they read are their host's for the life of the process.

@@ -1257,15 +1257,16 @@ pub enum RulePlaced {
     Untold,
 }
 
-/// Sticky sessions on the binding: a keyed request stays on the worker its
+/// A sticky rule, written under a name in the document's `sessions` block:
+/// a keyed request of a binding that names the rule stays on the worker its
 /// key was first placed on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SessionsSpec {
     /// The header whose value is the session key; listed in `view.headers`.
-    /// Left out where the binding names its key's sources under
-    /// `routing_key`: a binding names them once.
+    /// Left out where a binding that names the rule names its key's sources
+    /// under `routing_key`: a binding names them once.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(extend("pattern" = STICKY_HEADER_PATTERN))]
     pub sticky_header: String,
@@ -2422,9 +2423,10 @@ pub struct BindingSpec {
     /// rule names none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routing_key: Option<RoutingKeySpec>,
-    /// Sticky sessions.
+    /// The sticky rule the binding's requests follow: the name of a rule
+    /// the document lists under `sessions`. Left out, no rule pins them.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sessions: Option<SessionsSpec>,
+    pub sessions: Option<String>,
     /// A second profile for comparison on the same view. Only the live
     /// profile's decision serves the request.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2646,6 +2648,16 @@ pub struct PolicySpec {
         "propertyNames" = { "minLength": 1 }
     ))]
     pub profiles: BTreeMap<String, ProfileSpec>,
+    /// The sticky rules the document's bindings name, by name: a name is
+    /// written as a signal's. A binding follows the one rule it names. A
+    /// rule that no binding names is checked for its shape and pins nothing.
+    #[serde(
+        default,
+        deserialize_with = "keyed_once",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    #[schemars(extend("propertyNames" = { "pattern": SIGNAL_NAME_PATTERN }))]
+    pub sessions: BTreeMap<String, SessionsSpec>,
     /// The admissions the document's bindings name, by name: a name is
     /// written as a signal's. At most 16. One name with a load limit is one
     /// hold.
@@ -2846,9 +2858,14 @@ pub enum SpecError {
         field: &'static str,
         reason: &'static str,
     },
-    #[error("binding {index}: sessions {name} is not {reason}")]
+    /// A sticky rule's field that its own words, or the binding that names
+    /// the rule, do not take. `rule` is the rule's name under `sessions`,
+    /// `name` its field, and `index` the place of the binding that names
+    /// it.
+    #[error("binding {index}: sessions rule {rule:?}: {name} is not {reason}")]
     BadSessions {
         index: usize,
+        rule: String,
         name: &'static str,
         reason: &'static str,
     },
@@ -2888,7 +2905,7 @@ impl SpecError {
                 format!("bindings[{index}].profile.{side}")
             }
             Self::BadModelGlob { index, .. } => format!("bindings[{index}].match.model"),
-            Self::BadSessions { index, name, .. } => format!("bindings[{index}].sessions.{name}"),
+            Self::BadSessions { rule, name, .. } => format!("sessions.{rule}.{name}"),
             Self::NoBindings { .. } => "bindings".to_owned(),
             Self::IndexOverlap { first, .. } => format!("index.{first}"),
             Self::HashIndexNeedsBoundaries { model } => format!("index.{model}.kind"),
@@ -3082,6 +3099,7 @@ impl PolicySpec {
             signals: BTreeMap::new(),
             plugins: BTreeMap::new(),
             profiles,
+            sessions: BTreeMap::new(),
             admissions: BTreeMap::new(),
             tenants: BTreeMap::new(),
             plans: PlansSpec::default(),
@@ -3095,6 +3113,13 @@ impl PolicySpec {
     #[must_use]
     pub fn index_for(&self, model: &str) -> Option<(&str, &IndexSpec)> {
         index_matching(&self.index, model)
+    }
+
+    /// The sticky rule `binding` names, where the document lists it under
+    /// `sessions`. None for a binding that names no rule, and for a name
+    /// the document does not list: the validator refuses that binding.
+    pub(crate) fn sessions_of(&self, binding: &BindingSpec) -> Option<&SessionsSpec> {
+        self.sessions.get(binding.sessions.as_ref()?)
     }
 
     /// Whether a binding names the admission `name`: such an admission is
@@ -3192,23 +3217,23 @@ impl PolicySpec {
     }
 
     /// Each binding of this document whose sessions rule issues a session
-    /// id, by its place in the document, with the header its id comes back
-    /// under ([`KeySources::issues`]). The document is read as it is
-    /// written, checked or not, so a host's judge asks it
+    /// id, by the name of that rule, with the header its id comes back
+    /// under ([`KeySources::issues`]). A rule that two bindings name is
+    /// answered once for each. The document is read as it is written,
+    /// checked or not, so a host's judge asks it
     /// ([`StageRegistry::judged_by`]): it answers for every document that
     /// parses. A host that writes a header of its own on every response
     /// refuses a rule there: an id handed out under that header would not
     /// reach its client.
-    pub fn issued_session_headers(&self) -> impl Iterator<Item = (usize, String)> + '_ {
-        let bindings = self.bindings.iter().enumerate();
-        bindings.filter_map(|(at, binding)| {
+    pub fn issued_session_headers(&self) -> impl Iterator<Item = (&str, String)> + '_ {
+        self.bindings.iter().filter_map(|binding| {
             // The sources of a rule that says the word alone are built: no
             // other binding's names are kept of a document not checked yet.
-            if !binding.sessions.as_ref()?.issue_session_id {
+            if !self.sessions_of(binding)?.issue_session_id {
                 return None;
             }
-            let sources = KeySources::of_binding(binding, &self.view)?;
-            Some((at, sources.issues()?.to_owned()))
+            let sources = KeySources::of_binding(binding, self)?;
+            Some((binding.sessions.as_deref()?, sources.issues()?.to_owned()))
         })
     }
 

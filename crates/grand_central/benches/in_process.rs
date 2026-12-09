@@ -2049,7 +2049,7 @@ fn sessions_over(name: &str, kept: RulePlaced) -> PolicySpec {
     document.profiles = preset(name).profiles;
     let binding = &mut document.bindings[0];
     binding.profile = Some(name.into());
-    let rule = binding.sessions.as_mut().expect("the stock rule");
+    let rule = document.sessions.get_mut("manual").expect("the stock rule");
     rule.assignment = smg_grand_central::document::Assignment::Delegate;
     rule.rule_placed = kept;
     document

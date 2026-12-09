@@ -94,9 +94,8 @@ fn ruled(stock: PolicySpec, assignment: Assignment, kept: RulePlaced) -> PolicyS
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     let name = stock.profiles.keys().next().expect("a profile").clone();
     document.profiles = stock.profiles;
-    let binding = &mut document.bindings[0];
-    binding.profile = Some(ProfileNames::One(name));
-    let rule = binding.sessions.as_mut().expect("the stock rule");
+    document.bindings[0].profile = Some(ProfileNames::One(name));
+    let rule = document.rule_mut(0).expect("the stock rule");
     rule.assignment = assignment;
     rule.inflight_cap = 2;
     rule.rule_placed = kept;

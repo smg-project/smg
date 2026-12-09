@@ -1091,7 +1091,7 @@ The call takes no principal.
 - A client that states no id has its keyless requests placed by the profile, and no response of its bears the header.
 
 - The controller pushes such a spec too.
-  A host whose catalog does not say `issuing_session_ids` refuses the push by `bindings[N].sessions.issue_session_id`, and its own engine keeps the spec it ran before.
+  A host whose catalog does not say `issuing_session_ids` refuses the push by `sessions.<name>.issue_session_id`, and its own engine keeps the spec it ran before.
 
 - The controller's one session table takes the ids of all its clients.
   A client that never sends its id back leaves one pin a request, and a full table records no new key.

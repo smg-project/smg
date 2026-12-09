@@ -410,11 +410,13 @@ async fn a_controller_takes_a_sessions_rule_beside_a_match_and_pins_by_the_key_a
     use proto::identity::Form;
 
     let ruled = "apiVersion: smg.policy/v1\nview: {headers: [x-talk]}\nprofiles:\n  \
-                 named: {pick: random}\nbindings:\n  \
+                 named: {pick: random}\nsessions:\n  \
+                 first: {sticky_header: x-talk, inflight_cap: 65535}\n  \
+                 second: {sticky_header: x-talk, inflight_cap: 65535}\nbindings:\n  \
                  - match: {prompt_tokens: {min: 8}}\n    profile: named\n    \
-                 sessions: {sticky_header: x-talk, inflight_cap: 65535}\n  \
+                 sessions: first\n  \
                  - profile: named\n    \
-                 sessions: {sticky_header: x-talk, inflight_cap: 65535}\n\
+                 sessions: second\n\
                  explain: {sample: 1}";
 
     // The same document with another header on its first rule: two keys.

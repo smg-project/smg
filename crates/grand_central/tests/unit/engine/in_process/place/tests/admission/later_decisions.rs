@@ -192,7 +192,7 @@ fn a_keyed_request_whose_owner_the_rule_refuses_stays_on_one_worker() {
 fn a_fresh_key_keeps_no_pin_of_a_worker_its_rule_refused() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the stock rule").assignment = Assignment::MinLoad;
     let engine = hosted(engine_of(&document));
     // Four idle workers and a busier one: the first decision names the four.

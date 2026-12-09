@@ -183,9 +183,9 @@ fn a_pair_rests_beside_an_encode_side_that_scores() {
     let capped = PolicySpec::epd_presets("power_of_two", "manual", "manual");
     let mut capped = capped.expect("the presets");
     capped.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     (rule.assignment, rule.inflight_cap) = (Assignment::Random, 2);
-    capped.bindings[0].sessions = Some(rule);
+    capped.set_rule(0, Some(rule));
     let (engine, words) = built(&capped);
     assert_eq!(engine.by_binding, ByBinding::Pairs);
     assert_eq!(words, (false, [true, false]));
@@ -311,11 +311,11 @@ fn a_binding_answers_for_its_own_rule() {
     let ruled = |rules: [(Assignment, u16); 2]| {
         let mut document = beside("manual", "manual");
         let manual = PolicySpec::preset("manual").expect("a built-in preset");
-        let stock = manual.bindings[0].sessions.clone().expect("its rule");
-        for (binding, (assignment, cap)) in document.bindings.iter_mut().zip(rules) {
+        let stock = manual.rule(0).cloned().expect("its rule");
+        for (at, (assignment, cap)) in rules.into_iter().enumerate() {
             let mut rule = stock.clone();
             (rule.assignment, rule.inflight_cap) = (assignment, cap);
-            binding.sessions = Some(rule);
+            document.set_rule(at, Some(rule));
         }
         let engine = built(&document).0;
         [MINE, OTHER].map(|model| at_rest(&engine, model, false))

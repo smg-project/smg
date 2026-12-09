@@ -317,10 +317,11 @@ fn the_summary_tells_each_role_and_each_flag_apart() {
             "decode": { "filter": ["media"], "pick": "random" },
             "quiet": { "pick": "random" }
           },
+          "sessions": { "sticky": { "sticky_header": "x-session-id", "ttl_s": 600 } },
           "bindings": [
             { "match": { "model": "pd/*" }, "plan": "pd-pair",
               "profile": { "prefill": "prefill", "decode": "decode" } },
-            { "match": { "model": "chat/*" }, "profile": "quiet", "sessions": { "sticky_header": "x-session-id", "ttl_s": 600 } },
+            { "match": { "model": "chat/*" }, "profile": "quiet", "sessions": "sticky" },
             { "match": { "model": "*" }, "profile": "quiet" }
           ]
         }"#;

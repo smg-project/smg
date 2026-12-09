@@ -10,7 +10,7 @@ fn sources(block: &str) -> KeySources {
     .expect("a well-formed document");
     document.validate().expect("the document validates");
     let binding = document.bindings.first().expect("the binding");
-    KeySources::of_binding(binding, &document.view).expect("the binding's sources")
+    KeySources::of_binding(binding, &document).expect("the binding's sources")
 }
 
 /// A request's headers as a host hands them.
@@ -475,19 +475,19 @@ mod issued {
     use super::*;
     use crate::stages::StageRegistry;
 
-    /// The sources of the one binding of a document with `rules` beside its
+    /// The sources of the one binding of a document with the sticky rule beside its
     /// profile, under a view that lists `x-smg-routing-key` alone. The
     /// document validates in the build of a host that issues session ids.
-    fn issuing(rules: &str) -> KeySources {
+    fn issuing(rule: &str, key: &str) -> KeySources {
         let document: PolicySpec = serde_json::from_str(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[{{"profile":"p",{rules}}}]}}"#
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"]}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{"sticky":{rule}}},"bindings":[{{"profile":"p","sessions":"sticky"{key}}}]}}"#
         ))
         .expect("a well-formed document");
         let catalog = StageRegistry::builtin().issuing_session_ids();
         let validated = document.validate_in(&catalog, &[]);
         validated.expect("the document validates");
         let binding = document.bindings.first().expect("the binding");
-        KeySources::of_binding(binding, &document.view).expect("the binding's sources")
+        KeySources::of_binding(binding, &document).expect("the binding's sources")
     }
 
     /// An id as a host issues one.
@@ -506,8 +506,10 @@ mod issued {
     /// The reserved part alone is asked of nobody.
     #[test]
     fn a_rule_that_issues_an_id_reads_it_behind_its_own_headers() {
-        let sources =
-            issuing(r#""sessions":{"sticky_header":"x-smg-routing-key","issue_session_id":true}"#);
+        let sources = issuing(
+            r#"{"sticky_header":"x-smg-routing-key","issue_session_id":true}"#,
+            "",
+        );
         assert_eq!(sources.issues(), Some("x-smg-routing-key"));
         assert_eq!(sources.headers().collect::<Vec<_>>(), ["x-smg-routing-key"]);
         let whole = format!("{ISSUED_SESSION}:x-smg-routing-key");
@@ -561,7 +563,8 @@ mod issued {
     #[test]
     fn an_issued_id_keys_as_the_header_it_comes_back_under() {
         let sources = issuing(
-            r#""routing_key":{"sources":[{"header":"x-forwarded-for","client":true},{"header":"x-short","max_bytes":16},{"header":"x-conversation"},{"rid":true}]},"sessions":{"issue_session_id":true}"#,
+            r#"{"issue_session_id":true}"#,
+            r#","routing_key":{"sources":[{"header":"x-forwarded-for","client":true},{"header":"x-short","max_bytes":16},{"header":"x-conversation"},{"rid":true}]}"#,
         );
         assert_eq!(sources.issues(), Some("x-conversation"));
         let named: Vec<_> = sources.headers().collect();
@@ -594,9 +597,10 @@ mod issued {
     #[test]
     fn a_rule_that_issues_none_leaves_the_sources_as_they_are() {
         let rule = |issues: &str| {
-            issuing(&format!(
-                r#""sessions":{{"sticky_header":"x-smg-routing-key"{issues}}}"#
-            ))
+            issuing(
+                &format!(r#"{{"sticky_header":"x-smg-routing-key"{issues}}}"#),
+                "",
+            )
         };
         let (silent, unset) = (rule(""), rule(r#","issue_session_id":false"#));
         assert_eq!(silent, unset);

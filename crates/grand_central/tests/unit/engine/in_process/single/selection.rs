@@ -546,9 +546,9 @@ fn a_plain_request_and_a_new_session_share_one_rotation_under_delegate() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     rule.assignment = Assignment::Delegate;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     let keys = ["key-a", "key-b", "key-c", "key-d", "key-e", "key-f"];
     for workers in [DRAW_FROM - 1, DRAW_FROM, 64] {
         let spec = AppliedSpec::validate(&document).expect("the document validates");
@@ -587,12 +587,12 @@ fn each_list_turns_its_own_rotation_for_every_request() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     rule.assignment = Assignment::Delegate;
     let mut unruled = document.bindings[0].clone();
     unruled.matcher.model = "unruled-*".to_owned();
     document.bindings.insert(0, unruled);
-    document.bindings[1].sessions = Some(rule);
+    document.set_rule(1, Some(rule));
     let keys: Vec<String> = (0..48).map(|key| format!("key-{key}")).collect();
     let mut keys = keys.iter();
     for workers in [3, DRAW_FROM - 1, DRAW_FROM, 64] {

@@ -103,10 +103,11 @@ fn every_refusal_names_its_field() {
         (
             SpecError::BadSessions {
                 index: 2,
+                rule: "sticky".into(),
                 name: "sweep_s",
                 reason: "so",
             },
-            "bindings[2].sessions.sweep_s",
+            "sessions.sticky.sweep_s",
         ),
         (SpecError::NoBindings { profiles: 2 }, "bindings"),
         (

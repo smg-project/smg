@@ -273,10 +273,7 @@ fn rotation_under_a_sessions_rule(assignment: Option<Assignment>) -> PolicySpec 
         profile.pick = PickSpec::from("round-robin");
     }
     if let Some(assignment) = assignment {
-        for binding in &mut document.bindings {
-            let rule = binding.sessions.as_mut().expect("the preset's rule");
-            rule.assignment = assignment;
-        }
+        document.rule_mut(0).expect("the preset's rule").assignment = assignment;
     }
     document
 }

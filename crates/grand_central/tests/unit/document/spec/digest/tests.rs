@@ -37,6 +37,7 @@ fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
                 failure: PluginFailure::Closed,
             },
         )]),
+        sessions: PolicySpec::preset("manual").expect("a preset").sessions,
         admissions: BTreeMap::from([("held".to_owned(), least_admission())]),
         tenants: BTreeMap::from([("acme".to_owned(), TenantSpec::default())]),
         plans: PlansSpec {

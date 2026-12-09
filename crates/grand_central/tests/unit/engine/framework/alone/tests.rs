@@ -48,8 +48,7 @@ fn ruled(live: &str) -> PolicySpec {
     let mut document = preset(live);
     let manual = preset("manual");
     document.view.headers.clone_from(&manual.view.headers);
-    let rule = manual.bindings.into_iter().next();
-    document.bindings[0].sessions = rule.and_then(|binding| binding.sessions);
+    document.set_rule(0, manual.rule(0).cloned());
     assert!(document.bindings[0].sessions.is_some(), "the preset's rule");
     document
 }
@@ -358,7 +357,7 @@ fn short_path(document: &PolicySpec) -> Option<(AloneProfile, AloneAsks)> {
 #[cfg(feature = "in-process")]
 fn manual_under(assignment: Assignment) -> PolicySpec {
     let mut document = preset("manual");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").assignment = assignment;
     document
 }
@@ -415,7 +414,7 @@ fn a_rule_of_assignment_random_leaves_a_request_with_no_key_to_one_pick() {
 fn no_other_place_under_a_sessions_rule_is_one_picks() {
     let picker = InTheWay::Picker("manual");
     let mut unruled = preset("manual");
-    unruled.bindings[0].sessions = None;
+    unruled.set_rule(0, None);
     let mut unfiltered = preset("manual");
     let profile = unfiltered.profiles.get_mut("manual");
     profile.expect("the preset's profile").filter.remove(1);
@@ -447,7 +446,7 @@ fn no_other_place_under_a_sessions_rule_is_one_picks() {
 #[cfg(feature = "in-process")]
 fn ruled_by(live: &str, assignment: Assignment) -> PolicySpec {
     let mut document = ruled(live);
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").assignment = assignment;
     document
 }
@@ -641,14 +640,13 @@ fn no_other_place_of_a_ring_is_one_picks() {
     // A rule beside a `routing_key` block takes its key from the block's
     // sources and names no header of its own.
     let mut ruled = preset("consistent_hashing");
-    let rule = preset("manual").bindings.into_iter().next();
-    let mut rule = rule.and_then(|binding| binding.sessions);
+    let mut rule = preset("manual").rule(0).cloned();
     if let Some(rule) = rule.as_mut() {
         rule.sticky_header = String::new();
         rule.headers = Vec::new();
     }
     assert!(rule.is_some(), "the preset's rule");
-    ruled.bindings[0].sessions = rule;
+    ruled.set_rule(0, rule);
     let mut drawn = preset("consistent_hashing");
     ring_of(&mut drawn).pick = "random".into();
     // A canary's profile decides a share of the binding's requests, each
@@ -1539,7 +1537,7 @@ fn the_listed_scorer_says_each_word_that_puts_it_on_the_list() {
 fn a_rule_of_assignment_random_with_no_cap_lets_a_pin_be_followed() {
     let mut document = preset("manual");
     assert!(engine_of(&document).follows_settled(), "the preset");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").inflight_cap = 4;
     assert!(!engine_of(&document).follows_settled(), "a cap");
     let read = manual_under(Assignment::MinLoad);
@@ -1611,7 +1609,7 @@ fn a_settled_keys_first_fit_pin_is_followed_and_the_key_renewed() {
 
     // The same key, settled under a rule that holds a cap.
     let mut document = preset("manual");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").inflight_cap = 4;
     let capped = engine_of(&document);
     let binding = capped.binding_at(0).expect("the preset's binding");

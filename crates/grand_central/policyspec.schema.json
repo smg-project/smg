@@ -60,6 +60,16 @@
         "minLength": 1
       }
     },
+    "sessions": {
+      "description": "The sticky rules the document's bindings name, by name: a name is\nwritten as a signal's. A binding follows the one rule it names. A\nrule that no binding names is checked for its shape and pins nothing.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/SessionsSpec"
+      },
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]{0,62}$"
+      }
+    },
     "admissions": {
       "description": "The admissions the document's bindings name, by name: a name is\nwritten as a signal's. At most 16. One name with a load limit is one\nhold.",
       "type": "object",
@@ -110,7 +120,7 @@
       "type": "object",
       "properties": {
         "headers": {
-          "description": "The request headers a stage may read, lowercase, in the order their\npositions take on the wire. A name on the deny-list (`authorization`,\n`proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,\n`x-goog-api-key`, the host's tenant header) is refused. Every header a\nbinding's `sessions`, `canary` or `match.header` names must be listed\nhere. At most 256: a view names a header by its position in one byte.",
+          "description": "The request headers a stage may read, lowercase, in the order their\npositions take on the wire. A name on the deny-list (`authorization`,\n`proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,\n`x-goog-api-key`, the host's tenant header) is refused. Every header\nnamed by a sessions rule or by a binding's `canary` or `match.header`\nmust be listed here. At most 256: a view names a header by its position\nin one byte.",
           "type": "array",
           "items": {
             "type": "string",
@@ -1347,6 +1357,133 @@
         "temperature"
       ]
     },
+    "SessionsSpec": {
+      "description": "A sticky rule, written under a name in the document's `sessions` block:\na keyed request of a binding that names the rule stays on the worker its\nkey was first placed on.",
+      "type": "object",
+      "properties": {
+        "sticky_header": {
+          "description": "The header whose value is the session key; listed in `view.headers`.\nLeft out where a binding that names the rule names its key's sources\nunder `routing_key`: a binding names them once.",
+          "type": "string",
+          "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]*$"
+        },
+        "headers": {
+          "description": "The headers looked up in order for the key, the sticky header among\nthem; empty means the sticky header alone. Each listed in\n`view.headers`. Left out under `routing_key` too.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$"
+          },
+          "uniqueItems": true
+        },
+        "ttl_s": {
+          "description": "How long an idle key stays pinned, in seconds, before the rule's\nnext sweep forgets it; above zero (default 14400), `4294967295` for\never.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "default": 14400
+        },
+        "sweep_s": {
+          "description": "The sweep cadence of idle keys, in seconds: a key idle for `ttl_s`\nis forgotten at the next sweep, and one used again ahead of it stays\npinned. Above zero (default 120), `4294967295` for never, allowed\nunder a `ttl_s` for ever alone.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "default": 120
+        },
+        "assignment": {
+          "description": "How a first-seen key picks its worker (default `delegate`); under\nthe `manual` picker, a request with no key as well.",
+          "$ref": "#/$defs/Assignment",
+          "default": "delegate"
+        },
+        "inflight_cap": {
+          "description": "How many requests of one key a worker carries before the next is\nplaced again; above zero (default 2), `65535` for no cap. At the cap\nthe stages place the request over every usable worker, and the pin\nmoves only to another worker under the cap.",
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 2
+        },
+        "issue_session_id": {
+          "description": "Whether a request that brings no key is issued a session id\n(default false). The id is the request's key. The request that\nbrings it back, in a header the binding reads its key from, follows\nthe pin. The word runs in a host that issues ids, and any other\nrefuses it. It is refused too where no header of the key takes an\nid's 32 bytes, and beside a `ttl_s` of `4294967295`: the pin of an\nid that never comes back would never leave.",
+          "type": "boolean",
+          "default": false
+        },
+        "recovery": {
+          "description": "Which pin leads once both of a key's pins are routable (default\n`original`).",
+          "$ref": "#/$defs/Recovery",
+          "default": "original"
+        },
+        "rule_placed": {
+          "description": "Whether a request this rule placed alone is the profile's own\n(default `told`). Under `untold` no stage hears that request's\nissue or its dispatch, it is none of the profile's sends, and\nnothing takes its prompt: not the engine's record of sent\nprefixes, not a lent tree, not a lent placement map. The\nsession table still hears its dispatch,\nand the stages its completion and its release. Under the `pd-pair`\nplan each side of a pair follows the word on its own: a side the\nrule placed alone is kept from that side's profile, beside a side\nthe stages placed, which is told. A controller keeps the word on\nthe lease it files, a single request's and each side's of a pair,\nand tells such a request off its file by it all the same.",
+          "$ref": "#/$defs/RulePlaced"
+        },
+        "sides": {
+          "description": "The sides of a pair the rule covers: `prefill` or `decode`, or both,\neach named once. Left out, the rule covers both sides. Stated under\nthe `pd-pair` plan, and under `epd` for the plan's pair.\n\nA side the rule does not name is its profile's alone. The rule reads,\nclaims and writes no pin of that side's session. A side whose picker\nleaves the placement to the rule is not left out. A gateway leaves a\nrole out of its sticky override where the role's policy keeps a\nrouting key's handling to itself, as its `manual` and its\n`consistent_hashing` do.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string",
+            "enum": [
+              "prefill",
+              "decode"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 2,
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "Assignment": {
+      "description": "How a session key seen for the first time picks its worker. Under the\n`manual` picker the same assignment places a request with no key, which\nis not pinned, and a `manual` profile bound with no sessions rule places\nevery request by `min_load`.",
+      "oneOf": [
+        {
+          "description": "A random worker.",
+          "type": "string",
+          "const": "random"
+        },
+        {
+          "description": "The worker with the fewest running requests.",
+          "type": "string",
+          "const": "min_load"
+        },
+        {
+          "description": "The worker with the fewest active keys.",
+          "type": "string",
+          "const": "min_group"
+        },
+        {
+          "description": "The profile's own pick, then pinned. The `manual` picker, having no\nprofile to delegate to, takes `min_load`.",
+          "type": "string",
+          "const": "delegate"
+        }
+      ]
+    },
+    "Recovery": {
+      "description": "Which of a key's two pins leads once both are routable again: the first\nworker the key was placed on (the manual policy's order) or the latest\none it was dispatched to (the sticky override's under `delegate`).",
+      "type": "string",
+      "enum": [
+        "original",
+        "latest"
+      ]
+    },
+    "RulePlaced": {
+      "description": "Whether a request a sessions rule placed alone is the profile's own: a\npin of the request's key followed, or the rule's own assignment. No\nstage of the profile placed such a request. A single request is such a\nrequest, and so is a side of a pair, each side by its own decision.",
+      "oneOf": [
+        {
+          "description": "The profile's own: its stages hear the request's issue and its\ndispatch, it counts among the profile's sends, and its prompt is\nrecorded as behind any pick.",
+          "type": "string",
+          "const": "told"
+        },
+        {
+          "description": "Kept from the profile, as a gateway's sticky map keeps a request it\nplaces from the gateway's policy.",
+          "type": "string",
+          "const": "untold"
+        }
+      ]
+    },
     "Admission": {
       "description": "An admission of a document's `admissions`, which its bindings name: a\nhold, a list of rate limits, or both. With a load limit it is a hold: it\nstates a scheduler, and keeps one cap in a host, and one order and its\nload limits' sums for each model. An admission that a binding names is\non. One that no binding names is checked for its shape and does\nnothing.",
       "type": "object",
@@ -1902,14 +2039,10 @@
           ]
         },
         "sessions": {
-          "description": "Sticky sessions.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SessionsSpec"
-            },
-            {
-              "type": "null"
-            }
+          "description": "The sticky rule the binding's requests follow: the name of a rule\nthe document lists under `sessions`. Left out, no rule pins them.",
+          "type": [
+            "string",
+            "null"
           ]
         },
         "shadow": {
@@ -2188,133 +2321,6 @@
         }
       },
       "additionalProperties": false
-    },
-    "SessionsSpec": {
-      "description": "Sticky sessions on the binding: a keyed request stays on the worker its\nkey was first placed on.",
-      "type": "object",
-      "properties": {
-        "sticky_header": {
-          "description": "The header whose value is the session key; listed in `view.headers`.\nLeft out where the binding names its key's sources under\n`routing_key`: a binding names them once.",
-          "type": "string",
-          "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]*$"
-        },
-        "headers": {
-          "description": "The headers looked up in order for the key, the sticky header among\nthem; empty means the sticky header alone. Each listed in\n`view.headers`. Left out under `routing_key` too.",
-          "type": "array",
-          "items": {
-            "type": "string",
-            "pattern": "^[a-z0-9!#$%&'*+.^_`|~-]+$"
-          },
-          "uniqueItems": true
-        },
-        "ttl_s": {
-          "description": "How long an idle key stays pinned, in seconds, before the rule's\nnext sweep forgets it; above zero (default 14400), `4294967295` for\never.",
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 1,
-          "default": 14400
-        },
-        "sweep_s": {
-          "description": "The sweep cadence of idle keys, in seconds: a key idle for `ttl_s`\nis forgotten at the next sweep, and one used again ahead of it stays\npinned. Above zero (default 120), `4294967295` for never, allowed\nunder a `ttl_s` for ever alone.",
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 1,
-          "default": 120
-        },
-        "assignment": {
-          "description": "How a first-seen key picks its worker (default `delegate`); under\nthe `manual` picker, a request with no key as well.",
-          "$ref": "#/$defs/Assignment",
-          "default": "delegate"
-        },
-        "inflight_cap": {
-          "description": "How many requests of one key a worker carries before the next is\nplaced again; above zero (default 2), `65535` for no cap. At the cap\nthe stages place the request over every usable worker, and the pin\nmoves only to another worker under the cap.",
-          "type": "integer",
-          "format": "uint16",
-          "minimum": 1,
-          "maximum": 65535,
-          "default": 2
-        },
-        "issue_session_id": {
-          "description": "Whether a request that brings no key is issued a session id\n(default false). The id is the request's key. The request that\nbrings it back, in a header the binding reads its key from, follows\nthe pin. The word runs in a host that issues ids, and any other\nrefuses it. It is refused too where no header of the key takes an\nid's 32 bytes, and beside a `ttl_s` of `4294967295`: the pin of an\nid that never comes back would never leave.",
-          "type": "boolean",
-          "default": false
-        },
-        "recovery": {
-          "description": "Which pin leads once both of a key's pins are routable (default\n`original`).",
-          "$ref": "#/$defs/Recovery",
-          "default": "original"
-        },
-        "rule_placed": {
-          "description": "Whether a request this rule placed alone is the profile's own\n(default `told`). Under `untold` no stage hears that request's\nissue or its dispatch, it is none of the profile's sends, and\nnothing takes its prompt: not the engine's record of sent\nprefixes, not a lent tree, not a lent placement map. The\nsession table still hears its dispatch,\nand the stages its completion and its release. Under the `pd-pair`\nplan each side of a pair follows the word on its own: a side the\nrule placed alone is kept from that side's profile, beside a side\nthe stages placed, which is told. A controller keeps the word on\nthe lease it files, a single request's and each side's of a pair,\nand tells such a request off its file by it all the same.",
-          "$ref": "#/$defs/RulePlaced"
-        },
-        "sides": {
-          "description": "The sides of a pair the rule covers: `prefill` or `decode`, or both,\neach named once. Left out, the rule covers both sides. Stated under\nthe `pd-pair` plan, and under `epd` for the plan's pair.\n\nA side the rule does not name is its profile's alone. The rule reads,\nclaims and writes no pin of that side's session. A side whose picker\nleaves the placement to the rule is not left out. A gateway leaves a\nrole out of its sticky override where the role's policy keeps a\nrouting key's handling to itself, as its `manual` and its\n`consistent_hashing` do.",
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "string",
-            "enum": [
-              "prefill",
-              "decode"
-            ]
-          },
-          "minItems": 1,
-          "maxItems": 2,
-          "uniqueItems": true
-        }
-      },
-      "additionalProperties": false
-    },
-    "Assignment": {
-      "description": "How a session key seen for the first time picks its worker. Under the\n`manual` picker the same assignment places a request with no key, which\nis not pinned, and a `manual` profile bound with no sessions rule places\nevery request by `min_load`.",
-      "oneOf": [
-        {
-          "description": "A random worker.",
-          "type": "string",
-          "const": "random"
-        },
-        {
-          "description": "The worker with the fewest running requests.",
-          "type": "string",
-          "const": "min_load"
-        },
-        {
-          "description": "The worker with the fewest active keys.",
-          "type": "string",
-          "const": "min_group"
-        },
-        {
-          "description": "The profile's own pick, then pinned. The `manual` picker, having no\nprofile to delegate to, takes `min_load`.",
-          "type": "string",
-          "const": "delegate"
-        }
-      ]
-    },
-    "Recovery": {
-      "description": "Which of a key's two pins leads once both are routable again: the first\nworker the key was placed on (the manual policy's order) or the latest\none it was dispatched to (the sticky override's under `delegate`).",
-      "type": "string",
-      "enum": [
-        "original",
-        "latest"
-      ]
-    },
-    "RulePlaced": {
-      "description": "Whether a request a sessions rule placed alone is the profile's own: a\npin of the request's key followed, or the rule's own assignment. No\nstage of the profile placed such a request. A single request is such a\nrequest, and so is a side of a pair, each side by its own decision.",
-      "oneOf": [
-        {
-          "description": "The profile's own: its stages hear the request's issue and its\ndispatch, it counts among the profile's sends, and its prompt is\nrecorded as behind any pick.",
-          "type": "string",
-          "const": "told"
-        },
-        {
-          "description": "Kept from the profile, as a gateway's sticky map keeps a request it\nplaces from the gateway's policy.",
-          "type": "string",
-          "const": "untold"
-        }
-      ]
     },
     "ShadowSpec": {
       "description": "A second profile for a binding of one profile, or a profile per side.",

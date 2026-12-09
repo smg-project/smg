@@ -308,38 +308,27 @@ fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
 #[test]
 fn an_epd_bindings_sessions_rule_stands_beside_a_match_on_the_request() {
     const ONE_KEY: &str = "a sessions key chosen by a fact of the request";
-    const SESSIONS: &str = r#","sessions":{"sticky_header":"x-tier"}"#;
+    const SESSIONS: &str = r#","sessions":"sticky""#;
     let stock = StageRegistry::builtin();
     let by_binding = StageRegistry::builtin().keying_by_binding();
     let profiles = r#"{"encode":"first","prefill":"second","decode":"third"}"#;
     // Where both of the model's `epd` bindings state the rule they name one
     // key, and the stock catalog takes the document too.
-    let both = format!(
-        r#"{{{SIZED},{EPD},"sessions":{{"sticky_header":"x-tier"}}}},{}"#,
-        rest(profiles, SESSIONS)
-    );
-    let mut alike = document(&both);
-    alike.view.headers = vec!["x-tier".to_owned()];
+    let both = format!("{{{SIZED},{EPD}{SESSIONS}}},{}", rest(profiles, SESSIONS));
+    let alike = ruled(&both);
     let validated = alike.validate_in(&stock, &[]);
     assert!(validated.is_ok(), "{both}: {:?}", validated.err());
     // The rule on the binding that asks, and on the one behind it.
     for bindings in [
-        format!(
-            r#"{{{SIZED},{EPD},"sessions":{{"sticky_header":"x-tier"}}}},{}"#,
-            rest(profiles, "")
-        ),
+        format!("{{{SIZED},{EPD}{SESSIONS}}},{}", rest(profiles, "")),
         format!("{{{SIZED},{EPD}}},{}", rest(profiles, SESSIONS)),
     ] {
-        let headed = || {
-            let mut document = document(&bindings);
-            document.view.headers = vec!["x-tier".to_owned()];
-            document
-        };
-        let validated = headed().validate_in(&by_binding, &[]);
+        let headed = ruled(&bindings);
+        let validated = headed.validate_in(&by_binding, &[]);
         assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         assert_eq!(
-            refusal(&bindings, &stock),
-            differs("bindings[1].sessions", ONE_KEY, 0),
+            headed.validate_in(&stock, &[]).err(),
+            Some(differs("bindings[1].sessions", ONE_KEY, 0)),
             "{bindings}"
         );
         // A host that asks by the placing calls alone says that word in
@@ -347,7 +336,7 @@ fn an_epd_bindings_sessions_rule_stands_beside_a_match_on_the_request() {
         #[cfg(feature = "in-process")]
         {
             let placing = StageRegistry::builtin().asking_by_placing_calls();
-            let validated = headed().validate_in(&placing, &[]);
+            let validated = headed.validate_in(&placing, &[]);
             assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         }
     }

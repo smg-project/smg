@@ -478,7 +478,7 @@ fn pinned(pins: Vec<proto::Pin>) -> Pages {
 pub(crate) fn keyed_document(ttl_s: u32, sweep_s: u32) -> PolicySpec {
     let mut document = PolicySpec::preset("manual").expect("a preset of this build");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the preset's rule");
     (rule.ttl_s, rule.sweep_s) = (ttl_s, sweep_s);
     document
@@ -634,9 +634,11 @@ fn a_restored_pin_ends_by_the_shortest_idle_time_among_the_documents_rules() {
     let mut document = keyed_document(3_600, 120);
     let mut short = document.bindings[0].clone();
     short.matcher.model = "short".to_owned();
-    let stated = short.sessions.as_mut().expect("the preset's rule");
+    let mut stated = document.rule(0).cloned().expect("the preset's rule");
     (stated.ttl_s, stated.sweep_s) = (600, 60);
+    short.sessions = Some("short".to_owned());
     document.bindings.insert(0, short);
+    document.set_rule(0, Some(stated));
     let store = running(&document);
     let now = late();
     let at = store.micros(now);

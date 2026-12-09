@@ -165,18 +165,22 @@ fn a_matchers_header_is_read_from_a_documents_text() {
     assert_eq!((name.as_str(), values), ("x-tier", vec!["gold".to_owned()]));
 }
 
-/// A binding's sessions block is read from a document's text, and by a
+/// The sessions rule a binding names is read from a document's text, and by a
 /// pattern that ends open.
 #[test]
 fn a_sessions_block_is_read_from_a_documents_text() {
-    let binding = bound("{profile: p, sessions: {sticky_header: x-session, ttl_s: 600}}");
+    let mut spec = read("profiles: {p: {pick: random}}\nsessions: {sticky: {sticky_header: x-session, ttl_s: 600}}\nbindings: [{profile: p, sessions: sticky}]");
+    let name = spec.bindings[0]
+        .sessions
+        .as_ref()
+        .expect("the binding names a rule");
     let Some(SessionsSpec {
         sticky_header,
         headers,
         ttl_s,
         issue_session_id,
         ..
-    }) = binding.sessions
+    }) = spec.sessions.remove(name)
     else {
         panic!("the binding's sessions");
     };

@@ -409,15 +409,15 @@ fn a_labelled_pairs_number_counts_its_decodes_where_its_rule_places_the_decode_s
     let mut document = pair.expect("the pair presets");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     (rule.assignment, rule.inflight_cap) = (Assignment::Delegate, u16::MAX);
     rule.sides = Some(vec!["decode".to_owned()]);
     let rest = document.bindings[0].clone();
     let mut ruled = rest.clone();
     ruled.matcher.model = MODEL.into();
     ruled.labels = vec!["tier=gold".into()];
-    ruled.sessions = Some(rule);
     document.bindings = vec![ruled, rest];
+    document.set_rule(0, Some(rule));
     // Prefill 1 carries the label, and decodes 1 and 2.
     let carries: [&[bool]; 2] = [&[false, true], &[false, true, true, false]];
     let host = carrying(applied(document), carries);

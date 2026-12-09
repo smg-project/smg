@@ -1388,14 +1388,14 @@ fn an_encode_requests_sides_read_their_keys_count_and_its_encoders_none() {
         profile.filter.push("reads-counts".into());
     }
     let ruled = PolicySpec::preset("manual").expect("a built-in preset");
-    document.bindings[0].sessions = ruled.bindings[0].sessions.clone();
+    document.set_rule(0, ruled.rule(0).cloned());
     document.view.headers.push("x-smg-routing-key".to_owned());
     // The rule's cap under the reads below: two, and 65535 under the last
     // two, which is how a document states no cap.
     let cap = std::cell::Cell::new(2);
     let spec = || {
         let mut document = document.clone();
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         rule.expect("the stock rule").inflight_cap = cap.get();
         let digest = document.digest().expect("a digest");
         let spec = AppliedSpec::validate_digested(&document, digest, &catalog, &[]);

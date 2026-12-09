@@ -526,11 +526,12 @@ fn a_maker_that_reads_by_the_model_keeps_a_session_on_its_worker_under_two_bindi
     let document: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},
             "profiles":{"p":{"filter":["healthy"],"pick":"random"}},
+            "sessions":{"sticky":{"sticky_header":"x-talk"}},
             "bindings":[
                 {"match":{"model":"model-a","prompt_tokens":{"min":8}},"profile":"p",
-                 "sessions":{"sticky_header":"x-talk"}},
+                 "sessions":"sticky"},
                 {"match":{"model":"model-a"},"profile":"p",
-                 "sessions":{"sticky_header":"x-talk"}}]}"#,
+                 "sessions":"sticky"}]}"#,
     )
     .expect("a well-formed document");
     let applied = AppliedSpec::validate(&document);
@@ -764,7 +765,7 @@ fn a_key_idle_past_its_time_keeps_its_worker_until_the_sweep() {
     // Idle after a minute, swept every hour of the engine's clock.
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the stock rule");
     (rule.ttl_s, rule.sweep_s) = (60, 3_600);
     let engine = InProcess::new(AppliedSpec::validate(&document).expect("it validates"));
@@ -833,7 +834,7 @@ fn the_session_table_is_the_engines_own_under_every_document() {
             let mut document = PolicySpec::preset(name).expect("a built-in preset");
             document.generation = 1;
             if let Some(idle_s) = idle_s {
-                let rule = document.bindings[0].sessions.as_mut();
+                let rule = document.rule_mut(0);
                 rule.expect("the stock rule").ttl_s = idle_s;
             }
             AppliedSpec::validate(&document).expect("the document validates")
@@ -935,13 +936,8 @@ fn a_key_with_no_pin_takes_the_lists_turn_and_claims_its_worker() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     let turns = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.profiles = turns.profiles;
-    let binding = &mut document.bindings[0];
-    binding.profile = Some("round_robin".into());
-    binding
-        .sessions
-        .as_mut()
-        .expect("the stock rule")
-        .assignment = Assignment::Delegate;
+    document.bindings[0].profile = Some("round_robin".into());
+    document.rule_mut(0).expect("the stock rule").assignment = Assignment::Delegate;
     document.generation = 1;
     let engine = InProcess::new(AppliedSpec::validate(&document).expect("the document validates"));
     let list = pool(16);

@@ -746,10 +746,13 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
     // model's other binding states none: the sum's word opens it, and the
     // stock table refuses it by the later binding's rule, with the place
     // of the binding that states one.
-    let ruled = document(concat!(
+    let mut ruled = document(concat!(
         r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"p","#,
-        r#""sessions":{"sticky_header":"x-session-id"}},{"profile":"p"}"#
+        r#""sessions":"sticky"},{"profile":"p"}"#
     ));
+    let rule =
+        serde_json::from_str(r#"{"sticky_header":"x-session-id"}"#).expect("a sessions rule");
+    ruled.set_rule(0, Some(rule));
     assert!(ruled.validate_in(&sum, &[]).is_ok());
     assert!(ruled.validate_in(&words, &[]).is_ok());
     assert_eq!(

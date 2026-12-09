@@ -364,10 +364,10 @@ fn ruled_host(cap: u16, prefills: usize, decodes: usize) -> Host {
     let pair = PolicySpec::pair_presets("manual", "manual");
     let mut document = pair.expect("the pair presets");
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = stock.bindings[0].sessions.clone();
+    let mut rule = stock.rule(0).cloned();
     let ruled = rule.as_mut().expect("the stock rule");
     (ruled.inflight_cap, ruled.assignment) = (cap, Assignment::MinLoad);
-    document.bindings[0].sessions = rule;
+    document.set_rule(0, rule);
     host_of(document, prefills, decodes)
 }
 
@@ -537,12 +537,12 @@ fn a_decode_asked_again_leaves_the_claim_of_a_later_request_of_its_key() {
     let pair = PolicySpec::pair_presets("manual", "manual");
     let mut document = pair.expect("the pair presets");
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = stock.bindings[0].sessions.clone();
+    let mut rule = stock.rule(0).cloned();
     let ruled = rule.as_mut().expect("the stock rule");
     // A key idles out inside the life of a pair's lease.
     (ruled.ttl_s, ruled.sweep_s) = (1, 1);
     ruled.assignment = Assignment::MinLoad;
-    document.bindings[0].sessions = rule;
+    document.set_rule(0, rule);
     let (host, classes) = (host_of(document, 1, 2), every(1, 2));
     let asks = host.asks(&classes, true);
     let decided = |at: Instant| {
@@ -913,7 +913,7 @@ fn the_session_table_hears_the_dispatch_of_a_side_kept_from_the_profile() {
 #[test]
 fn a_guards_decode_call_claims_under_its_pairs_lease() {
     let mut document = kept_document("round_robin", Assignment::Delegate, RulePlaced::Told);
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     // The claim made last leads the key's pins while it stands.
     rule.expect("the pair's rule").recovery = Recovery::Latest;
     let host = host_of(document, 2, 2);
@@ -954,7 +954,7 @@ fn a_guards_decode_call_claims_under_its_pairs_lease() {
 fn a_decode_call_that_follows_a_pin_dates_its_keys_life_through_each_entry() {
     for leased in [true, false] {
         let mut document = kept_document("round_robin", Assignment::Delegate, RulePlaced::Told);
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         let rule = rule.expect("the pair's rule");
         (rule.ttl_s, rule.sweep_s, rule.recovery) = (1, 1, Recovery::Latest);
         let host = host_of(document, 2, 2);
@@ -1157,9 +1157,9 @@ fn a_decode_that_reads_alone_keeps_its_prompts_decode() {
 pub(super) fn kept_document(policy: &str, assignment: Assignment, kept: RulePlaced) -> PolicySpec {
     let mut document = PolicySpec::pair_presets(policy, policy).expect("the pair presets");
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = stock.bindings[0].sessions.clone().expect("the stock rule");
+    let mut rule = stock.rule(0).cloned().expect("the stock rule");
     (rule.assignment, rule.rule_placed) = (assignment, kept);
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     document.view.headers.extend(stock.view.headers);
     document
 }
