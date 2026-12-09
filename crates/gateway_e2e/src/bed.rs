@@ -27,7 +27,7 @@ use tokio::{
 };
 
 use crate::{
-    cell::{self, Loaded, SPEC_FILE},
+    cell::{self, Loaded, ATTEMPTS, SPEC_FILE},
     http,
 };
 
@@ -238,12 +238,13 @@ impl Bed {
                 bed.until_ready(client, &url, |_| true).await?;
             }
         }
-        // The gateway runs with its retries off: each request then reaches
-        // one worker, once, so a worker's count tells requests and not
-        // tries, and the wait for an open send's requests is exact. The
-        // flag stands among the harness's own words, ahead of the cell's:
-        // none of those can take it for a value, and it holds whatever
-        // attempt limit they name.
+        // The gateway of a cell that leaves requests to it open gets one
+        // attempt a request: each request then reaches one worker, once,
+        // and the wait for the workers' count is exact. The limit stands
+        // among the harness's own words, ahead of the cell's: none of those
+        // can take it for a value. Every other cell's gateway retries as
+        // the cell's own words say.
+        let one_attempt = cell.opens_to_gateway().then_some([ATTEMPTS, "1"]);
         let mut command = Command::new(&programs.gateway);
         command
             .arg("launch")
@@ -254,10 +255,10 @@ impl Bed {
             .arg(dir.join(SPEC_FILE))
             .args([
                 "--debug-headers",
-                "--disable-retries",
                 "--load-monitor-interval-ms",
                 LOAD_READ_MS,
             ])
+            .args(one_attempt.into_iter().flatten())
             .arg("--worker-urls")
             .args(bed.workers.iter().map(|worker| worker.url.as_str()))
             .args(&cell.gateway.args);

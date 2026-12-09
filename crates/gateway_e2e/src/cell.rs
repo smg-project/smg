@@ -34,6 +34,10 @@ pub const CELL_FILE: &str = "cell.yaml";
 pub const SPEC_FILE: &str = "spec.yaml";
 /// The placeholder that stands for a request's number in its send, from 0.
 pub const REQUEST_NUMBER: &str = "n";
+/// The gateway's word for how many attempts a request gets. For a cell that
+/// leaves requests to the gateway open the harness sets it to one itself,
+/// and the gateway refuses a command line that holds the word twice.
+pub const ATTEMPTS: &str = "--retry-max-retries";
 
 /// One cell, as its file states it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -57,8 +61,6 @@ pub struct Cell {
 #[serde(deny_unknown_fields)]
 pub struct Gateway {
     /// Words added to the gateway's command line, behind the harness's own.
-    /// The harness's own turn the gateway's retries off, whatever attempt
-    /// limit these name.
     #[serde(default)]
     pub args: Vec<String>,
 }
@@ -495,9 +497,26 @@ pub fn placeholders(text: &str) -> Vec<&str> {
 }
 
 impl Cell {
+    /// Whether the cell leaves requests to the gateway open. The wait for
+    /// such requests adds up the workers' counts, and a request that the
+    /// gateway tried again at a second worker would be counted twice: so
+    /// the harness holds the gateway of such a cell to one attempt.
+    pub fn opens_to_gateway(&self) -> bool {
+        self.script
+            .iter()
+            .any(|step| matches!(step, Step::Send(send) if send.open && send.to.is_none()))
+    }
+
     /// The cell held against itself: every name it uses is one it defines.
     pub fn check(&self) -> Result<()> {
         ensure!(!self.shows.trim().is_empty(), "`shows` says nothing");
+        // The harness names that limit itself for such a cell, and the
+        // gateway refuses a command line that holds the word twice.
+        let limit = |word: &String| word.starts_with(ATTEMPTS);
+        ensure!(
+            !(self.opens_to_gateway() && self.gateway.args.iter().any(limit)),
+            "`gateway.args` names `{ATTEMPTS}`, which the harness sets for a cell with open requests to the gateway"
+        );
         ensure!(!self.workers.is_empty(), "`workers` names no worker");
         let mut workers = BTreeSet::new();
         for worker in &self.workers {
