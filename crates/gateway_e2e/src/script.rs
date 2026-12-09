@@ -18,7 +18,7 @@ use tokio::{
 
 use crate::{
     bed::{Bed, Load},
-    cell::{Cell, LoadRead, Send, Step, Until, REQUEST_NUMBER},
+    cell::{Cell, LoadRead, SendStep, Step, Until, REQUEST_NUMBER},
     http,
     metrics::{self, Sample},
 };
@@ -211,7 +211,7 @@ fn gateways_share(worker: &str, all: u64, own: u64) -> Result<u64> {
 }
 
 /// The requests of one send, ready to leave.
-fn requests(send: &Send, bed: &Bed, client: &Client) -> Result<Vec<RequestBuilder>> {
+fn requests(send: &SendStep, bed: &Bed, client: &Client) -> Result<Vec<RequestBuilder>> {
     let target = match &send.to {
         Some(worker) => bed.worker(worker)?.url.as_str(),
         None => bed.gateway.as_str(),
@@ -340,7 +340,7 @@ async fn answer(request: RequestBuilder) -> Answer {
 }
 
 /// The cell's name of the worker that served an answer.
-fn served_by(answer: &Answer, send: &Send, bed: &Bed) -> Option<String> {
+fn served_by(answer: &Answer, send: &SendStep, bed: &Bed) -> Option<String> {
     match &send.to {
         Some(worker) => Some(worker.clone()),
         None => answer

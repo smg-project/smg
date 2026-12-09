@@ -67,7 +67,7 @@ fn the_chat_the_harness_writes_holds_a_prompt_of_the_tokens_asked() {
 fn the_requests_of_a_send_go_to_the_gateway_or_to_a_worker_itself() {
     let bed = bed();
     let client = http::client().unwrap();
-    let send = |text: &str| -> Send { serde_yaml::from_str(text).unwrap() };
+    let send = |text: &str| -> SendStep { serde_yaml::from_str(text).unwrap() };
     let built = |text: &str| -> Vec<reqwest::Request> {
         requests(&send(text), &bed, &client)
             .unwrap()
@@ -100,7 +100,7 @@ fn the_requests_of_a_send_go_to_the_gateway_or_to_a_worker_itself() {
 #[test]
 fn an_answer_names_its_worker_by_the_gateways_header_or_by_where_it_was_sent() {
     let bed = bed();
-    let send = |text: &str| -> Send { serde_yaml::from_str(text).unwrap() };
+    let send = |text: &str| -> SendStep { serde_yaml::from_str(text).unwrap() };
     let mut answer = Answer::default();
     assert_eq!(served_by(&answer, &send("{ as: burst }"), &bed), None);
     answer.headers.insert(

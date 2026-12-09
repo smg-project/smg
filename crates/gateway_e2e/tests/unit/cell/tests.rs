@@ -55,7 +55,7 @@ fn a_cell_file_reads_into_its_words() {
     assert_eq!(cell.workers[1].args, ["--engine", "realistic"]);
     assert_eq!(
         cell.script[0],
-        Step::Send(Send {
+        Step::Send(SendStep {
             name: "backlog".to_string(),
             to: Some("busy".to_string()),
             count: 6,
@@ -312,6 +312,38 @@ fn a_cell_that_cannot_mean_what_it_says_is_refused() {
             "retry-after: { min: 1, max: 15 }",
             "retry-after: { min: .nan }",
             "the header `retry-after` is bound by a value that is no number",
+        ),
+        // An expectation that holds of every answer: a count with no side,
+        // wherever a count stands, and a header's rule of no word.
+        (
+            "worker: { idle: { min: 18 } }",
+            "worker: { idle: {} }",
+            "a count with neither `min` nor `max` holds of every number",
+        ),
+        (
+            "- received: { idle: 20 }",
+            "- received: { idle: {} }",
+            "a count with neither `min` nor `max` holds of every number",
+        ),
+        (
+            "took_ms: { max: 500 }",
+            "took_ms: {}",
+            "a count with neither `min` nor `max` holds of every number",
+        ),
+        (
+            "gateway_reads: { worker: busy, running: 1, waiting: { min: 5 } }",
+            "gateway_reads: { worker: busy, running: {} }",
+            "a count with neither `min` nor `max` holds of every number",
+        ),
+        (
+            "status: { 200: 18, 429: { max: 2 } }",
+            "status: { 200: {} }",
+            "one status for every answer, or a map of a status to a count",
+        ),
+        (
+            "retry-after: { min: 1, max: 15 }",
+            "retry-after: {}",
+            "the rule of the header `retry-after` has none of `present`, `min` and `max`",
         ),
         // A path that would name another host behind the worker's address.
         (

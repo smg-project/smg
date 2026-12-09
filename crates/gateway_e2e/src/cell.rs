@@ -76,7 +76,7 @@ pub struct Worker {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(try_from = "StepFile")]
 pub enum Step {
-    Send(Send),
+    Send(SendStep),
     Wait(Wait),
     Until(Until),
 }
@@ -85,7 +85,7 @@ pub enum Step {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StepFile {
-    send: Option<Send>,
+    send: Option<SendStep>,
     wait: Option<Wait>,
     until: Option<Until>,
 }
@@ -117,7 +117,7 @@ fn only_one<T, const N: usize>(kinds: [Option<T>; N], refusal: &str) -> Result<T
 /// Requests of the harness.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Send {
+pub struct SendStep {
     /// The name the expected answers call these requests by.
     #[serde(rename = "as")]
     pub name: String,
@@ -281,9 +281,10 @@ pub struct Metric {
     pub max: Option<f64>,
 }
 
-/// A count: one number, or a range of `min` and `max`.
+/// A count: one number, or a range of `min` and `max`. A range read from a
+/// cell file has a side at least: one with none would hold of every count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(from = "BoundFile")]
+#[serde(try_from = "BoundFile")]
 pub struct Bound {
     pub min: Option<u64>,
     pub max: Option<u64>,
@@ -330,11 +331,17 @@ struct MinMax {
     max: Option<u64>,
 }
 
-impl From<BoundFile> for Bound {
-    fn from(file: BoundFile) -> Self {
+impl TryFrom<BoundFile> for Bound {
+    type Error = String;
+
+    fn try_from(file: BoundFile) -> Result<Self, String> {
         match file {
-            BoundFile::Exactly(count) => Self::exactly(count),
-            BoundFile::Between(MinMax { min, max }) => Self { min, max },
+            BoundFile::Exactly(count) => Ok(Self::exactly(count)),
+            BoundFile::Between(MinMax {
+                min: None,
+                max: None,
+            }) => Err("a count with neither `min` nor `max` holds of every number".to_string()),
+            BoundFile::Between(MinMax { min, max }) => Ok(Self { min, max }),
         }
     }
 }
@@ -561,6 +568,12 @@ impl Cell {
                         let HeaderRule::Loose(loose) = rule else {
                             continue;
                         };
+                        // A rule of no word would hold of every answer.
+                        ensure!(
+                            loose.present.is_some() || loose.min.is_some() || loose.max.is_some(),
+                            "{}: the rule of the header `{name}` has none of `present`, `min` and `max`",
+                            at()
+                        );
                         ensure!(
                             [loose.min, loose.max]
                                 .iter()
@@ -606,7 +619,7 @@ impl Cell {
     }
 }
 
-impl Send {
+impl SendStep {
     /// The send held against the cell's names.
     fn check(
         &self,

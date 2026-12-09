@@ -150,7 +150,6 @@ fn a_header_rule_holds_of_a_value_or_of_none() {
     let word = "soon".to_string();
     for (text, of_seven, of_word, of_none) in [
         ("\"7\"", true, false, false),
-        ("{}", true, true, true),
         ("{ present: true }", true, true, false),
         ("{ present: false }", false, false, true),
         ("{ min: 7 }", true, false, false),

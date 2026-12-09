@@ -4,12 +4,12 @@
 use std::{
     fs,
     io::ErrorKind,
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use reqwest::Client;
 use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 
@@ -24,6 +24,10 @@ use crate::{
 const CELL_TIMEOUT: Duration = Duration::from_secs(120);
 /// The file of a cell's run folder that holds what the run saw.
 const SEEN_FILE: &str = "seen.json";
+/// The exit code of a run in which every cell passed.
+pub const ALL_PASSED: u8 = 0;
+/// The exit code of a run in which a cell failed.
+pub const A_CELL_FAILED: u8 = 1;
 
 /// What a run needs beside its cells.
 #[derive(Debug, Clone)]
@@ -54,6 +58,55 @@ impl Outcome {
     /// Whether the cell passed.
     pub fn passed(&self) -> bool {
         self.findings.is_empty()
+    }
+}
+
+/// The exit code of a run with these outcomes: a cell that failed fails the
+/// run.
+pub fn exit_code(outcomes: &[Outcome]) -> u8 {
+    if outcomes.iter().all(Outcome::passed) {
+        ALL_PASSED
+    } else {
+        A_CELL_FAILED
+    }
+}
+
+/// Refuses a run folder that is the cells folder, lies inside it or holds
+/// it. A cell's run folder stands under the run folder by the cell's name,
+/// as the cell's own folder stands under the cells folder. Where the two
+/// meet, a run writes its logs among the cells, and copies a spec onto
+/// itself, which empties it.
+pub fn apart(out: &Path, cells: &Path) -> Result<()> {
+    let (whole_out, whole_cells) = (whole(out)?, whole(cells)?);
+    ensure!(
+        !whole_out.starts_with(&whole_cells) && !whole_cells.starts_with(&whole_out),
+        "the run folder {} and the cells folder {} are not apart: a run writes its logs and a \
+         copy of each spec into the run folder",
+        out.display(),
+        cells.display()
+    );
+    Ok(())
+}
+
+/// `path` made absolute, with the links of the part that exists followed.
+/// A run folder need not exist yet: the part that does not stays as written.
+fn whole(path: &Path) -> Result<PathBuf> {
+    let absolute = path::absolute(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut missing = Vec::new();
+    let mut existing = absolute.as_path();
+    loop {
+        if let Ok(real) = existing.canonicalize() {
+            let whole = missing
+                .iter()
+                .rev()
+                .fold(real, |whole, part| whole.join(part));
+            return Ok(whole);
+        }
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+            return Ok(absolute.clone());
+        };
+        missing.push(name);
+        existing = parent;
     }
 }
 
@@ -143,3 +196,7 @@ fn write_seen(dir: &Path, seen: &Seen) -> Result<()> {
     let text = serde_json::to_string_pretty(seen).map_err(|error| anyhow!(error))?;
     fs::write(&file, text).with_context(|| format!("writing {}", file.display()))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/suite/tests.rs"]
+mod tests;

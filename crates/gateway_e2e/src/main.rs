@@ -26,10 +26,8 @@ use tokio::runtime::Builder;
 
 /// The cells that stand in the crate's own folder.
 const CELLS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/cells");
-/// The exit code of a run in which a cell failed.
-const A_CELL_FAILED: u8 = 1;
 /// The exit code of a run that could not be made: no measurement of the
-/// cells.
+/// cells. A run that was made ends with the code its outcomes give.
 const NO_RUN: u8 = 2;
 
 #[derive(Parser, Debug)]
@@ -141,6 +139,7 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
             env::temp_dir().join(format!("gateway-e2e-{seconds}-{}", process::id()))
         }
     };
+    suite::apart(&out, &args.cells.cells)?;
     let jobs = args.jobs.unwrap_or_else(|| {
         let cores = thread::available_parallelism().map_or(1, usize::from);
         (cores / 2).clamp(1, 8)
@@ -204,11 +203,7 @@ fn report(outcomes: &[Outcome]) -> ExitCode {
         counted(outcomes.len()),
         outcomes.len() - failed
     );
-    if failed == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(A_CELL_FAILED)
-    }
+    ExitCode::from(suite::exit_code(outcomes))
 }
 
 /// A count of cells, in words.

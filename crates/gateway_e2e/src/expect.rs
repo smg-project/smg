@@ -163,8 +163,9 @@ fn header_holds(rule: &HeaderRule, value: Option<&String>) -> bool {
     };
     let numbered = loose.min.is_some() || loose.max.is_some();
     match value {
-        // A rule that only bounds a number does not hold of no header.
-        None => loose.present == Some(false) || (loose.present.is_none() && !numbered),
+        // Of no header only the rule that asks for none holds: a rule that
+        // bounds a number asks for a header that carries one.
+        None => loose.present == Some(false),
         Some(_) if loose.present == Some(false) => false,
         Some(_) if !numbered => true,
         Some(value) => value.trim().parse::<f64>().is_ok_and(|number| {

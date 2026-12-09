@@ -47,6 +47,7 @@ The exit code is 0 when every cell passed, 1 when a cell failed, and 2 when the 
 Each cell gets a gateway and mock workers of its own, on free loopback ports.
 Its run folder holds each program's log, the spec the gateway ran, and `seen.json`: every answer the cell read.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
+The run folder stands apart from the cells folder: one that is the cells folder, lies inside it or holds it is refused.
 
 ## A failed cell
 
@@ -141,6 +142,8 @@ A send states `body` or `prompt_tokens`, not both.
 | `gateway_reads.waiting` | The requests the report counts as waiting in the worker's own queue. | Not asked |
 | `within_ms` | How long the script waits. | `10000` |
 
+A step names `running`, `waiting` or both.
+
 ### The entries of `expect`
 
 Each entry is a map of one key: `answers`, `received` or `metric`.
@@ -175,6 +178,7 @@ A worker counts generation requests alone, so a send `to` a worker on another ro
 ### Counts and placeholders
 
 A count is one number, or a map of `min` and `max`: `20`, `{ min: 18 }`, `{ min: 1, max: 3 }`.
+A map names one of the two at least, and so does a header's map of `present`, `min` and `max`: an expectation that holds of every answer is refused.
 
 A text may hold a placeholder:
 
