@@ -1679,7 +1679,8 @@
           "description": "The headers added to the answer, each a name and its text as\nwritten: none is counted from a budget. A name is a lowercase\nheader name, and none that the answer's host writes itself: the\nretry hint, the headers of the answer's body, and those of its\nconnection. A text is printable ASCII, with no space at its start\nor its end. At most 64 headers, whose names and texts together hold\nat most 8192 bytes. A name written twice is refused where the\ndocument is read, in whatever form it came.",
           "type": "object",
           "additionalProperties": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^([!-~]([ -~]*[!-~])?)?$"
           },
           "maxProperties": 64
         }

@@ -1914,6 +1914,8 @@ fn a_generation_under_a_handed_digest_takes_its_documents_pairing_mode() {
 /// `refusal` blocks of its document's own generation. A named profile
 /// rewrites no admission and no binding's admission, so one table serves
 /// them all, and no such generation keeps a copy of a block's headers.
+/// The limit is in `enforce`, so the table holds its header: a limit that
+/// only counts refuses nobody, and its block is left out.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_named_profiles_generation_shares_its_documents_refusal_blocks() {
@@ -1923,6 +1925,7 @@ fn a_named_profiles_generation_shares_its_documents_refusal_blocks() {
           "profiles": { "p": { "pick": "random" }, "q": { "pick": "random" } },
           "admissions": { "batch": { "rate_limits": [{
             "requests_per_minute": 600,
+            "mode": "enforce",
             "refusal": { "status": 529, "headers": { "x-busy": "limit" } }
           }] } },
           "bindings": [{ "profile": "p", "admission": "batch", "override": "allowed" }]
@@ -1933,6 +1936,11 @@ fn a_named_profiles_generation_shares_its_documents_refusal_blocks() {
         .naming_profiles()
         .answering_refusal_blocks();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("it validates");
+    let table = format!("{:?}", applied.refusals);
+    assert!(
+        table.contains("x-busy"),
+        "the table holds the limit's header"
+    );
     // The binding's own profile holds no generation; the other holds one.
     let named = applied.named.iter().filter_map(|named| named.spec.as_ref());
     let shared: Vec<bool> = named

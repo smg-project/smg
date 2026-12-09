@@ -217,11 +217,32 @@ impl AppliedSpec {
     }
 
     /// The generation of `document` under its `digest`: the engine it
-    /// validated into, with the depth of that engine's stages.
+    /// validated into, with the depth of that engine's stages. The
+    /// document's `refusal` blocks are prepared here.
     fn of(
         document: &PolicySpec,
         digest: Digest,
+        built: (Engine, HashDepths, Arc<[SignalColumn]>),
+    ) -> Self {
+        #[cfg(feature = "in-process")]
+        {
+            let refusals = Arc::new(Refusals::of(document));
+            Self::sharing(document, digest, built, refusals)
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            Self::sharing(document, digest, built)
+        }
+    }
+
+    /// [`Self::of`] over the `refusal` blocks that its caller hands it:
+    /// the generation of a profile that a request may name takes its
+    /// document's one table and prepares none ([`Self::naming`]).
+    fn sharing(
+        document: &PolicySpec,
+        digest: Digest,
         (engine, depth, signal_columns): (Engine, HashDepths, Arc<[SignalColumn]>),
+        #[cfg(feature = "in-process")] refusals: Arc<Refusals>,
     ) -> Self {
         let key_sources = KeySources::of_bindings(document);
         // A prefix's depth is a ring's alone: every other stage that reads
@@ -287,7 +308,7 @@ impl AppliedSpec {
             held_under: 0,
             key_sources,
             #[cfg(feature = "in-process")]
-            refusals: Arc::new(Refusals::of(document)),
+            refusals,
         }
     }
 
@@ -359,9 +380,8 @@ impl AppliedSpec {
                     let Ok(built) = rewritten.built(catalog, denied_headers) else {
                         continue;
                     };
-                    let mut variant = Self::of(&rewritten, digest, built);
-                    variant.refusals = Arc::clone(&self.refusals);
-                    Some(variant)
+                    let shared = Arc::clone(&self.refusals);
+                    Some(Self::sharing(&rewritten, digest, built, shared))
                 };
                 named.push(NamedProfile {
                     binding: place,

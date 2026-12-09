@@ -294,12 +294,14 @@
 //! the document was applied. Under `written` each place of the run's
 //! admission that refuses writes a block of a status and two headers: the
 //! rate limits, and the scheduler. A run that a limit refuses takes the
-//! switch (`--limit-mode refused`; not under `--limit no-tenant`, whose
-//! limit passes each request), and so does a run of `enforced-issue`,
+//! switch (`--limit-mode refused`), and so does a run of `enforced-issue`,
 //! whose held request reads the scheduler's block with its ticket, and a
-//! run of `enforced-full`. The count beside the same run without the
-//! switch is what the hand-over costs a refusal, and the line's
-//! allocations a decision say that it allocates nothing.
+//! run of `enforced-full`. A run whose limits refuse none of its requests
+//! does not: under `--limit no-tenant` the limit passes each request, and
+//! under `--limit-elsewhere` or an admission named elsewhere the limits
+//! stand where no request of the run is charged. The count beside the
+//! same run without the switch is what the hand-over costs a refusal, and
+//! the line's allocations a decision say that it allocates nothing.
 
 use std::{
     borrow::Cow,
@@ -466,12 +468,16 @@ pub(super) fn fits(run: &Run) {
     );
     // A turn that reads a block: a limit's refusal, a held request's
     // ticket, or a full queue's refusal. A tenant's limit over requests
-    // that state no tenant passes each of them: it refuses none.
-    let refused = refuses(run) && !matches!(run.limit, Some(Limit::NoTenant));
+    // that state no tenant passes each of them, and limits that stand at
+    // another model's copy of the binding charge none: they refuse none.
+    let refused = refuses(run)
+        && !matches!(run.limit, Some(Limit::NoTenant))
+        && !run.limit_elsewhere
+        && !run.elsewhere;
     let read = refused || matches!(run.ticketed, Ticketed::Issue | Ticketed::Full);
     assert!(
         run.block == Block::No || read,
-        "--refusal-block: a run that a limit refuses (--limit-mode refused, and no --limit no-tenant), or a run of enforced-issue or enforced-full"
+        "--refusal-block: a run that a limit refuses (--limit-mode refused; no --limit no-tenant, no --limit-elsewhere, no admission named elsewhere), or a run of enforced-issue or enforced-full"
     );
     assert!(
         run.ticketed != Ticketed::Full || (run.order.is_none() && !run.bands && run.reserve == 0),

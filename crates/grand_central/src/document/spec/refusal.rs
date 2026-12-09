@@ -44,11 +44,22 @@ pub struct RefusalSpec {
         deserialize_with = "super::keyed_once",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
-    #[schemars(extend("maxProperties" = RefusalSpec::MOST_HEADERS))]
+    #[schemars(extend(
+        "maxProperties" = RefusalSpec::MOST_HEADERS,
+        "additionalProperties" = {
+            "type": "string",
+            "pattern": RefusalSpec::HEADER_TEXT_PATTERN
+        }
+    ))]
     pub headers: BTreeMap<String, String>,
 }
 
 impl RefusalSpec {
+    /// A header's text, as the schema states it: printable ASCII with no
+    /// space at its start or its end. A text of no character and a space
+    /// inside a text stand, as the validator takes them.
+    const HEADER_TEXT_PATTERN: &'static str = "^([!-~]([ -~]*[!-~])?)?$";
+
     /// The least status a block states: the first of a client's errors.
     pub(crate) const LEAST_STATUS: u16 = 400;
 
