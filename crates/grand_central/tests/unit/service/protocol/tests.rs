@@ -129,6 +129,7 @@ fn a_frame_tells_turns_and_an_older_peer_reads_its_term_alone() {
         frame: Some(Frame::Turns(proto::Turns {
             tickets: vec![3, 1, u64::MAX],
         })),
+        ..Default::default()
     };
     let bytes = crossed(&told);
     assert_eq!(
@@ -142,6 +143,57 @@ fn a_frame_tells_turns_and_an_older_peer_reads_its_term_alone() {
     };
     let read = proto::ControllerFrame::decode(crossed(&empty).as_slice()).expect("read");
     assert!(matches!(read.frame, Some(Frame::Turns(turns)) if turns.tickets.is_empty()));
+}
+
+/// A controller's frame states its count of gateways on its envelope,
+/// under number 8, with no member and beside one. A frame that states no
+/// count at all is the frame a build before the word wrote, byte for byte.
+/// A stated 0 crosses as a count does and reads back as stated: so a
+/// reader tells a controller that holds no count yet from one that states
+/// none ever. A reader of a build before the word reads the two numbers of
+/// a frame that states a count and no member, and nothing more of it. Such
+/// a frame is six bytes while each of its three numbers is under 128.
+/// Beside a member the count is one key and its number behind the bytes
+/// that build wrote, so that reader reads the member as before.
+#[test]
+fn a_frame_states_a_count_of_gateways_and_an_older_peer_reads_past_it() {
+    let plain = proto::ControllerFrame {
+        seq: 9,
+        term: 4,
+        ..Default::default()
+    };
+    let before = OlderFrame { seq: 9, term: 4 };
+    assert_eq!(crossed(&plain), before.encode_to_vec());
+    assert_eq!(plain.gateways, None, "the frame of a build before the word");
+
+    for stated in [3_u8, 0] {
+        let counted = proto::ControllerFrame {
+            gateways: Some(u32::from(stated)),
+            ..plain.clone()
+        };
+        let bytes = crossed(&counted);
+        // Six bytes: a key and a number each for the frame's three words.
+        assert_eq!(bytes, [1 << 3, 9, 2 << 3, 4, 8 << 3, stated]);
+        assert_eq!(OlderFrame::decode(bytes.as_slice()), Ok(before.clone()));
+        let read = proto::ControllerFrame::decode(bytes.as_slice()).expect("read");
+        assert_eq!((read.gateways, read.frame), (Some(u32::from(stated)), None));
+    }
+
+    let welcome = proto::ControllerFrame {
+        frame: Some(Frame::Welcome(proto::Welcome {
+            grace_period_ms: 10_000,
+            ..Default::default()
+        })),
+        ..plain
+    };
+    let among = proto::ControllerFrame {
+        gateways: Some(3),
+        ..welcome.clone()
+    };
+    let mut older = crossed(&welcome);
+    // The key of field 8 as a varint, and the count.
+    older.extend([8 << 3, 3]);
+    assert_eq!(crossed(&among), older);
 }
 
 /// A row states its wire number and the HTTP version its worker answered.

@@ -194,6 +194,10 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - The session expects `Hello` as its first frame, with a matching principal and protocol 2 or 3 in range.
   A gateway that speaks protocol 1 alone is refused: upgrade it before its controller.
 
+- For the count of gateways that a controller's frames state, either order of an upgrade is safe.
+  A gateway older than the field reads past it.
+  A controller older than the field writes none on its `Welcome`, and its gateway is one host alone from there, whatever it held.
+
 - A gateway can keep one current session.
 
 - A `Hello` veto count must match the list.

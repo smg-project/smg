@@ -190,7 +190,7 @@ This is the family an embedded gateway publishes, with its labels and their valu
 The page ends with the families of a spec's admissions, the refusals by reason and name and, last under any spec, `smg_policy_hosts`.
 The engine writes them as text at each scrape, so the table above lists none, and no recorder of the controller holds one.
 [Admissions](#admissions) and [Refusals by reason and name](#refusals-by-reason-and-name) have them, and [The spec's generation](#the-specs-generation) has the gauge.
-The controller states no count of hosts, so that gauge reads 0 on its page.
+On the controller's page that gauge reads the count of gateways that its frames stated last.
 
 ## Plugin stats
 
@@ -412,7 +412,9 @@ The engine writes them as text at each scrape, with the admissions' families (`I
 
 - `smg_policy_hosts` is the count of hosts that the host last stated to its engine, and 0 while it has stated none.
   An admission's `share: auto` divides by it.
-  An SMG gateway states none in this build, so the gauge reads 0 there.
+
+- An SMG gateway states no count of its own in this build: its gauge reads the count that its controller told last, and 0 with no controller.
+  A controller's own gauge reads the count that its frames stated last.
 
 - `smg_policy_spec_apply_total{result}` counts the specs the engine was handed.
   `applied` counts each spec it put in force, the spec of its start among them.

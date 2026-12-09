@@ -36,6 +36,16 @@ clock, a lease's issue instant), and each file's comments name them.
   reads a session key as a header's when the field is absent.
   They may state `ring_positions`, and the controller's own ring places the
   request when the list is absent or empty.
+  A `ControllerFrame` may state `gateways`, the leading controller's count of
+  its gateways, and its reader keeps the count stated before when the field is
+  0. Such a frame may state no member: it tells its envelope alone, a count
+  that moved, to a session whose `Hello` says that its gateway reads its
+  counts (`reads_counts`).
+  The field has presence: a controller that states its count writes it on
+  every frame, a 0 too, and one of an earlier build writes it on none. Under a
+  `Welcome` without the field its reader counts itself alone, whatever count
+  it held. So does a reader that holds no count after one grace period with
+  no session, until a frame states a count.
   An empty filter mask is a present, empty `survivors` message and
   sheds the request; it is never a decline. `Hello` carries the protocol
   range and `Welcome` the chosen version; the controller speaks N and N-1 and
