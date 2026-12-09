@@ -26,8 +26,8 @@
 //! also where its frames stand ready: an event stream ends with the error
 //! event of its API on a frame of its own, and a stream of another type is
 //! cut. Two more are of that event, on a Messages and a Responses stream,
-//! and two of an event on its way at the put-out: its rest goes first, up
-//! to one frame's bound.
+//! and two of an event on its way at the put-out: its rest goes first,
+//! whatever its size.
 //!
 //! Two cases are of the one placing call that a watch lists, the request's
 //! first that places, and two of work that a second run must not repeat
@@ -65,10 +65,7 @@ use super::*;
 use crate::{
     middleware::{edge_body::at_the_edge, TenantRequestMeta},
     rate_limit::{test_support::RecordingBackend, RateLimitManager, UsageSettlement},
-    routers::common::{
-        rate_limit_cell::{RateLimitCell, RateLimitOutcome},
-        sse_rechunk::MAX_FRAME_BYTES,
-    },
+    routers::common::rate_limit_cell::{RateLimitCell, RateLimitOutcome},
     tenant::TenantKey,
 };
 
@@ -885,29 +882,33 @@ async fn under_always_an_event_stream_put_out_inside_an_event_ends_behind_that_e
     drop(placed_at_its_turn(turning, &registry, &policies).await);
 }
 
-/// The rest of an event that does not end within one frame's bound is cut.
-/// The worker's next frame is that bound long and holds no end of an
-/// event. The body sends it, then its error event behind a blank line, as
-/// a body that is cut inside an event ends.
+/// The rest of an event goes whole, whatever its size: an event of two
+/// mebibytes is not cut inside itself. The worker's next frame is that
+/// long and holds no end of an event, and the frame behind it holds the
+/// event's end. The body sends both, then its error event with nothing in
+/// front of it.
 #[tokio::test(start_paused = true)]
-async fn under_always_an_event_that_does_not_end_is_cut_at_one_frames_bound() {
+async fn under_always_the_rest_of_an_event_goes_whole_whatever_its_size() {
     let (registry, policies) = with_the_right_always();
     let (worker, mut body, turning) =
         an_event_stream_put_out_inside_an_event(&registry, &policies, b"data: ").await;
-    let endless = Bytes::from(vec![b'a'; MAX_FRAME_BYTES]);
-    worker
-        .send(Ok(endless.clone()))
-        .await
-        .expect("the body reads on");
-    let rest = body.frame().await.expect("a frame").expect("no error");
-    assert_eq!(rest.into_data().ok(), Some(endless));
+    let long = Bytes::from(vec![b'a'; 2 << 20]);
+    let end = Bytes::from_static(b"\n\n");
+    for part in [long, end] {
+        worker
+            .send(Ok(part.clone()))
+            .await
+            .expect("the body reads on");
+        let rest = body.frame().await.expect("a frame").expect("no error");
+        assert_eq!(rest.into_data().ok(), Some(part));
+    }
     let event = body
         .frame()
         .await
         .expect("a frame")
         .expect("the error event");
     let event = event.into_data().expect("a data frame");
-    assert!(event.starts_with(b"\n\ndata: {"), "behind a blank line");
+    assert!(event.starts_with(b"data: {"), "an event of its own");
     assert!(worker.is_closed(), "the worker is stopped");
     drop(placed_at_its_turn(turning, &registry, &policies).await);
 }

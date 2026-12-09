@@ -617,8 +617,8 @@ Until then its client reads nothing, and no keep-alive comment either.
 A client or a proxy that times out on a silent connection now counts the wait for the first chunk.
 That holds on a gateway with no controller, for a request whose queue says `before_first_byte` or `always` under a queue with `can_preempt`.
 
-Under `always` an event stream that is put out inside an event sends the rest of that event first, up to 1 MiB.
-It waits for that rest with no bound in time: until its worker sends on, ends or fails.
+Under `always` an event stream that is put out inside an event sends the rest of that event first, whatever its size.
+It waits for that rest with no bound in time: until its worker ends the event, ends its stream or fails.
 
 Some requests differ where the gateway reaches its workers over gRPC.
 For example, a `/v1/responses` request sent with `background: true` and without `stream: true` is answered `queued` before it can be held, unless `--max-background-responses` is 0.

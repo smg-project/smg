@@ -92,7 +92,6 @@ use crate::{
             snapshot::{
                 EncodeColumns, ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt,
             },
-            sse_rechunk::MAX_FRAME_BYTES,
         },
         error,
         http::stream_failure::{
@@ -2547,7 +2546,6 @@ async fn headed(
         rest,
         wait,
         events,
-        overrun: 0,
         _reservation,
     };
     Ok(Response::from_parts(head, Body::new(body)))
@@ -2568,9 +2566,6 @@ struct Evictable {
     wait: Option<Preemptible>,
     /// The last bytes sent of an event stream. `None` for any other stream.
     events: Option<SentTail>,
-    /// The bytes sent since a queue put the request out: the rest of the
-    /// event that was on its way.
-    overrun: usize,
     /// The tenant's reservation that the watch held ahead of the first
     /// frame ([`keep`]): it ends with the body.
     _reservation: Option<ReservationAttachment>,
@@ -2611,9 +2606,9 @@ impl HttpBody for Evictable {
 impl Evictable {
     /// A poll of the stream behind its put-out. It ends here with [`PutOut`],
     /// whatever frames stand ready. An event stream that stands inside an
-    /// event sends the rest of that event first, and no byte behind its end:
-    /// an event cut short reads as a broken one ahead of the error event.
-    /// A rest of over one frame's bound ([`MAX_FRAME_BYTES`]) is cut.
+    /// event sends the rest of that event first, whatever its size, and no
+    /// byte behind its end: an event cut short reads as a broken one ahead
+    /// of the error event.
     #[cold]
     fn put_out(
         &mut self,
@@ -2622,8 +2617,7 @@ impl Evictable {
         use std::task::Poll;
 
         let inside = |tail: &SentTail| !on_frame_boundary(tail.as_slice());
-        let bounded = self.overrun < MAX_FRAME_BYTES;
-        let Some(tail) = self.events.filter(|tail| bounded && inside(tail)) else {
+        let Some(tail) = self.events.filter(inside) else {
             (self.wait, self.rest) = (None, Body::empty());
             return Poll::Ready(Some(Err(PutOut(self.events.take()).into())));
         };
@@ -2636,7 +2630,6 @@ impl Evictable {
         let sent = frame.as_ref().and_then(|frame| frame.as_ref().ok());
         if let (Some(tail), Some(data)) = (&mut self.events, sent.and_then(Frame::data_ref)) {
             note_sent(tail, data);
-            self.overrun += data.len();
         }
         Poll::Ready(frame.map(|frame| frame.map_err(axum::Error::into_inner)))
     }
