@@ -465,7 +465,7 @@ impl Sums {
 }
 
 /// `percent` of `value`, for a load limit's three percents: the rest
-/// under a headroom, a queue's own share and the reopen mark; `percent`
+/// under a headroom, a queue's own level and the reopen mark; `percent`
 /// is 1 to 100. A result that is whole in true arithmetic is exactly
 /// that whole number, at every size. A result with a fraction is right
 /// to one step of a double. At 100 the value stands as written.
