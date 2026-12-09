@@ -332,17 +332,29 @@ impl Budget {
     }
 
     /// The budget of the same stated amounts in a host that is one of
-    /// `hosts` that decide alone, each bucket at its whole amount: each
-    /// amount over the count itself. So an amount that the count divides
-    /// whole is that whole number. Times a rounded part of one it may
-    /// fall just under it, as 98 times 1 over 49 does, and a full counter
-    /// would then refuse its last request. An amount that the limit does
-    /// not state stays infinite.
-    fn among(&self, hosts: u32) -> Self {
-        let hosts = f64::from(hosts);
+    /// `hosts` that decide alone, each bucket at `seconds` of its
+    /// amount's rate: each amount over the count itself. So an amount
+    /// that the count divides whole is that whole number. Times a rounded
+    /// part of one it may fall just under it, as 98 times 1 over 49 does,
+    /// and a full counter would then refuse its last request.
+    ///
+    /// A bucket of under sixty seconds is the stated amount times the
+    /// seconds, over sixty times the count: two whole products and one
+    /// division, so a bucket of a whole count is that count too. 24 a
+    /// minute under 55 seconds among 11 hosts are two a bucket, where the
+    /// amount over the count, times the seconds, reads just under two. At
+    /// sixty a bucket is its whole amount, to the bit. An amount that the
+    /// limit does not state stays infinite.
+    fn among(&self, hosts: u32, seconds: u32) -> Self {
+        let (hosts, seconds) = (f64::from(hosts), f64::from(seconds));
         Self(self.0.each_ref().map(|amount| {
             let whole = amount.stated / hosts;
-            Amount::at(amount.stated, [whole, whole, whole / MINUTE_MICROS])
+            let bucket = if seconds >= MINUTE_SECS {
+                whole
+            } else {
+                amount.stated * seconds / (MINUTE_SECS * hosts)
+            };
+            Amount::at(amount.stated, [whole, bucket, whole / MINUTE_MICROS])
         }))
     }
 
@@ -1144,7 +1156,8 @@ pub(crate) struct Limit {
     /// behind a count that moved ([`Self::turn`]). `false` under a share
     /// that the document writes as a number, and in a host that reads none.
     follows: bool,
-    /// Made at the limit's first request, where the limit took over none.
+    /// Made at the limit's first request or its first turn, where the
+    /// limit took over none.
     state: OnceLock<Arc<State>>,
     /// The causes for which the limit passed a request uncounted under
     /// this document ([`NO_TENANT`], [`PAST_BOUND`]).
@@ -1272,7 +1285,7 @@ impl Limit {
             return;
         }
         self.settle(now);
-        let next = self.budget.among(hosts).bursting(self.burst_s);
+        let next = self.budget.among(hosts, self.burst_s);
         self.locked(|| self.budget.put(&next));
     }
 

@@ -115,8 +115,9 @@ fn until_a_first_count_a_limit_keeps_each_request_out_for_one_second() {
 
 /// A turn states each amount over the count itself, to the bit: each
 /// amount, each bucket under the limit's seconds of burst, and a kind's
-/// budget too. At one host that is the budget of a limit built at the
-/// whole share.
+/// budget too. A bucket is the stated amount times the seconds, over
+/// sixty times the count. At one host that is the budget of a limit
+/// built at the whole share.
 #[test]
 fn a_turn_states_each_amount_over_the_count_itself() {
     let built = || {
@@ -133,7 +134,10 @@ fn a_turn_states_each_amount_over_the_count_itself() {
             let whole = amount.stated / f64::from(hosts);
             let numbers = [
                 (amount.whole.get(), whole),
-                (amount.bucket.get(), whole * 7.0 / MINUTE_SECS),
+                (
+                    amount.bucket.get(),
+                    amount.stated * 7.0 / (MINUTE_SECS * f64::from(hosts)),
+                ),
                 (amount.a_micro.get(), whole / MINUTE_MICROS),
             ];
             for (read, stated) in numbers {
@@ -159,6 +163,26 @@ fn an_amount_that_the_count_divides_whole_is_that_whole_number() {
     assert_eq!(hint(&limit, 10, MINUTE), None);
     assert_eq!(hint(&limit, 10, MINUTE), None, "the second of two");
     assert!(hint(&limit, 10, MINUTE).is_some(), "and no third");
+}
+
+/// A bucket of a whole count is that count under a short burst too. 24
+/// requests a minute under 55 seconds of burst are 22 a bucket, and two a
+/// host among 11: a full counter takes two requests in one instant, and
+/// no third. The amount over the count, times the seconds, read just
+/// under two, and the second request found no room. So did 120 a minute
+/// under 11 seconds among 11 hosts.
+#[test]
+fn a_bucket_that_the_count_divides_whole_is_that_whole_number() {
+    for (requests, seconds, hosts) in [(24_u32, 55_u32, 11_u32), (120, 11, 11)] {
+        let limit = Limit::new(RateLimitBy::Admission, Some(requests), None, 1.0);
+        let limit = limit.bursting(seconds).enforcing(true).following();
+        limit.turn(hosts, 0);
+        let bucket = limit.budget.0[0].bucket.get();
+        assert_eq!(bucket.to_bits(), 2.0_f64.to_bits(), "{requests} a minute");
+        assert_eq!(hint(&limit, 10, MINUTE), None);
+        assert_eq!(hint(&limit, 10, MINUTE), None, "the second of two");
+        assert!(hint(&limit, 10, MINUTE).is_some(), "and no third");
+    }
 }
 
 /// A limit under a share that its document writes as a number never
@@ -307,9 +331,13 @@ fn a_read_beside_a_turn_reads_one_budget() {
         scope.spawn(|| {
             let of = |share: f64| bits(&numbered(60_000, 6, share).budget)[1];
             let (whole, half) = (of(whole), of(half));
-            while !stop.load(Relaxed) {
+            // One read at the least: the writer may end ahead of the first.
+            loop {
                 let read = limit.locked(|| bits(&limit.budget)[1]);
                 assert!(read == whole || read == half, "{read:?}");
+                if stop.load(Relaxed) {
+                    break;
+                }
             }
         });
     });
