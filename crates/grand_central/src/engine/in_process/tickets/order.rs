@@ -217,8 +217,11 @@ impl Order {
     }
 
     /// The rings drop every ticket that waits no more: one that the
-    /// arrivals hold no more.
-    fn keep_lined(&mut self) {
+    /// arrivals hold no more. A pushed document asks it ahead of its
+    /// moves too ([`super::Tickets::applied`]): a ticket whose turn came
+    /// by its arrival stands in its tenant's line still, and that line's
+    /// place is no place of a tenant that waits there.
+    pub(super) fn keep_lined(&mut self) {
         let arrivals = &self.arrivals;
         if let Some(rings) = self.tenants.as_deref_mut() {
             rings.keep(|band, id| arrivals.contains(&(Reverse(band), id)));

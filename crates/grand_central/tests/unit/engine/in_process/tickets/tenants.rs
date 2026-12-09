@@ -979,13 +979,12 @@ fn a_pushed_document_that_moves_a_ticket_of_no_line_lines_no_ticket_ahead_of_a_l
 }
 
 /// Where two `tenant-fair` queues meet in a third, a tenant that stands in
-/// both and took no turn in either keeps the earlier of its two places,
-/// whichever of its tickets the push moves first ([`Rings::moved`]). Two
-/// tenants wait in both queues, and the first one is next in each. Behind
-/// the push the first tenant takes the next turn, and the two take turns
-/// on.
+/// both keeps the later of its two places, whichever of its tickets the
+/// push moves first ([`Rings::moved`]). Two tenants wait in both queues,
+/// and the first one is next in each. Behind the push the first tenant
+/// takes the next turn, and the two take turns on.
 #[test]
-fn a_pushed_document_that_joins_two_queues_gives_a_tenant_the_earlier_of_its_places() {
+fn a_pushed_document_that_joins_two_queues_gives_a_tenant_the_later_of_its_places() {
     let entries = [
         ((UPPER, UPPER), QueueOrder::TenantFair),
         ((BAND, BAND), QueueOrder::TenantFair),
@@ -1008,7 +1007,7 @@ fn a_pushed_document_that_joins_two_queues_gives_a_tenant_the_earlier_of_its_pla
 
 /// A tenant that stands alone in its queue's ring takes its turns there
 /// with no move, and the rings keep the count at its last one
-/// ([`Rings::stays`]). A pushed document that joins that queue with
+/// ([`Rings::back`]). A pushed document that joins that queue with
 /// others reads it. Here one tenant waits with two tickets in the middle
 /// queue and takes a turn there, while another tenant waits in the lower
 /// queue. The first one then files a ticket in the upper queue. Behind a
@@ -1033,14 +1032,14 @@ fn a_pushed_document_that_joins_queues_gives_a_lone_tenant_no_second_turn() {
 }
 
 /// A tenant that stands in two of the queues that a push joins, and took
-/// a turn in one, stands where that turn sent it: the place it joined
-/// the other queue at gives it no turn ahead of a tenant that waited
-/// meanwhile ([`Rings::moved`]). Here the first tenant waits in the
-/// middle queue, and with two tickets in the upper one, where it takes a
-/// turn. The second tenant waits in the lower queue since ahead of that
-/// turn, and goes first behind the push.
+/// a turn in one, stands where that turn sent it, its later place: the
+/// place it joined the other queue at gives it no turn ahead of a tenant
+/// that waited meanwhile ([`Rings::moved`]). Here the first tenant waits
+/// in the middle queue, and with two tickets in the upper one, where it
+/// takes a turn. The second tenant waits in the lower queue since ahead
+/// of that turn, and goes first behind the push.
 #[test]
-fn a_pushed_document_that_joins_queues_keeps_a_tenant_where_its_last_turn_sent_it() {
+fn a_pushed_document_that_joins_queues_keeps_a_tenant_behind_its_last_turn() {
     let ((spec, joined), now) = (three_queues(), Instant::now());
     let tickets = Tickets::default();
     let asked = [
@@ -1055,6 +1054,76 @@ fn a_pushed_document_that_joins_queues_keeps_a_tenant_where_its_last_turn_sent_i
     tickets.pushing().applied(&joined, now);
     let turns = turns_on(&tickets, &joined, vec![middle, b1, next], now);
     assert_eq!(turns, [b1, middle, next]);
+}
+
+/// A document of two `tenant-fair` queues, one for [`UPPER`] and one for
+/// [`BAND`].
+fn two_queues() -> Spec {
+    let fair = |band: i32| ((band, band), QueueOrder::TenantFair);
+    ordered(&[fair(UPPER), fair(BAND)])
+}
+
+/// No tenant gains a turn by the place it holds in the other queue, where
+/// the two meet. Here the first tenant is next in both queues. It waits
+/// in the lower one ahead of the second tenant. In the upper one it takes
+/// a turn, and then the second tenant does, with its only ticket there,
+/// and files there again. Behind the push the first tenant takes the next
+/// turn, and the two take turns on: the second tenant's place of the
+/// lower queue does not put it ahead.
+#[test]
+fn a_pushed_document_that_joins_two_queues_gives_no_turn_by_a_tenants_other_place() {
+    let (tickets, spec, now) = (Tickets::default(), two_queues(), Instant::now());
+    let asked = [
+        of_tenant(1, A),
+        of_tenant(2, B),
+        of_band(UPPER, of_tenant(3, A)),
+        of_band(UPPER, of_tenant(4, A)),
+        of_band(UPPER, of_tenant(5, B)),
+    ];
+    let [a_low, b_low, a_up, a_next, b_up] = filed(&tickets, &spec, now, asked);
+    let mut waiting = vec![a_low, b_low, a_up, a_next, b_up];
+    for served in [a_up, b_up] {
+        let went = next_turn(&tickets, &spec, &waiting, now);
+        assert_eq!(went, Some(served), "a turn of the upper ring");
+        waiting.retain(|waits| *waits != served);
+    }
+    let b_next = file_one(&tickets, &spec, now, of_band(UPPER, of_tenant(6, B)));
+    waiting.push(b_next);
+    let joined = ordered(&[((BAND, UPPER), QueueOrder::TenantFair)]).later();
+    tickets.pushing().applied(&joined, now);
+    let turns = turns_on(&tickets, &joined, waiting, now);
+    assert_eq!(turns, [a_low, b_low, a_next, b_next]);
+}
+
+/// A ticket whose turn came by its arrival stands in its tenant's line
+/// until a pass drops it, and a pushed document has the rings drop it
+/// ahead of its moves: a line of such tickets alone holds no place. Here
+/// the first tenant waits in the lower queue ahead of the second. In the
+/// upper queue it takes a turn of the ring, and its last ticket there
+/// takes a turn by its arrival. The push joins the two queues under the
+/// upper queue's priority, or under another one: behind either, the
+/// first tenant goes first, by its place of the lower queue.
+#[test]
+fn a_pushed_document_reads_no_place_of_a_line_whose_tickets_wait_no_more() {
+    for under in [UPPER, UPPER + 10] {
+        let (tickets, spec, now) = (Tickets::default(), two_queues(), Instant::now());
+        let asked = [
+            of_tenant(1, A),
+            of_tenant(2, B),
+            of_band(UPPER, of_tenant(3, A)),
+            of_band(UPPER, of_tenant(4, A)),
+        ];
+        let [a_low, b_low, first, last] = filed(&tickets, &spec, now, asked);
+        let went = next_turn(&tickets, &spec, &[a_low, b_low, first, last], now);
+        assert_eq!(went, Some(first), "a turn of the upper ring");
+        spec.pool().unlisted.set(true);
+        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        assert_eq!(stands(&tickets, last), Some(Wait::Now), "by its arrival");
+        let joined = ordered(&[((BAND, under), QueueOrder::TenantFair)]).later();
+        tickets.pushing().applied(&joined, now);
+        let turns = turns_on(&tickets, &joined, vec![a_low, b_low], now);
+        assert_eq!(turns, [a_low, b_low], "joined under {under}");
+    }
 }
 
 /// Under a controller the ring is the fleet's: one tenant's requests

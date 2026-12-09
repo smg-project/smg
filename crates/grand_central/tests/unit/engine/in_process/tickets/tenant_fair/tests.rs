@@ -60,7 +60,7 @@ fn rings_of(filed: &[(u64, u64)]) -> Rings {
 fn turn(rings: &mut Rings, band: i32, id: u64, tenant: u64) -> bool {
     let place = rings.places.get(&(band, tenant)).copied();
     rings.leave(band, id);
-    place.is_some_and(|place| rings.back(band, place))
+    place.is_some_and(|place| rings.back(band, place, false))
 }
 
 /// A pass reads each tenant with its earliest ticket, in the order the
@@ -255,16 +255,15 @@ fn rings_that_dropped_every_ticket_take_a_tenant_again() {
     assert_eq!(ring(&rings, BAND), [(B, 5)]);
 }
 
-/// A tenant that stands in two rings and took no turn of either keeps the
-/// lower of its two places where a later document moves its tickets into
-/// one ring, whichever of them moves first. Two tenants stand in two
-/// rings, the first tenant ahead in each. The tickets move in the order
-/// that would put the second tenant ahead by its first ticket to move:
-/// the first tenant's ticket of the later place, then the second tenant's
-/// of the earlier one. The ring they meet in reads the first tenant
-/// first, each with both its tickets.
+/// A tenant that stands in two rings keeps the later of its two places
+/// where a later document moves its tickets into one ring, whichever of
+/// them moves first. Two tenants stand in two rings, the first tenant
+/// ahead in each. The tickets move in the order that would put the second
+/// tenant ahead by its first ticket to move: the first tenant's ticket of
+/// the later place, then the second tenant's of the earlier one. The ring
+/// they meet in reads the first tenant first, each with both its tickets.
 #[test]
-fn rings_that_meet_give_each_tenant_the_lower_of_its_places() {
+fn rings_that_meet_give_each_tenant_the_later_of_its_places() {
     let mut rings = Rings::default();
     for (band, id, tenant) in [(BAND, 1, A), (BAND, 2, B), (LOWER, 3, A), (LOWER, 4, B)] {
         rings.file(band, id, tenant);
@@ -278,16 +277,16 @@ fn rings_that_meet_give_each_tenant_the_lower_of_its_places() {
     assert!(ring(&rings, BAND).is_empty() && ring(&rings, LOWER).is_empty());
 }
 
-/// A place that a turn sent its tenant to goes over one that the tenant
-/// joined at, and of two such places the later one, whichever ticket
-/// moves first. The first tenant joins the lower ring and then the upper
-/// one, where the second tenant joins behind it and it takes a turn. The
+/// The later place is the one a turn sent its tenant to, where it took a
+/// turn of either ring since it joined the other, whichever ticket moves
+/// first. The first tenant joins the lower ring and then the upper one,
+/// where the second tenant joins behind it and it takes a turn. The
 /// third tenant joins the lower ring behind that turn. Where the two
 /// rings meet, the first tenant stands behind the second, which took no
 /// turn, and ahead of the third. With a turn in the lower ring too, it
 /// stands behind them both.
 #[test]
-fn rings_that_meet_keep_a_tenant_where_its_last_turn_sent_it() {
+fn rings_that_meet_keep_a_tenant_behind_its_last_turn_of_either() {
     let met = |again: bool, moves: [(i32, u64); 5]| {
         let mut rings = Rings::default();
         let first = [(LOWER, 1, A), (LOWER, 2, A), (BAND, 3, A), (BAND, 4, A)];
@@ -321,7 +320,8 @@ fn rings_that_meet_keep_a_tenant_where_its_last_turn_sent_it() {
 /// there behind the second tenant's join of the lower ring: where the
 /// two rings meet, the second tenant stands first. Such a turn of
 /// another ring's last line settles the first one's: the first tenant,
-/// whose turn came first, then stands first.
+/// whose turn came first, then stands first. A line that its turn's
+/// ticket left empty keeps no turn.
 #[test]
 fn a_last_line_that_took_a_turn_stands_by_that_turn_where_rings_meet() {
     // The ring's last line takes a turn as a pass tells it: the ticket
@@ -329,9 +329,14 @@ fn a_last_line_that_took_a_turn_stands_by_that_turn_where_rings_meet() {
     let stay = |rings: &mut Rings, band: i32, id: u64, tenant: u64| {
         let place = rings.places[&(band, tenant)];
         rings.leave(band, id);
-        rings.stays(band, place);
+        assert!(rings.back(band, place, true), "the pass reads on at it");
         assert_eq!(rings.places[&(band, tenant)], place, "it keeps its place");
     };
+    let mut alone = rings_of(&[(1, A)]);
+    let place = alone.places[&(BAND, A)];
+    alone.leave(BAND, 1);
+    assert!(alone.back(BAND, place, true), "the pass reads on, and ends");
+    assert_eq!(alone.stayed, None, "no line stands there");
     let filed = [(BAND, 1, A), (BAND, 2, A), (LOWER, 3, B), (LOWER, 4, B)];
     let met = |both: bool| {
         let mut rings = Rings::default();
