@@ -136,12 +136,12 @@ fn a_cache_aware_setting_lands_in_the_stage_that_reads_it() {
         });
         // The hash index reads no match threshold: its stage counts a
         // holder at every share, and the slice alone keeps the setting.
+        // It reads no overlap decay either: the stage is written none.
         // The selection temperature is the stage's own: it draws among
         // the workers that hold the prefix, and the preset's picker stays.
         profile["score"][1] = json!({ "prefix-affinity": {
             "weight": 4.0,
             "threshold": 0.0,
-            "decay": 0.5,
             "temperature": 0.05,
             "accounting_ttl_ms": 200,
             "spill": {
@@ -151,6 +151,61 @@ fn a_cache_aware_setting_lands_in_the_stage_that_reads_it() {
         profile["score"][2] = json!({ "kv-pressure": { "spread": 0.3, "ceiling": 0.9 } });
     });
     assert_eq!(tuned.policy_document(), Ok(expected));
+}
+
+/// The classic hash index reads no overlap decay: among the holders of a
+/// request's deepest boundary it picks by the least expected wait. So
+/// beside a hash index the settings write no decay, whatever the setting
+/// says, and the document is the one of a gateway that sets none. Under
+/// the tree index the decay lands in the stage as it did.
+#[test]
+fn the_settings_write_an_overlap_decay_under_the_tree_index_alone() {
+    let decayed = |index: IndexKind, decay: f32| {
+        let mut policy = at_flag_defaults("cache_aware");
+        if let PolicySettings::CacheAware {
+            overlap_decay,
+            cache_index,
+            cache_boundaries,
+            ..
+        } = &mut policy
+        {
+            *overlap_decay = decay;
+            if index == IndexKind::Hash {
+                *cache_boundaries = vec![512, 2048];
+            }
+            *cache_index = index;
+        }
+        config(policy)
+            .policy_document()
+            .expect("the settings' document")
+    };
+    let written = |document: &PolicySpec| {
+        let form = serde_json::to_value(document).expect("a document serializes");
+        form["profiles"]["cache_aware"]["score"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|scorer| scorer.get("prefix-affinity"))
+            .and_then(|stage| stage.get("decay"))
+            .cloned()
+    };
+    let undecayed = decayed(IndexKind::Hash, 0.0);
+    assert_eq!(written(&undecayed), None);
+    for decay in [0.01, 0.5, 1.0] {
+        let hashed = decayed(IndexKind::Hash, decay);
+        assert_eq!(
+            hashed, undecayed,
+            "beside a hash index a decay of {decay} writes the document of none"
+        );
+        assert_eq!(validated(&hashed).err(), None, "{decay}");
+        let treed = decayed(IndexKind::Tree, decay);
+        assert_eq!(
+            written(&treed),
+            Some(json!(decay)),
+            "under the tree index a decay of {decay} lands in the stage"
+        );
+    }
+    assert_eq!(written(&decayed(IndexKind::Tree, 0.0)), None);
 }
 
 #[test]

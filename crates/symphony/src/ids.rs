@@ -6,8 +6,12 @@
 //! nonce `index` steps on, written as `call_` and 24 lowercase hex characters, the shape the
 //! gateway's other parsers mint, so a client tells no difference between them.
 
+/// What every id starts with.
+const PREFIX: &str = "call_";
 /// The hex characters after `call_`.
 const HEX: usize = 24;
+/// The hex digits, by value.
+const DIGITS: &[u8; 16] = b"0123456789abcdef";
 /// The ids count within those characters.
 const MASK: u128 = (1u128 << (4 * HEX)) - 1;
 
@@ -44,13 +48,18 @@ impl CallIds {
             .map(|base| Self { base })
     }
 
-    /// The id of the output's call `index`.
+    /// The id of the output's call `index`, written digit by digit into a string of its own
+    /// length: the formatter would pad the number into a string it grows on the way.
     pub fn id(&self, index: u32) -> String {
-        format!(
-            "call_{:0width$x}",
-            self.base.wrapping_add(u128::from(index)) & MASK,
-            width = HEX
-        )
+        let number = self.base.wrapping_add(u128::from(index)) & MASK;
+        let mut id = String::with_capacity(PREFIX.len() + HEX);
+        id.push_str(PREFIX);
+        id.extend(
+            (0..HEX)
+                .rev()
+                .map(|digit| char::from(DIGITS[((number >> (4 * digit)) & 0xf) as usize])),
+        );
+        id
     }
 }
 
@@ -107,5 +116,15 @@ mod tests {
         let ids = CallIds::from_nonce("ffffffffffffffffffffffff").expect("24 hex");
         assert_eq!(ids.id(0), "call_ffffffffffffffffffffffff");
         assert_eq!(ids.id(1), "call_000000000000000000000000");
+    }
+
+    #[test]
+    fn an_id_takes_its_own_length_of_room() {
+        let ids = CallIds::from_nonce("000000000000000000000000").expect("24 hex");
+        for index in [0, 9, u32::MAX] {
+            let id = ids.id(index);
+            assert!(is_minted(&id), "{id}");
+            assert_eq!(id.capacity(), id.len(), "{id}");
+        }
     }
 }

@@ -12,6 +12,7 @@ use super::{
 };
 use crate::engine::DecodeRefused;
 
+mod by_request;
 mod decode_alone;
 
 /// The stock pair of the presets `prefill` and `decode`. A side that is
@@ -25,6 +26,49 @@ fn stock(prefill: &str, decode: &str) -> &'static InProcess {
 /// The stock pair of two hash rings: both sides read the target source.
 fn rings() -> &'static InProcess {
     stock("consistent_hashing", "consistent_hashing")
+}
+
+/// The stock pair of the presets `prefill` and `decode` whose binding
+/// holds its workers to those that carry `tier=gold`, under a host whose
+/// catalog says that it holds a binding's labels.
+pub(super) fn gold(prefill: &str, decode: &str) -> &'static InProcess {
+    let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets");
+    document.generation = 1;
+    document.view.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    let catalog = StageRegistry::builtin().holding_labels();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(applied.expect("the document validates")))
+}
+
+/// A caller's two lists of ready workers, which carry `tier=gold` where
+/// `carries` says so: the prefills, then the decodes.
+pub(super) fn carrying(carries: [&[bool]; 2]) -> Lists {
+    let side = |name: &str, worker_type, carries: &[bool]| -> Arc<[Arc<dyn Worker>]> {
+        let ready = |(at, &gold): (usize, &bool)| -> Arc<dyn Worker> {
+            let made = <BasicWorkerBuilder>::from_spec(WorkerSpec {
+                worker_type,
+                ..WorkerSpec::new(format!("grpc://{name}-{at}:9000"))
+            });
+            let made = if gold {
+                made.label("tier", "gold")
+            } else {
+                made
+            };
+            let worker = made.health_config(no_health_check()).build();
+            worker.set_status(WorkerStatus::Ready);
+            Arc::new(worker)
+        };
+        carries.iter().enumerate().map(ready).collect()
+    };
+    let prefills = side("prefill", WorkerType::Prefill, carries[0]);
+    let decodes = side("decode", WorkerType::Decode, carries[1]);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    Lists {
+        prefills,
+        decodes,
+        published,
+    }
 }
 
 /// The places in `lists` of the pair `request` is placed on.
@@ -1395,4 +1439,110 @@ fn a_pair_held_to_the_decode_it_names_books_it_with_its_prefill() {
         (2, Err(BOOKED), 2),
         "the decode named behind a prefill of another profile"
     );
+}
+
+/// A pair that names its worker is not held ahead of its first ask, under
+/// a picker that takes turns too: its count asked the rule. Here the
+/// prefills' side reads the number and the decodes turn, over one prefill
+/// and one decode, and the rule refuses the prefill. The count asks the
+/// rule of the two workers and counts no prefill, so the call goes on as
+/// one that names no worker. Its first decision picks the two, the rule is
+/// asked of both and refuses the prefill, and it is asked of the prefill
+/// once more behind that decision: five calls, and the request is shed
+/// under the rule's name. Held ahead, the prefill would be asked a sixth
+/// time.
+#[test]
+fn a_pair_whose_number_counts_no_prefill_is_not_held_ahead_of_its_first_ask() {
+    let engine = stock("consistent_hashing", "round_robin");
+    let lists = Lists::of(1, 1);
+    let classes = lists.every();
+    let prefill = lists.prefills[0].url();
+    let asked = Cell::new(0_u32);
+    let rule = |worker: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        worker.url() != prefill
+    };
+    let headers = [(TARGET, "0")];
+    let request = PlaceRequest {
+        headers: &headers,
+        admits: Some(&rule),
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let ruled = Err(Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "admits",
+        retry_after_secs: 1,
+        side: None,
+    });
+    assert_eq!((placed(engine, &lists, &request), asked.get()), (ruled, 5));
+}
+
+/// A ruled pair that names its worker takes no turn of a list where its
+/// rule alone left no prefill to count. Here the prefills' side reads the
+/// number and the decodes turn, over three prefills and three decodes that
+/// all pair, and the rule refuses every prefill. Run 600 times, two pairs
+/// with no rule and then one such pair: the pairs with no rule go 400, 400
+/// and 400 on the decodes, and each such pair is shed under the rule's
+/// name. Its first decision took a turn of the decodes before, and the
+/// pairs with no rule went 600, 600 and 0.
+#[test]
+fn a_named_pair_whose_rule_leaves_no_prefill_to_count_takes_no_turn_of_a_list() {
+    let engine = stock("consistent_hashing", "round_robin");
+    let lists = Lists::of(3, 3);
+    let classes = lists.every();
+    let prefills: Vec<&str> = lists.prefills.iter().map(|worker| worker.url()).collect();
+    let no_prefill = |worker: &dyn Worker| !prefills.contains(&worker.url());
+    let key = [(MANUAL_SESSION_HEADER, "talk-1")];
+    let headers = [(MANUAL_SESSION_HEADER, "talk-1"), (TARGET, "0")];
+    let ruled = Err(Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "admits",
+        retry_after_secs: 1,
+        side: None,
+    });
+    let mut decodes = [0_usize; 3];
+    for _ in 0..600 {
+        for _ in 0..2 {
+            let plain = PlaceRequest {
+                headers: &key,
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            };
+            let (_, decode) = placed(engine, &lists, &plain).expect("a placement");
+            decodes[decode] += 1;
+        }
+        let request = PlaceRequest {
+            headers: &headers,
+            admits: Some(&no_prefill),
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        assert_eq!(placed(engine, &lists, &request), ruled);
+    }
+    assert_eq!(decodes, [400; 3]);
+}
+
+/// A pair whose binding lists labels counts its workers as any pair does:
+/// on each side the number counts the workers the labels leave out too. A
+/// number that reaches a worker that carries them on both sides is placed
+/// there. One that reaches a worker they leave out is shed under the
+/// target's name, for the side of that worker, the prefills' first. A pair
+/// that names no worker goes to workers that carry the labels.
+#[test]
+fn a_labelled_pairs_number_counts_the_workers_its_labels_leave_out() {
+    let engine = gold("consistent_hashing", "consistent_hashing");
+    // Prefills 0 and 1 carry the label, and decodes 1 and 2.
+    let lists = carrying([&[true, true, false], &[false, true, true]]);
+    let classes = lists.every();
+    let asked = |number: &str| named(engine, &lists, lists.under(&classes, &Open), number);
+    assert_eq!(asked("1"), Ok((1, 1)));
+    assert_eq!(asked("0"), Err(missed_on(PairSide::Decode)));
+    assert_eq!(asked("2"), Err(missed_on(PairSide::Prefill)));
+    for key in ["talk-1", "talk-2", "talk-3", "talk-4"] {
+        let headers = [(MANUAL_SESSION_HEADER, key)];
+        let request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let (prefill, decode) = placed(engine, &lists, &request).expect("a placement");
+        assert!(prefill < 2 && decode > 0, "{key}: ({prefill}, {decode})");
+    }
 }

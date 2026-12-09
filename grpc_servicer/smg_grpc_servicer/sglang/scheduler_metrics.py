@@ -35,6 +35,13 @@ class SchedulerMetricsEndpoint:
         self._thread.join()
 
 
+def sidecar_port(server_args: Any) -> int:
+    """The port of SGLang's HTTP sidecar: ``--smg-http-sidecar-port``, else
+    the gRPC port + 1, SGLang's own default (the field is gone from releases
+    that dropped the sidecar)."""
+    return getattr(server_args, "smg_http_sidecar_port", None) or int(server_args.port) + 1
+
+
 def serve_scheduler_metrics(server_args: Any) -> SchedulerMetricsEndpoint | None:
     """Serve the scheduler ranks' metrics directory on the sidecar's address
     when the launch asked for metrics. A failure to serve it is logged and
@@ -48,9 +55,7 @@ def serve_scheduler_metrics(server_args: Any) -> SchedulerMetricsEndpoint | None
     from prometheus_client.multiprocess import MultiProcessCollector
 
     host = getattr(server_args, "host", None) or "0.0.0.0"
-    # SGLang's own default for the sidecar; the field is gone from releases
-    # that dropped the sidecar.
-    port = getattr(server_args, "smg_http_sidecar_port", None) or int(server_args.port) + 1
+    port = sidecar_port(server_args)
     address = host_port(host, port)
     try:
         # On Linux, bind() raises OverflowError (not an OSError) for a port past

@@ -488,6 +488,19 @@ impl EngineConnection for NoEngine {
     }
 }
 
+/// A pending endpoint whose connected engines each take a rank pin.
+#[cfg(feature = "workflow")]
+pub fn connected_zmq_group(url: &str, ranks: usize) -> Arc<dyn Worker> {
+    use crate::identity::basic::ZmqRankDiscovery;
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .connection_mode(ConnectionMode::Zmq)
+            .engine_connection(ScriptedAnswers::reporting_zmq_ranks(ranks))
+            .zmq_rank_discovery(ZmqRankDiscovery::AwaitingHandshake)
+            .build(),
+    )
+}
+
 /// A connector that hands out [`NoEngine`] connections and counts the
 /// connects it was asked for.
 #[derive(Debug, Default)]
@@ -533,6 +546,8 @@ pub struct ScriptedAnswers {
     server: Result<HashMap<String, String>, tonic::Code>,
     #[cfg(test)]
     loads: Option<WorkerLoadResponse>,
+    #[cfg(feature = "workflow")]
+    ranks: Option<usize>,
 }
 
 impl ScriptedAnswers {
@@ -545,6 +560,16 @@ impl ScriptedAnswers {
             server: Err(tonic::Code::Unimplemented),
             #[cfg(test)]
             loads: None,
+            #[cfg(feature = "workflow")]
+            ranks: None,
+        }
+    }
+
+    #[cfg(feature = "workflow")]
+    pub(crate) fn reporting_zmq_ranks(ranks: usize) -> Self {
+        Self {
+            ranks: Some(ranks),
+            ..Self::answering_health(Err(tonic::Code::Unimplemented))
         }
     }
 
@@ -576,6 +601,8 @@ impl ScriptedAnswers {
             server: server.map(labels_of),
             #[cfg(test)]
             loads: None,
+            #[cfg(feature = "workflow")]
+            ranks: None,
         }
     }
 
@@ -605,6 +632,11 @@ fn scripted<T>(answer: Result<T, tonic::Code>) -> Result<T, tonic::Status> {
 
 #[async_trait]
 impl EngineConnection for ScriptedAnswers {
+    #[cfg(feature = "workflow")]
+    fn routable_zmq_ranks(&self) -> Option<usize> {
+        self.ranks
+    }
+
     fn carries_admin_calls(&self) -> bool {
         false
     }

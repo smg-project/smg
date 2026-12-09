@@ -30,6 +30,8 @@ mod cli;
 pub mod config;
 mod discovery_host;
 pub mod endpoints;
+#[cfg(feature = "gateway-api")]
+pub mod gateway_api;
 pub mod mesh;
 pub mod middleware;
 pub mod observability;
@@ -42,6 +44,7 @@ pub mod server;
 pub mod tenant;
 pub mod version;
 pub mod wasm;
+pub mod worker_tls_reload;
 pub mod workflow;
 
 #[cfg(all(not(target_env = "msvc"), not(target_env = "musl")))]

@@ -264,3 +264,24 @@ async fn a_batch_link_is_forwarded_as_one_call() {
         .await
         .unwrap());
 }
+
+/// A page read reaches the inner store's own page read: a store that answers it by a
+/// rule of its own is not read by the trait's rule over its list read.
+#[tokio::test]
+async fn a_page_read_is_the_inner_stores_page_read() {
+    let inner = crate::test_support::NeverSaysEnded(MemoryConversationItemStorage::new());
+    let (conversation_id, ids) = crate::test_support::a_conversation_of(&inner, 2).await;
+    let bounded = BoundedConversationItemStorage::new(
+        Arc::new(inner),
+        CallBound::new("test", Duration::from_secs(1)),
+    );
+    let params = ListParams {
+        limit: 2,
+        order: crate::core::SortOrder::Asc,
+        after: None,
+    };
+    let (page, ended) = bounded.list_page(&conversation_id, params).await.unwrap();
+    let listed: Vec<ConversationItemId> = page.into_iter().map(|item| item.id).collect();
+    // The trait's rule would ask a third row, find none and say the list ended.
+    assert_eq!((listed, ended), (ids, false));
+}

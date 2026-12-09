@@ -45,6 +45,13 @@
 //! while the status keeps answering for the gateway as a whole. A model whose
 //! last worker left is no longer listed.
 //!
+//! Under encode-prefill-decode a model with an encode worker is ready only
+//! where its workers hold one prepared-input pipeline
+//! (`no_compatible_epd_pipeline` where they hold none). The pipeline is
+//! judged under the pairing mode and the shed word in force, read where a
+//! pair's placement reads them: a policy spec's own where the gateway runs
+//! one, else the gateway's two settings.
+//!
 //! # Drain semantics
 //!
 //! Once graceful shutdown begins (`InFlightRequestTracker::begin_drain`),
@@ -57,8 +64,22 @@
 //! sets the same flag. From then on only the dedicated probe listener still
 //! accepts connections, so a new probe is answered there alone:
 //! `/readiness` with the same `503`, until the process exits.
+//!
+//! # Under a controller
+//!
+//! A gateway under a controller (`--grand-central-address`) serves the
+//! controller's worker list. Until its follower has taken a first snapshot
+//! of that list whole, `/readiness` reports `503` on both listeners, with a
+//! reason that names the option. The drain's `503` comes first. From then
+//! on the registry holds the list, and readiness is derived from it as on
+//! any gateway. It stays so while the controller is away: the gateway keeps
+//! the list it last followed.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use arc_swap::ArcSwap;
 use axum::{
@@ -90,11 +111,13 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
+    app_context::ListFollower,
     config::{
         bind_socket_addr, types::PdPairingMode, ReadinessRoleConfig, RouterConfig, RoutingMode,
     },
     middleware::ProbeResponse,
     observability::inflight_tracker::InFlightRequestTracker,
+    policies::PolicyRegistry,
     routers::{
         common::{
             overload,
@@ -102,14 +125,21 @@ use crate::{
         },
         grpc::multimodal::{mm_settings, models_without_media_processing},
     },
+    server::{connection_timeouts::ConnectionTimeouts, http_acceptor},
 };
 
 /// How often the maintainer re-derives readiness from the registry even
 /// without worker events. This bounds the staleness of what no event
-/// carries (tokenizer registrations and removals) and is deliberately
+/// carries (tokenizer registrations and removals, and the pairing mode and
+/// the shed word in force) and is deliberately
 /// shorter than the metrics collectors' 3s checkpoint: readiness gates
 /// traffic, so a flip should land within one probe interval.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The reason `/readiness` gives while a gateway under a controller has
+/// taken no first snapshot of the controller's worker list.
+pub(crate) const NO_LIST_FROM_THE_CONTROLLER: &str =
+    "no worker list from the controller yet (--grand-central-address)";
 
 /// Result of one readiness evaluation. Field semantics are identical to the
 /// values the `/readiness` handler used to compute inline per probe.
@@ -167,10 +197,20 @@ impl ModelReadiness {
     /// The entry for `model` from its workers (at least one: a model with
     /// none is not served and gets no entry), under the gateway's mode and
     /// tokenizer rule.
+    ///
+    /// `pairing` and `shed` are the two words a pair's placement reads now:
+    /// the pairing mode ([`PolicyRegistry::pd_pairing_mode`]) and whether a
+    /// pool whose every worker is vetoed is refused
+    /// ([`WorkerRegistry::overload_shed_enabled`]). A prepared-input
+    /// pipeline is judged under them, so a model reads ready where its
+    /// pairs are placed. With no policy spec they are the gateway's two
+    /// settings. Under a spec they are the spec's own.
     fn derive(
         model: String,
         workers: &[Arc<dyn Worker>],
         router_config: &RouterConfig,
+        pairing: PdPairingMode,
+        shed: bool,
         tokenizer_registered: &impl Fn(&str) -> bool,
     ) -> Self {
         let healthy_of = |role: Option<WorkerType>| {
@@ -224,11 +264,7 @@ impl ModelReadiness {
             Some(*lacking)
         } else if router_config.is_sglang_epd()
             && has_encode_worker()
-            && !prepared_pipeline_ready(
-                workers,
-                router_config.pd_pairing_mode,
-                router_config.worker_overload_shed,
-            )
+            && !prepared_pipeline_ready(workers, pairing, shed)
         {
             Some("no_compatible_epd_pipeline")
         } else if !router_config.disable_tokenizer_autoload
@@ -286,6 +322,15 @@ pub struct ReadinessRolesSnapshot {
 pub struct ProbeState {
     readiness: ArcSwap<ReadinessSnapshot>,
     inflight_tracker: Arc<InFlightRequestTracker>,
+    /// The follower of a controller's worker list, where the gateway is
+    /// under a controller: readiness waits for its first snapshot. It is
+    /// held weakly. The dedicated listener keeps this state until the
+    /// process exits, and the follower's task ends with its context.
+    follower: Option<Weak<ListFollower>>,
+    /// The policy registry of the gateway's own server, which the pairing
+    /// mode in force is read off ([`Self::pairing_in_force`]). It is held
+    /// weakly, as the follower is.
+    policies: Option<Weak<PolicyRegistry>>,
 }
 
 impl std::fmt::Debug for ProbeState {
@@ -302,9 +347,49 @@ impl ProbeState {
     /// previous behaviour for an empty registry). The first recompute by
     /// the maintainer replaces it.
     pub fn new(inflight_tracker: Arc<InFlightRequestTracker>) -> Arc<Self> {
+        Self::following(inflight_tracker, None, None)
+    }
+
+    /// [`Self::new`] over the follower of a controller's worker list, where
+    /// the gateway is under a controller (`--grand-central-address`):
+    /// readiness then waits for the follower's first snapshot
+    /// ([`Self::readiness_response`]). And over the policy registry the
+    /// gateway's routes read, for the pairing mode in force
+    /// ([`Self::pairing_in_force`]). With neither it is [`Self::new`].
+    pub(crate) fn following(
+        inflight_tracker: Arc<InFlightRequestTracker>,
+        follower: Option<&Arc<ListFollower>>,
+        policies: Option<&Arc<PolicyRegistry>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             readiness: ArcSwap::from_pointee(ReadinessSnapshot::default()),
             inflight_tracker,
+            follower: follower.map(Arc::downgrade),
+            policies: policies.map(Arc::downgrade),
+        })
+    }
+
+    /// The pairing mode in force, which a prepared-input pipeline is judged
+    /// under: the policy registry's word, where a pair's route reads it at
+    /// each request. A state that holds no registry, or whose registry went
+    /// with its context, reads the word the configuration puts in force at
+    /// a start. With no policy spec both are the gateway's own setting.
+    fn pairing_in_force(&self, router_config: &RouterConfig) -> PdPairingMode {
+        match self.policies.as_ref().and_then(Weak::upgrade) {
+            Some(policies) => policies.pd_pairing_mode(),
+            None => router_config.pd_pairing_in_force(),
+        }
+    }
+
+    /// Whether a gateway under a controller still waits for the first
+    /// snapshot of the controller's worker list. Never under no controller.
+    /// A follower that is gone went with its context: the gateway is
+    /// stopping, and it waits on.
+    fn waits_for_the_controllers_list(&self) -> bool {
+        self.follower.as_ref().is_some_and(|follower| {
+            !follower
+                .upgrade()
+                .is_some_and(|follower| follower.has_first_snapshot())
         })
     }
 
@@ -335,6 +420,10 @@ impl ProbeState {
     /// Core of [`Self::recompute`] with the tokenizer lookup and the media
     /// placement injected, so tests can exercise the gating logic without
     /// loading real tokenizers or seeding the process-wide settings.
+    ///
+    /// A prepared-input pipeline is judged under the two words in force,
+    /// read here where a pair's placement reads them: the pairing mode
+    /// ([`Self::pairing_in_force`]) and the shed word of `worker_registry`.
     ///
     /// The workers come from the registry's immutable membership snapshot
     /// (the one the routing paths and the liveness sweep read): one pointer
@@ -446,13 +535,22 @@ impl ProbeState {
         // follows).
         let mut model_ids = worker_registry.get_models();
         model_ids.sort_unstable();
+        let pairing = self.pairing_in_force(router_config);
+        let shed = worker_registry.overload_shed_enabled();
         let models: Vec<_> = model_ids
             .into_iter()
             .filter(|model| model != UNKNOWN_MODEL_ID)
             .filter_map(|model| {
                 let of_model = worker_registry.get_by_model(&model);
                 (!of_model.is_empty()).then(|| {
-                    ModelReadiness::derive(model, &of_model, router_config, &tokenizer_registered)
+                    ModelReadiness::derive(
+                        model,
+                        &of_model,
+                        router_config,
+                        pairing,
+                        shed,
+                        &tokenizer_registered,
+                    )
                 })
             })
             .collect();
@@ -501,6 +599,14 @@ impl ProbeState {
     /// serves everything else. PD/EPD responses additionally expose the
     /// cached per-role capacity decision. Both bodies carry the per-model
     /// section (`models`).
+    ///
+    /// A gateway under a controller reports not-ready, behind the drain's
+    /// answer, until its follower has taken a first snapshot of the
+    /// controller's worker list (`NO_LIST_FROM_THE_CONTROLLER`): one more
+    /// flag read, and none under no controller. The follower lays a snapshot's
+    /// workers into the registry one after another, so the cached state can
+    /// read ready over a part of the first list. The follower's word comes
+    /// behind the whole of it.
     pub fn readiness_response(&self) -> Response {
         if self.inflight_tracker.is_draining() {
             return mark_probe(
@@ -509,6 +615,18 @@ impl ProbeState {
                     Json(json!({
                         "status": "not ready",
                         "reason": "draining"
+                    })),
+                )
+                    .into_response(),
+            );
+        }
+        if self.waits_for_the_controllers_list() {
+            return mark_probe(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "status": "not ready",
+                        "reason": NO_LIST_FROM_THE_CONTROLLER
                     })),
                 )
                     .into_response(),
@@ -564,8 +682,8 @@ fn mark_probe(mut response: Response) -> Response {
 
 /// Spawn the readiness maintainer: recomputes the snapshot on every
 /// `WorkerRegistry` event (bursts coalesced into one recompute) and on a
-/// checkpoint interval that catches what no event carries: tokenizer
-/// registrations and removals (a lagged broadcast recomputes in the event
+/// checkpoint interval that catches what no event carries, which the doc of
+/// `CHECKPOINT_INTERVAL` lists (a lagged broadcast recomputes in the event
 /// arm itself). The loop runs on the caller's runtime — if that runtime is
 /// starved the snapshot goes stale but probes still answer in O(1), which
 /// is the failure mode we want (stale-but-served, never timed out).
@@ -574,7 +692,7 @@ fn mark_probe(mut response: Response) -> Response {
 /// event can fall between snapshot and subscription): workers registered
 /// before this call are reflected the moment it returns.
 ///
-/// The task holds the worker and tokenizer registries by [`Weak`](std::sync::Weak) and
+/// The task holds the worker and tokenizer registries by [`Weak`] and
 /// `upgrade()`s them each iteration, stopping the moment the owning server
 /// drops them. Holding strong `Arc`s would form a reference cycle — the
 /// registry owns the event `Sender`, so a task that also owned a registry
@@ -631,7 +749,7 @@ pub fn spawn_readiness_maintainer(
                 }
                 _ = checkpoint.tick() => {
                     // Catch what no event carries: tokenizer registrations
-                    // and removals.
+                    // and removals, and the two words in force.
                 }
             }
 
@@ -686,6 +804,39 @@ pub fn probe_router(probe_state: Arc<ProbeState>) -> Router {
         .with_state(probe_state)
 }
 
+/// Handle to a running dedicated probe listener and its OS thread, allowing
+/// startup error paths to shut the listener down and wait for its socket to
+/// close before returning.
+///
+/// Dropping this handle does NOT shut down the listener (so
+/// [`start_probe_listener`] keeps running for process lifetime, and
+/// `ObservabilityGuard::disarm` leaves probes alive across shutdown drain).
+pub(crate) struct ProbeListenerHandle {
+    handle: axum_server::Handle<SocketAddr>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProbeListenerHandle {
+    /// Non-blocking shutdown signal used by `ObservabilityGuard::drop` as a
+    /// best-effort fallback when the future is dropped without awaiting
+    /// [`Self::shutdown`].
+    pub(crate) fn request_shutdown(&self) {
+        self.handle.shutdown();
+    }
+
+    /// Request shutdown and wait for the dedicated probe thread to exit so the
+    /// bound socket is closed and immediately rebindable before returning.
+    pub(crate) async fn shutdown(&mut self) {
+        self.handle.shutdown();
+        if let Some(thread) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = thread.join();
+            })
+            .await;
+        }
+    }
+}
+
 /// Start the dedicated probe listener on `host:port`.
 ///
 /// Binds synchronously so startup fails fast on port conflicts, then serves
@@ -694,13 +845,27 @@ pub fn probe_router(probe_state: Arc<ProbeState>) -> Router {
 /// pattern): probes keep answering even when every request-runtime worker is
 /// busy, and the O(1) handlers never need extra worker threads. The thread
 /// and runtime live until process exit — probes must stay answerable through
-/// the whole drain window. Returns the bound address (useful when `port` is
-/// `0`).
+/// the whole drain window. `timeouts` bound a connection that carries no
+/// request, as on the data listener. Returns the bound address (useful when
+/// `port` is `0`).
 pub fn start_probe_listener(
     host: &str,
     port: u16,
     probe_state: Arc<ProbeState>,
+    timeouts: ConnectionTimeouts,
 ) -> Result<SocketAddr, String> {
+    start_probe_listener_with_handle(host, port, probe_state, timeouts).map(|(addr, _)| addr)
+}
+
+/// Like [`start_probe_listener`], also returning a [`ProbeListenerHandle`] so
+/// `server::startup_with` can shut down and join the probe listener thread if
+/// a later startup step fails before serving begins.
+pub(crate) fn start_probe_listener_with_handle(
+    host: &str,
+    port: u16,
+    probe_state: Arc<ProbeState>,
+    timeouts: ConnectionTimeouts,
+) -> Result<(SocketAddr, ProbeListenerHandle), String> {
     // Parse host+port exactly like the main listener (server.rs), through the
     // shared bind-host rule: IPv6 with or without brackets (`::`, `[::]`,
     // `::1`), and a bad host is a hard error rather than a silent rebind to
@@ -717,8 +882,10 @@ pub fn start_probe_listener(
     let local_addr = listener
         .local_addr()
         .map_err(|err| format!("failed to read probe listener address: {err}"))?;
+    let handle = axum_server::Handle::new();
+    let server_handle = handle.clone();
 
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("smg-probe".to_string())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -732,8 +899,10 @@ pub fn start_probe_listener(
                 }
             };
             runtime.block_on(async move {
-                let listener = match tokio::net::TcpListener::from_std(listener) {
-                    Ok(listener) => listener,
+                let server = match axum_server::from_tcp(listener) {
+                    Ok(server) => server
+                        .acceptor(http_acceptor(timeouts))
+                        .handle(server_handle),
                     Err(err) => {
                         error!("Failed to adopt probe listener socket: {err}");
                         return;
@@ -743,14 +912,23 @@ pub fn start_probe_listener(
                     "Probe listener serving /liveness, /readiness, /health on {local_addr} \
                      (dedicated current-thread runtime)"
                 );
-                if let Err(err) = axum::serve(listener, probe_router(probe_state)).await {
+                if let Err(err) = server
+                    .serve(probe_router(probe_state).into_make_service())
+                    .await
+                {
                     error!("Probe listener error: {err}");
                 }
             });
         })
         .map_err(|err| format!("failed to spawn probe listener thread: {err}"))?;
 
-    Ok(local_addr)
+    Ok((
+        local_addr,
+        ProbeListenerHandle {
+            handle,
+            thread: Some(thread),
+        },
+    ))
 }
 
 /// Whether the admitted workers hold one prepared-input pipeline: an encoder, a prefill

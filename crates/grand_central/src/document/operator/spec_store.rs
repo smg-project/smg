@@ -1,4 +1,4 @@
-//! The policy spec's store (design 4.6): the directory an applied document
+//! The policy spec's store (design 10.1): the directory an applied document
 //! is persisted in before it runs, where the spec's source is the apply
 //! call.
 //!

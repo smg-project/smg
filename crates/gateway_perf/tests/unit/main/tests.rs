@@ -9,9 +9,9 @@ fn the_base_takes_gateway_flags_of_its_own_beside_a_base_binary() {
             "--base",
             "/b",
             "--base-gw-args",
-            "--parser symphony",
+            "--tool-call-parser json",
             "--gw-args",
-            "--parser symphony --trust-tenant-header",
+            "--tool-call-parser json --trust-tenant-header",
         ])
         .unwrap();
         let (base, head) = match cli.command {
@@ -20,8 +20,11 @@ fn the_base_takes_gateway_flags_of_its_own_beside_a_base_binary() {
             Cmd::Live(l) => (l.base_gw_args, l.bed.gw_args),
             _ => panic!("{mode} has no base"),
         };
-        assert_eq!(base.as_deref(), Some("--parser symphony"), "{mode}");
-        assert_eq!(head, "--parser symphony --trust-tenant-header", "{mode}");
+        assert_eq!(base.as_deref(), Some("--tool-call-parser json"), "{mode}");
+        assert_eq!(
+            head, "--tool-call-parser json --trust-tenant-header",
+            "{mode}"
+        );
     }
     let alone = Cli::try_parse_from(["gateway-perf", "live", "--base-gw-args", "--x"]);
     assert_eq!(

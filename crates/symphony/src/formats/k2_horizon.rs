@@ -37,6 +37,9 @@ pub fn k2_horizon() -> Format {
         .transition("call", "call_open", "call")
         .transition("calls", "calls_close", "content")
         .calls(CallSyntax::Keyed(keyed::Tags::K2_HORIZON))
+        // The block's own newline stands between two calls: the tag of a required turn that may
+        // hold several calls takes the blocks and no free text.
+        .with_layout(super::calls_layout("\n"))
         .opens_turn("<|ifm|im_start|>assistant")
 }
 

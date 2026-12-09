@@ -58,19 +58,18 @@ pub struct PairPools<'a> {
     /// default, no partner goes first.
     pub first: FirstPartners<'a>,
     /// Whether the pools are a part of the lists the request's caller
-    /// lent. Two things make a part. A hard demand its door judged left
-    /// each side the workers that meet it. Or the encode pass is laid for
-    /// the request, which states an item or holds its decode to the ones
-    /// that take images: the pass hands the pair the workers its
-    /// encoders and its images leave. Three writers say so, each from
-    /// the test it already makes: the pair's door and the encode door
-    /// where the request states a demand, and the encode pass where it
-    /// is laid.
+    /// lent. One thing makes a part: a hard demand that the encode door
+    /// judged left each side the workers that meet it. One writer says
+    /// so, from the test it already makes: the encode door, where the
+    /// request states a demand. The pair's own door says no part behind a
+    /// demand: its decision asks its question among the workers that meet
+    /// it.
     ///
     /// Nothing else makes a part. The places a host states for a side are
     /// its own word of its list. The workers a route's rule takes are the
-    /// call's places for its later decisions. Under both the pools are
-    /// whole.
+    /// call's places for its later decisions. The workers an encode pass
+    /// admits are places of its pair's decision. Under all three the pools
+    /// are whole.
     ///
     /// Behind a part a pair's decision does not ask its one question of a
     /// shed ([`Engine::decide_pair`]). Private to the crate: a host of its

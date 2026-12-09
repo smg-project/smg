@@ -184,8 +184,8 @@ fn a_refused_document_takes_no_sends_from_the_standing_profile() {
     assert_eq!(readers.lock()[0].read(&clock(0), &sent_to), one(TOKENS));
 }
 
-/// The standing profile and the one that took its count over read one
-/// entry for a worker both knew. A send told to that worker under the
+/// The standing profile and the one whose count follows its count read
+/// one entry for a worker both knew. A send told to that worker under the
 /// next document is read by the standing profile's reader too, which a
 /// decision under way may still ask.
 #[test]
@@ -226,7 +226,8 @@ fn a_document_with_no_reader_leaves_the_sends_behind() {
 /// A send said behind a new document, for a decision made under the
 /// replaced one, is counted by the count in force: a send is a fact of
 /// its worker, whatever document decided it. The later document was
-/// validated over a catalog of its own, so its count is built new.
+/// validated over a catalog of its own: no stage is kept, and the count
+/// its validation built follows the standing one.
 #[test]
 fn a_send_said_behind_a_new_document_is_counted_by_the_count_in_force() {
     let (engine, members, _readers) = bed();
@@ -267,7 +268,7 @@ fn a_send_said_behind_a_document_that_kept_its_count_is_counted() {
 /// A document validated and never put in force leaves the standing
 /// count as it was, over one catalog and under the same text, where
 /// an apply would keep the profile. A count follows another only
-/// where an apply keeps its reader: the count that validation built
+/// at an apply: the count that validation built
 /// reads no send, and the standing count reads the send once.
 #[test]
 fn a_document_validated_and_never_applied_leaves_the_standing_count_as_it_was() {

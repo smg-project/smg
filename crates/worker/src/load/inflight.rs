@@ -251,6 +251,16 @@ impl WorkerLoadGuard {
     pub fn counts(&self, worker: &Arc<dyn Worker>) -> bool {
         Arc::ptr_eq(&self.worker, worker)
     }
+
+    /// The routing key this guard's count stands under on its worker, as
+    /// the guard holds it now ([`Self::under_key`] moves it). `None` for a
+    /// guard that counts under no key. A caller that reads that key's count
+    /// on the worker asks it, to tell whether the count holds the guard's
+    /// own request.
+    #[must_use]
+    pub fn routing_key(&self) -> Option<&str> {
+        self.routing_key.as_deref()
+    }
 }
 
 impl Drop for WorkerLoadGuard {

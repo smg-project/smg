@@ -8,8 +8,13 @@
 //! the four axes in one place — the exhaustive match below turns a skipped
 //! decision into a compile error instead of an audit of scattered
 //! `== RuntimeType::X` checks.
+//!
+//! The encode handoff's form is the worker crate's word for the runtime
+//! ([`encode_handoff`], an exhaustive match of its own): the table takes it,
+//! and so does a controller's reading of a worker it found, so one rule
+//! states the form for both.
 
-use smg_worker::identity::basic::RuntimeType;
+use smg_worker::{identity::basic::RuntimeType, pd::encode::encode_handoff};
 
 /// Shape of the disaggregated dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,26 +60,10 @@ pub(crate) enum DpPlacement {
     RoomResidue,
 }
 
-/// How an encode worker's output reaches the prefill side under EPD.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EncodeHandoff {
-    /// SGLang E-local processing and native transfer, followed by P layout export.
-    PreparedInput,
-    /// The gateway mints one bootstrap room per encode item and carries it
-    /// in the prefill request; the encode job is dispatched beside the
-    /// prefill/decode pair and the prefill side pulls the embedding at the
-    /// room. The encoder is reached by its RPC (a gRPC encode worker) or by
-    /// the encode frame of an encode server on the ZMQ lane (TokenSpeed).
-    Rendezvous,
-    /// The encoder answers first, with the prompt's expanded identity and
-    /// the transfer handles; the prefill side consumes a pixel-less prompt
-    /// that names them. A push connector also needs the consumer replica's
-    /// address and gateway-minted transfer ids, which the gateway releases
-    /// when the prefill side never takes them (vLLM's EC connectors). The
-    /// handoff is bound to the replica it reserved on, so an attempt that
-    /// encoded is never replayed on another pair.
-    Push,
-}
+/// How an encode worker's output reaches the prefill side under EPD: the
+/// worker crate's three forms. What each form asks of this gateway stands
+/// over the table ([`PdProtocol::for_runtime`]).
+pub(crate) use smg_worker::pd::encode::EncodeHandoff;
 
 /// PD disaggregation protocol for one runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,25 +78,44 @@ pub(crate) struct PdProtocol {
 impl PdProtocol {
     /// The PD protocol table. `None` means the runtime does not support PD
     /// disaggregated mode.
+    ///
+    /// The `encode` column is the worker crate's word for the runtime. What
+    /// each of its forms asks of this gateway:
+    ///
+    /// - `PreparedInput`: SGLang E-local processing and native transfer,
+    ///   followed by P layout export.
+    /// - `Rendezvous`: the gateway mints one bootstrap room per encode item
+    ///   and carries it in the prefill request; the encode job is dispatched
+    ///   beside the prefill/decode pair and the prefill side pulls the
+    ///   embedding at the room. The encoder is reached by its RPC (a gRPC
+    ///   encode worker) or by the encode frame of an encode server on the
+    ///   ZMQ lane (TokenSpeed).
+    /// - `Push`: the encoder answers first, with the prompt's expanded
+    ///   identity and the transfer handles; the prefill side consumes a
+    ///   pixel-less prompt that names them. A push connector also needs the
+    ///   consumer replica's address and gateway-minted transfer ids, which
+    ///   the gateway releases when the prefill side never takes them (vLLM's
+    ///   EC connectors). The handoff is bound to the replica it reserved on,
+    ///   so an attempt that encoded is never replayed on another pair.
     pub(crate) fn for_runtime(runtime: RuntimeType) -> Option<Self> {
         match runtime {
             RuntimeType::Sglang => Some(Self {
                 dispatch: PdDispatch::Parallel,
                 rendezvous: PdRendezvous::SglangBootstrap,
                 dp_placement: DpPlacement::RoomResidue,
-                encode: Some(EncodeHandoff::PreparedInput),
+                encode: encode_handoff(runtime),
             }),
             RuntimeType::Vllm => Some(Self {
                 dispatch: PdDispatch::Sequential,
                 rendezvous: PdRendezvous::None,
                 dp_placement: DpPlacement::PinField,
-                encode: Some(EncodeHandoff::Push),
+                encode: encode_handoff(runtime),
             }),
             RuntimeType::TokenSpeed => Some(Self {
                 dispatch: PdDispatch::Parallel,
                 rendezvous: PdRendezvous::KvBootstrapRoom,
                 dp_placement: DpPlacement::RoomResidue,
-                encode: Some(EncodeHandoff::Rendezvous),
+                encode: encode_handoff(runtime),
             }),
             RuntimeType::Trtllm
             | RuntimeType::Mlx

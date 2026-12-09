@@ -137,7 +137,10 @@ where
     }
 }
 
-fn shutting_down() -> Response {
+/// The shutdown's one answer. A request that an admission of the policy
+/// spec holds gets it too, where the step is closed
+/// (`routers::common::placement::turn`).
+pub(crate) fn shutting_down() -> Response {
     error::service_unavailable(
         SERVER_SHUTTING_DOWN_CODE,
         "The server is shutting down and did not answer the request",

@@ -1,13 +1,13 @@
 //! The leases store: every issued decision, per gateway, with the term of
-//! the leader that issued it (design 4.3, 5.1 the leases row, 5.3 fencing).
+//! the leader that issued it (design 6; 10.1, the leases row and the terms).
 
 use std::{mem, time::Instant};
 
 use crate::{
     engine::{
         decision::{
-            Decision, LiftedVeto, Pair, Pick, Survivors, Target, Targets, Trace, MAX_TARGETS,
-            TRACE_TOP,
+            Decision, DecodePlacing, LiftedVeto, Overlap, Pair, Pick, Survivors, Target, Targets,
+            Trace, MAX_TARGETS, TRACE_TOP,
         },
         decision_engine::{HeldDecision, HeldDecode},
         sticky_sessions::{DecodeVerdict, SessionVerdict},
@@ -58,9 +58,16 @@ impl LeaseState {
 
 /// What a lease's record keeps of its pick beside the target it books: the
 /// pick's other targets and every target's rank, so a `Dispatched` that
-/// names a target by its index finds the worker. Kept inline: a record is
-/// filed inside a decision's clock. The default is a pick of one target at
-/// rank 0.
+/// names a target by its index finds the worker. It keeps too what the
+/// pick stated of its first target, where its issuer hands that
+/// (`Self::stating`): the dispatch a file tells later is lent it, and a
+/// single's end behind that dispatch. A controller's record keeps the
+/// pick's word that its request's part stands booked on an admission's
+/// load limits. It keeps too the word that a dispatch of its own side
+/// named no target of the pick
+/// (`Self::untaken`). Kept inline: a record is filed inside a decision's
+/// clock. The default is a pick of one target at rank 0 that states
+/// nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PickRecord {
     /// The pick's targets behind its first, in the pick's order;
@@ -68,6 +75,22 @@ pub struct PickRecord {
     rest: [WorkerId; MAX_TARGETS - 1],
     /// Each target's rank, by its index in the pick.
     ranks: [u16; MAX_TARGETS],
+    /// What the pick stated of its first target
+    /// ([`Pick::overlap`]), and nothing where its issuer handed none.
+    stated: Overlap,
+    /// Whether the pick bore the word that its request's part stands
+    /// booked on an admission's load limits. A controller ends that booking
+    /// behind the words its file tells of the lease.
+    #[cfg(feature = "controller")]
+    booked: bool,
+    /// Whether a dispatch of the record's own side named no target of
+    /// the pick. The file marks that side dispatched all the same and
+    /// tells nothing of the dispatch, so no count took the side's send. A
+    /// controller's teller ends no send at a release or a completion that
+    /// finds the side so. A pair's decode side keeps the word in its own
+    /// record.
+    #[cfg(feature = "controller")]
+    untaken: bool,
 }
 
 impl PickRecord {
@@ -80,7 +103,32 @@ impl PickRecord {
         for (target, id) in targets.iter().skip(1).zip(picked.rest.iter_mut()) {
             *id = target.id;
         }
+        #[cfg(feature = "controller")]
+        {
+            picked.booked = targets.booked();
+        }
         picked
+    }
+
+    /// Whether the record's pick bore the word of a booked part: the
+    /// words of its lease end a booking on an admission's load limits.
+    #[cfg(feature = "controller")]
+    pub(crate) const fn booked(&self) -> bool {
+        self.booked
+    }
+
+    /// Whether no count took the send of the record's own side: its
+    /// dispatch named no target of the pick ([`Self::leave_untaken`]).
+    #[cfg(feature = "controller")]
+    pub(crate) const fn untaken(&self) -> bool {
+        self.untaken
+    }
+
+    /// Says that the dispatch of the record's own side named no target of
+    /// the pick ([`LeaseRecord::untaken_at`], [`DecodeSide::untaken_at`]).
+    #[cfg(feature = "controller")]
+    fn leave_untaken(&mut self) {
+        self.untaken = true;
     }
 
     /// What a pair's decode side keeps of the pick `targets`: the decode
@@ -96,6 +144,21 @@ impl PickRecord {
             *id = decode.decode_id;
         }
         picked
+    }
+
+    /// This record with what its pick stated of its first target
+    /// ([`Pick::overlap`]). A controller hands it where a count of sends
+    /// of the document it decided under credits a send's remainder: the
+    /// count reads how much of the prompt the worker holds from it, at the
+    /// dispatch the file tells and at a single's end behind that dispatch
+    /// (`Sides::stating`). Under any other document the record keeps
+    /// none, and so does a pair's decode side: a pick states nothing of a
+    /// decode.
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) fn stating(mut self, stated: Overlap) -> Self {
+        self.stated = stated;
+        self
     }
 
     /// The worker and the rank at `index` of the pick, for the side that
@@ -146,6 +209,16 @@ pub struct DecodeSide {
     pub tokens: u32,
     /// The index of the side's target in the pick.
     pub target_index: u8,
+    /// The side is kept from its profile: the binding's sessions rule
+    /// placed it alone, and the rule says such a request is none of the
+    /// profile's own ([`RulePlaced::Untold`]). The decider that files the
+    /// side writes the word from the decision in hand
+    /// (`lease_events::stages_hear`), as it writes the record's own for
+    /// the prefill side ([`LeaseRecord::untold`]), and tells no stage the
+    /// side's issue. The store's teller reads it at the side's dispatch.
+    ///
+    /// [`RulePlaced::Untold`]: crate::document::spec::RulePlaced::Untold
+    pub untold: bool,
 }
 
 impl DecodeSide {
@@ -155,6 +228,21 @@ impl DecodeSide {
     /// ([`LeaseRecord::target_at`], for this side).
     pub fn target_at(&self, index: u8) -> Option<(WorkerId, u16)> {
         self.picked.at(self.target, self.target_index, index)
+    }
+
+    /// Says, at a dispatch of the side under `index`, that no count takes
+    /// its send where the index names no target of the side's pick
+    /// ([`PickRecord::untaken`], of the side's own record). The file's
+    /// door says it where it marks such a side dispatched: its teller is
+    /// lent that dispatch only where the index names a target
+    /// ([`Sides::with_held_pair`]). The admissions' own count takes a
+    /// side its sessions rule keeps from the profile at that dispatch
+    /// alone, so it holds no send of such a side.
+    #[cfg(feature = "controller")]
+    pub(crate) fn untaken_at(&mut self, index: u8) {
+        if self.target_at(index).is_none() {
+            self.picked.leave_untaken();
+        }
     }
 
     /// Builds the side's lease from the shared fields on `prefill` and
@@ -223,16 +311,21 @@ pub struct LeaseRecord {
     /// (`lease_events::stages_hear`), and tells no stage the issue. The
     /// store's teller reads it at the dispatch: the session table hears,
     /// and no stage and no count of sends does. An end and a release are
-    /// told as any lease's. `false` on every other record, a pair's among
-    /// them: each side of a pair keeps a verdict of its own, and a pick's
-    /// one word does not say which side the rule placed. The door that
-    /// files a pair clears the word, as it writes the pair's mark.
+    /// told as any lease's.
+    ///
+    /// The word is the record's own lease's: a single's, or the prefill
+    /// side's of a pair. A pair's decode side keeps its own beside its
+    /// verdict ([`DecodeSide::untold`]), since each side is placed by a
+    /// decision of its own. The door that files a pair keeps both as its
+    /// caller wrote them.
     ///
     /// No replication entry of a lease's record exists yet, so none is
     /// written for the word: the entry that carries a record will carry
-    /// it. A record a gateway's `Hello` page lists is filed with the word
-    /// its caller wrote
-    /// ([`MemoryStore::restore`](crate::store::MemoryStore::restore)).
+    /// it. No wire carries the word either: a lease a stock controller
+    /// restores from a gateway's `Hello` pages reads as one its profile
+    /// was told of. The store's restore door
+    /// ([`MemoryStore::restore`](crate::store::MemoryStore::restore))
+    /// files a record as its caller wrote it, with no decode side.
     ///
     /// [`RulePlaced::Untold`]: crate::document::spec::RulePlaced::Untold
     pub untold: bool,
@@ -270,6 +363,19 @@ impl LeaseRecord {
             ..self.lease
         }
     }
+
+    /// Says, at a dispatch of the record's own side under `index`, that
+    /// no count takes its send where the index names no target of the
+    /// pick ([`PickRecord::untaken`]). The file's door says it where it
+    /// marks such a side dispatched: its teller is lent that dispatch only
+    /// where the index names a target ([`Sides::with_held_single`],
+    /// [`Sides::with_held_pair`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn untaken_at(&mut self, index: u8) {
+        if self.target_at(index).is_none() {
+            self.picked.leave_untaken();
+        }
+    }
 }
 
 /// A lease on file, both its parts as one hold of the file reads them:
@@ -301,6 +407,21 @@ impl Sides {
         }
     }
 
+    /// The index at which this lease's pick holds the target `page` books
+    /// on `side`, as a `Dispatched` on that side names it
+    /// ([`Self::target_of`]): `page` is what a gateway's pages state of the
+    /// lease. `None` where the pick holds no such target on that side.
+    #[cfg(feature = "controller")]
+    pub(crate) fn place_of(&self, page: &Self, side: Side) -> Option<u8> {
+        let own = match page.decode {
+            Some(decode) if side == Side::Decode => decode.target_index,
+            _ => page.record.lease.target_index,
+        };
+        let named = page.target_of(side, own)?;
+        let mut places = (0..).map_while(|at| Some((at, self.target_of(side, at)?)));
+        places.find_map(|(at, held)| (held == named).then_some(at))
+    }
+
     /// The lease `side` names and where that side stands. A pair holds a
     /// prefill side, the record's own lease and state, and a decode side;
     /// `None` for another side. A single's lease reads no side: it is its
@@ -316,6 +437,120 @@ impl Sides {
             Side::Decode => Some((decode.lease(&record.lease), decode.state)),
             Side::Single | Side::Encode => None,
         }
+    }
+
+    /// The read of the dispatch `said`, where that dispatch filed the lease
+    /// again: the store hands the lease as the end of its dispatch deadline
+    /// left it. The side the dispatch names stands released as abandoned:
+    /// the record's own side, a single's lease or a pair's prefill, or a
+    /// pair's decode. The lease had left its file, or it stood on file by
+    /// its other side, in flight, and the dispatch took the named side up
+    /// again there. A store hands a lease so with the one dispatch that
+    /// filed it again, and with no other: any other dispatch it tells of a
+    /// lease on file found the side it names waiting, or a decode side
+    /// chosen. `None` for any other word.
+    ///
+    /// The word is read first, and a dispatch reads the state of the one
+    /// side it names: no other word is asked a state.
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn filed_again_by(&self, said: Said) -> Option<Instant> {
+        let Said::Dispatched(dispatch, at) = said else {
+            return None;
+        };
+        let abandoned = |state| state == LeaseState::Released(ReleaseReason::Abandoned);
+        let named = match (dispatch.side, self.decode) {
+            (Side::Decode, Some(decode)) => abandoned(decode.state),
+            (Side::Prefill, _) | (_, None) => abandoned(self.record.state),
+            _ => false,
+        };
+        named.then_some(at)
+    }
+
+    /// The lease as its store filed it again ahead of the dispatch that
+    /// names it ([`Self::filed_again_by`]): each side the deadline's end
+    /// released stands issued. A decode side that stood chosen stands
+    /// chosen, a side in flight stays in flight, and a side that had ended
+    /// stands as it ended. The store remembers no pair a side of which
+    /// another word released as abandoned, and takes up no such side on
+    /// file, so each side that reads so here is one that end took.
+    /// The dispatch is told over this lease, by the rule of a lease on
+    /// file.
+    #[cfg(feature = "controller")]
+    pub(crate) fn issued_again(&self) -> Self {
+        let again = |state| match state {
+            LeaseState::Released(ReleaseReason::Abandoned) => LeaseState::Issued,
+            state => state,
+        };
+        Self {
+            record: LeaseRecord {
+                state: again(self.record.state),
+                ..self.record
+            },
+            decode: self.decode.map(|decode| DecodeSide {
+                state: again(decode.state),
+                ..decode
+            }),
+        }
+    }
+
+    /// Calls `told` with the issue of each side that stands issued, the
+    /// record's own first: for a lease its store filed again
+    /// ([`Self::issued_again`]), whose stages heard each of those sides
+    /// released at its deadline. Each call lends the side's lease as its
+    /// first issue was told under, and the pick as the file keeps it.
+    ///
+    /// - **A single's lease** is the record's own, under a pick of the
+    ///   targets the record keeps, each by its worker and its rank
+    ///   ([`Self::single_on_file`]).
+    /// - **A pair's prefill** is the record's own too. **Its decode side**
+    ///   is told under the lease the side lends ([`DecodeSide::lease`]),
+    ///   the one its first issue was told under: a side that stands chosen
+    ///   has no issue, and none is told. Both go under the pick a chosen
+    ///   decode's dispatch lends ([`Self::pick_on_file`]). That pick names
+    ///   its first target whatever the decode side keeps there, so a
+    ///   prefill told again reads its own target whatever target its decode
+    ///   side went to: a stage that books at its issue books the prefill's
+    ///   worker.
+    ///
+    /// Each pick states its sides' words of who hears, as the file keeps
+    /// them ([`LeaseRecord::untold`], [`DecodeSide::untold`]): the caller
+    /// asks the pick, as the teller of a first issue does. A file keeps no
+    /// position and no trace, so each target bears the default position
+    /// and the pick no trace beside its generation.
+    #[cfg(feature = "controller")]
+    pub(crate) fn with_issues(&self, mut told: impl FnMut(&Lease, &Decision)) {
+        let record = &self.record;
+        let own = record.own();
+        let targets = match &self.decode {
+            Some(decode) => self.pick_on_file(decode),
+            None => self.single_on_file(),
+        };
+        let pick = lent_pick(targets, own.generation);
+        if record.state.is_issued() {
+            told(&own, &pick);
+        }
+        if let Some(decode) = self.decode.filter(|decode| decode.state.is_issued()) {
+            told(&decode.lease(&record.lease), &pick);
+        }
+    }
+
+    /// The targets of a single's pick as its record keeps them, lent with
+    /// the issue of a lease its store filed again ([`Self::with_issues`]):
+    /// each target's worker and rank, in the pick's order, under the
+    /// record's word of who hears ([`LeaseRecord::untold`]).
+    #[cfg(feature = "controller")]
+    fn single_on_file(&self) -> Targets {
+        let record = &self.record;
+        let mut targets = targets_under(record.untold);
+        for (id, dp_rank) in (0..=u8::MAX).map_while(|index| record.target_at(index)) {
+            targets.push(Target {
+                id,
+                dp_rank,
+                ..Target::default()
+            });
+        }
+        targets
     }
 
     /// Calls `told` with a single's lease as a host that held its decision
@@ -337,13 +572,16 @@ impl Sides {
     ///   books.
     /// - **The pick** is one of no target: no word of a single carries its
     ///   pick to a stage. It says what the record says of who is told
-    ///   ([`LeaseRecord::untold`]), the one word of a pick a single's
-    ///   telling reads.
+    ///   ([`LeaseRecord::untold`]), and what the record keeps of the pick's
+    ///   statement (`Sides::stating`): the two words of a pick a single's
+    ///   telling reads. The statement is lent with a dispatch and with an
+    ///   end behind one, so that end gives back what the dispatch counted.
     /// - **The decode side** is a single's, as a guard lends it: no
     ///   session, the lease's own three sizes, never chosen.
     ///
     /// The view is made in this call's frame and lent there: no part of it
-    /// is moved, and no pick is built.
+    /// is moved. One pick is built, for such a word of a record that keeps
+    /// a statement of blocks held.
     #[inline]
     pub fn with_held_single<R>(
         &self,
@@ -372,12 +610,14 @@ impl Sides {
             dp_rank,
             ..Target::default()
         };
+        let stating = self.stating(said);
+        let decision = match &stating {
+            Some(stating) => stating,
+            None if record.untold => &UNTOLD_PICK,
+            None => &EMPTY_PICK,
+        };
         Some(told(&HeldDecision {
-            decision: if record.untold {
-                &UNTOLD_PICK
-            } else {
-                &EMPTY_PICK
-            },
+            decision,
             lease: &lease,
             index,
             target: &target,
@@ -392,8 +632,10 @@ impl Sides {
     }
 
     /// Calls `told` with a pair's lease as a host that held its decision
-    /// would lend it ([`HeldDecision`]), once for each side `said` is of,
-    /// with the word as it is said of that side. A served controller tells
+    /// would lend it ([`HeldDecision`]): once for each side `said` is of,
+    /// with the word as it is said of that side, and once in all for a
+    /// release that names no side where both sides are issued or
+    /// dispatched, with the word as it is said. A served controller tells
     /// a pair's words through this view, by the rule a guard's lease is
     /// told by. No call for a single's lease, which is no pair's.
     ///
@@ -403,9 +645,12 @@ impl Sides {
     /// - **An end** is lent for a side that is issued or dispatched, and a
     ///   release for a decode side still chosen that it names alone: a
     ///   second end of a side, and a completion of a decode side still
-    ///   chosen, call nothing. A release that names no side is lent
-    ///   once for each such side, the prefill's first, and each call's
-    ///   word names its side.
+    ///   chosen, call nothing. A release that names no side is lent once
+    ///   where both sides are issued or dispatched, under the word that
+    ///   names none, with the decode side's first target: the rule a
+    ///   guard's lease is told by then tells the session table both of
+    ///   them ahead of any stage. Where one such side stands, it is lent
+    ///   as that side's word.
     /// - **A dispatch** is lent for the side it names, where its index
     ///   names a target of the pick on that side. A word on a side a pair
     ///   does not hold calls nothing.
@@ -418,17 +663,26 @@ impl Sides {
     ///   prefill's worker and rank, with the decode's in its pair. A
     ///   dispatch names both by its frame's index. An end names the worker
     ///   each side books. The index is the dispatch's, and at an end the
-    ///   side's own.
+    ///   side's own: the prefill's where one release ends both sides.
     /// - **The decode side** is the file's: its session, its token count,
     ///   and whether it stands chosen. Its two text sizes are the record's
     ///   lease's. A frame states a count and no text's length, so a
     ///   controller files every lease with neither, and the file keeps no
     ///   second pair of them for the side.
+    /// - **Each side's word** stands in every pick lent, as a decision's
+    ///   pick states it: the record's own for the prefill side
+    ///   ([`LeaseRecord::untold`]), and the decode side's on each pair
+    ///   ([`DecodeSide::untold`]). The rule reads the word of the side a
+    ///   call is of (`lease_events::stages_hear`), as off a guard's pick.
     /// - **The pick** is one of no target with a word of the prefill side,
-    ///   which reads none. With a word of the decode side it is the pick's
+    ///   which reads none. With the prefill's dispatch it states what the
+    ///   record keeps of the pick's statement (`Sides::stating`), which
+    ///   is of the prefill. With a word of the decode side it is the pick's
     ///   first target as the rule reads it: the decode the side's lease
     ///   books, by its id, with the side's own session verdict, but for a
-    ///   release behind a dispatch on another worker (below). The release
+    ///   release behind a dispatch on another worker (below). A release
+    ///   that names no side and ends two live sides is lent that first
+    ///   target, as the decode side's own release is. The release
     ///   of a prefill whose decode stands chosen ends that side with it and
     ///   is lent that first target too, as a release that names such a
     ///   decode alone is: no stage heard of the side, and neither word
@@ -498,6 +752,9 @@ impl Sides {
             SessionVerdict::Claimed(first) => first,
             _ => decode.target,
         };
+        // Each side's own word, as its issue filed it: a pick states the
+        // prefill side's, and its pairs the decode side's.
+        let (untold, empty, placing) = self.words(decode);
         // The pick of a decode side's word: its first target alone, which
         // names the decode `first`. It states the side's verdict where
         // `first` is the decode the side was issued on, and none on
@@ -509,17 +766,21 @@ impl Sides {
             } else {
                 DecodeVerdict::NONE
             };
-            let mut targets = Targets::new();
-            targets.push(pair_target(prefill, Some((first, 0)), verdict));
+            let mut targets = targets_under(untold);
+            targets.push(pair_target(prefill, Some((first, 0)), verdict, placing));
             lent_pick(targets, lease.generation)
         };
         let named = match said {
             Said::Dispatched(dispatch, _) => {
                 let index = dispatch.target_index;
                 let (to, paired) = (record.target_at(index), decode.target_at(index));
-                let target = pair_target(to.unwrap_or(prefill), paired, DecodeVerdict::NONE);
+                let none = DecodeVerdict::NONE;
+                let target = pair_target(to.unwrap_or(prefill), paired, none, placing);
                 match dispatch.side {
-                    Side::Prefill if to.is_some() => lend(&EMPTY_PICK, index, target, said),
+                    Side::Prefill if to.is_some() => {
+                        let stating = self.stating(said);
+                        lend(stating.as_ref().unwrap_or(empty), index, target, said);
+                    }
                     // The side's issue too: its pick goes to the stages.
                     Side::Decode if paired.is_some() && side.chosen => {
                         let pick = lent_pick(self.pick_on_file(decode), lease.generation);
@@ -536,24 +797,36 @@ impl Sides {
             Said::Released(named, _) => named,
         };
         // An end is of each side the word names that is issued or
-        // dispatched, the prefill's first. A release names its side.
+        // dispatched. A release that names no side and ends two live sides
+        // is lent once, as it is said: the rule then tells the session
+        // table both of them ahead of any stage. Any other end is lent a
+        // side, and a release names its side.
         let ends = |side| named.is_none_or(|named| named == side);
         let of = |side| match said {
             Said::Released(_, reason) => Said::Released(Some(side), reason),
             said => said,
         };
-        let target = pair_target(prefill, Some(stands), DecodeVerdict::NONE);
-        if ends(Side::Prefill) && record.state.is_live() {
+        let target = pair_target(prefill, Some(stands), DecodeVerdict::NONE, placing);
+        let ends_prefill = ends(Side::Prefill) && record.state.is_live();
+        // A release that names a decode still chosen ends that side too.
+        let named_chosen = side.chosen && matches!(said, Said::Released(Some(Side::Decode), _));
+        let ends_decode = ends(Side::Decode) && (decode.state.is_live() || named_chosen);
+        if ends_prefill && ends_decode {
+            // One word ends both live sides: its pick names the worker
+            // the decode side stands on, and it bears the prefill's index.
+            let pick = first_alone(decode.target);
+            lend(&pick, lease.target_index, target, said);
+            return;
+        }
+        if ends_prefill {
             // A decode that stands chosen leaves with its prefill's
             // release: the word names the decode the side is filed on.
             let leaves = side.chosen && matches!(said, Said::Released(..));
             let pick = leaves.then(|| first_alone(decode.target));
-            let pick = pick.as_ref().unwrap_or(&EMPTY_PICK);
+            let pick = pick.as_ref().unwrap_or(empty);
             lend(pick, lease.target_index, target, of(Side::Prefill));
         }
-        // A release that names a decode still chosen ends that side too.
-        let named_chosen = side.chosen && matches!(said, Said::Released(Some(Side::Decode), _));
-        if ends(Side::Decode) && (decode.state.is_live() || named_chosen) {
+        if ends_decode {
             // A release names the worker the side stands on.
             let first = match said {
                 Said::Released(..) => decode.target,
@@ -564,33 +837,124 @@ impl Sides {
         }
     }
 
+    /// The pick lent with `said` where the word reads what the record
+    /// keeps of its decision's pick (`PickRecord::stating`): no target,
+    /// under no trace, and that statement, which is of the pick's first
+    /// target. A count of sends that credits a send's remainder reads it
+    /// at two words. The dispatch of a single, or of a pair's prefill,
+    /// counts the send less what its worker holds
+    /// (`lease_events::holding`), on the pick's first target alone. The
+    /// end of a single's send gives back what that dispatch put in: its
+    /// completion, and a release that finds the lease dispatched, which no
+    /// completion follows (`lease_events::released_send_ended`). An end
+    /// that read no statement took the whole prompt out of the count.
+    ///
+    /// `None` for an end that no dispatch came ahead of, which ends no
+    /// send, for a record that keeps no statement or keeps a miss, which
+    /// credits nothing, and for a side kept from its profile
+    /// ([`LeaseRecord::untold`]), whose dispatch no count takes: each is
+    /// lent the pick it was. A pair's words ask at the prefill's dispatch
+    /// alone ([`Self::with_held_pair`]).
+    #[inline]
+    fn stating(&self, said: Said) -> Option<Decision> {
+        let stated = self.record.picked.stated;
+        let holds = stated.blocks != 0 && !self.record.untold;
+        // A record that keeps no statement tests no more than it did.
+        let reads = holds
+            && (matches!(said, Said::Dispatched(..))
+                || matches!(self.record.state, LeaseState::Dispatched { .. }));
+        reads.then(|| {
+            let mut targets = Targets::new();
+            targets.state(stated);
+            lent_pick(targets, 0)
+        })
+    }
+
     /// The targets of a pair's pick as its record keeps them, lent with
     /// the dispatch that is the issue of a decode side no call issued
-    /// ([`Self::with_held_pair`]): every target's two workers and their
-    /// ranks, the first pair alone stating the side's session verdict.
+    /// ([`Self::with_held_pair`]), and with an issue told again
+    /// (`Sides::with_issues`): every target's two workers and their ranks,
+    /// the first pair alone stating the side's session verdict. The pick
+    /// ends at the first target either side keeps none at.
+    ///
+    /// One target is named with no pair: the first, where the decode side
+    /// went to another target. Such a side keeps no first target: the
+    /// worker it went to stands in that one's place
+    /// ([`DecodeSide::target`]). The first target then bears no pair, as
+    /// the target of a prefill's dispatch said behind that move bears
+    /// none, and no pair states the verdict: a claim names the first
+    /// decode alone. So a prefill whose issue is told again beside such a
+    /// side reads its own target at its lease's index. No word of the
+    /// decode side goes under that pick: a side that went to a target was
+    /// dispatched, and stands issued no more. So nothing asks that pick
+    /// the decode side's word of who hears, which a pick states in its
+    /// first pair (`Pick::decode_untold`).
     fn pick_on_file(&self, decode: &DecodeSide) -> Targets {
-        let named = |index| Some((self.record.target_at(index)?, decode.target_at(index)?));
+        let named = |index: u8| {
+            let paired = decode.target_at(index);
+            let prefill = self.record.target_at(index)?;
+            (index == 0 || paired.is_some()).then_some((prefill, paired))
+        };
         let mut verdict = DecodeVerdict::of(decode.session_verdict);
-        let mut targets = Targets::new();
+        let (untold, _, placing) = self.words(decode);
+        let mut targets = targets_under(untold);
         for (prefill, paired) in (0..=u8::MAX).map_while(named) {
-            targets.push(pair_target(prefill, Some(paired), mem::take(&mut verdict)));
+            let verdict = mem::take(&mut verdict);
+            targets.push(pair_target(prefill, paired, verdict, placing));
         }
         targets
+    }
+
+    /// Each side's own word as a pick lent of a pair's lease states it
+    /// ([`Self::with_held_pair`]): the prefill side's
+    /// ([`LeaseRecord::untold`]), which the targets a pick starts from
+    /// state ([`targets_under`]), the pick of no target under that word,
+    /// and what each pair says of `decode`'s ([`DecodeSide::untold`]).
+    ///
+    /// No pair lent says the canary's bit ([`DecodePlacing::under_canary`]).
+    /// The memory store keeps a pair's word of its canary for the pair's
+    /// decode call alone, and no record here holds it.
+    fn words(&self, decode: &DecodeSide) -> (bool, &'static Decision, DecodePlacing) {
+        let placing = if decode.untold {
+            DecodePlacing::RULE_UNTOLD
+        } else {
+            DecodePlacing::STAGES
+        };
+        let empty = if self.record.untold {
+            &UNTOLD_PICK
+        } else {
+            &EMPTY_PICK
+        };
+        (self.record.untold, empty, placing)
+    }
+}
+
+/// The targets a pick lent of a pair's lease starts from, under its
+/// prefill side's word: made where a pick is built, as a pick of a told
+/// side always was.
+const fn targets_under(untold: bool) -> Targets {
+    if untold {
+        Targets::untold()
+    } else {
+        Targets::new()
     }
 }
 
 /// A pair's target as a file of leases names it: the prefill's worker and
-/// rank, with the decode's in its pair, which states `decode_verdict`. A
-/// file keeps no position, and each bears the default one, 0.
+/// rank, with the decode's in its pair, which states `decode_verdict` and
+/// the decode side's own word, `decode_placing`. A file keeps no position,
+/// and each bears the default one, 0.
 fn pair_target(
     (id, dp_rank): (WorkerId, u16),
     decode: Option<(WorkerId, u16)>,
     decode_verdict: DecodeVerdict,
+    decode_placing: DecodePlacing,
 ) -> Target {
     let pair = decode.map(|(decode_id, decode_dp_rank)| Pair {
         decode_id,
         decode_dp_rank,
         decode_verdict,
+        decode_placing,
         ..Pair::default()
     });
     Target {
@@ -606,7 +970,8 @@ fn pair_target(
 /// target, under no trace. A file keeps of a single's pick the workers a
 /// dispatch names by its index, and lists none of them for a word: no word
 /// of a single carries its pick to a stage. The release of a prefill whose
-/// decode stands chosen is lent the decode side's first target in its place.
+/// decode stands chosen is lent the decode side's first target in its place,
+/// and so is a release that names no side and ends two live sides.
 static EMPTY_PICK: Decision = lent_pick(Targets::new(), 0);
 
 /// [`EMPTY_PICK`] for a lease whose request is kept from its profile

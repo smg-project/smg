@@ -115,16 +115,41 @@ impl McpMetrics {
     }
 
     /// Get latency stats for a specific tool.
+    ///
+    /// A dynamic server's tool has stats only while a connection to that
+    /// server is pooled.
     pub fn tool_latency(&self, tool: &QualifiedToolName) -> Option<LatencySnapshot> {
         self.tool_latencies.get(tool).map(|stats| stats.snapshot())
     }
 
     /// Get latency stats for all tools.
+    ///
+    /// A dynamic server's tools are listed only while a connection to that
+    /// server is pooled.
     pub fn all_tool_latencies(&self) -> Vec<(QualifiedToolName, LatencySnapshot)> {
         self.tool_latencies
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().snapshot()))
             .collect()
+    }
+
+    /// Drops the latency stats of every tool of `server_key`.
+    pub(crate) fn forget_server_latencies(&self, server_key: &str) {
+        self.tool_latencies
+            .retain(|tool, _| tool.server_key() != server_key);
+    }
+
+    /// Drops the latency stats of `tool` unless `held` answers true. `held`
+    /// runs with the whole shard of the latency map write-locked, so no
+    /// record of a tool that is held again lands between that read and the
+    /// removal. It must stay short and must not read or record these stats
+    /// itself: the lock is not reentrant.
+    pub(crate) fn forget_tool_latency_unless(
+        &self,
+        tool: &QualifiedToolName,
+        held: impl FnOnce() -> bool,
+    ) {
+        self.tool_latencies.remove_if(tool, |_, _| !held());
     }
 
     /// Reset all metrics to zero.

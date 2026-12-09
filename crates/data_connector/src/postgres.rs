@@ -16,12 +16,13 @@ use crate::{
     config::PostgresConfig,
     context::current_extra_columns,
     core::{
-        make_item_id, sql_string_list, ConditionalStore, Conversation, ConversationId,
-        ConversationItem, ConversationItemId, ConversationItemResult, ConversationItemStorage,
-        ConversationItemStorageError, ConversationMetadata, ConversationResult,
-        ConversationStorage, ConversationStorageError, ListParams, NewConversation,
-        NewConversationItem, ResponseId, ResponseResult, ResponseStorage, ResponseStorageError,
-        SortOrder, StoredResponse, TERMINAL_RESPONSE_STATUSES,
+        id_held_by_another_record, make_item_id, sql_string_list, unmoved_store_outcome,
+        ConditionalStore, Conversation, ConversationId, ConversationItem, ConversationItemId,
+        ConversationItemResult, ConversationItemStorage, ConversationItemStorageError,
+        ConversationMetadata, ConversationResult, ConversationStorage, ConversationStorageError,
+        ListParams, NewConversation, NewConversationItem, ResponseId, ResponseResult,
+        ResponseStorage, ResponseStorageError, SortOrder, StoredResponse,
+        TERMINAL_RESPONSE_STATUSES,
     },
     factory::StoreContactError,
     postgres_migrations::POSTGRES_HISTORY_MIGRATIONS,
@@ -1639,10 +1640,21 @@ fn nul_safe_json_text(col_raw: &str, field: &str) -> String {
     format!("{}::json->>'{field}'", nul_safe_json_document(col_raw))
 }
 
+/// The condition that the row's `tenant` column holds the tenant of the write
+/// (its parameter, in the columns' order), no tenant equal to no tenant
+/// alone; none where the write has no such column.
+fn same_tenant_sql(col_names: &[&str], tenant: Option<&str>) -> Option<String> {
+    let tenant = tenant?;
+    let param = col_names.iter().position(|col| *col == tenant)? + 1;
+    Some(format!("{tenant} IS NOT DISTINCT FROM ${param}"))
+}
+
 /// The statement of the upsert path: the row is inserted, or every other
-/// column of the row under the id (the first column) is replaced;
-/// `DO NOTHING` when the id is the only column.
-fn upsert_sql(table: &str, col_names: &[&str]) -> String {
+/// column of the row under the id (the first column) is replaced, while the
+/// row's `tenant` column holds the tenant of the write (the statement then
+/// moves no row for an id another tenant holds); `DO NOTHING` when the id is
+/// the only column.
+fn upsert_sql(table: &str, col_names: &[&str], tenant: Option<&str>) -> String {
     let placeholders = param_placeholders(col_names.len());
     let id_col = col_names.first().copied().unwrap_or("id");
     let columns = col_names.join(", ");
@@ -1656,19 +1668,25 @@ fn upsert_sql(table: &str, col_names: &[&str]) -> String {
             "INSERT INTO {table} ({columns}) VALUES ({placeholders}) ON CONFLICT ({id_col}) DO NOTHING"
         );
     }
+    let guard = tenant
+        .filter(|tenant| col_names.contains(tenant))
+        .map(|tenant| format!(" WHERE {table}.{tenant} IS NOT DISTINCT FROM EXCLUDED.{tenant}"))
+        .unwrap_or_default();
     format!(
-        "INSERT INTO {table} ({columns}) VALUES ({placeholders}) ON CONFLICT ({id_col}) DO UPDATE SET {}",
+        "INSERT INTO {table} ({columns}) VALUES ({placeholders}) ON CONFLICT ({id_col}) DO UPDATE SET {}{guard}",
         updates.join(", ")
     )
 }
 
 /// The data statement of the locked path, run once the advisory lock is
-/// held: an UPDATE of every column of the rows under the id, then the INSERT
-/// when no row moved, as one statement. Neither part needs a unique index.
-/// The id is assigned to itself so every parameter takes its type from the
-/// SET list (the INSERT's select list reuses them) and the list is never
-/// empty.
-fn locked_merge_sql(table: &str, col_names: &[&str]) -> String {
+/// held: an UPDATE of every column of the rows under the id while their
+/// `tenant` column holds the tenant of the write, and the INSERT when no row
+/// stands under the id, as one statement that selects one row per row
+/// written (none for an id another tenant holds). Neither part needs a
+/// unique index. The id is assigned to itself so every parameter takes its
+/// type from the SET list (the INSERT's select list reuses them) and the
+/// list is never empty.
+fn locked_merge_sql(table: &str, col_names: &[&str], tenant: Option<&str>) -> String {
     let placeholders = param_placeholders(col_names.len());
     let id_col = col_names.first().copied().unwrap_or("id");
     let assignments: Vec<String> = col_names
@@ -1676,9 +1694,14 @@ fn locked_merge_sql(table: &str, col_names: &[&str]) -> String {
         .enumerate()
         .map(|(i, col)| format!("{col} = ${}", i + 1))
         .collect();
+    let guard = same_tenant_sql(col_names, tenant)
+        .map(|same| format!(" AND {same}"))
+        .unwrap_or_default();
     format!(
-        "WITH upd AS (UPDATE {table} SET {} WHERE {id_col} = $1 RETURNING 1) \
-         INSERT INTO {table} ({}) SELECT {placeholders} WHERE NOT EXISTS (SELECT 1 FROM upd)",
+        "WITH upd AS (UPDATE {table} SET {} WHERE {id_col} = $1{guard} RETURNING 1), \
+         ins AS (INSERT INTO {table} ({}) SELECT {placeholders} \
+         WHERE NOT EXISTS (SELECT 1 FROM {table} WHERE {id_col} = $1) RETURNING 1) \
+         SELECT 1 FROM upd UNION ALL SELECT 1 FROM ins",
         assignments.join(", "),
         col_names.join(", ")
     )
@@ -1809,15 +1832,18 @@ impl ResponseStorage for PostgresResponseStorage {
         let extra_cols: Vec<(&str, Option<String>)> = resolve_extra_column_values(s, &hook_extra);
         let (col_names, params) = write_columns(s, &response, &previous_id, &extra_cols);
         let response_id = response.id.clone();
+        let tenant = (!s.is_skipped("tenant")).then(|| s.col("tenant"));
 
         let mut client = self.client().await?;
         let store_err = ResponseStorageError::from_pg;
         // The statement is prepared once per pooled connection (the cache
         // keeps it), so a store on the upsert path is one round trip.
         let rows = match self.store_path {
-            StorePath::Upsert => execute_cached(&client, &upsert_sql(&table, &col_names), &params)
-                .await
-                .map_err(store_err)?,
+            StorePath::Upsert => {
+                execute_cached(&client, &upsert_sql(&table, &col_names, tenant), &params)
+                    .await
+                    .map_err(store_err)?
+            }
             StorePath::LockedMerge => {
                 // One READ COMMITTED transaction: the statement takes its
                 // snapshot once the lock is held, so it sees the row of every
@@ -1832,12 +1858,12 @@ impl ResponseStorage for PostgresResponseStorage {
                 tx.batch_execute(&lock_sql(store_lock_key(&response_id.0)))
                     .await
                     .map_err(store_err)?;
-                let sql = locked_merge_sql(&table, &col_names);
+                let sql = locked_merge_sql(&table, &col_names, tenant);
                 let stmt = tx.prepare_cached(&sql).await.map_err(store_err)?;
                 // A stale statement fails the transaction (no second try
                 // inside it); its entry goes, so the next store on this
                 // connection prepares the statement afresh.
-                let inserted = tx
+                let written = tx
                     .execute(&stmt, &params)
                     .await
                     .inspect_err(|error| {
@@ -1847,9 +1873,13 @@ impl ResponseStorage for PostgresResponseStorage {
                     })
                     .map_err(store_err)?;
                 tx.commit().await.map_err(store_err)?;
-                inserted
+                written
             }
         };
+        // A row under the id moved by neither part: another tenant holds it.
+        if tenant.is_some() && rows == 0 {
+            return Err(id_held_by_another_record());
+        }
         tracing::debug!(
             path = ?self.store_path,
             rows,
@@ -1868,8 +1898,18 @@ impl ResponseStorage for PostgresResponseStorage {
         let hook_extra = current_extra_columns().unwrap_or_default();
         let extra_cols: Vec<(&str, Option<String>)> = resolve_extra_column_values(s, &hook_extra);
         let (col_names, params) = write_columns(s, &response, &previous_id, &extra_cols);
-        let open = open_predicate_for(s);
-        let sql = update_if_open_sql(&table, &col_names, open.as_deref());
+        let tenant = (!s.is_skipped("tenant")).then(|| s.col("tenant"));
+        let same_tenant = same_tenant_sql(&col_names, tenant);
+        let condition = [open_predicate_for(s), same_tenant.clone()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let sql = update_if_open_sql(
+            &table,
+            &col_names,
+            (!condition.is_empty()).then_some(condition.as_str()),
+        );
 
         let client = self.client().await?;
         let rows = execute_cached(&client, &sql, &params)
@@ -1878,12 +1918,10 @@ impl ResponseStorage for PostgresResponseStorage {
         if rows > 0 {
             return Ok(ConditionalStore::Stored);
         }
-        // Nothing moved: the record is closed, or gone.
+        // Nothing moved: the record is closed, gone or another tenant's.
         drop(client);
-        Ok(match self.get_response(&response.id).await? {
-            Some(current) => ConditionalStore::Closed(Box::new(current)),
-            None => ConditionalStore::Missing,
-        })
+        let writer = same_tenant.map(|_| response.tenant.as_deref());
+        unmoved_store_outcome(self.get_response(&response.id).await?, writer)
     }
 
     async fn update_response_object_if_open(

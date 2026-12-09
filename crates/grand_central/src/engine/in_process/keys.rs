@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use smg_worker::identity::basic::Worker;
 
-use super::place::Made;
+use super::made::Made;
 use crate::engine::{
     decision::Decision,
     framework::{Engine, PoolRows},

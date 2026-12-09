@@ -5,6 +5,7 @@ use super::{
     *,
 };
 use crate::{
+    health::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig},
     test_support::{assert_metric, gone, held, render_with_recorder, sorted_series},
     worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
 };
@@ -619,6 +620,37 @@ fn kept_worker_outcome_counters_follow_the_workers_registrations() {
     handles::reset();
 }
 
+/// A breaker record writes its outcome and its two consecutive counts,
+/// with the handles kept or built per call, and renders the same series
+/// either way.
+#[test]
+fn a_breaker_record_renders_the_same_series_kept_and_built() {
+    let record = |keep: bool| {
+        render_with_recorder(|| {
+            handles::force_on_this_thread(Some(keep));
+            let breaker = CircuitBreaker::with_config_and_label(
+                CircuitBreakerConfig::default(),
+                "http://w1".to_string(),
+            );
+            for success in [true, true, false] {
+                breaker.record_outcome(success);
+            }
+            assert!(breaker.record_outcome_while_closed(false));
+            handles::reset();
+        })
+    };
+    let kept = record(true);
+    assert_eq!(sorted_series(&kept), sorted_series(&record(false)));
+    for expected in [
+        "smg_worker_cb_outcomes_total{worker=\"http://w1\",outcome=\"success\"} 2",
+        "smg_worker_cb_outcomes_total{worker=\"http://w1\",outcome=\"failure\"} 2",
+        "smg_worker_cb_consecutive_failures{worker=\"http://w1\"} 2",
+        "smg_worker_cb_consecutive_successes{worker=\"http://w1\"} 0",
+    ] {
+        assert!(kept.contains(expected), "{expected} missing:\n{kept}");
+    }
+}
+
 /// The KV-event set a batch moves, recorded through kept handles, renders
 /// exactly as it does with a key built per record: the same series with
 /// the same values, each worker's own.
@@ -661,6 +693,40 @@ fn the_kv_event_set_renders_the_same_through_kept_handles() {
         assert!(
             kept.lines().any(|line| line == expected),
             "missing {expected} in:\n{kept}"
+        );
+    }
+}
+
+/// The records of an applied batch, taken through one lookup of the
+/// worker's handles, render as its separate records of blocks, lag and
+/// batch do, kept and built; a count of zero and an unknown lag record
+/// nothing.
+#[test]
+fn an_applied_batch_renders_as_its_separate_records() {
+    let separate = || {
+        Metrics::record_kv_event_blocks("grpc://w:1", "stored", 3);
+        Metrics::record_kv_event_blocks("grpc://w:1", "removed", 1);
+        Metrics::record_kv_event_lag("grpc://w:1", 0.25);
+        Metrics::record_kv_event_batch("grpc://w:1", "applied");
+        Metrics::record_kv_event_batch("grpc://w:2", "load_only");
+    };
+    let applied = || {
+        Metrics::record_kv_event_applied("grpc://w:1", "stored", 3, 1, Some(0.25), "applied");
+        Metrics::record_kv_event_applied("grpc://w:2", "stored", 0, 0, None, "load_only");
+    };
+    for keep in [false, true] {
+        let render = |records: &dyn Fn()| {
+            render_with_recorder(|| {
+                handles::force_on_this_thread(Some(keep));
+                records();
+                handles::reset();
+            })
+        };
+        let (got, want) = (render(&applied), render(&separate));
+        assert_eq!(sorted_series(&got), sorted_series(&want), "keep {keep}");
+        assert!(
+            got.contains("smg_kv_event_lag_seconds_count{worker=\"grpc://w:1\"} 1"),
+            "keep {keep}:\n{got}"
         );
     }
 }

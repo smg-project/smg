@@ -16,7 +16,7 @@ use super::{encoder_cache, media::process_media_refs, State};
 use crate::{
     choice::{Plain, Shape, StopMatched},
     load_tracker::{rank_of, ChoiceLoad, PendingGuard, PrefillProbe},
-    stop_match::stop_decoder,
+    stop_match::RequestStops,
     stream::{Choices, RequestStream},
     BoxStream,
 };
@@ -364,7 +364,7 @@ async fn submit(
     client.adopt_tokenizer_eos(tokenizer);
     fold_tokenizer_eos_backstop(&mut req, tokenizer);
     drop_unsampleable_derived_stops(&mut req, caller_stop_count, state.model.vocab_size);
-    let decoder = stop_decoder(state.tokenizer(), &stops, skip_special_tokens)?;
+    let stop_rules = RequestStops::new(state.tokenizer(), &stops, skip_special_tokens)?;
 
     // Admission ends here: the add is on the wire before `submit_with_aux`
     // returns, and an `n > 1` fan-out has live subs while later ones are
@@ -417,11 +417,9 @@ async fn submit(
     );
     let mut choices = Choices::new();
     for sub in subs {
-        // Each choice decodes its own text: the matcher is per sequence.
-        let decoder = match &decoder {
-            Some(_) => stop_decoder(state.tokenizer(), &stops, skip_special_tokens)?,
-            None => None,
-        };
+        // Each choice decodes its own text: the matcher is per sequence, over
+        // the request's one build of its stops.
+        let decoder = stop_rules.as_ref().map(RequestStops::decoder);
         // Each choice's engine request went to its own rank (an unpinned
         // fan-out is placed per choice): its tokens are credited there. Its
         // prefill sample comes from the engine's timing, so its probe stays

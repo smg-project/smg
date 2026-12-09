@@ -1,10 +1,11 @@
 //! Proto-to-OpenAI logprob conversion functions.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, convert::Infallible, ops::Range, sync::Arc};
 
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::common::{ChatLogProbs, ChatLogProbsContent, LogProbs, TopLogProb};
 
+use super::in_chunks;
 use crate::routers::grpc::proto_wrapper::{ProtoInputLogProbs, ProtoOutputLogProbs};
 
 /// Convert an output's logprobs, read in place on the engine message, to the
@@ -20,32 +21,92 @@ pub(crate) fn convert_proto_logprobs(
     requested: Option<usize>,
     decode_token: impl Fn(u32) -> String,
 ) -> ChatLogProbs {
-    let mut content_items = Vec::with_capacity(proto_logprobs.len());
+    let count = proto_logprobs.len();
+    let mut content_items = Vec::with_capacity(count);
+    push_chat_rows(
+        &mut content_items,
+        proto_logprobs,
+        0..count,
+        requested,
+        &decode_token,
+    );
+    chat_rows(content_items)
+}
 
-    for position in proto_logprobs.positions() {
+/// [`convert_proto_logprobs`] for a whole answer that is not streamed: the
+/// same rows, built a chunk of positions at a time, the request's task handing
+/// the runtime worker back between two chunks ([`in_chunks`]).
+pub(crate) async fn chat_logprobs_in_chunks(
+    proto_logprobs: ProtoOutputLogProbs<'_>,
+    requested: Option<usize>,
+    decode_token: impl Fn(u32) -> String,
+) -> ChatLogProbs {
+    let mut content_items = Vec::with_capacity(proto_logprobs.len());
+    let _ = in_chunks(proto_logprobs.len(), |chunk| {
+        push_chat_rows(
+            &mut content_items,
+            proto_logprobs,
+            chunk,
+            requested,
+            &decode_token,
+        );
+        Ok::<_, Infallible>(false)
+    })
+    .await;
+    chat_rows(content_items)
+}
+
+/// The chat logprobs of `content_items`: no list where there is no row.
+fn chat_rows(content_items: Vec<ChatLogProbsContent>) -> ChatLogProbs {
+    ChatLogProbs::Detailed {
+        content: (!content_items.is_empty()).then_some(content_items),
+        refusal: None,
+    }
+}
+
+/// The rows of the positions `positions` of `proto_logprobs`, appended to
+/// `content_items`.
+fn push_chat_rows(
+    content_items: &mut Vec<ChatLogProbsContent>,
+    proto_logprobs: ProtoOutputLogProbs<'_>,
+    positions: Range<usize>,
+    requested: Option<usize>,
+    decode_token: &impl Fn(u32) -> String,
+) {
+    for position in positions.filter_map(|index| proto_logprobs.position(index)) {
         let token_text = decode_token(position.token_id);
         let bytes = Some(token_text.as_bytes().to_vec());
 
         // The position's candidates, in the engine's order, cut to the requested
-        // count before any is decoded: the list is sized from the cut.
-        let top_logprobs = position
+        // count before any is decoded: the list is sized from the cut, where a
+        // collect would start a short list at four entries. An empty cut, the
+        // usual request, skips the sizing call. A cut of three keeps the room
+        // of four: three entries round up to a smaller allocator size class,
+        // whose thread cache refills more often when a response builds many
+        // rows at once.
+        let kept = position
             .top_logprobs
-            .iter()
-            .take(requested.unwrap_or(usize::MAX))
-            .map(|(token_id, logprob)| {
+            .len()
+            .min(requested.unwrap_or(usize::MAX));
+        let top_logprobs = if kept == 0 {
+            Vec::new()
+        } else {
+            let mut top_logprobs = Vec::with_capacity(if kept == 3 { 4 } else { kept });
+            for (token_id, logprob) in position.top_logprobs.iter().take(kept) {
                 let text = if token_id == position.token_id {
                     token_text.clone()
                 } else {
                     decode_token(token_id)
                 };
                 let bytes = Some(text.as_bytes().to_vec());
-                TopLogProb {
+                top_logprobs.push(TopLogProb {
                     token: text,
                     logprob,
                     bytes,
-                }
-            })
-            .collect();
+                });
+            }
+            top_logprobs
+        };
 
         content_items.push(ChatLogProbsContent {
             token: token_text,
@@ -53,11 +114,6 @@ pub(crate) fn convert_proto_logprobs(
             bytes,
             top_logprobs,
         });
-    }
-
-    ChatLogProbs::Detailed {
-        content: (!content_items.is_empty()).then_some(content_items),
-        refusal: None,
     }
 }
 
@@ -130,18 +186,31 @@ pub(crate) fn convert_generate_output_logprobs(
 /// Generate format: [[logprob, token_id, ...], [logprob, token_id, ...], ...]
 /// First token has null logprob: [[null, token_id], [logprob, token_id], ...]
 pub(crate) fn convert_generate_input_logprobs(
-    proto_logprobs: &ProtoInputLogProbs,
+    proto_logprobs: &ProtoInputLogProbs<'_>,
 ) -> Vec<Vec<Option<f64>>> {
-    proto_logprobs
-        .token_logprobs
-        .iter()
-        .zip(proto_logprobs.token_ids.iter())
-        .map(|(&token_logprob, &token_id)| {
-            // token_logprob is Option<f32> in unified type
-            let logprob_value = token_logprob.map(|v| v as f64);
-            vec![logprob_value, Some(token_id as f64)]
-        })
-        .collect()
+    let entry = |token_logprob: Option<f32>, token_id: u32| {
+        vec![token_logprob.map(|v| v as f64), Some(token_id as f64)]
+    };
+    match proto_logprobs {
+        ProtoInputLogProbs::Sglang(lp) => lp
+            .token_logprobs
+            .iter()
+            .zip(lp.token_ids.iter())
+            .map(|(token_logprob, &token_id)| entry(token_logprob.value, token_id))
+            .collect(),
+        ProtoInputLogProbs::Vllm(lp) => lp
+            .token_logprobs
+            .iter()
+            .zip(lp.token_ids.iter())
+            .map(|(token_logprob, &token_id)| entry(token_logprob.value, token_id))
+            .collect(),
+        // First token has None logprob (no prior context)
+        ProtoInputLogProbs::Trtllm(records) => records
+            .iter()
+            .enumerate()
+            .map(|(i, lp)| entry(if i == 0 { None } else { Some(lp.logprob) }, lp.token_id))
+            .collect(),
+    }
 }
 
 /// Convert an output's logprobs, read in place on the engine message, to the
@@ -181,14 +250,67 @@ pub(crate) fn completion_logprobs(
     decode_token: impl Fn(u32) -> String,
 ) -> LogProbs {
     let count = proto_logprobs.len();
-    let mut logprobs = LogProbs {
+    let mut logprobs = no_rows(count);
+    push_rows(
+        &mut logprobs,
+        proto_logprobs,
+        0..count,
+        top_logprobs,
+        text_offset,
+        &decode_token,
+    );
+    logprobs
+}
+
+/// [`completion_logprobs`] for a whole answer that is not streamed: the same
+/// rows, built a chunk of positions at a time, the request's task handing the
+/// runtime worker back between two chunks ([`in_chunks`]). In one piece a
+/// long answer's rows hold the worker for as long as they take: a decode per
+/// candidate and a map per position.
+pub(crate) async fn completion_logprobs_in_chunks(
+    proto_logprobs: ProtoOutputLogProbs<'_>,
+    top_logprobs: u32,
+    text_offset: &mut u32,
+    decode_token: impl Fn(u32) -> String,
+) -> LogProbs {
+    let mut logprobs = no_rows(proto_logprobs.len());
+    let _ = in_chunks(proto_logprobs.len(), |chunk| {
+        push_rows(
+            &mut logprobs,
+            proto_logprobs,
+            chunk,
+            top_logprobs,
+            text_offset,
+            &decode_token,
+        );
+        Ok::<_, Infallible>(false)
+    })
+    .await;
+    logprobs
+}
+
+/// No row yet, with room for `count` of them.
+fn no_rows(count: usize) -> LogProbs {
+    LogProbs {
         tokens: Vec::with_capacity(count),
         token_logprobs: Vec::with_capacity(count),
         top_logprobs: Vec::with_capacity(count),
         text_offset: Vec::with_capacity(count),
-    };
+    }
+}
+
+/// The rows of the positions `positions` of `proto_logprobs`, appended to
+/// `logprobs`; `text_offset` is moved past them.
+fn push_rows(
+    logprobs: &mut LogProbs,
+    proto_logprobs: ProtoOutputLogProbs<'_>,
+    positions: Range<usize>,
+    top_logprobs: u32,
+    text_offset: &mut u32,
+    decode_token: &impl Fn(u32) -> String,
+) {
     let entries = top_logprobs as usize + 1;
-    for position in proto_logprobs.positions() {
+    for position in positions.filter_map(|index| proto_logprobs.position(index)) {
         let token = decode_token(position.token_id);
         // The sampled token's entry, then the candidates, by text; a repeated
         // id (a wire that leads its row with the sampled token and ranks it
@@ -214,7 +336,6 @@ pub(crate) fn completion_logprobs(
         logprobs.token_logprobs.push(Some(position.logprob));
         logprobs.top_logprobs.push(Some(candidates));
     }
-    logprobs
 }
 
 #[cfg(test)]

@@ -46,7 +46,7 @@ mod no_roots {
             let built = worker
                 .http_client_handle_if_initialized()
                 .expect("the probe built the worker's client");
-            assert!(std::ptr::eq(worker.http_client(), &*built));
+            assert!(std::sync::Arc::ptr_eq(&worker.http_client(), &built));
         });
     }
 

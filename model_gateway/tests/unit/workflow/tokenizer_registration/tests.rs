@@ -76,14 +76,14 @@ fn worker_tokenizer_bundle_preserves_configured_template() {
     let template = dir.path().join("override.jinja");
     std::fs::write(&template, "router_override").unwrap();
     let messages = [serde_json::json!({"role":"user", "content":"hello"})];
-    let (default, _) = load_tokenizer_from_bundle(&bundle, None).unwrap();
+    let (default, _) = load_tokenizer_from_bundle(&bundle, None, false).unwrap();
     assert_eq!(
         default
             .apply_chat_template(&messages, Default::default())
             .unwrap(),
         "worker_default"
     );
-    let (overridden, _) = load_tokenizer_from_bundle(&bundle, template.to_str()).unwrap();
+    let (overridden, _) = load_tokenizer_from_bundle(&bundle, template.to_str(), false).unwrap();
     assert_eq!(
         overridden
             .apply_chat_template(&messages, Default::default())
@@ -92,9 +92,40 @@ fn worker_tokenizer_bundle_preserves_configured_template() {
     );
     let missing = dir.path().join("missing.jinja");
     assert!(
-        load_tokenizer_from_bundle(&bundle, missing.to_str()).is_err(),
+        load_tokenizer_from_bundle(&bundle, missing.to_str(), false).is_err(),
         "an invalid configured override must not silently use the worker default"
     );
+}
+
+#[test]
+fn worker_bundle_with_an_unselected_template_keeps_plain_encoding() {
+    let dir = test_support::tokenizer_dir();
+    let bundle = bundle_of([
+        (
+            "tokenizer.json",
+            std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+        ),
+        (
+            "tokenizer_config.json",
+            serde_json::json!({"chat_template":[{"name":"rag","template":"ignored"}]}).to_string(),
+        ),
+    ]);
+    let (tokenizer, _) = load_tokenizer_from_bundle(&bundle, None, true).unwrap();
+    let original =
+        factory::create_tokenizer_with_chat_template(dir.path().to_str().unwrap(), None).unwrap();
+    assert_eq!(
+        tokenizer.encode("hello", false).unwrap().token_ids(),
+        original.encode("hello", false).unwrap().token_ids(),
+    );
+    let error = tokenizer
+        .apply_chat_template(
+            &[serde_json::json!({"role":"user","content":"hello"})],
+            Default::default(),
+        )
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("no supported chat_template entry"));
 }
 
 #[test]
@@ -360,7 +391,6 @@ fn app_context(workers: WorkerRegistry) -> Arc<AppContext> {
             .round_robin_policy()
             .build_unchecked(),
         Arc::new(workers),
-        None,
     )
 }
 
@@ -554,7 +584,7 @@ async fn a_load_from_files_parses_off_the_runtime_thread() {
     factory::create_tokenizer_with_chat_template(source, None).unwrap();
     assert!(lines.swap(0, Ordering::SeqCst) > 0);
 
-    load_from_source(source, None).await.unwrap();
+    load_from_source(source, None, None).await.unwrap();
     assert_eq!(lines.load(Ordering::SeqCst), 0);
 }
 
@@ -567,7 +597,7 @@ async fn a_load_from_a_workers_bundle_parses_off_the_runtime_thread() {
     let (lines, _on_this_thread) = factory_lines_on_this_thread();
 
     // As above: the factory logs as it loads an unpacked bundle.
-    load_tokenizer_from_bundle(&bundle, None).unwrap();
+    load_tokenizer_from_bundle(&bundle, None, false).unwrap();
     assert!(lines.swap(0, Ordering::SeqCst) > 0);
 
     install_bundle(&app_context, "t", "m", bundle, None)
@@ -588,7 +618,7 @@ async fn a_load_that_panics_on_the_pool_unwinds_its_step() {
 /// did before: the hub is not asked for it.
 #[tokio::test]
 async fn a_path_that_is_not_there_fails_as_it_did_on_the_runtime() {
-    let error = load_from_source("/no/such/tokenizer", None)
+    let error = load_from_source("/no/such/tokenizer", None, None)
         .await
         .err()
         .expect("nothing stands at the path");
@@ -845,4 +875,113 @@ async fn a_names_chat_template_and_cache_stay_its_own() {
         .as_any()
         .downcast_ref::<CachedTokenizer>()
         .is_none());
+}
+
+/// A local load that fails on its chat template falls through to the
+/// workers, as every other local failure does, where the gateway runs
+/// without remote code.
+#[tokio::test]
+async fn a_template_that_cannot_be_loaded_falls_through_to_the_workers() {
+    let dir = test_support::tokenizer_dir();
+    std::fs::write(dir.path().join("chat_template.jinja"), [0xff_u8, 0xfe]).unwrap();
+    let app_context = app_context(WorkerRegistry::new());
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(request("unreadable", dir.path()), Arc::clone(&app_context)),
+    );
+
+    let error = LoadTokenizerStep
+        .execute(&mut context)
+        .await
+        .expect_err("no worker serves a tokenizer")
+        .to_string();
+
+    assert!(error.contains("and remotely from worker"), "{error}");
+}
+
+/// A model with no chat template answers the error it answered before the
+/// Python renderer, where the gateway runs without remote code.
+#[tokio::test]
+async fn a_model_with_no_template_answers_its_error_without_remote_code() {
+    use llm_tokenizer::chat_template::ChatTemplateParams;
+
+    let dir = test_support::tokenizer_dir();
+    let app_context = app_context(WorkerRegistry::new());
+    let entry = registered(&app_context, request("templateless", dir.path())).await;
+
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    let error = entry
+        .tokenizer
+        .apply_chat_template(&messages, ChatTemplateParams::default())
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "The model has no chat template. One must be configured for the model; \
+         a request cannot supply it."
+    );
+}
+
+/// A worker bundle with no chat template answers the error it answered
+/// before the Python renderer where the gateway runs without remote code;
+/// with remote code it names the modules a bundle does not carry.
+#[test]
+fn a_templateless_worker_bundle_answers_its_error_without_remote_code() {
+    use llm_tokenizer::chat_template::ChatTemplateParams;
+
+    let dir = test_support::tokenizer_dir();
+    let bundle = bundle_of([(
+        "tokenizer.json",
+        std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+    )]);
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    let answer = |trust_remote_code| {
+        let (tokenizer, _) = load_tokenizer_from_bundle(&bundle, None, trust_remote_code).unwrap();
+        tokenizer
+            .apply_chat_template(&messages, ChatTemplateParams::default())
+            .unwrap_err()
+            .to_string()
+    };
+
+    assert_eq!(
+        answer(false),
+        "The model has no chat template. One must be configured for the model; \
+         a request cannot supply it."
+    );
+    assert!(
+        answer(true).contains("worker tokenizer bundles do not carry Python modules"),
+        "{}",
+        answer(true)
+    );
+}
+
+/// A load of a gateway started without remote code and one of a gateway that
+/// does not trust the source read different files: one directory loaded by
+/// both holds two tokenizers.
+#[tokio::test]
+async fn a_released_load_and_an_untrusted_load_of_one_directory_hold_two_tokenizers() {
+    let dir = test_support::tokenizer_dir();
+    let source = dir.path().to_str().unwrap();
+
+    let released = load_from_source(source, None, None).await.unwrap();
+    let untrusted = load_from_source(source, None, Some(false)).await.unwrap();
+
+    assert!(!Arc::ptr_eq(&released, &untrusted));
+}
+
+/// A worker bundle of a tiktoken model beside a template file that does not
+/// load registers where the gateway runs without remote code, as before the
+/// Python renderer; with remote code the load fails on it.
+#[test]
+fn a_tiktoken_bundle_beside_a_template_that_does_not_load_registers_without_remote_code() {
+    let bundle = bundle_of([
+        ("tiktoken.model", "YQ== 0\nYg== 1\n".to_owned()),
+        ("tokenizer_config.json", "{}".to_owned()),
+        ("chat_template.json", "{ not json".to_owned()),
+    ]);
+
+    let released = load_tokenizer_from_bundle(&bundle, None, false);
+
+    assert!(released.is_ok(), "{:?}", released.err());
+    assert!(load_tokenizer_from_bundle(&bundle, None, true).is_err());
 }

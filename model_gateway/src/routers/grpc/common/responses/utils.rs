@@ -1,6 +1,6 @@
 //! Utility functions for /v1/responses endpoint
 
-use std::sync::Arc;
+use std::{borrow::Cow, future::Future, sync::Arc};
 
 use axum::response::Response;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -8,8 +8,8 @@ use openai_protocol::{
     common::{Tool, Usage},
     responses::{
         CustomTool, IncompleteDetails, IncompleteReason, InputTokensDetails, NamespaceTool,
-        OutputTokensDetails, ResponseStatus, ResponseTool, ResponseUsage, ResponsesRequest,
-        ResponsesResponse,
+        OutputTokensDetails, ResponseContentPart, ResponseOutputItem, ResponseReasoningContent,
+        ResponseStatus, ResponseTool, ResponseUsage, ResponsesRequest, ResponsesResponse,
     },
 };
 use serde_json::{json, to_value, Value};
@@ -80,10 +80,9 @@ pub(crate) fn cut_call<'a>(
 /// read on the calls' function-shaped arguments) leaves the response incomplete with no stated
 /// reason; `cancelled` is the gateway's own finish for a stream stopped before its end (the
 /// client left a stored stream), `cancelled` with no reason. Every
-/// builder of a Responses object reads its status here: the non-streaming conversions,
-/// regular and Harmony, the stored object of a regular streamed turn, and the emitter for its
-/// terminal event and stored object under the finish it holds, whether chat chunks or a
-/// Harmony stream gave it.
+/// builder of a Responses object reads its status here: the non-streaming conversion,
+/// the stored object of a regular streamed turn, and the emitter for its
+/// terminal event and stored object under the finish it holds.
 pub(crate) fn response_status(
     finish_reason: Option<&str>,
     cut_call: bool,
@@ -114,15 +113,6 @@ pub(crate) fn tool_call_limit(max_tool_calls: Option<usize>) -> usize {
 /// `tool_call_limit`) less them.
 pub(crate) fn tool_call_allowance(max_tool_calls: Option<usize>, executed: usize) -> usize {
     tool_call_limit(max_tool_calls).saturating_sub(executed)
-}
-
-/// Whether a Harmony loop generation is past the loop's safety net. The call
-/// limit (see `tool_call_limit`) already bounds the loop, since every turn
-/// that continues it runs at least one server call, so the net allows that
-/// many generations plus the one that answers on the last result; the final
-/// turn after the request's cap is always the last generation and is exempt.
-pub(crate) fn iteration_exceeds_safety_limit(iteration_count: usize, final_turn: bool) -> bool {
-    iteration_count > DEFAULT_MAX_ITERATIONS + 1 && !final_turn
 }
 
 /// Adds one model call's usage to a response's total. Usage is per model
@@ -210,11 +200,9 @@ pub(crate) async fn ensure_mcp_connection(
 
     // Check for builtin tools that MAY have MCP routing configured.
     //
-    // `ImageGeneration` is included here because gpt-oss via the
-    // harmony pipeline, and Qwen/Llama via the regular pipeline, both
-    // dispatch hosted `image_generation` calls through the same MCP
-    // routing path — the only difference is how the tool is advertised in
-    // the prompt. Without this arm, the short-circuit below would return
+    // `ImageGeneration` is included here because every model dispatches
+    // hosted `image_generation` calls through the same MCP routing path.
+    // Without this arm, the short-circuit below would return
     // `(false, Vec::new())`, the MCP loop would never be entered, and the
     // registered `image_generation` MCP server would receive zero
     // dispatches.
@@ -302,14 +290,8 @@ pub(crate) fn validate_worker_availability(
 /// Extract function tools from ResponseTools
 ///
 /// This utility consolidates the logic for extracting tools with schemas from ResponseTools.
-/// It's used by both Harmony and Regular routers for different purposes:
-///
-/// - **Harmony router**: Extracts function tools because MCP tools are exposed to the model as
-///   function tools (via `convert_mcp_tools_to_response_tools()`), and those are used to
-///   generate structural constraints in the Harmony preparation stage.
-///
-/// - **Regular router**: Extracts function tools during the initial conversion from
-///   ResponsesRequest to ChatCompletionRequest. MCP tools are merged later by the tool loop.
+/// The regular router extracts function tools during the initial conversion from
+/// ResponsesRequest to ChatCompletionRequest. MCP tools are merged later by the tool loop.
 ///
 /// Custom tools (`{"type": "custom"}`) are downgraded to function tools with a
 /// single `input: string` parameter; `chat_to_responses` maps the calls back.
@@ -408,6 +390,29 @@ pub(crate) fn custom_tool_names(
         }
     }
     names
+}
+
+/// Whether `name` is a declared custom tool: a top-level one by its own name,
+/// a namespace member by the namespace and the member joined by a dot. It
+/// answers as `custom_tool_names(..).contains(name)` does, read from the
+/// declared tools in place: a namespace is compared once and no name is built.
+pub(crate) fn is_custom_tool_name(response_tools: Option<&[ResponseTool]>, name: &str) -> bool {
+    response_tools
+        .unwrap_or_default()
+        .iter()
+        .any(|tool| match tool {
+            ResponseTool::Custom(ct) => ct.name == name,
+            ResponseTool::Namespace(namespace) => {
+                name.strip_prefix(namespace.name.as_str())
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .is_some_and(|member| {
+                        namespace.tools.iter().any(
+                            |tool| matches!(tool, NamespaceTool::Custom(ct) if ct.name == member),
+                        )
+                    })
+            }
+            _ => false,
+        })
 }
 
 /// Version tag for the opaque `reasoning.encrypted_content` payload.
@@ -604,9 +609,21 @@ pub(crate) fn stored_foreground(request: &ResponsesRequest) -> bool {
     request.store.unwrap_or(true) && !request.background.unwrap_or(false)
 }
 
+/// Whether a response to `request` writes a record: a stored response, or a
+/// background one, whose client polls its record. An unstored foreground
+/// response writes nothing.
+pub(crate) fn writes_record(request: &ResponsesRequest) -> bool {
+    request.store.unwrap_or(true) || request.background.unwrap_or(false)
+}
+
 /// Persist response to storage if store=true; an unstored background response
 /// keeps its result in the record its client polls, for the polling window
 /// only (see [`background::finish_unstored`]).
+///
+/// The object the store takes is built in this call, and the future it
+/// returns writes that object: the future holds it and the id, never the
+/// response, so a caller that holds the future across its terminal event
+/// does not hold a second response.
 ///
 /// Answers `Err` for a foreground response the client expects stored whose
 /// record could not be written (see [`NotStored`]); the caller fails the
@@ -616,147 +633,168 @@ pub(crate) fn stored_foreground(request: &ResponsesRequest) -> bool {
 /// response has nothing to fail: those answer `Ok`.
 ///
 /// Common helper function to avoid duplication across sync and streaming paths
-/// in both harmony and regular responses implementations. The record is
+/// of the Responses implementation. The record is
 /// scoped to the caller's `tenant`.
-pub(crate) async fn persist_response_if_needed(
+pub(crate) fn persist_response_if_needed<'a>(
     conversation_storage: Arc<dyn ConversationStorage>,
     conversation_item_storage: Arc<dyn ConversationItemStorage>,
     response_storage: Arc<dyn ResponseStorage>,
-    response: &ResponsesResponse,
-    original_request: &ResponsesRequest,
-    tenant: Option<&str>,
+    response: Cow<'a, ResponsesResponse>,
+    original_request: &'a ResponsesRequest,
+    tenant: Option<&'a str>,
     request_context: Option<StorageRequestContext>,
-) -> Result<(), NotStored> {
-    if !original_request.store.unwrap_or(true) {
-        // Nothing of an unstored response reaches the conversation and
-        // history side; a background one still has the record its client
-        // polls, and the result goes there.
-        if original_request.background.unwrap_or(false) {
-            background::finish_unstored(&response_storage, response, request_context).await;
-        }
-        return Ok(());
-    }
+) -> impl Future<Output = Result<(), NotStored>> + 'a {
+    let store = original_request.store.unwrap_or(true);
     let background = original_request.background.unwrap_or(false);
-    let mode = if background {
-        "background"
-    } else {
-        "foreground"
-    };
-    let mut response_json = match to_value(response) {
-        Ok(mut json) => {
-            exact_sampling_numbers(&mut json, response);
-            json
+    // Nothing is built for an unstored foreground response, which writes
+    // nothing. An owned response gives its texts and its id rather than
+    // copies: the texts are taken out ahead of the conversion and set back
+    // in their places behind it.
+    let built = writes_record(original_request).then(|| match response {
+        Cow::Borrowed(response) => (
+            Cow::Borrowed(response.id.as_str()),
+            stored_object(response, Vec::new()),
+        ),
+        Cow::Owned(mut response) => {
+            let texts = take_output_texts(&mut response);
+            let object = stored_object(&response, texts);
+            (Cow::Owned(std::mem::take(&mut response.id)), object)
         }
-        Err(e) => {
-            warn!(response_id = %response.id, error = %e, "Failed to serialize the response for storage");
-            Metrics::record_response_not_stored(mode, "record");
-            return if background {
-                Ok(())
-            } else {
-                Err(NotStored::new(false, e))
-            };
-        }
-    };
-    // A background response's record may have been closed while the work
-    // ran (a cancel, here or on another gateway sharing the store): its
-    // terminal object is stored with one conditional write, so
-    // a closed record is never rewritten by a late result. The write is
-    // retried at the status-watch cadence within the terminal write window
-    // while the store answers with an error: the result of a run that
-    // outlived a store blip is stored once the store is back, and a record
-    // closed meanwhile refuses it then. Only the write of the response record
-    // is retried: once it landed, the conversation linking runs once (as
-    // before), so a retry can neither store the record twice nor link the
-    // items twice. A foreground response is written once, as before: its
-    // client is waiting for the answer. A background stream attached through
-    // the Harmony paths receives its terminal event after this persist, so
-    // during a store outage that event can wait for up to the window; the
-    // regular streaming paths emit it first.
-    let every = background::STATUS_WATCH;
-    let deadline = tokio::time::Instant::now() + background::terminal_write_window(every);
-    let mut attempts = 0u32;
-    loop {
-        let persisted = if background {
-            persist_conversation_items_if_open(
-                conversation_storage.clone(),
-                conversation_item_storage.clone(),
-                response_storage.clone(),
-                &response_json,
-                original_request,
-                tenant,
-                request_context.clone(),
-            )
-            .await
-        } else {
-            // Only a background persist comes round again: the store takes the tree.
-            debug_assert!(
-                !response_json.is_null(),
-                "a foreground persist runs once; its tree is taken"
-            );
-            persist_conversation_items_owned(
-                conversation_storage.clone(),
-                conversation_item_storage.clone(),
-                response_storage.clone(),
-                std::mem::take(&mut response_json),
-                original_request,
-                tenant,
-                request_context.clone(),
-            )
-            .await
-            .map(|()| true)
+    });
+    async move {
+        let Some((id, object)) = built else {
+            return Ok(());
         };
-        match persisted {
-            Ok(true) => {
-                debug!("Persisted response: {}", response.id);
-                return Ok(());
-            }
-            Ok(false) => {
-                debug!(
-                    response_id = %response.id,
-                    "Background response record already closed; the result is not stored"
-                );
-                return Ok(());
-            }
-            Err(e)
-                if background
-                    && e.step == PersistStep::ResponseRecord
-                    && e.retryable
-                    && tokio::time::Instant::now() < deadline =>
-            {
-                if attempts == 0 {
-                    warn!(
-                        response_id = %response.id,
-                        error = %e,
-                        "Failed to persist the background response; retrying while the store is unreachable"
-                    );
-                } else {
-                    debug!(response_id = %response.id, attempts, error = %e, "The background response persist still fails");
+        if !store {
+            // Nothing of an unstored response reaches the conversation and
+            // history side; a background one still has the record its client
+            // polls, and the result goes there.
+            match object {
+                Ok(raw) => {
+                    background::finish_unstored(&response_storage, &id, raw, request_context).await;
                 }
-                attempts += 1;
-                tokio::time::sleep(every).await;
+                Err(e) => {
+                    warn!(response_id = %id, error = %e, "Failed to serialize the background response");
+                }
             }
-            Err(e)
-                if matches!(
-                    e.step,
-                    PersistStep::ConversationLookup | PersistStep::Linking
-                ) =>
-            {
-                warn!(
-                    response_id = %response.id,
-                    error = %e,
-                    "Response stored; its items were not linked into the conversation"
-                );
-                Metrics::record_response_not_stored(mode, "linking");
-                return Ok(());
-            }
+            return Ok(());
+        }
+        let mode = if background {
+            "background"
+        } else {
+            "foreground"
+        };
+        let mut response_json = match object {
+            Ok(json) => json,
             Err(e) => {
-                warn!(response_id = %response.id, error = %e, "Failed to persist response; nothing of it is stored");
+                warn!(response_id = %id, error = %e, "Failed to serialize the response for storage");
                 Metrics::record_response_not_stored(mode, "record");
                 return if background {
                     Ok(())
                 } else {
-                    Err(not_stored(&e))
+                    Err(NotStored::new(false, e))
                 };
+            }
+        };
+        // A background response's record may have been closed while the work
+        // ran (a cancel, here or on another gateway sharing the store): its
+        // terminal object is stored with one conditional write, so
+        // a closed record is never rewritten by a late result. The write is
+        // retried at the status-watch cadence within the terminal write window
+        // while the store answers with an error: the result of a run that
+        // outlived a store blip is stored once the store is back, and a record
+        // closed meanwhile refuses it then. Only the write of the response record
+        // is retried: once it landed, the conversation linking runs once (as
+        // before), so a retry can neither store the record twice nor link the
+        // items twice. A foreground response is written once, as before: its
+        // client is waiting for the answer. The streaming paths emit a background
+        // stream's terminal event before this persist.
+        let every = background::STATUS_WATCH;
+        let deadline = tokio::time::Instant::now() + background::terminal_write_window(every);
+        let mut attempts = 0u32;
+        loop {
+            let persisted = if background {
+                persist_conversation_items_if_open(
+                    conversation_storage.clone(),
+                    conversation_item_storage.clone(),
+                    response_storage.clone(),
+                    &response_json,
+                    original_request,
+                    tenant,
+                    request_context.clone(),
+                )
+                .await
+            } else {
+                // Only a background persist comes round again: the store takes the tree.
+                debug_assert!(
+                    !response_json.is_null(),
+                    "a foreground persist runs once; its tree is taken"
+                );
+                persist_conversation_items_owned(
+                    conversation_storage.clone(),
+                    conversation_item_storage.clone(),
+                    response_storage.clone(),
+                    std::mem::take(&mut response_json),
+                    original_request,
+                    tenant,
+                    request_context.clone(),
+                )
+                .await
+                .map(|()| true)
+            };
+            match persisted {
+                Ok(true) => {
+                    debug!("Persisted response: {id}");
+                    return Ok(());
+                }
+                Ok(false) => {
+                    debug!(
+                        response_id = %id,
+                        "Background response record already closed; the result is not stored"
+                    );
+                    return Ok(());
+                }
+                Err(e)
+                    if background
+                        && e.step == PersistStep::ResponseRecord
+                        && e.retryable
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    if attempts == 0 {
+                        warn!(
+                            response_id = %id,
+                            error = %e,
+                            "Failed to persist the background response; retrying while the store is unreachable"
+                        );
+                    } else {
+                        debug!(response_id = %id, attempts, error = %e, "The background response persist still fails");
+                    }
+                    attempts += 1;
+                    tokio::time::sleep(every).await;
+                }
+                Err(e)
+                    if matches!(
+                        e.step,
+                        PersistStep::ConversationLookup | PersistStep::Linking
+                    ) =>
+                {
+                    warn!(
+                        response_id = %id,
+                        error = %e,
+                        "Response stored; its items were not linked into the conversation"
+                    );
+                    Metrics::record_response_not_stored(mode, "linking");
+                    return Ok(());
+                }
+                Err(e) => {
+                    warn!(response_id = %id, error = %e, "Failed to persist response; nothing of it is stored");
+                    Metrics::record_response_not_stored(mode, "record");
+                    return if background {
+                        Ok(())
+                    } else {
+                        Err(not_stored(&e))
+                    };
+                }
             }
         }
     }
@@ -782,6 +820,60 @@ pub(crate) fn exact_f32(value: f32) -> Value {
     // An f32 prints in at most 16 bytes, so this never falls back in
     // practice; if it did, the widened number is kept.
     exact.unwrap_or_else(|| Value::from(value))
+}
+
+/// The JSON tree the store takes for `response`, with the `texts`
+/// [`take_output_texts`] took out of it back in their places.
+fn stored_object(
+    response: &ResponsesResponse,
+    texts: Vec<(usize, usize, String)>,
+) -> serde_json::Result<Value> {
+    let mut json = to_value(response)?;
+    exact_sampling_numbers(&mut json, response);
+    restore_output_texts(&mut json, texts);
+    Ok(json)
+}
+
+/// Takes the message and reasoning texts out of `response`, each with the
+/// output item and the part it stood in, for [`restore_output_texts`].
+fn take_output_texts(response: &mut ResponsesResponse) -> Vec<(usize, usize, String)> {
+    let mut texts = Vec::new();
+    for (item, output) in response.output.iter_mut().enumerate() {
+        match output {
+            ResponseOutputItem::Message { content, .. } => {
+                for (part, content) in content.iter_mut().enumerate() {
+                    if let ResponseContentPart::OutputText { text, .. } = content {
+                        texts.push((item, part, std::mem::take(text)));
+                    }
+                }
+            }
+            ResponseOutputItem::Reasoning { content, .. } => {
+                for (part, ResponseReasoningContent::ReasoningText { text }) in
+                    content.iter_mut().enumerate()
+                {
+                    texts.push((item, part, std::mem::take(text)));
+                }
+            }
+            _ => {}
+        }
+    }
+    texts
+}
+
+/// Sets each text [`take_output_texts`] took back at its place in the JSON
+/// tree of the response: both kinds of part always write their `text` key.
+fn restore_output_texts(raw: &mut Value, texts: Vec<(usize, usize, String)>) {
+    for (item, part, text) in texts {
+        let slot = raw
+            .get_mut("output")
+            .and_then(|output| output.get_mut(item))
+            .and_then(|output| output.get_mut("content"))
+            .and_then(|content| content.get_mut(part))
+            .and_then(|content| content.get_mut("text"));
+        if let Some(slot) = slot {
+            *slot = Value::String(text);
+        }
+    }
 }
 
 /// Writes `temperature` and `top_p` into the JSON tree of a response as

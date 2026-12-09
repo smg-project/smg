@@ -25,6 +25,13 @@
 //! them from there (`walks`): the encode policy passes an encoder at its
 //! load bound, so the replay needs the walk and not its first encoder alone.
 //!
+//! Several items of such a pair are spread: the selection hands the encode
+//! policy the encoders that hold fewer than two requests and fewer than
+//! their limit, once a chunk of items, each time less the encoders the
+//! earlier chunks took. `offered` is then the first chunk's list, `keys`
+//! holds each chunk's key, its first item's, and `walks` each chunk's own
+//! list in the ring's order.
+//!
 //! No row draws. Each side of the pair is picked by `power_of_two` under its
 //! `least_requests` metric (the metric follows the policy's name after a
 //! colon), and no row leaves that policy more than two workers to pick from,
@@ -447,12 +454,12 @@ fn refusal(failure: EpdSelectionFailure) -> Answer {
         EpdSelectionFailure::DecodeVisionUnsupported => named("decode_vision_unsupported"),
         EpdSelectionFailure::EncodeNotSupported => named("encode_not_supported"),
         EpdSelectionFailure::EncodeVisionUnsupported => named("encode_vision_unsupported"),
-        // No row of the recorder's sheet carries per-item hints, so none
-        // records this refusal. It has its name all the same.
+        // No row of the recorder's sheet carries per-item hints or detail, so
+        // none records these refusals. They have their names all the same.
         EpdSelectionFailure::HintsNotApplied => named("hints_not_applied"),
-        // The recorder does not start Grand Central, so no row of its sheet
-        // records this refusal. It has its name all the same.
-        EpdSelectionFailure::EncodeUnderGrandCentral => named("encode_under_grand_central"),
+        EpdSelectionFailure::DetailNotApplied => named("detail_not_applied"),
+        // No row of the sheet carries a cache partition field.
+        EpdSelectionFailure::CachePartitionUnsupported(_) => named("cache_partition_not_supported"),
         EpdSelectionFailure::Placement(failure) => Answer::Refused {
             name: "placement",
             role: Some(format!("{:?}", failure.role).to_lowercase()),
@@ -465,6 +472,7 @@ fn refusal(failure: EpdSelectionFailure) -> Answer {
                 PlacementFailure::PrefillAtCapacity => "at_capacity",
                 PlacementFailure::NoPlanBound(_) => "no_plan_bound",
                 PlacementFailure::DecisionFailed(_) => "decision_failed",
+                PlacementFailure::Refused(_) => "refused",
                 PlacementFailure::ShedUnder(_) => "shed_under",
             }),
         },
@@ -792,9 +800,11 @@ impl Bed {
                     pipeline: PipelinePin::Any,
                     refs_stripped_decode: false,
                     hints: false,
+                    detail: false,
                 },
                 decode_vision: request.decode_images,
                 image_fanout: request.fanout,
+                partition: CachePartitionDemand::default(),
             },
             None,
         );
@@ -817,9 +827,15 @@ impl Bed {
         let mut encoders = Vec::with_capacity(calls.len());
         let mut places = Vec::new();
         let mut walks = Vec::new();
+        // A spread's chunk is handed the list less the encoders the earlier
+        // chunks took, and any other key the whole list.
+        let mut left = offered.clone();
         for (at, (call, assignment)) in calls.iter().zip(&assignments).enumerate() {
             assert_eq!(assignment.item_index, at, "the keys are placed in order");
-            assert_eq!(call.offered, offered, "one request, one list of encoders");
+            assert_eq!(call.offered, left, "one request, one list of encoders");
+            if prepared {
+                left.retain(|url| url != assignment.worker.url());
+            }
             assert_eq!(
                 call.picked.map(|picked| call.offered[picked].as_str()),
                 Some(assignment.worker.url()),
@@ -1535,6 +1551,103 @@ fn rows() -> Vec<Row> {
         BY_COUNT,
         &by_count,
         vec![items(&[1]), items(&[2])],
+    ));
+
+    // Several items of such a pair are spread over the light encoders, a
+    // chunk of items each: the ones that hold fewer than two requests and
+    // fewer than their limit. A chunk is placed by its first item, under
+    // the bound over the light encoders no earlier chunk took. A fourth
+    // key has the first key's owner, and a fifth is any other.
+    let fresh = |key: &u8| !keys.contains(key);
+    let twin = (1..=u8::MAX).find(|key| fresh(key) && owner_of(&idle, *key) == owners[0]);
+    let twin = twin.expect("a second key of the first owner");
+    let fifth = (1..=u8::MAX).find(|key| fresh(key) && *key != twin);
+    let fifth = fifth.expect("a fifth key");
+    let several = || {
+        vec![
+            items(&keys[..2]),
+            items(&[keys[0], twin]),
+            items(&keys),
+            items(&[keys[0], twin, keys[1], fifth, keys[2]]),
+        ]
+    };
+    rows.push(row(
+        "prepared-several-items-take-a-chunk-each-while-every-encoder-is-idle",
+        RING,
+        &idle,
+        several(),
+    ));
+    rows.push(row(
+        "prepared-several-items-the-ceiling-is-counted-over-the-light-encoders-left",
+        RING,
+        &loaded([1, 1, 0], none),
+        several(),
+    ));
+    rows.push(row(
+        "prepared-several-items-two-light-encoders-take-two-chunks",
+        RING,
+        &loaded([2, 0, 1], none),
+        several(),
+    ));
+    rows.push(row(
+        "prepared-several-items-an-encoder-at-its-own-limit-is-not-light",
+        RING,
+        &loaded([1, 0, 0], [Some("1"), None, None]),
+        several(),
+    ));
+    rows.push(row(
+        "prepared-several-items-one-light-encoder-takes-the-whole-request",
+        RING,
+        &loaded([2, 1, 2], none),
+        several(),
+    ));
+    rows.push(row(
+        "prepared-several-items-no-light-encoder-one-of-all-takes-the-whole-request",
+        RING,
+        &loaded([2, 2, 3], none),
+        several(),
+    ));
+    // Under another policy a chunk is placed by that policy's plain pick
+    // over the light encoders left: of two, the one that holds fewer. The
+    // second encoder stands at its limit, and is not light.
+    let light_by_count = |held: [u32; 2]| {
+        fleet(
+            &[
+                prepared_encoder(ENCODER_A).holding(held[0]),
+                prepared_encoder(ENCODER_A)
+                    .holding(1)
+                    .with("max_running_requests", "1"),
+                prepared_encoder(ENCODER_A).holding(held[1]),
+                prepared_encoder(ENCODER_A).holding(3),
+            ],
+            &[prepared_side(PREFILL_A)],
+            &[prepared_side(DECODE)],
+        )
+    };
+    rows.push(row(
+        "prepared-by-count-several-items-take-the-two-light-encoders-the-one-that-holds-fewer-first",
+        BY_COUNT,
+        &light_by_count([1, 0]),
+        vec![items(&[1, 2]), items(&[1, 2, 3])],
+    ));
+    rows.push(row(
+        "prepared-by-count-several-items-take-the-one-light-encoder",
+        BY_COUNT,
+        &light_by_count([1, 2]),
+        vec![items(&[1, 2, 3])],
+    ));
+    rows.push(row(
+        "prepared-by-count-several-items-with-no-light-encoder-take-the-one-that-holds-fewer",
+        BY_COUNT,
+        &fleet(
+            &[
+                prepared_encoder(ENCODER_A).holding(3),
+                prepared_encoder(ENCODER_A).holding(2),
+            ],
+            &[prepared_side(PREFILL_A)],
+            &[prepared_side(DECODE)],
+        ),
+        vec![items(&[1, 2, 3])],
     ));
 
     // Under the sticky routing-key override. Two prefills, two decodes and

@@ -18,7 +18,6 @@ use std::{
     time::Duration,
 };
 
-use backoff::{backoff::Backoff, ExponentialBackoffBuilder};
 use chrono::Utc;
 use parking_lot::RwLock;
 use tokio::{
@@ -374,11 +373,9 @@ fn log_hook_end<E: std::fmt::Debug>(
 /// Fixed backoff that returns the same delay every time
 struct FixedBackoff(Duration);
 
-impl Backoff for FixedBackoff {
-    fn reset(&mut self) {}
-
-    fn next_backoff(&mut self) -> Option<Duration> {
-        Some(self.0)
+impl FixedBackoff {
+    fn next_backoff(&mut self) -> Duration {
+        self.0
     }
 }
 
@@ -397,29 +394,75 @@ impl LinearBackoff {
             max,
         }
     }
-}
 
-impl Backoff for LinearBackoff {
-    fn reset(&mut self) {
-        self.current = self.increment;
-    }
-
-    fn next_backoff(&mut self) -> Option<Duration> {
+    fn next_backoff(&mut self) -> Duration {
         let next = self.current;
         self.current = (self.current + self.increment).min(self.max);
-        Some(next)
+        next
     }
+}
+
+/// Exponential backoff with jitter: each delay is the current interval
+/// spread by half of it either way, and the interval grows by half after
+/// each delay until it reaches `max`. There is no limit on the elapsed time.
+struct ExponentialBackoff {
+    current: Duration,
+    max: Duration,
+}
+
+impl ExponentialBackoff {
+    const MULTIPLIER: f64 = 1.5;
+    const RANDOMIZATION_FACTOR: f64 = 0.5;
+
+    fn new(initial: Duration, max: Duration) -> Self {
+        Self {
+            current: initial,
+            max,
+        }
+    }
+
+    fn next_backoff(&mut self) -> Duration {
+        self.next_delay(rand::random::<f64>())
+    }
+
+    /// The next delay for `random` drawn from `[0, 1)`: a point of
+    /// `[current - delta, current + delta + 1]` in nanoseconds, with `delta`
+    /// half the current interval (the `+ 1` lets the top whole nanosecond be
+    /// drawn).
+    fn next_delay(&mut self, random: f64) -> Duration {
+        let current = duration_to_nanos(self.current);
+        let delta = Self::RANDOMIZATION_FACTOR * current;
+        let delay = nanos_to_duration(current - delta + random * (2.0 * delta + 1.0));
+        self.current = if current >= duration_to_nanos(self.max) / Self::MULTIPLIER {
+            self.max
+        } else {
+            nanos_to_duration(current * Self::MULTIPLIER)
+        };
+        delay
+    }
+}
+
+fn duration_to_nanos(duration: Duration) -> f64 {
+    duration.as_secs() as f64 * 1_000_000_000.0 + f64::from(duration.subsec_nanos())
+}
+
+/// Whole nanoseconds, the fraction dropped.
+fn nanos_to_duration(nanos: f64) -> Duration {
+    Duration::new(
+        (nanos / 1_000_000_000.0) as u64,
+        (nanos as u64 % 1_000_000_000) as u32,
+    )
 }
 
 /// Enum-based backoff implementation to avoid heap allocation
 enum BackoffImpl {
     Fixed(FixedBackoff),
-    Exponential(backoff::ExponentialBackoff),
+    Exponential(ExponentialBackoff),
     Linear(LinearBackoff),
 }
 
 impl BackoffImpl {
-    fn next_backoff(&mut self) -> Option<Duration> {
+    fn next_backoff(&mut self) -> Duration {
         match self {
             BackoffImpl::Fixed(b) => b.next_backoff(),
             BackoffImpl::Exponential(b) => b.next_backoff(),
@@ -1416,9 +1459,7 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         backoff: &mut BackoffImpl,
         attempt: u32,
     ) {
-        let delay = backoff
-            .next_backoff()
-            .unwrap_or_else(|| Duration::from_secs(1));
+        let delay = backoff.next_backoff();
 
         self.event_bus
             .publish(WorkflowEvent::StepRetrying {
@@ -1467,12 +1508,7 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         match strategy {
             BackoffStrategy::Fixed(duration) => BackoffImpl::Fixed(FixedBackoff(*duration)),
             BackoffStrategy::Exponential { base, max } => {
-                let backoff = ExponentialBackoffBuilder::new()
-                    .with_initial_interval(*base)
-                    .with_max_interval(*max)
-                    .with_max_elapsed_time(None)
-                    .build();
-                BackoffImpl::Exponential(backoff)
+                BackoffImpl::Exponential(ExponentialBackoff::new(*base, *max))
             }
             BackoffStrategy::Linear { increment, max } => {
                 BackoffImpl::Linear(LinearBackoff::new(*increment, *max))
@@ -1539,6 +1575,24 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         let max_poll_interval = Duration::from_millis(2000);
         let poll_backoff = Duration::from_millis(200);
         loop {
+            let state = self
+                .get_status(instance_id)
+                .await
+                .map_err(|e| format!("Failed to get workflow status: {e:?}"))?;
+            let step_on_its_task = state
+                .step_states
+                .values()
+                .any(|step| matches!(step.status, StepStatus::Running | StepStatus::Retrying));
+            match state.status {
+                WorkflowStatus::Cancelled if step_on_its_task => {}
+                WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled => {
+                    self.state_store.cleanup_if_terminal(instance_id).await;
+                    return Ok(state);
+                }
+                WorkflowStatus::Pending | WorkflowStatus::Paused | WorkflowStatus::Running => {}
+            }
+            // The status is read before the bound: a run that ended during
+            // the last sleep is answered with its end, not as a timeout.
             if start.elapsed() > timeout_duration {
                 // Only removes already-terminal state; a still-running
                 // workflow stays readable and is reclaimed by the periodic
@@ -1550,28 +1604,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
                     label
                 ));
             }
-            let state = self
-                .get_status(instance_id)
-                .await
-                .map_err(|e| format!("Failed to get workflow status: {e:?}"))?;
-            let step_on_its_task = state
-                .step_states
-                .values()
-                .any(|step| matches!(step.status, StepStatus::Running | StepStatus::Retrying));
-            match state.status {
-                WorkflowStatus::Cancelled if step_on_its_task => {
-                    tokio::time::sleep(poll_interval).await;
-                    poll_interval = (poll_interval + poll_backoff).min(max_poll_interval);
-                }
-                WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled => {
-                    self.state_store.cleanup_if_terminal(instance_id).await;
-                    return Ok(state);
-                }
-                WorkflowStatus::Pending | WorkflowStatus::Paused | WorkflowStatus::Running => {
-                    tokio::time::sleep(poll_interval).await;
-                    poll_interval = (poll_interval + poll_backoff).min(max_poll_interval);
-                }
-            }
+            tokio::time::sleep(poll_interval).await;
+            poll_interval = (poll_interval + poll_backoff).min(max_poll_interval);
         }
     }
 
@@ -1678,3 +1712,7 @@ pub fn completion_outcome<D: WorkflowData>(
 #[cfg(test)]
 #[path = "../tests/unit/engine/scheduler_tests.rs"]
 mod scheduler_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/engine/backoff_tests.rs"]
+mod backoff_tests;

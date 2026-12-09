@@ -5,12 +5,14 @@
 use serde_json::{json, Map, Value};
 
 use crate::{
-    content_parsers::{Content, ContentParser},
+    content_parsers::{
+        shares_values, validate_transform_strings, Content, ContentParser, TRANSFORM_STEPS,
+    },
     error::{PyErrorKind, Taint, Unsupported},
     load_response_template, py,
     pyre::{
         self,
-        parse::{ReadError, Regex},
+        parse::{ReadError, Regex, NAME_CHARS, NAME_STEPS, NUMBER_STEPS, WALKED_NAMES},
         Found, Match, Memo, Pattern, Role,
     },
     response_parser::{coerce, schema_types},
@@ -417,6 +419,140 @@ fn deeply_nested_groups_are_refused() {
     worker.spawn(run).unwrap().join().unwrap();
 }
 
+/// A group name is found by a walk of the first `WALKED_NAMES` names and,
+/// behind them, by one search of a map: a lookup takes no more steps than
+/// that, however many names the pattern holds. Each name here is looked up
+/// three times (where its group opens, where its reference is read, and
+/// where the reference is resolved at the end); the last name opens a
+/// second time and stays one group. No lookup goes uncounted, and each
+/// reference reads the group of its name.
+#[test]
+fn a_group_name_is_found_in_a_bounded_number_of_steps() {
+    for names in [16, 128, 1_024] {
+        let source: Vec<String> = (0..names)
+            .map(|i| format!("(?P<g{i}>a)"))
+            .chain((0..names).map(|i| format!("(?P=g{i})")))
+            .chain([format!("|(?P<g{}>a)", names - 1)])
+            .collect();
+        NAME_STEPS.with(|steps| steps.set(0));
+        let regex = Regex::parse(&source.concat()).unwrap();
+        let steps = NAME_STEPS.with(std::cell::Cell::get);
+        assert_eq!((regex.names.len(), regex.groups), (names, names));
+        let node = format!("{:?}", regex.node);
+        let read: Vec<usize> = node
+            .split("Backref(")
+            .skip(1)
+            .map(|rest| rest.split_once(')').unwrap().0.parse().unwrap())
+            .collect();
+        assert_eq!(read, (1..=names).collect::<Vec<_>>());
+        let lookups = 3 * names + 1;
+        assert!(
+            (lookups..=lookups * (WALKED_NAMES + 1)).contains(&steps),
+            "{names} names: {steps} steps"
+        );
+    }
+}
+
+/// A new group name takes the first group number above the count that
+/// holds no name. A branch-reset group sets the count back for every
+/// branch, so a new name finds the numbers named before it in its way: the
+/// reader moves past them by their run, in one search a name, however many
+/// branches the group holds. The numbers stay those of a walk: the first
+/// pattern fills the gap between two runs and then passes all three.
+#[test]
+fn a_new_group_name_is_numbered_in_one_search() {
+    let numbers = |source: &str| -> Vec<usize> {
+        let regex = Regex::parse(source).unwrap();
+        regex.names.iter().map(|&(_, group)| group).collect()
+    };
+    assert_eq!(
+        numbers("(?|(?P<a>x)(y)(?P<b>z)|(?P<c>w)|(?P<d>v))"),
+        [1, 3, 2, 4]
+    );
+    for branches in [16, 128, 1_024] {
+        let source: Vec<String> = (0..branches).map(|i| format!("(?P<g{i}>a)")).collect();
+        NUMBER_STEPS.with(|steps| steps.set(0));
+        let found = numbers(&format!("(?|{})", source.join("|")));
+        let steps = NUMBER_STEPS.with(std::cell::Cell::get);
+        assert_eq!(found, (1..=branches).collect::<Vec<_>>());
+        assert_eq!(steps, branches, "{branches} branches");
+    }
+}
+
+/// The checks of a transform at the load take a bounded number of steps: the
+/// search for a placeholder reads each byte of a string once, and the paths
+/// of the placeholders are compared with their neighbours in sorted order. A
+/// string that mixes a placeholder with other text is refused, also where the
+/// placeholder stands behind a brace pair that is no path, and two
+/// placeholders that share a value are found, also where they are equal.
+#[test]
+fn a_transform_is_checked_in_a_bounded_number_of_steps() {
+    for bits in [4_usize, 7, 10] {
+        let size = 1_usize << bits;
+        let mixed = format!("{}a}}", "{".repeat(size));
+        TRANSFORM_STEPS.with(|steps| steps.set(0));
+        let refused = validate_transform_strings("fields.content", &json!(mixed));
+        let steps = TRANSFORM_STEPS.with(std::cell::Cell::get);
+        assert!(refused.is_err());
+        assert!(steps <= mixed.len(), "{size} braces: {steps} steps");
+
+        let distinct: Vec<String> = (0..size).map(|i| format!("{{content.k{i}}}")).collect();
+        let shared = [distinct.clone(), vec!["{content.k0.inner}".to_owned()]].concat();
+        let twice = [distinct.clone(), vec![distinct[0].clone()]].concat();
+        for (paths, shares) in [(distinct, false), (shared, true), (twice, true)] {
+            TRANSFORM_STEPS.with(|steps| steps.set(0));
+            let found = shares_values(&json!(paths), true, ContentParser::Json);
+            let steps = TRANSFORM_STEPS.with(std::cell::Cell::get);
+            assert_eq!(found, shares);
+            assert!(
+                steps <= 4 * size * bits,
+                "{} paths: {steps} steps",
+                paths.len()
+            );
+        }
+    }
+
+    // A placeholder behind a brace pair that is no path is found all the same, and such a pair
+    // alone is no placeholder.
+    let behind = validate_transform_strings("fields.content", &json!("{two words} {content.a}"));
+    assert!(behind.is_err());
+    let alone = validate_transform_strings("fields.content", &json!("{two words}"));
+    assert!(alone.is_ok());
+}
+
+/// The first sets of a pattern are gathered in a bounded number of steps: a
+/// new set is compared with the first sets of the list alone, and the sets
+/// behind those are found by one search. The sizes stand on both sides of
+/// that switch: the last list that is walked whole, the first with one set
+/// behind it, and a large one. The pattern still finds a character of a set
+/// among the first, in the middle and at the end of the list.
+#[test]
+fn the_first_sets_of_a_pattern_are_gathered_in_a_bounded_number_of_steps() {
+    let member = |i: usize| char::from_u32(0x4e00 + u32::try_from(i).unwrap()).unwrap();
+    for classes in [pyre::WALKED_SETS, pyre::WALKED_SETS + 1, 1_024] {
+        // Every alternative starts with a class of its own, and each class comes twice.
+        let source: Vec<String> = (0..classes)
+            .chain(0..classes)
+            .map(|i| format!("[a{}]", member(i)))
+            .collect();
+        pyre::SET_STEPS.with(|steps| steps.set(0));
+        let pattern = Pattern::new(&source.join("|"), Role::Finditer).unwrap();
+        let steps = pyre::SET_STEPS.with(std::cell::Cell::get);
+        assert!(
+            (classes..=2 * classes * pyre::WALKED_SETS).contains(&steps),
+            "{classes} classes: {steps} steps"
+        );
+        for i in [0, classes / 2, classes - 1] {
+            let hay = format!("-{}", member(i));
+            assert!(
+                pattern.search(&hay, 0, &mut Memo::default()).is_some(),
+                "class {i}"
+            );
+        }
+        assert!(pattern.search("-b", 0, &mut Memo::default()).is_none());
+    }
+}
+
 /// Parse errors name the field and what failed, never the model output:
 /// callers log them.
 #[test]
@@ -433,6 +569,66 @@ fn parse_errors_do_not_quote_the_output() {
         region.len()
     );
     assert_eq!(error.to_string(), expected);
+}
+
+/// A reference the reader refuses is the letter `g`, and what stands behind
+/// it is read again as pattern. A name is read no further than the first
+/// character no name holds; the first refused name of a pattern is read on to
+/// its closing mark and a table made once says which refusal each later one
+/// gets: the names of a pattern cost a number of characters bound by its
+/// length, in a plain pattern and in a verbose one, however many refused
+/// references it holds, and a later name is refused as the read to its mark
+/// would refuse it. Each kind, plain and verbose, has its own first read and
+/// its own table, so a pattern that holds both reads each later name by its
+/// own kind: a comment hides a character in a verbose group and not in the
+/// plain text beside it.
+#[test]
+fn a_refused_group_name_is_read_no_further_than_its_first_other_character() {
+    for (flag, reference) in [("", "\\g<-"), ("(?x)", "\\g<- ")] {
+        for references in [16, 128, 1_024] {
+            let source = format!("{flag}{}", reference.repeat(references));
+            NAME_CHARS.with(|chars| chars.set(0));
+            let regex = Regex::parse(&source).unwrap();
+            let passed = NAME_CHARS.with(std::cell::Cell::get);
+            let node = format!("{:?}", regex.node);
+            assert_eq!(node.matches("Char('g')").count(), references);
+            assert!(
+                passed <= 2 * source.len(),
+                "{references} references: {passed} characters"
+            );
+        }
+    }
+    for (source, outside) in [
+        ("\\g<->\\g<-\u{e9}>", true),
+        ("\\g<->\\g<-e>", false),
+        ("(?x)\\g<->\\g<- \u{e9}>", true),
+        ("(?x)\\g<->\\g<- #\u{e9}\n>", false),
+        ("(?x:\\g<->\\g<->)\\g<->\\g<- #\u{e9}\n>", true),
+        ("\\g<->\\g<->(?x:\\g<->\\g<- #\u{e9}\n>)", false),
+    ] {
+        let not_read = matches!(Regex::parse(source), Err(ReadError::NotRead(_)));
+        assert_eq!(not_read, outside, "{source:?}");
+    }
+}
+
+/// A group name holds letters, digits and the underscore: a name with an
+/// underscore is read whole, at its start and inside it.
+#[test]
+fn a_group_name_reads_its_underscores() {
+    for source in ["(?P<first_name>a)", "(?P<_a>a)"] {
+        assert!(Regex::parse(source).is_ok(), "{source:?}");
+    }
+}
+
+/// The first refused name of a pattern is read on to its closing mark and no
+/// further: a character outside ASCII behind the mark does not make it a name
+/// outside ASCII, in a plain pattern and in a verbose one.
+#[test]
+fn a_refused_name_is_read_no_further_than_its_closing_mark() {
+    for source in ["\\g<->\u{e9}", "(?x)\\g<- >\u{e9}", "(?P<a-b>\u{e9})"] {
+        let not_read = matches!(Regex::parse(source), Err(ReadError::NotRead(_)));
+        assert!(!not_read, "{source:?}");
+    }
 }
 
 /// Characters the `regex` module reads as literals where they start nothing

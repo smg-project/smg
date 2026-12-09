@@ -30,6 +30,12 @@ use crate::format::{CallSyntax, Emits, Format};
 /// The marker between a call's name and its arguments.
 pub const SEP: &str = "<｜tool▁sep｜>";
 
+/// What the template writes between two calls of the block: nothing. The syntax and the layout
+/// both say it: the block holds its calls with the syntax's between them, and the tag of a
+/// required turn that may hold several calls reads the layout's to take the block and no free
+/// text, so the two read this one text.
+const BETWEEN_CALLS: &str = "";
+
 /// The DeepSeek V3.1 table.
 pub fn deepseek_v3_1() -> Format {
     Format::new("deepseek_v3.1")
@@ -54,8 +60,9 @@ pub fn deepseek_v3_1() -> Format {
         .transition("calls", "calls_close", "content")
         .calls(CallSyntax::NamedArguments {
             marker: SEP,
-            between_calls: "",
+            between_calls: BETWEEN_CALLS,
         })
+        .with_layout(super::calls_layout(BETWEEN_CALLS))
         .opens_turn("<｜Assistant｜>")
 }
 
@@ -621,15 +628,26 @@ mod tests {
             }})
         );
         // `required` with parallel calls allowed: one or more calls to any of the tools, nothing
-        // between them, the block closed after the last, and more may follow.
+        // between them, the block closed after the last, and more blocks may follow back to
+        // back. The layout says what stands between two calls, so the tag takes the blocks
+        // alone: it has no trigger, and no words stand after a block. The thought's close may
+        // stand once, before the first block; a later block opens by the block's opener alone.
         let got = payload(
             &[forecast(), artworks()],
             forced(false, false, GrammarStart::AfterReasoning),
         )
         .expect("a tag");
-        let format = &got["format"];
+        assert_eq!(
+            got["format"]["elements"][0],
+            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
+        );
+        let format = &got["format"]["elements"][1];
+        assert_eq!(format["type"], "tags_with_separator");
+        assert_eq!(format["separator"], "");
         assert_eq!(format["at_least_one"], true);
         assert_eq!(format["stop_after_first"], Value::Null);
+        assert_eq!(format["tags"][0]["begin"], "<｜tool▁calls▁begin｜>");
+        assert_eq!(format["tags"][1], Value::Null);
         assert_eq!(
             format["tags"][0]["content"],
             value!({"type": "plus", "content": {"type": "or", "elements": [
@@ -651,7 +669,7 @@ mod tests {
             payload(&[forecast()], forced(false, true, GrammarStart::Unknown)),
             closed
         );
-        // No call owed (`auto`): the same tags, free text before them.
+        // No call owed (`auto`): the block behind its triggers, free text before it.
         let auto = payload(
             &[forecast()],
             Options {
@@ -664,7 +682,10 @@ mod tests {
         )
         .expect("a tag");
         assert_eq!(auto["format"]["at_least_one"], false);
-        assert_eq!(auto["format"]["triggers"], got["format"]["triggers"]);
+        assert_eq!(
+            auto["format"]["triggers"],
+            value!(["<｜tool▁calls▁begin｜>", "</think>"])
+        );
         assert_eq!(
             auto["format"]["tags"][0]["content"],
             value!({"type": "plus", "content": {"type": "or", "elements": [written_call(&forecast())]}})
@@ -702,7 +723,15 @@ mod tests {
                 "<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>",
             ]}, "end": "</think>"})
         );
-        assert_eq!(first["format"]["elements"][1], closed["format"]);
+        // The lead writes the close, so the block behind it opens from its opener alone: the way
+        // in that writes the close first gives it up there.
+        let mut block = closed["format"].clone();
+        block["triggers"] = value!(["<｜tool▁calls▁begin｜>"]);
+        block["tags"]
+            .as_array_mut()
+            .expect("the ways in")
+            .truncate(1);
+        assert_eq!(first["format"]["elements"][1], block);
         let unknown =
             payload(&[forecast()], forced(true, true, GrammarStart::Unknown)).expect("a tag");
         // The call is owed: the text cannot write the close, which follows it once or not at all.
@@ -717,14 +746,7 @@ mod tests {
             unknown["format"]["elements"][1],
             value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
         );
-        // The lead writes the close, so the block behind it opens from its opener alone: the way
-        // in that writes the close first gives it up there.
-        let mut block = closed["format"].clone();
-        block["triggers"] = value!(["<｜tool▁calls▁begin｜>"]);
-        block["tags"]
-            .as_array_mut()
-            .expect("the ways in")
-            .truncate(1);
+        // The same block behind the close this lead may write.
         assert_eq!(unknown["format"]["elements"][2], block);
     }
 
@@ -794,5 +816,36 @@ mod tests {
                 reasoning: String::new(),
             }
         );
+    }
+
+    /// An argument string may spell the table's markers: inside one of the object's strings the
+    /// call's end, the calls' end and the next call's opener are that string's text, whole and
+    /// cut inside the marker, and the call ends at its own end behind the object's close.
+    #[test]
+    fn a_marker_inside_an_argument_string_is_that_strings_text() {
+        for marker in [
+            "<｜tool▁call▁end｜>",
+            "<｜tool▁calls▁end｜>",
+            "<｜tool▁call▁begin｜>",
+        ] {
+            let arguments = format!("{{\"note\": \"a {marker} b\"}}");
+            let output = format!(
+                "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>save_note<｜tool▁sep｜>{arguments}\
+                 <｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+            );
+            let at = output
+                .find(&format!("{marker} b"))
+                .expect("the marker in the string")
+                + 1;
+            for pieces in [vec![output.as_str()], vec![&output[..at], &output[at..]]] {
+                let events = run(CHAT, &pieces);
+                assert_eq!(content(&events), "", "{pieces:?}");
+                assert_eq!(
+                    calls(&events),
+                    [("save_note".to_string(), arguments.clone())],
+                    "{pieces:?}"
+                );
+            }
+        }
     }
 }

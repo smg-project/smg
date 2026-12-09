@@ -6,7 +6,7 @@ use serde::de::{self, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqA
 use serde_json::{map::Entry, Map, Number, Value};
 use serde_path_to_error::Segment;
 
-use crate::document::spec::PolicySpec;
+use crate::document::spec::{PolicySpec, DOCUMENT_BYTES};
 
 /// The largest document a source hands over, in bytes: 128 KiB. What sets
 /// the bound is what an apply may hold beside the document, 64 MiB: the
@@ -15,7 +15,7 @@ use crate::document::spec::PolicySpec;
 /// An apply runs one at a time, and a dry run one at a time
 /// beside it when the host takes its turns. A fleet's document is far under the bound: 143 names
 /// with a binding each write 11,523 bytes.
-pub const MAX_DOCUMENT_BYTES: u64 = 128 << 10;
+pub const MAX_DOCUMENT_BYTES: u64 = DOCUMENT_BYTES;
 
 /// A document's size, where it is over the bound.
 pub(crate) fn over_bound(document: &[u8]) -> Option<u64> {
@@ -133,13 +133,38 @@ impl Format {
     }
 }
 
+/// What a reader says, at `view.engines`, of a document that writes its
+/// view's runtime list under both of the list's keys.
+const TWO_KEYS: &str =
+    "the first name of `view.runtimes`, which the document writes too: take this key out";
+
 /// The typed read of a document's values: a refusal carries the path of the
-/// field the read refused.
+/// field the read refused. A view that writes its runtime list under both
+/// of the list's keys is refused ahead of that read, at the key's first
+/// name and by a text that names the other ([`TWO_KEYS`]): the typed read
+/// takes either key as the one field, and would name one. A key of an
+/// admission that was written under another name is refused in the words
+/// of its name now ([`renamed`]).
 fn placed(values: Value) -> Result<PolicySpec, Refused> {
+    let view = values.get("view").and_then(Value::as_object);
+    if view.is_some_and(|view| view.contains_key("runtimes") && view.contains_key("engines")) {
+        return Err(Refused {
+            path: "view.engines".to_owned(),
+            message: TWO_KEYS.to_owned(),
+            item: false,
+        });
+    }
     serde_path_to_error::deserialize(values).map_err(|refused| {
         let item = matches!(refused.path().iter().next_back(), Some(Segment::Seq { .. }));
+        let renamed = renamed(refused.path());
         let path = refused.path().to_string();
         let message = refused.into_inner().to_string();
+        let message = match renamed {
+            Some((old, new)) if message.starts_with("unknown field") => {
+                format!("the key `{old}` is written `{new}`")
+            }
+            _ => message,
+        };
         // The document itself has no name.
         let path = if path == "." { String::new() } else { path };
         Refused {
@@ -206,6 +231,26 @@ fn wanted(mut path: String, message: &str) -> String {
     path
 }
 
+/// The keys of an admission that were written under another name, each
+/// beside the name it is written under now.
+const RENAMED: [(&str, &str); 2] = [("lines", "load_limits"), ("limits", "rate_limits")];
+
+/// The key at `path` and its name now, where the path is a key of an
+/// admission that was written under another name. The typed read refuses
+/// such a key as one it does not know, and its refusal then names the key
+/// a writer writes instead.
+fn renamed(path: &serde_path_to_error::Path) -> Option<(&'static str, &'static str)> {
+    let mut keys = path.iter().map(|segment| match segment {
+        Segment::Map { key } => Some(key.as_str()),
+        _ => None,
+    });
+    let place = [keys.next(), keys.next(), keys.next(), keys.next()];
+    let [Some(Some("admissions")), Some(Some(_)), Some(Some(key)), None] = place else {
+        return None;
+    };
+    RENAMED.iter().copied().find(|(old, _)| *old == key)
+}
+
 /// Why a reader refused a document: the path of the field, where the
 /// refusal is about one, the reader's message, and whether the place is a
 /// list's item, which has no key.
@@ -247,19 +292,19 @@ impl Refused {
 /// key.
 ///
 /// What an apply holds beside the file is found by run and bounded by no
-/// form: a search of the heaviest shapes finds at most 367 to 406 bytes for
-/// each byte of the size bound, by the run and the build, and holds every
-/// file under 448, 56 MiB (the measurement
+/// form: a search of the heaviest shapes counts at most 283 bytes for each
+/// byte of the size bound, asked for and not given back, the same in every
+/// run, and holds every file under 448, 56 MiB (the measurement
 /// `what_a_file_at_the_bound_holds`, run by name; on Linux every run of the
-/// tests holds its heaviest file to the budget). Two things no bound of the
-/// read sees are the larger part. The parser lists a file's nodes whole
-/// before the first value is read, three nodes to two bytes at the most and
-/// about a hundred bytes a node. And a document's types outweigh the values
-/// they are read from: a binding of nothing is read as one value and held as
-/// a type six values wide.
-/// The heaviest file found writes bindings of nothing to the size bound
-/// beside one profile of a thousand scorers that its aliases share among a
-/// hundred names.
+/// tests holds one of its heaviest files to the budget). Two things no bound
+/// of the read sees are the larger part. The parser lists a file's nodes
+/// whole before the first value is read, three nodes to two bytes at the
+/// most and about a hundred bytes a node. And a document's types outweigh
+/// the values they are read from: a binding of nothing is read as one value
+/// and held as a type nearly eight values wide.
+/// The heaviest files found write bindings of nothing to the size bound
+/// beside one profile of a thousand scorers or filters that its aliases
+/// share among a hundred names.
 ///
 /// The parser has a limit of its own, a hundred aliases followed for each
 /// node a file writes: a small nest of aliases meets it before either bound

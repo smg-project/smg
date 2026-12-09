@@ -891,14 +891,13 @@ impl Assembler {
             {
                 self.object.carried.push_str(text);
             }
-            Stage::FunctionTail { name, start } => {
-                let (name, start) = (name.clone(), *start);
+            // The angle ends the tail as a marker does: the name or the key moves out of the
+            // stage there, so a tail that lasts many deltas costs each its own bytes.
+            Stage::FunctionTail { .. } | Stage::ParameterTail { .. } => {
                 match text.split_once('>') {
                     Some((head, rest)) => {
                         self.object.carried.push_str(head);
-                        let tail = self.object.carried[start..].to_string();
-                        self.object.carried.push('>');
-                        self.start_call(name, &tail, out);
+                        self.end_tail(declared, out);
                         self.text(rest, declared, out);
                     }
                     None => self.object.carried.push_str(text),
@@ -928,24 +927,12 @@ impl Assembler {
                     None => self.object.carried.push_str(text),
                 }
             }
-            Stage::ParameterTail { key, start } => {
-                let (key, start) = (key.clone(), *start);
-                match text.split_once('>') {
-                    Some((head, rest)) => {
-                        self.object.carried.push_str(head);
-                        let tail = self.object.carried[start..].to_string();
-                        self.object.carried.push('>');
-                        self.open_value(key, &tail, declared, out);
-                        self.text(rest, declared, out);
-                    }
-                    None => self.object.carried.push_str(text),
-                }
-            }
             Stage::Value(_) => self.value_text(text, out),
         }
     }
 
-    /// The marker that ends an invoke tag's or a parameter tag's tail.
+    /// The end of an invoke tag's or a parameter tag's tail, at the family's marker or at its
+    /// angle: the name or the key moves out of the stage.
     fn end_tail(&mut self, declared: &Declared, out: &mut Events) {
         let marker = self.tags.tag_end.text();
         match std::mem::replace(&mut self.stage, Stage::Between) {

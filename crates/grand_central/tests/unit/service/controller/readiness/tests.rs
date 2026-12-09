@@ -10,7 +10,7 @@ use super::{channel, timed, Phase, Readiness, Sample, State};
 use crate::{
     engine::view::WorkerId,
     service::{
-        controller::{
+        controller::replication::{
             election::ElectionObservation,
             standby::{Lag, LagWriter},
         },
