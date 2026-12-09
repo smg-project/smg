@@ -12,7 +12,8 @@
 //! admission in an SMG gateway, in the standalone service and in a host
 //! that links the library. An admission that
 //! keeps a booking, under `enforce` or under `count-only` at a `share`
-//! under 1, has its answer from the step that holds requests
+//! under 1 or one that follows the count of hosts, has its answer from
+//! the step that holds requests
 //! ([`super::hold`]). At an entry that issues no lease a pair under
 //! `count-only` takes that step in its judge, and its booking ends there
 //! ([`pair_unleased`]). Under `count-only` at the whole share the judge runs

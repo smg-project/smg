@@ -2,7 +2,9 @@
 //!
 //! **Which admission keeps a booking** ([`Hold::keeps`]): one under
 //! `enforce`, and one under `count-only` whose document states a `share`
-//! under 1, so that its count reads what `enforce` would hold. Under
+//! under 1, or whose part follows the count of hosts (`share: auto` in a
+//! host that states its count), so that its count reads what `enforce`
+//! would hold. Under
 //! `count-only` at the whole share a part is judged by the booking's own
 //! rule with nothing booked ([`LoadLimits::fits`]): requests that arrive
 //! together are each judged against the same room.
@@ -508,12 +510,14 @@ impl Hold {
     /// The `share` of a hold whose part follows the count of hosts that
     /// decide alone (`share: auto`): no number of its own, and the part
     /// of its load limits until a host states a count. A document's
-    /// number is above zero, so no written share reads as this word.
+    /// number is above zero, so no number that a document writes reads
+    /// as this word.
     ///
     /// Such a hold keeps a booking from its start, as a hold under a
     /// share below 1 does ([`Self::keeps`]): the count may move at any
     /// time, and the host's own side is read off the booked parts. At a
-    /// count of one its judgment answers as the whole share's does.
+    /// count of one its room is the whole share's, and its requests that
+    /// arrive together are judged with each other's parts.
     pub(crate) const FOLLOWS: f64 = 0.0;
 
     /// Whether the hold's part follows the count of hosts

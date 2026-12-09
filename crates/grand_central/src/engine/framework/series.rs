@@ -17,10 +17,11 @@
 //! page. A recorder keeps a series it was handed once.
 //!
 //! No request reads this module. An engine whose document asks for none of
-//! the admissions' and the tenants' families writes none of them. Two
+//! the admissions' and the tenants' families writes none of them. Three
 //! writers stand under every document: [`render_spec`] writes the spec's
-//! two, and [`Engine::render_sheds`] the sheds an engine answered, which
-//! is nothing until the first shed is counted.
+//! two, [`render_hosts`] the count of hosts that the engine's host
+//! stated, and [`Engine::render_sheds`] the sheds an engine answered,
+//! which is nothing until the first shed is counted.
 
 use std::{borrow::Cow, fmt::Write as _, sync::Arc};
 

@@ -2038,11 +2038,12 @@ pub struct Admission {
     /// states it to its engine. A host that states a count hands out
     /// nothing of its part until its first. A host that states none is
     /// one host alone, and its part is the whole.
-    ///
-    /// The field reads 0 under `auto`, written or left out
-    /// ([`Self::share_is_auto`]): no number that a document can write. A
-    /// program that writes a number here states that number, and 1 is
-    /// the whole.
+    //
+    // The schema's text of the key ends above: it is this doc comment.
+    // In Rust the field reads 0 under `auto`, written or left out
+    // (`Admission::share_is_auto`): no number that a document can write.
+    // A program that writes a number above 0 here states that number,
+    // and 1 is the whole.
     #[serde(
         default,
         deserialize_with = "share_read",
@@ -2142,13 +2143,14 @@ impl Admission {
 
     /// Whether the admission's part follows the count of hosts that
     /// decide alone under the spec: the document writes `share: auto` or
-    /// leaves `share` out, and the field `share` reads 0. The part is
-    /// then 1 over that count, of a load limit's room and of a rate
-    /// limit's budget, as the host of each engine states it, and the
-    /// whole in a host that states no count.
+    /// leaves `share` out, and the field `share` reads 0, which no
+    /// document can write as a number. The part is then 1 over that
+    /// count, of a load limit's room and of a rate limit's budget, as the
+    /// host of each engine states it, and the whole in a host that states
+    /// no count.
     ///
-    /// A program that writes a number into the field states that number,
-    /// and the part follows no count.
+    /// A program that writes a number above 0 into the field states that
+    /// number, and the part follows no count: 1 is the whole.
     #[must_use]
     pub fn share_is_auto(&self) -> bool {
         share_follows(&self.share)
@@ -2230,8 +2232,8 @@ fn share_read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Erro
 
 /// Writes an admission's `share`: the field's number, or the word `auto`
 /// where the field reads as it. An admission leaves the key out under
-/// `auto`, which is the default, so the word is written for the schema's
-/// default alone.
+/// `auto`, which is the default, so no write of a document reaches the
+/// word: it stands so that every value of the field is written truly.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "the signature serde's `serialize_with` calls"

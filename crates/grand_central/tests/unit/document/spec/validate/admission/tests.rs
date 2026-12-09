@@ -749,8 +749,9 @@ fn a_limit_states_a_budget_for_each_kind_of_token() {
 
 /// A kind's budget of a limit that is on is counted where the engine over
 /// worker lists is built. In `enforce` it is held to the rule of every
-/// amount: one that the admission's `share` brings under 1 is told at the
-/// limit's `mode`. A host whose requests are made of frames counts it too:
+/// amount: one that the admission's `share`, written as a number, brings
+/// under 1 is told at the limit's `mode`. A host whose requests are made
+/// of frames counts it too:
 /// the end that states a request's tokens corrects each kind there. A
 /// limit with no kind is counted there as it was.
 #[test]
@@ -1129,7 +1130,8 @@ fn an_admission_of_rate_limits_alone_that_a_binding_names_is_on() {
 /// limit's shape. A host that reads no `share` counts a rate limit as every
 /// other does, alone and beside a load limit: the standalone controller is such
 /// a host. A limit in `enforce` is taken,
-/// but for one with an amount that the admission's `share` brings under 1:
+/// but for one with an amount that the admission's `share`, written as a
+/// number, brings under 1:
 /// it is told so at its own `mode`, by a host that reads no `share` as by
 /// every other. A limit by tenant under a host that states no tenant is
 /// told so first, at its `by`. The band is the hold's word, so an admission

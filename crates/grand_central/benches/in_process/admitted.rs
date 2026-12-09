@@ -268,7 +268,8 @@
 //! the word ([`counted`]). Each admission of the run leaves `share` out,
 //! which reads `auto`: the run's requests read a part of 1 over `N`. A
 //! run without the switch states no count: its host is one host alone, and
-//! each admission is built at the whole. Beside `--admission held` the
+//! each admission that leaves `share` out is built at the whole. Beside
+//! `--admission held` the
 //! hold stays in `count-only`, and its requests book their part as under
 //! `shared`: at `--hosts 1` the count beside the same run without the
 //! switch is what a host that states its count pays beside one that stands

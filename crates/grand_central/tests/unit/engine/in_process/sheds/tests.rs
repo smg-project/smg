@@ -216,8 +216,9 @@ fn engine() -> &'static InProcess {
     )))
 }
 
-/// The page of the series that `engine` keeps, less the spec's two, which
-/// stand under every document: under the stock document, the sheds alone.
+/// The page of the series that `engine` keeps, less the hosts' one and the
+/// spec's two, which stand under every document: under the stock document,
+/// the sheds alone.
 fn page(engine: &InProcess) -> String {
     let mut page = String::new();
     engine.render_admissions(&mut page);

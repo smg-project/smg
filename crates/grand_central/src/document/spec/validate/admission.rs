@@ -12,10 +12,10 @@
 //! engine runs none: one that is on is refused there by name, behind every
 //! check of shape. That engine counts a limit of one that is on, in every
 //! host that runs it. Without it the limit is refused at its `rate_limits`.
-//! Every build refuses a limit in `enforce` whose amount times `share` is
-//! under 1, at its `mode`, and seconds of burst outside 1 to 60, at that
-//! word. A `share` that is a number is a part of one, above 0 and at most
-//! 1. No host refuses `auto`, written or left out.
+//! Every build refuses a limit in `enforce` whose amount times a `share`
+//! written as a number is under 1, at its `mode`, and seconds of burst
+//! outside 1 to 60, at that word. A `share` that is a number is a part of
+//! one, above 0 and at most 1. No host refuses `auto`, written or left out.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -72,7 +72,8 @@ const UNCACHED_ELSEWHERE: &str =
 const LIMIT_ON: &str = "a rate limit of an admission that a binding names";
 
 /// What no build runs: a limit in `enforce` with an amount that the
-/// admission's `share` brings under 1. Its budget in this host holds less
+/// admission's `share`, written as a number, brings under 1. Its budget
+/// in this host holds less
 /// than one request, or than one token: a request has room there on a
 /// full counter alone, and each one behind it waits more than a minute of
 /// refill.

@@ -1487,7 +1487,7 @@ A number keeps its meaning.
   Its catalog does not say `stating_hosts`: `auto` reads the whole there, and the host says so in one line at a document's start.
   Several such hosts each take the whole, so their operator writes a number.
 
-- **A controller takes `auto` as it takes a number**: it judges at the whole, as ever.
+- **A controller takes `auto` as it takes a number**: it judges at the whole, as ever, and says no such line.
 
 - **Built: the engine's side.**
   An SMG gateway states no count in this build, so it is one host alone.
@@ -1616,7 +1616,7 @@ A flag passes three steps, each in a release of its own:
 - At a `share` under 1, and under `auto` in a host that states its count, a request that passes keeps its part booked until its send, as under `enforce`.
   The count then reads what `enforce` would hold, under a burst and at that share.
 
-- A pair that `PairLists::decide` decides is counted at a `share` under 1, and keeps no booking.
+- A pair that `PairLists::decide` decides is counted at a `share` under 1 or where `auto` follows a count, and keeps no booking.
   That call issues no lease, and only a lease's words end a pair's booking.
   So `would-hold` reads low under a burst of such pairs.
 
