@@ -930,10 +930,10 @@ pub(crate) struct LoadLimits {
     /// Zero while every load limit is open: the one word a request of a held
     /// band reads first. A bit a level says that a load limit is crossed
     /// for it ([`crossed_for`]), and one over them that a ticket waits
-    /// ([`WAITS`]). Under entries of which one states a ceiling of its own,
-    /// or that may put a request out, one more stands for good
-    /// ([`BANDED`]): such an admission is never open by this word, and its
-    /// request reads the bits of its own band.
+    /// ([`WAITS`]). Where a queue states a ceiling of its own, or an entry
+    /// may put a request out, one more stands for good ([`BANDED`]): such
+    /// an admission is never open by this word, and its request reads the
+    /// bits of its own band.
     latch: AtomicU32,
     /// The bands the admission holds, both inclusive.
     bands: (i32, i32),
@@ -1011,7 +1011,7 @@ impl LoadLimits {
         counts: &Arc<Counts>,
         of: (&str, &Weak<Self>),
     ) -> Self {
-        // Crossed for every level the entries make: one where no queue
+        // Crossed for every level the queues make: one where no queue
         // states a ceiling of its own.
         let every = hold.entries.every_level();
         // The latch's own word of the entries, which no pass takes down.
@@ -1200,8 +1200,8 @@ impl LoadLimits {
     /// nothing, so a mark laid behind that read stands. Behind its open it
     /// reads the flags once more, and closes the latch where one is set.
     ///
-    /// Under entries of which one states a ceiling of its own, each level
-    /// is crossed and clears by its own ceiling
+    /// Where a queue states a ceiling of its own, each level is crossed
+    /// and clears by its own ceiling
     /// ([`BandEntries::ceiling_of`]): one bit a level in a load limit's
     /// flag and in the latch ([`crossed_for`]). A load limit that is
     /// crossed for a band is crossed for every band under it, whose ceiling

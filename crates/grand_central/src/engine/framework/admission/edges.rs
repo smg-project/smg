@@ -94,8 +94,8 @@ impl LoadLimits {
     /// nothing ([`Self::encoders_absent`]): that turn is told in its own
     /// word, and is no crossing.
     ///
-    /// Under entries of which one states a ceiling of its own a load limit
-    /// crosses and clears for each level of bands by the level's own
+    /// Where a queue states a ceiling of its own, a load limit crosses and
+    /// clears for each level of bands by the level's own
     /// ceiling ([`BandEntries::ceiling_of`]): each such turn is told, the
     /// highest level's first, with that ceiling. A level under the highest
     /// is told in its own word, with its highest band

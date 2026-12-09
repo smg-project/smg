@@ -420,9 +420,9 @@ fn the_right_to_put_a_request_out_needs_a_held_band_under_its_queue() {
     assert_eq!(written(&document)[0].get("can_preempt"), None);
 }
 
-/// A queue's own ceiling (`limit_percent`) runs from above 0 to 100. The
-/// document writes a percent back, and writes none where it is 100. A
-/// scheduler's one queue may state one too.
+/// A queue's own ceiling (`limit_percent`) is a whole number from 1 to
+/// 100. The document writes a percent back, and writes none where it is
+/// 100. A scheduler's one queue may state one too.
 #[test]
 fn a_queues_limit_percent_is_held_to_its_range() {
     let stating = |percent: Value| {
@@ -431,20 +431,35 @@ fn a_queues_limit_percent_is_held_to_its_range() {
             queue_with(json!({ "max": 99 }), json!({ "limit_percent": percent }))
         ]))
     };
-    for taken in [json!(0.5), json!(25), json!(99.9), json!(100)] {
+    for taken in [json!(1), json!(25), json!(99), json!(100)] {
         assert!(stating(taken.clone()).validate().is_ok(), "{taken}");
     }
     let path = "admissions.held.scheduler.queues[1].limit_percent";
     assert_eq!(refused_field(&stating(json!(0))), bad(path, "0"));
-    assert_eq!(refused_field(&stating(json!(-1))), bad(path, "-1"));
-    assert_eq!(refused_field(&stating(json!(100.5))), bad(path, "100.5"));
-    assert_eq!(
-        written(&stating(json!(25)))[1]["limit_percent"],
-        json!(25.0)
-    );
+    assert_eq!(refused_field(&stating(json!(101))), bad(path, "101"));
+    assert_eq!(written(&stating(json!(25)))[1]["limit_percent"], json!(25));
     assert_eq!(written(&stating(json!(100)))[1].get("limit_percent"), None);
     let alone = queue_with(json!({ "max": 100 }), json!({ "limit_percent": 50 }));
     assert!(queues(json!([alone])).validate().is_ok());
+}
+
+/// A queue's own ceiling is a whole number: one with a fraction is refused
+/// where the document is read, and so is one under zero. A whole percent
+/// of a whole ceiling is exact, and a percent with a fraction is no exact
+/// float.
+#[test]
+fn a_queues_limit_percent_takes_no_fraction() {
+    for unread in [json!(0.5), json!(99.9), json!(100.5), json!(-1)] {
+        let stating = json!({ "limit_percent": unread });
+        let fraction = queue_with(json!({ "max": -1 }), stating);
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
+            "admissions": { "held": scheduled(json!({ "queues": [fraction] })) }
+        });
+        let refused = serde_json::from_value::<PolicySpec>(written).expect_err("no whole percent");
+        assert!(refused.to_string().contains("u8"), "{unread}: {refused}");
+    }
 }
 
 /// No queue states a higher ceiling than the queue above it: what a queue
@@ -457,8 +472,8 @@ fn a_queues_limit_percent_is_held_to_its_range() {
 fn a_queue_that_states_more_than_the_queue_above_it_is_refused() {
     // The percents of the highest queue, the middle one and the lowest: the
     // list names the middle one first.
-    let stating = |percents: [Option<f64>; 3]| {
-        let of = |range: Value, percent: Option<f64>| match percent {
+    let stating = |percents: [Option<u8>; 3]| {
+        let of = |range: Value, percent: Option<u8>| match percent {
             Some(percent) => queue_with(range, json!({ "limit_percent": percent })),
             None => queue(range),
         };
@@ -468,22 +483,20 @@ fn a_queue_that_states_more_than_the_queue_above_it_is_refused() {
             of(json!({ "max": -1 }), percents[2]),
         ]))
     };
-    assert!(stating([None, Some(70.0), Some(50.0)]).validate().is_ok());
-    assert!(stating([None, Some(70.0), Some(70.0)]).validate().is_ok());
-    assert!(stating([Some(80.0), Some(80.0), Some(1.0)])
-        .validate()
-        .is_ok());
-    assert!(stating([None, None, Some(50.0)]).validate().is_ok());
+    assert!(stating([None, Some(70), Some(50)]).validate().is_ok());
+    assert!(stating([None, Some(70), Some(70)]).validate().is_ok());
+    assert!(stating([Some(80), Some(80), Some(1)]).validate().is_ok());
+    assert!(stating([None, None, Some(50)]).validate().is_ok());
     // The middle queue states more than the highest.
     let path = "admissions.held.scheduler.queues[0].limit_percent";
-    let over = stating([Some(70.0), Some(80.0), Some(50.0)]);
+    let over = stating([Some(70), Some(80), Some(50)]);
     assert_eq!(refused_field(&over), bad(path, "80"));
     // Left out, the word is the whole: more than the queue above states.
-    let unsaid = stating([Some(70.0), None, Some(50.0)]);
+    let unsaid = stating([Some(70), None, Some(50)]);
     assert_eq!(refused_field(&unsaid), bad(path, "100"));
     // The lowest queue states more than the middle one.
     let path = "admissions.held.scheduler.queues[2].limit_percent";
-    let lowest = stating([None, Some(50.0), Some(60.0)]);
+    let lowest = stating([None, Some(50), Some(60)]);
     assert_eq!(refused_field(&lowest), bad(path, "60"));
     let words = refusal(&lowest).to_string();
     assert!(
