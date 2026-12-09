@@ -1571,8 +1571,8 @@ impl InProcess {
     /// upkeep. A list of workers first asked while the task tells a
     /// snapshot, at that upkeep too, enters its load limits with the
     /// reports of the snapshot before, and keeps them until the task's
-    /// next telling: that upkeep, where the list was asked ahead of it,
-    /// else the monitor's next publication. The
+    /// next step: its next upkeep, within a second, or the monitor's next
+    /// publication where that comes first. The
     /// task fills the cells of the program's lists under the new document
     /// at that upkeep too ([`Self::set_lists`]): a request that asks a
     /// list ahead of it makes the list's value itself.
