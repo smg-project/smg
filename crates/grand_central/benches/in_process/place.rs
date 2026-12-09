@@ -30,6 +30,8 @@
 
 use std::{
     borrow::Cow,
+    cell::Cell,
+    hint::black_box,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -416,6 +418,41 @@ pub(super) fn limited(host: &Host, seed: u64, tenant: bool) -> Option<u32> {
             reason: ShedReason::FlowLimit,
             ..
         }) => Some(0),
+        Err(_) => None,
+    }
+}
+
+/// [`limited`] by a host that answers by a refusal's block
+/// (`--refusal-block`): the request lends the cell that the engine writes
+/// the block in, and a turn that the limit sheds reads the block there. A
+/// turn of its own, so no other run's turn lends a cell.
+pub(super) fn limited_lending(host: &Host, seed: u64, tenant: bool) -> Option<u32> {
+    let lent = Cell::new(None);
+    let request = {
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
+        request.prompt.tokens = Some(&PROMPT);
+        request.prompt.entry = Some(&Whole);
+        if tenant {
+            request.tenant_hash = (seed % TENANTS + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        request.refusal_block_kept = Some(&lent);
+        request
+    };
+    match host.engine.place(&request) {
+        Ok(mut placement) => {
+            if placement.owes_events() {
+                said(&mut placement);
+            }
+            Some(0)
+        }
+        Err(Unplaced::Shed {
+            reason: ShedReason::FlowLimit,
+            ..
+        }) => {
+            let block = request.refusal_block();
+            black_box(block.expect("a limit's refusal reads the limit's block"));
+            Some(0)
+        }
         Err(_) => None,
     }
 }

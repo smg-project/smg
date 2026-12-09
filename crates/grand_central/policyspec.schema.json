@@ -1486,6 +1486,10 @@
         "mode": {
           "description": "Whether the limit refuses a request over its budget, or judges and\ncounts alone (default `count-only`).",
           "$ref": "#/$defs/AdmissionMode"
+        },
+        "refusal": {
+          "description": "How a request over a budget of the limit is answered: the status,\n429 where none is written, and the headers added to the answer.\nThe limits in `enforce` of one admission that state one amount\nanswer alike: a refusal is answered by the amount it names.",
+          "$ref": "#/$defs/RefusalSpec"
         }
       },
       "additionalProperties": false
@@ -1519,6 +1523,31 @@
           "const": "enforce"
         }
       ]
+    },
+    "RefusalSpec": {
+      "description": "The `refusal` block of a rate limit or of a scheduler: the status of\nthe answer to a request that the place refuses, and the headers added\nto that answer. The validator holds its shape.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "The answer's status: a client's error or a server's, from 400 to\n599. Left out, it is the place's own: 429 for a rate limit, and\n503 for a scheduler.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 400,
+          "maximum": 599
+        },
+        "headers": {
+          "description": "The headers added to the answer, each a name and its text as\nwritten: none is counted from a budget. A name is a lowercase\nheader name, and none that the answer's host writes itself: the\nretry hint, the headers of the answer's body, and those of its\nconnection. A text is printable ASCII. At most 64 headers, whose\nnames and texts together hold at most 8192 bytes. A name written\ntwice is refused where the document is read, in whatever form it\ncame.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "maxProperties": 64
+        }
+      },
+      "additionalProperties": false
     },
     "AdmissionLoadLimit": {
       "description": "One load limit of an admission: what one side's pool holds against what\nit can hold. The load limit's ceiling is the capacity less the headroom,\nsummed over the pool's workers. A crossed load limit clears where the\npool's use is back at `reopen` of that ceiling.",
@@ -1609,6 +1638,10 @@
           },
           "minItems": 1,
           "maxItems": 4
+        },
+        "refusal": {
+          "description": "How a request is answered that a full queue refuses, or that waited\nits queue's `timeout_ms`: the status, 503 where none is written,\nand the headers added to the answer.",
+          "$ref": "#/$defs/RefusalSpec"
         }
       },
       "additionalProperties": false

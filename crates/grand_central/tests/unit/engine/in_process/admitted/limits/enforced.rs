@@ -40,7 +40,7 @@ fn a_limits_shed_says_its_name_and_the_hint_it_is_handed() {
             amount: Some(amount),
         };
         assert_eq!(
-            limited(no_room, None, 11, 4),
+            limited(no_room, 11, 4),
             Decision::Shed(Shed {
                 reason: ShedReason::FlowLimit,
                 emptied_by: "admission-limit",

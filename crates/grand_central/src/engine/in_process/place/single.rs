@@ -701,7 +701,7 @@ pub(super) fn charged_ahead(
             let refused = super::super::admitted::charge_unmade(engine, &facts, request, now);
             if let Some(refused) = refused {
                 // The limit's shed, as a whole decision answers it.
-                names_amount(request, &refused);
+                names_refusal(engine, request, &facts, &refused);
                 return Ok(picked(&refused).map(|_| Charged::Nobody));
             }
         }
@@ -720,6 +720,23 @@ pub(super) fn charged_ahead(
 pub(super) fn names_amount(request: &PlaceRequest<'_>, refused: &Decision) {
     if let (Some(kept), Decision::Shed(shed)) = (request.refusal_amount_kept, refused) {
         kept.set(shed.amount);
+    }
+}
+
+/// [`names_amount`] of a request that the limits' step of `engine`
+/// refused ahead of a making, with the limit's `refusal` block named
+/// beside the amount and by it ([`PlaceRequest::refusal_block_kept`]):
+/// the block of the binding that `facts`, the step's own, find under the
+/// document that `engine` reads.
+fn names_refusal(
+    engine: Loaded<'_, '_>,
+    request: &PlaceRequest<'_>,
+    facts: &RequestFacts<'_>,
+    refused: &Decision,
+) {
+    names_amount(request, refused);
+    if let Decision::Shed(shed) = refused {
+        super::super::refusal::told_by(engine, request, facts, shed.amount);
     }
 }
 
@@ -774,7 +791,7 @@ fn charge_ahead_of_draw(
         let refused = super::super::admitted::charge_unmade(engine, facts, request, now);
         if let Some(refused) = refused {
             // The limit's shed, as a whole decision answers it.
-            names_amount(request, &refused);
+            names_refusal(engine, request, facts, &refused);
             if let Err(shed) = picked(&refused) {
                 return ChargedDraw::Refused((Err(shed), profile, now));
             }

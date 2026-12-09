@@ -74,7 +74,9 @@
 //! an order that is woken while that load limit is full, and stops at its
 //! first ticket. `--admission enforced-reach` times an order that is woken
 //! while that load limit is full over 32 tickets that stand to the run's
-//! end, a full reach, under the order the run names (`--order`). One
+//! end, a full reach, under the order the run names (`--order`).
+//! `--admission enforced-full` times a request that a full queue refuses:
+//! eight tickets that stand to the run's end fill the queue. One
 //! caller asks the one call (`--entry
 //! place`) of a single request's cell. `--bands 1` has the admission of
 //! such a run list a queue of its own for the requests' band, with a cap
@@ -139,7 +141,12 @@
 //! locks held together, and charged. `--limit-mode refused` writes each in
 //! `enforce` with one request a minute: every request behind a budget's
 //! first is shed under the limits' name, and a turn answered so counts
-//! (`--entry place` alone). `--labels N` has the cell's binding list one
+//! (`--entry place` alone). `--refusal-block lent` has each request of a
+//! run that a limit refuses, or of a run of `enforced-issue` or
+//! `enforced-full`, lend the cell that the engine writes a refusal's block
+//! in, and its turn read the block. `--refusal-block written` has each
+//! place of the admission that refuses write a block too, of a status and
+//! two headers (the bench's `admitted` file). `--labels N` has the cell's binding list one
 //! label, which the first worker of each `N` of the list carries: each
 //! request is then held to those workers. Under the cells `round_robin`,
 //! `random` and `passthrough` one pick among them answers a plain request
@@ -2406,6 +2413,11 @@ struct Run {
     /// the cell's limit, and the cell's own names none: no limit charges a
     /// request of the run.
     limit_elsewhere: bool,
+    /// What the run's requests do with a refusal's block: whether each
+    /// lends the cell that the engine writes it in, and whether the places
+    /// of the cell's admission write one. The bench's `admitted` file
+    /// reads it.
+    block: admitted::Block,
     /// The term that each load limit of the cell's admission reads of its
     /// side's sends: the bench's `admitted` file reads it.
     line: admitted::Term,
@@ -2497,6 +2509,7 @@ fn run() -> Run {
         limit_tokens: true,
         limit_kinds: false,
         limit_elsewhere: false,
+        block: admitted::Block::No,
         line: admitted::Term::Requests,
         lists: 1,
         live_gates: false,
@@ -2588,6 +2601,7 @@ fn run() -> Run {
                 assert!(stated <= 4, "--put-out: 1 to 4, as the `waited` file says");
                 run.put_out = stated as u8;
             }
+            "--refusal-block" => run.block = admitted::Block::named(&value),
             "--refused" => run.refused = pair::Refused::named(&value),
             "--reserve" => {
                 let reserve = number();
@@ -3167,6 +3181,14 @@ fn main() {
                 "--limit-mode refused at the entry `place`"
             );
             let tenants = admitted::states_tenants(&run);
+            if run.block != admitted::Block::No {
+                // Chosen ahead of the run: no other turn lends a cell.
+                measure(&run, &host, upkeep, publish, converted, |seed| {
+                    ask(beside);
+                    place::limited_lending(&host, seed, tenants)
+                });
+                return;
+            }
             measure(&run, &host, upkeep, publish, converted, |seed| {
                 ask(beside);
                 place::limited(&host, seed, tenants)

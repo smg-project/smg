@@ -17,7 +17,7 @@ use crate::document::spec::{
     ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, SignalSpec,
 };
 #[cfg(feature = "in-process")]
-use crate::engine::sticky_sessions::SessionTable;
+use crate::engine::{sticky_sessions::SessionTable, Refusals};
 use crate::{
     document::spec::{
         routing_key::{KeptName, KeySources},
@@ -161,6 +161,10 @@ pub struct AppliedSpec {
     /// The document's signals, resolved, in column order
     /// ([`AppliedSpec::signal_columns`]).
     signal_columns: Arc<[SignalColumn]>,
+    /// The `refusal` blocks of the document's admissions, by a binding's
+    /// place ([`AppliedSpec::refusals`]).
+    #[cfg(feature = "in-process")]
+    refusals: Refusals,
 }
 
 impl AppliedSpec {
@@ -281,6 +285,8 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             held_under: 0,
             key_sources,
+            #[cfg(feature = "in-process")]
+            refusals: Refusals::of(document),
         }
     }
 
@@ -407,7 +413,18 @@ impl AppliedSpec {
             named: Box::default(),
             keys_whole: true,
             overload_switch: OverloadSwitch::On,
+            #[cfg(feature = "in-process")]
+            refusals: Refusals::default(),
         }
+    }
+
+    /// The `refusal` blocks of the document's admissions, each prepared
+    /// where the document was validated: what a host answers a refusal
+    /// under this generation with. The unbound start holds the answers of
+    /// a place that writes no block.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn refusals(&self) -> &Refusals {
+        &self.refusals
     }
 
     /// The document's signals, resolved, in column order: a signal's place

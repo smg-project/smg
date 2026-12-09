@@ -49,6 +49,7 @@ mod admission;
 #[cfg(feature = "in-process")]
 mod load_limits;
 mod profile;
+mod refusal;
 
 /// A field path under construction, for the messages.
 struct At(String);
@@ -2823,6 +2824,7 @@ impl PolicySpec {
             states_tenants: stated.tenants,
             sizes_by_estimate: cfg!(feature = "in-process"),
             asks_by_frames: catalog.states_places_by_frames(),
+            answers_refusal_blocks: catalog.answers_refusal_blocks(),
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
         // The tenants' highest bands, beside the admissions that hold by
