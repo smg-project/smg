@@ -10,7 +10,7 @@ Section 14 names the parts of it that are on main in part, each with what is mis
 [The target design of the policy spec](design-target-spec.md) is section 17 of the design, and [its table](design-target-spec.md#what-changes-against-main) lists each difference to main.
 It turns four things that this section states as main has them:
 
-- The blocks `overload`, `routing_key` and `sessions` leave the binding.
+- The blocks `overload` and `sessions` leave the binding.
 
 - The filters `not-overloaded` and `has-room`: one filter, `has-capacity`, takes their place.
 
@@ -49,6 +49,18 @@ pub struct PolicySpec {
                                                  // every Nth
 }
 
+pub struct ViewSpec {
+    pub headers: Vec<String>,                // request headers a stage may read
+    pub block_size: Option<u32>,             // token block size until a worker publishes one
+    pub boundaries: Vec<u32>,                // token positions for prefix keys
+    pub max_block_hashes: u32,               // most block hashes a request carries
+    pub max_report_age_ms: Option<u64>,      // oldest load report the stages may use
+    pub labels: Vec<String>,                 // worker labels a stage may read
+    pub zones: Vec<String>,                  // zones a stage may tell apart
+    pub engines: Vec<String>,                // runtime families, written `runtimes`
+    pub routing_key: Option<RoutingKeySpec>, // where every binding's requests read their routing key
+}
+
 pub struct ProfileSpec {
     pub filter: Vec<FilterSpec>,  // the filters, in order: each removes workers
     pub score: Vec<ScoreSpec>,    // the scorers, each with a weight
@@ -63,7 +75,6 @@ pub struct BindingSpec {
     pub plan: Option<PlanName>,              // `single` (default), `pd-pair` or `epd`
     pub labels: Vec<String>,                 // the labels of the view each worker must carry
     pub overload: Option<OverloadSpec>,      // the overload switch (`enabled`) and shed word (`shed_when_all_vetoed`) of these workers
-    pub routing_key: Option<RoutingKeySpec>, // where a request's routing key is read from
     pub sessions: Option<String>,            // the name of a sticky rule under `sessions`
     pub shadow: Option<ShadowSpec>,          // a second profile run for comparison only
     pub canary: Option<CanarySpec>,          // a second profile that decides a share of the requests
@@ -86,6 +97,8 @@ pub struct Match {
 
 A single request passes over a binding of `pd-pair` or `epd`.
 The first match in document order wins.
+The spec states its key sources once under `view.routing_key`, and every binding reads them.
+Without that block, a binding reads its sessions rule's headers, or reads no key where it has no rule.
 A binding may list labels of the view under its own `labels` key.
 The engine over worker lists holds each request to the workers whose rows carry every label, as places of the request (`Constraints::places`), behind the one call the function that decides a made single request makes and ahead of every way that decision runs (`engine/in_process/binding_labels.rs`).
 Such a request is made, but for one place.
@@ -142,7 +155,7 @@ A `pd-pair` binding or an `epd` binding of such a document can say `override: al
 A held document writes the name on that one binding's two sides, and the bindings one model's requests can take may name a decode profile each.
 Beside a pair's canary `override: allowed` stands too: a held document writes no canary on its binding, so no canary draws a request that names another profile.
 A sessions rule that says `issue_session_id` has a request that brings no key issued one.
-The id is one more source of the binding's key, read behind its own under a name no request header bears: `ISSUED_SESSION`, a colon and the header the id comes back under, as in `:session:x-session-id`.
+The id is one more source of that binding's key alone, read behind the spec's own under a name no request header bears: `ISSUED_SESSION`, a colon and the header the id comes back under, as in `:session:x-session-id`.
 An issued key names that source.
 A host that issues ids lends each request a value (`engine::IssuedSession`, in `PlaceRequest::issued_session`).
 The engine asks it under that name alone, and it answers an id derived of the host's own id of the request.
@@ -245,7 +258,7 @@ Each of those decisions hands its sides' shadows the place of the binding it ran
 A side's shadow that reads who holds a prompt is refused there, and so is one that reads the hash ring, each at the side's own path under the binding's `shadow` and in words that name the binding's plan.
 
 Every host refuses a side that reads who holds a prompt beside such a field, on a binding of either plan.
-A routing key stands there on a binding of either plan, under a host that keys a request by the request's own binding: each of a pair's two decisions reads the key off the sources of the binding its own request takes, and an encode request's pass reads it so too, for its pair's sides alone: an item's own key picks its encoder.
+The spec's routing key stands there under a binding of either plan, under every host: each of a pair's two decisions reads the key off the sources of the binding its own request takes, and an encode request's pass reads it so too, for its pair's sides alone: an item's own key picks its encoder.
 A side whose profile reads the hash ring is refused there on a binding that names a canary, the binding's own side and its canary's: no case of this build holds a ring side on such a binding.
 On a binding that names no canary such a side is taken, beside another binding's canary too: what answers the ring's question for such a model names the model's first such profile on a side too, a pair's decode side among them, or, where the model's bindings read the ring by two rules, such a profile of the request's own binding.
 A pair that other canary took walks the ring where its decode is decided again under such a binding.
@@ -310,7 +323,11 @@ routing settings ──> RoutingSettings::policy_document() ──> PolicySpec �
 
 Each of the ten policy names has a preset.
 The presets are in `policies/<name>.rs`, and section 7 lists them.
-A preset also writes what its binding needs: a routing-key policy gets its key sources, and `manual` gets its sessions rule.
+A ring preset writes its sources under `view.routing_key`, and the `manual` preset names its header in its binding's sessions rule.
+The gateway's settings name one list of key sources across all bindings.
+The rings and the sticky override write that list in the view.
+The `manual` policy names its headers in its rules while they are plain headers and no other policy's side reads them.
+The settings refuse two keyed policies whose sides need different lists in the same spec.
 
 The mode and the gateway decide what the document binds:
 
@@ -550,11 +567,13 @@ Such a profile's stages keep what they hold, and a decision under way and a new 
 A profile that changed, and a new one, start empty, and read the count of sends that the profiles kept beside them read.
 
 A label writes no signal.
-Into the view it writes only headers the view does not list yet.
+Into the view it writes only headers the view does not list yet, and the spec's routing key where its policy reads one.
+Its keyed side reads the one list of key sources that the settings' other keyed sides read, or names no source, or the settings are refused.
+Where a label needs the key in the view, the manual policy's rules read their headers from that block too.
 A `manual` label adds its key's headers.
-Under the sticky override a label of a policy the override places adds the override's headers, beside a main policy whose binding lists none (`consistent_hashing`).
+A label whose policy the sticky override places adds the override's headers to `view.headers`, even beside a main policy of `consistent_hashing`.
 
-Section 5.1 keeps every profile across a view that differs in its header list alone.
+Section 5.1 keeps every profile across changes confined to `view.headers` and `view.routing_key`.
 So a label that comes or goes resets no stage of another model's profile, wherever its headers stand in the list.
 
 A `cache_aware` label writes its model's own entry of the document's `index` block, where it differs from what the document answers for that model without it.
@@ -598,7 +617,8 @@ A key with nothing under it is refused where a list or a map must stand.
 A list item with nothing in it is refused in a list of the spec's own.
 
 A key with nothing under it reads as a key left out where the field may be null.
-A binding's `profile`, `plan`, `overload`, `routing_key`, `sessions`, `shadow`, `canary` and `admission` may be.
+The view's `routing_key` may be null.
+A binding's `profile`, `plan`, `overload`, `sessions`, `shadow`, `canary` and `admission` may be too.
 
 A local tag, as `!mine`, is refused by its name on a value, a list, a map and a key.
 A global tag is read as YAML reads it.

@@ -4,11 +4,11 @@ use crate::{
     engine::Phase,
 };
 
-/// The sources of the one binding of a document with this `routing_key`
-/// block, under a view that lists `x-smg-routing-key` alone.
+/// The sources this `view.routing_key` block names. The view lists
+/// `x-smg-routing-key` alone in its headers.
 fn sources(block: &str) -> KeySources {
     let document: PolicySpec = serde_json::from_str(&format!(
-        r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[{{"profile":"p","routing_key":{block}}}]}}"#
+        r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"],"routing_key":{block}}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[{{"profile":"p"}}]}}"#
     ))
     .expect("a well-formed document");
     document.validate().expect("the document validates");
@@ -52,7 +52,7 @@ fn the_first_source_that_holds_a_value_is_the_key() {
         (derived.key, derived.source),
         (Identity::plain("rid-9"), KeySource::Rid)
     );
-    // Neither: the next header, which the view does not list.
+    // Neither: the next header, which `view.headers` does not list.
     let derived = sources.derive(request(&all[..2]), None).expect("a key");
     assert_eq!(derived.source, KeySource::Header("x-forwarded-for"));
     assert_eq!(derived.key, Identity::hashed(fingerprint(b"10.0.0.1")));
@@ -295,7 +295,7 @@ fn the_keys_of_a_request_state_where_its_key_stands_on_the_lent_ring() {
     assert_eq!((keys.client_key, keys.ring_position), (client, None));
 }
 
-/// A key from a header the view does not list leaves as its fingerprint
+/// A key from a header outside `view.headers` leaves as its fingerprint
 /// alone. `cookie` is on no allow-list, so its text reaches no view; and
 /// with no plain form, a plugin's frame, a record and a log line carry
 /// the fingerprint. A header the document lets a stage read, and the
@@ -478,12 +478,13 @@ mod issued {
     use super::*;
     use crate::stages::StageRegistry;
 
-    /// The sources of the one binding of a document with the sticky rule beside its
-    /// profile, under a view that lists `x-smg-routing-key` alone. The
-    /// document validates in the build of a host that issues session ids.
+    /// The sources of the one binding of a document that names the sticky
+    /// rule `rule`, under a view that lists `x-smg-routing-key` alone and
+    /// may state a key block. The document validates in the build of a
+    /// host that issues session ids.
     fn issuing(rule: &str, key: &str) -> KeySources {
         let document: PolicySpec = serde_json::from_str(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"]}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{"sticky":{rule}}},"bindings":[{{"profile":"p","sessions":"sticky"{key}}}]}}"#
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"]{key}}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{"sticky":{rule}}},"bindings":[{{"profile":"p","sessions":"sticky"}}]}}"#
         ))
         .expect("a well-formed document");
         let catalog = StageRegistry::builtin().issuing_session_ids();
@@ -559,8 +560,8 @@ mod issued {
     /// Under a block of sources the id stands behind every one of them, the
     /// request's own id too. It is a key as the header it comes back under
     /// hands one: the first header of a session's key that takes an id's
-    /// bytes. Here that header is outside the view, so the issued key leaves
-    /// as its fingerprint alone, and the request that brings the id back
+    /// bytes. Here that header is outside `view.headers`, so the issued key
+    /// leaves as its fingerprint alone, and the request that brings the id back
     /// under that header keys the same. An issued id stands ahead of a
     /// client's value, as a key the request brought does.
     #[test]
@@ -618,20 +619,21 @@ mod issued {
     }
 }
 
-/// Bindings that name one sessions rule and write no `routing_key` read
-/// the rule's own headers. An applied spec builds the rule's sources once,
-/// and each such binding holds that one list: a rule of many headers
-/// under many bindings is built as one rule. A binding with a
-/// `routing_key` of its own holds its own list.
+/// Under a view that writes no `routing_key`, bindings that name one
+/// sessions rule read the rule's own headers. An applied spec builds the
+/// rule's sources once, and each such binding holds that one list: a rule
+/// of many headers under many bindings is built as one rule. A binding
+/// that names another rule holds that rule's list, though it reads the
+/// same header.
 #[test]
 fn the_bindings_of_one_rule_share_the_rules_sources() {
     let document: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},"profiles":{"p":{"pick":"best"}},
-            "sessions":{"sticky":{"sticky_header":"x-talk"},"keyed":{"ttl_s":600}},
+            "sessions":{"sticky":{"sticky_header":"x-talk"},
+                        "other":{"sticky_header":"x-talk","ttl_s":600}},
             "bindings":[{"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
                         {"match":{"model":"chat/*"},"profile":"p","sessions":"sticky"},
-                        {"match":{"model":"*"},"profile":"p","sessions":"keyed",
-                         "routing_key":{"sources":[{"header":"x-talk"}]}}]}"#,
+                        {"match":{"model":"*"},"profile":"p","sessions":"other"}]}"#,
     )
     .expect("a well-formed document");
     // The one builder of the bindings' sources, which the validator's two
@@ -660,4 +662,50 @@ fn the_bindings_of_one_rule_share_the_rules_sources() {
     let (code, chat, rest) = (of("code/a"), of("chat/a"), of("other"));
     assert!(Arc::ptr_eq(&code.sources, &chat.sources));
     assert!(!Arc::ptr_eq(&code.sources, &rest.sources));
+}
+
+/// Under the view's `routing_key` every binding reads the spec's one
+/// block, and its sources follow one word of the binding alone: whether
+/// the rule it names issues a session id. So the block is built twice at
+/// most, and the bindings share one of the two lists, whatever rules they
+/// name: a spec of many bindings holds its sources once. The target
+/// header's text is shared as the list is: a long name stands once a form,
+/// however many bindings read the block.
+#[test]
+fn the_bindings_share_each_form_of_the_views_block() {
+    let document: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}},
+            "view":{"routing_key":{"sources":[{"header":"x-session-id"},
+                                              {"header":"x-target","target":true}]}},
+            "sessions":{"plain":{"ttl_s":600},
+                        "issuing":{"issue_session_id":true},
+                        "lasting":{"issue_session_id":true,"ttl_s":7200}},
+            "bindings":[{"match":{"model":"a"},"profile":"p"},
+                        {"match":{"model":"b"},"profile":"p","sessions":"plain"},
+                        {"match":{"model":"c"},"profile":"p","sessions":"issuing"},
+                        {"match":{"model":"d"},"profile":"p","sessions":"lasting"}]}"#,
+    )
+    .expect("a well-formed document");
+    let built = KeySources::of_bindings(&document);
+    let [Some(bare), Some(ruled), Some(issuing), Some(lasting)] = &*built else {
+        panic!("four bindings with sources: {built:?}");
+    };
+    assert!(Arc::ptr_eq(&bare.sources, &ruled.sources));
+    assert!(Arc::ptr_eq(&issuing.sources, &lasting.sources));
+    assert!(!Arc::ptr_eq(&bare.sources, &issuing.sources));
+    let target = |sources: &KeySources| sources.target.clone().expect("the target's header");
+    assert!(Arc::ptr_eq(&target(bare), &target(ruled)));
+    assert!(Arc::ptr_eq(&target(issuing), &target(lasting)));
+    assert_eq!(&*target(bare), "x-target");
+    assert_eq!(bare.issues(), None);
+    assert_eq!(issuing.issues(), Some("x-session-id"));
+    // A document that writes no binding is decided under one binding of
+    // its one profile, which reads the block too.
+    let mut unwritten = document;
+    unwritten.bindings.clear();
+    let built = KeySources::of_bindings(&unwritten);
+    let [Some(implied)] = &*built else {
+        panic!("the one implied binding's sources: {built:?}");
+    };
+    assert_eq!(implied.headers().collect::<Vec<_>>(), ["x-session-id"]);
 }

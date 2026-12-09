@@ -27,7 +27,7 @@ The same line with other `--policy` values prints these profiles:
 | `least_load` | `least-load` | `best` | |
 | `power_of_two` | `least-load` | `power-of-two` | |
 | `bucket` | `bucket` | `best` | |
-| `consistent_hashing` | `consistent-hash` | `best` | The binding gains a `routing_key` block of four header sources. |
+| `consistent_hashing` | `consistent-hash` | `best` | `view.routing_key` lists four header sources. |
 
 Each profile keeps the same three filters: `healthy`, `not-overloaded` and `not-tried`.
 Each spec has one binding, which sends every request that one worker answers alone to its one profile, whatever its model.

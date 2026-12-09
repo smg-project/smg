@@ -766,7 +766,7 @@ message DecideRequest {
   // phase says.
   EncodeItems encode = 7;
   // The number this request names its worker by, as its host read it under
-  // the target source of its binding's routing key. It counts, from 0 and
+  // the target source of the spec's routing key. It counts, from 0 and
   // in the order of the controller's list, the workers the asking gateway
   // can be sent to: a place it may take of the list, that none of its
   // standing vetoes holds back, and whose worker is available by the
@@ -779,10 +779,10 @@ message DecideRequest {
   // that is no number is stated as 4294967295: it reaches no worker of any
   // list, as that text does. Absent, the request names no worker, so the
   // frame of a host older than the field is decided as it was. Read under a
-  // spec whose binding for the frame names a target source: on a frame that
-  // is decided over one list, a single request's and one that stands alone
-  // at a side's phase, and on a pair's frame at its prefill, an encode
-  // request's too.
+  // spec that names a target source: on a frame that is decided over one
+  // list, a single request's and one that stands alone at a side's phase,
+  // where the profile that decides it is the plain hash ring, and on a
+  // pair's frame at its prefill, an encode request's too.
   //
   // A pair's frame states the one number for its two sides, and each side
   // whose profile is the plain hash ring reads it. The prefill's side counts

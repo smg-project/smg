@@ -168,8 +168,8 @@ impl LoadBalancingPolicy for NoClassicPolicy {
 ///
 /// Where Grand Central places every request the bits are its
 /// document's answers ([`Self::of_spec`]), written where the engine is
-/// set, and no policy is asked. A fifth bit then says whether a binding of
-/// the document keys by the request's own id ([`Self::REQUEST_ID`]). A
+/// set, and no policy is asked. A fifth bit then says whether the
+/// document keys by the request's own id ([`Self::REQUEST_ID`]). A
 /// second value there holds what a pair's two decisions read
 /// ([`Self::of_pairs`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -180,8 +180,8 @@ impl TextNeeds {
     const TEXT_UNDER_KEY: u8 = 1 << 1;
     const TEXT_WITH_TOKENS: u8 = 1 << 2;
     const TEXT_WITH_TOKENS_UNDER_KEY: u8 = 1 << 3;
-    /// A binding of the engine's document takes a routing key from the
-    /// request's own id. The id stands in the body, so the question a route
+    /// The engine's document takes a routing key from the request's own
+    /// id. The id stands in the body, so the question a route
     /// asks before it sends a body on unread reads this bit beside the
     /// text's ([`Self::reads_body`]). No text question reads it
     /// ([`Self::answer`]): a route that holds a request's body reads the id
@@ -236,9 +236,9 @@ impl TextNeeds {
 
     /// What the document `spec` answers of a single request's body: its
     /// text answers ([`Self::of_document`]), and [`Self::REQUEST_ID`] where
-    /// a binding of it takes a routing key from the request's own id
-    /// ([`AppliedSpec::reads_request_id`]). A route asks before it knows
-    /// the request's binding, so any binding that reads the id keeps every
+    /// it takes a routing key from the request's own id
+    /// ([`AppliedSpec::reads_request_id`]). The spec's one block is every
+    /// binding's, so a document that reads the id keeps every
     /// body. A pair's answer holds no such bit ([`Self::of_pairs`]): the
     /// pair routers hold a request's body already.
     fn of_spec(spec: &AppliedSpec) -> Self {
@@ -280,7 +280,7 @@ impl TextNeeds {
 
     /// Whether a request's body is read before the request is sent on:
     /// where a policy wants the text of a request that carries no token
-    /// ids ([`Self::answer`]), or a binding keys by the request's own id
+    /// ids ([`Self::answer`]), or the document keys by the request's own id
     /// ([`Self::REQUEST_ID`]). A valid routing key (`keyed_override`) lifts
     /// the text's need alone: the id is read whatever the headers say.
     fn reads_body(self, keyed_override: bool) -> bool {
@@ -4791,10 +4791,8 @@ mod tests {
     /// engine no id. The answer stands under a routing key of the sticky
     /// override, and a valid routing-tokens hint lifts the need as it
     /// lifts a classic policy's. The stock document reads its key from
-    /// headers and asks for no body. The id is found in whichever binding
-    /// reads it: in the third row one model's, behind another model's and
-    /// ahead of the rest's, which read headers. A document whose stage
-    /// reads the text asks for the body as it asks for the text.
+    /// headers and asks for no body. A document whose stage reads the
+    /// text asks for the body as it asks for the text.
     ///
     /// No text question reads the id: the registry's, the main policy's
     /// and the pair routers' answer for the text alone under each
@@ -4807,34 +4805,17 @@ mod tests {
         use crate::routers::common::placement::tests::engine_on;
 
         let stock = PolicySpec::preset("consistent_hashing").expect("a stock preset");
-        let binding = |model: &str, by_request_id: bool| {
-            let mut binding = stock.bindings[0].clone();
-            binding.matcher.model = model.to_string();
-            if by_request_id {
-                let mut source = KeySourceSpec::default();
-                source.rid = true;
-                binding.routing_key = Some(RoutingKeySpec::of(vec![source]));
-            }
-            binding
-        };
-        let of = |bindings| {
-            let mut document = stock.clone();
-            document.bindings = bindings;
-            document
-        };
-        let some_model = vec![
-            binding("m", false),
-            binding("chat-*", true),
-            binding("*", false),
-        ];
+        let mut by_id = stock.clone();
+        let mut source = KeySourceSpec::default();
+        source.rid = true;
+        by_id.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
         let reads_text = PolicySpec::preset("cache_aware").expect("a stock preset");
         let keyed = headers_with_routing_key("session-A");
         let hinted = headers_with_tokens("1,2,3");
         let asked = [None, Some(&keyed), Some(&hinted)];
         for (name, document, id, text) in [
-            ("headers", of(vec![binding("*", false)]), false, false),
-            ("the id", of(vec![binding("*", true)]), true, false),
-            ("one model's id", of(some_model), true, false),
+            ("headers", stock, false, false),
+            ("the id", by_id, true, false),
             ("the text", reads_text, false, true),
         ] {
             let reg = PolicyRegistry::for_engine(PolicyConfig::RoundRobin, enabled_override());

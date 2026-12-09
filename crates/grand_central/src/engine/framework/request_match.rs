@@ -117,37 +117,70 @@ impl Tenant {
 pub(crate) struct HeaderAsked {
     /// The header's place in the view's list.
     at: u8,
-    /// The values that match, each compared byte for byte.
+    /// The values that match, each compared byte for byte. They stand in
+    /// the order of their bytes ([`Self::of`]).
     values: Box<[Box<str>]>,
 }
 
 impl HeaderAsked {
     /// The header at the place `at` of the view's list, with the `values`
-    /// a document's `match.header` names.
+    /// a document's `match.header` names. The values are sorted here,
+    /// once: a reader asks whether a value is among them, by a search, and
+    /// none asks the order a document wrote them in.
     pub(crate) fn of(at: u8, values: &[String]) -> Self {
         let values = values.iter().map(|value| Box::<str>::from(value.as_str()));
-        Self {
-            at,
-            values: values.collect(),
-        }
+        let mut values: Box<[Box<str>]> = values.collect();
+        values.sort_unstable();
+        Self { at, values }
     }
 
     /// Whether the request of `facts` carries the header, with one of the
     /// values where the binding names any. A request's facts hold a header
-    /// whose value is text, and no other.
+    /// whose value is text, and no other. The request's value is searched
+    /// among the sorted values: a long list costs a request one search,
+    /// wherever the document wrote the value that matches.
     pub(super) fn carried_by(&self, facts: &RequestFacts<'_>) -> bool {
         let mut carried = facts.headers.iter();
-        carried
-            .find(|header| header.name == self.at)
-            .is_some_and(|header| {
-                self.values.is_empty() || self.values.iter().any(|value| **value == *header.value)
-            })
+        let Some(header) = carried.find(|header| header.name == self.at) else {
+            return false;
+        };
+        let values = &self.values;
+        values.is_empty()
+            || values
+                .binary_search_by(|value| (**value).cmp(header.value))
+                .is_ok()
+    }
+
+    /// Whether no request carries what both ask: the two name one header,
+    /// each with values, and share none of them. A request is read one
+    /// value of a header ([`Self::carried_by`]). Each value of the shorter
+    /// list is searched in the longer, which stands sorted
+    /// ([`Self::of`]). A call builds nothing: one long list held against
+    /// many short ones costs a search for each of their values.
+    fn apart_from(&self, other: &Self) -> bool {
+        if self.at != other.at || self.values.is_empty() || other.values.is_empty() {
+            return false;
+        }
+        let (few, many) = if self.values.len() <= other.values.len() {
+            (&self.values, &other.values)
+        } else {
+            (&other.values, &self.values)
+        };
+        !few.iter().any(|value| many.binary_search(value).is_ok())
     }
 }
 
-// `asks_nothing`, `holds` and, in a build with the engine in process,
-// `sizes_and_bands` each name every field of the struct in one pattern, so
-// a field added later stops the build here until each has answered for it.
+/// Whether two closed ranges that two matches state of one fact share no
+/// number: each match states one, and one ends ahead of the other's start.
+fn ranges_apart<T: PartialOrd>(one: Option<(T, T)>, other: Option<(T, T)>) -> bool {
+    let apart = |((least, most), (from, to)): ((T, T), (T, T))| most < from || to < least;
+    one.zip(other).is_some_and(apart)
+}
+
+// `asks_nothing`, `holds`, `apart_from` and, in a build with the engine in
+// process, `sizes_and_bands` each name every field of the struct in one
+// pattern, so a field added later stops the build here until each has
+// answered for it.
 impl RequestMatch {
     /// Whether the binding asks nothing of a request: every request of its
     /// model and phase is its own.
@@ -205,6 +238,35 @@ impl RequestMatch {
             && tenant.is_none_or(|tenant| tenant.is(facts.tenant))
             && header.is_none_or(|header| header.carried_by(facts))
             && (!ESTIMATED || uncached.is_none_or(left))
+    }
+
+    /// Whether no request holds for this match and for `other`, by a
+    /// fact that an estimate leaves as it is. Their prompt sizes share no
+    /// number, or their priority bands share none, or they name two
+    /// tenants, or one header with no value in common. A request states
+    /// one size, one band, one tenant and one value of a header, and its
+    /// estimated uncached tokens change none of them: that range is not
+    /// asked here. Two tenants are two where their fingerprints differ, as
+    /// a request that states its tenant by the fingerprint alone tells
+    /// them ([`Tenant::is`]).
+    ///
+    /// A document's check asks it of two bindings that an estimate could
+    /// move a request between: two such matches share no request, so the
+    /// estimate moves none.
+    pub(crate) fn apart_from(&self, other: &Self) -> bool {
+        let Self {
+            prompt_size,
+            uncached: _,
+            tenant,
+            priority,
+            header,
+        } = self;
+        let tenants = tenant.as_ref().zip(other.tenant.as_ref());
+        let headers = header.as_ref().zip(other.header.as_ref());
+        ranges_apart(*prompt_size, other.prompt_size)
+            || ranges_apart(*priority, other.priority)
+            || tenants.is_some_and(|(one, other)| one.hash != other.hash)
+            || headers.is_some_and(|(one, other)| one.apart_from(other))
     }
 
     /// The prompt sizes and the priority bands this match takes, where it

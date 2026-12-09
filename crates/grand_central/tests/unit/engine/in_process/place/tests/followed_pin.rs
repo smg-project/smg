@@ -165,7 +165,7 @@ fn a_keyed_request_follows_its_settled_pin_under_no_lease() {
 
 /// A placement names the routing value its document derived in the clear,
 /// and a request that follows its key's pin with none made names it too.
-/// Here the binding takes the key from the request's own id, which leaves
+/// Here the view takes the key from the request's own id, which leaves
 /// so: the first request, made and leased, and each one that follows the
 /// pin name the one value.
 #[test]
@@ -174,7 +174,7 @@ fn a_followed_pin_names_the_key_its_document_derived() {
     document.generation = 1;
     let rule = document.rule_mut(0);
     rule.expect("the stock rule").sticky_header = String::new();
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             rid: true,
             ..KeySourceSpec::default()

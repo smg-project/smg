@@ -24,7 +24,7 @@ use crate::{
 const RING: &str = "consistent_hashing";
 
 /// The stock pair of the presets `prefill` and `decode` as `generation`. A
-/// side that is the hash ring brings the binding its target source.
+/// side that is the hash ring brings the view its target source.
 fn pair_spec(prefill: &str, decode: &str, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets of this build");
     document.generation = generation;
@@ -102,14 +102,11 @@ async fn held(bed: &mut Bed, frame: proto::DecideRequest) -> u64 {
 /// The stock pair of two hash rings as `generation`, stated by two
 /// bindings over a catalog that says its host keys a request by its own
 /// binding. A prompt of eight token ids or more pairs under the first,
-/// which names the ring's target source, and every other request under
-/// the second, whose key names no target source.
+/// and every other request under the second.
 fn rings_by_size(generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::pair_presets(RING, RING).expect("presets of this build");
     document.generation = generation;
-    let mut rest = document.bindings[0].clone();
-    let key = rest.routing_key.as_mut().expect("the ring's key");
-    key.sources.retain(|source| !source.target);
+    let rest = document.bindings[0].clone();
     document.bindings[0].matcher.prompt_tokens = Some(Bounds {
         min: Some(8),
         max: None,
@@ -234,24 +231,14 @@ async fn a_decode_call_that_names_its_worker_is_judged_by_the_spec_in_force_at_t
     assert_eq!(counted, 2, "each refusal at its reason");
 }
 
-/// Under a spec whose pair bindings ask a fact of the request, a frame's
-/// number is read off the binding the frame's own facts find, at a pair's
-/// first frame and at a decode call alike. A long prompt's binding names
-/// the target source, and a short prompt's names none.
-///
-/// A long prompt's frame that names its worker is held to the two workers
-/// at its number, and a number past them sheds it. A short prompt's frame
-/// names nobody: with a number past the workers it is answered a pick.
-///
-/// A decode call is a request of its own. One whose frame states a long
-/// prompt and the number is refused as one whose decode never stood
-/// chosen, and its side stands chosen. One whose frame states a short
-/// prompt is decided again, though it states the number and its pair's
-/// first frame named its worker: the binding its own facts find names no
-/// target source. One that leaves the number out is decided again, as
-/// under any spec.
+/// A frame that names its worker is held to the two workers at its
+/// number. A number past them sheds it, and a frame that omits the
+/// number takes a pick. A decode call states its own number. A numbered
+/// call is refused as one whose decode never stood chosen, and its side
+/// stands chosen. A call that omits the number is decided again under
+/// either binding.
 #[tokio::test]
-async fn a_frames_number_is_read_off_the_binding_its_own_facts_find() {
+async fn a_pairs_first_frame_and_its_decode_call_each_state_their_own_number() {
     let (mut bed, [prefills, decodes]) = rings_bed();
     let by_size = rings_by_size(2);
     bed.store.apply(by_size).expect("a later generation");
@@ -266,7 +253,7 @@ async fn a_frames_number_is_read_off_the_binding_its_own_facts_find() {
     assert_eq!(targets, named, "held to the two workers");
     let past = bed.ask(long(2, false, 7)).await;
     assert!(!matches!(outcome(&past), Outcome::Pick(_)), "{past:?}");
-    let short = bed.ask(naming(pair_frame(3, false), 7)).await;
+    let short = bed.ask(pair_frame(3, false)).await;
     assert!(matches!(outcome(&short), Outcome::Pick(_)), "{short:?}");
 
     let first = held(&mut bed, long(4, true, 0)).await;
@@ -280,16 +267,16 @@ async fn a_frames_number_is_read_off_the_binding_its_own_facts_find() {
     assert_eq!(busy(&refused), Reason::DecodeNotChosen);
     let on_file = decode_on_file(&bed, first).0;
     assert!(on_file.is_chosen(), "the side stands chosen");
-    decided(&bed.ask(naming(call(8, second), 1)).await, second);
+    decided(&bed.ask(call(8, second)).await, second);
     decided(&bed.ask(sized(call(9, third), 8)).await, third);
 }
 
 /// The plain hash ring and the rotation as `generation`, under the names
 /// `ring` and `turns`, over the catalog a stock controller serves. The
-/// stock pair's binding names the ring's target source, runs `own` on both
-/// sides and lets a request name its profile. Where `by_size`, that binding
-/// takes a prompt of eight token ids or more, and a second one, locked,
-/// whose key names no target source, takes every other request.
+/// view names the ring's target source. The pair's binding runs `own` on
+/// both sides and lets a request name its profile. Where `by_size`, it
+/// takes a prompt of eight token ids or more, and a second, locked binding
+/// takes every other request.
 fn rings_allowed(own: &str, by_size: bool, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::pair_presets(RING, RING).expect("presets of this build");
     document.generation = generation;
@@ -302,9 +289,7 @@ fn rings_allowed(own: &str, by_size: bool, generation: u64) -> AppliedSpec {
     let sides = ["prefill", "decode"].map(|side| (side.to_owned(), own.to_owned()));
     document.bindings[0].profile = Some(ProfileNames::Sides(sides.into()));
     if by_size {
-        let mut rest = document.bindings[0].clone();
-        let key = rest.routing_key.as_mut().expect("the ring's key");
-        key.sources.retain(|source| !source.target);
+        let rest = document.bindings[0].clone();
         document.bindings[0].matcher.prompt_tokens = Some(Bounds {
             min: Some(8),
             max: None,

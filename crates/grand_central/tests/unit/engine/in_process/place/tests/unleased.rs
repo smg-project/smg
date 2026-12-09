@@ -67,10 +67,10 @@ fn heard_under(edit: impl FnOnce(&mut PolicySpec)) -> (&'static InProcess, Arc<N
 }
 
 /// Names the request's own id as the one source of a routing value of
-/// `document`'s first binding: a request under it states a key, so the
+/// `document`: a request under it states a key, so the
 /// call makes it, and its placement names the id.
 fn keyed_by_id(document: &mut PolicySpec) {
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             rid: true,
             ..KeySourceSpec::default()

@@ -1,9 +1,9 @@
 //! The session id a host issues to a request that brings none.
 //!
-//! A sessions rule that says `issue_session_id` reads one more source of
-//! the binding's key behind the binding's own, under a name no request
-//! header bears ([`ISSUED_SESSION`] and the header the id comes back
-//! under). The value here, [`IssuedSession`], is what a host lends a
+//! A sessions rule that says `issue_session_id` adds one source for its
+//! binding alone, after the other sources its requests read. No request
+//! header bears its name ([`ISSUED_SESSION`] and the header the id comes
+//! back under). The value here, [`IssuedSession`], is what a host lends a
 //! request for that source ([`PlaceRequest::issued_session`]). The engine
 //! asks it under such a name, and it answers an id derived of the host's
 //! own id of the request. A request that brings a key is never asked, and
@@ -49,7 +49,7 @@ use crate::document::spec::routing_key::ISSUED_BYTES;
 /// for the word to act.
 ///
 /// The host hands the id to its client, which sends it back under the
-/// header the binding names for it
+/// return header of the sources its binding reads
 /// ([`KeySources::issues`](crate::document::KeySources::issues)). That
 /// request keys as this one did, and follows its pin. The call's own ask
 /// names that header, so the value holds it beside the id, and the host's

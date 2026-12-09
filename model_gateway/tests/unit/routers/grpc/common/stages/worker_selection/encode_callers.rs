@@ -12,7 +12,7 @@
 //! The last cases hold the shapes an `epd` binding takes beside a match: a
 //! decode profile for each binding with a profile a request names, an
 //! encode profile for each binding, a shadow for each side of a binding's
-//! pair, labels of a binding's own, a routing key of a binding's own, and
+//! pair, a binding's labels, a sessions rule keyed by its own header, and
 //! a match on the estimate of a prompt's uncached tokens. Each spec is
 //! checked as the first two are, and requests are placed under it.
 
@@ -608,11 +608,9 @@ async fn an_encode_request_is_held_to_the_labels_of_its_own_binding() {
 }
 
 /// [`stage_over`] two encoders, two prefills and two decodes of [`MODEL`],
-/// each fit for an EPD set, under a spec whose two `epd` bindings state a
-/// routing key each. A request of [`OWN_TENANT`] is keyed by the header
-/// `x-talk`, and every other request by `x-chat`. Both bindings name one
-/// sessions rule that names no header beside the key, so the rule pins the
-/// binding's key. Every profile takes turns.
+/// each fit for an EPD set. The sessions rule for requests of
+/// [`OWN_TENANT`] reads `x-talk`. The rule for other requests reads
+/// `x-chat`. Each rule pins its key. Every profile takes turns.
 fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = ec_registry(
         MODEL,
@@ -625,21 +623,21 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
             (9185, WorkerType::Decode, "ECCPUConnector"),
         ],
     );
-    let sides = |header: &str| {
+    let sides = |rule: &str| {
         format!(
             r#""plan":"epd","profile":{{"encode":"items","prefill":"first","decode":"later"}},
-               "routing_key":{{"sources":[{{"header":"{header}"}}]}},
-               "sessions":"sticky""#
+               "sessions":"{rule}""#
         )
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
            {{"match":{{"model":"*"}},{rest}}}"#,
-        own = sides("x-talk"),
-        rest = sides("x-chat"),
+        own = sides("talk"),
+        rest = sides("chat"),
     );
     let fields = r#""view":{"headers":["x-talk","x-chat"]},
-        "sessions":{"sticky":{"inflight_cap":65535}},"#;
+        "sessions":{"talk":{"sticky_header":"x-talk","inflight_cap":65535},
+                    "chat":{"sticky_header":"x-chat","inflight_cap":65535}},"#;
     let turns = ["items", "first", "later"];
     let (stage, registry, _) = stage_over(registry, fields, &[], &turns, &bindings);
     (stage, registry)
@@ -669,11 +667,11 @@ async fn placed_four(
     placed
 }
 
-/// A routing key that an `epd` binding states beside a match on the request
-/// is read off the request's own binding, through the stage. A tenant's
-/// four requests carry one value under `x-talk` and four under `x-chat`:
-/// the key is the first header's, so the rule's pins hold them to the pair
-/// their first one took. Another caller's four requests are keyed by
+/// The stage reads the key from the sessions rule of the binding that
+/// takes the encode request. A tenant's four requests carry one value
+/// under `x-talk` and four under `x-chat`. The key is the first header's,
+/// so the rule's pins hold them to the pair their first one took. Another
+/// caller's four requests are keyed by
 /// `x-chat` so, whatever they carry under `x-talk`. Four requests that
 /// carry four values under their own binding's header are four keys: their
 /// prefills and their decodes come in turn. The key places no item: the

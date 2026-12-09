@@ -198,7 +198,7 @@ fn a_lender_that_places_no_head_lends_no_ring_under_the_prefix_form() {
     }
 }
 
-/// The `prefix_hash` preset over a view of `boundaries`, whose binding
+/// The `prefix_hash` preset over a view of `boundaries`, whose view
 /// reads a client's value too, from the header `x-client`.
 fn prefixed(boundaries: &[u32]) -> InProcess {
     let mut document = PolicySpec::preset("prefix_hash").expect("a built-in preset");
@@ -208,7 +208,7 @@ fn prefixed(boundaries: &[u32]) -> InProcess {
         client,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![header("x-smg-routing-key", false), header("x-client", true)],
         strip_lineage: false,
     });

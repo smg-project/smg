@@ -50,8 +50,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | [`labels`](policy-spec.md#the-workers-labels) | Yes | Yes | Yes | `holding_labels` |
 | [`override: allowed`](policy-spec.md#a-request-that-names-its-profile) | Yes | Yes | Yes | `naming_profiles` |
 | [`issue_session_id`](policy-spec.md#a-session-id-the-engine-issues) | Yes | Yes | Yes: it uses the id that a gateway issued | `issuing_session_ids` |
-| A [`routing_key`](policy-spec.md#the-requests-key) on a `single` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
-| A `routing_key` on a `pd-pair` or `epd` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
+| [`view.routing_key`](policy-spec.md#the-requests-key), including its target entry, beside a match on the request under any plan | Yes | Yes | Yes | Yes |
 | A `pd-pair` binding on the HTTP pair route, in a spec with a match on the request | Yes | Yes by a tenant, a header, a prompt size or a priority | Yes | Yes |
 | A [shadow](policy-spec.md#a-shadow-profile) | Yes | Yes over gRPC: `single`, `pd-pair` and `epd` bindings. Yes over HTTP: `single` and `pd-pair` bindings. Each side at a pair's first decision. A later decode's shadow: not yet proved | Yes | Yes |
 | A [canary](policy-spec.md#a-canary-profile) on a `single` binding | Yes | Yes by `tenants` and by a header, over gRPC. By `percent`: not yet proved | Yes | Yes |

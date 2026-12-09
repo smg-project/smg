@@ -179,6 +179,10 @@ This is the preset's spec:
 <!-- preset: prefix_hash -->
 ```yaml
 apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
 profiles:
   prefix_hash:
     filter: [healthy, not-overloaded, not-tried]
@@ -192,9 +196,6 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: prefix_hash
-    routing_key:
-      sources:
-        - header: x-smg-routing-key
 ```
 
 A request with an `x-smg-routing-key` header is placed by that key.
@@ -227,6 +228,16 @@ This is the preset's spec:
 <!-- preset: consistent_hashing -->
 ```yaml
 apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
+      - header: x-forwarded-for
+        client: true
+      - header: cookie
+        client: true
+      - header: x-smg-target-worker
+        target: true
 profiles:
   consistent_hashing:
     filter: [healthy, not-overloaded, not-tried]
@@ -235,15 +246,6 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: consistent_hashing
-    routing_key:
-      sources:
-        - header: x-smg-routing-key
-        - header: x-forwarded-for
-          client: true
-        - header: cookie
-          client: true
-        - header: x-smg-target-worker
-          target: true
 ```
 
 A request with a value in `x-smg-target-worker` goes to one worker only: the worker at that position among the workers that can take the request, counted from 0.

@@ -46,8 +46,9 @@
 //!   name once ([`PolicySpec::validate_in`]).
 //! - 3, the schema ([`document`]): [`PolicySpec`] (`apiVersion: smg.policy/v1`,
 //!   no `kind`), its validator and the [`Needs`] summary the host reads at
-//!   apply, before any request exists. A binding names where a request's
-//!   routing key comes from, and one function derives it ([`document`]).
+//!   apply, before any request exists. The spec names a request's key
+//!   sources in `view.routing_key`, or leaves them to each binding's
+//!   sessions rule. One function derives the key ([`document`]).
 //!   A gateway's routing settings mean a document too, and
 //!   [`document::RoutingSettings`] writes it.
 //!
