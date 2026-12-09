@@ -390,6 +390,54 @@ async fn queued_rl_fanout_rechecks_pool_tls_guard_at_concurrency_slot_admission(
 }
 
 #[test]
+fn grpc_control_client_refreshes_on_tls_reload_and_drains_old_pool() {
+    let certs1 = smg_test_harness::test_certs::TestCertificates::generate().expect("certs1");
+    let certs2 = smg_test_harness::test_certs::TestCertificates::generate().expect("certs2");
+    let ca1 = std::fs::read(&certs1.ca_cert_path).expect("ca1");
+    let ca2 = std::fs::read(&certs2.ca_cert_path).expect("ca2");
+
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(grpc_worker("grpc://10.0.0.5:30000"));
+    let config = RouterConfig {
+        ca_certificates: vec![ca1],
+        ..RouterConfig::default()
+    };
+    let cache = Arc::new(WorkerHttpClientCache::new(
+        config.worker_http_client_settings(),
+    ));
+    let view = RegistryRlView::new(registry, Arc::clone(&cache));
+
+    let client1 = view
+        .list()
+        .pop()
+        .expect("one worker")
+        .control_client
+        .expect("initial control client");
+    let old_probe = Arc::downgrade(&client1);
+
+    assert!(
+        cache.reload_tls(None, vec![ca2]).expect("reload TLS"),
+        "CA change advances TLS generation"
+    );
+
+    let client2 = view
+        .list()
+        .pop()
+        .expect("one worker")
+        .control_client
+        .expect("refreshed control client");
+    assert!(
+        !Arc::ptr_eq(&client1, &client2),
+        "gRPC control client must refresh after reload_tls"
+    );
+    drop(client1);
+    assert!(
+        old_probe.upgrade().is_none(),
+        "control_clients map must not pin the pre-reload client pool"
+    );
+}
+
+#[test]
 fn grpc_pool_worker_rl_control_client_fails_closed_when_pool_tls_guard_turns_stale() {
     use std::collections::HashSet;
 
@@ -820,5 +868,41 @@ async fn queued_rl_fanout_allows_health_transition_when_selector_still_matches()
         hits_b.load(Ordering::SeqCst),
         1,
         "continue_generation must reach matching worker B after NotReady -> Ready"
+    );
+}
+
+#[test]
+fn grpc_control_client_recovers_from_startup_error_after_tls_reload() {
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(grpc_worker("grpc://10.0.0.5:30000"));
+    let config = RouterConfig {
+        client_identity: Some(b"not a pem".to_vec()),
+        ..RouterConfig::default()
+    };
+    let cache = Arc::new(WorkerHttpClientCache::new(
+        config.worker_http_client_settings(),
+    ));
+    let view = RegistryRlView::new(registry, Arc::clone(&cache));
+
+    let err = view
+        .list()
+        .pop()
+        .expect("one worker")
+        .control_client
+        .expect_err("invalid startup identity produces error");
+    assert!(err.contains("client identity"), "{err}");
+
+    // Once TLS reloads with valid material, the stored error is retried.
+    assert!(
+        cache.reload_tls(None, Vec::new()).expect("valid reload"),
+        "reload clears broken client identity"
+    );
+    assert!(
+        view.list()
+            .pop()
+            .expect("one worker")
+            .control_client
+            .is_ok(),
+        "gRPC control client should recover after reload_tls"
     );
 }

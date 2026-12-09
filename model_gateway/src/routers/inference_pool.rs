@@ -17,7 +17,7 @@
 //! uninhabited shim and the lookup helpers return a constant `None`, so call
 //! sites stay free of `#[cfg]` noise at zero runtime cost.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use axum::{http::Extensions, response::Response};
 use smg_worker::identity::basic::Worker;
@@ -35,7 +35,7 @@ use {
         },
         labels::DISCOVERY_PROVIDER_LABEL,
     },
-    std::{collections::HashMap, net::SocketAddr, sync::Arc},
+    std::{collections::HashMap, net::SocketAddr},
     tracing::{error, warn},
     url::{Host, Url},
 };
@@ -262,9 +262,9 @@ pub(crate) fn with_pool_filter<R>(
 }
 
 /// Resolved outbound HTTP client and request URL for a single worker send.
-pub(crate) enum Outbound<'w> {
+pub(crate) enum Outbound {
     Worker {
-        client: &'w reqwest::Client,
+        client: Arc<reqwest::Client>,
         url: String,
     },
     #[cfg(feature = "gateway-api")]
@@ -274,10 +274,10 @@ pub(crate) enum Outbound<'w> {
     },
 }
 
-impl<'w> Outbound<'w> {
+impl Outbound {
     /// Direct worker client and endpoint URL without pool TLS rewriting.
     #[inline]
-    pub(crate) fn worker(worker: &'w dyn Worker, route: &str) -> Self {
+    pub(crate) fn worker(worker: &dyn Worker, route: &str) -> Self {
         Self::Worker {
             client: worker.http_client(),
             url: worker.endpoint_url(route),
@@ -287,7 +287,7 @@ impl<'w> Outbound<'w> {
     #[inline]
     pub(crate) fn client(&self) -> &reqwest::Client {
         match self {
-            Self::Worker { client, .. } => client,
+            Self::Worker { client, .. } => client.as_ref(),
             #[cfg(feature = "gateway-api")]
             Self::Tls { client, .. } => client.as_ref(),
         }
@@ -307,12 +307,12 @@ impl<'w> Outbound<'w> {
 /// acting as both the post-selection pool-isolation backstop (I1) and the
 /// fail-closed `BackendTLSPolicy` enforcer (I2).
 #[cfg(feature = "gateway-api")]
-pub(crate) fn outbound<'w>(
-    worker: &'w dyn Worker,
+pub(crate) fn outbound(
+    worker: &dyn Worker,
     route: &str,
     scope: Option<&InferencePoolScope>,
     cache: &WorkerHttpClientCache,
-) -> Result<Outbound<'w>, Response> {
+) -> Result<Outbound, Response> {
     let Some(scope) = scope else {
         if !is_tls_policy_current(worker) {
             warn!(

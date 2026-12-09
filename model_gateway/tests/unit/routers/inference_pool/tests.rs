@@ -219,7 +219,7 @@ fn outbound_handles_unscoped_out_of_pool_ip_tls_dns_mismatch_grpc_missing_sni_an
     // 1. Unscoped -> direct worker client & URL.
     let direct = outbound(ip_worker.as_ref(), "/v1/chat/completions", None, &cache).unwrap();
     assert_eq!(direct.url(), "http://127.0.0.1:8443/v1/chat/completions");
-    assert!(ptr::eq(direct.client(), ip_worker.http_client()));
+    assert!(ptr::eq(direct.client(), ip_worker.http_client().as_ref()));
 
     // 2. Out-of-pool backstop -> 503 inference_pool_unavailable.
     let plain_scope = InferencePoolScope::new(pool_key.clone(), None);

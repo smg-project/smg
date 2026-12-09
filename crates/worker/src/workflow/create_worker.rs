@@ -50,8 +50,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             return Ok(StepResult::Skip);
         }
 
-        let (http_client, http_request_base_url, pool_tls_policy_guard) =
-            context.data.http_target_with_guard("create_worker")?;
+        let (http_client_slot, http_request_base_url, pool_tls_policy_guard) =
+            context.data.http_slot_target_with_guard("create_worker")?;
         let http2 = context.data.http2.unwrap_or(false);
 
         let config = &context.data.config;
@@ -226,7 +226,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                     .engine_connector(host.engine_connector())
                     .runtime_type(runtime_type)
                     .circuit_breaker_config(circuit_breaker.clone())
-                    .http_client(http_client.clone())
+                    .http_client_slot(Arc::clone(&http_client_slot))
                     .http2(http2)
                     .resilience(resolved_resilience.clone())
                     .health_config(health_config.clone())

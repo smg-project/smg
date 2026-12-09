@@ -143,10 +143,10 @@ impl StepExecutor<WorkerWorkflowData> for ClassifyWorkerTypeStep {
         // Unspecified + unknown URL — probe the endpoint
         let app_context = require_app_context(context.data.host.as_ref())?;
         let timeout = CLASSIFY_PROBE_TIMEOUT_SECS;
-        let client = &app_context.client;
+        let client = app_context.current_client();
 
         // 4. /health → Local (only local backends expose this)
-        if try_http_reachable(&config.url, timeout, client)
+        if try_http_reachable(&config.url, timeout, &client)
             .await
             .is_ok()
         {
@@ -177,7 +177,7 @@ impl StepExecutor<WorkerWorkflowData> for ClassifyWorkerTypeStep {
 
         // 6. /v1/models with recognized local owned_by → Local
         if let Some(owned_by) =
-            probe_models_owned_by(&config.url, timeout, client, config.api_key.as_deref()).await
+            probe_models_owned_by(&config.url, timeout, &client, config.api_key.as_deref()).await
         {
             debug!(
                 "Worker {} /v1/models owned_by={} → Local",

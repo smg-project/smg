@@ -102,7 +102,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for RediscoverLabelsStep {
         // HTTP/2 setting); the gRPC read ignores it.
         let policy_guard = tls_policy_guard(worker.as_ref());
         let (fresh, _) = discover_engine_labels_guarded(
-            http_client,
+            &http_client,
             app_context.engine_connector().as_ref(),
             worker.http_base_url(),
             connection_mode,

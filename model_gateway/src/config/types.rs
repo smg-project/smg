@@ -661,13 +661,15 @@ pub struct RouterConfig {
     /// startup futures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_client_tls: Option<Box<ServerClientTlsConfig>>,
-    /// Path the mTLS client private key was read from, for the same check
-    /// (the key itself is in `client_identity`)
-    #[serde(skip)]
-    pub client_key_path: Option<String>,
     /// Combined certificate + key in PEM format, loaded from client_cert_path and client_key_path during config creation
     #[serde(skip)]
     pub client_identity: Option<Vec<u8>>,
+    /// Source paths for outbound worker TLS files (`--client-cert-path`,
+    /// `--client-key-path`, `--ca-cert-paths`) used for file-permission checks
+    /// and hot reload under `--secrets-auto-reload`. Boxed to keep
+    /// `RouterConfig` compact when worker TLS files are unset.
+    #[serde(skip)]
+    pub worker_tls_source_paths: Option<Box<WorkerTlsSourcePaths>>,
     /// PEM format, loaded from ca_cert_paths during config creation
     #[serde(default)]
     pub ca_certificates: Vec<Vec<u8>>,
@@ -719,6 +721,46 @@ pub struct RouterConfig {
     #[cfg(feature = "gateway-api")]
     #[serde(default)]
     pub gateway_api: crate::gateway_api::GatewayApiConfig,
+}
+
+/// A file-backed CA bundle tracked for hot reload together with the BLAKE3
+/// digest of the PEM bytes loaded from it at config construction time.
+///
+/// Requiring the load-time digest on every file-backed CA source preserves
+/// provenance across path renames, symlink aliases, `ca_certificates`
+/// reordering, post-build registrations, and startup-time file rotations
+/// without parallel-vector drift or filesystem re-reads during reloader setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerTlsCaSource {
+    /// Filesystem path watched and re-read on `--secrets-auto-reload`.
+    pub path: String,
+    /// BLAKE3 digest of the PEM bytes loaded from `path` into
+    /// `RouterConfig::ca_certificates`.
+    pub loaded_digest: [u8; 32],
+}
+
+impl WorkerTlsCaSource {
+    /// Record a file-backed CA source together with the PEM bytes loaded from
+    /// it.
+    pub fn new(path: impl Into<String>, loaded_pem: &[u8]) -> Self {
+        Self {
+            path: path.into(),
+            loaded_digest: *blake3::hash(loaded_pem).as_bytes(),
+        }
+    }
+}
+
+/// Source paths for outbound worker TLS files (`--client-cert-path`,
+/// `--client-key-path`, `--ca-cert-paths`) loaded by
+/// [`crate::config::RouterConfigBuilder`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerTlsSourcePaths {
+    /// Path the mTLS client certificate was read from.
+    pub client_cert_path: Option<String>,
+    /// Path the mTLS client private key was read from.
+    pub client_key_path: Option<String>,
+    /// File-backed CA certificate sources (`path` + required load-time digest).
+    pub ca_certs: Vec<WorkerTlsCaSource>,
 }
 
 /// Capacity threshold for one PD role.
@@ -2167,7 +2209,7 @@ impl Default for RouterConfig {
             server_key: None,
             server_key_path: None,
             server_client_tls: None,
-            client_key_path: None,
+            worker_tls_source_paths: None,
         }
     }
 }
@@ -2235,6 +2277,13 @@ impl std::str::FromStr for TlsClientAuthMode {
 }
 
 impl RouterConfig {
+    /// Path the outbound mTLS client private key was read from, if configured.
+    pub fn client_key_path(&self) -> Option<&str> {
+        self.worker_tls_source_paths
+            .as_deref()
+            .and_then(|s| s.client_key_path.as_deref())
+    }
+
     /// SGLang's explicit EPD routing mode selects the managed protocol, without a second switch.
     pub fn is_sglang_epd(&self) -> bool {
         matches!(self.mode, RoutingMode::EncodePrefillDecode { .. })

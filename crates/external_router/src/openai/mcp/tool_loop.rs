@@ -34,6 +34,7 @@ use crate::{
     },
     sse::{SseEncoder, SseSender},
     upstream_body::error_body_text,
+    worker::ExternalWorker,
 };
 
 /// State for tracking multi-turn tool calling loop
@@ -1188,10 +1189,9 @@ pub(crate) struct ToolLoopExecutionContext<'a> {
 
 /// Execute the tool calling loop
 pub(crate) async fn execute_tool_loop(
-    client: &reqwest::Client,
+    worker: &dyn ExternalWorker,
     url: &str,
     headers: Option<&HeaderMap>,
-    worker_api_key: Option<&String>,
     initial_payload: Value,
     tool_loop_ctx: ToolLoopExecutionContext<'_>,
 ) -> Result<Value, String> {
@@ -1212,11 +1212,14 @@ pub(crate) async fn execute_tool_loop(
         max_tool_calls, DEFAULT_MAX_ITERATIONS
     );
     let provider = ApiProvider::from_url(url);
-    let auth_header = provider.extract_auth_header(headers, worker_api_key);
+    let auth_header = provider.extract_auth_header(headers, worker.api_key());
 
     loop {
+        // Re-fetch on each upstream round so TLS rotations that land while a
+        // tool executes take effect on the next POST.
+        let client = worker.http_client();
         let (response_json, function_calls) = match upstream_round(
-            client,
+            &client,
             url,
             &provider,
             auth_header.as_ref(),

@@ -12,15 +12,13 @@ use super::{super::streaming::handle_streaming_response, handle_non_streaming_re
 use crate::{
     openai::{
         context::{
-            ComponentRefs, PayloadState, RequestContext, ResponsesComponents, SharedComponents,
-            WorkerSelection,
+            ComponentRefs, PayloadState, RequestContext, ResponsesComponents, WorkerSelection,
         },
         provider::OpenAIProvider,
     },
     tenant::{RouteRequestMeta, TenantKey},
     test_support::{
-        answering, http_client, text_of, RefusedAddress, StubWorker, CREDENTIALED_WORKER_URL,
-        MASKED_WORKER_URL,
+        answering, text_of, RefusedAddress, StubWorker, CREDENTIALED_WORKER_URL, MASKED_WORKER_URL,
     },
 };
 
@@ -34,9 +32,7 @@ fn context_for(worker_url: &str) -> RequestContext {
         Arc::new(request),
         None,
         Some("m".to_string()),
-        ComponentRefs::Shared(Arc::new(SharedComponents {
-            client: http_client(),
-        })),
+        ComponentRefs::None,
     );
     ctx.state.worker = Some(WorkerSelection {
         worker: StubWorker::at(worker_url),
@@ -81,9 +77,6 @@ async fn mcp_context_for(worker_url: &str) -> RequestContext {
 /// server: what a router that stores responses hands the relay.
 async fn storing_components() -> Arc<ResponsesComponents> {
     Arc::new(ResponsesComponents {
-        shared: Arc::new(SharedComponents {
-            client: http_client(),
-        }),
         mcp_orchestrator: Arc::new(
             McpOrchestrator::new(McpConfig::default())
                 .await

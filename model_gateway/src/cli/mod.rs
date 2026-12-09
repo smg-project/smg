@@ -2083,9 +2083,11 @@ struct IntegrationArgs {
     secret_files: SecretFiles,
 
     /// Watch the key files (`--api-key-file`, `--tenant-api-keys-file`,
-    /// `--control-plane-api-keys-file`) and server TLS files (`--tls-cert-path`,
-    /// `--tls-key-path`, `--tls-client-ca-paths`) and put changed files in
-    /// force without a restart: a mounted secret or certificate rotated in
+    /// `--control-plane-api-keys-file`), server TLS files (`--tls-cert-path`,
+    /// `--tls-key-path`, `--tls-client-ca-paths`), and worker TLS files
+    /// (`--client-cert-path`, `--client-key-path`, `--ca-cert-paths`) and put
+    /// changed files in force without a restart: a mounted secret or
+    /// certificate rotated in
     /// place takes effect automatically. Off by default; a start with no
     /// watched file has nothing to watch and says so.
     #[arg(
@@ -3369,7 +3371,7 @@ mod tests {
             config.client_identity.is_some(),
             "certificate and key form the identity"
         );
-        assert_eq!(config.client_key_path.as_deref(), Some(key.as_str()));
+        assert_eq!(config.client_key_path(), Some(key.as_str()));
         assert_eq!(config.ca_certificates.len(), 3);
 
         let err = cli_args_from(&["--client-cert-path", &cert])

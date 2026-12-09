@@ -21,7 +21,7 @@ use super::{
     registration::DETECT_CONNECTION_MODE_STEP,
 };
 use crate::{
-    connection::backend_tls::PoolTlsPolicyGuard,
+    connection::{backend_tls::PoolTlsPolicyGuard, http_client::LazyHttpClient},
     identity::{basic::ConnectionMode, endpoint::Endpoint},
 };
 
@@ -53,12 +53,12 @@ impl HttpVersionPolicy {
     }
 }
 
-/// A reachable HTTP worker: the version it answered, the client to keep, any
-/// SNI-origin dial base URL paired with an IP-pinned TLS client, and any live
-/// `InferencePool` TLS policy guard.
+/// A reachable HTTP worker: the version it answered, the hot-reloadable cache
+/// slot to keep, any SNI-origin dial base URL paired with an IP-pinned TLS
+/// client, and any live `InferencePool` TLS policy guard.
 struct HttpProbe {
     http2: bool,
-    client: Arc<reqwest::Client>,
+    slot: Arc<LazyHttpClient>,
     request_base_url: Option<String>,
     policy_guard: Option<PoolTlsPolicyGuard>,
 }
@@ -85,7 +85,7 @@ async fn probe_http<H: WorkflowHost>(
             http_reachable_with(probe_url, timeout, &target.client, key).await?;
             Ok(HttpProbe {
                 http2,
-                client: target.client,
+                slot: target.slot,
                 request_base_url: target.request_base_url,
                 policy_guard: target.policy_guard,
             })
@@ -102,7 +102,7 @@ async fn probe_http<H: WorkflowHost>(
             match (h2_result, h1_result) {
                 (Ok(()), _) => Ok(HttpProbe {
                     http2: true,
-                    client: h2.client,
+                    slot: h2.slot,
                     request_base_url: h2.request_base_url,
                     policy_guard: h2.policy_guard,
                 }),
@@ -114,7 +114,7 @@ async fn probe_http<H: WorkflowHost>(
                     );
                     Ok(HttpProbe {
                         http2: false,
-                        client: h1.client,
+                        slot: h1.slot,
                         request_base_url: h1.request_base_url,
                         policy_guard: h1.policy_guard,
                     })
@@ -130,7 +130,8 @@ fn record_http<H: WorkflowHost>(
     probe: HttpProbe,
 ) {
     context.data.http2 = Some(probe.http2);
-    context.data.http_client_handle = Some(probe.client);
+    context.data.http_client_handle = Some(probe.slot.client());
+    context.data.http_client_slot = Some(probe.slot);
     context.data.http_request_base_url = probe.request_base_url;
     context.data.pool_tls_policy_guard = probe.policy_guard;
 }

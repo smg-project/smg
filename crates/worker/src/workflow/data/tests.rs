@@ -37,6 +37,7 @@ fn registration() -> WorkerRegistrationWorkflowData<RegistryHost> {
         http_request_base_url: None,
         expected_pool_tls_digest: None,
         pool_tls_policy_guard: None,
+        http_client_slot: None,
         detected_runtime_type: Some("runtime-a".to_string()),
         discovered_labels: HashMap::from([("model_id".to_string(), "model-a".to_string())]),
         dp_info: Some(DpInfo {

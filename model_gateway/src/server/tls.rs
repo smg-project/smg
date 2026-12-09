@@ -10,8 +10,6 @@
 //! them.
 
 use std::{
-    collections::BTreeMap,
-    ffi::OsString,
     future::{pending, ready, Future, Ready},
     io,
     net::SocketAddr,
@@ -52,10 +50,10 @@ use rustls::{
     RootCertStore, ServerConfig,
 };
 use sha2::{Digest, Sha256};
-use smg_service_discovery::fs_watch::{directory_of, notify, settle, DirectoryWatch};
+use smg_service_discovery::fs_watch::notify;
 use tokio::{
     net::TcpListener as TokioTcpListener,
-    sync::{mpsc, watch},
+    sync::watch,
     task::{self, JoinSet},
     time,
 };
@@ -64,15 +62,12 @@ use tracing::{error, info, warn};
 
 use crate::{
     config::{RouterConfig, TlsClientAuthMode},
-    secrets::watch_refused,
+    secrets::spawn_file_watch_loop,
     server::{
         connection_limit::{BoundedListener, ConnectionLimitAcceptor},
         connection_timeouts::ConnectionTimeouts,
     },
 };
-
-/// How often a lost TLS watch directory (removed or moved away) is retried.
-const REWATCH: Duration = Duration::from_secs(1);
 
 /// Verified client certificate identity extracted from the peer leaf
 /// certificate during an inbound TLS handshake and attached to every HTTP
@@ -830,15 +825,22 @@ impl TlsFiles {
         names
     }
 
-    /// Groups watched file names by their parent directory for [`DirectoryWatch`].
-    fn by_directory(&self) -> BTreeMap<PathBuf, Vec<OsString>> {
-        let mut dirs: BTreeMap<PathBuf, Vec<OsString>> = BTreeMap::new();
-        let all_paths = [&self.cert, &self.key]
+    fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        [&self.cert, &self.key]
             .into_iter()
-            .chain(self.client_cas.iter());
-        for path in all_paths {
+            .chain(self.client_cas.iter())
+    }
+
+    /// Groups watched file names by their parent directory.
+    #[cfg(test)]
+    fn by_directory(&self) -> std::collections::BTreeMap<PathBuf, Vec<std::ffi::OsString>> {
+        let mut dirs: std::collections::BTreeMap<PathBuf, Vec<std::ffi::OsString>> =
+            std::collections::BTreeMap::new();
+        for path in self.paths() {
             if let Some(name) = path.file_name() {
-                let entry = dirs.entry(directory_of(path).to_path_buf()).or_default();
+                let entry = dirs
+                    .entry(smg_service_discovery::fs_watch::directory_of(path).to_path_buf())
+                    .or_default();
                 let os_name = name.to_os_string();
                 if !entry.contains(&os_name) {
                     entry.push(os_name);
@@ -984,80 +986,20 @@ pub(crate) async fn reload_logged(reloader: Arc<TlsReloader>) -> Option<Result<b
 
 /// Starts watching the server TLS files under `--secrets-auto-reload`.
 ///
-/// Mirrors [`crate::secrets::start_auto_reload`]: watches each file's parent
-/// directory (handling atomic renames and Kubernetes `..data` symlink swaps),
-/// settles event bursts, recovers if a watched directory is removed and
-/// recreated, and fails startup if a directory cannot be watched.
+/// Shares the directory-watching loop with [`crate::secrets::start_auto_reload`]
+/// and [`crate::worker_tls_reload::start_worker_tls_auto_reload`]: watches each
+/// file's parent directory and resolved symlink target directory (handling
+/// atomic renames, symlink target updates, transient target unlinks, and
+/// Kubernetes `..data` symlink swaps), settles event bursts, recovers lost
+/// directories, and fails startup if a directory cannot be watched.
 pub fn start_auto_reload(reloader: Arc<TlsReloader>) -> notify::Result<task::JoinHandle<()>> {
-    let (wake, woken) = mpsc::channel(1);
-    let mut watches = Vec::new();
-    for (dir, names) in reloader.files.by_directory() {
-        let watch = DirectoryWatch::start(&dir, names.clone(), wake.clone())
-            .map_err(|error| watch_refused(&dir, error))?;
-        watches.push(Watched {
-            dir,
-            names,
-            watch: Some(watch),
-        });
-    }
-    info!(
-        files = reloader.files.count(),
-        directories = watches.len(),
-        "watching TLS files; a change reloads the TLS configuration"
-    );
-    // Catch any rotation between the startup read and starting the watch.
-    let _ = wake.try_send(());
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the TLS file watch runs for the lifetime of the server"
-    )]
-    let handle = task::spawn(watch_loop(reloader, wake, woken, watches));
-    Ok(handle)
-}
-
-struct Watched {
-    dir: PathBuf,
-    names: Vec<OsString>,
-    watch: Option<DirectoryWatch>,
-}
-
-async fn watch_loop(
-    reloader: Arc<TlsReloader>,
-    wake: mpsc::Sender<()>,
-    mut woken: mpsc::Receiver<()>,
-    mut watches: Vec<Watched>,
-) {
-    let mut rewatch = time::interval(REWATCH);
-    rewatch.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            Some(()) = woken.recv() => {
-                settle(&mut woken).await;
-                for watched in &mut watches {
-                    if watched.watch.as_ref().is_some_and(DirectoryWatch::is_lost) {
-                        warn!(
-                            directory = %watched.dir.display(),
-                            "the TLS files' directory was removed or moved; watching it again once it exists"
-                        );
-                        watched.watch = None;
-                    }
-                }
-                let _ = reload_logged(Arc::clone(&reloader)).await;
-            }
-            _ = rewatch.tick(), if watches.iter().any(|watched| watched.watch.is_none()) => {
-                for watched in &mut watches {
-                    if watched.watch.is_some() {
-                        continue;
-                    }
-                    if let Ok(watch) = DirectoryWatch::start(&watched.dir, watched.names.clone(), wake.clone()) {
-                        info!(directory = %watched.dir.display(), "watching the TLS files' directory again");
-                        watched.watch = Some(watch);
-                        let _ = wake.try_send(());
-                    }
-                }
-            }
+    let paths: Vec<PathBuf> = reloader.files.paths().cloned().collect();
+    spawn_file_watch_loop(paths, "TLS files", move || {
+        let reloader = Arc::clone(&reloader);
+        async move {
+            let _ = reload_logged(reloader).await;
         }
-    }
+    })
 }
 
 /// The permission bits of a private key file at `path` when more of the
