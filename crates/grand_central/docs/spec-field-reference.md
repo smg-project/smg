@@ -22,6 +22,7 @@ In the tables, "Unset" means that the field has no default and is read as absent
 | `signals` | map of name to signal | At most 64; a name is a lower-case letter, then lower-case letters, digits and `_`, 63 bytes at most | Empty | The named report values the spec's stages read. |
 | `plugins` | map of name to plugin | Each a plugin loaded under that name | Empty | The plugins the spec's profiles name. |
 | `profiles` | map of name to profile | 1 to 65535; a name of one character or more | Required | The profiles. |
+| `sessions` | map of name to rule | A name is written as a signal's: `by_talk` is taken, and `by-talk` is refused | Empty | The sticky rules that bindings can name. |
 | `admissions` | map of name to admission | At most 16; a name is written as a signal's | Empty | The holds and rate limits that bindings refer to. |
 | `tenants` | map of tenant id to tenant | At most 1,024 ids, each of one character or more; the key `"*"` stands beside them | Empty | What the spec states of each tenant. |
 | `plans` | map | See below | See below | The plans' rules. |
@@ -149,6 +150,21 @@ The `least-cost` weight is at most 1e15.
 | `best` | `sample` | integer | 1 to 64 | Required when the map is written | How many workers the picker scores as a random sample, once the pool has more than twice this many worker rows, and at least 16. |
 | `best-with-temperature` | `temperature` | number | 0 or above | Required | The temperature of the random pick by score; 0 picks as `best` does. |
 
+## `sessions.<name>`
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `sticky_header` | string | Lower case; listed in `view.headers` | Required if a binding uses the rule without `routing_key` | The header whose value is the session key. |
+| `headers` | list of strings | Unique; each listed in `view.headers` | `[]`: only the sticky header | The headers looked up in order for the key. |
+| `ttl_s` | integer | 1 or above; `4294967295` for ever | `14400` | How long an idle key stays pinned, in seconds. |
+| `sweep_s` | integer | 1 or above | `120` | The seconds between sweeps of idle keys. |
+| `assignment` | string | `delegate`, `random`, `min_load` or `min_group` | `delegate` | How a key seen for the first time finds its worker. |
+| `inflight_cap` | integer | 1 to 65535; `65535` is no cap | `2` | How many requests of one key a worker has in flight before the next one is placed again. |
+| `issue_session_id` | boolean | | `false` | Whether a request that carries no key is given one. |
+| `recovery` | string | `original` or `latest` | `original` | Which of a key's two pins wins once both can be used again. |
+| `rule_placed` | string | `told` or `untold` | `told` | Whether a request that the rule placed by itself is reported to the profile's stages. |
+| `sides` | list of strings | `prefill`, `decode` or both, each once | Unset: both sides | The sides of a pair the rule covers. |
+
 ## `admissions.<name>`
 
 | Field | Type | Bounds | Default | Meaning |
@@ -261,7 +277,7 @@ A binding's `match.tenant` and each of its `canary.tenants` must be listed by th
 | `labels` | list of strings | Unique, listed in `view.labels` | `[]`: no restriction | The binding's workers must carry every label. |
 | `overload` | map | See below | Unset | The binding's settings for the overload check. |
 | `routing_key` | map | See below | Unset | Where the binding's requests take their routing key from. |
-| `sessions` | map | See below | Unset | The sessions rule. |
+| `sessions` | string | The name of a rule under `sessions` | Unset | The sticky rule the binding follows. |
 | `shadow` | string, or a map of side to profile name | | Unset | A second profile that decides next to the live one, and is only counted. |
 | `canary` | map | See below | Unset | A second profile that decides a share of the requests. |
 | `override` | string | `allowed` or `locked` | `locked` | Whether a request may name the profile that decides it. |
@@ -299,21 +315,6 @@ A binding's `match.tenant` and each of its `canary.tenants` must be listed by th
 | `sources[].client` | boolean | | `false` | The header tells one client from another, not one session. |
 | `sources[].target` | boolean | | `false` | The header picks one worker by its number among the workers that can serve the request, and gives no key. |
 | `strip_lineage` | boolean | | `false` | Whether to cut the turn and retry suffixes off a key, so that `conv_t2_r1` is keyed as `conv`. |
-
-### `bindings[].sessions`
-
-| Field | Type | Bounds | Default | Meaning |
-|---|---|---|---|---|
-| `sticky_header` | string | Lower case; listed in `view.headers` | Required without `routing_key` | The header whose value is the session key. |
-| `headers` | list of strings | Unique; each listed in `view.headers` | `[]`: only the sticky header | The headers looked up in order for the key. |
-| `ttl_s` | integer | 1 or above; `4294967295` for ever | `14400` | How long an idle key stays pinned, in seconds. |
-| `sweep_s` | integer | 1 or above | `120` | The seconds between sweeps of idle keys. |
-| `assignment` | string | `delegate`, `random`, `min_load` or `min_group` | `delegate` | How a key seen for the first time finds its worker. |
-| `inflight_cap` | integer | 1 to 65535; `65535` is no cap | `2` | How many requests of one key a worker has in flight before the next one is placed again. |
-| `issue_session_id` | boolean | | `false` | Whether a request that carries no key is given one. |
-| `recovery` | string | `original` or `latest` | `original` | Which of a key's two pins wins once both can be used again. |
-| `rule_placed` | string | `told` or `untold` | `told` | Whether a request that the rule placed by itself is reported to the profile's stages. |
-| `sides` | list of strings | `prefill`, `decode` or both, each once | Unset: both sides | The sides of a pair the rule covers. |
 
 ### `bindings[].canary`
 

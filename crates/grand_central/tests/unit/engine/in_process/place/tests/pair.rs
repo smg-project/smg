@@ -709,9 +709,9 @@ fn a_refused_pair_keeps_no_claim_on_either_side() {
         document.generation = 1;
         document.plans.pd_pair.decode = pick;
         let manual = PolicySpec::preset("manual").expect("a built-in preset");
-        let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+        let mut rule = manual.rule(0).cloned().expect("its rule");
         rule.assignment = Assignment::MinLoad;
-        document.bindings[0].sessions = Some(rule);
+        document.set_rule(0, Some(rule));
         let engine = hosted(engine_of(&document));
         // The second worker of each side is the busier: the key's first
         // decision claims the first of each.
@@ -1316,9 +1316,9 @@ fn a_decode_placed_again_on_another_decode_takes_the_keys_pin_with_it() {
     document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     rule.assignment = Assignment::MinLoad;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     for counted in [None, Some(0)] {
         let engine = hosted(engine_of(&document));
         // The first decode is the lighter: the key's first decision claims
@@ -1369,9 +1369,9 @@ fn a_second_decode_call_behind_one_that_took_no_decode_keeps_the_keys_first_pin(
     document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     rule.assignment = Assignment::MinLoad;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     let engine = hosted(engine_of(&document));
     // The first decode is the lightest: the key's first decision claims it.
     let lists = Lists::of(1, 3);

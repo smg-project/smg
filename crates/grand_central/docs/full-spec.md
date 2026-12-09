@@ -453,7 +453,6 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 |---|---|---|
 | `bindings[].routing_key` | `view.routing_key` | Moved: the spec states one routing key, for every binding. |
 | No key: the gateway's four classes, by the header `x-smg-priority` | `view.priority`, with `header`, `values` and `default` | New: a spec may state a header and values of its own. |
-| `bindings[].sessions`, a block | `sessions`, a top-level block, and `bindings[].sessions`, a name | A sticky rule is written once, and a binding names it. |
 | The filter `not-overloaded` | Removed | `has-capacity` asks the question, and its two numbers stay built in. |
 | The filter `has-room`, with `used`, `capacity_per_worker` and `headroom` | Removed | `has-capacity` writes `limits` of its own. |
 | The filter `has-capacity`, with no setting | `has-capacity`, with `limits`, `refuse_when_all_overloaded` and `refusal` | It reads load limits, for each worker by itself. |

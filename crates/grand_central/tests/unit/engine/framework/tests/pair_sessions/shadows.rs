@@ -74,7 +74,7 @@ fn deciding(engine: &Engine, key: Option<u64>) -> ShadowsDeciding {
 /// shadow is, so it speaks of its profile under the rule and not of its
 /// bare profile beside a key's pin. A request with no key under the
 /// same rule is its profiles', and each run speaks. A side the rule
-/// does not name (`sessions.sides`) is its profile's with a key too, and
+/// does not name (the rule's `sides`) is its profile's with a key too, and
 /// its shadow's run speaks.
 #[test]
 fn a_side_its_sessions_rule_placed_is_run_its_shadow() {

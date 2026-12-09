@@ -56,7 +56,7 @@ fn unplaced(engine: &'static InProcess, number: &str) -> Option<Unplaced> {
 /// binding's profile places it.
 #[test]
 fn a_number_is_read_off_the_binding_that_takes_the_request() {
-    let engine = by_size(NUMBERED, "");
+    let engine = by_size(NUMBERED, "", "{}");
     let host = Host::of(engine);
     for number in ["2", "0", "3", "2"] {
         let (at, _, binding) = host.sent(8, &[(TARGET, number)]);
@@ -88,7 +88,7 @@ fn a_number_is_read_off_the_binding_that_takes_the_request() {
 /// worker its number counts, under its own binding.
 #[test]
 fn a_request_whose_binding_names_no_target_source_names_no_worker() {
-    let host = Host::of(by_size("", NUMBERED));
+    let host = Host::of(by_size("", NUMBERED, "{}"));
     let long = host.four(8, &[(TARGET, "2")]);
     assert!(moved(&long), "{long:?}");
     assert!(long.iter().all(|(.., binding)| *binding == Some(0)));

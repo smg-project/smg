@@ -9656,7 +9656,7 @@ impl Engine {
         let keepers = StagePlace::keepers(&profiles);
         // The engine's own: the session table follows a dispatch, and at a
         // release takes back the claim of a decision its commit refused or
-        // of a late decision, where a binding states a sessions rule. At an
+        // of a late decision, where a binding names a sessions rule. At an
         // issue the engine does nothing but tell its stages: the record of
         // dispatched prefixes is its host's to write, where the host decides.
         let own = if bindings.iter().any(|binding| binding.sessions.is_some()) {
@@ -11971,7 +11971,7 @@ impl Engine {
     }
 
     /// Whether a sessions rule of this engine can stand over a picker that
-    /// picks by itself, as an override of it: some binding states a rule,
+    /// picks by itself, as an override of it: some binding names a rule,
     /// and some profile's picker does not leave its placement to one
     /// ([`Self::placed_by_rule`]). One word of the build for the whole
     /// document, whichever binding or canary runs such a profile. `false`

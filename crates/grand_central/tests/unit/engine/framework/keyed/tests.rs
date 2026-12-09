@@ -1079,7 +1079,7 @@ fn a_sessions_pin_is_followed_as_the_whole_decision_follows_it() {
 fn a_pin_at_its_rules_cap_is_the_whole_decisions_to_hand_on() {
     let capped = || {
         let mut document = PolicySpec::preset("manual").expect("a preset");
-        let rule = document.bindings[0].sessions.as_mut().expect("a rule");
+        let rule = document.rule_mut(0).expect("a rule");
         rule.inflight_cap = 2;
         AppliedSpec::validate(&document).expect("the document validates")
     };
@@ -1102,9 +1102,8 @@ fn a_kept_keys_pin_is_followed_with_the_veto_as_it_stands() {
         let mut document = PolicySpec::preset("manual").expect("a preset");
         let ring = PolicySpec::preset("consistent_hashing").expect("a preset");
         document.profiles = ring.profiles;
-        let binding = &mut document.bindings[0];
-        binding.profile = Some("consistent_hashing".into());
-        let rule = binding.sessions.as_mut().expect("a rule");
+        document.bindings[0].profile = Some("consistent_hashing".into());
+        let rule = document.rule_mut(0).expect("a rule");
         rule.assignment = Assignment::Delegate;
         AppliedSpec::validate(&document).expect("the document validates")
     };

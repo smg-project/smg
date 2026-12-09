@@ -59,16 +59,17 @@ fn ruled_encode_plan_in(
             "prefills": {{ "filter": {filters}, "pick": "random" }},
             "decodes": {{ "filter": {filters}, "pick": "random" }}
           }},
+          "sessions": {{ "sticky": {{ "sticky_header": "x-session-id", "inflight_cap": 65535 }} }},
           "bindings": [
             {{ "plan": "epd",
               "profile": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }},
-              "sessions": {{ "sticky_header": "x-session-id", "inflight_cap": 65535 }} }}
+              "sessions": "sticky" }}
           ]
         }}"#
     );
     let mut document: PolicySpec =
         serde_json::from_str(&document).expect("a document of this build");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     set(rule.expect("the binding's rule"));
     staged(&document, catalog)
 }

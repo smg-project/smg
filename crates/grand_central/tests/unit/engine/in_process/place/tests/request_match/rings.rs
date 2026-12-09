@@ -420,10 +420,11 @@ fn a_ring_by_the_routing_key_places_the_one_key_a_models_bindings_name_alike() {
     let ruled = |bindings: usize| {
         let mut document = by_key_ring("turns");
         document.bindings.truncate(bindings);
+        let rule = serde_json::from_str(BY_TALK).expect("a sessions rule");
+        document.sessions.insert("sticky".to_owned(), rule);
         for binding in &mut document.bindings {
             binding.routing_key = None;
-            binding.sessions = serde_json::from_str(BY_TALK).ok();
-            assert!(binding.sessions.is_some());
+            binding.sessions = Some("sticky".to_owned());
         }
         if bindings == 1 {
             document.bindings[0].matcher.prompt_tokens = None;

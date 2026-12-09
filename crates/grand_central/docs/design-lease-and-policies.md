@@ -266,7 +266,7 @@ The check refuses four shapes of the field, each by the field's path:
 - a name other than `prefill` and `decode`.
 
 A fifth shape is a list that leaves out a side whose picker leaves the placement to the rule.
-It is not in this build, by the path of that side's profile: a binding holds one rule.
+It is not in this build, by the path of that side's profile: a binding names one rule.
 
 The engine over worker lists keeps its session table across documents.
 A document that takes a side out of the list leaves that side's pins there.
@@ -280,7 +280,7 @@ And `manual` on one side of a pair has its rule written with that side named: th
 
 The settings still refuse three pairs:
 
-- `manual` on one side with the override on the other, which needs two rules on one binding.
+- `manual` on one side with the override on the other, which needs one binding to name two rules.
   The refusal names three ways out: `manual` on both sides, `consistent_hashing` in its place, or the override off;
 
 - `manual` on both sides under settings that differ as written: the two sides name two values, and the document holds one for every side;

@@ -366,7 +366,10 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
     let mut kept = limiting(single(), requests, 1.0);
     let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
     kept.view.headers = vec!["x-session-id".to_owned()];
-    kept.bindings[0].sessions = Some(serde_json::from_value(rule).expect("a well-formed rule"));
+    kept.set_rule(
+        0,
+        Some(serde_json::from_value(rule).expect("a well-formed rule")),
+    );
     let kept = validated(&kept).expect("in this build");
     let admitted = kept.engine().admitted().expect("an admission is on");
     assert_eq!(
@@ -450,7 +453,7 @@ fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
         let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
         document.view.headers = vec!["x-session-id".to_owned()];
         let rule = serde_json::from_value(rule).expect("a well-formed rule");
-        document.bindings[binding].sessions = Some(rule);
+        document.set_rule(binding, Some(rule));
         document
     };
     let own_counts = |document: &PolicySpec| {

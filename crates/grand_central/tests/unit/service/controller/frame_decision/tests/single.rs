@@ -63,8 +63,7 @@ fn a_served_decision_whose_stages_refuse_by_no_report_applies_nothing_at_the_oth
 fn a_served_key_under_a_capped_rule_keeps_an_owner_over_its_thresholds_below_its_cap() {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a preset of this build");
     let manual = PolicySpec::preset("manual").expect("a preset of this build");
-    let rule = manual.bindings.first();
-    let rule = rule.and_then(|binding| binding.sessions.clone());
+    let rule = manual.rule(0).cloned();
     let mut rule = rule.expect("the manual preset's rule");
     rule.assignment = Assignment::Delegate;
     rule.inflight_cap = 2;
@@ -74,7 +73,7 @@ fn a_served_key_under_a_capped_rule_keeps_an_owner_over_its_thresholds_below_its
     // The rule names the key's header, so the ring's own sources go: a
     // binding names them once.
     binding.routing_key = None;
-    binding.sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     let (singles, _) = fleet(&store, &objects);
@@ -174,7 +173,7 @@ fn a_served_lease_filed_after_a_records_first_read_moves_nothing_the_decision_re
 fn a_served_placement_by_the_fewest_requests_reads_the_leases_on_file() {
     let ruled = |assignment: Assignment, pick: &str| {
         let mut document = PolicySpec::preset("manual").expect("a preset of this build");
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         rule.expect("the preset's rule").assignment = assignment;
         let profile = document.profiles.get_mut("manual");
         profile.expect("the preset's profile").pick = pick.into();
@@ -1011,6 +1010,7 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
               "apiVersion": "smg.policy/v1",
               "view": {{ "headers": ["x-session"] }},
               "profiles": {{ "cold": {cold}, "warm": {warm} }},
+              "sessions": {{ "sticky": {{ "sticky_header": "x-session" }} }},
               "bindings": [
                 {{ "match": {{ "model": "m", "uncached_tokens": {{ "min": 4096 }} }}, {first} }},
                 {{ "match": {{ "model": "m" }}, {second} }},
@@ -1046,7 +1046,7 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
     let apart = checked(plain, &with(cold, &one), &with(warm, &other));
     assert_eq!(apart, told("routing_key"));
     assert_eq!(checked(plain, &with(cold, &one), warm), told("routing_key"));
-    let sticky = r#""sessions": { "sticky_header": "x-session" }"#;
+    let sticky = r#""sessions": "sticky""#;
     assert_eq!(checked(plain, cold, &with(warm, sticky)), told("sessions"));
     let both = checked(plain, &with(cold, sticky), &with(warm, sticky));
     assert_eq!(both, Ok(()));
@@ -1094,6 +1094,7 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
                 "cold": {{ "filter": ["healthy"], {ring} "pick": "best" }},
                 "warm": {{ "filter": ["healthy"], "pick": "best" }}
               }},
+              "sessions": {{ "sticky": {{ "sticky_header": "x-session" }} }},
               "bindings": [
                 {{ "match": {{ "model": "m", "uncached_tokens": {range} }},
                   "profile": "cold"{rest} }}
@@ -1113,7 +1114,7 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
     };
     let (most, least) = (r#"{ "max": 2048 }"#, r#"{ "min": 2048 }"#);
     let keyed = r#", "routing_key": { "sources": [{ "header": "x-session" }] }"#;
-    let sticky = r#", "sessions": { "sticky_header": "x-session" }"#;
+    let sticky = r#", "sessions": "sticky""#;
     let told = |at: &str, what: &'static str| Err((at.to_owned(), what));
 
     // An upper end, and nothing behind it: a longer prompt's frame states

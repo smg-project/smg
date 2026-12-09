@@ -2107,7 +2107,9 @@ async fn a_chat_asked_of_a_controller_is_issued_one_session_id_at_both_halves() 
     let mut document = presets.expect("the pair presets");
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = json!({"sticky_header": "x-talk", "issue_session_id": true});
-    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let rule = serde_json::from_value(rule).expect("a rule");
+    document.sessions.insert("sticky".to_owned(), rule);
+    document.bindings[0].sessions = Some("sticky".to_owned());
     let (controller, [address, _], _file) = controller_holding(&document).await;
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
@@ -2247,7 +2249,9 @@ async fn a_pushed_rule_whose_issued_id_comes_back_under_x_request_id_is_refused(
     let mut document = presets.expect("the pair presets");
     document.view.headers = vec!["x-request-id".to_owned()];
     let rule = json!({"sticky_header": "x-request-id", "issue_session_id": true});
-    document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+    let rule = serde_json::from_value(rule).expect("a rule");
+    document.sessions.insert("sticky".to_owned(), rule);
+    document.bindings[0].sessions = Some("sticky".to_owned());
     let (controller, [address, control], _file) = controller_holding(&document).await;
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
@@ -2261,7 +2265,7 @@ async fn a_pushed_rule_whose_issued_id_comes_back_under_x_request_id_is_refused(
         until("the session with the controller", || stands(&app)).await;
         let (_, accepted, words) = answer_at(control).await;
         assert!(!accepted, "the gateway takes no such spec");
-        let refusal = "bindings[0].sessions.issue_session_id: issuing a session id under `x-request-id` (this gateway states its own id of each request there, over the issued one: name another header ahead of it) is not in this build";
+        let refusal = "sessions.sticky.issue_session_id: issuing a session id under `x-request-id` (this gateway states its own id of each request there, over the issued one: name another header ahead of it) is not in this build";
         assert_eq!(words, refusal);
         let engine = app.policy_registry.engine().expect("the engine runs");
         assert!(!engine.issues_session_ids(), "the spec it started with");

@@ -1186,9 +1186,9 @@ fn a_count_built_new_takes_its_copy_among_counts_kept_and_counts_built() {
 #[test]
 fn the_applied_document_answers_a_bindings_key_sources() {
     let applied = AppliedSpec::validate(&doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"bindings":[
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},"bindings":[
                 {"match":{"model":"chat/*"},"profile":"p","routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true},{"header":"cookie"}]}},
-                {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},
+                {"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
                 {"profile":"p"}]}"#,
     ))
     .expect("the document validates");
@@ -1223,8 +1223,8 @@ fn the_applied_document_answers_a_bindings_key_sources() {
     // behind a sessions rule's. That document less its one source does
     // not, and neither does one that binds nothing.
     assert!(applied.reads_request_id());
-    let second = r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"bindings":[
-            {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},
+    let second = r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},"bindings":[
+            {"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
             {"match":{"model":"chat/*"},"profile":"p","routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true}]}},
             {"profile":"p"}]}"#;
     let reads = |text: &str| {
@@ -1261,9 +1261,9 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
         ..Default::default()
     };
     let plain = AppliedSpec::validate(&doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},"profiles":{"p":{"pick":"best"}},"bindings":[
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},"profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{"sticky_header":"x-talk"}},"bindings":[
                 {"match":{"model":"chat/*"},"profile":"p","routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true}]}},
-                {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-talk"}},
+                {"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
                 {"profile":"p"}]}"#,
     ))
     .expect("the document validates");
@@ -1284,9 +1284,9 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     // the stock table, which does not say so: by the later binding's rule,
     // with the place of the earlier one.
     let sized = doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk","x-chat"]},"profiles":{"p":{"pick":"best"}},"bindings":[
-                {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":{"sticky_header":"x-talk"}},
-                {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-chat"}},
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk","x-chat"]},"profiles":{"p":{"pick":"best"}},"sessions":{"talk":{"sticky_header":"x-talk"},"chat":{"sticky_header":"x-chat"}},"bindings":[
+                {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":"talk"},
+                {"match":{"model":"code/*"},"profile":"p","sessions":"chat"},
                 {"profile":"p"}]}"#,
     );
     let refused = AppliedSpec::validate(&sized).err();
@@ -1354,11 +1354,12 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
 /// as the read by each request does. Where the later of the two states no
 /// rule the stock table refuses the document, and over a catalog that
 /// says its host keys by the binding the read by the model answers none.
-/// Two bindings that state no rule name no key: the stock table takes
+/// Two bindings that follow no rule name no key: the stock table takes
 /// them, and the read answers none, as before.
 #[test]
 fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
-    const TALK: &str = r#","sessions":{"sticky_header":"x-talk"}"#;
+    const TALK: &str = r#","sessions":"sticky""#;
+    const RULE: &str = r#""sticky":{"sticky_header":"x-talk"}"#;
     /// The headers `sources` read, in order.
     fn headers(sources: Option<&KeySources>) -> Option<Vec<&str>> {
         sources.map(|sources| sources.headers().collect())
@@ -1370,15 +1371,16 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
         prompt_tokens: tokens,
         ..Default::default()
     };
-    let spec = |long: &str, rest: &str| {
+    let spec = |long: &str, rest: &str, rules: &str| {
         doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{{rules}}},"bindings":[
                 {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"profile":"p"{long}}},
                 {{"match":{{"model":"code/*"}},"profile":"p"{rest}}},
                 {{"profile":"p"}}]}}"#
         ))
     };
-    let one = AppliedSpec::validate(&spec(TALK, TALK)).expect("the stock table takes one key");
+    let one =
+        AppliedSpec::validate(&spec(TALK, TALK, RULE)).expect("the stock table takes one key");
     for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
         let by_model = one.key_sources_for("code/a", phase);
         assert_eq!(headers(by_model), Some(vec!["x-talk"]), "{phase:?}");
@@ -1389,7 +1391,7 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
     }
     assert_eq!(one.key_sources_for("other", Phase::Single), None);
 
-    let alone = spec(TALK, "");
+    let alone = spec(TALK, "", RULE);
     let refused = AppliedSpec::validate(&alone).err();
     let at = refused.as_ref().map(ToString::to_string);
     let rule = concat!(
@@ -1406,7 +1408,7 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
     assert_eq!(headers(long), Some(vec!["x-talk"]));
     assert_eq!(alone.key_sources_of(&facts(Phase::Single, 7)), None);
 
-    let none = AppliedSpec::validate(&spec("", "")).expect("no rule, as before");
+    let none = AppliedSpec::validate(&spec("", "", "")).expect("no rule, as before");
     assert_eq!(none.key_sources_for("code/a", Phase::Single), None);
 }
 
@@ -1419,18 +1421,25 @@ fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
 #[cfg(feature = "in-process")]
 #[test]
 fn the_applied_document_says_whether_a_binding_names_a_key_source() {
-    let applied = |second: &str| {
+    let applied = |second: &str, rules: &str| {
         AppliedSpec::validate(&doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{{rules}}},"bindings":[
                 {{"match":{{"model":"chat/*"}},"profile":"p"}},
                 {{"profile":"p"{second}}}]}}"#
         )))
         .expect("the document validates")
     };
-    assert!(!applied("").names_key_source());
-    let keyed = applied(r#","routing_key":{"sources":[{"header":"x-smg-routing-key"}]}"#);
+    assert!(!applied("", "").names_key_source());
+    let keyed = applied(
+        r#","routing_key":{"sources":[{"header":"x-smg-routing-key"}]}"#,
+        "",
+    );
     assert!(keyed.names_key_source());
-    assert!(applied(r#","sessions":{"sticky_header":"x-talk"}"#).names_key_source());
+    assert!(applied(
+        r#","sessions":"sticky""#,
+        r#""sticky":{"sticky_header":"x-talk"}"#
+    )
+    .names_key_source());
     assert!(!AppliedSpec::unbound().names_key_source());
 }
 

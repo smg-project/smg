@@ -329,10 +329,10 @@ pub struct PlaceRequest<'a> {
     pub explain_id_header: Option<&'a str>,
     /// The value a host that issues session ids lends the request
     /// ([`IssuedSession`]). The engine asks it for an id at one place
-    /// alone: where the request's binding says `issue_session_id` and no
-    /// source of its key holds a value. The id is then the request's
-    /// routing key. `None` lends none: there the request is issued no id
-    /// and stays keyless, as under a rule that issues none.
+    /// alone: where the rule of the request's binding says
+    /// `issue_session_id` and no source of its key holds a value. The id is
+    /// then the request's routing key. `None` lends none: there the request
+    /// is issued no id and stays keyless, as under a rule that issues none.
     pub issued_session: Option<&'a IssuedSession<'a>>,
     /// The tenant the request is of.
     pub tenant: Option<&'a str>,

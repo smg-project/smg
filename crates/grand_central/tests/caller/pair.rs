@@ -523,10 +523,8 @@ fn a_decode_asked_again_is_read_without_the_request_its_guard_counts_there() {
     let document = pair_settings(manual).policy_document();
     let mut document = document.expect("the settings have a document");
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
-    for binding in &mut document.bindings {
-        if let Some(rule) = &mut binding.sessions {
-            rule.inflight_cap = 2;
-        }
+    for rule in document.sessions.values_mut() {
+        rule.inflight_cap = 2;
     }
     let fleet = fleet(1, 2);
     let (first, other) = (Arc::clone(&fleet[1]), &fleet[2]);

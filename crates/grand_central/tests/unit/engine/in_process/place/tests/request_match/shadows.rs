@@ -86,9 +86,10 @@ fn a_canary_draws_a_session_by_its_key_where_another_binding_names_a_shadow() {
           "next":{"filter":["healthy"],"pick":"random"},
           "turns":{"filter":["healthy"],"pick":"round-robin"},
           "twin":{"filter":["healthy"],"pick":"round-robin"}},
+        "sessions":{"sticky":{"sticky_header":"x-talk"}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
-           "sessions":{"sticky_header":"x-talk"},
+           "sessions":"sticky",
            "canary":{"profile":"next","percent":50}},
           {"match":{"model":"*"},"profile":"turns","shadow":"twin"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
@@ -201,9 +202,10 @@ fn a_shadow_beside_a_key_and_a_rule_is_counted_for_each_request_of_its_binding()
         "profiles":{
           "turns":{"filter":["healthy"],"pick":"round-robin"},
           "twin":{"filter":["healthy"],"pick":"round-robin"}},
+        "sessions":{"sticky":{"ttl_s":600}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
-           "routing_key":{"sources":[{"header":"x-talk"}]},"sessions":{"ttl_s":600},
+           "routing_key":{"sources":[{"header":"x-talk"}]},"sessions":"sticky",
            "shadow":"twin"},
           {"match":{"model":"*"},"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");

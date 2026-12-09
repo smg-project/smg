@@ -70,6 +70,7 @@ fn document(percent: u8, rest: &str) -> PolicySpec {
             "live": {{ "filter": ["healthy", "not-overloaded", "not-tried"], "pick": "round-robin" }},
             "next": {{ "filter": ["healthy", "not-overloaded", "not-tried"], "score": ["least-requests"], "pick": "best" }}
           }},
+          "sessions": {{ "sticky": {{ "sticky_header": "x-session-id" }} }},
           "bindings": [
             {{ "match": {{ "model": "*" }}, "profile": "live",
                "canary": {{ "profile": "next", "percent": {percent} }}{rest} }}
@@ -303,7 +304,7 @@ fn served(engine: &InProcess, members: &PublishedList, request: Request<'_>) -> 
 /// follows the pin as the binding's own does.
 #[test]
 fn a_canarys_decision_is_issued_and_its_key_is_pinned() {
-    let rule = r#", "sessions": { "sticky_header": "x-session-id" }"#;
+    let rule = r#", "sessions": "sticky""#;
     let engine = engine(50, rule);
     let list = list();
     let members = PublishedList::new(Arc::clone(&list));
@@ -400,7 +401,7 @@ fn a_canary_that_reads_no_affinity_decides_without_the_bindings_named_rows() {
 fn a_canary_takes_the_one_pick_of_a_request_with_no_key_away() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the stock rule").assignment = Assignment::Random;
     let alone = |document: &PolicySpec| {
         let spec = AppliedSpec::validate(document).expect("the document validates");
@@ -817,7 +818,7 @@ fn a_canary_by_a_header_decides_the_requests_that_carry_it() {
 /// without it. A fresh key that carries the header reads the load.
 #[test]
 fn a_pinned_key_keeps_its_worker_on_either_side_of_the_header() {
-    let rule = r#", "sessions": { "sticky_header": "x-session-id" }"#;
+    let rule = r#", "sessions": "sticky""#;
     let engine = InProcess::new(stating_tenants(&document_by(PRESENT, rule)));
     let list = list();
     let members = PublishedList::new(Arc::clone(&list));

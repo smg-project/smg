@@ -475,11 +475,7 @@ fn ring_under_a_ttl(ttl_s: u32) -> Engine {
 fn ring_under(assignment: Assignment, cap: Option<u16>, ttl_s: Option<u32>) -> Engine {
     let mut spec = PolicySpec::preset("consistent_hashing").expect("the preset's form");
     let manual = PolicySpec::preset("manual").expect("the preset's form");
-    let mut rule = manual
-        .bindings
-        .first()
-        .and_then(|binding| binding.sessions.clone())
-        .expect("the manual preset's rule");
+    let mut rule = manual.rule(0).cloned().expect("the manual preset's rule");
     rule.assignment = assignment;
     if let Some(cap) = cap {
         rule.inflight_cap = cap;
@@ -492,7 +488,7 @@ fn ring_under(assignment: Assignment, cap: Option<u16>, ttl_s: Option<u32>) -> E
     // The rule names the key's header, so the ring's own sources go: a
     // binding names them once.
     binding.routing_key = None;
-    binding.sessions = Some(rule);
+    spec.set_rule(0, Some(rule));
     spec.validate().expect("the document builds")
 }
 

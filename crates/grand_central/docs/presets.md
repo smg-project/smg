@@ -67,7 +67,7 @@ The [preset constructors](../src/document/spec/presets.rs) build them.
 
 - The plan is `pd-pair`, or `epd` with an encode side.
 
-- The binding is built anew, with no sessions rule.
+- The binding is built anew and names no sessions rule.
   Its routing key is the prefill's preset's or the decode's, whichever names more sources.
   It names none where neither preset names one.
 
@@ -191,7 +191,7 @@ The scorer favors the key's owner on a hash ring, then the ring's next members.
 
 - With neither key the scorer gives the same score to every worker it scores, and `best` draws among them.
 
-- A sessions rule added to the binding can pin the key of `x-smg-routing-key`.
+- A binding can name a sessions rule to pin the key of `x-smg-routing-key`.
   It pins no client's key.
 
 <!-- preset: consistent_hashing -->
@@ -244,7 +244,7 @@ The ring places a request by its routing key, or by its prompt's prefix where it
 - `least-requests` places a request when no key can be used.
   [A ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) has a ring's other rules.
 
-- A sessions rule added to the binding can pin the key of `x-smg-routing-key`.
+- A binding can name a sessions rule to pin the key of `x-smg-routing-key`.
   It pins no prefix's key.
 
 <!-- preset: prefix_hash -->
@@ -294,15 +294,17 @@ profiles:
   manual:
     filter: [healthy, not-overloaded, not-tried]
     pick: manual
+sessions:
+  manual:
+    sticky_header: x-smg-routing-key
+    assignment: random
+    ttl_s: 14400
+    sweep_s: 60
+    inflight_cap: 65535
 bindings:
   - match: { model: "*" }
     profile: manual
-    sessions:
-      sticky_header: x-smg-routing-key
-      assignment: random
-      ttl_s: 14400
-      sweep_s: 60
-      inflight_cap: 65535
+    sessions: manual
 ```
 
 ### `cache_aware`

@@ -195,17 +195,23 @@ fn a_name_both_sides_already_hold_names_nothing() {
 /// with no name is placed.
 #[test]
 fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
-    let rule = |sides: &str| {
-        format!(
-            r#"{FIRST_ALLOWED}, "shadow": {{ "prefill": "shade" }},
-               "sessions": {{ "sticky_header": "x-session-id", "inflight_cap": 65535{sides} }}"#
-        )
+    let ruled = |sides: &str| {
+        let mut document = spec(&format!(
+            r#"{FIRST_ALLOWED}, "shadow": {{ "prefill": "shade" }}, "sessions": "sticky""#
+        ));
+        let rule =
+            format!(r#"{{ "sticky_header": "x-session-id", "inflight_cap": 65535{sides} }}"#);
+        document.set_rule(
+            0,
+            Some(serde_json::from_str(&rule).expect("a sessions rule")),
+        );
+        hosted(InProcess::new(validated(&document)))
     };
     let lists = Lists::of(4, 4);
     let classes = lists.every();
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
 
-    let prefill_alone = engine(&rule(r#", "sides": ["prefill"]"#));
+    let prefill_alone = ruled(r#", "sides": ["prefill"]"#);
     for name in ["nobody", "shade", "sticky", "Turns", "turns "] {
         let declined = prefill_alone.place_overriding(&request, name.as_bytes());
         assert_eq!(declined.err(), Some(DECLINED), "{name}");
@@ -218,7 +224,7 @@ fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
     let turns = turns.expect("a profile the binding could name");
     assert_eq!(labels(&turns), ("turns", Some("turns")));
 
-    let both = engine(&rule(""));
+    let both = ruled("");
     let sticky = both.place_overriding(&request, b"sticky");
     let sticky = sticky.expect("a rule that covers both sides places both");
     assert_eq!(labels(&sticky), ("sticky", Some("sticky")));

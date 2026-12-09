@@ -54,6 +54,7 @@ These rules hold for the whole spec:
 | `index` | Prefix index settings by model. See [Index](#index). | Empty |
 | `signals` | Named values of a worker's report. See [Signals](#signals). | Empty |
 | `plugins` | The plugins the profiles name, each loaded by the host. See [Plugins](#plugins). | Empty |
+| `sessions` | The sticky rules by name. See [Sessions](#sessions). | Empty |
 | `admissions` | The admissions the bindings name, by name. See [Admissions](#admissions). | Empty |
 | `tenants` | Tenant ids and their optional highest priority bands. See [Tenants](#tenants). | Empty |
 | `plans.pd-pair` | The rules of a pair. See [Prefill and decode](#prefill-and-decode). | See there |
@@ -1046,7 +1047,7 @@ Then come a binding's labels, `overload`, `sessions`, `routing_key`, `shadow`, `
 | `labels` | The labels each worker must carry. | [The workers' labels](#the-workers-labels) |
 | `admission` | The name of an entry in `admissions`. | [Admissions](#admissions) |
 | `overload` | The binding's settings for the overload check. | [Overload](#overload) |
-| `sessions` | The sessions rule. | [Sessions](#sessions) |
+| `sessions` | The name of a rule under `sessions`. | [Sessions](#sessions) |
 | `routing_key` | Where the binding's requests take their routing key from. | [The request's key](#the-requests-key) |
 | `shadow` | A second profile that decides next to the live one, and is only counted. | [A shadow profile](#a-shadow-profile) |
 | `canary` | A second profile that decides a share of the requests. | [A canary profile](#a-canary-profile) |
@@ -1429,8 +1430,8 @@ A binding of such a spec can name a `canary`.
 A binding of such a spec can say `override: allowed` too.
 [A request that names its profile](#a-request-that-names-its-profile) says which binding's word counts there.
 
-A binding of such a spec can state a `sessions` rule.
-A host whose catalog says `StageRegistry::keying_by_binding` takes rules of two keys on the bindings one request can be taken by.
+A binding of such a spec can name a sessions rule.
+A host whose catalog says `StageRegistry::keying_by_binding` lets bindings that can take the same request name rules of two keys.
 Any other host holds them to one key.
 [Sessions](#sessions) says how its keys and its pins go there, and which hosts say the word.
 
@@ -1723,7 +1724,16 @@ A host builds its workers with one default set of thresholds, so a spec's bindin
 
 ### Sessions
 
-`bindings[].sessions` sets sticky placement; [Keep a user on one worker](keep-a-user-on-one-worker.md#a-sessions-rule) shows a whole working block.
+The spec lists its sticky rules by name under `sessions`.
+A rule's name starts with a lowercase letter followed by lowercase letters, digits or underscores, at most 63 bytes in all: `by_talk`, not `by-talk`.
+`bindings[].sessions` names the one rule a binding follows.
+Several bindings can name the same rule.
+[Keep a user on one worker](keep-a-user-on-one-worker.md#a-sessions-rule) shows a whole spec.
+
+The validator checks each rule's shape once and reports a bad field at `sessions.<name>.<field>`.
+A rule that no binding names is checked too, passes in silence and pins nothing.
+An unlisted name is refused at `bindings[i].sessions` with the reason "a rule the document lists under `sessions`".
+
 The rule pins a key to a worker, and a later request of the key follows that pin where it can.
 Among what sends it elsewhere: the rule's cap (`inflight_cap`), a filter that refuses the worker for that request, and a target entry ([The request's key](#the-requests-key)) that names another worker.
 
@@ -1740,9 +1750,9 @@ Among what sends it elsewhere: the rule's cap (`inflight_cap`), a filter that re
 - `rule_placed: untold` runs in every host: on a single request, and on each side of a pair by that side's own word.
   Where an admission with a load limit is on, the admissions count such a request's send in a count of their own, which their load limits alone read.
 
-| `sessions` field | Default | Meaning |
+| `sessions.<name>` field | Default | Meaning |
 |---|---|---|
-| `sticky_header` | Required without `routing_key` | A header that holds the key. It must be listed in `view.headers`. |
+| `sticky_header` | Required if a binding uses the rule without `routing_key` | A header that holds the key. It must be listed in `view.headers`. |
 | `headers` | Empty: the sticky header alone | The headers looked up in order. A list that is not empty contains the sticky header. Each name is unique and listed in `view.headers`. |
 | `assignment` | `delegate` | How a key seen for the first time picks its worker. |
 | `ttl_s` | 14400 | Seconds an idle key stays pinned. Above zero. 4294967295 means no expiry. |
@@ -1816,9 +1826,9 @@ A completion and a release are told the same way under either word.
 These rules hold where a store tells the session table of its workers, as a standalone controller's does.
 
 - A worker that leaves membership is remembered for the absence's time, and its pins can stand that long.
-  That time is the longest `ttl_s` among the spec's session rules.
+  That time is the longest `ttl_s` among the rules the bindings name.
 
-- A rule with no expiry counts as four hours, and so does a spec with no rule.
+- A rule with no expiry counts as four hours, and so does a spec whose bindings name no rule.
 
 - Meanwhile a pin on that worker reads as not routable.
   The key's other pin serves where it can, and else the rule places the request.
@@ -1862,7 +1872,7 @@ These rules hold where a store tells the session table of its workers, as a stan
 
 **Beside a match on the request.**
 A spec that [matches on a fact of the request](#what-a-match-on-the-request-changes) can state a rule.
-In a host whose catalog says `StageRegistry::keying_by_binding` the bindings one request can be taken by can state rules of two keys:
+In a host whose catalog says `StageRegistry::keying_by_binding` the bindings one request can be taken by can name rules of two keys.
 
 - The word says that the host keys a request by the request's own binding.
   The engine's own calls do: `InProcess::place` and `InProcess::place_overriding`.
@@ -1870,7 +1880,8 @@ In a host whose catalog says `StageRegistry::keying_by_binding` the bindings one
 - A request's key is read off the binding that takes the request.
   So two bindings of one model can read two headers.
 
-- The pins are a model's.
+- All rules share one session table in the engine.
+  The pins are a model's.
   A session is its key within its model and its phase, so the bindings of one model share a key's pin.
 
 - Two rules that read two headers share a pin where the two values are equal.
@@ -1878,7 +1889,7 @@ In a host whose catalog says `StageRegistry::keying_by_binding` the bindings one
 - Each read goes by the rule of the binding that takes the request: its idle time, its cap and its assignment.
   So a pin written under one rule is read under another's idle time.
 
-- A request whose binding states no rule carries no key and moves no pin.
+- A request whose binding names no rule carries no key and moves no pin.
 
 - A host that derives keys itself asks `AppliedSpec::key_sources_of` with the request's facts.
   For a model whose first binding matches on such a fact, `AppliedSpec::key_sources_for` answers the sources that model's bindings name alike, and none where they differ.
@@ -1887,7 +1898,7 @@ In a host whose catalog says `StageRegistry::keying_by_binding` the bindings one
   The validator refuses two that name two keys by the later one's path, `bindings[N].sessions`, naming the earlier.
   A host that keys by the model then reads that key.
 
-- A binding under `pd-pair` or `epd` states the rule there too, under such a host.
+- A binding under `pd-pair` or `epd` can name a rule there too, under such a host.
   Each of the pair's decisions reads the rule of the binding its request takes: the first one, and a decode picked after its prefill.
   So does an encode request's pass.
 
@@ -1941,7 +1952,7 @@ A rule's `issue_session_id` says whether a request that brings no key is issued 
   A table is full at 4,194,304 keys, and a full table records no new key.
 
 - A rule with no expiry takes no issued id: under `ttl_s: 4294967295` no such pin would leave.
-  The validator refuses the word there, at `bindings[N].sessions.issue_session_id`.
+  The validator refuses the word there, at `sessions.<name>.issue_session_id`.
 
 The word runs in a host that issues ids.
 An SMG gateway does, in its own process and where it asks its controller: it writes the id on its response, under the header named above.
@@ -1952,7 +1963,7 @@ A realtime session's set-up is issued none: no response of the gateway bears its
 A background Responses request that does not stream, on the gRPC route, is issued an id its client never sees.
 Its queued answer goes back before the request is placed, and its pin leaves at the rule's `ttl_s`.
 
-A gateway refuses the word as not in this build where the id would come back under `x-request-id`, at `bindings[N].sessions.issue_session_id`.
+A gateway refuses the word as not in this build where the id would come back under `x-request-id`, at `sessions.<name>.issue_session_id`.
 It states its own id of the request under that header on every response, so the issued id would not reach the client.
 It refuses the spec at its start and where its controller pushes it.
 A spec that holds another fault too is refused for this rule first, behind an `enforce` admission that the gateway cannot hold.
@@ -1961,7 +1972,7 @@ A rule that names another header ahead of that one is taken.
 The standalone controller takes the word by its clients' word: a frame states the issued id as its request's key, and the controller pins it.
 [The service page](service.md) says what a client owes for it.
 
-A host that issues none refuses a spec that writes the word, in these words:
+A host that issues none refuses a spec whose binding names a rule that issues ids.
 
 <!-- refused -->
 ```yaml
@@ -1973,16 +1984,18 @@ profiles:
     filter: [healthy, not-overloaded, not-tried]
     score: [least-load]
     pick: best
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    issue_session_id: true
 bindings:
   - match: { model: "*" }
     profile: chat
-    sessions:
-      sticky_header: x-session-id
-      issue_session_id: true
+    sessions: sticky
 ```
 
 ```text
-bindings[0].sessions.issue_session_id: issuing a session id is not in this build
+sessions.sticky.issue_session_id: issuing a session id is not in this build
 ```
 
 A host that links the library says that it issues ids when it validates the spec.
@@ -3017,7 +3030,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce`, in an admission that is on, where an amount times a `share` written as a number is under 1. | A larger amount, or `count-only`. |
 | `tenants` | An entry with `max_priority`, under a host that states no tenant or no band, or in a build without the `in-process` feature. | See [Tenants](#tenants). |
-| `sessions.issue_session_id` | `true` in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
+| `sessions.<name>.issue_session_id` | `true` on a rule a binding names, in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
 
 ## Plans
 

@@ -49,23 +49,20 @@ fn a_label_reads_its_own_key_and_rule_and_not_the_main_bindings() {
         ..sticky.clone()
     };
     let as_main = as_main.policy_document().expect("the round robin document");
-    let as_main = as_main.bindings.last().expect("its single binding");
+    let single_at = as_main.bindings.len() - 1;
     let label = &document.bindings[1];
     assert_eq!(label.matcher.model, "m");
-    assert!(label.sessions.is_some());
-    assert_eq!(label.sessions, as_main.sessions);
-    assert_eq!(label.routing_key, as_main.routing_key);
-    assert_ne!(label.sessions, single.sessions);
+    assert!(document.rule(1).is_some());
+    assert_eq!(document.rule(1), as_main.rule(single_at));
+    assert_eq!(label.routing_key, as_main.bindings[single_at].routing_key);
+    assert_ne!(document.rule(1), own.rule(1));
     assert_eq!(sticky.left_out(&document), Ok(Vec::new()));
 
     let turns = config(at_flag_defaults("round_robin"));
     let own = turns.policy_document().expect("the round robin document");
     assert!(own.view.headers.is_empty());
     let document = with_labels(&turns, &[("m", "manual")]).expect("a labelled one");
-    assert_eq!(
-        document.bindings[0].sessions,
-        preset("manual").bindings[0].sessions
-    );
+    assert_eq!(document.rule(0), preset("manual").rule(0));
     assert_eq!(document.view.headers, ["x-smg-routing-key"]);
     assert_eq!(document.bindings[1], own.bindings[0]);
     let document = with_labels(&turns, &[("m", "consistent_hashing")]).expect("a labelled one");

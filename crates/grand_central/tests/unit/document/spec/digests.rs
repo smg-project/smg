@@ -97,6 +97,7 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
     };
     let admissions = BTreeMap::from([("held".to_owned(), least_admission())]);
     let tenants = BTreeMap::from([("acme".to_owned(), TenantSpec::default())]);
+    let sessions = PolicySpec::preset("manual").expect("a preset").sessions;
     let changed = [
         (
             "admissions",
@@ -158,6 +159,13 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
             "profiles",
             PolicySpec {
                 profiles,
+                ..base.clone()
+            },
+        ),
+        (
+            "sessions",
+            PolicySpec {
+                sessions,
                 ..base.clone()
             },
         ),

@@ -36,7 +36,7 @@ const ONE_SIDE: [(SessionSides, usize); 2] =
     [(SessionSides::Decode, 0), (SessionSides::Prefill, 1)];
 
 /// A sessions rule that names one side of a pair reads no pin of the
-/// other side's session (`sessions.sides`). A pin may stand for that
+/// other side's session (the rule's `sides`). A pin may stand for that
 /// session, as a document before left one, and the rule does not follow
 /// it. The side goes where its profile says, and its key's entry stands
 /// as it stood, its end not renewed. The side the rule names follows its

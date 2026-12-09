@@ -464,9 +464,7 @@ fn a_labelled_binding_leaves_no_request_with_no_key_to_one_pick() {
     let mut ruled = PolicySpec::preset("round_robin").expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     ruled.view.headers.clone_from(&manual.view.headers);
-    ruled.bindings[0]
-        .sessions
-        .clone_from(&manual.bindings[0].sessions);
+    ruled.set_rule(0, manual.rule(0).cloned());
     assert_eq!(short(&ruled), (true, Some(InTheWay::Sessions)));
 
     labelled(&mut ruled);

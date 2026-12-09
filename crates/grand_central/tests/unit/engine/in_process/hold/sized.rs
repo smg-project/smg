@@ -2176,10 +2176,10 @@ fn pair_under_sessions(kept: RulePlaced) -> PolicySpec {
     let mut document = pair_presets();
     let manual = stock("manual");
     document.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("the stock rule");
+    let mut rule = manual.rule(0).cloned().expect("the stock rule");
     (rule.assignment, rule.inflight_cap) = (Assignment::Delegate, u16::MAX);
     rule.rule_placed = kept;
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
     document
 }
 

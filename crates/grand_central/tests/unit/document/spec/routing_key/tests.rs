@@ -1,5 +1,8 @@
 use super::*;
-use crate::document::spec::PolicySpec;
+use crate::{
+    document::{spec::PolicySpec, AppliedSpec},
+    engine::Phase,
+};
 
 /// The sources of the one binding of a document with this `routing_key`
 /// block, under a view that lists `x-smg-routing-key` alone.
@@ -10,7 +13,7 @@ fn sources(block: &str) -> KeySources {
     .expect("a well-formed document");
     document.validate().expect("the document validates");
     let binding = document.bindings.first().expect("the binding");
-    KeySources::of_binding(binding, &document.view).expect("the binding's sources")
+    KeySources::of_binding(binding, &document).expect("the binding's sources")
 }
 
 /// A request's headers as a host hands them.
@@ -475,19 +478,19 @@ mod issued {
     use super::*;
     use crate::stages::StageRegistry;
 
-    /// The sources of the one binding of a document with `rules` beside its
+    /// The sources of the one binding of a document with the sticky rule beside its
     /// profile, under a view that lists `x-smg-routing-key` alone. The
     /// document validates in the build of a host that issues session ids.
-    fn issuing(rules: &str) -> KeySources {
+    fn issuing(rule: &str, key: &str) -> KeySources {
         let document: PolicySpec = serde_json::from_str(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[{{"profile":"p",{rules}}}]}}"#
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"]}},"profiles":{{"p":{{"pick":"best"}}}},"sessions":{{"sticky":{rule}}},"bindings":[{{"profile":"p","sessions":"sticky"{key}}}]}}"#
         ))
         .expect("a well-formed document");
         let catalog = StageRegistry::builtin().issuing_session_ids();
         let validated = document.validate_in(&catalog, &[]);
         validated.expect("the document validates");
         let binding = document.bindings.first().expect("the binding");
-        KeySources::of_binding(binding, &document.view).expect("the binding's sources")
+        KeySources::of_binding(binding, &document).expect("the binding's sources")
     }
 
     /// An id as a host issues one.
@@ -506,8 +509,10 @@ mod issued {
     /// The reserved part alone is asked of nobody.
     #[test]
     fn a_rule_that_issues_an_id_reads_it_behind_its_own_headers() {
-        let sources =
-            issuing(r#""sessions":{"sticky_header":"x-smg-routing-key","issue_session_id":true}"#);
+        let sources = issuing(
+            r#"{"sticky_header":"x-smg-routing-key","issue_session_id":true}"#,
+            "",
+        );
         assert_eq!(sources.issues(), Some("x-smg-routing-key"));
         assert_eq!(sources.headers().collect::<Vec<_>>(), ["x-smg-routing-key"]);
         let whole = format!("{ISSUED_SESSION}:x-smg-routing-key");
@@ -561,7 +566,8 @@ mod issued {
     #[test]
     fn an_issued_id_keys_as_the_header_it_comes_back_under() {
         let sources = issuing(
-            r#""routing_key":{"sources":[{"header":"x-forwarded-for","client":true},{"header":"x-short","max_bytes":16},{"header":"x-conversation"},{"rid":true}]},"sessions":{"issue_session_id":true}"#,
+            r#"{"issue_session_id":true}"#,
+            r#","routing_key":{"sources":[{"header":"x-forwarded-for","client":true},{"header":"x-short","max_bytes":16},{"header":"x-conversation"},{"rid":true}]}"#,
         );
         assert_eq!(sources.issues(), Some("x-conversation"));
         let named: Vec<_> = sources.headers().collect();
@@ -594,9 +600,10 @@ mod issued {
     #[test]
     fn a_rule_that_issues_none_leaves_the_sources_as_they_are() {
         let rule = |issues: &str| {
-            issuing(&format!(
-                r#""sessions":{{"sticky_header":"x-smg-routing-key"{issues}}}"#
-            ))
+            issuing(
+                &format!(r#"{{"sticky_header":"x-smg-routing-key"{issues}}}"#),
+                "",
+            )
         };
         let (silent, unset) = (rule(""), rule(r#","issue_session_id":false"#));
         assert_eq!(silent, unset);
@@ -609,4 +616,48 @@ mod issued {
             issues.headers().collect::<Vec<_>>()
         );
     }
+}
+
+/// Bindings that name one sessions rule and write no `routing_key` read
+/// the rule's own headers. An applied spec builds the rule's sources once,
+/// and each such binding holds that one list: a rule of many headers
+/// under many bindings is built as one rule. A binding with a
+/// `routing_key` of its own holds its own list.
+#[test]
+fn the_bindings_of_one_rule_share_the_rules_sources() {
+    let document: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},"profiles":{"p":{"pick":"best"}},
+            "sessions":{"sticky":{"sticky_header":"x-talk"},"keyed":{"ttl_s":600}},
+            "bindings":[{"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
+                        {"match":{"model":"chat/*"},"profile":"p","sessions":"sticky"},
+                        {"match":{"model":"*"},"profile":"p","sessions":"keyed",
+                         "routing_key":{"sources":[{"header":"x-talk"}]}}]}"#,
+    )
+    .expect("a well-formed document");
+    // The one builder of the bindings' sources, which the validator's two
+    // checks of the bindings' keys read too.
+    let built = KeySources::of_bindings(&document);
+    let [Some(code), Some(chat), Some(rest)] = &*built else {
+        panic!("three bindings with sources: {built:?}");
+    };
+    assert!(Arc::ptr_eq(&code.sources, &chat.sources));
+    assert!(!Arc::ptr_eq(&code.sources, &rest.sources));
+    // Asked one binding at a time, as a check that may refuse the document
+    // asks, the rule's list is still built once.
+    let mut each = BindingSources::of(&document);
+    let asked = document.bindings.iter().take(2);
+    let asked: Vec<_> = asked.map(|binding| each.of_binding(binding)).collect();
+    let [Some(one), Some(other)] = asked.as_slice() else {
+        panic!("two bindings with sources: {asked:?}");
+    };
+    assert!(Arc::ptr_eq(&one.sources, &other.sources));
+    // An applied spec holds what that builder made.
+    let applied = AppliedSpec::validate(&document).expect("the document validates");
+    let of = |model| {
+        let sources = applied.key_sources_for(model, Phase::Single);
+        sources.expect("the binding's sources")
+    };
+    let (code, chat, rest) = (of("code/a"), of("chat/a"), of("other"));
+    assert!(Arc::ptr_eq(&code.sources, &chat.sources));
+    assert!(!Arc::ptr_eq(&code.sources, &rest.sources));
 }

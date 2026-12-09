@@ -217,8 +217,7 @@ impl AppliedSpec {
         digest: Digest,
         (engine, depth, signal_columns): (Engine, HashDepths, Arc<[SignalColumn]>),
     ) -> Self {
-        let sources = |binding| KeySources::of_binding(binding, &document.view);
-        let key_sources: Box<[_]> = document.bindings.iter().map(sources).collect();
+        let key_sources = KeySources::of_bindings(document);
         // A prefix's depth is a ring's alone: every other stage that reads
         // the hashes reads them whole. The lookup of what the workers hold
         // reads them for its stage, whatever that stage declares of them.

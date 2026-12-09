@@ -32,8 +32,10 @@
 //! [`RequestFacts::ring_positions`]: crate::engine::RequestFacts::ring_positions
 //! [`RequestFacts::session_key`]: crate::engine::RequestFacts::session_key
 
+use std::{collections::BTreeMap, sync::Arc};
+
 use crate::{
-    document::spec::{BindingSpec, RoutingKeySpec, SessionsSpec, ViewSpec, KEY_BYTES},
+    document::spec::{BindingSpec, PolicySpec, RoutingKeySpec, SessionsSpec, ViewSpec, KEY_BYTES},
     engine::view::{fingerprint, Identity},
     names::intern,
     policies::consistent_hashing::LentRing,
@@ -78,7 +80,9 @@ pub(crate) const ISSUED_BYTES: usize = 32;
 /// [`AppliedSpec::key_sources_for`]: crate::document::AppliedSpec::key_sources_for
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeySources {
-    sources: Box<[Source]>,
+    /// The sources in the order they are read. The bindings that read one
+    /// sessions rule's own headers share one list.
+    sources: Arc<[Source]>,
     strip_lineage: bool,
     /// The header of the block's target source, where it names one
     /// ([`Self::target`]): no source of a key.
@@ -288,17 +292,61 @@ impl<'a, F: Fn(&str) -> Option<&'a [u8]>> SourceRead<'a> for F {
     }
 }
 
+/// The sources of a document's bindings, each built when it is asked
+/// ([`KeySources::of_binding`]). The bindings that read one sessions rule's
+/// own headers share the rule's one list: it is built once, however many
+/// bindings name the rule. A binding that is never asked builds nothing, so
+/// a check that refuses a document keeps no name of a binding that it did
+/// not reach.
+pub(crate) struct BindingSources<'a> {
+    document: &'a PolicySpec,
+    by_rule: BTreeMap<&'a str, Option<KeySources>>,
+}
+
+impl<'a> BindingSources<'a> {
+    pub(crate) fn of(document: &'a PolicySpec) -> Self {
+        let by_rule = BTreeMap::new();
+        Self { document, by_rule }
+    }
+
+    /// The sources of `binding`, a binding of the document.
+    pub(crate) fn of_binding(&mut self, binding: &'a BindingSpec) -> Option<KeySources> {
+        let document = self.document;
+        match (&binding.routing_key, &binding.sessions) {
+            (None, Some(rule)) => self
+                .by_rule
+                .entry(rule.as_str())
+                .or_insert_with(|| KeySources::of_binding(binding, document))
+                .clone(),
+            _ => KeySources::of_binding(binding, document),
+        }
+    }
+}
+
 impl KeySources {
-    /// The sources of `binding`: its `routing_key` block, or the headers of
-    /// its sessions rule where the rule names them. `None` where the
-    /// binding names neither: its requests carry no key.
-    pub(crate) fn of_binding(binding: &BindingSpec, view: &ViewSpec) -> Option<Self> {
-        let sources = match (&binding.routing_key, &binding.sessions) {
+    /// The sources of each binding of `document`, place for place
+    /// ([`BindingSources`]): what an applied spec holds, and what a check
+    /// that reads every binding asks.
+    pub(crate) fn of_bindings(document: &PolicySpec) -> Box<[Option<Self>]> {
+        let mut sources = BindingSources::of(document);
+        let bindings = document.bindings.iter();
+        bindings
+            .map(|binding| sources.of_binding(binding))
+            .collect()
+    }
+
+    /// The sources of `binding`, a binding of `document`: its `routing_key`
+    /// block, or the headers of the sessions rule it names where the rule
+    /// names them. `None` where the binding names neither: its requests
+    /// carry no key. A rule's name that the document does not list reads as
+    /// no rule: the validator refuses that binding.
+    pub(crate) fn of_binding(binding: &BindingSpec, document: &PolicySpec) -> Option<Self> {
+        let (rule, view) = (document.sessions_of(binding), &document.view);
+        let sources = match (&binding.routing_key, rule) {
             (Some(block), _) => Self::of_block(block, view),
             (None, Some(rule)) if !rule.sticky_header.is_empty() => Self::of_rule(rule),
             _ => return None,
         };
-        let rule = binding.sessions.as_ref();
         let issues = rule.is_some_and(|rule| rule.issue_session_id);
         Some(if issues { sources.issuing() } else { sources })
     }
@@ -321,7 +369,7 @@ impl KeySources {
             kept: KeptName::default(),
             ..under.clone()
         };
-        let mut sources = std::mem::take(&mut self.sources).into_vec();
+        let mut sources = self.sources.to_vec();
         sources.push(issued);
         self.sources = sources.into();
         self
@@ -462,7 +510,7 @@ impl KeySources {
         header: &impl SourceRead<'a>,
         rid: Option<&'a str>,
     ) -> Option<(DerivedKey<'a>, &'a str)> {
-        for source in &self.sources {
+        for source in self.sources.iter() {
             if source.client {
                 continue;
             }
@@ -534,7 +582,7 @@ impl KeySources {
     /// [`Self::session`] is.
     #[inline(always)]
     pub(crate) fn client<'a>(&self, header: &impl SourceRead<'a>) -> Option<&'a str> {
-        for source in &self.sources {
+        for source in self.sources.iter() {
             if !source.client {
                 continue;
             }

@@ -584,13 +584,13 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The key then holds that one worker, read last where its page says: `idle_ms` before the controller read the last page.
 
-- The pin ends as a key of the shortest idle time among the spec's sessions rules does.
+- The pin ends as a key of the shortest idle time among the sessions rules that the spec's bindings name does.
   That is the rule's next sweep once the time has run out, counted from that read.
 
 - A pin past that end is not restored, and a key of a longer rule can be forgotten early.
 
 - Where no rule states an idle time the pin has no end.
-  Under a spec with no sessions rule no pin is restored.
+  Under a spec whose bindings name no sessions rule no pin is restored.
 
 - The first decision that reads the key renews it under its own rule.
 
@@ -802,7 +802,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - A spec that writes no binding is read as one binding of its one profile, as the validator reads it.
 
-- The two specs state every other block alike: `view`, `index`, `signals`, `admissions`, `plans`, `explain`, and each `plugins` entry both name.
+- The two specs state every other block alike: `view`, `index`, `signals`, `sessions`, `admissions`, `plans`, `explain`, and each `plugins` entry both name.
   A `plugins` entry is added where a copied profile names it.
 
 - A binding takes a shadow where its audited profile states something else than its standing one.

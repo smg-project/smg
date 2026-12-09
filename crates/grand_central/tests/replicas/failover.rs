@@ -1514,7 +1514,7 @@ async fn a_pair_in_flight_keeps_both_sides_at_the_standby_that_takes_the_lead() 
 
 /// A document whose one binding keeps a session's requests on the worker
 /// its first one took, drawn at random: the `manual` preset's rule.
-const KEYED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-smg-routing-key]\nprofiles:\n  manual:\n    filter: [healthy, not-overloaded, not-tried]\n    pick: manual\nbindings:\n  - match: { model: \"*\" }\n    profile: manual\n    sessions:\n      sticky_header: x-smg-routing-key\n      assignment: random\n      ttl_s: 14400\n      sweep_s: 60\n      inflight_cap: 65535\n";
+const KEYED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-smg-routing-key]\nprofiles:\n  manual:\n    filter: [healthy, not-overloaded, not-tried]\n    pick: manual\nsessions:\n  sticky:\n    sticky_header: x-smg-routing-key\n    assignment: random\n    ttl_s: 14400\n    sweep_s: 60\n    inflight_cap: 65535\nbindings:\n  - match: { model: \"*\" }\n    profile: manual\n    sessions: sticky\n";
 
 /// The sessions of the pins' case.
 const SESSIONS: u64 = 8;

@@ -747,9 +747,8 @@ fn a_sessions_rule_pins_the_value_the_requests_own_id_handed() {
         recovery: Recovery::Latest,
         ..PolicySpec::preset("manual")
             .expect("a built-in preset")
-            .bindings
-            .remove(0)
-            .sessions
+            .rule(0)
+            .cloned()
             .expect("the manual preset's rule")
     };
     let engine = hosted(prefixed_by_id(&[], Some(rule)));

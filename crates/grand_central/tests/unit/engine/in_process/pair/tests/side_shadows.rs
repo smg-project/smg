@@ -807,9 +807,9 @@ fn a_sides_shadow_beside_the_pairs_default_is_compared() {
 pub(super) fn sticky(document: &mut PolicySpec) {
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
+    let mut rule = manual.rule(0).cloned().expect("its rule");
     (rule.assignment, rule.inflight_cap) = (Assignment::Delegate, u16::MAX);
-    document.bindings[0].sessions = Some(rule);
+    document.set_rule(0, Some(rule));
 }
 
 /// Beside a side its binding's sessions rule placed, the side's shadow is

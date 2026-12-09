@@ -849,8 +849,8 @@ impl PoolMembers {
     /// The profile one pick decides a single request of `model` by over
     /// this list, and what the short path asks the request's maker ahead
     /// of that pick ([`Engine::alone_for`]). The pick is every such
-    /// request's under a binding that states no sessions rule and names no
-    /// shadow and no canary ([`Place::Alone`]). It is a request's with no key under a
+    /// request's under a binding that names no sessions rule, no shadow and
+    /// no canary ([`Place::Alone`]). It is a request's with no key under a
     /// sessions rule whose assignment makes that pick or that places no
     /// request without a key, and under a hash
     /// ring keyed by a key's own text, which ranks no row for it. `None`
@@ -3755,7 +3755,7 @@ impl Loaded<'_, '_> {
                 return Ok(Some(pick));
             }
             // The session table alone takes a word, and it has none for the
-            // pick, made under a binding that states no rule or for a
+            // pick, made under a binding that names no rule or for a
             // request that states no key of its rule: the place is the
             // whole answer with no second read of its worker, as under a
             // document that takes no word. A held request's pick over a

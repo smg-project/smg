@@ -33,7 +33,7 @@
 //!
 //! A pair with one side under `consistent_hashing` replays too. That policy
 //! keeps the key's handling to itself, and the settings' rule names the
-//! other side (`sessions.sides`). So the engine pins that side alone and
+//! other side (the rule's `sides`). So the engine pins that side alone and
 //! the hash side stays its own policy's.
 //! A gateway lends the engine its own ring, which no sheet records: such a
 //! row is lent one built from its recorded answers ([`ByAnswers`]).

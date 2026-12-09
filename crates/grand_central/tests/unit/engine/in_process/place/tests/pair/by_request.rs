@@ -246,7 +246,7 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
     document.view.headers = vec!["x-talk".to_owned()];
     // The rule states no cap: the session's first request is not ended.
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","inflight_cap":65535}"#);
-    document.bindings[1].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(1, Some(rule.expect("a sessions rule")));
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = hosted(InProcess::new(spec.expect("the document validates")));
@@ -557,7 +557,7 @@ const KEY: &str = "s-1";
 
 /// [`sized_pairs`] under `generation`, read by the header `x-talk`, in a
 /// host that keys a request by its own binding. With a `cap`, the short
-/// prompts' binding states a sessions rule by that header, which lets a
+/// prompts' binding names a sessions rule by that header, which lets a
 /// worker hold `cap` requests of a key. The long prompts' binding states no
 /// rule under either.
 fn talks(cap: Option<u16>, generation: u64) -> AppliedSpec {
@@ -567,7 +567,7 @@ fn talks(cap: Option<u16>, generation: u64) -> AppliedSpec {
     if let Some(cap) = cap {
         let rule = format!(r#"{{"sticky_header":"x-talk","inflight_cap":{cap}}}"#);
         let rule = serde_json::from_str(&rule).expect("a sessions rule");
-        document.bindings[1].sessions = Some(rule);
+        document.set_rule(1, Some(rule));
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates")
@@ -646,7 +646,7 @@ fn counts(decode: &Arc<dyn Worker>) -> (usize, usize) {
 /// the request under that key from the call on. Here the session's first
 /// request runs on the first decode, counted under the key, and a long
 /// request of the same header is counted there under no key: the long
-/// prompts' binding states no rule. Its decode call states a short prompt,
+/// prompts' binding names no rule. Its decode call states a short prompt,
 /// so the short prompts' rule answers under the header's key.
 ///
 /// Under a cap of one the key's pin stands at its cap, by the session's
@@ -839,7 +839,7 @@ fn keyed_pairs(rule: Option<&str>) -> &'static InProcess {
     }
     if let Some(rule) = rule {
         let rule = serde_json::from_str(rule).expect("a sessions rule");
-        document.bindings[1].sessions = Some(rule);
+        document.set_rule(1, Some(rule));
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);

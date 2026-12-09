@@ -35,8 +35,9 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         assert!(spec_with_binding(block).validate().is_ok(), "{block}");
     }
 
-    let sessions = spec_with_binding(
-        r#"{"profile":"p","sessions":{"sticky_header":"x-session-id","ttl_s":600,"assignment":"min_load"}}"#,
+    let sessions = spec_with_rule(
+        r#""profile":"p""#,
+        r#"{"sticky_header":"x-session-id","ttl_s":600,"assignment":"min_load"}"#,
     );
     let built = sessions
         .validate()
@@ -49,51 +50,56 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         "the rule's needs are the binding's phase needs"
     );
     assert_eq!(
-        spec_with_binding(r#"{"profile":"p","sessions":{"sticky_header":"x-other"}}"#)
+        spec_with_rule(r#""profile":"p""#, r#"{"sticky_header":"x-other"}"#)
             .validate()
             .err(),
         Some(SpecError::HeaderNotAllowed {
-            path: "bindings[0].sessions.sticky_header".into(),
+            path: "sessions.sticky.sticky_header".into(),
             name: "x-other".into()
         })
     );
     assert_eq!(
-        bad_field(&spec_with_binding(
-            r#"{"profile":"p","sessions":{"sticky_header":"x-session-id","headers":["x-session-id"],"ttl_s":0}}"#
+        bad_field(&spec_with_rule(
+            r#""profile":"p""#,
+            r#"{"sticky_header":"x-session-id","headers":["x-session-id"],"ttl_s":0}"#
         )),
-        "bindings[0].sessions.ttl_s"
+        "sessions.sticky.ttl_s"
     );
     assert_eq!(
-        bad_field(&spec_with_binding(
-            r#"{"profile":"p","sessions":{"sticky_header":"x-session-id","headers":["x-request-id"]}}"#
+        bad_field(&spec_with_rule(
+            r#""profile":"p""#,
+            r#"{"sticky_header":"x-session-id","headers":["x-request-id"]}"#
         )),
-        "bindings[0].sessions.sticky_header"
+        "sessions.sticky.sticky_header"
     );
     assert_eq!(
-        bad_field(&spec_with_binding(
-            r#"{"profile":"p","sessions":{"sticky_header":"x-session-id","inflight_cap":0}}"#
+        bad_field(&spec_with_rule(
+            r#""profile":"p""#,
+            r#"{"sticky_header":"x-session-id","inflight_cap":0}"#
         )),
-        "bindings[0].sessions.inflight_cap"
+        "sessions.sticky.inflight_cap"
     );
     // A sweep for ever under a finite idle time would never forget a key.
     assert_eq!(
-        spec_with_binding(
-            r#"{"profile":"p","sessions":{"sticky_header":"x-session-id","ttl_s":600,"sweep_s":4294967295}}"#
+        spec_with_rule(
+            r#""profile":"p""#,
+            r#"{"sticky_header":"x-session-id","ttl_s":600,"sweep_s":4294967295}"#
         )
         .validate()
         .err(),
-        Some(SpecError::BadSessions {
-            index: 0,
-            name: "sweep_s",
+        Some(SpecError::BadField {
+            path: "sessions.sticky.sweep_s".into(),
+            value: "4294967295".into(),
             reason: "finite while ttl_s is",
         })
     );
     // An idle time for ever keeps every key and sweeps nothing, whatever
     // the sweep says; a finite pair maps to the rule in microseconds.
     let rule = |sessions: &str| {
-        spec_with_binding(&format!(
-            r#"{{"profile":"p","sessions":{{"sticky_header":"x-session-id",{sessions}}}}}"#
-        ))
+        spec_with_rule(
+            r#""profile":"p""#,
+            &format!(r#"{{"sticky_header":"x-session-id",{sessions}}}"#),
+        )
         .validate()
         .expect("a sessions rule")
         .binding("m", Phase::Single)
@@ -110,21 +116,23 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         Some((Some(600_000_000), 60_000_000))
     );
     assert_eq!(
-        not_in_build(&spec_with_binding(
-            r#"{"profile":"p","sessions":{"sticky_header":"x-session-id","issue_session_id":true}}"#
+        not_in_build(&spec_with_rule(
+            r#""profile":"p""#,
+            r#"{"sticky_header":"x-session-id","issue_session_id":true}"#
         )),
         (
-            "bindings[0].sessions.issue_session_id".to_string(),
+            "sessions.sticky.issue_session_id".to_string(),
             "issuing a session id"
         )
     );
     // A rule names its key's header, or the binding names `routing_key`.
     assert_eq!(
-        spec_with_binding(r#"{"profile":"p","sessions":{"ttl_s":1}}"#)
+        spec_with_rule(r#""profile":"p""#, r#"{"ttl_s":1}"#)
             .validate()
             .err(),
         Some(SpecError::BadSessions {
             index: 0,
+            rule: "sticky".into(),
             name: "sticky_header",
             reason: "named while the binding names no routing_key",
         })
@@ -594,26 +602,33 @@ fn a_routing_key_block_is_checked_in_shape() {
     }
     // One spelling or the other beside a sessions rule.
     let beside = |sessions: &str| {
-        spec_with_binding(&format!(
-            r#"{{"profile":"p","routing_key":{{"sources":[{{"rid":true}}]}},"sessions":{sessions}}}"#
-        ))
+        spec_with_rule(
+            r#""profile":"p","routing_key":{"sources":[{"rid":true}]}"#,
+            sessions,
+        )
         .validate()
         .err()
     };
     assert_eq!(beside(r#"{"ttl_s":600}"#), None);
-    for (sessions, name) in [
-        (r#"{"sticky_header":"x-session-id"}"#, "sticky_header"),
-        (r#"{"headers":["x-session-id"]}"#, "headers"),
-    ] {
-        assert_eq!(
-            beside(sessions),
-            Some(SpecError::BadSessions {
-                index: 0,
-                name,
-                reason: "left out while the binding names routing_key",
-            })
-        );
-    }
+    assert_eq!(
+        beside(r#"{"sticky_header":"x-session-id"}"#),
+        Some(SpecError::BadSessions {
+            index: 0,
+            rule: "sticky".into(),
+            name: "sticky_header",
+            reason: "left out while the binding names routing_key",
+        })
+    );
+    // A rule that lists `headers` alone is refused at the rule, whatever
+    // the binding names: no binding can follow it.
+    assert_eq!(
+        beside(r#"{"headers":["x-session-id"]}"#),
+        Some(SpecError::BadField {
+            path: "sessions.sticky.headers".into(),
+            value: r#"["x-session-id"]"#.into(),
+            reason: "left out while the rule names no sticky_header",
+        })
+    );
 }
 
 #[test]

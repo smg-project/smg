@@ -600,7 +600,7 @@ fn a_request_held_to_its_rules_workers_is_noted_as_the_pick_it_was() {
 /// Under a document that keeps a sample and whose session table alone takes
 /// a word on a lease, a plain request of a place one pick decides is
 /// answered the place and counted toward the sample, as under a document
-/// that takes no word: its binding states no rule, so the table has no
+/// that takes no word: its binding names no rule, so the table has no
 /// word for its pick. The pick is kept, and no lease takes an id.
 #[test]
 fn a_place_is_kept_under_a_table_that_alone_takes_a_word() {

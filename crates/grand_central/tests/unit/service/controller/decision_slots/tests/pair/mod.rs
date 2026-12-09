@@ -516,17 +516,18 @@ fn ruled_pair_plan_under(
               "generation": 1,
               "view": {{ "headers": ["x-session-id"] }},
               "profiles": {{ "p": {{ "pick": "{pick}" }} }},
+              "sessions": {{ "sticky": {{ "sticky_header": "x-session-id", "inflight_cap": 65535 }} }},
               "bindings": [
                 {{ "plan": "pd-pair",
                   "profile": {{ "prefill": "p", "decode": "p" }},
-                  "sessions": {{ "sticky_header": "x-session-id", "inflight_cap": 65535 }} }},
+                  "sessions": "sticky" }},
                 {{ "profile": "p" }}
               ]
             }}"#
     );
     let mut document: PolicySpec =
         serde_json::from_str(&document).expect("a document of this build");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the pair's rule");
     rule.assignment = crate::document::Assignment::Delegate;
     turned(rule);

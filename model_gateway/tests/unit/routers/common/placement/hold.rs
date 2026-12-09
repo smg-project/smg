@@ -1229,13 +1229,14 @@ fn keeping_spec() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-talk"]},
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+        "sessions":{"sticky":{"sticky_header":"x-talk","inflight_cap":65535,
+                              "rule_placed":"untold"}},
         "admissions":{"batch":{
             "load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":1}],
             "scheduler":{"mode":"enforce","retry_after_s":{"min":3,"max":3},
                 "queues":[{"priority":{"max":0},"size":1,"timeout_ms":60000}]}}},
         "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch",
-            "sessions":{"sticky_header":"x-talk","inflight_cap":65535,
-                        "rule_placed":"untold"}}]}"#;
+            "sessions":"sticky"}]}"#;
     serde_json::from_str(text).expect("a policy spec")
 }
 

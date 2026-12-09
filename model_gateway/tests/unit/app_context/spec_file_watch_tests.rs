@@ -60,8 +60,8 @@ const READS_THE_TENANT_HEADER: &str = "apiVersion: smg.policy/v1\nview:\n  heade
 /// A spec that keeps a sample of its decisions.
 const KEEPS_A_SAMPLE: &str = "apiVersion: smg.policy/v1\nexplain:\n  sample: 1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\n";
 
-/// A spec whose one binding issues a session id.
-const ISSUES_A_SESSION_ID: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: {sticky_header: x-talk, issue_session_id: true}\n";
+/// A spec whose one binding names a rule that issues a session id.
+const ISSUES_A_SESSION_ID: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nsessions:\n  sticky: {sticky_header: x-talk, issue_session_id: true}\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: sticky\n";
 
 /// A spec file of a case, in a directory of its own.
 struct SpecFile {

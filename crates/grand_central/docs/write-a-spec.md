@@ -57,6 +57,7 @@ These are its fields:
 | `apiVersion` | Always `smg.policy/v1`. | Required |
 | `generation` | The spec's number; 0 asks the controller, the standalone Grand Central service, to number it. | `0` |
 | `profiles` | The profiles, by name; at least one. | Required |
+| `sessions` | Sticky rules by name. A binding can name one to keep requests of a key on one worker. | Empty |
 | `bindings` | The bindings, in order. | Empty |
 | `view` | What a decision may read, such as request headers and worker labels. | Each field's own default |
 | `explain` | `sample: N` keeps every Nth decision for `/policy/explain`. | `0`: none |

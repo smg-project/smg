@@ -3,7 +3,7 @@
 //! configuration's settings written over them ([`written`]), a side at a
 //! time, with what the sides of a document and of a binding share.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::BTreeMap};
 
 use serde::Serialize;
 
@@ -26,6 +26,7 @@ use crate::{
             DEFAULT_WARMUP_SECS, DEFAULT_WARMUP_SHARE, DEFAULT_WARMUP_THIN_RATIO,
         },
         consistent_hashing::target_source,
+        manual,
         power_of_two::PowerOfTwoMetric,
     },
     stages::scorers::{
@@ -242,6 +243,7 @@ fn families<'a>(
     };
     let single = PolicySpec::preset(main.name())?;
     document.profiles.extend(single.profiles);
+    document.sessions.extend(single.sessions);
     document.bindings.extend(single.bindings);
     Ok((document, vec![sides, vec![(main.name(), main)]]))
 }
@@ -363,12 +365,16 @@ fn label_side<'a>(
 /// The list holds a bounded count, which the document's own check holds
 /// for every model at once. A label whose headers would pass it is refused
 /// here, in that check's words, so it costs no other model its document.
+///
+/// Its sticky rule, where its side writes one, stands among `rules`, the
+/// document's own, under the name its binding says ([`named_rule`]).
 fn label_binding(
     model: &str,
     policy: &PolicySettings,
     side: Bound,
     config: &RoutingSettings,
     view_headers: &mut Vec<String>,
+    rules: &mut BTreeMap<String, SessionsSpec>,
 ) -> Result<BindingSpec, RoutingSettingsError> {
     let name = policy.name();
     let mut binding =
@@ -382,11 +388,14 @@ fn label_binding(
     model.clone_into(&mut binding.matcher.model);
     let named = RoutingSettings::label_profile(name, model);
     binding.profile = Some(ProfileNames::One(named));
+    // The preset's own rule stayed with the preset's document: the side
+    // writes this binding's below.
+    binding.sessions = None;
     // A side lists each of its headers once. The ones the view holds stay
     // where they stand, and a list the settings' own sides took past the
     // bound is theirs: a label that adds no header is not refused for it.
     let mut headers = Vec::new();
-    side.write(config, 1, &mut binding, &mut headers)?;
+    side.write(config, 1, &mut binding, &mut headers, rules)?;
     headers.retain(|header| !view_headers.contains(header));
     let count = view_headers.len() + headers.len();
     if !headers.is_empty() && count > MAX_HEADERS {
@@ -543,12 +552,20 @@ pub(super) fn written_with<'a>(
             part: "binding",
         });
     }
+    // Each binding's sticky rule is written from the settings below, under
+    // a name of this document's own: the presets' own rules leave first.
+    document.sessions.clear();
+    for binding in &mut document.bindings {
+        binding.sessions = None;
+    }
     for (binding, (sides, bound)) in document.bindings.iter_mut().zip(bound) {
-        bound.write(config, sides, binding, &mut document.view.headers)?;
+        let (headers, rules) = (&mut document.view.headers, &mut document.sessions);
+        bound.write(config, sides, binding, headers, rules)?;
     }
     if let Some(single) = single {
         for (at, ((model, policy), (_, side))) in labels.iter().zip(sides_of_labels).enumerate() {
-            let binding = label_binding(model, policy, side, config, &mut document.view.headers)
+            let (headers, rules) = (&mut document.view.headers, &mut document.sessions);
+            let binding = label_binding(model, policy, side, config, headers, rules)
                 .map_err(|refusal| label_refused(model, policy, refusal))?;
             document.bindings.insert(single + at, binding);
         }
@@ -1137,17 +1154,21 @@ impl Bound {
     /// rule names that side and covers it alone. The other side is placed
     /// by its own profile, as the gateway's own routing places each side
     /// by its own policy. Beside a side the sticky override places, one
-    /// manual side is refused: a binding holds one rule.
+    /// manual side is refused: a binding names one rule.
     ///
     /// The sticky override's rule places the sides the override places,
     /// and never an encode side either: a single request's side, or a
     /// pair's, with an encode side ahead of them or with none.
+    ///
+    /// Either rule is written among `rules`, the document's own, and the
+    /// binding names it ([`named_rule`]).
     fn write(
         self,
         config: &RoutingSettings,
         sides: usize,
         binding: &mut BindingSpec,
         view_headers: &mut Vec<String>,
+        rules: &mut BTreeMap<String, SessionsSpec>,
     ) -> Result<(), RoutingSettingsError> {
         let Some((eviction_interval_secs, max_idle_secs, assignment_mode)) = self.manual else {
             // A binding names its key's sources once: what its keyed sides
@@ -1177,10 +1198,11 @@ impl Bound {
                         .map(|&side| side.to_owned())
                         .collect()
                 });
-                binding.sessions = Some(SessionsSpec {
+                let rule = SessionsSpec {
                     sides: named,
                     ..override_rule(config)?
-                });
+                };
+                binding.sessions = Some(named_rule(rules, "sticky", rule));
                 // The rule's cap counts a key's requests on a worker by
                 // the key's text, which a header hands where the view
                 // lists it. The view lists the session's sources alone.
@@ -1250,21 +1272,14 @@ impl Bound {
             ("eviction_interval_secs", eviction_interval_secs),
         )?;
         view_headers.clone_from(&headers);
-        // A pair of presets names no rule: the manual preset's own is the
-        // one the settings are written into. It keeps the preset's word of
-        // a request the rule places, the profile's own: the gateway's
+        binding.routing_key = (!by_rule).then_some(key);
+        // The manual preset's own rule is the one the settings are written
+        // into, for a pair of presets too. It keeps the preset's word of a
+        // request the rule places, the profile's own: the gateway's
         // `manual` policy places a keyed request itself
         // (`model_gateway/src/policies/registry.rs`, `sticky_for`), and
         // no stage counts under its picker.
-        let preset = match binding.sessions.take() {
-            Some(rule) => Some(rule),
-            None => PolicySpec::preset("manual")?
-                .bindings
-                .pop()
-                .and_then(|binding| binding.sessions),
-        };
-        binding.routing_key = (!by_rule).then_some(key);
-        binding.sessions = Some(SessionsSpec {
+        let rule = SessionsSpec {
             sticky_header,
             // One header is the sticky header alone, and the rule lists none.
             headers: if by_rule && headers.len() > 1 {
@@ -1276,13 +1291,35 @@ impl Bound {
             sweep_s,
             assignment: assignment_mode,
             sides: named,
-            ..preset.ok_or(RoutingSettingsError::NoPart {
-                policy: "manual",
-                part: "session rule",
-            })?
-        });
+            ..manual::sessions()
+        };
+        binding.sessions = Some(named_rule(rules, "manual", rule));
         Ok(())
     }
+}
+
+/// The name `rule` stands under among `rules`, a document's sticky rules.
+/// It is written there under `base` where no rule like it stands yet, and
+/// under `base` with a number behind it where another rule holds that name.
+/// So a document writes a rule once, and each binding that follows the
+/// rule names it.
+fn named_rule(
+    rules: &mut BTreeMap<String, SessionsSpec>,
+    base: &str,
+    rule: SessionsSpec,
+) -> String {
+    let mut name = base.to_owned();
+    // Each name that is passed holds another rule, so the walk ends within
+    // the count of the document's rules.
+    for next in 2_usize.. {
+        match rules.get(&name) {
+            Some(held) if *held == rule => return name,
+            Some(_) => name = format!("{base}_{next}"),
+            None => break,
+        }
+    }
+    rules.insert(name.clone(), rule);
+    name
 }
 
 /// The one list of sources the keyed sides read, or the two policies whose
@@ -1586,10 +1623,10 @@ const OVERRIDE_INFLIGHT_CAP: u16 = 2;
 /// binding, on a pair's, and on a binding of three sides, where it places
 /// the pair's two sides and no item. A pair may hold one side under
 /// `consistent_hashing`, which keeps the key's handling to itself. The
-/// binding's rule then names the other side and covers it alone
-/// (`sessions.sides`, written where the binding is), under either plan. A
-/// pair with that policy on both sides gets no rule, and one with a
-/// `manual` side beside a side the override places is refused.
+/// binding's rule then names the other side and covers it alone (the
+/// rule's `sides`), under either plan. A pair with that policy on both
+/// sides gets no rule, and one with a `manual` side beside a side the
+/// override places is refused.
 fn override_rule(config: &RoutingSettings) -> Result<SessionsSpec, RoutingSettingsError> {
     let sticky = &config.routing_key_override;
     let (ttl_s, sweep_s) = pin_times(

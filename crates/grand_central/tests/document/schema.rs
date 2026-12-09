@@ -270,6 +270,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "signals",
         "plugins",
         "profiles",
+        "sessions",
         "admissions",
         "tenants",
         "plans",

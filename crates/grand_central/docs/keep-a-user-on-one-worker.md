@@ -81,6 +81,7 @@ A list of sources can have one target entry at most, and needs one plain entry w
 ## A sessions rule
 
 A sessions rule pins a key to a worker.
+The spec lists its rules by name under `sessions`, and a binding names the rule it follows.
 This spec pins each `x-session-id` to the worker that first took it:
 
 ```yaml
@@ -92,19 +93,21 @@ profiles:
     filter: [healthy, not-overloaded, not-tried]
     score: [least-load]
     pick: best
+sessions:
+  sticky:
+    sticky_header: x-session-id
 bindings:
   - match: { model: "*" }
     profile: chat
-    sessions:
-      sticky_header: x-session-id
+    sessions: sticky
 ```
 
 A pinned request still meets the profile's filters.
 A request goes elsewhere when its worker is at the rule's cap, when a filter refuses that worker, or when a target entry names another worker.
 
-| `sessions` field | Default | What it does |
+| `sessions.<name>` field | Default | What it does |
 |---|---|---|
-| `sticky_header` | Required without `routing_key` | The header that has the key; list it in `view.headers`. |
+| `sticky_header` | Required if a binding uses the rule without `routing_key` | The header that has the key; list it in `view.headers`. |
 | `headers` | The sticky header alone | The headers the key is read from, in order. The list must include the sticky header, and each name must appear once and be listed in `view.headers`. |
 | `assignment` | `delegate` | How a key seen for the first time finds its worker. |
 | `ttl_s` | 14400 | How many seconds an idle key stays pinned; 4294967295 means never expire. |
@@ -115,7 +118,7 @@ A request goes elsewhere when its worker is at the rule's cap, when a filter ref
 | `sides` | Both sides | On a [prefill-decode pair](policy-spec.md#prefill-and-decode), the side or sides the rule covers. |
 | `issue_session_id` | `false` | Whether a request with no key is given one; see below. |
 
-A binding says where its key comes from once: under `routing_key`, or in its sessions rule.
+A binding gives its key's sources once, under `routing_key` or through the sessions rule it names.
 With a `routing_key`, the rule sets neither `sticky_header` nor `headers`, and the rule pins that key.
 
 ### The first request of a key
@@ -144,7 +147,7 @@ A pin moved at the cap goes ahead under either value.
 
 These rules apply under the standalone controller, which knows when a worker leaves and when it comes back.
 
-- A worker that leaves is remembered for the longest `ttl_s` among the spec's rules.
+- A worker that leaves is remembered for the longest `ttl_s` among the rules the bindings name.
   A rule that never expires counts as four hours there.
 - Meanwhile its pins are not used, and the key's other pin serves where it can.
 - A worker that registers again in that time as the worker it was gets back its pins.
@@ -169,15 +172,17 @@ profiles:
   manual:
     filter: [healthy, not-overloaded, not-tried]
     pick: manual
+sessions:
+  manual:
+    sticky_header: x-smg-routing-key
+    assignment: random
+    ttl_s: 14400
+    sweep_s: 60
+    inflight_cap: 65535
 bindings:
   - match: { model: "*" }
     profile: manual
-    sessions:
-      sticky_header: x-smg-routing-key
-      assignment: random
-      ttl_s: 14400
-      sweep_s: 60
-      inflight_cap: 65535
+    sessions: manual
 ```
 
 A key seen for the first time gets a random worker, then keeps it.
@@ -200,7 +205,7 @@ With `issue_session_id: true`, a request that brings no key is given one.
 - A realtime session's set-up is given no id: the gateway sends no response that could carry one.
 
 The gateway refuses `issue_session_id` where the id would come back under `x-request-id`, because it writes its own request id there.
-A rule that never expires cannot issue ids: a spec that sets both is refused.
+A spec is refused if a binding names a rule with both `issue_session_id: true` and no expiry.
 A gateway with no controller issues ids under the spec it starts with.
 The id is a key, not a credential: a client that sends another session's id joins that session.
 

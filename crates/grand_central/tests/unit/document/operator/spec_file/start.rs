@@ -109,16 +109,15 @@ fn a_start_takes_a_sessions_rule_under_three_sides_as_a_controller_checks_it() {
     let manual = PolicySpec::preset("manual").expect("a preset of this build");
     let mut spec = PolicySpec::epd_presets("consistent_hashing", "manual", "manual")
         .expect("the mode's presets");
-    spec.bindings[0]
-        .sessions
-        .clone_from(&manual.bindings[0].sessions);
+    spec.sessions = manual.sessions;
+    spec.bindings[0].sessions = Some("manual".to_owned());
     let path = bed.dir.path().join("policy.json");
     let mut document = serde_json::to_value(&spec).expect("the spec serializes");
     fs::write(&path, document.to_string()).expect("the file");
     assert_eq!(bed.start_on(&path), Ok(1));
 
     document["generation"] = 2.into();
-    document["bindings"][0]["sessions"]["rule_placed"] = "untold".into();
+    document["sessions"]["manual"]["rule_placed"] = "untold".into();
     fs::write(&path, document.to_string()).expect("the file");
     assert_eq!(bed.start_on(&path), Ok(2));
     assert_eq!(bed.generation(), 2);

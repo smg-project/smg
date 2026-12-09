@@ -1,5 +1,6 @@
 //! Validation of a [`PolicySpec`]: the checks of the view, the index map,
-//! the signals, the plugins and each binding with its rules, and the document's four
+//! the signals, the plugins, the sessions rules and each binding with its
+//! rules, and the document's four
 //! functions that run them and build the engine: [`PolicySpec::validate`],
 //! [`PolicySpec::validate_with`], [`PolicySpec::validate_in`] and
 //! [`PolicySpec::built`]. The checks of one profile's stages are in
@@ -25,7 +26,7 @@ use super::{
     STOCK,
 };
 use crate::{
-    document::spec::routing_key::{KeySources, ISSUED_BYTES},
+    document::spec::routing_key::{BindingSources, KeySources, ISSUED_BYTES},
     engine::{
         decision::KEPT,
         framework::{
@@ -656,6 +657,8 @@ struct BindingContext<'a> {
     follows_first_decisions: bool,
     /// The admissions the document lists, by name.
     admissions: &'a BTreeMap<String, Admission>,
+    /// The sticky rules the document lists under `sessions`, by name.
+    sessions: &'a BTreeMap<String, SessionsSpec>,
 }
 
 fn check_bounds<T>(bounds: &Bounds<T>, at: &At) -> Result<(), SpecError>
@@ -1559,26 +1562,20 @@ fn canary_decode_profile(b: &BindingSpec) -> Option<&str> {
 /// A rule that issues an id names one source more, so two rules of one
 /// header where one alone issues an id name two keys.
 ///
-/// Two bindings are asked only where one of them states a rule. A binding
+/// Two bindings are asked only where one of them names a rule. A binding
 /// beside a match names no other source: its routing key is refused
 /// ([`note_beside_request_match`]). Two that differ are refused by the
 /// later binding's rule, with the place of the earlier one, as a pair's
 /// field that differs is ([`check_pairs_alike`]). The later binding may
-/// state no rule of its own: the path then names where one is owed.
-/// `specs` are the document's bindings, place for place with the built
-/// ones `beside` asks.
-fn check_keys_alike(
-    view: &ViewSpec,
-    specs: &[BindingSpec],
-    beside: &BesideAPair<'_>,
-) -> Result<(), SpecError> {
+/// name no rule of its own: the path then names where one is owed.
+/// The bindings of `document` stand place for place with the built ones
+/// `beside` asks.
+fn check_keys_alike(document: &PolicySpec, beside: &BesideAPair<'_>) -> Result<(), SpecError> {
+    let specs = document.bindings.as_slice();
     if specs.iter().all(|b| b.sessions.is_none()) {
         return Ok(());
     }
-    let sources: Vec<_> = specs
-        .iter()
-        .map(|b| KeySources::of_binding(b, view))
-        .collect();
+    let sources = KeySources::of_bindings(document);
     for (first, earlier) in specs.iter().enumerate() {
         if !beside.asks(first) {
             continue;
@@ -1667,6 +1664,9 @@ fn check_estimated_alike(
         let place = positions.get(name).copied();
         place.and_then(|place| rings.get(usize::from(place))?.as_ref())
     };
+    // A binding's sources are built where it is compared, a rule's own list
+    // once: a refusal keeps no name of a binding that it did not reach.
+    let mut sources = BindingSources::of(document);
     for (first, earlier) in specs.iter().enumerate() {
         let Some((_, most)) = asked.get(first).and_then(|asks| asks.uncached) else {
             continue;
@@ -1674,7 +1674,7 @@ fn check_estimated_alike(
         if let Some(refused) = named(first, earlier) {
             return Err(refused);
         }
-        let own = KeySources::of_binding(earlier, &document.view);
+        let own = sources.of_binding(earlier);
         // The end where no binding takes the request states no key and no
         // place on a ring.
         if most != u32::MAX && beside.leaves_to_none(first) {
@@ -1696,7 +1696,7 @@ fn check_estimated_alike(
                 let other = first;
                 Err(SpecError::NotAlikeInBuild { path, what, other })
             };
-            if own != KeySources::of_binding(later, &document.view) {
+            if own != sources.of_binding(later) {
                 let keyed = earlier.routing_key.is_some() || later.routing_key.is_some();
                 let field = if keyed { "routing_key" } else { "sessions" };
                 return differs(at.field(field), KEY_BY_ESTIMATE);
@@ -1865,72 +1865,107 @@ fn check_overload(overload: &OverloadSpec, at: &At) -> Result<(), SpecError> {
     }
 }
 
+/// Checks the sticky rules `spec` lists under `sessions`: each name, which
+/// is written as a signal's, and each rule's own shape by its path. A rule
+/// that no binding names is checked for that shape too, and pins nothing.
+/// What a rule owes the binding that names it is checked at that binding
+/// ([`check_sessions`]).
+fn check_session_rules(spec: &PolicySpec, denied: &[&str]) -> Result<(), SpecError> {
+    for (name, rule) in &spec.sessions {
+        if !named_as_a_signal(name) {
+            return Err(SpecError::BadField {
+                path: "sessions".to_owned(),
+                value: name.clone(),
+                reason: SIGNAL_NAME_FORM,
+            });
+        }
+        let at = At::new(format!("sessions.{name}"));
+        check_session_headers(rule, &spec.view, denied, &at)?;
+        at.nonzero("ttl_s", Some(rule.ttl_s))?;
+        at.nonzero("sweep_s", Some(rule.sweep_s))?;
+        at.nonzero("inflight_cap", Some(rule.inflight_cap))?;
+        // A sweep for ever under a finite idle time would forget no key.
+        if rule.sweep_s == u32::MAX && rule.ttl_s != u32::MAX {
+            return Err(at.bad("sweep_s", rule.sweep_s, "finite while ttl_s is"));
+        }
+        if let Err(reason) = sides_named(rule) {
+            let named = rule.sides.as_deref().unwrap_or_default();
+            return Err(at.bad("sides", format!("{named:?}"), reason));
+        }
+    }
+    Ok(())
+}
+
+/// What the sticky rule `name` owes a binding that names it: the binding
+/// names its key's sources once, under `routing_key` or by the rule's own
+/// headers.
 fn check_sessions(
     sessions: &SessionsSpec,
+    name: &str,
     by_routing_key: bool,
     cx: &BindingContext<'_>,
-    at: &At,
 ) -> Result<(), SpecError> {
+    let refused = |field, reason| SpecError::BadSessions {
+        index: cx.index,
+        rule: name.to_owned(),
+        name: field,
+        reason,
+    };
     if by_routing_key {
-        // A binding names its key's sources once: under `routing_key` the
-        // rule's own spelling is refused by name.
-        for (name, written) in [
-            ("sticky_header", !sessions.sticky_header.is_empty()),
-            ("headers", !sessions.headers.is_empty()),
-        ] {
-            if written {
-                return Err(SpecError::BadSessions {
-                    index: cx.index,
-                    name,
-                    reason: "left out while the binding names routing_key",
-                });
-            }
+        // Under `routing_key` the rule's own spelling is refused by name: its
+        // sticky header, with which its `headers` stand or fall
+        // ([`check_session_headers`]).
+        if !sessions.sticky_header.is_empty() {
+            let reason = "left out while the binding names routing_key";
+            return Err(refused("sticky_header", reason));
         }
     } else if sessions.sticky_header.is_empty() {
-        return Err(SpecError::BadSessions {
-            index: cx.index,
-            name: "sticky_header",
-            reason: "named while the binding names no routing_key",
-        });
-    } else {
-        check_session_headers(sessions, cx, at)?;
+        let reason = "named while the binding names no routing_key";
+        return Err(refused("sticky_header", reason));
     }
-    at.nonzero("ttl_s", Some(sessions.ttl_s))?;
-    at.nonzero("sweep_s", Some(sessions.sweep_s))?;
-    at.nonzero("inflight_cap", Some(sessions.inflight_cap))
+    Ok(())
 }
 
 /// The headers a sessions rule names itself: each a header name on the
 /// view's allow-list, the sticky header among the listed ones.
 fn check_session_headers(
     sessions: &SessionsSpec,
-    cx: &BindingContext<'_>,
+    view: &ViewSpec,
+    denied: &[&str],
     at: &At,
 ) -> Result<(), SpecError> {
-    check_header_name(
-        &sessions.sticky_header,
-        at.field("sticky_header"),
-        cx.denied,
-    )?;
+    // A rule may write no sticky header: a binding that names its key's
+    // sources under `routing_key` owes the rule none.
+    let sticky = Some(&sessions.sticky_header).filter(|name| !name.is_empty());
+    if let Some(sticky) = sticky {
+        check_header_name(sticky, at.field("sticky_header"), denied)?;
+    }
     for (i, header) in sessions.headers.iter().enumerate() {
-        check_header_name(header, format!("{}.headers[{i}]", at.0), cx.denied)?;
+        check_header_name(header, format!("{}.headers[{i}]", at.0), denied)?;
     }
     check_unique(&sessions.headers, &at.field("headers"))?;
-    if !sessions.headers.is_empty() && !sessions.headers.contains(&sessions.sticky_header) {
-        return Err(at.bad(
-            "sticky_header",
-            &sessions.sticky_header,
-            "one of sessions.headers",
-        ));
+    let Some(sticky) = sticky else {
+        // No binding can follow a rule that lists `headers` and names no
+        // sticky header: one with `routing_key` owes the rule no header at
+        // all, and any other owes it a sticky header.
+        if !sessions.headers.is_empty() {
+            let listed = format!("{:?}", sessions.headers);
+            let reason = "left out while the rule names no sticky_header";
+            return Err(at.bad("headers", listed, reason));
+        }
+        return Ok(());
+    };
+    if !sessions.headers.is_empty() && !sessions.headers.contains(sticky) {
+        return Err(at.bad("sticky_header", sticky, "one of the rule's `headers`"));
     }
-    if !cx.view.headers.contains(&sessions.sticky_header) {
+    if !view.headers.contains(sticky) {
         return Err(SpecError::HeaderNotAllowed {
             path: at.field("sticky_header"),
-            name: sessions.sticky_header.clone(),
+            name: sticky.clone(),
         });
     }
     for header in &sessions.headers {
-        if !cx.view.headers.contains(header) {
+        if !view.headers.contains(header) {
             return Err(SpecError::HeaderNotAllowed {
                 path: at.field("headers"),
                 name: header.clone(),
@@ -2283,11 +2318,16 @@ fn check_binding_rules(
     if let Some(block) = &b.routing_key {
         check_routing_key(block, cx, &at.sub("routing_key"))?;
     }
-    if let Some(sessions) = &b.sessions {
-        let at = at.sub("sessions");
-        check_sessions(sessions, b.routing_key.is_some(), cx, &at)?;
+    if let Some(name) = &b.sessions {
+        // The rule's own shape was checked where the document lists it
+        // ([`check_session_rules`]).
+        let Some(sessions) = cx.sessions.get(name) else {
+            let reason = "a rule the document lists under `sessions`";
+            return Err(at.bad("sessions", format!("{name:?}"), reason));
+        };
+        check_sessions(sessions, name, b.routing_key.is_some(), cx)?;
         if sessions.issue_session_id {
-            check_issued_id(b, sessions, cx, &at, deferred)?;
+            check_issued_id(b, sessions, name, cx, deferred)?;
         }
     }
     let shadow = match &b.shadow {
@@ -2337,20 +2377,24 @@ fn check_binding_rules(
 fn check_issued_id(
     b: &BindingSpec,
     sessions: &SessionsSpec,
+    name: &str,
     cx: &BindingContext<'_>,
-    at: &At,
     deferred: &mut Deferred,
 ) -> Result<(), SpecError> {
     if !cx.issues_session_ids {
+        let at = At::new(format!("sessions.{name}"));
         deferred.note(at.field("issue_session_id"), "issuing a session id");
         return Ok(());
     }
+    let refused = |reason| SpecError::BadSessions {
+        index: cx.index,
+        rule: name.to_owned(),
+        name: "issue_session_id",
+        reason,
+    };
     if sessions.ttl_s == u32::MAX {
-        return Err(SpecError::BadSessions {
-            index: cx.index,
-            name: "issue_session_id",
-            reason: "left out while ttl_s is 4294967295: an issued id's pin would never leave",
-        });
+        let reason = "left out while ttl_s is 4294967295: an issued id's pin would never leave";
+        return Err(refused(reason));
     }
     let Some(block) = b.routing_key.as_ref() else {
         return Ok(());
@@ -2363,11 +2407,9 @@ fn check_issued_id(
         session && source.header.as_ref() != target && cap.is_ok_and(|cap| cap >= ISSUED_BYTES)
     };
     if !block.sources.iter().any(takes) {
-        return Err(SpecError::BadSessions {
-            index: cx.index,
-            name: "issue_session_id",
-            reason: "left out while no header of the key takes an id's 32 bytes",
-        });
+        return Err(refused(
+            "left out while no header of the key takes an id's 32 bytes",
+        ));
     }
     Ok(())
 }
@@ -2489,8 +2531,12 @@ fn check_binding(
             deferred.note(at.field("encode"), BY_RULE_ON_THE_ENCODE_SIDE);
         }
     }
-    if let (Some(binding), Some(sessions)) = (built.as_mut(), &b.sessions) {
-        let rule = session_rule(sessions, cx.index, binding.plan)?;
+    // The rule the binding names: the document lists it, or the binding
+    // was refused above ([`check_binding_rules`]).
+    let named = b.sessions.as_ref();
+    let named = named.and_then(|name| Some((name, cx.sessions.get(name)?)));
+    if let (Some(binding), Some((name, sessions))) = (built.as_mut(), named) {
+        let rule = session_rule(sessions, name, cx.index, binding.plan)?;
         // A picker that leaves the placement to the rule places nothing
         // itself: on a side the rule's `sides` leaves out no rule would
         // place its requests. The built picker answers, as under the plan
@@ -2522,10 +2568,10 @@ const BY_RULE_ON_THE_ENCODE_SIDE: &str =
     "a picker that places by the sessions rule on the encode side";
 
 /// What the build lacks where a rule's `sides` leaves out a side whose
-/// picker leaves the placement to the rule. The binding holds one rule, and
+/// picker leaves the placement to the rule. The binding names one rule, and
 /// no second one places that side.
 const BY_RULE_ON_A_SIDE_LEFT_OUT: &str =
-    "a picker that places by the sessions rule on a side the rule's `sessions.sides` leaves out";
+    "a picker that places by the sessions rule on a side the rule's `sides` leaves out";
 
 /// The sides of a pair a sessions rule covers (`sides`): both where the
 /// document names none. The field is a pair's: the `pd-pair` plan's, and
@@ -2534,44 +2580,48 @@ const BY_RULE_ON_A_SIDE_LEFT_OUT: &str =
 /// covers no encode side: a gateway's sticky map keeps no pin of one.
 fn session_sides(
     sessions: &SessionsSpec,
+    rule: &str,
     index: usize,
     plan: Plan,
 ) -> Result<SessionSides, SpecError> {
-    let Some(named) = &sessions.sides else {
-        return Ok(SessionSides::Any);
-    };
     let refused = |reason| SpecError::BadSessions {
         index,
+        rule: rule.to_owned(),
         name: "sides",
         reason,
     };
-    if matches!(plan, Plan::Single) {
+    if sessions.sides.is_some() && matches!(plan, Plan::Single) {
         return Err(refused(
             "left out under the single plan: a single request has one side",
         ));
     }
+    sides_named(sessions).map_err(refused)
+}
+
+/// The sides that a rule's `sides` names, or what the list is not: a list
+/// of the two words, each once and one at least. It is the rule's own
+/// shape, whatever the plan of a binding that names the rule
+/// ([`check_session_rules`]).
+fn sides_named(sessions: &SessionsSpec) -> Result<SessionSides, &'static str> {
+    let Some(named) = &sessions.sides else {
+        return Ok(SessionSides::Any);
+    };
     let mut covered = [false; 2];
     for side in named {
         let at = match side.as_str() {
             "prefill" => 0,
             "decode" => 1,
-            _ => {
-                return Err(refused(
-                    "`prefill`, `decode` or both: a rule covers no other side",
-                ))
-            }
+            _ => return Err("`prefill`, `decode` or both: a rule covers no other side"),
         };
         if std::mem::replace(&mut covered[at], true) {
-            return Err(refused("a list that names each side once"));
+            return Err("a list that names each side once");
         }
     }
     match covered {
         [true, true] => Ok(SessionSides::Any),
         [true, false] => Ok(SessionSides::Prefill),
         [false, true] => Ok(SessionSides::Decode),
-        [false, false] => Err(refused(
-            "a list of one side at least: leave it out for both",
-        )),
+        [false, false] => Err("a list of one side at least: leave it out for both"),
     }
 }
 
@@ -2597,17 +2647,11 @@ fn session_sides(
 /// side's records carry the count as a pair's do.
 fn session_rule(
     sessions: &SessionsSpec,
+    rule: &str,
     index: usize,
     plan: Plan,
 ) -> Result<SessionRule, SpecError> {
     let forever = |secs: u32| secs == u32::MAX;
-    if forever(sessions.sweep_s) && !forever(sessions.ttl_s) {
-        return Err(SpecError::BadSessions {
-            index,
-            name: "sweep_s",
-            reason: "finite while ttl_s is",
-        });
-    }
     Ok(SessionRule {
         assignment: sessions.assignment,
         inflight_cap: if sessions.inflight_cap == u16::MAX {
@@ -2623,7 +2667,7 @@ fn session_rule(
         },
         recovery: sessions.recovery,
         rule_placed: sessions.rule_placed,
-        sides: session_sides(sessions, index, plan)?,
+        sides: session_sides(sessions, rule, index, plan)?,
     })
 }
 
@@ -2830,6 +2874,9 @@ impl PolicySpec {
         // section's ids.
         check_tenants(self, stated.tenants && stated.priorities, &mut deferred)?;
         check_tenants_listed(self)?;
+        // The sticky rules, each by its own shape, ahead of the bindings
+        // that name them.
+        check_session_rules(self, denied_headers)?;
         // A binding addresses its profile by position in the built vector,
         // which holds every document profile once the deferred check below
         // has passed; the bound above keeps the position in a u16.
@@ -2893,6 +2940,7 @@ impl PolicySpec {
                 states_deciding_places: states_deciding_places(catalog),
                 follows_first_decisions: catalog.follows_first_decisions(),
                 admissions: &self.admissions,
+                sessions: &self.sessions,
             };
             let matched = (&mut asked, &mut held);
             let built = check_binding(binding, &cx, &mut needs, matched, &mut deferred)?;
@@ -2997,7 +3045,7 @@ impl PolicySpec {
             // A host that keys a request by the request's own binding reads
             // each binding's own sources, so its bindings may name two keys.
             if !catalog.keys_by_binding() {
-                check_keys_alike(&self.view, &self.bindings, &beside)?;
+                check_keys_alike(self, &beside)?;
             }
             // A host whose requests are made of frames takes the estimate
             // where it decides a frame, and the frame was made where none

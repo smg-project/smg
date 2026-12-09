@@ -17,11 +17,7 @@ fn the_manual_preset_is_one_profile_for_every_assignment() {
     let mut spec = PolicySpec::preset("manual").expect("the preset");
     let pick = spec.profiles.get("manual").map(|p| p.pick.name());
     assert_eq!(pick, Some("manual"));
-    let default = spec
-        .bindings
-        .first()
-        .and_then(|b| b.sessions.as_ref())
-        .map(|rule| rule.assignment);
+    let default = spec.rule(0).map(|rule| rule.assignment);
     assert_eq!(default, Some(Assignment::Random), "the classic default");
     for assignment in [
         Assignment::Random,
@@ -29,11 +25,7 @@ fn the_manual_preset_is_one_profile_for_every_assignment() {
         Assignment::MinGroup,
         Assignment::Delegate,
     ] {
-        let rule = spec
-            .bindings
-            .first_mut()
-            .and_then(|b| b.sessions.as_mut())
-            .expect("the preset's sessions rule");
+        let rule = spec.rule_mut(0).expect("the preset's sessions rule");
         rule.assignment = assignment;
         let engine = spec.validate().expect("every assignment validates");
         assert_eq!(
@@ -57,11 +49,7 @@ fn the_manual_preset_is_one_profile_for_every_assignment() {
 #[test]
 fn the_manual_preset_states_its_whole_rule() {
     let spec = PolicySpec::preset("manual").expect("the preset");
-    let rule = spec
-        .bindings
-        .first()
-        .and_then(|b| b.sessions.as_ref())
-        .expect("the preset's sessions rule");
+    let rule = spec.rule(0).expect("the preset's sessions rule");
     assert_eq!(
         *rule,
         SessionsSpec {
@@ -150,10 +138,15 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
 /// catalog is such a host's.
 #[test]
 fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
-    let ruled = |rules: &str| spec_with_binding(&format!(r#"{{"profile":"p",{rules}}}"#));
-    let own = r#""sessions":{"sticky_header":"x-session-id","issue_session_id":true}"#;
+    let own = spec_with_rule(
+        r#""profile":"p""#,
+        r#"{"sticky_header":"x-session-id","issue_session_id":true}"#,
+    );
     let block = |sources: &str| {
-        format!(r#""routing_key":{{"sources":[{sources}]}},"sessions":{{"issue_session_id":true}}"#)
+        spec_with_rule(
+            &format!(r#""profile":"p","routing_key":{{"sources":[{sources}]}}"#),
+            r#"{"issue_session_id":true}"#,
+        )
     };
     let behind = block(r#"{"header":"x-conversation"},{"rid":true}"#);
     let headless = [
@@ -163,45 +156,49 @@ fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
         r#"{"rid":true},{"header":"x-target","target":true}"#,
         r#"{"header":"x-target"},{"header":"x-target","target":true}"#,
     ];
-    let silent = r#""sessions":{"sticky_header":"x-session-id","issue_session_id":false}"#;
+    let silent = spec_with_rule(
+        r#""profile":"p""#,
+        r#"{"sticky_header":"x-session-id","issue_session_id":false}"#,
+    );
     #[cfg(feature = "in-process")]
     {
         let issuing = StageRegistry::builtin().issuing_session_ids();
-        assert!(ruled(own).validate_in(&issuing, &[]).is_ok());
-        assert!(ruled(&behind).validate_in(&issuing, &[]).is_ok());
+        assert!(own.validate_in(&issuing, &[]).is_ok());
+        assert!(behind.validate_in(&issuing, &[]).is_ok());
         let wide = block(
             r#"{"header":"x-short","max_bytes":16},{"header":"x-conversation","max_bytes":32}"#,
         );
-        assert!(ruled(&wide).validate_in(&issuing, &[]).is_ok());
+        assert!(wide.validate_in(&issuing, &[]).is_ok());
         let beside = block(
             r#"{"header":"x-target"},{"header":"x-target","target":true},{"header":"x-conversation"}"#,
         );
-        assert!(ruled(&beside).validate_in(&issuing, &[]).is_ok());
+        assert!(beside.validate_in(&issuing, &[]).is_ok());
         for sources in headless {
             assert_eq!(
-                ruled(&block(sources)).validate_in(&issuing, &[]).err(),
+                block(sources).validate_in(&issuing, &[]).err(),
                 Some(SpecError::BadSessions {
                     index: 0,
+                    rule: "sticky".into(),
                     name: "issue_session_id",
                     reason: "left out while no header of the key takes an id's 32 bytes",
                 }),
                 "{sources}"
             );
         }
-        assert!(ruled(silent).validate_in(&issuing, &[]).is_ok());
+        assert!(silent.validate_in(&issuing, &[]).is_ok());
     }
     // A host that issues none: the words of the build before.
     let stock = StageRegistry::builtin();
-    let rules = [own.to_owned(), behind, block(headless[0])];
+    let rules = [own, behind, block(headless[0])];
     for rules in &rules {
-        let refused = match ruled(rules).validate_in(&stock, &[]) {
+        let refused = match rules.validate_in(&stock, &[]) {
             Err(SpecError::NotInBuild { path, what }) => (path, what),
-            other => panic!("{rules}: validated as {other:?}"),
+            other => panic!("{rules:?}: validated as {other:?}"),
         };
-        let at = "bindings[0].sessions.issue_session_id".to_owned();
-        assert_eq!(refused, (at, "issuing a session id"), "{rules}");
+        let at = "sessions.sticky.issue_session_id".to_owned();
+        assert_eq!(refused, (at, "issuing a session id"), "{rules:?}");
     }
-    assert!(ruled(silent).validate_in(&stock, &[]).is_ok());
+    assert!(silent.validate_in(&stock, &[]).is_ok());
 }
 
 /// A sessions rule that never expires (`ttl_s: 4294967295`) takes no
@@ -216,50 +213,59 @@ fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
 /// before, whatever the rule's `ttl_s` says.
 #[test]
 fn issue_session_id_is_refused_beside_a_rule_that_never_expires() {
-    let ruled = |rules: &str| spec_with_binding(&format!(r#"{{"profile":"p",{rules}}}"#));
     let lasting = |ttl_s: u32, issue: bool| {
         let rule = r#""sticky_header":"x-session-id""#;
-        format!(r#""sessions":{{{rule},"ttl_s":{ttl_s},"issue_session_id":{issue}}}"#)
+        spec_with_rule(
+            r#""profile":"p""#,
+            &format!(r#"{{{rule},"ttl_s":{ttl_s},"issue_session_id":{issue}}}"#),
+        )
     };
     let for_ever = lasting(u32::MAX, true);
     let silent = lasting(u32::MAX, false);
-    let unswept = r#""sessions":{"sticky_header":"x-session-id","ttl_s":4294967295,"sweep_s":4294967295,"issue_session_id":true}"#;
+    let unswept = spec_with_rule(
+        r#""profile":"p""#,
+        r#"{"sticky_header":"x-session-id","ttl_s":4294967295,"sweep_s":4294967295,"issue_session_id":true}"#,
+    );
     // A key whose one header takes no id's 32 bytes: the word is refused
     // there for two reasons, and the rule's own is the one it is told.
-    let keyed = r#""routing_key":{"sources":[{"header":"x-conversation","max_bytes":31}]},"sessions":{"ttl_s":4294967295,"issue_session_id":true}"#;
-    let rules = [for_ever.as_str(), unswept, keyed];
+    let keyed = spec_with_rule(
+        r#""profile":"p","routing_key":{"sources":[{"header":"x-conversation","max_bytes":31}]}"#,
+        r#"{"ttl_s":4294967295,"issue_session_id":true}"#,
+    );
+    let rules = [for_ever, unswept, keyed];
     #[cfg(feature = "in-process")]
     {
         let issuing = StageRegistry::builtin().issuing_session_ids();
         let reason = "left out while ttl_s is 4294967295: an issued id's pin would never leave";
         let refused = SpecError::BadSessions {
             index: 0,
+            rule: "sticky".into(),
             name: "issue_session_id",
             reason,
         };
-        for rules in rules {
-            let said = ruled(rules).validate_in(&issuing, &[]).err();
-            assert_eq!(said.as_ref(), Some(&refused), "{rules}");
+        for rules in &rules {
+            let said = rules.validate_in(&issuing, &[]).err();
+            assert_eq!(said.as_ref(), Some(&refused), "{rules:?}");
         }
         let short = lasting(u32::MAX - 1, true);
-        assert!(ruled(&short).validate_in(&issuing, &[]).is_ok());
-        assert!(ruled(&silent).validate_in(&issuing, &[]).is_ok());
+        assert!(short.validate_in(&issuing, &[]).is_ok());
+        assert!(silent.validate_in(&issuing, &[]).is_ok());
     }
     // A host that issues none: the words of the build before.
     let stock = StageRegistry::builtin();
-    for rules in rules {
-        let refused = match ruled(rules).validate_in(&stock, &[]) {
+    for rules in &rules {
+        let refused = match rules.validate_in(&stock, &[]) {
             Err(SpecError::NotInBuild { path, what }) => (path, what),
-            other => panic!("{rules}: validated as {other:?}"),
+            other => panic!("{rules:?}: validated as {other:?}"),
         };
-        let at = "bindings[0].sessions.issue_session_id".to_owned();
-        assert_eq!(refused, (at, "issuing a session id"), "{rules}");
+        let at = "sessions.sticky.issue_session_id".to_owned();
+        assert_eq!(refused, (at, "issuing a session id"), "{rules:?}");
     }
-    assert!(ruled(&silent).validate_in(&stock, &[]).is_ok());
+    assert!(silent.validate_in(&stock, &[]).is_ok());
 }
 
 /// A document says each binding whose sessions rule issues a session id,
-/// by its place, with the header its id comes back under: the first of the
+/// by its rule's name, with the header its id comes back under: the first of the
 /// rule's headers that takes an id. A binding whose rule issues none is
 /// not said, and neither is one with no rule.
 ///
@@ -270,19 +276,19 @@ fn issue_session_id_is_refused_beside_a_rule_that_never_expires() {
 #[test]
 fn a_document_says_each_issuing_binding_and_its_ids_header() {
     let document = doc(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-talk"]},"profiles":{"p":{"pick":"best"}},"bindings":[
-            {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-session-id"}},
-            {"match":{"model":"chat/*"},"profile":"p","sessions":{"sticky_header":"x-talk","headers":["x-talk","x-session-id"],"issue_session_id":true}},
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-talk"]},"profiles":{"p":{"pick":"best"}},"sessions":{"silent":{"sticky_header":"x-session-id"},"issuing":{"sticky_header":"x-talk","headers":["x-talk","x-session-id"],"issue_session_id":true}},"bindings":[
+            {"match":{"model":"code/*"},"profile":"p","sessions":"silent"},
+            {"match":{"model":"chat/*"},"profile":"p","sessions":"issuing"},
             {"profile":"p"}]}"#,
     );
     let issued: Vec<_> = document.issued_session_headers().collect();
-    assert_eq!(issued, [(1, "x-talk".to_owned())]);
+    assert_eq!(issued, [("issuing", "x-talk".to_owned())]);
     let silent = spec_with_binding(r#"{"profile":"p"}"#);
     assert_eq!(silent.issued_session_headers().count(), 0);
 
     let faulty = doc(
-        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}},"bindings":[
-            {"profile":"nobody","sessions":{"sticky_header":"x-talk","issue_session_id":true}}]}"#,
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}},"sessions":{"sticky":{"sticky_header":"x-talk","issue_session_id":true}},"bindings":[
+            {"profile":"nobody","sessions":"sticky"}]}"#,
     );
     #[cfg(feature = "in-process")]
     {
@@ -291,7 +297,7 @@ fn a_document_says_each_issuing_binding_and_its_ids_header() {
         assert!(refused.is_err(), "refused, and not for the word");
     }
     let issued: Vec<_> = faulty.issued_session_headers().collect();
-    assert_eq!(issued, [(0, "x-talk".to_owned())]);
+    assert_eq!(issued, [("sticky", "x-talk".to_owned())]);
 }
 
 /// A binding that says `override: allowed` validates under every plan in
@@ -357,11 +363,12 @@ fn override_allowed_runs_under_every_plan_of_a_host_in_process() {
 /// `model_gateway/src/config/validation.rs`.
 #[test]
 fn the_manual_picker_runs_on_the_pairs_two_sides_of_epd() {
-    let rule = r#","sessions":{"sticky_header":"x-session-id","inflight_cap":65535}"#;
+    let rule = r#","sessions":"sticky""#;
     let epd = |prefill: &str, decode: &str, rule: &str| {
         doc(&format!(
             r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},
                 "profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},
+                "sessions":{{"sticky":{{"sticky_header":"x-session-id","inflight_cap":65535}}}},
                 "bindings":[{{"plan":"epd",
                   "profile":{{"encode":"q","prefill":"{prefill}","decode":"{decode}"}}{rule}}}]}}"#
         ))
@@ -381,10 +388,10 @@ fn the_manual_picker_runs_on_the_pairs_two_sides_of_epd() {
 #[test]
 fn a_pairs_sessions_rule_is_in_the_build_of_a_host_whose_leases_are_on_file() {
     let rule = r#"{"sticky_header":"x-session-id","inflight_cap":65535}"#;
-    let pair = format!(
-        r#"{{"plan":"pd-pair","profile":{{"prefill":"q","decode":"q"}},"sessions":{rule}}}"#
+    let pair = spec_with_rule(
+        r#""plan":"pd-pair","profile":{"prefill":"q","decode":"q"}"#,
+        rule,
     );
-    let pair = spec_with_binding(&pair);
     assert!(pair.validate_in(&StageRegistry::builtin(), &[]).is_ok());
 }
 

@@ -18,7 +18,7 @@ fn the_headers_of_a_routing_key_land_where_the_policy_reads_its_key() {
     // lowercase.
     let both = |document: &mut Value| {
         document["view"]["headers"] = json!(["x-session-id", "x-smg-routing-key"]);
-        let sessions = &mut document["bindings"][0]["sessions"];
+        let sessions = &mut document["sessions"]["manual"];
         sessions["sticky_header"] = json!("x-session-id");
         sessions["headers"] = json!(["x-session-id", "x-smg-routing-key"]);
     };
@@ -156,7 +156,7 @@ fn the_override_adds_the_requests_id_where_a_policy_keeps_its_own_key() {
                 "sources": [{ "header": "x-smg-routing-key" }, { "rid": true }],
                 "strip_lineage": true
             });
-            binding["sessions"]["sticky_header"] = json!("");
+            document["sessions"]["manual"]["sticky_header"] = json!("");
         }))
     );
 
@@ -209,7 +209,8 @@ fn the_override_lands_as_a_session_rule_beside_a_policy_that_reads_no_key() {
                 "sources": [{ "header": "x-smg-routing-key" }, { "rid": true }],
                 "strip_lineage": true
             });
-            binding["sessions"] = json!({
+            binding["sessions"] = json!("sticky");
+            document["sessions"]["sticky"] = json!({
                 "ttl_s": 14_400,
                 "sweep_s": 60,
                 "assignment": "delegate",
@@ -242,7 +243,8 @@ fn the_override_lands_as_a_session_rule_beside_the_prefix_ring() {
             "sources": [{ "header": "x-smg-routing-key" }, { "rid": true }],
             "strip_lineage": true
         });
-        binding["sessions"] = json!({
+        binding["sessions"] = json!("sticky");
+        document["sessions"]["sticky"] = json!({
             "ttl_s": 14_400,
             "sweep_s": 60,
             "assignment": "delegate",
@@ -298,9 +300,11 @@ fn taken_on_file_as_told(document: &PolicySpec, row: &str) -> bool {
     let served = StageRegistry::builtin();
     let on_file = |document: &PolicySpec| document.validate_in(&served, &[]).err();
     let told = edited(document.clone(), |document| {
-        let bindings = document["bindings"].as_array_mut();
-        for binding in bindings.expect("the document's bindings") {
-            let word = &mut binding["sessions"]["rule_placed"];
+        let rules = document["sessions"]
+            .as_object_mut()
+            .expect("the document's rules");
+        for rule in rules.values_mut() {
+            let word = &mut rule["rule_placed"];
             assert_eq!(*word, json!("untold"), "{row}");
             *word = json!("told");
         }
@@ -384,8 +388,8 @@ fn the_overrides_settings_land_in_its_session_rule() {
         set(&mut sticky.routing_key_override);
         let document = sticky.policy_document().expect("a document");
         assert!(validated(&document).is_ok(), "{document:?}");
+        let rule = document.rule(0).cloned().expect("the override's rule");
         let binding = document.bindings.into_iter().next().expect("the binding");
-        let rule = binding.sessions.expect("the override's rule");
         let key = binding.routing_key.expect("the key's sources");
         (rule, key, document.view.headers)
     };
@@ -402,7 +406,7 @@ fn the_overrides_settings_land_in_its_session_rule() {
         other.routing_key_override.assignment_mode = assignment;
         let document = other.policy_document().expect("a document");
         assert!(validated(&document).is_ok(), "{document:?}");
-        let beside = document.bindings[0].sessions.as_ref();
+        let beside = document.rule(0);
         assert_eq!(beside, Some(&rule), "{assignment:?} beside power_of_two");
     }
 
@@ -474,8 +478,8 @@ fn the_override_lands_on_the_pair_of_a_plan_with_an_encode_side() {
             ..sticky(name)
         };
         let pair = pair.policy_document().expect("the pair mode's document");
-        let (rule, key) = (&pair.bindings[0].sessions, &pair.bindings[0].routing_key);
-        assert!(rule.as_ref().is_some_and(|rule| rule.sides.is_none()));
+        let (rule, key) = (pair.rule(0), &pair.bindings[0].routing_key);
+        assert!(rule.is_some_and(|rule| rule.sides.is_none()));
         let encode = RoutingSettings {
             mode: ModeSettings::EncodePrefillDecode {
                 encode_policy: None,
@@ -491,8 +495,8 @@ fn the_override_lands_on_the_pair_of_a_plan_with_an_encode_side() {
             assert_eq!(document.bindings.len(), bindings, "{row}");
             let sides = &document.bindings[0];
             assert_eq!(sides.plan, Some(PlanName::Epd), "{row}");
-            assert_eq!((&sides.sessions, &sides.routing_key), (rule, key), "{row}");
-            let ruled = document.bindings.iter().all(|b| &b.sessions == rule);
+            assert_eq!((document.rule(0), &sides.routing_key), (rule, key), "{row}");
+            let ruled = (0..bindings).all(|at| document.rule(at) == rule);
             assert!(ruled, "{row}: the rule stands on each binding");
             assert_eq!(validated(&document).err(), None, "{row}");
         }
@@ -546,8 +550,8 @@ fn the_override_lands_as_a_session_rule_on_both_bindings_of_many_routers() {
         let stated = Some(serde_json::from_value(rule.clone()).expect("a sessions rule"));
         assert_eq!(three.bindings.len(), 2, "{name}");
         assert_eq!(three.bindings[0].plan, Some(PlanName::Epd), "{name}");
-        for binding in &three.bindings {
-            assert_eq!(binding.sessions, stated, "{name}");
+        for at in 0..three.bindings.len() {
+            assert_eq!(three.rule(at), stated.as_ref(), "{name}");
         }
         let applied = validated(&three).expect("a gateway's check takes the document");
         assert!(applied.engine().needs().session_in_flight, "{name}");
@@ -570,7 +574,7 @@ fn the_override_lands_as_a_session_rule_on_both_bindings_of_many_routers() {
 
 /// A pair may hold a side under `consistent_hashing`, which keeps a
 /// routing key's handling to itself. The override then lands as the
-/// session rule of the other side alone (`sessions.sides`), and the hash
+/// session rule of the other side alone (the rule's `sides`), and the hash
 /// side stays its own policy's.
 /// The rule is the one the binding of single requests holds, with the
 /// side named. A gateway's check takes the document, and its engine's
@@ -602,10 +606,12 @@ fn the_overrides_rule_names_the_side_it_places_beside_a_side_that_reads_the_key(
                 panic!("{name}: a pair's binding and a single's, got {bindings:?}");
             };
             assert_eq!(paired["plan"], "pd-pair", "{name}");
-            assert_eq!(single["sessions"].get("sides"), None, "{name}");
-            let mut named = single["sessions"].clone();
+            let single = &form["sessions"][single["sessions"].as_str().expect("the single's rule")];
+            let paired = &form["sessions"][paired["sessions"].as_str().expect("the pair's rule")];
+            assert_eq!(single.get("sides"), None, "{name}");
+            let mut named = single.clone();
             named["sides"] = json!([placed]);
-            assert_eq!(paired["sessions"], named, "{name}: the {placed} side");
+            assert_eq!(paired, &named, "{name}: the {placed} side");
             let applied = validated(&document).expect("a gateway's check takes the document");
             let engine = applied.engine();
             let rule = engine.binding("", Phase::Prefill);
@@ -649,7 +655,7 @@ fn a_mixed_pairs_view_lists_no_client_header_where_no_single_rule_stands_behind_
         let document = settings.policy_document().expect("the pair's document");
         assert_eq!(document.bindings.len(), bindings);
         let paired = &document.bindings[0];
-        let rule = paired.sessions.as_ref().expect("the pair's rule");
+        let rule = document.rule(0).expect("the pair's rule");
         assert_eq!(rule.sides, Some(vec!["decode".to_owned()]));
         let rules = document.bindings.iter().filter(|b| b.sessions.is_some());
         assert_eq!(rules.count(), 1, "the pair's rule alone");
@@ -676,8 +682,8 @@ fn the_settings_name_no_side_in_any_other_document() {
             }
             let case = format!("{name}, a pair {paired}, the override {overridden}");
             let document = settings.policy_document().expect(&case);
-            let rules = document.bindings.iter().filter_map(|b| b.sessions.as_ref());
-            assert!(rules.clone().all(|rule| rule.sides.is_none()), "{case}");
+            let mut rules = document.sessions.values();
+            assert!(rules.all(|rule| rule.sides.is_none()), "{case}");
             let text = serde_json::to_string(&document).expect("a document serializes");
             assert!(!text.contains("\"sides\""), "{case}: {text}");
         }
@@ -823,7 +829,7 @@ fn many_routers_name_the_side_the_override_places_beside_a_side_that_reads_the_k
         let one_router = pair
             .policy_document()
             .expect("the pair's document over HTTP");
-        let rule = one_router.bindings[0].sessions.as_ref();
+        let rule = one_router.rule(0);
         let sides = rule.and_then(|rule| rule.sides.clone());
         assert_eq!(sides, Some(vec![placed.to_owned()]));
         let rules = one_router.bindings.iter().filter(|b| b.sessions.is_some());
@@ -894,7 +900,7 @@ fn many_routers_keep_the_documents_one_block_size_under_the_override() {
         let size = u32::try_from(blocks).ok();
         assert_eq!((both.bindings.len(), both.view.block_size), (2, size));
         assert!(both.bindings.iter().all(ruled), "{blocks}");
-        let rule = both.bindings[0].sessions.as_ref();
+        let rule = both.rule(0);
         let sides = rule.and_then(|rule| rule.sides.clone());
         assert_eq!(sides, side.map(|side| vec![side.to_owned()]), "{blocks}");
         assert_eq!(validated(&both).err(), None, "{blocks}");
@@ -1018,15 +1024,16 @@ fn the_override_lands_as_a_session_rule_on_a_pair_whose_sides_read_no_key() {
                     "sources": [{ "header": "x-smg-routing-key" }, { "rid": true }],
                     "strip_lineage": true
                 });
-                binding["sessions"] = json!({
-                    "ttl_s": 14_400,
-                    "sweep_s": 60,
-                    "assignment": "delegate",
-                    "inflight_cap": 2,
-                    "recovery": "latest",
-                    "rule_placed": "untold"
-                });
+                binding["sessions"] = json!("sticky");
             }
+            document["sessions"]["sticky"] = json!({
+                "ttl_s": 14_400,
+                "sweep_s": 60,
+                "assignment": "delegate",
+                "inflight_cap": 2,
+                "recovery": "latest",
+                "rule_placed": "untold"
+            });
         });
         assert_eq!(expected.bindings.len(), 2, "{name}");
         assert_eq!(

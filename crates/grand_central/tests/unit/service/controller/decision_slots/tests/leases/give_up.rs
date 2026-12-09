@@ -131,7 +131,7 @@ fn staged_with_later(
     let mut document = PolicySpec::preset(preset).expect("a preset of this build");
     let profile = document.profiles.get_mut(preset);
     profile.expect("the preset's profile").pick = "waits".into();
-    if let Some(rule) = document.bindings[0].sessions.as_mut() {
+    if let Some(rule) = document.rule_mut(0) {
         rule.assignment = crate::document::Assignment::Delegate;
     }
     let digest = document.digest().expect("the document digests");

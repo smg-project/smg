@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    document::spec::tests::{doc, spec_with_binding},
+    document::spec::tests::{doc, spec_with_binding, spec_with_rule},
     engine::view::Phase,
 };
 
@@ -26,9 +26,10 @@ use crate::{
 #[test]
 fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     let built = |plan: &str, profiles: &str, sessions: &str| {
-        spec_with_binding(&format!(
-            r#"{{"plan":"{plan}","profile":{profiles},"sessions":{sessions}}}"#
-        ))
+        spec_with_rule(
+            &format!(r#""plan":"{plan}","profile":{profiles}"#),
+            sessions,
+        )
         .validate()
     };
     let under = |plan: &str, profiles: &str, sessions: &str| built(plan, profiles, sessions).err();
@@ -49,11 +50,9 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     assert_eq!(under("pd-pair", pair, untold), None);
     let some = StageRegistry::builtin();
     let on_file = |sessions: &str| {
-        spec_with_binding(&format!(
-            r#"{{"plan":"pd-pair","profile":{pair},"sessions":{sessions}}}"#
-        ))
-        .validate_in(&some, &[])
-        .err()
+        spec_with_rule(&format!(r#""plan":"pd-pair","profile":{pair}"#), sessions)
+            .validate_in(&some, &[])
+            .err()
     };
     assert_eq!(on_file(uncapped), None, "a rule that tells its stages");
     assert_eq!(on_file(untold), None, "a rule that keeps what it places");
@@ -63,7 +62,7 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     assert_eq!(on_file(untold_cap), None, "it keeps under a cap");
     // The single plan takes each of the three, under either host.
     for rule in [uncapped, untold, r#"{"sticky_header":"x-session-id"}"#] {
-        let single = spec_with_binding(&format!(r#"{{"profile":"q","sessions":{rule}}}"#));
+        let single = spec_with_rule(r#""profile":"q""#, rule);
         assert_eq!(single.validate().err(), None, "{rule}");
         assert_eq!(single.validate_in(&some, &[]).err(), None, "{rule}");
     }
@@ -75,11 +74,9 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     // The build of a host that tells a lease's words off a file: whether
     // its engine reads the count of a key's requests under `epd`.
     let epd_on_file = |sessions: &str| {
-        spec_with_binding(&format!(
-            r#"{{"plan":"epd","profile":{epd},"sessions":{sessions}}}"#
-        ))
-        .validate_in(&some, &[])
-        .map(|built| built.needs().session_in_flight)
+        spec_with_rule(&format!(r#""plan":"epd","profile":{epd}"#), sessions)
+            .validate_in(&some, &[])
+            .map(|built| built.needs().session_in_flight)
     };
     assert_eq!(
         epd_on_file(uncapped),
@@ -143,7 +140,7 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     // `sticky`, whose picker leaves the placement to the rule.
     let bound = |binding: &str, sides: &str| {
         doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},"bindings":[{{{binding},"sessions":{{"sticky_header":"x-session-id"{sides}}}}}]}}"#
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},"sessions":{{"sticky":{{"sticky_header":"x-session-id"{sides}}}}},"bindings":[{{{binding},"sessions":"sticky"}}]}}"#
         ))
     };
     let pair = |prefill: &str, decode: &str| {
@@ -172,7 +169,7 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     // The rule as a document writes it.
     let written = |sides: &str| {
         let document = serde_json::to_value(bound(&plain, sides)).expect("a document");
-        document["bindings"][0]["sessions"].clone()
+        document["sessions"]["sticky"].clone()
     };
     assert_eq!(written("").get("sides"), None);
     let decode = written(&named(r#"["decode"]"#));
@@ -209,11 +206,6 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     let (three_by_prefill, three_by_decode) = (three("sticky", "q"), three("q", "sticky"));
     let other = "`prefill`, `decode` or both: a rule covers no other side";
     for (binding, sides, reason) in [
-        (
-            r#""profile":"q""#,
-            r#"["prefill"]"#,
-            "left out under the single plan: a single request has one side",
-        ),
         (
             plain.as_str(),
             "[]",
@@ -255,29 +247,31 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         (plain.as_str(), r#"[" decode "]"#, other),
     ] {
         let refused = bound(binding, &named(sides)).validate().err();
-        let by_name = SpecError::BadSessions {
-            index: 0,
-            name: "sides",
+        let list: Vec<String> = serde_json::from_str(sides).expect("a list");
+        let by_path = SpecError::BadField {
+            path: "sessions.sticky.sides".into(),
+            value: format!("{list:?}"),
             reason,
         };
-        assert_eq!(refused.as_ref(), Some(&by_name), "{sides}");
-        assert_eq!(by_name.field_path(), "bindings[0].sessions.sides");
-        assert_eq!(
-            by_name.to_string(),
-            format!("binding 0: sessions sides is not {reason}")
-        );
+        assert_eq!(refused.as_ref(), Some(&by_path), "{sides}");
     }
-    // A refusal names its own binding: the second of two here.
-    let second = doc(&format!(
-        r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"q":{{"pick":"random"}}}},"bindings":[{{"match":{{"model":"other"}},"profile":"q"}},{{{plain},"sessions":{{"sticky_header":"x-session-id","sides":[]}}}}]}}"#
-    ));
+    // A list under the single plan is the fault of the binding that names
+    // the rule, by its place: the second of two here.
+    let second = doc(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id"]},"profiles":{"q":{"pick":"random"}},"sessions":{"sticky":{"sticky_header":"x-session-id","sides":["prefill"]}},"bindings":[{"match":{"model":"other"},"profile":"q"},{"profile":"q","sessions":"sticky"}]}"#,
+    );
     let by_name = SpecError::BadSessions {
         index: 1,
+        rule: "sticky".into(),
         name: "sides",
-        reason: "a list of one side at least: leave it out for both",
+        reason: "left out under the single plan: a single request has one side",
     };
+    assert_eq!(
+        by_name.to_string(),
+        r#"binding 1: sessions rule "sticky": sides is not left out under the single plan: a single request has one side"#
+    );
     assert_eq!(second.validate().err().as_ref(), Some(&by_name));
-    assert_eq!(by_name.field_path(), "bindings[1].sessions.sides");
+    assert_eq!(by_name.field_path(), "sessions.sticky.sides");
     // A side whose picker leaves the placement to the rule is not left
     // out: the binding's one rule would not place it, and it holds no
     // second.
@@ -312,7 +306,7 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
     }
     assert_eq!(
         BY_RULE_ON_A_SIDE_LEFT_OUT,
-        "a picker that places by the sessions rule on a side the rule's `sessions.sides` leaves out",
+        "a picker that places by the sessions rule on a side the rule's `sides` leaves out",
     );
     // Such a side stands under a rule that names it, alone or beside
     // the other side, and under one that names none.

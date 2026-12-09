@@ -1,5 +1,5 @@
 //! The cases of an encode request under a sessions rule that names the
-//! side of the pair it covers (`sessions.sides`).
+//! side of the pair it covers (the rule's `sides`).
 
 use super::*;
 use crate::{document::spec::ProfileNames, tracking::KeyRead};
@@ -27,7 +27,7 @@ fn an_encode_requests_rule_covers_the_side_of_the_pair_it_names() {
             r#"{{"sticky_header":"{MANUAL_SESSION_HEADER}","inflight_cap":65535,"sides":["{named}"]}}"#
         );
         let rule = serde_json::from_str(&rule).expect("a rule");
-        document.bindings[0].sessions = Some(rule);
+        document.set_rule(0, Some(rule));
         let engine = hosted(engine_of(&document));
         let three = Three::of([3, 3, 2], |_, _| false);
         let headers = [(MANUAL_SESSION_HEADER, "talk-1")];
@@ -77,7 +77,7 @@ fn an_encode_requests_pair_states_the_key_by_the_decode_profile_its_request_take
     document.generation = 1;
     document.view.headers = vec![MANUAL_SESSION_HEADER.to_owned()];
     let rule = format!(r#"{{"sticky_header":"{MANUAL_SESSION_HEADER}","inflight_cap":65535}}"#);
-    document.bindings[0].sessions = Some(serde_json::from_str(&rule).expect("a rule"));
+    document.set_rule(0, Some(serde_json::from_str(&rule).expect("a rule")));
     let mut long = document.bindings[0].clone();
     long.matcher.prompt_tokens = Some(Bounds {
         min: Some(8),

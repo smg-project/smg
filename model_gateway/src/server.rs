@@ -5036,7 +5036,9 @@ mod tests {
             let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
             document.view.headers = vec!["x-talk".to_owned()];
             let rule = serde_json::json!({"sticky_header": "x-talk", "issue_session_id": true});
-            document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+            let rule = serde_json::from_value(rule).expect("a rule");
+            document.sessions.insert("sticky".to_owned(), rule);
+            document.bindings[0].sessions = Some("sticky".to_owned());
             let settings = RouterConfig::default();
             let spec = settings.hosted_policy(&document, &settings.stage_table(None));
             InProcess::new(spec.expect("the gateway's check takes the word"))
@@ -5134,7 +5136,9 @@ mod tests {
             if issues {
                 document.view.headers = vec!["x-talk".to_owned()];
                 let rule = serde_json::json!({"sticky_header": "x-talk", "issue_session_id": true});
-                document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+                let rule = serde_json::from_value(rule).expect("a rule");
+                document.sessions.insert("sticky".to_owned(), rule);
+                document.bindings[0].sessions = Some("sticky".to_owned());
             }
             let settings = RouterConfig::default();
             let spec = settings.hosted_policy(&document, &settings.stage_table(None));
