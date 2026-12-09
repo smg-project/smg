@@ -112,9 +112,11 @@ pub(crate) struct Credits {
     /// the notes' lock, ahead of the first row a copy's walk reads. A
     /// row's entry reads it under that lock, and a send and an end
     /// under a load limit read it under their lane's
-    /// ([`RankCredit::record_told`]).
+    /// ([`RankCredit::record_told`]). The count that holds the tally
+    /// records a send and an end through the tally, which hands its rows
+    /// this mark ([`Self::record_told`], [`Self::send_ended`]).
     #[cfg(feature = "in-process")]
-    pub(in crate::tracking) copied: AtomicU64,
+    pub(super) copied: AtomicU64,
 }
 
 impl Default for Credits {
@@ -274,6 +276,17 @@ impl Credits {
         }
     }
 
+    /// Takes over what `standing` holds, the tally of a count under the
+    /// same two settings: its notes first ([`Self::take_notes`]), then
+    /// its table as it stands. From here on both tallies credit and
+    /// release the same entries, and each enters a rank the other never
+    /// saw in a table of its own
+    /// ([`DispatchCredit::succeed`](crate::tracking::dispatch_credit::DispatchCredit::succeed)).
+    pub(in crate::tracking) fn succeed(&self, standing: &Self) {
+        self.take_notes(std::iter::once(standing));
+        self.tally.store(standing.tally.load_full());
+    }
+
     /// Reads every send each row holds as ended ([`RankCredit::end_held`]):
     /// what a count does whose rows took no end until now, one that an
     /// engine's first load limit reads or one laid from a count that took
@@ -378,6 +391,58 @@ impl Credits {
     pub(crate) fn row_told(&self, rank: RankKey, listed: bool) -> Option<Arc<RankCredit>> {
         let known = self.tally.load().get(&rank).cloned();
         known.or_else(|| listed.then(|| self.entry(rank)).flatten())
+    }
+
+    /// Records on `row`, a row of this tally, a send that a document with
+    /// a load limit counts ([`RankCredit::record_told`]): the row reads
+    /// this tally's mark, and the row's own mark comes back. Built into
+    /// each caller, as the row's record is.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(in crate::tracking) fn record_told(
+        &self,
+        row: &RankCredit,
+        at_micros: u64,
+        size: SendSize,
+        ended: impl FnOnce() -> bool,
+    ) -> u64 {
+        row.record_told(at_micros, size, ended, &self.copied)
+    }
+
+    /// [`Self::record_told`] of a send that is not born ended, which the
+    /// row records out of line ([`RankCredit::record_marked`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(in crate::tracking) fn record_marked(
+        &self,
+        row: &RankCredit,
+        at_micros: u64,
+        size: SendSize,
+    ) -> u64 {
+        row.record_marked(at_micros, size, &self.copied)
+    }
+
+    /// One send of `row`, a row of this tally, ended
+    /// ([`RankCredit::send_ended`]): the row reads this tally's mark, and
+    /// the row's own mark comes back. Built into each caller.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(in crate::tracking) fn send_ended(
+        &self,
+        row: &RankCredit,
+        tokens: u32,
+        sent_micros: u64,
+        takes: impl FnOnce() -> bool,
+    ) -> u64 {
+        row.send_ended(tokens, sent_micros, takes, &self.copied)
+    }
+
+    /// Whether no count took a copy of this tally that is told its later
+    /// words ([`Self::copy_told`]): the tally's mark stands at zero.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(in crate::tracking) fn unmarked(&self) -> bool {
+        self.copied.load(Ordering::Relaxed) == 0
     }
 
     /// The longest of `reads`, as it was read: of two as long, the

@@ -25,7 +25,12 @@ use crate::{
 mod credits;
 mod table;
 
-pub(crate) use self::{credits::*, table::*};
+#[cfg(feature = "in-process")]
+pub(crate) use self::credits::RankSend;
+pub(crate) use self::{
+    credits::Credits,
+    table::{RankRows, RankTable},
+};
 
 /// The dispatches credited to one rank since its last load report, oldest
 /// first within each lane. What a decision reads (the held token-work and
