@@ -586,6 +586,10 @@ def test_launcher_pd_item_limits_and_high_token_windows(monkeypatch):
         model_path="model",
         limit_mm_data_per_request='{"image": 64, "video": 2}',
     )
+    from smg_grpc_servicer.sglang import mm_defaults
+
+    for name in (env for spec in mm_defaults._FETCH_OPTION_SPECS for env in spec[1:3]):
+        monkeypatch.delenv(name, raising=False)
     cfg = epd_launcher.complete(args, "encoder")
     assert cfg["max_active"] == 256
     assert cfg["max_http_connections"] == 256 * (8 + 1) + 16
@@ -593,6 +597,11 @@ def test_launcher_pd_item_limits_and_high_token_windows(monkeypatch):
     assert cfg["max_control_bytes"] == 256 * 1024**2
     assert cfg["mm_item_limits"] == "image=64,video=2"
     assert cfg["processor_options"]["engine_item_limits"] == {"image": 64, "video": 2}
+    assert cfg["processor_options"]["fetch_timeout_ms"] == 10_000
+    assert cfg["processor_options"]["video_fetch_timeout_ms"] == 30_000
+    assert cfg["processor_options"]["fetch_max_retries"] == 0
+    assert cfg["processor_options"]["fetch_initial_backoff_ms"] == 50
+    assert cfg["processor_options"]["fetch_max_backoff_ms"] == 5_000
     assert cfg["shutdown_timeout_seconds"] == 30.0
 
     # Native --max-running-requests controls max_active; invalid/non-positive values are rejected.
@@ -1962,6 +1971,10 @@ async def test_serve_uses_mm_dtype_mm_max_inflight_and_zmq_socket_dir(monkeypatc
     monkeypatch.setenv("SMG_SGLANG_MM_DTYPE", "float32")
     monkeypatch.setenv("SMG_SGLANG_MM_MAX_INFLIGHT", "12")
     monkeypatch.setenv("SMG_SGLANG_ENCODER_ITEM_CACHE_MB", "0")
+    from smg_grpc_servicer.sglang import mm_defaults
+
+    for name in (env for spec in mm_defaults._FETCH_OPTION_SPECS for env in spec[1:3]):
+        monkeypatch.delenv(name, raising=False)
 
     args = SimpleNamespace(model_path="m", served_model_name=None, host="127.0.0.1", port=30000)
     config = dict(
@@ -1979,6 +1992,11 @@ async def test_serve_uses_mm_dtype_mm_max_inflight_and_zmq_socket_dir(monkeypatc
 
     assert captured["processor_options"]["encoder_dtype"] == "float32"
     assert captured["processor_options"]["max_inflight"] == 12
+    assert captured["processor_options"]["fetch_timeout_ms"] == 10_000
+    assert captured["processor_options"]["video_fetch_timeout_ms"] == 30_000
+    assert captured["processor_options"]["fetch_max_retries"] == 0
+    assert captured["processor_options"]["fetch_initial_backoff_ms"] == 50
+    assert captured["processor_options"]["fetch_max_backoff_ms"] == 5_000
     assert captured["config"]["max_cpu"] == 12
     assert captured["max_artifact_bytes"] == captured["config"]["max_cpu_work_bytes"]
     assert captured["config"]["native_commands"].startswith(f"ipc://{socket_root}/smg-encoder-")
@@ -2628,3 +2646,155 @@ async def test_finish_cleans_shm_and_preserves_pending_evictions_on_release_fail
     assert receipt["released"] is False
     assert not shm_path.exists()
     assert cache.drain_evictions() == ["deadbeef"]
+
+
+@pytest.mark.asyncio
+async def test_epd_launcher_forwards_fetch_options_in_complete_and_serve(monkeypatch, tmp_path):
+    """Managed encoder forwards all five media fetch options via complete() and serve()."""
+    from smg_grpc_servicer.rust_lifecycle import ServicerConfigError
+    from smg_grpc_servicer.sglang import mm_defaults, model_artifacts
+
+    for name in (env for spec in mm_defaults._FETCH_OPTION_SPECS for env in spec[1:3]):
+        monkeypatch.delenv(name, raising=False)
+
+    monkeypatch.setenv("SMG_SGLANG_MM_FETCH_TIMEOUT_MS", "25000")
+    monkeypatch.setenv("SMG_MM_VIDEO_FETCH_TIMEOUT_MS", "90000")
+    monkeypatch.setenv("SMG_SGLANG_MM_FETCH_MAX_RETRIES", "4")
+    monkeypatch.setenv("SMG_MM_FETCH_INITIAL_BACKOFF_MS", "120")
+    monkeypatch.setenv("SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS", "4000")
+
+    args = SimpleNamespace(
+        nnodes=1,
+        pp_size=1,
+        dp_size=1,
+        attn_dp_size=1,
+        tp_size=1,
+        enable_unified_memory=False,
+        revision="rev1",
+        host="127.0.0.1",
+        port=30000,
+        dtype="bfloat16",
+        disaggregation_transfer_backend="mooncake",
+        encoder_transfer_backend="mooncake",
+        disaggregation_bootstrap_port=8998,
+        model_path="m",
+        served_model_name=None,
+        limit_mm_data_per_request='{"image": 8}',
+    )
+    cfg = epd_launcher.complete(args, "encoder")
+    expected_fetch = {
+        "fetch_timeout_ms": 25_000,
+        "video_fetch_timeout_ms": 90_000,
+        "fetch_max_retries": 4,
+        "fetch_initial_backoff_ms": 120,
+        "fetch_max_backoff_ms": 4_000,
+    }
+    for key, val in expected_fetch.items():
+        assert cfg["processor_options"][key] == val
+
+    captured = {}
+
+    class FakeServer:
+        def __init__(self, cfg_json, proc_opts, tok_dir, max_art_bytes):
+            captured["processor_options"] = dict(proc_opts)
+
+        def reserve_cpu_bytes(self, size):
+            raise AssertionError("unused")
+
+        def drain(self):
+            pass
+
+        def active(self):
+            return 0
+
+        def running(self):
+            return True
+
+        def last_error(self):
+            return None
+
+        def stop(self, timeout):
+            pass
+
+    backend = SimpleNamespace(
+        encoder=SimpleNamespace(
+            _smg_item_cache_budget_bytes=0,
+            preprocessor=SimpleNamespace(max_artifact_bytes=epd_launcher.MAX_CONTEXT_BYTES),
+            model_config=SimpleNamespace(
+                hidden_size=4096,
+                hf_config=SimpleNamespace(model_type="qwen3_vl", vision_config={}),
+            ),
+            model=SimpleNamespace(visual=SimpleNamespace(dtype="bfloat16")),
+        ),
+        scheduler=SimpleNamespace(max_batch_size=8),
+        tp_processes=[],
+        start=lambda: None,
+        stop=lambda: asyncio.sleep(0),
+    )
+
+    monkeypatch.setitem(sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=FakeServer))
+    monkeypatch.setattr(model_artifacts, "encoder_artifact_dirs", lambda _args: ("/m", "/t"))
+    monkeypatch.setattr(epd_encoder, "launch_runtime", lambda _args, _max_active: backend)
+    monkeypatch.setattr(epd_encoder, "serve_native", lambda _cfg, _b, _res: asyncio.sleep(0))
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path / "epd-fetch-sockets"))
+
+    # Direct serve() call with minimal processor_options resolves fetch options from env.
+    direct_config = dict(cfg, processor_options={"model_id": "m"})
+    await epd_launcher.serve(direct_config, args)
+    for key, val in expected_fetch.items():
+        assert captured["processor_options"][key] == val
+
+    # Pre-populated processor_options from complete() are preserved even if env changes later.
+    monkeypatch.setenv("SMG_SGLANG_MM_FETCH_TIMEOUT_MS", "99999")
+    await epd_launcher.serve(dict(cfg, processor_options=dict(cfg["processor_options"])), args)
+    assert captured["processor_options"]["fetch_timeout_ms"] == 25_000
+
+    # Invalid fetch env fails fast before resolving artifacts or launching runtime.
+    monkeypatch.setenv("SMG_SGLANG_MM_FETCH_TIMEOUT_MS", "0")
+    with pytest.raises(ServicerConfigError, match="SMG_SGLANG_MM_FETCH_TIMEOUT_MS"):
+        epd_launcher.complete(args, "encoder")
+
+    def fail_if_artifacts(_args):
+        raise AssertionError("encoder_artifact_dirs must not run on invalid fetch options")
+
+    def fail_if_launched(_args, _max_active):
+        raise AssertionError("launch_runtime must not run on invalid fetch options")
+
+    monkeypatch.setattr(model_artifacts, "encoder_artifact_dirs", fail_if_artifacts)
+    monkeypatch.setattr(epd_encoder, "launch_runtime", fail_if_launched)
+    with pytest.raises(ServicerConfigError, match="SMG_SGLANG_MM_FETCH_TIMEOUT_MS"):
+        await epd_launcher.serve(dict(cfg, processor_options={"model_id": "m"}), args)
+
+    # Partial processor_options override whose backoff conflicts with filled max_backoff fails fast.
+    monkeypatch.setenv("SMG_SGLANG_MM_FETCH_TIMEOUT_MS", "25000")
+    with pytest.raises(
+        ServicerConfigError,
+        match=r"SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS \(4000\) must be >= fetch_initial_backoff_ms \(6000\)",
+    ):
+        await epd_launcher.serve(
+            dict(cfg, processor_options={"model_id": "m", "fetch_initial_backoff_ms": 6000}),
+            args,
+        )
+
+    # Invalid pre-populated processor_options values fail fast before launching runtime.
+    for bad_opts, match in (
+        ({"model_id": "m", "fetch_timeout_ms": 0}, "fetch_timeout_ms"),
+        ({"model_id": "m", "video_fetch_timeout_ms": True}, "video_fetch_timeout_ms"),
+        ({"model_id": "m", "fetch_max_retries": 1 << 32}, "fetch_max_retries"),
+        ({"model_id": "m", "fetch_max_backoff_ms": "5000"}, "fetch_max_backoff_ms"),
+    ):
+        with pytest.raises(ServicerConfigError, match=match):
+            await epd_launcher.serve(dict(cfg, processor_options=bad_opts), args)
+
+    # Valid partial override merges with env before checking backoff bounds.
+    monkeypatch.setattr(model_artifacts, "encoder_artifact_dirs", lambda _args: ("/m", "/t"))
+    monkeypatch.setattr(epd_encoder, "launch_runtime", lambda _args, _max_active: backend)
+    monkeypatch.setenv("SMG_SGLANG_MM_FETCH_INITIAL_BACKOFF_MS", "6000")
+    monkeypatch.delenv("SMG_SGLANG_MM_FETCH_MAX_BACKOFF_MS", raising=False)
+    monkeypatch.delenv("SMG_MM_FETCH_MAX_BACKOFF_MS", raising=False)
+    await epd_launcher.serve(
+        dict(cfg, processor_options={"model_id": "m", "fetch_max_backoff_ms": 10_000}),
+        args,
+    )
+    assert captured["processor_options"]["fetch_initial_backoff_ms"] == 6_000
+    assert captured["processor_options"]["fetch_max_backoff_ms"] == 10_000

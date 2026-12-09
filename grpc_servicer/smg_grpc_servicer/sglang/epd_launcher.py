@@ -16,6 +16,7 @@ from smg_grpc_servicer.rust_lifecycle import (
 )
 
 from .epd_plugin import EVENTS_ENV, ROLE_ENV
+from .mm_defaults import encoder_dtype, fetch_options
 from .rust import DRAIN_SECS_ENV
 
 PROCESSOR_CONTRACT = "smg-image-grid-v1"
@@ -215,6 +216,7 @@ def complete(args, role):
             processor_options={
                 "model_id": args.model_path,
                 "engine_item_limits": engine_item_limits,
+                **fetch_options(),
             },
             shutdown_timeout_seconds=env_float(DRAIN_SECS_ENV, DEFAULT_DRAIN_SECS, positive=True),
         )
@@ -346,6 +348,7 @@ async def serve(config, args):
 
     from .epd_encoder import launch_runtime, native_host_cache_bytes, serve_native
 
+    config["processor_options"].update(fetch_options(overrides=config["processor_options"]))
     model_dir, tokenizer_dir = encoder_artifact_dirs(args)
     backend = launch_runtime(args, config["max_active"])
     server = native_task = shutdown_deadline = None
@@ -355,7 +358,6 @@ async def serve(config, args):
     try:
         if not hasattr(backend.encoder.preprocessor, "max_artifact_bytes"):
             raise RuntimeError("native rank zero did not install the managed Rust bridge")
-        from smg_grpc_servicer.sglang.mm_defaults import encoder_dtype
 
         visual = getattr(backend.encoder.model, "visual", None)
         vision_dtype = encoder_dtype(
