@@ -46,7 +46,7 @@ pub(crate) fn with_admin(bed: &mut Bed, name: &str, admin: &str, listener: &str)
 /// `answer` gives for the request's number, from 0, and ends the
 /// connection. It serves until the test's process ends. Its address is
 /// returned.
-fn writing(answer: impl Fn(usize) -> String + Send + 'static) -> String {
+pub(crate) fn writing(answer: impl Fn(usize) -> String + Send + 'static) -> String {
     let listener = TcpListener::bind((HOST, 0)).unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     thread::spawn(move || {
@@ -314,36 +314,58 @@ async fn a_program_that_lives_on_without_its_port_ends_the_wait_at_once() {
     bed.stop().await;
 }
 
-/// A program of a bed is handed no key of a gateway that the harness's
-/// environment holds: a gateway that took one would shut its worker list
-/// to the harness. The program here prints what it was handed.
+/// A program of a bed is handed none of the settings by which a gateway
+/// asks its callers for a key or a token: a gateway that took one would
+/// shut its worker list to the harness. The program here prints what it
+/// was handed, of an environment that holds those nine and one more alone.
 #[tokio::test]
 async fn a_program_is_handed_no_gateway_key_of_the_environment() {
+    let keys = [
+        "SMG_API_KEY",
+        "SMG_API_KEY_FILE",
+        "SMG_TENANT_API_KEYS",
+        "SMG_TENANT_API_KEYS_FILE",
+        "CONTROL_PLANE_API_KEYS",
+        "CONTROL_PLANE_API_KEYS_FILE",
+        "JWT_ISSUER",
+        "JWT_AUDIENCE",
+        "JWT_JWKS_URI",
+    ];
     let dir = tempfile::tempdir().unwrap();
     let mut bed = bed_of(&[]);
-    let mut printer = Command::new("env");
-    printer.envs([("SMG_API_KEY", "a"), ("JWT_ISSUER", "b"), ("KEPT", "c")]);
+    let mut printer = Command::new("/usr/bin/env");
+    printer.env_clear().env("KEPT", "c");
+    printer.envs(keys.map(|key| (key, "a")));
     bed.spawn("gateway".to_string(), printer, dir.path())
         .unwrap();
     bed.programs[0].child.wait().await.unwrap();
-    // What it printed is not shown: it is the test's whole environment.
     let handed = fs::read_to_string(dir.path().join("gateway.log")).unwrap();
-    assert!(handed.contains("KEPT=c"));
-    assert!(!handed.contains("SMG_API_KEY") && !handed.contains("JWT_ISSUER"));
+    let mut handed: Vec<&str> = handed.lines().collect();
+    handed.sort_unstable();
+    let own = format!("TOKIO_WORKER_THREADS={RUNTIME_THREADS}");
+    assert_eq!(handed, ["KEPT=c", own.as_str()]);
 }
 
-/// A program is handed on by the whole path of the file that stands. A
-/// bare name is read in the folder the harness runs in, which is the
-/// crate's folder for a test, and never on the search path.
+/// A program is handed on by the whole path of the file that stands, with
+/// a link on its way followed, and a folder is no program. A bare name is
+/// read in the folder the harness runs in and never on the search path: no
+/// file `sh` stands where a test runs.
+#[cfg(unix)]
 #[test]
 fn a_program_is_named_by_the_whole_path_of_its_file() {
-    let whole = program(Path::new("Cargo.toml")).unwrap();
-    assert!(whole.is_absolute() && whole.ends_with("gateway_e2e/Cargo.toml"));
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("kept");
+    fs::write(&file, "").unwrap();
+    let named = dir.path().join("named");
+    symlink(&file, &named).unwrap();
+    assert_eq!(program(&named).unwrap(), file.canonicalize().unwrap());
+    assert!(program(dir.path()).is_err(), "a folder");
     assert!(
         program(Path::new("sh")).is_err(),
         "a name of the search path"
     );
-    assert!(program(Path::new("src")).is_err(), "a folder");
 }
 
 /// The harness's client follows no redirect: a cell reads the answer of the

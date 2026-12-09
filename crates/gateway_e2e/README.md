@@ -46,13 +46,16 @@ A name with no folder is read in the folder the run starts in, and never on the 
 The exit code is 0 when every cell passed, 1 when a cell failed, and 2 when the run could not be made.
 
 Each cell gets a gateway and mock workers of its own, on free loopback ports.
-No program takes a proxy or a gateway's key from the environment: such a key would shut the gateway's worker list to the harness.
+No program takes a proxy from the environment, nor a setting by which a gateway asks its callers for a key or a token.
+Those are the gateway's own key, the tenants' keys, the control plane's keys, and the issuer, audience and key set of its tokens.
+A gateway that took one would shut its worker list to the harness.
 The harness follows no redirect: a cell reads the answer of the program it asked.
 Its run folder holds each program's log, the spec the gateway ran, and `seen.json`: every answer the cell read.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
 The run folder stands apart from the cells folder: one that is the cells folder, lies inside it or holds it is refused.
 A cell whose own folder there leads out of the run folder, by a link on its path, does not run.
-Nor does a cell whose folder among the cells leads into the run folder: a run would remove its spec.
+Nor does a cell whose spec leads into the run folder: a run would remove it.
+The link may stand on the cell's folder or on the spec itself.
 
 ## A failed cell
 
@@ -151,6 +154,9 @@ So the harness holds the gateway of such a cell to one attempt a request.
 An open request that ends by itself with no answer at all, with a status that is no success, or with its answer cut, fails the cell.
 So does one whose stream holds an event that states an error, as the gateway ends the stream of a worker that failed.
 Such an event is a `data:` line whose JSON is of the type `error`, or holds an `error` that is not null.
+So is one that holds a choice whose `finish_reason` is `error`.
+An event of more than 64 KiB fails its request too: the harness keeps no more of one.
+A line that is no event is read past.
 A cell reads the refusals it expects with a send that is not open.
 
 **`wait`** pauses the script: `wait: { ms: 200 }`.

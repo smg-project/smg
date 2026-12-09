@@ -40,6 +40,11 @@ const POLL: Duration = Duration::from_millis(50);
 /// How long the workers may take to count the open requests of a step. A
 /// worker counts a request when the request arrives.
 const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How a line of a streamed answer begins that holds an event.
+const EVENT: &[u8] = b"data:";
+/// The most of one event of an open request's answer that is kept. An
+/// event of a stream the harness asks for is far shorter.
+const EVENT_KEPT: usize = 64 * 1024;
 
 /// One answer to a request of the harness.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -180,12 +185,14 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
 }
 
 /// Sends a request that stays open. Its answer is read to the end, so that
-/// a streamed answer is not cut at its first bytes, and of what was read
-/// the line that has not ended yet is kept alone. The request ends with
-/// the cell at the latest. One that ends by itself with no answer, with a
-/// status that is no success, with its answer cut, or with an event that
-/// states an error, is an error that names it: a request that was refused
-/// or that failed did not stand open, and no entry reads its answer.
+/// a streamed answer is not cut at its first bytes. Of what was read, the
+/// one event that has not ended yet is kept alone, up to `EVENT_KEPT`
+/// bytes, and of a line that is no event only its first bytes. The request
+/// ends with the cell at the latest. One that ends by itself with no
+/// answer, with a status that is no success, with its answer cut, or with
+/// an event that states an error or is longer than is kept, is an error
+/// that names it: a request that was refused or that failed did not stand
+/// open, and no entry reads its answer.
 async fn held_open(name: String, number: usize, request: RequestBuilder) -> Result<()> {
     let ended = |how: &str| format!("`{name}`: open request {} ended with {how}", number + 1);
     let mut response = request.send().await.with_context(|| ended("no answer"))?;
@@ -195,12 +202,13 @@ async fn held_open(name: String, number: usize, request: RequestBuilder) -> Resu
     let cut = || ended("its answer cut");
     while let Some(part) = response.chunk().await.with_context(cut)? {
         for byte in part {
-            if byte != b'\n' {
+            if byte == b'\n' {
+                ensure!(!states_error(&line), ended("an error event"));
+                line.clear();
+            } else if line.len() < EVENT.len() || line.starts_with(EVENT) {
+                ensure!(line.len() < EVENT_KEPT, ended("an event over 64 KiB"));
                 line.push(byte);
-                continue;
             }
-            ensure!(!states_error(&line), ended("an error event"));
-            line.clear();
         }
     }
     ensure!(!states_error(&line), ended("an error event"));
@@ -208,13 +216,21 @@ async fn held_open(name: String, number: usize, request: RequestBuilder) -> Resu
 }
 
 /// Whether a line of a streamed answer is an event that states an error:
-/// its JSON is of the type `error`, or holds an `error` that is not null.
-/// The gateway ends the stream of a worker that failed with such an event
-/// and a whole end, under a status of success.
+/// its JSON is of the type `error`, holds an `error` that is not null, or
+/// holds a choice whose finish reason is `error`. The gateway ends the
+/// stream of a worker that failed with an event of the second kind and a
+/// whole end, under a status of success. A worker that ends a choice on an
+/// error of its generation says so in the third.
 fn states_error(line: &[u8]) -> bool {
-    let event = line.strip_prefix(b"data:");
-    let event = event.and_then(|event| serde_json::from_slice::<Value>(event).ok());
-    event.is_some_and(|event| event["type"] == "error" || !event["error"].is_null())
+    let event = line.strip_prefix(EVENT);
+    let Some(event) = event.and_then(|event| serde_json::from_slice::<Value>(event).ok()) else {
+        return false;
+    };
+    let failed = |choice: &Value| choice["finish_reason"] == "error";
+    let choices = event["choices"].as_array();
+    event["type"] == "error"
+        || !event["error"].is_null()
+        || choices.is_some_and(|choices| choices.iter().any(failed))
 }
 
 /// Ends the requests that are still open, and fails for one that had ended

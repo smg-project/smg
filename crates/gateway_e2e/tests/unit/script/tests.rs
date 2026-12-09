@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    bed::tests::{bed_of, hanging_up, serving, with_admin},
+    bed::tests::{bed_of, hanging_up, serving, with_admin, writing},
     cell::Bound,
 };
 
@@ -209,14 +209,29 @@ async fn an_open_request_that_ended_by_itself_short_of_a_whole_answer_fails_the_
     let whole = serving(|_| json!({}));
     end_of(vec![client.post(&whole)]).await.unwrap();
     // So is a stream that ends whole, an event of it that writes its error
-    // as `null` among them.
-    let stream = "HTTP/1.1 200 OK\r\n\r\ndata: {\"error\": null}\n\ndata: [DONE]\n\n";
+    // as `null` and ends its choice with no error among them.
+    let stream = "HTTP/1.1 200 OK\r\n\r\n\
+                  data: {\"error\": null, \"choices\": [{\"finish_reason\": \"stop\"}]}\n\n\
+                  data: [DONE]\n\n";
     end_of(vec![client.post(hanging_up(stream))]).await.unwrap();
+    // And so is an answer of one long line that is no event. An event that
+    // long fails its request: what it states is not read.
+    let long = |begins: &'static str| {
+        let line = format!("{begins}{}", "x".repeat(EVENT_KEPT));
+        client.post(writing(move |_| format!("HTTP/1.1 200 OK\r\n\r\n{line}")))
+    };
+    end_of(vec![long("{")]).await.unwrap();
+    let ended = format!("{:#}", end_of(vec![long("data: ")]).await.unwrap_err());
+    assert_eq!(
+        ended,
+        "`backlog`: open request 1 ended with an event over 64 KiB"
+    );
 
     // One that got no answer at all, one that was refused, one whose answer
     // ends short of the length its head states, and a stream that ends whole
     // behind an event that states an error: as the gateway ends the stream
-    // of a worker that failed, and as an event of the type `error` does.
+    // of a worker that failed, as an event of the type `error` does, and as
+    // a worker does that ends a choice on an error of its generation.
     for (answer, said) in [
         (
             "HTTP/1.1 200 OK\r\n\r\ndata: {\"id\": 1}\n\n\
@@ -225,6 +240,11 @@ async fn an_open_request_that_ended_by_itself_short_of_a_whole_answer_fails_the_
         ),
         (
             "HTTP/1.1 200 OK\r\n\r\ndata: {\"type\": \"error\", \"message\": \"x\"}",
+            "`backlog`: open request 2 ended with an error event",
+        ),
+        (
+            "HTTP/1.1 200 OK\r\n\r\ndata: {\"choices\": [{\"index\": 0, \"delta\": {}, \
+             \"finish_reason\": \"error\"}]}\n\ndata: [DONE]\n\n",
             "`backlog`: open request 2 ended with an error event",
         ),
         ("", "`backlog`: open request 2 ended with no answer: "),

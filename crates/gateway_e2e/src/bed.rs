@@ -50,10 +50,10 @@ const RUNTIME_THREADS: &str = "4";
 /// a cell waits for a report to be read, so the read is frequent.
 const LOAD_READ_MS: &str = "100";
 /// What no program of a bed is handed of the harness's environment: the
-/// proxy settings, and the settings a gateway takes its own keys from. A
-/// gateway that took a key there would shut its worker list to the harness,
-/// which reads it with none.
-const NOT_HANDED: [&str; 11] = [
+/// proxy settings, and the settings by which a gateway asks its callers for
+/// a key or a token. A gateway that took one of those there would shut its
+/// worker list to the harness, which reads it with neither.
+const NOT_HANDED: [&str; 15] = [
     "http_proxy",
     "https_proxy",
     "all_proxy",
@@ -62,6 +62,10 @@ const NOT_HANDED: [&str; 11] = [
     "ALL_PROXY",
     "SMG_API_KEY",
     "SMG_API_KEY_FILE",
+    "SMG_TENANT_API_KEYS",
+    "SMG_TENANT_API_KEYS_FILE",
+    "CONTROL_PLANE_API_KEYS",
+    "CONTROL_PLANE_API_KEYS_FILE",
     "JWT_ISSUER",
     "JWT_AUDIENCE",
     "JWT_JWKS_URI",

@@ -100,14 +100,14 @@ fn inside(dir: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a cell whose own folder leads into the run folder. With a link
-/// on the cell's path there, the cell's spec would be the copy in its run
-/// folder, which a run removes ahead of the copy.
-fn outside(cell: &Path, out: &Path) -> Result<()> {
+/// Refuses a cell whose spec leads into the run folder. With a link on the
+/// cell's path among the cells, or on the spec itself, the spec would be a
+/// file of the run folder, which a run removes ahead of its copy.
+fn outside(spec: &Path, out: &Path) -> Result<()> {
     ensure!(
-        !whole(cell)?.starts_with(whole(out)?),
-        "its own folder {} leads into the run folder {}: a link stands on its path",
-        cell.display(),
+        !whole(spec)?.starts_with(whole(out)?),
+        "its spec {} leads into the run folder {}: a link stands on its path",
+        spec.display(),
         out.display()
     );
     Ok(())
@@ -193,7 +193,7 @@ async fn findings(
     client: &Client,
 ) -> Result<Vec<String>> {
     inside(dir, &settings.out)?;
-    outside(&cell.dir, &settings.out)?;
+    outside(&cell.spec(), &settings.out)?;
     // What an earlier run of the cell saw goes first, so that a run that
     // ends before its checks does not leave the older file as its own.
     bed::make_way(&dir.join(SEEN_FILE))?;
