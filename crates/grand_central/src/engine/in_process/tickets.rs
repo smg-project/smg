@@ -518,6 +518,10 @@ fn counted<J: Judges>(load_limits: &LoadLimits, part: Part, pools: u8, band: i32
 /// Has `J` judge a ticket's `part` as `load_limits` count it, under each
 /// load limit's whole ceiling: the judgment of [`counted`] where no queue
 /// states a ceiling of its own, and of a starved ticket under any queue.
+///
+/// In line at each of its two callers: out of line, every booking pays
+/// seven instructions for the call, by Callgrind's count.
+#[inline(always)]
 fn whole<J: Judges>(load_limits: &LoadLimits, part: Part, pools: u8) -> bool {
     // The load limits say which kind of part a ticket's is. One that
     // load limits of another term issued, kept across a pushed
