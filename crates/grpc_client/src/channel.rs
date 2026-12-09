@@ -284,6 +284,8 @@ struct Shared {
     /// The worker's API key as every call's `authorization` header, made
     /// once and marked sensitive (HPACK never indexes it, and its debug
     /// form holds no part of it); `None` for a worker that states no key.
+    /// It replaces an `authorization` a call's own metadata carries: the
+    /// worker's key is the channel's.
     authorization: Option<HeaderValue>,
     connect_timeout: Duration,
     /// The connection the clones share: the latest dial's, `None` before
@@ -375,8 +377,13 @@ fn origin_of(endpoint: &str) -> Result<Uri, BoxError> {
 /// worker's key goes on every request to it, marked sensitive. The error
 /// names no part of the key.
 fn bearer(key: &str) -> Result<HeaderValue, BoxError> {
-    let mut value = HeaderValue::try_from(format!("Bearer {key}"))
-        .map_err(|_| "the worker's API key is not a valid header value")?;
+    const INVALID: &str = "the worker's API key is not a valid header value";
+    // A field value ends in no space or tab (RFC 9113 8.2.1), and an empty
+    // key would leave one behind `Bearer`.
+    if key.is_empty() || key.ends_with([' ', '\t']) {
+        return Err(INVALID.into());
+    }
+    let mut value = HeaderValue::try_from(format!("Bearer {key}")).map_err(|_| INVALID)?;
     value.set_sensitive(true);
     Ok(value)
 }

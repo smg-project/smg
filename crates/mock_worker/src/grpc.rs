@@ -213,6 +213,12 @@ async fn serve_on(
 ) {
     let addr = listener.local_addr().ok();
     if let Some(upstream) = cfg.replay.record_upstream.clone() {
+        // A recorder forwards every call to its upstream unchecked, so it
+        // serves no worker that asks for a key: it does not start.
+        if cfg.grpc_api_key.is_some() {
+            tracing::error!("grpc worker {addr:?}: a recorder asks for no API key");
+            return;
+        }
         // A recorder binds no bootstrap port: it advertises none to a
         // listener handed to it.
         if let Some(Err(e)) = bootstrap.map(|bound| handed(bound, None)) {
@@ -3155,6 +3161,27 @@ mod tests {
             .await
             .expect("the keyed check is served");
         assert_eq!(answer.into_inner().status(), ServingStatus::Serving);
+    }
+
+    /// A recorder forwards its calls unchecked, so one configured with a key
+    /// does not start: its listener closes and no call reaches an upstream.
+    #[tokio::test]
+    async fn a_recorder_with_a_key_does_not_start() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let mut cfg = Config {
+            grpc_api_key: Some(ApiKey("made-up-key".to_owned())),
+            ..Config::default()
+        };
+        cfg.replay.record_upstream = Some("http://127.0.0.1:1".to_owned());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_with_listener_until(Arc::new(cfg), listener, pending()),
+        )
+        .await
+        .expect("the recorder returns at once");
+        let dialled = TcpStream::connect(addr).await;
+        assert!(dialled.is_err(), "the recorder's listener still stands");
     }
 
     /// A watch has no end of its own, so the worker's stop ends it: the
