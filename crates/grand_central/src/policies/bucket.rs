@@ -441,12 +441,9 @@ impl Bucket {
         if pool.lists_somebody() || pool.emptied != 0 {
             return None;
         }
-        // The window keeps what it holds and gives back the room it grew to.
-        pool.window.shrink_to_fit();
+        pool.shrink_window();
         let mut emptied = self.emptied.lock();
-        emptied.stamp += 1;
-        pool.emptied = emptied.stamp;
-        let stamp = emptied.stamp;
+        let stamp = pool.stamp_emptying(&mut emptied.stamp);
         emptied.kept.push_back(KeptEmptied {
             model: model.into(),
             partition: Arc::clone(partition),
@@ -466,8 +463,7 @@ impl Bucket {
     /// caller holds no partition's guard.
     fn retire_emptied(&self, over: &KeptEmptied) {
         let mut pool = over.partition.lock();
-        if pool.emptied == over.stamp {
-            pool.state |= LEFT;
+        if pool.leave_if_stamped(over.stamp) {
             self.forget(&over.model, &over.partition);
         }
     }
@@ -480,8 +476,7 @@ impl Bucket {
     /// the caller holds by its guard.
     fn listed_again(&self, partition: &Partition, pool: &mut Pool) {
         self.relist(partition, pool);
-        let stamp = mem::take(&mut pool.emptied);
-        if stamp != 0 {
+        if let Some(stamp) = pool.drop_emptying_stamp() {
             self.emptied.lock().kept.retain(|kept| kept.stamp != stamp);
         }
     }
@@ -663,6 +658,42 @@ impl Pool {
             self.state |= LEFT;
         }
         empty
+    }
+
+    /// The window keeps what it holds and gives back the room it grew to.
+    fn shrink_window(&mut self) {
+        self.window.shrink_to_fit();
+    }
+
+    /// Take the stamp of the emptying that left the partition listing
+    /// nobody: the one behind `last`, the table's last, which is raised to
+    /// it. The stamp taken: the table keeps the partition by it
+    /// ([`Bucket::keep_emptied`]).
+    fn stamp_emptying(&mut self, last: &mut u64) -> u64 {
+        *last += 1;
+        self.emptied = *last;
+        *last
+    }
+
+    /// Mark the partition as one that left the table, where it still bears
+    /// `stamp`, the stamp of the emptying it was kept by. Whether it does:
+    /// its caller takes it out of the table under the same guard
+    /// ([`Bucket::retire_emptied`]). One that listed a worker since bears
+    /// that stamp no longer and stays.
+    fn leave_if_stamped(&mut self, stamp: u64) -> bool {
+        let same = self.emptied == stamp;
+        if same {
+            self.state |= LEFT;
+        }
+        same
+    }
+
+    /// The partition lists a worker again: the stamp of its emptying goes.
+    /// The stamp it bore, where it bore one: the table drops its entry among
+    /// the kept ones by it ([`Bucket::listed_again`]).
+    fn drop_emptying_stamp(&mut self) -> Option<u64> {
+        let stamp = mem::take(&mut self.emptied);
+        (stamp != 0).then_some(stamp)
     }
 
     /// Keep the place of a worker that left the model: its member stays

@@ -107,6 +107,28 @@ fn the_table_keeps_the_partitions_of_so_many_models_that_list_nobody() {
     assert!(!second.lock().has_left());
 }
 
+/// A partition that listed a worker again and was emptied once more bears
+/// a later stamp: the step that retires it by the stamp of its first
+/// emptying leaves it in the table.
+#[test]
+fn a_partition_emptied_once_more_is_not_retired_by_its_first_stamp() {
+    let mut pool = Pool::new();
+    let mut last = 0;
+    assert_eq!(pool.drop_emptying_stamp(), None, "it bears none yet");
+    let first = pool.stamp_emptying(&mut last);
+    assert_eq!(
+        pool.drop_emptying_stamp(),
+        Some(first),
+        "it lists a worker again"
+    );
+    let second = pool.stamp_emptying(&mut last);
+    assert!(second > first, "a later stamp");
+    assert!(!pool.leave_if_stamped(first));
+    assert!(!pool.has_left());
+    assert!(pool.leave_if_stamped(second));
+    assert!(pool.has_left());
+}
+
 /// The stage's word of a listed worker follows its index: nobody ahead
 /// of a first listing, a worker from that listing on and while one of
 /// them stays, nobody once the last one left, and a worker again at the

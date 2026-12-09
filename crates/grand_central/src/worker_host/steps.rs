@@ -23,12 +23,9 @@ use wfaas::{
 
 use super::{
     found::engine_of, MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter, Objects,
-    Over, Precondition, Remover, RowRevision,
+    Over, Precondition, Remover, RowRevision, DISCOVERY,
 };
 use crate::store::{ProviderKeyError, Registrant};
-
-/// The provider name used by the host's own discovery source.
-pub const DISCOVERY: &str = "discovery";
 
 /// Why a job's asker cannot make a registration.
 #[derive(Debug, thiserror::Error)]

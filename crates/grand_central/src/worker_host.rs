@@ -192,9 +192,11 @@ pub(crate) use objects::RowLent;
 pub(crate) use sent_trees::SentTrees;
 pub use steps::{
     registrant_of, registration_into_store, removal_from_store, remover_of, RegistrantError,
-    DISCOVERY, DRAIN_WORKERS_IN_STORE_STEP, REMOVE_WORKERS_FROM_STORE_STEP,
-    WRITE_WORKERS_TO_STORE_STEP,
+    DRAIN_WORKERS_IN_STORE_STEP, REMOVE_WORKERS_FROM_STORE_STEP, WRITE_WORKERS_TO_STORE_STEP,
 };
+
+/// The provider name used by the host's own discovery source.
+pub const DISCOVERY: &str = "discovery";
 
 #[cfg(all(test, feature = "controller"))]
 #[path = "../tests/unit/worker_host/tests.rs"]
