@@ -936,7 +936,7 @@ const SECOND_RING_BESIDE_A_REQUEST_MATCH: &str =
 const SECOND_RING_RULE_BESIDE_A_REQUEST_MATCH: &str =
     "a second profile that reads a hash ring by a rule of its own for one model's requests in a document that matches by a fact of the request";
 const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
-    "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request";
+    "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request (both must read the same rows: where a `sample` parts them, write `pick: best` on both profiles, or one `sample` on both)";
 
 /// What this build lacks on a binding of a plan of several sides in a
 /// document that matches by a fact of the request, as a refusal prints it

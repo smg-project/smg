@@ -801,7 +801,7 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
     let second = || {
         SpecError::NotInBuild {
         path: "bindings[1].profile".to_owned(),
-        what: "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request",
+        what: "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request (both must read the same rows: where a `sample` parts them, write `pick: best` on both profiles, or one `sample` on both)",
     }
     };
     assert!(rows.validate_in(&sum, &[]).is_ok());

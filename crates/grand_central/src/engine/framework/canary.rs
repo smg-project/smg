@@ -79,7 +79,7 @@ use crate::{
 /// beside a shadow, nor on a side of a pair's binding. Nor does it read a
 /// ring by a place of its own where no request states that place.
 const ROWS_ANOTHER_WAY: &str =
-    "a canary profile that reads affinity rows another way than its binding's profile";
+    "a canary profile that reads affinity rows another way than its binding's profile (both must read the same rows: where a `sample` parts them, write `pick: best` on both profiles, or one `sample` on both)";
 const ROWS_BESIDE_A_MATCH: &str = "a canary profile that reads affinity rows of its own in a document that matches by a fact of the request";
 const ROWS_BESIDE_A_SHADOW: &str =
     "a canary profile that reads affinity rows of its own beside a shadow";

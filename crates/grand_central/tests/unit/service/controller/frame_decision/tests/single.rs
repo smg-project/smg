@@ -968,7 +968,7 @@ fn a_controller_refuses_a_second_holders_profile_by_rows_of_its_own_over_any_cat
             other => panic!("not refused as lacking: {:?}", other.err()),
         };
         let at = "bindings[1].profile".to_owned();
-        let lacks = "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request";
+        let lacks = "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request (both must read the same rows: where a `sample` parts them, write `pick: best` on both profiles, or one `sample` on both)";
         assert_eq!(refused, (at, lacks));
     }
 }

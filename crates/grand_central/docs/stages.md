@@ -667,7 +667,7 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
 - The sampled path needs a host that names prefix holders and warming rows, and stages that can work on a draw.
 
 - A scorer works on a draw when it scores each drawn row from that row alone.
-  These do: `least-load`, `least-requests`, `resident-work`, `least-cost` and `kv-pressure`.
+  These do: `least-load`, `least-requests`, `fewest-sessions`, `resident-work`, `least-cost` and `kv-pressure`.
   So do `prefix-affinity` and `warmup-slice` while the KV gate is off.
   The scores are normalized over the drawn rows.
 
@@ -680,7 +680,14 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
   A sample full of holders that the profile's filters refuse is read past once: four more samples are asked.
   Those that pass are named, a sample at most.
 
-- A profile that names `fewest-sessions`, `session-affinity`, `bucket` or `consistent-hash` uses the full path.
+- A profile that names `session-affinity`, `bucket` or `consistent-hash` uses the full path.
+
+- The rows a profile is named follow its path.
+  On its sample it is named the sample's rows, and every holder under a `temperature` or a `decay`.
+  On the full path it is named every holder, or none where it holds a plugin stage.
+
+- A second binding of one model's requests, a canary and a shadow ask for the same rows as the profile beside them.
+  [What a match on the request changes](policy-spec.md#what-a-match-on-the-request-changes) lists what makes two profiles' rows the same.
 
 - It runs at 16 or more rows and more than twice the sample size.
 
