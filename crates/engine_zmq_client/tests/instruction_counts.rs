@@ -16,7 +16,7 @@
 
 mod common;
 
-use std::hint::black_box;
+use std::{hint::black_box, process::Command};
 
 use bytes::Bytes;
 use common::{
@@ -54,6 +54,45 @@ fn counted(variable: &str) -> Option<u64> {
     let value = std::env::var_os(variable)?;
     let count = value.to_str().and_then(|text| text.parse().ok());
     Some(count.unwrap_or_else(|| panic!("{variable}={}: a number of runs", value.display())))
+}
+
+/// A count that is not a whole number fails the run by name: this executable
+/// run again as a child, `counted_steps` alone, with `ZMQ_STEP_COUNTED=10_000`
+/// and no other variable of the counted modes, fails and prints the variable
+/// and the value. A run with a count variable set is a counted one and skips
+/// the case, so a count never holds the child.
+#[test]
+fn a_count_that_is_not_a_whole_number_fails_the_run_by_name() {
+    let counts = ["ZMQ_DECODE_COUNTED", "ZMQ_STEP_COUNTED", "ZMQ_ADD_COUNTED"];
+    if counts.iter().any(|count| std::env::var_os(count).is_some()) {
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().expect("the test executable"));
+    child
+        .args(["--exact", "counted_steps"])
+        .env("ZMQ_STEP_COUNTED", "10_000");
+    for variable in [
+        "ZMQ_DECODE_COUNTED",
+        "ZMQ_ADD_COUNTED",
+        "ZMQ_STEP_OUTPUTS",
+        "ZMQ_COUNTED_WIRE",
+    ] {
+        child.env_remove(variable);
+    }
+    let output = child.output().expect("the child run");
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.status.success(),
+        "a count of 10_000 ran:\n{printed}"
+    );
+    assert!(
+        printed.contains("ZMQ_STEP_COUNTED=10_000: a number of runs"),
+        "the refusal names the variable and the value:\n{printed}"
+    );
 }
 
 /// The wire of the counted step and add, `vllm` by default.
