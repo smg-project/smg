@@ -9,6 +9,8 @@
 //! document to put in force, and answers the controller
 //! ([`Link::spec_ack`]).
 
+use std::num::NonZeroU32;
+
 use tokio::{
     runtime::Handle,
     sync::oneshot,
@@ -63,7 +65,10 @@ use crate::{
 /// applied.** The test is the document's digest against the standing
 /// one's, never a number: a controller can push its document behind every
 /// welcome. It holds too where the document the host started under is the
-/// controller's.
+/// controller's, but for one case. Where that start read a `share` of
+/// `auto` as one host alone and `catalog` states a count of hosts, the
+/// document's first push is put in force as any other is, under the next
+/// number: its `auto` follows the count from there.
 ///
 /// Any other document is handed to `put`, with the generation it validated
 /// into. `put` puts that generation in force and answers what
@@ -85,6 +90,35 @@ use crate::{
 /// limit of `engine` that reads a load report counts nothing there. Its
 /// series show no row of it, its log says no turn of it, and it holds no
 /// request that states no ticket.
+///
+/// **The engine is stated the controller's count of gateways.** Each frame
+/// of a controller states how many gateways are present with it
+/// (`ControllerFrame.gateways`). The call states the count to `engine` as
+/// its count of hosts ([`InProcess::set_hosts`]): the one the link read
+/// last at the first poll, then each one that differs, and at each push
+/// the one that the link holds, ahead of the push's document. A frame's
+/// count is kept ahead of its push, so a document is put in force under
+/// the count of its own frame. So where an admission's `share` is `auto`,
+/// the value of one that writes none, `engine` decides the requests its
+/// controller leaves to it at one part in that many. No count is stated
+/// while the link read none: the count `engine` holds stands, and so it
+/// does while no session stands.
+///
+/// A controller of a build before the field states no count, and its
+/// welcome shows it: the link reads one host from that welcome on.
+/// `engine` is stated that one, and takes the whole of each limit as one
+/// host alone. Under a controller that states its count `engine` awaits a
+/// first one while a session stands: for one grace period behind the
+/// controller's take and one pass of its sweep at the most. Where the link
+/// holds no count and no session stood for one grace period it reads one
+/// host too, so `engine` awaits no count through a controller's outage.
+///
+/// The call is what states the count, so a host that makes it says the
+/// word on `catalog` ([`StageRegistry::stating_hosts`]). Over a catalog
+/// that does not say it a pushed `auto` reads as one host alone, whatever
+/// the call stated: `engine` takes the whole of each limit. A host under a
+/// link's keeper says nothing: the keeper's reader says the word on the
+/// catalog it is handed.
 pub async fn apply_pushes(
     link: &Link,
     engine: &InProcess,
@@ -94,7 +128,29 @@ pub async fn apply_pushes(
 ) {
     engine.asks_a_controller();
     let mut pushes = link.spec_pushes();
-    while let Some(push) = pushes.next().await {
+    let mut counts = link.gateways();
+    // The count that a frame stated ahead of this reader's start.
+    state_hosts(engine, *counts.borrow_and_update());
+    loop {
+        let push = tokio::select! {
+            // The push's arm first: the count that stands beside a push is
+            // stated below, so the count's own arm is left a frame with no
+            // push.
+            biased;
+            push = pushes.next() => push,
+            Ok(()) = counts.changed() => {
+                state_hosts(engine, *counts.borrow_and_update());
+                continue;
+            }
+        };
+        let Some(push) = push else {
+            break;
+        };
+        // The count that the link holds now, ahead of the document: a frame
+        // states its count beside its push, and the link keeps the count
+        // first. So the document is put in force under its own frame's
+        // count, whichever of the two the reader's poll found first.
+        state_hosts(engine, *counts.borrow_and_update());
         let generation = push.generation;
         let answer = match taken(&push, engine, catalog, denied_headers, &mut put) {
             Ok(applied) => {
@@ -112,6 +168,16 @@ pub async fn apply_pushes(
         // A turn for a signal the future is raced against: a push that
         // arrived under this one is not read in the poll that answered it.
         task::yield_now().await;
+    }
+}
+
+/// States `gateways`, the count that the controller told last over the
+/// link, to `engine` as its count of hosts ([`InProcess::set_hosts`]). No
+/// count is stated to it while the link read none: the count that the
+/// engine holds stands.
+fn state_hosts(engine: &InProcess, gateways: u32) {
+    if let Some(hosts) = NonZeroU32::new(gateways) {
+        engine.set_hosts(hosts);
     }
 }
 
@@ -180,6 +246,11 @@ impl PushReader {
     /// push: once the signal fired, a push that waits behind the one in
     /// hand is not read. A reader that ends by itself says so in one error
     /// line and is not started again: the document in force then stays.
+    ///
+    /// The reader states the controller's count of gateways to `engine`
+    /// ([`apply_pushes`]), so it says the word of a host that states one
+    /// on `catalog` ([`StageRegistry::stating_hosts`]): a pushed document's
+    /// `share: auto` follows that count here.
     pub(crate) fn start(
         link: Link,
         engine: &'static InProcess,
@@ -190,6 +261,7 @@ impl PushReader {
         // Said here, ahead of the reader's thread: the host's first
         // request finds the word.
         engine.asks_a_controller();
+        let catalog = catalog.stating_hosts();
         let runtime = Handle::current();
         let (stop, stopped) = oneshot::channel::<()>();
         let (alive, gone) = oneshot::channel::<()>();

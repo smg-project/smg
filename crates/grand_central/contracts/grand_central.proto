@@ -526,6 +526,11 @@ message SpecAck {
 
 // --- Session: controller to gateway -----------------------------------------
 
+// A frame states one member of `frame` at the most. One that states none
+// tells its envelope alone: the leading controller sends such a frame where
+// its count of gateways moved and no other frame is due. It is never a
+// session's first frame: the Welcome is. A reader of any build takes it: it
+// reads the frame's term, and nothing of a member that it does not know.
 message ControllerFrame {
   uint64 seq = 1;
   uint64 term = 2;
@@ -539,6 +544,37 @@ message ControllerFrame {
     // tickets.
     Turns turns = 7;
   }
+  // How many gateways are present at the leading controller, the reader
+  // among them: each from its Welcome until its grace period ends with no
+  // new Hello (Welcome.grace_period_ms). The leader states it on every
+  // frame, the Welcome first, on a session of any version. A count that
+  // moved is told within a tenth of the grace period, by a frame that
+  // states no member where no other frame is due.
+  //
+  // 0 states no count, and the count stated before stands. A controller
+  // states 0 for one grace period behind each take of its lease: its own
+  // list fills one Hello at a time, so the count that the leader before it
+  // told stands meanwhile. A NotLeader states 0 too.
+  //
+  // The field has presence. A controller that states its count writes the
+  // field on every frame, a 0 too. A build before this field writes none.
+  // So a gateway reads off its Welcome's frame which of the two its
+  // controller is. Under a Welcome that states the field, a gateway that
+  // holds no count awaits one while the session stands. Under a Welcome
+  // without it the controller states none ever, and its gateway is one
+  // host alone at once, whatever count it held: it takes the whole, until
+  // a later frame states a count. So is a gateway that holds no count and
+  // had no session for one grace period, by its last Welcome's
+  // grace_period_ms.
+  //
+  // A gateway's own engine reads the count where an admission's `share`
+  // is `auto`, the value of one that writes none: it decides the requests
+  // that its controller answers no decision for at one part in that many
+  // of each load limit and of each rate limit's budget. A gateway of a
+  // build before this field reads past it and takes the whole of each. One
+  // of a build that knows no `auto` refuses a document that writes it
+  // (SpecAck).
+  optional uint32 gateways = 8;
 }
 
 // The turn of requests a gateway holds. Each ticket is the one an answer

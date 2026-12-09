@@ -478,8 +478,11 @@ A load limit then has room for one request at a time, where the room holds it.
 
 A program that links the library states its count: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) has the call.
 A host that states no count is one host alone: `auto` reads the whole there, and the host says so in one line at a document's start.
-An SMG gateway states no count in this build, so it is one host alone, under its own spec and under one that a controller pushes.
+An SMG gateway states no count of its own in this build, so it is one host alone under its own spec.
 The standalone service takes the word and judges at the whole share, as it does under a number, and says no such line.
+
+Beneath a controller, `auto` in a spec that the controller pushes parts by the controller's count of its gateways.
+No gateway case proves that path yet: [What works where](what-works-where.md) has the row.
 
 Under `enforce` the engine holds a request of a held band that finds no room.
 A load limit is crossed, its part does not fit, or a ticket of its model waits ahead.

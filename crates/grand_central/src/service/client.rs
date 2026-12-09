@@ -309,9 +309,14 @@ impl Interceptor for Principal {
 
 /// The gateway's session, open from its welcome until the client is
 /// dropped or the controller ends the stream. After the welcome its answers
-/// are read by [`Client::session_end`] and by a report that finds the
-/// stream ended, and by nothing else: a controller that sends more
-/// meanwhile fills the stream's window and waits there.
+/// are read by each report, ahead of its queue and while it waits for room
+/// there, and by [`Client::session_end`]. A controller sends its document
+/// behind the welcome and at each change of it, and its count of gateways
+/// where that moved (`ControllerFrame.gateways`). Left unread, those
+/// frames fill the stream's window: the controller waits there, and reads
+/// no report of the session meanwhile. A client that reports nothing reads
+/// none. A [`Link`] reads every frame as it comes: a host that stays holds
+/// one.
 #[derive(Debug)]
 struct Session {
     /// The queue toward the controller. Its drop ends the gateway's side of
@@ -346,7 +351,9 @@ impl Session {
             .send(hello(gateway_id, floor, 0, Vec::new()))
             .await
             .map_err(|_| Error::NoWelcome("the session's queue is closed".to_owned()))?;
-        let (answers, welcome, term) =
+        // This client reads no pushed document: its holder keeps no engine
+        // that would part by the count that the welcome states.
+        let (answers, welcome, term, _) =
             Self::welcomed(stub, ReceiverStream::new(queued), floor, wait).await?;
         Ok((
             Self {
@@ -360,13 +367,17 @@ impl Session {
         ))
     }
 
-    /// Opens a session on a stream whose first frame is its hello.
+    /// Opens a session on a stream whose first frame is its hello. Beside
+    /// the welcome it answers the two words of the welcome's envelope that
+    /// outlast it: its term, and the count of gateways that it states
+    /// (`ControllerFrame.gateways`), `None` where it states none at all,
+    /// as a controller of a build before the field does.
     async fn welcomed(
         stub: &mut Stub,
         frames: impl Stream<Item = GatewayFrame> + Send + 'static,
         floor: u64,
         wait: Duration,
-    ) -> Result<(Streaming<ControllerFrame>, Welcome, u64), Error> {
+    ) -> Result<(Streaming<ControllerFrame>, Welcome, u64, Option<u32>), Error> {
         let opened = async {
             let mut answers = stub.session(frames).await?.into_inner();
             let first = answers.message().await?;
@@ -376,9 +387,10 @@ impl Session {
         match first.map(|frame| read_under(floor, frame)).transpose()? {
             Some(ControllerFrame {
                 term,
+                gateways,
                 frame: Some(controller_frame::Frame::Welcome(welcome)),
                 ..
-            }) => Ok((answers, welcome, term)),
+            }) => Ok((answers, welcome, term, gateways)),
             Some(ControllerFrame {
                 frame: Some(controller_frame::Frame::NotLeader(not_leader)),
                 ..
@@ -389,8 +401,12 @@ impl Session {
 
     /// Queues one frame after the hello, numbered next and stating `floor`,
     /// within `wait`: a queue the peer stopped draining is a wait for the
-    /// peer. A stream that ended tells the status it ended with, and once
-    /// that status was read no frame is numbered or queued.
+    /// peer. The controller's frames are read first, each one that came,
+    /// and on while the frame waits for room, as [`Self::end`] reads them
+    /// ([`ended_by`]): unread, they would fill the stream's window, and a
+    /// controller that waits there reads no report. A stream that ended
+    /// tells the status it ended with, and once that status was read no
+    /// frame is numbered or queued.
     async fn send(
         &mut self,
         floor: &mut u64,
@@ -400,14 +416,40 @@ impl Session {
         if let Some(status) = &self.ended {
             return Err(status.clone().into());
         }
-        let frame = numbered(self.seq + 1, *floor, frame);
-        match answered("the session's queue", wait, self.frames.send(frame)).await? {
-            Ok(()) => {
-                self.seq += 1;
-                Ok(())
+        let Self {
+            frames,
+            answers,
+            seq,
+            ended,
+            ..
+        } = self;
+        let queued = async {
+            let mut waited = pin!(frames.reserve());
+            loop {
+                tokio::select! {
+                    biased;
+                    next = answers.message() => {
+                        *ended = ended_by(floor, next)?;
+                        if ended.is_some() {
+                            return Ok(false);
+                        }
+                    }
+                    room = &mut waited => {
+                        let Ok(room) = room else {
+                            return Ok(false);
+                        };
+                        room.send(numbered(*seq + 1, *floor, frame));
+                        *seq += 1;
+                        return Ok::<_, Error>(true);
+                    }
+                }
             }
-            Err(_) => Err(self.end(floor, wait).await?.into()),
+        };
+        if answered("the session's queue", wait, queued).await?? {
+            return Ok(());
         }
+        // The stream ended, or the queue closed behind its end.
+        Err(self.end(floor, wait).await?.into())
     }
 
     /// The stream's end, awaited within `wait`: the status the controller
@@ -421,19 +463,33 @@ impl Session {
         }
         let ended = async {
             loop {
-                match self.answers.message().await {
-                    Ok(Some(frame)) => {
-                        let term = read_under(*floor, frame)?.term;
-                        *floor = (*floor).max(term);
-                    }
-                    Ok(None) => return Ok(Status::ok("the session's stream ended")),
-                    Err(status) => return Ok::<_, Error>(status),
+                if let Some(status) = ended_by(floor, self.answers.message().await)? {
+                    return Ok::<_, Error>(status);
                 }
             }
         };
         let status = answered("the session's end", wait, ended).await??;
         self.ended = Some(status.clone());
         Ok(status)
+    }
+}
+
+/// The status that `next`, a session's next answer behind its welcome, ends
+/// the stream with: the controller's own, or an `Ok` one for a clean end.
+/// None for a frame: it takes the floor's check ([`read_under`]), raises
+/// `floor` by its term and is read no further.
+fn ended_by(
+    floor: &mut u64,
+    next: Result<Option<ControllerFrame>, Status>,
+) -> Result<Option<Status>, Error> {
+    match next {
+        Ok(Some(frame)) => {
+            let term = read_under(*floor, frame)?.term;
+            *floor = (*floor).max(term);
+            Ok(None)
+        }
+        Ok(None) => Ok(Some(Status::ok("the session's stream ended"))),
+        Err(status) => Ok(Some(status)),
     }
 }
 
@@ -899,10 +955,14 @@ impl Client {
     /// floor. The client decides nothing and keeps no lease: the report is
     /// its caller's. The frame is queued within the client's bound and
     /// leaves when the connection sends it: a queue with no room in time
-    /// is [`Error::NoAnswer`]. Once the session's end was read, by
-    /// [`Client::session_end`] or by a report that found the queue closed,
-    /// each report tells the status it ended with ([`Error::Status`]) and
-    /// queues nothing: an `Ok` one after a clean end.
+    /// is [`Error::NoAnswer`]. The frames that the controller sent are
+    /// read ahead of the queue, and while the report waits for room
+    /// there, as [`Client::session_end`] reads them: one under a term
+    /// below the floor is [`Error::BelowFloor`], and its report is not
+    /// queued. Once the session's end was read, by
+    /// [`Client::session_end`] or by a report, each report tells the
+    /// status it ended with ([`Error::Status`]) and queues nothing: an
+    /// `Ok` one after a clean end.
     pub async fn dispatched(&mut self, report: Dispatched) -> Result<(), Error> {
         self.report(gateway_frame::Frame::Dispatched(report)).await
     }

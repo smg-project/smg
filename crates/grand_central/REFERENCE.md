@@ -483,6 +483,7 @@ Each refusal that prints "is not in this build" has an item here.
 
 - A count of hosts on an SMG gateway: the gateway states none in this build.
   An admission's `share: auto`, written or left out, reads the whole there: the gateway is one host alone, and says so in one line at a document's start.
+  Beneath a controller, a spec that the controller pushes follows the controller's count.
 
 - An admission with a load limit that its bindings do not state alike.
   Among the bindings of one plan that take one model's requests, one such admission is named at the most, and its bindings there state the same `labels`.

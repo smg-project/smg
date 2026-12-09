@@ -588,7 +588,7 @@ Until a first count, a limit has room for no request under its first amount: whe
 A request that asks more than the limit states keeps the hint zero.
 
 A host that states no count is one host alone, and its budget is the whole amount.
-An SMG gateway is such a host in this build.
+An SMG gateway is such a host in this build, under its own spec.
 
 **Under a controller, the controller keeps one counter for every gateway.**
 It charges a request at the ask that it decides, and a limit in `enforce` refuses the request there.
@@ -602,6 +602,7 @@ That end is a single request's, or the decode's of a pair or of a request with a
 
 **A gateway's own engine** counts what the gateway decides alone, by `share`: a request with no answer in time, and every road that is not asked yet.
 So set `share` to one over the number of gateways there too.
+Under `share: auto` in a spec that the controller pushes, a gateway's part is one of as many gateways as the controller counts.
 Each side's counter holds `burst_s` seconds of its own budget: the controller's of the whole amount, a gateway's of its `share`.
 
 A tenant's rate is then two budgets a minute at most: the controller's, and the gateways' together.

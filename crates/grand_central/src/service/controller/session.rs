@@ -1,6 +1,6 @@
 //! The `Session` call (design 5.2 and 5.3): one stream a gateway. `Hello`
 //! comes first and `Welcome` answers it; from the `Welcome` the gateway is
-//! present ([`Gateways`](super::gateways::Gateways)) and stays so for the
+//! present ([`Gateways`]) and stays so for the
 //! grace period after the stream's end, one period more at most while a
 //! session a newer one replaced still runs.
 //!
@@ -82,6 +82,18 @@
 //! are told on its session too, as `Preempt`: behind the turns, and off
 //! the same list ([`tell_named`]).
 //!
+//! Each frame states how many gateways are present here, on its envelope
+//! (`ControllerFrame.gateways`, [`Gateways::stated`]): the `Welcome`
+//! first, with its own gateway among them. A gateway's own engine parts by
+//! that count what a document's `share: auto` leaves to the gateways. A
+//! count that moved is told at the sweep's next pass, in a frame with no
+//! member, where the session's last frame stated another
+//! ([`Answers::alone`]). A session of any version is stated it: a build
+//! that knows no such field reads past it, and reads the term alone of a
+//! frame with no member. Every frame writes the field, 0 where the table
+//! states no count and on a `NotLeader`: so a gateway reads off its
+//! `Welcome` that this controller states its count, and awaits it.
+//!
 //! The session's loop is polled with the stream it answers on, so no task
 //! outlives its stream: a gateway that stops reading its stream stops its
 //! own frames, and a stream that is dropped ends its session.
@@ -102,7 +114,8 @@ use super::{
     decide,
     floor::{unbelieved, Told, FLOORS_SPENT_MAX, FLOOR_REACH},
     gateways::{
-        over_kinds, Refused, SessionPlace, SpecAnswer, Vetoed, ANSWER_ERROR_MAX, KINDS_MAX,
+        over_kinds, Gateways, Refused, SessionPlace, SpecAnswer, Vetoed, ANSWER_ERROR_MAX,
+        KINDS_MAX,
     },
     hello_pages::{holds_nothing, KeysRead, Pages},
     principal::Principal,
@@ -192,7 +205,7 @@ pub(crate) fn serve(
     let (sender, out) = mpsc::channel(OUT_QUEUE);
     Frames {
         session: Some(Box::pin(async move {
-            let mut answers = Answers { sender, seq: 0 };
+            let mut answers = Answers::over(sender, &shared.gateways);
             if let Some(status) = session(&shared, &principal, inbound, &mut answers).await {
                 answers.end(status).await;
             }
@@ -202,34 +215,81 @@ pub(crate) fn serve(
 }
 
 /// The session's side of its stream. A frame is numbered here and carries
-/// the term its caller read from the fence.
+/// the term its caller read from the fence, and the count of gateways that
+/// the presence table states where the frame is made
+/// ([`Gateways::stated`]).
 struct Answers {
     sender: mpsc::Sender<Out>,
     seq: u64,
+    /// The table whose count each frame states.
+    gateways: Arc<Gateways>,
+    /// The count that the session's last frame stated, and 0 before its
+    /// first: the session states the count anew where a pass of the sweep
+    /// left the table at another ([`Self::moved`]).
+    told: u32,
 }
 
 impl Answers {
+    /// The side of a session whose stream `sender` feeds, ahead of its
+    /// first frame: each frame states the count of `gateways`.
+    fn over(sender: mpsc::Sender<Out>, gateways: &Arc<Gateways>) -> Self {
+        Self {
+            sender,
+            seq: 0,
+            gateways: Arc::clone(gateways),
+            told: 0,
+        }
+    }
+
     /// Sends one frame under `term`. A stream that is gone takes nothing:
     /// the loop then ends by its reader.
     async fn frame(&mut self, term: u64, frame: controller_frame::Frame) {
+        let gateways = self.gateways.stated();
+        self.envelope(term, gateways, Some(frame)).await;
+    }
+
+    /// The count that the table states, where it is another than the
+    /// session's last frame stated: the count a frame with no member is
+    /// owed for ([`Self::alone`]). One load.
+    fn moved(&self) -> Option<u32> {
+        let gateways = self.gateways.stated();
+        (gateways != self.told).then_some(gateways)
+    }
+
+    /// Sends one frame with no member under `term`: its envelope tells
+    /// `gateways`, a count that moved ([`Self::moved`]). A reader of any
+    /// build takes such a frame: it reads the term, and nothing of a
+    /// member. Its caller sends it behind the session's `Welcome` alone,
+    /// which is every session's first frame.
+    async fn alone(&mut self, term: u64, gateways: u32) {
+        self.envelope(term, gateways, None).await;
+    }
+
+    /// Numbers and sends one frame of `frame`, or of no member, that states
+    /// `gateways`. The field is written whatever the count, a 0 too: a
+    /// frame of a build before the field alone lacks it.
+    async fn envelope(&mut self, term: u64, gateways: u32, frame: Option<controller_frame::Frame>) {
         self.seq += 1;
+        self.told = gateways;
         let frame = proto::ControllerFrame {
             seq: self.seq,
             term,
-            frame: Some(frame),
+            gateways: Some(gateways),
+            frame,
         };
         let _ = self.sender.send(Ok(frame)).await;
     }
 
     /// The `NotLeader` of a replica whose fence read closed: the leader
-    /// `Leader` names, under the highest term this replica knows.
+    /// `Leader` names, under the highest term this replica knows. It states
+    /// a count of 0: only a leader holds one.
     async fn not_leader(&mut self, shared: &Shared) {
         let leader = shared.leader_elsewhere();
         let frame = controller_frame::Frame::NotLeader(proto::NotLeader {
             leader_address: leader.address,
             successor_id: String::new(),
         });
-        self.frame(leader.term, frame).await;
+        self.envelope(leader.term, 0, Some(frame)).await;
     }
 
     async fn end(&mut self, status: Status) {
@@ -571,6 +631,11 @@ async fn session(
     // read or told by the wake.
     let mut entries = shared.generations.entries();
     let mut entering = true;
+    // The passes of the sweep that find the count of gateways moved, taken
+    // ahead of the Welcome, which states the count first: a pass between
+    // the two is told by the wake.
+    let mut counts = shared.gateways.counts();
+    let mut counting = true;
     let (generation, needs, hashing) = applied(shared);
     let welcome = proto::Welcome {
         protocol,
@@ -655,6 +720,22 @@ async fn session(
                     break Some(status);
                 } else {
                     pushed = push(shared, term, pushed, answers).await;
+                }
+            }
+            counted = counts.changed(), if counting => {
+                if counted.is_err() {
+                    // The table is gone with the serve: no count moves.
+                    counting = false;
+                } else if let Some(gateways) = answers.moved() {
+                    // The count as the sweep's pass left it, where the
+                    // session's last frame stated another: on a session of
+                    // any version, in a frame with no member. A replica
+                    // that leads no more under the session's term states
+                    // none: the session ends as at a step.
+                    if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
+                        break Some(status);
+                    }
+                    answers.alone(term, gateways).await;
                 }
             }
             () = told(turns.as_deref()), if turns.is_some() => {

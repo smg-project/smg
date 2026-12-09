@@ -51,9 +51,20 @@
 //! row and is always taken. And one subject a key: the store keys a gateway
 //! by a fingerprint of its subject, so a `Hello` of another subject under a
 //! present gateway's key is refused, never merged into that gateway's row.
+//!
+//! The table states how many gateways are present
+//! ([`Gateways::stated`]), and each frame of a session carries the count
+//! (`ControllerFrame.gateways`). A gateway's own engine parts by it what a
+//! document's `share: auto` leaves to the gateways that decide alone. The
+//! count is the table's rows: a gateway counts from its `Welcome` until the
+//! sweep lets it go. It moves at a `Welcome` and at a pass of the sweep,
+//! and the sessions are told at a pass alone, one frame a session
+//! ([`Gateways::counts`]). No count is stated by a replica that does not
+//! lead, nor for one grace period behind a take.
 
 use std::{
     collections::BTreeSet,
+    num::NonZeroU32,
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, Weak,
@@ -207,6 +218,13 @@ pub(crate) struct Gateways {
     /// The replica's trees of sent prefixes, where its worker objects keep
     /// any ([`Self::keeping`]): their pass rides the sweep's clock.
     trees: Option<Arc<SentTrees>>,
+    /// The count of present gateways as a frame states it
+    /// ([`Self::stated`]): written under the table's lock, wherever a row
+    /// comes or goes and at each pass of the sweep, and read under none.
+    stated: AtomicU32,
+    /// How many passes of the sweep found the count moved: each standing
+    /// session reads the word ([`Self::counts`]) and states the count anew.
+    passes: watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -219,6 +237,14 @@ struct Table {
     /// led; `None` when the last read found the fence closed, and before
     /// the first.
     led: Option<u64>,
+    /// When this replica last took the lead, by the table's own read of the
+    /// fence ([`Gateways::observe`]): `None` before its first take. No
+    /// count is stated for one grace period behind it
+    /// ([`Gateways::count`]).
+    took: Option<Instant>,
+    /// Whether the count that the table states moved since the sweep's
+    /// last pass ([`Gateways::restate`]): that pass tells the sessions.
+    moved: bool,
     /// Numbers every session the table welcomed and never restarts: a
     /// session's number is its alone, whatever became of its gateway's row.
     sessions: u64,
@@ -444,6 +470,8 @@ impl Gateways {
             store,
             table: Mutex::new(Table::default()),
             trees: None,
+            stated: AtomicU32::new(0),
+            passes: watch::Sender::new(0),
         }
     }
 
@@ -458,6 +486,56 @@ impl Gateways {
     /// The grace period, as a `Welcome` tells it.
     pub(crate) fn grace(&self) -> Duration {
         self.grace
+    }
+
+    /// The count of gateways that a frame of this replica states
+    /// (`ControllerFrame.gateways`): how many are present here, by the
+    /// table's own rule. A gateway counts from its `Welcome` until the
+    /// sweep lets it go, so one whose period just ended counts until the
+    /// sweep's next pass, a tenth of the period at the most. The count
+    /// holds the gateway that reads it: a session takes its seat ahead of
+    /// its `Welcome`.
+    ///
+    /// 0 states no count, and a gateway keeps the one it was stated
+    /// before. A replica that does not lead states none. Neither does a
+    /// leader for one grace period behind its take: its table fills one
+    /// `Hello` at a time, and an early count of one or two would hand each
+    /// early gateway the whole of what the count parts. The count that the
+    /// leader before it told stands meanwhile.
+    ///
+    /// One load, under no lock: each frame of a session reads it.
+    pub(crate) fn stated(&self) -> u32 {
+        self.stated.load(Ordering::Acquire)
+    }
+
+    /// A receiver of the passes of the sweep that found the count moved
+    /// ([`Self::sweep`]). A standing session waits on it, and states the
+    /// count anew where its last frame stated another ([`Self::stated`]):
+    /// one frame a session a pass, whatever came and went meanwhile. A
+    /// count told where it moved would wake every session at each `Hello`
+    /// of a wave of gateways.
+    pub(crate) fn counts(&self) -> watch::Receiver<u64> {
+        self.passes.subscribe()
+    }
+
+    /// The count the table states at `now` ([`Self::stated`]), read under
+    /// its lock.
+    fn count(&self, table: &Table, now: Instant) -> u32 {
+        let fills = |took: Instant| now.saturating_duration_since(took) < self.grace;
+        if table.led.is_none() || table.took.is_some_and(fills) {
+            return 0;
+        }
+        u32::try_from(table.rows.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Writes the count the table states at `now` ([`Self::count`]), under
+    /// the table's lock, and notes where it moved: the sweep's next pass
+    /// tells the sessions ([`Self::counts`]).
+    fn restate(&self, table: &mut Table, now: Instant) {
+        let count = self.count(table, now);
+        if self.stated.swap(count, Ordering::AcqRel) != count {
+            table.moved = true;
+        }
     }
 
     /// The next instant a row needs pruning or may be over. A gone row is
@@ -605,6 +683,8 @@ impl Gateways {
         let superseded = Arc::clone(&row.superseded);
         let deadline = self.deadline(row, now);
         Self::set_deadline(&mut table, gateway, deadline);
+        // The count holds the gateway from here: its `Welcome` states it.
+        self.restate(&mut table, now);
         Ok(SessionPlace {
             gateways: Arc::clone(self),
             gateway,
@@ -654,6 +734,12 @@ impl Gateways {
     /// One pass of the sweep at `now`: every gateway whose period is over
     /// is let go, in one write of the store for them all. Returns how many
     /// were let go. A replica that does not lead at `now` lets nothing go.
+    ///
+    /// The pass states the table's count anew ([`Self::count`]): a gateway
+    /// that it let go counts no more, and a leader one grace period behind
+    /// its take states its count from here. Where the count moved since
+    /// the pass before, at a `Welcome` or here, the standing sessions are
+    /// told once ([`Self::counts`]).
     pub(crate) fn sweep(&self, now: Instant) -> usize {
         let mut table = self.table.lock();
         if !self.observe(&mut table, self.fence.leader_term(now), now) {
@@ -678,6 +764,18 @@ impl Gateways {
         }
         let let_go = gone.len();
         self.end(gone);
+        self.restate(&mut table, now);
+        if std::mem::take(&mut table.moved) {
+            self.passes.send_modify(|passes| *passes += 1);
+            // The engine of this replica's store is stated the count that
+            // its frames tell, for the series that shows it: that engine
+            // judges at the whole share whatever the count. No count is
+            // stated to it while the frames state none.
+            if let Some(hosts) = NonZeroU32::new(self.stated()) {
+                self.store
+                    .with_snapshot(|world| world.front().set_hosts(hosts));
+            }
+        }
         let_go
     }
 
@@ -983,6 +1081,10 @@ impl Gateways {
     /// above the one the table was last read under, or after a read that
     /// found the fence closed, every gone gateway's period starts again at
     /// `now`.
+    ///
+    /// The count the table states follows that read ([`Self::count`]): a
+    /// take states none for one grace period from `now`, and a read that
+    /// finds the fence closed states none until the next take.
     fn observe(&self, table: &mut Table, term: Option<u64>, now: Instant) -> bool {
         match (term, table.led) {
             // The term the table was last read under, or a read that lost
@@ -1001,8 +1103,14 @@ impl Gateways {
                 }
                 table.deadlines = deadlines;
                 table.led = term;
+                table.took = Some(now);
+                self.restate(table, now);
             }
-            (None, _) => table.led = None,
+            (None, Some(_)) => {
+                table.led = None;
+                self.restate(table, now);
+            }
+            (None, None) => {}
         }
         term.is_some()
     }
