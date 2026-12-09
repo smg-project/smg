@@ -233,7 +233,8 @@ impl InProcess {
     ///   ([`Self::set_hosts`]), and 0 while it stated none. It is the
     ///   count that an admission's `share: auto` divides by in this
     ///   program. The number is the engine's own, whatever document is
-    ///   in force: one that writes no `auto` reads none of it.
+    ///   in force: one whose every admission writes a number reads none
+    ///   of it.
     ///
     /// The spec's two, under every document, behind the others:
     ///

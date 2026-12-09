@@ -2258,8 +2258,8 @@ struct Run {
     /// `count-only`.
     shared: bool,
     /// The count of hosts that the run's host states to its engines ahead
-    /// of the run (`--hosts`): each admission of the run then writes
-    /// `share: auto`. Zero where the run states none.
+    /// of the run (`--hosts`): each admission of the run then follows it,
+    /// by a `share` left out. Zero where the run states none.
     hosts: u32,
     /// Whether a binding of another model names the cell's admission, and
     /// the cell's own names none.

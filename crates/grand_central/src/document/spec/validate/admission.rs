@@ -14,9 +14,8 @@
 //! host that runs it. Without it the limit is refused at its `rate_limits`.
 //! Every build refuses a limit in `enforce` whose amount times `share` is
 //! under 1, at its `mode`, and seconds of burst outside 1 to 60, at that
-//! word. A `share` is a number or the word `auto`: an admission that is on
-//! and writes the word is refused at its `share` under a host that reads
-//! a share and states no count of hosts.
+//! word. A `share` that is a number is a part of one, above 0 and at most
+//! 1. No host refuses `auto`, written or left out.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -28,7 +27,7 @@ use crate::{
     document::spec::{
         Admission, AdmissionLoadLimit, AdmissionMode, AdmissionQueue, AdmissionRateLimit,
         AdmissionScheduler, BindingAdmission, BindingSpec, Bounds, Capacity, PlanName, PolicySpec,
-        ProfileSpec, QueueOrder, RateLimitBy, SpecError, Written, AUTO_SHARE, COST_PARAMETER_LIMIT,
+        ProfileSpec, QueueOrder, RateLimitBy, SpecError, Written, COST_PARAMETER_LIMIT,
         MAX_ADMISSIONS, MAX_ADMISSION_LIMITS, MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES,
         MAX_ADMISSION_WAIT_MS, SIDES,
     },
@@ -81,12 +80,6 @@ const ENFORCED_UNDER_ONE: &str = "a rate limit in `enforce` whose amount times `
 
 /// What an admission's `share` is held to: a number, or the one word.
 const SHARE_FORM: &str = "a number above 0, at most 1, or `auto`";
-
-/// What this build lacks under a host that reads an admission's `share`
-/// and states no count of hosts
-/// ([`StageRegistry::stating_hosts`](crate::stages::StageRegistry::stating_hosts)):
-/// a `share` of `auto` would hand out nothing there, for want of a count.
-const AUTO_WITH_NO_COUNT: &str = "a `share` of `auto`, under a host that states no count of hosts";
 
 /// What this build lacks under a host that states no request's tenant: a
 /// limit by tenant would count nobody there.
@@ -249,18 +242,12 @@ pub(super) struct Host {
     /// request, a pair and a request with an item to encode.
     /// Its engine sizes no pair by an estimate ([`Sizing`]).
     pub(super) asks_by_frames: bool,
-    /// Whether a `share` of `auto` has a count to follow in the host: the
-    /// host states the count of hosts that decide alone, or it reads no
-    /// share at all, as a host that counts for every gateway at once
-    /// reads none.
-    pub(super) takes_auto_share: bool,
 }
 
 /// Checks the admissions `spec` lists: their count, each name, which is
 /// written as a signal's, and each field by its path. `signals` are the
 /// document's, resolved. An admission that is on is noted in `deferred`
-/// by what `host` says, then by a `share` of `auto` where the host states
-/// no count of hosts, then by a limit in `enforce` whose budget is under
+/// by what `host` says, then by a limit in `enforce` whose budget is under
 /// one request or one token, then by a limit where the build counts none,
 /// and last by the lack of a build without the engine over worker lists.
 /// No host is refused a kind's budget: one that counts a limit trues up
@@ -324,13 +311,7 @@ pub(super) fn check_admissions(
             let path = format!("{}.scheduler.queues[{index}].order", at.0);
             deferred.note(path, TENANT_FAIR_WITH_NO_TENANT);
         }
-        // A part that follows the count of hosts needs a host that states
-        // one: under any other the admission would hand out nothing, for
-        // as long as the host ran.
         let follows = admission.share_is_auto();
-        if follows && !host.takes_auto_share {
-            deferred.note(at.field("share"), AUTO_WITH_NO_COUNT);
-        }
         // A limit in `enforce` refuses the request it has no room for. One
         // whose budget in this host is under one request, or under one
         // token, has room for a request on a full counter alone, and keeps
@@ -403,11 +384,13 @@ fn check_admission(
         // No load limit, no hold: a scheduler would say nothing.
         return Err(at.bad("scheduler", "written", SCHEDULER_WITH_NO_LOAD_LIMIT));
     }
-    // A word at `share` is `auto` alone, and a number is a part of one.
-    if let Some(word) = admission.share_word().filter(|word| *word != AUTO_SHARE) {
-        return Err(at.bad("share", word, SHARE_FORM));
-    }
-    if !(admission.share > 0.0 && admission.share <= 1.0) {
+    // A number at `share` is a part of one. The read of the key took no
+    // word but `auto` beside a number, and no written 0.
+    let part_of_one = |share: f64| share > 0.0 && share <= 1.0;
+    if admission
+        .share_stated()
+        .is_some_and(|share| !part_of_one(share))
+    {
         return Err(at.bad("share", admission.share, SHARE_FORM));
     }
     check_limits(&admission.rate_limits, at)?;

@@ -263,14 +263,16 @@
 //! the limits' name. The count beside the run under `enforce` sets a
 //! refused request against a passed one.
 //!
-//! `--hosts N`: each admission of the run writes `share: auto`. The run's
-//! host says that it states the count of hosts, states `N` to each engine
-//! ahead of the run, and runs one upkeep behind the word ([`counted`]): the
-//! run's requests read a part of 1 over `N`. Beside `--admission held` the
+//! `--hosts N`: the run's host says that it states the count of hosts,
+//! states `N` to each engine ahead of the run, and runs one upkeep behind
+//! the word ([`counted`]). Each admission of the run leaves `share` out,
+//! which reads `auto`: the run's requests read a part of 1 over `N`. A
+//! run without the switch states no count: its host is one host alone, and
+//! each admission is built at the whole. Beside `--admission held` the
 //! hold stays in `count-only`, and its requests book their part as under
 //! `shared`: at `--hosts 1` the count beside the same run without the
-//! switch is what the word costs beside a share that the document leaves
-//! at the whole. Beside `--limit` each limit reads its budget in force,
+//! switch is what a host that states its count pays beside one that stands
+//! alone. Beside `--limit` each limit reads its budget in force,
 //! and the count beside the same run without the switch is that read. A
 //! run that names an admission or a limit takes the switch, and no run of
 //! the two words of `shared`: their admission writes a number.
@@ -797,11 +799,10 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             written.push(limits);
         }
     }
-    // Under `--hosts` each admission of the run writes `share: auto`: the
-    // one of the load limits, and the one of limits that stand apart.
-    let auto = (run.hosts != 0).then_some(r#""share":"auto""#);
-    assert!(auto.is_none() || !run.shared, "--hosts: no run of `shared`");
-    written.extend(auto.map(str::to_owned));
+    // Each admission of the run leaves `share` out but under `shared`,
+    // and so reads `auto`: the one of the load limits, and the one of
+    // limits that stand apart. Under `--hosts` its part follows the count.
+    assert!(run.hosts == 0 || !run.shared, "--hosts: no run of `shared`");
     let named = |name: &str| Some(BindingAdmission::Named(name.to_owned()));
     // The admission `batch` states the run's load limits, and its rate
     // limits where they stand at the cell's own binding. A run that names
@@ -847,8 +848,7 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         document.admissions.insert("batch".to_owned(), admission);
     }
     if let Some(limits) = apart {
-        let share = auto.map_or_else(String::new, |share| format!("{share},"));
-        let limited = format!("{{{share}{limits}}}");
+        let limited = format!("{{{limits}}}");
         let limited = serde_json::from_str(&limited).expect("an admission");
         document.admissions.insert("limited".to_owned(), limited);
     }

@@ -14,8 +14,9 @@ use super::{
     hosted, load_limits_of, paired, pool, request, side, stock,
 };
 use crate::{
-    document::spec::{AdmissionMode, AppliedSpec, PolicySpec, ShareWritten, AUTO_SHARE},
+    document::spec::{AdmissionMode, AppliedSpec, PolicySpec},
     engine::{
+        framework::admission::edges::tests::logged,
         in_process::{lists::PublishedList, task::tests::MODEL, InProcess, WorkerLists},
         DecisionEngine, PartnerClasses, PlaceRequest, Prompt, Ticket, Turn, Unplaced,
     },
@@ -440,13 +441,14 @@ fn stating_hosts() -> StageRegistry {
 }
 
 /// `document` under the generation `number`, with the load limit of
-/// [`queued_and_sent`] under `enforce`, whose admission writes
-/// `share: auto`, as a host that states the count of hosts applies it.
+/// [`queued_and_sent`] under `enforce`, whose admission leaves `share`
+/// out and so reads `auto`, as a host that states the count of hosts
+/// applies it.
 fn following(mut document: PolicySpec, number: u64) -> AppliedSpec {
     document.view.max_report_age_ms = Some(15_000);
     let mut document = admitting(document, number, queued_and_sent());
     for admission in document.admissions.values_mut() {
-        admission.share_written = ShareWritten::Word(AUTO_SHARE.to_owned());
+        assert!(admission.share_is_auto(), "a share left out");
         let scheduler = admission.scheduler.as_mut().expect("a scheduler");
         scheduler.mode = AdmissionMode::Enforce;
     }
@@ -555,13 +557,13 @@ fn a_document_put_in_force_stands_at_the_count_stated_before_it() {
 }
 
 /// The engine says whether it reads `auto` as a share of 0 for want of a
-/// count: under a document whose live admission writes the word, until
-/// the upkeep's pass behind the host's first count. The call alone ends
+/// count: under a document whose live admission has a share of `auto`,
+/// until the upkeep's pass behind the host's first count. The call alone ends
 /// no wait: the amounts stand at no count until that pass, and a host
 /// that turned ready at the call would send its requests into the wait.
-/// A document that writes no `auto` never waits, whatever was or was not
-/// stated: a number, no admission at all, and an `auto` that no binding
-/// names.
+/// A document with no such admission never waits, whatever was or was
+/// not stated: a number, no admission at all, and an `auto` that no
+/// binding names.
 #[test]
 fn an_engine_awaits_a_count_under_auto_alone() {
     let engine = auto();
@@ -581,9 +583,6 @@ fn an_engine_awaits_a_count_under_auto_alone() {
         document
     };
     let mut unnamed = admitting(aged(), 1, queued_and_sent());
-    for admission in unnamed.admissions.values_mut() {
-        admission.share_written = ShareWritten::Word(AUTO_SHARE.to_owned());
-    }
     unnamed.bindings[0].admission = None;
     let plain = stock("round_robin");
     let numbered = at_a_share(aged(), 0.5, queued_and_sent());
@@ -595,8 +594,9 @@ fn an_engine_awaits_a_count_under_auto_alone() {
         assert!(!engine.awaits_hosts(), "a count stated");
     }
 
-    // A document that writes the word, put in force on an engine that was
-    // told no count, waits; one that writes none behind it does not.
+    // A document whose live admission has the share, put in force on an
+    // engine that was told no count, waits; one with no admission behind
+    // it does not.
     let engine = InProcess::new(applied_plain(1));
     assert!(!engine.awaits_hosts());
     engine
@@ -606,8 +606,8 @@ fn an_engine_awaits_a_count_under_auto_alone() {
     engine.apply(applied_plain(3)).expect("a later generation");
     assert!(!engine.awaits_hosts());
 
-    // On an engine that was told a count, a document that writes the word
-    // stands at it from its start: no pass of the upkeep between.
+    // On an engine that was told a count, a document of that share stands
+    // at it from its start: no pass of the upkeep between.
     engine.set_hosts(count(2));
     engine
         .apply(following(stock("round_robin"), 4))
@@ -624,10 +624,7 @@ fn an_engine_awaits_a_count_under_auto_alone() {
 fn a_count_only_hold_under_auto_counts_what_it_would_hold_until_a_count() {
     let mut document = stock("round_robin");
     document.view.max_report_age_ms = Some(15_000);
-    let mut document = admitting(document, 1, queued_and_sent());
-    for admission in document.admissions.values_mut() {
-        admission.share_written = ShareWritten::Word(AUTO_SHARE.to_owned());
-    }
+    let document = admitting(document, 1, queued_and_sent());
     let catalog = StageRegistry::builtin()
         .stating_priorities()
         .stating_hosts();
@@ -651,6 +648,70 @@ fn a_count_only_hold_under_auto_counts_what_it_would_hold_until_a_count() {
         "the whole room at one host"
     );
     drop(flying);
+}
+
+/// A host that states no count of hosts is one host alone. An admission
+/// whose `share` is `auto` takes the whole there, the word written or the
+/// key left out, and awaits no count: the whole room of 24 passes. A
+/// count stated to such an engine turns nothing, since its catalog does
+/// not say that it states one. The engine says that it stands alone in
+/// one line at the document's start, and in no warning. A host that
+/// states its count says no such line, and neither does a document whose
+/// admission writes a number.
+#[test]
+fn a_host_that_states_no_count_is_one_host_alone() {
+    let aged = || {
+        let mut document = stock("round_robin");
+        document.view.max_report_age_ms = Some(15_000);
+        document
+    };
+    let enforced = |mut document: PolicySpec| {
+        for admission in document.admissions.values_mut() {
+            let scheduler = admission.scheduler.as_mut().expect("a scheduler");
+            scheduler.mode = AdmissionMode::Enforce;
+        }
+        document
+    };
+    let alone = || {
+        StageRegistry::builtin()
+            .stating_priorities()
+            .holding_requests()
+    };
+    let left_out = enforced(admitting(aged(), 1, queued_and_sent()));
+    let mut written = left_out.clone();
+    for admission in written.admissions.values_mut() {
+        assert!(admission.share_is_auto(), "a share left out");
+        admission.share = 0.0;
+    }
+    assert_eq!(written, left_out, "the word is what a share left out reads");
+    let applied = AppliedSpec::validate_in(&left_out, &alone(), &[]);
+    let applied = applied.expect("the document validates");
+    let said = logged(|| InProcess::warn_of_start(&applied));
+    let ours: Vec<&str> = said
+        .lines()
+        .filter(|row| row.contains("one host alone"))
+        .collect();
+    assert_eq!(ours.len(), 1, "one line a start: {said}");
+    assert!(ours[0].contains(" INFO "), "and no warning: {said}");
+
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    assert!(!engine.awaits_hosts(), "a host alone awaits no count");
+    let (_list, members) = staffed(engine);
+    engine.set_hosts(count(4));
+    swept(engine);
+    assert!(!engine.awaits_hosts());
+    let flying = passing(engine, &members);
+    assert_eq!(flying.len(), 24, "the whole room, whatever count is stated");
+    drop(flying);
+
+    let counted = AppliedSpec::validate_in(&left_out, &stating_hosts(), &[]);
+    let numbered = at_a_share(aged(), 0.5, queued_and_sent());
+    let numbered = AppliedSpec::validate_in(&numbered, &alone(), &[]);
+    for quiet in [counted, numbered] {
+        let quiet = quiet.expect("the document validates");
+        let said = logged(|| InProcess::warn_of_start(&quiet));
+        assert!(!said.contains("one host alone"), "{said}");
+    }
 }
 
 /// The stock rotation under the generation `number`, with no admission.

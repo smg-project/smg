@@ -5,13 +5,10 @@
 use std::num::NonZeroU32;
 
 use super::*;
-use crate::{
-    document::spec::{ShareWritten, AUTO_SHARE},
-    engine::{
-        decision::{Decision, LimitAmount, Shed, ShedReason, Trace},
-        framework::limits::NoRoom,
-        in_process::{admitted::limited, unplaced::Unplaced},
-    },
+use crate::engine::{
+    decision::{Decision, LimitAmount, Shed, ShedReason, Trace},
+    framework::limits::NoRoom,
+    in_process::{admitted::limited, unplaced::Unplaced},
 };
 
 /// The answer for a request that a limit refused with the hint
@@ -431,8 +428,9 @@ fn a_pair_that_took_the_last_unit_is_placed_when_its_prefill_has_room() {
     );
 }
 
-/// Under `share: auto` a limit's budget follows the count of hosts that
-/// the engine's host states, from the upkeep's next pass on. Until a
+/// Under `share: auto`, which a `share` left out reads as, a limit's
+/// budget follows the count of hosts that the engine's host states, from
+/// the upkeep's next pass on. Until a
 /// first count the limit sheds each request under its own name, with a
 /// hint of one second. Four requests a minute are two a host at two
 /// hosts: two pass and the third is shed.
@@ -441,10 +439,11 @@ fn a_pair_that_took_the_last_unit_is_placed_when_its_prefill_has_room() {
 #[test]
 fn a_budget_under_auto_follows_the_count_of_hosts_at_the_upkeeps_pass() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 4, "mode": "enforce" }]);
-    let mut document = limiting(stock("round_robin"), 1, limits);
-    for admission in document.admissions.values_mut() {
-        admission.share_written = ShareWritten::Word(AUTO_SHARE.to_owned());
-    }
+    let document = limiting(stock("round_robin"), 1, limits);
+    let left_out = document.admissions.values();
+    assert!(left_out
+        .into_iter()
+        .all(|admission| admission.share_is_auto()));
     let catalog = StageRegistry::builtin()
         .stating_tenants()
         .stating_priorities()
@@ -504,10 +503,7 @@ fn a_budget_under_auto_follows_the_count_of_hosts_at_the_upkeeps_pass() {
 fn a_later_document_under_auto_keeps_what_the_standing_one_spent() {
     let following = |number: u64| {
         let limits = json!([{ "by": "admission", "requests_per_minute": 4, "mode": "enforce" }]);
-        let mut document = limiting(stock("round_robin"), number, limits);
-        for admission in document.admissions.values_mut() {
-            admission.share_written = ShareWritten::Word(AUTO_SHARE.to_owned());
-        }
+        let document = limiting(stock("round_robin"), number, limits);
         let catalog = StageRegistry::builtin()
             .stating_tenants()
             .stating_priorities()

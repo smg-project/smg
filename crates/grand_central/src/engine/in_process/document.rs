@@ -33,7 +33,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::{first_ask::FirstAsk, labels, loaded::Loaded, next_applied, InProcess};
 use crate::{
@@ -747,6 +747,26 @@ impl InForce {
         );
     }
 
+    /// One line at the document's start, and no warning, where an
+    /// admission that is on has a `share` of `auto`, written or left out,
+    /// and the host states no count of hosts
+    /// ([`StageRegistry::stating_hosts`](crate::stages::StageRegistry::stating_hosts)).
+    /// Such a host is one host alone: it takes the whole of each load
+    /// limit's room and of each rate limit's budget. Several such hosts
+    /// under one spec each take the whole, and nothing else says so.
+    ///
+    /// [`InProcess::warn_of_start`] says it behind the two warnings, once
+    /// for a document. No request says it.
+    fn say_of_one_host_alone(spec: &AppliedSpec) {
+        let admitted = spec.engine().admitted();
+        if admitted.is_some_and(|admitted| admitted.alone()) {
+            info!(
+                generation = spec.generation(),
+                "an admission's `share` is `auto` and this host states no count of hosts: it is one host alone, and takes the whole of each load limit and each rate limit"
+            );
+        }
+    }
+
     /// What the engine holds of `spec`, under the next number of the
     /// process.
     pub(super) fn of(mut spec: AppliedSpec) -> Self {
@@ -1450,7 +1470,10 @@ impl InProcess {
     /// two warnings of a document's start, each said once where the
     /// document earns it. One is for an estimate of uncached tokens that
     /// the document's view reads at 256 block hashes or fewer, and one for
-    /// a hash ring that no request of its binding can key.
+    /// a hash ring that no request of its binding can key. Behind them it
+    /// says one line, and no warning, where an admission's `share` is
+    /// `auto` and the host states no count of hosts: the host is one host
+    /// alone, and takes the whole.
     ///
     /// An engine says them by this function where it starts and where it
     /// puts a document in force, so a host that runs an engine does not
@@ -1461,6 +1484,7 @@ impl InProcess {
     pub fn warn_of_start(spec: &AppliedSpec) {
         InForce::warn_of_estimate_depth(spec);
         InForce::warn_of_keyless_rings(spec);
+        InForce::say_of_one_host_alone(spec);
     }
 
     /// Puts `spec` in force on the running engine: the next decision is

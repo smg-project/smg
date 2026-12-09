@@ -485,8 +485,9 @@ pub(crate) struct Hold {
     /// `count-only` it counts what it would hold.
     pub(crate) enforce: bool,
     /// The part of a load limit's room this host may use (`share`): the whole
-    /// of it for a host that reads no share. Under `share: auto` the
-    /// document writes no number, and the word here is zero
+    /// of it for a host that reads no share, and under `share: auto` for
+    /// a host that states no count of hosts. Under `share: auto` in a
+    /// host that states its count the word here is zero
     /// ([`Self::FOLLOWS`]): the part in force is the load limits' own
     /// ([`LoadLimits::own_bound`]).
     pub(crate) share: f64,

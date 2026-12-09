@@ -678,14 +678,15 @@ impl StageRegistry {
     /// request, and again at each change of it (`InProcess::set_hosts`,
     /// in a build with the `in-process` feature).
     ///
-    /// The validator takes an admission that is on and writes
-    /// `share: auto` over this catalog: its part of a load limit's room
-    /// and of a rate limit's budget is 1 over the count that the host
-    /// states, and nothing until it states one. Over any other catalog
-    /// that reads a share it refuses the word as not in this build, at
-    /// the admission's `share`: a host that states no count would hand
-    /// out nothing of such an admission, for as long as it ran. A
-    /// `share` that is a number asks nothing of the word.
+    /// The word tells a host that waits for its first count from one
+    /// that is alone. Over this catalog an admission that is on and has
+    /// a `share` of `auto`, written or left out, follows the count: its
+    /// part of a load limit's room and of a rate limit's budget is 1
+    /// over the count that the host states, and nothing until it states
+    /// one. Over any other catalog that reads a share the host is one
+    /// host alone: such an admission takes the whole, and the engine
+    /// says so in one line at the document's start. A `share` that is a
+    /// number asks nothing of the word.
     ///
     /// The standalone controller reads no admission's `share`: it takes
     /// `auto` as it takes a number, over whatever catalog it is handed,

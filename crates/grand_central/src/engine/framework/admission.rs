@@ -1700,6 +1700,10 @@ pub(crate) struct Admitted {
     /// ([`Self::hear_no_report`]). The load limits made behind the word
     /// bear it from their making ([`Self::load_limits`]).
     hears_no_report: AtomicBool,
+    /// Whether an admission that is on has a `share` of `auto` in a host
+    /// that states no count of hosts ([`Self::stand_alone`]): such a host
+    /// is one host alone, and the admission is built at the whole.
+    alone: bool,
     /// Whether an admission's part follows the count of hosts that decide
     /// alone (`share: auto`): a limit of it ([`Limit::follows`]), or its
     /// hold ([`Hold::follows`]). Said once, where the admission is turned
@@ -1737,6 +1741,7 @@ impl Admitted {
             listed_born: AtomicU64::new(0),
             keeps: false,
             hears_no_report: AtomicBool::new(false),
+            alone: false,
             follows: false,
             hosts: AtomicU32::new(0),
             turning: Mutex::default(),
@@ -2276,6 +2281,21 @@ impl Admitted {
                 limit.say(&limited.name, place);
             }
         }
+    }
+
+    /// Says that an admission of the document has a `share` of `auto` in
+    /// a host that states no count of hosts: the validator says it where
+    /// it builds such an admission at the whole ([`Self::alone`]).
+    pub(crate) fn stand_alone(&mut self) {
+        self.alone = true;
+    }
+
+    /// Whether an admission that is on has a `share` of `auto` in a host
+    /// that states no count of hosts. Such a host is one host alone and
+    /// takes the whole of each amount, and the engine says so in one line
+    /// at the document's start.
+    pub(crate) fn alone(&self) -> bool {
+        self.alone
     }
 
     /// Whether an admission's part follows the count of hosts that decide

@@ -2842,7 +2842,6 @@ impl PolicySpec {
             states_tenants: stated.tenants,
             sizes_by_estimate: cfg!(feature = "in-process"),
             asks_by_frames: catalog.states_places_by_frames(),
-            takes_auto_share: catalog.states_hosts() || !catalog.reads_share(),
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
         // The tenants' highest bands, beside the admissions that hold by
@@ -2865,8 +2864,8 @@ impl PolicySpec {
         #[cfg(feature = "in-process")]
         let admitted = {
             let sent = |settings| build.count_sent(settings);
-            let shared = catalog.reads_share();
-            load_limits::admitted_of(self, &signal_columns, sent, shared, &mut deferred)?
+            let share = load_limits::HostShare::of(catalog.reads_share(), catalog.states_hosts());
+            load_limits::admitted_of(self, &signal_columns, sent, share, &mut deferred)?
         };
         #[cfg(feature = "in-process")]
         if let Some((loads, sizes)) = admitted.as_ref().map(|admitted| admitted.needs()) {

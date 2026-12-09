@@ -1749,8 +1749,8 @@ impl InProcess {
     /// The call is one store. The engine's own task states the amounts
     /// of the document in force anew at its next upkeep
     /// ([`DecisionEngine::sweep`](crate::engine::DecisionEngine::sweep)),
-    /// as a pushed spec's amounts apply: the part of each admission that
-    /// writes `auto` is 1 over the count, of a load limit's room and of
+    /// as a pushed spec's amounts apply: the part of each admission whose
+    /// `share` is `auto` is 1 over the count, of a load limit's room and of
     /// a rate limit's budget alike. A rate limit's counters keep what
     /// was spent and are settled at that instant. A larger part opens
     /// room at once. Under a smaller one nothing placed is taken back:
@@ -1767,8 +1767,10 @@ impl InProcess {
     /// engine reads `auto` as a share of 0 ([`Self::awaits_hosts`]): a
     /// rate limit of such an admission keeps each request out with a
     /// retry hint of one second, and a load limit passes one request
-    /// where its room holds it. A document none of whose admissions
-    /// writes `auto` reads no count.
+    /// where its room holds it. A document none of whose admissions has
+    /// a `share` of `auto` reads no count. Neither does a host that does
+    /// not say the word: it is one host alone, and `auto` is the whole
+    /// there.
     ///
     /// A scrape reads the count stated last (`smg_policy_hosts`,
     /// [`Self::render_series`]).
@@ -1778,15 +1780,18 @@ impl InProcess {
 
     /// Whether the engine reads a `share: auto` as a share of 0 for
     /// want of a count: an admission of the document in force that a
-    /// binding names writes the word, in a host that reads a share, and
-    /// the amounts of that document stand at no count of hosts yet. A
+    /// binding names has a `share` of `auto`, written or left out, in a
+    /// host that says it states the count of hosts
+    /// ([`StageRegistry::stating_hosts`](crate::stages::StageRegistry::stating_hosts)),
+    /// and the amounts of that document stand at no count of hosts yet. A
     /// count that the host states ([`Self::set_hosts`]) is put in force
     /// at the engine's next upkeep, so the answer turns `false` at that
     /// pass, a second behind the first count at the most, and not at
     /// the call. A document put in force later stands at the count
     /// from its start ([`Self::apply`]). It is `false` under a document
-    /// none of whose live admissions writes the word, whatever was
-    /// stated.
+    /// none of whose live admissions has such a share, whatever was
+    /// stated, and in a host that does not say the word: that host is
+    /// one host alone.
     ///
     /// Such an admission hands out nothing of its part meanwhile. A
     /// host asks it ahead of its first request, as a gateway's

@@ -2027,35 +2027,30 @@ impl AdmissionScheduler {
 /// load limits' sums for each model. An admission that a binding names is
 /// on. One that no binding names is checked for its shape and does
 /// nothing.
-// The type reads and writes itself by hand, around the derived read and
-// write of its fields (`remote = "Self"` makes the two derived ones plain
-// functions of the type): the key `share` holds a number or a word, and the
-// number stands in a field of its own.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, remote = "Self")]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Admission {
     /// The part of a load limit's room and of a rate limit's budget one
-    /// host may use, where several hosts decide alone, as a number: above
-    /// 0, at most 1. It reads 1 where the document leaves `share` out, and
-    /// where the document writes `auto` ([`Self::share_is_auto`]).
-    ///
-    /// A program that writes a number here states that number: the word
-    /// `auto` stands only while the field reads 1.
-    #[serde(skip, default = "Admission::whole_share")]
-    pub share: f64,
-    /// The part of a load limit's room and of a rate limit's budget one
     /// host may use, where several hosts decide alone: a number above 0,
-    /// at most 1 (default 1), or `auto`. Under `auto` the part is 1 over
+    /// at most 1, or `auto`, the default. Under `auto` the part is 1 over
     /// the count of hosts that decide alone under the spec, as each host
-    /// states it to its engine. A host that stated no count yet hands
-    /// out nothing of its part.
+    /// states it to its engine. A host that states a count hands out
+    /// nothing of its part until its first. A host that states none is
+    /// one host alone, and its part is the whole.
+    ///
+    /// The field reads 0 under `auto`, written or left out
+    /// ([`Self::share_is_auto`]): no number that a document can write. A
+    /// program that writes a number here states that number, and 1 is
+    /// the whole.
     #[serde(
-        rename = "share",
         default,
-        skip_serializing_if = "ShareWritten::is_nothing"
+        deserialize_with = "share_read",
+        serialize_with = "share_written",
+        skip_serializing_if = "share_follows"
     )]
-    pub(crate) share_written: ShareWritten,
+    #[schemars(with = "AdmissionShare")]
+    pub share: f64,
     /// The rate limits: at most 4, each a budget for a minute. A key with
     /// nothing under it, and an empty list, read as the key left out.
     #[serde(
@@ -2145,72 +2140,24 @@ impl Admission {
         )
     }
 
-    /// Whether the document writes `share: auto`: the admission's part of
-    /// a load limit's room and of a rate limit's budget then follows the
-    /// count of hosts that decide alone under the spec, 1 over that count,
-    /// as the host of each engine states it. The field `share` reads 1
-    /// under the word.
+    /// Whether the admission's part follows the count of hosts that
+    /// decide alone under the spec: the document writes `share: auto` or
+    /// leaves `share` out, and the field `share` reads 0. The part is
+    /// then 1 over that count, of a load limit's room and of a rate
+    /// limit's budget, as the host of each engine states it, and the
+    /// whole in a host that states no count.
     ///
-    /// A program that writes another number into the field states that
-    /// number, and the word stands no more.
+    /// A program that writes a number into the field states that number,
+    /// and the part follows no count.
     #[must_use]
     pub fn share_is_auto(&self) -> bool {
-        self.share_word() == Some(AUTO_SHARE)
+        share_follows(&self.share)
     }
 
-    /// The word the document writes at `share`, where it writes one and
-    /// the field `share` still reads 1 as the word left it: `auto`, or a
-    /// word that the validator refuses.
-    pub(crate) fn share_word(&self) -> Option<&str> {
-        match &self.share_written {
-            ShareWritten::Word(word) if Self::is_whole_share(self.share) => Some(word),
-            _ => None,
-        }
-    }
-
-    const fn whole_share() -> f64 {
-        1.0
-    }
-
-    fn is_whole_share(share: f64) -> bool {
-        share.to_bits() == Self::whole_share().to_bits()
-    }
-
-    /// What the admission writes at `share`: its word where that one
-    /// stands ([`Self::share_word`]), nothing at the whole share, which is
-    /// the default, and else the number of the field.
-    fn share_to_write(&self) -> ShareWritten {
-        match self.share_word() {
-            Some(word) => ShareWritten::Word(word.to_owned()),
-            None if Self::is_whole_share(self.share) => ShareWritten::Nothing,
-            None => ShareWritten::Number(self.share),
-        }
-    }
-}
-
-// The derived write of the fields, with the key `share` as the admission
-// states it now: a program may have written the field `share` since the
-// document was read.
-impl Serialize for Admission {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let written = Self {
-            share_written: self.share_to_write(),
-            ..self.clone()
-        };
-        Self::serialize(&written, serializer)
-    }
-}
-
-// The derived read of the fields, then a number that the document wrote at
-// `share` moves to the field of that name: no number stays beside it.
-impl<'de> Deserialize<'de> for Admission {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut admission = Self::deserialize(deserializer)?;
-        if let ShareWritten::Number(number) = admission.share_written {
-            admission.share = number;
-            admission.share_written = ShareWritten::Nothing;
-        }
-        Ok(admission)
+    /// The part that the admission states by a number: `None` under
+    /// `auto` ([`Self::share_is_auto`]).
+    pub(crate) fn share_stated(&self) -> Option<f64> {
+        (!self.share_is_auto()).then_some(self.share)
     }
 }
 
@@ -2218,77 +2165,90 @@ impl<'de> Deserialize<'de> for Admission {
 /// follows the count of hosts ([`Admission::share_is_auto`]).
 pub(crate) const AUTO_SHARE: &str = "auto";
 
-/// What a document writes at an admission's `share`, as the read of the
-/// key takes it: a number, or a word. The one word a document may write is
-/// `auto`. Any other is kept as written, so the validator refuses it by
-/// its path.
-///
-/// An admission holds a number here only between the read of the key and
-/// the end of its own read, which moves the number to the field `share`,
-/// and while it is written.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) enum ShareWritten {
-    /// The key is left out, or the document wrote a number, which stands
-    /// in the field `share`.
-    #[default]
-    Nothing,
-    /// A number, on its way to the field `share` or to a document's text.
-    Number(f64),
-    /// A word: `auto`, or one that no build takes.
-    Word(String),
+/// What an admission's `share` takes, as the read of the key says it
+/// where it refuses.
+const SHARE_READ: &str = "a number above 0, at most 1, or the word `auto`";
+
+/// Whether an admission's field `share` reads as the word `auto`
+/// ([`Admission::share_is_auto`]): 0, which no document writes as a
+/// number.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the signature serde's `skip_serializing_if` calls"
+)]
+fn share_follows(share: &f64) -> bool {
+    *share == 0.0
 }
 
-impl ShareWritten {
-    /// Whether nothing is written: the admission leaves the key out.
-    fn is_nothing(&self) -> bool {
-        matches!(self, Self::Nothing)
-    }
-}
+/// Reads an admission's `share`: a number as the document writes it, and
+/// the word `auto` as 0 ([`Admission::share_is_auto`]). A written 0 is
+/// refused here, where it would read as the word, and so is any other
+/// word. Any other number goes on to the validator, which refuses one
+/// that is no part of one.
+fn share_read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    struct AsWritten;
 
-impl Serialize for ShareWritten {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            // An admission leaves the key out, and asks nothing here.
-            Self::Nothing => serializer.serialize_unit(),
-            Self::Number(number) => serializer.serialize_f64(*number),
-            Self::Word(word) => serializer.serialize_str(word),
-        }
-    }
-}
+    impl Visitor<'_> for AsWritten {
+        type Value = f64;
 
-impl<'de> Deserialize<'de> for ShareWritten {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct AsWritten;
-
-        impl Visitor<'_> for AsWritten {
-            type Value = ShareWritten;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a number above 0, at most 1, or the word `auto`")
-            }
-
-            fn visit_f64<E: de::Error>(self, number: f64) -> Result<Self::Value, E> {
-                Ok(ShareWritten::Number(number))
-            }
-
-            fn visit_i64<E: de::Error>(self, number: i64) -> Result<Self::Value, E> {
-                self.visit_f64(number as f64)
-            }
-
-            fn visit_u64<E: de::Error>(self, number: u64) -> Result<Self::Value, E> {
-                self.visit_f64(number as f64)
-            }
-
-            fn visit_str<E: de::Error>(self, word: &str) -> Result<Self::Value, E> {
-                Ok(ShareWritten::Word(word.to_owned()))
-            }
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(SHARE_READ)
         }
 
-        deserializer.deserialize_any(AsWritten)
+        fn visit_f64<E: de::Error>(self, number: f64) -> Result<Self::Value, E> {
+            if share_follows(&number) {
+                return Err(E::invalid_value(de::Unexpected::Float(number), &self));
+            }
+            Ok(number)
+        }
+
+        fn visit_i64<E: de::Error>(self, number: i64) -> Result<Self::Value, E> {
+            if number == 0 {
+                return Err(E::invalid_value(de::Unexpected::Signed(number), &self));
+            }
+            Ok(number as f64)
+        }
+
+        fn visit_u64<E: de::Error>(self, number: u64) -> Result<Self::Value, E> {
+            if number == 0 {
+                return Err(E::invalid_value(de::Unexpected::Unsigned(number), &self));
+            }
+            Ok(number as f64)
+        }
+
+        fn visit_str<E: de::Error>(self, word: &str) -> Result<Self::Value, E> {
+            if word == AUTO_SHARE {
+                Ok(0.0)
+            } else {
+                Err(E::invalid_value(de::Unexpected::Str(word), &self))
+            }
+        }
+    }
+
+    deserializer.deserialize_any(AsWritten)
+}
+
+/// Writes an admission's `share`: the field's number, or the word `auto`
+/// where the field reads as it. An admission leaves the key out under
+/// `auto`, which is the default, so the word is written for the schema's
+/// default alone.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the signature serde's `serialize_with` calls"
+)]
+fn share_written<S: Serializer>(share: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    if share_follows(share) {
+        serializer.serialize_str(AUTO_SHARE)
+    } else {
+        serializer.serialize_f64(*share)
     }
 }
 
-impl JsonSchema for ShareWritten {
+/// The schema of an admission's `share`: a number above 0, at most 1, or
+/// the word `auto`.
+struct AdmissionShare;
+
+impl JsonSchema for AdmissionShare {
     fn inline_schema() -> bool {
         true
     }

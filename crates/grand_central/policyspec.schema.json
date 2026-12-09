@@ -1352,7 +1352,7 @@
       "type": "object",
       "properties": {
         "share": {
-          "description": "The part of a load limit's room and of a rate limit's budget one\nhost may use, where several hosts decide alone: a number above 0,\nat most 1 (default 1), or `auto`. Under `auto` the part is 1 over\nthe count of hosts that decide alone under the spec, as each host\nstates it to its engine. A host that stated no count yet hands\nout nothing of its part.",
+          "description": "The part of a load limit's room and of a rate limit's budget one\nhost may use, where several hosts decide alone: a number above 0,\nat most 1, or `auto`, the default. Under `auto` the part is 1 over\nthe count of hosts that decide alone under the spec, as each host\nstates it to its engine. A host that states a count hands out\nnothing of its part until its first. A host that states none is\none host alone, and its part is the whole.\n\nThe field reads 0 under `auto`, written or left out\n([`Self::share_is_auto`]): no number that a document can write. A\nprogram that writes a number here states that number, and 1 is\nthe whole.",
           "anyOf": [
             {
               "type": "number",
