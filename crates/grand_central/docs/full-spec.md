@@ -182,7 +182,7 @@ admissions:                        # at most 16
           size:                    # required; the most requests held in the queue at one time
           timeout_ms:              # required; the longest that a request waits in the queue
           limit_percent: 100       # the queue's own ceiling: its requests pass while a worker is under this percent of each load limit;
-                                   # not above that of the queue over it
+                                   # a whole number, 1 to 100; not above that of the queue over it
           starvation_threshold_ms: # the age at which the queue's first request goes ahead of higher priorities; unset = it never does
           order: fifo              # fifo | first-fit | best-fit | smallest-first | tenant-fair: which waiting request goes next
           can_preempt: false       # true: its request that would wait may evict a request of a lower queue

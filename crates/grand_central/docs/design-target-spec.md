@@ -591,7 +591,7 @@ A request of the lower queue passes while a worker's load is under 6.
 A request of the upper queue passes while a worker's load is under 10.
 So the last 4 of every worker stay free for the upper queue.
 
-A queue's percent is never above that of the queue over it.
+A queue's percent is a whole number from 1 to 100, and never above that of the queue over it.
 The filter `has-capacity` judges a worker by the same percent for a request of that queue.
 It judges by the whole limit for a request whose priority has no queue.
 
