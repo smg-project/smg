@@ -252,13 +252,15 @@ impl<G: Generation> Objects<G> {
     /// told next life is laid so too ([`Self::follow_at`]). A row that
     /// the pass lays and that reads pending as built is admitted anew in
     /// the replacement itself ([`OldLife::HandsOnAnew`]), under another
-    /// id or under its own: its probes are counted anew, and it reads
-    /// pending there. A drain's mark on the object it is laid over is
-    /// cleared in that write, so no status follows the replacement. A
-    /// row that stands as its object states it is not laid: its status
-    /// follows by the pass of the cut's statuses, and its counts stand.
-    /// A restore ends the standing object first: it lays another
-    /// history's rows whole.
+    /// id or under its own: its probes are counted anew. Where the holder
+    /// laid the object that stood, the row reads pending there: a drain's
+    /// mark on that object is cleared in that write, and no status
+    /// follows the replacement. A mark on another writer's object can
+    /// stand through the write, and the pending status then follows it
+    /// ([`Self::put_beside`]). A row that stands as its object states it
+    /// is not laid: its status follows by the pass of the cut's
+    /// statuses, and its counts stand. A restore ends the standing
+    /// object first: it lays another history's rows whole.
     #[cfg_attr(
         not(any(test, feature = "follower")),
         expect(dead_code, reason = "a gateway's watcher lays its snapshot here")
