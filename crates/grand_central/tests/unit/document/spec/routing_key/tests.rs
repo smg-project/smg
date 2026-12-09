@@ -619,20 +619,21 @@ mod issued {
     }
 }
 
-/// Bindings that name one sessions rule and write no `routing_key` read
-/// the rule's own headers. An applied spec builds the rule's sources once,
-/// and each such binding holds that one list: a rule of many headers
-/// under many bindings is built as one rule. A binding with a
-/// `routing_key` of its own holds its own list.
+/// Under a view that writes no `routing_key`, bindings that name one
+/// sessions rule read the rule's own headers. An applied spec builds the
+/// rule's sources once, and each such binding holds that one list: a rule
+/// of many headers under many bindings is built as one rule. A binding
+/// that names another rule holds that rule's list, though it reads the
+/// same header.
 #[test]
 fn the_bindings_of_one_rule_share_the_rules_sources() {
     let document: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},"profiles":{"p":{"pick":"best"}},
-            "sessions":{"sticky":{"sticky_header":"x-talk"},"keyed":{"ttl_s":600}},
+            "sessions":{"sticky":{"sticky_header":"x-talk"},
+                        "other":{"sticky_header":"x-talk","ttl_s":600}},
             "bindings":[{"match":{"model":"code/*"},"profile":"p","sessions":"sticky"},
                         {"match":{"model":"chat/*"},"profile":"p","sessions":"sticky"},
-                        {"match":{"model":"*"},"profile":"p","sessions":"keyed",
-                         "routing_key":{"sources":[{"header":"x-talk"}]}}]}"#,
+                        {"match":{"model":"*"},"profile":"p","sessions":"other"}]}"#,
     )
     .expect("a well-formed document");
     // The one builder of the bindings' sources, which the validator's two
@@ -661,4 +662,43 @@ fn the_bindings_of_one_rule_share_the_rules_sources() {
     let (code, chat, rest) = (of("code/a"), of("chat/a"), of("other"));
     assert!(Arc::ptr_eq(&code.sources, &chat.sources));
     assert!(!Arc::ptr_eq(&code.sources, &rest.sources));
+}
+
+/// Under the view's `routing_key` every binding reads the spec's one
+/// block, and its sources follow one word of the binding alone: whether
+/// the rule it names issues a session id. So the block is built twice at
+/// most, and the bindings share one of the two lists, whatever rules they
+/// name: a spec of many bindings holds its sources once.
+#[test]
+fn the_bindings_share_each_form_of_the_views_block() {
+    let document: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}},
+            "view":{"routing_key":{"sources":[{"header":"x-session-id"}]}},
+            "sessions":{"plain":{"ttl_s":600},
+                        "issuing":{"issue_session_id":true},
+                        "lasting":{"issue_session_id":true,"ttl_s":7200}},
+            "bindings":[{"match":{"model":"a"},"profile":"p"},
+                        {"match":{"model":"b"},"profile":"p","sessions":"plain"},
+                        {"match":{"model":"c"},"profile":"p","sessions":"issuing"},
+                        {"match":{"model":"d"},"profile":"p","sessions":"lasting"}]}"#,
+    )
+    .expect("a well-formed document");
+    let built = KeySources::of_bindings(&document);
+    let [Some(bare), Some(ruled), Some(issuing), Some(lasting)] = &*built else {
+        panic!("four bindings with sources: {built:?}");
+    };
+    assert!(Arc::ptr_eq(&bare.sources, &ruled.sources));
+    assert!(Arc::ptr_eq(&issuing.sources, &lasting.sources));
+    assert!(!Arc::ptr_eq(&bare.sources, &issuing.sources));
+    assert_eq!(bare.issues(), None);
+    assert_eq!(issuing.issues(), Some("x-session-id"));
+    // A document that writes no binding is decided under one binding of
+    // its one profile, which reads the block too.
+    let mut unwritten = document;
+    unwritten.bindings.clear();
+    let built = KeySources::of_bindings(&unwritten);
+    let [Some(implied)] = &*built else {
+        panic!("the one implied binding's sources: {built:?}");
+    };
+    assert_eq!(implied.headers().collect::<Vec<_>>(), ["x-session-id"]);
 }
