@@ -111,10 +111,10 @@ async fn a_run_of_no_cell_or_of_two_cells_in_one_folder_is_refused() {
     let out = root.path().join("out");
     // A name that no cell carries, and no cell at all: either run would run
     // nothing and pass.
-    let unknown = ["plans/onyl".to_string()];
+    let unknown = ["plans/absent".to_string()];
     let refused = run(vec![only.clone()], &unknown, stand_ins(out.clone())).await;
     let refused = format!("{:#}", refused.unwrap_err());
-    assert_eq!(refused, "no cell is named `plans/onyl`");
+    assert_eq!(refused, "no cell is named `plans/absent`");
     let refused = run(Vec::new(), &[], stand_ins(out.clone())).await;
     assert_eq!(format!("{:#}", refused.unwrap_err()), "no cell to run");
     // No run was made: its folder does not stand.
