@@ -672,6 +672,9 @@ impl List {
 /// beside each bound, with no slack.
 #[derive(Clone, Copy, Debug)]
 struct Lack {
+    /// Whether the load limit sizes a request. One that sizes none lacks
+    /// nothing, whatever its use: it only gates.
+    sizes: bool,
     /// What this host added, in whole numbers: its requests, their tokens
     /// and their tokens left to prefill ([`LoadLimits::counted`]).
     added: [i64; 3],
@@ -694,14 +697,16 @@ struct Lack {
 }
 
 impl Lack {
-    /// A load limit that sizes no request lacks nothing.
+    /// A load limit that sizes no request lacks nothing. Every word of it
+    /// is zero, so the lacks of an arrival are laid by one clearing.
     const NONE: Self = Self {
+        sizes: false,
         added: [0; 3],
         held: 0.0,
         sent: 0.0,
-        ceiling: f64::INFINITY,
+        ceiling: 0.0,
         asked: 0.0,
-        bound: f64::INFINITY,
+        bound: 0.0,
         shared: false,
     };
 
@@ -728,6 +733,9 @@ impl Lack {
     /// be the worse error. Where the counts hold the request, every size
     /// passes.
     fn ends_with(&self, limits: &LoadLimits, rule: &LoadLimitRule, freed: [i64; 3]) -> bool {
+        if !self.sizes {
+            return true;
+        }
         let whole = (0..3).all(|at| self.added[at] >= freed[at]);
         let taken = if whole { freed } else { [0; 3] };
         let weigh = |[requests, tokens, left]: [i64; 3]| {
@@ -773,8 +781,10 @@ impl LoadLimits {
     /// the load limit would stand at its ceiling behind that end: the
     /// booking closes there. A load limit that sizes no request lacks
     /// nothing, whatever its use: it only gates.
-    fn lacks(&self, part: impl Booked, pools: u8) -> [Lack; RULES] {
-        let mut lacks = [Lack::NONE; RULES];
+    ///
+    /// The lacks are written into `lacks`, which stands cleared
+    /// ([`Lack::NONE`]): no list is handed back as a value.
+    fn lacks(&self, part: impl Booked, pools: u8, lacks: &mut [Lack; RULES]) {
         let shared = self.hold.share < 1.0;
         let limits = self.rules.iter().zip(&self.sums);
         for (lack, (rule, sums)) in lacks.iter_mut().zip(limits) {
@@ -799,6 +809,7 @@ impl LoadLimits {
             let ceiling = self.hold.entries.ceiling_of(part.level(), whole);
             let within = fits(asked, whole, 0.0);
             *lack = Lack {
+                sizes: true,
                 added: [requests, tokens, left],
                 held,
                 sent,
@@ -812,7 +823,6 @@ impl LoadLimits {
                 shared: shared && within,
             };
         }
-        lacks
     }
 
     /// What an arrival of `band` has to do behind the filing of its ticket,
@@ -867,12 +877,13 @@ impl LoadLimits {
             return None;
         }
         let level = self.hold.entries.level_of(band);
-        let lacks = if self.sized() {
+        let mut lacks = [Lack::NONE; RULES];
+        if self.sized() {
             let part = Left(part);
-            self.lacks(Under { part, level }, pools)
+            self.lacks(Under { part, level }, pools, &mut lacks);
         } else {
-            self.lacks(Under { part, level }, pools)
-        };
+            self.lacks(Under { part, level }, pools, &mut lacks);
+        }
         // A load limit whose sends take no end frees nothing: the arrival
         // must fit there as it stands.
         let mut limits = self.rules.iter().zip(&lacks);
