@@ -194,8 +194,11 @@ impl InProcess {
     ///   keeps one snapshot, so of two reports of one worker the task took
     ///   no snapshot between, the earlier is told to no stage. A request
     ///   that gives a snapshot of its own can show its decision a report
-    ///   ahead of the telling. A stage's panic at a report, and a report's
-    ///   conversion that panics, are held and counted
+    ///   ahead of the telling. So can a document that comes in force
+    ///   behind a snapshot the task kept ([`Self::apply`]): the stages it
+    ///   built new hear the reports at the task's next upkeep. A stage's
+    ///   panic at a report, and a report's conversion that panics, are
+    ///   held and counted
     ///   ([`Self::upkeep_faults`]): that report counts as told, for that
     ///   stage or for all, and the task goes on. A stage that waits at a
     ///   report holds back the task's other work.

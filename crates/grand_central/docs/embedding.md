@@ -253,15 +253,15 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 - Under every spec, the task keeps the newest snapshot it has read from the host's channel.
   So a spec that starts to read load reports judges its first request on the snapshot the task kept last.
-  A snapshot that the host has published and the task has not kept yet is read by no decision.
+
+- A snapshot that the host has published and the task has not kept yet is read by no decision.
 
 - A call that lands while the task tells a newer snapshot reads the one before until the task has kept the newer one.
   The spec's load limits read the newest at the task's next step: the next publication, or the next upkeep.
 
-- At each publication the task first tells the spec's load limits the new snapshot, and keeps it then.
-  A request that names a list of workers for the first time between the two is judged on the snapshot before.
-  That list's load limits read the newer reports at the host's next publication.
-  This holds under every spec.
+- The task tells a new snapshot to a spec's load limits first, and keeps it then.
+  Load limits over a list of workers first named between the two read the snapshot before until the next publication.
+  A spec that stands has this window at every publication.
 
 - An engine whose task was never spawned keeps no snapshot, and reads no report.
 
