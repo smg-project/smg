@@ -251,13 +251,13 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 - A stage that keeps load reports is told the reports at hand at the engine task's next upkeep.
   A decision ahead of that upkeep reads the load snapshot that the engine's task kept last.
 
-- Where the task kept none, the call hands the new spec the last snapshot its host published.
-  The task keeps none under a spec that reads no load report and has no stage that keeps them, from its first step behind that spec on.
+- The task keeps the last snapshot its host published under every spec.
+  So a spec that starts to read load reports judges its first request on the last report.
 
-- A call that lands while the task takes a snapshot of its own hands none, and the spec reads the task's snapshot from then on.
+- A call that lands while the task tells a newer snapshot reads the one before until the task has kept the newer one.
+  The spec's load limits read the newest at the task's next step: the next publication, or the next upkeep.
 
-- An engine whose task was never spawned is handed no snapshot there, and reads no report.
-  So is one whose host handed the load channel since the task's last upkeep: it reads what its task kept last, or no report, until the next upkeep.
+- An engine whose task was never spawned keeps no snapshot, and reads no report.
 
 **Reading the spec in force.**
 

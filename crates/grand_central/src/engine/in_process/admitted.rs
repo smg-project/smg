@@ -1741,40 +1741,6 @@ impl InProcess {
         }
     }
 
-    /// The task's second telling of `loads`, behind a document that came
-    /// in force inside the task's step on that snapshot ([`Self::run`]).
-    /// A request of the document named its workers meanwhile from the
-    /// snapshot that stood at hand, from one of its own, or from none, and
-    /// may wait on a ticket. `standing` says whether `loads` is still the
-    /// newest of the task's channel. Where it is, every worker of the
-    /// document's load limits takes its report of `loads`, whatever report
-    /// it holds, and the tickets are woken behind it. Where a later
-    /// snapshot stands on the channel nothing is told and the call answers
-    /// `false`: a request may have given that one already, and the task
-    /// owes this telling at its next step. A document with no admission
-    /// has nothing to tell, and the call answers `true`.
-    ///
-    /// The document is read of the engine's cell, not as the calling
-    /// thread kept it ([`Self::in_force`]): the document that came in
-    /// force stands in the cell from its store, and its number may stand
-    /// only behind this call.
-    pub(super) fn admitted_loads_again(
-        &self,
-        loads: &LoadSnapshot,
-        standing: &dyn Fn() -> bool,
-        now: Instant,
-    ) -> bool {
-        let document = self.document.load_full();
-        let Some(admitted) = document.spec.engine().admitted() else {
-            return true;
-        };
-        let told = admitted.reported_again(loads, standing, &self.clock, now);
-        if told {
-            self.tickets.reported(&*document, now);
-        }
-        told
-    }
-
     /// The load limits' part of the upkeep at `now`: every worker's part is
     /// restated, so a report that grew stale and a worker that turned not
     /// ready leave the sums, and so does a worker no standing list names.

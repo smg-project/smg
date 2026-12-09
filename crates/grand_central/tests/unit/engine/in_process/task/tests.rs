@@ -40,7 +40,6 @@ use crate::{
         view::{Constraints, Identity, RequestFacts, WorkerId},
         PlaceRequest,
     },
-    load::SignalCells,
     store::GatewayId,
     tracking::{
         lease::{Outcome, Side, TransportClass},
@@ -176,33 +175,6 @@ pub(in crate::engine::in_process) async fn spawned(
     let task = tokio::spawn(task);
     settle().await;
     task
-}
-
-/// The task's taking of the hand-over that stands, as its step makes it
-/// ahead of its keep.
-pub(in crate::engine::in_process) fn take_hand_over(engine: &InProcess) {
-    let taken = engine.loads.handed_past(0);
-    assert!(taken.is_some(), "a hand-over to take");
-}
-
-/// One keep of the engine's task over `own`, as the task makes it at a
-/// publication: the newest snapshot is told to the document in force and
-/// then kept at hand, and told once more where the keep says so and the
-/// snapshot still stands as the newest of `own`. `late` runs inside the
-/// step, behind the first telling and ahead of the store: what another
-/// thread does while the task still tells its stages.
-pub(in crate::engine::in_process) fn keep_with(
-    engine: &InProcess,
-    own: &mut LoadReceiver,
-    late: impl FnOnce(),
-) {
-    let (mut members, mut cells) = (None, SignalCells::default());
-    let tell = |newest: &_| {
-        engine.tell_loads(&mut members, &mut cells, newest);
-        late();
-    };
-    let again = |newest: &_, stands: &dyn Fn() -> bool| engine.tell_loads_again(newest, stands);
-    engine.loads.keep(Some(own), tell, again);
 }
 
 /// The engine's task, spawned as a host spawns it, past its first step.
@@ -370,22 +342,22 @@ async fn a_requests_own_snapshot_is_read_ahead_of_the_engines() {
 }
 
 /// An engine whose document reads no load report and no named signal, and
-/// none of whose stages keeps a report, keeps its host's channel and no
-/// snapshot of it: its draws look no report up, so its list never converts
-/// one.
+/// none of whose stages keeps a report, keeps its host's channel and the
+/// channel's newest snapshot, which nothing reads: its draws look no
+/// report up, so its list never converts one.
 #[tokio::test(start_paused = true)]
-async fn an_engine_whose_document_reads_no_report_keeps_no_snapshot() {
+async fn an_engine_whose_document_reads_no_report_reads_no_snapshot() {
     let engine = preset("random");
     let list = pool(32);
     let members = PublishedList::new(Arc::clone(&list));
     let (_feed, channel) = monitor(&reports(32, 2));
+    let newest = Arc::clone(&channel.borrow());
     engine.set_loads(channel);
     let task = running(&engine).await;
-    assert!(
-        engine.loads.feed.lock().channel.is_some(),
-        "the channel is kept"
-    );
-    assert!(engine.loads.newest().is_none(), "and no snapshot of it");
+    assert!(engine.loads.feed.lock().1.is_some(), "the channel is kept");
+    let kept = engine.loads.newest.load_full();
+    let kept = kept.expect("and its newest snapshot");
+    assert!(Arc::ptr_eq(&kept, &newest), "the one its host published");
     for seed in 0..256 {
         let _ = picked(&engine, &asks(seed, &members, None));
     }
@@ -395,12 +367,14 @@ async fn an_engine_whose_document_reads_no_report_keeps_no_snapshot() {
 }
 
 /// The channel a host handed once serves each document put in force
-/// later. Under a document that reads no report the task keeps no
-/// snapshot of it. A document that reads reports, put in force with no
-/// second hand-over, takes the channel's newest snapshot itself: a
-/// decision picks by it at once, with no upkeep between the document and
-/// the decision, and the task keeps the newest from its next upkeep on. A
-/// document that reads none again lets the snapshot go.
+/// later. Under a document that reads no report the task keeps the
+/// channel's newest snapshot all the same, and nothing reads it. A
+/// document that reads reports, put in force with no second hand-over,
+/// finds that snapshot at hand: a decision picks by it at once, with no
+/// upkeep between the document and the decision. A publication that the
+/// task has not told yet is read by no decision: the task tells it at its
+/// next step, and the decisions behind that read it. A document that
+/// reads none again leaves the task its snapshot.
 #[tokio::test(start_paused = true)]
 async fn a_channel_handed_once_serves_each_document_put_in_force_later() {
     let engine = preset("random");
@@ -409,246 +383,9 @@ async fn a_channel_handed_once_serves_each_document_put_in_force_later() {
     let (feed, channel) = monitor(&reports(4, 2));
     engine.set_loads(channel);
     let task = running(&engine).await;
-    assert!(engine.loads.newest().is_none(), "none under the first");
+    assert!(engine.loads.newest().is_some(), "kept under the first");
 
-    let applied = engine.apply(stock("least_load", 2));
-    applied.expect("a number above the standing one");
-    for seed in 0..32 {
-        let place = picked(&engine, &asks(seed, &members, None));
-        assert_eq!(place, 2, "seed {seed}: the shortest queue handed once");
-    }
-    sleep(Duration::from_secs(1)).await;
-    feed.publish(&reports(4, 1));
-    settle().await;
-    for seed in 0..32 {
-        let place = picked(&engine, &asks(seed, &members, None));
-        assert_eq!(place, 1, "seed {seed}: the task keeps the newest");
-    }
-
-    let applied = engine.apply(stock("random", 3));
-    applied.expect("a number above the standing one");
-    sleep(Duration::from_secs(1)).await;
-    assert!(engine.loads.newest().is_none(), "none under the third");
-    task.abort();
-}
-
-/// An engine whose task was never spawned reads no report behind a
-/// document that starts to read them: nothing follows the channel its
-/// host handed, so the document's call puts no snapshot at hand. One put
-/// there would stand for good, with no task to keep the next.
-#[tokio::test(start_paused = true)]
-async fn an_engine_with_no_task_reads_no_report_behind_a_document_that_reads_them() {
-    let engine = preset("random");
-    let list = pool(4);
-    let members = PublishedList::new(Arc::clone(&list));
-    let (_feed, channel) = monitor(&reports(4, 2));
-    engine.set_loads(channel);
-
-    let applied = engine.apply(stock("least_load", 2));
-    applied.expect("a number above the standing one");
-    assert!(
-        engine.loads.newest().is_none(),
-        "no snapshot is put at hand"
-    );
-    let mut unread = [0_u32; 4];
-    for seed in 0..64 {
-        unread[picked(&engine, &asks(seed, &members, None)) as usize] += 1;
-    }
-    assert!(unread.iter().all(|&picks| picks > 0), "{unread:?}");
-}
-
-/// A document put in force behind a second hand-over, and ahead of the
-/// task's next upkeep, is handed no snapshot. The task does not follow the
-/// channel handed last yet, and still hears the monitor of the one before:
-/// a snapshot of the new channel could be replaced by an older monitor's.
-/// The document reads the reports from the task's next upkeep on, as any
-/// document behind a hand-over does.
-#[tokio::test(start_paused = true)]
-async fn a_document_behind_a_new_hand_over_waits_for_the_task_to_take_it() {
-    let engine = preset("random");
-    let list = pool(4);
-    let members = PublishedList::new(Arc::clone(&list));
-    let (_first, channel) = monitor(&reports(4, 2));
-    engine.set_loads(channel);
-    let task = running(&engine).await;
-    let (_second, channel) = monitor(&reports(4, 3));
-    engine.set_loads(channel);
-
-    let applied = engine.apply(stock("least_load", 2));
-    applied.expect("a number above the standing one");
-    assert!(
-        engine.loads.newest().is_none(),
-        "no snapshot of a channel the task has not taken"
-    );
-    sleep(Duration::from_secs(1)).await;
-    for seed in 0..32 {
-        let place = picked(&engine, &asks(seed, &members, None));
-        assert_eq!(place, 3, "seed {seed}: the channel handed last");
-    }
-    task.abort();
-}
-
-/// A document comes in force under the lock that the task lets a kept
-/// snapshot go under, and the task reads the document for that under the
-/// same lock. So the task lets none go between a document's snapshot and
-/// its store: a decision under that document never finds the snapshot
-/// gone behind the call that put the document in force.
-#[tokio::test(start_paused = true)]
-async fn a_document_comes_in_force_under_the_lock_the_task_lets_go_under() {
-    let engine = preset("random");
-    let (_feed, channel) = monitor(&reports(4, 2));
-    engine.set_loads(channel);
-    let task = running(&engine).await;
-    let loads = &engine.loads;
-
-    let mut at_the_store = (false, false);
-    loads.put_in_force(true, || {
-        at_the_store = (loads.feed.is_locked(), loads.newest().is_some());
-    });
-    assert_eq!(at_the_store, (true, true), "locked, the snapshot at hand");
-
-    let mut at_the_read = false;
-    let unused = loads.let_go(|| {
-        at_the_read = loads.feed.is_locked();
-        true
-    });
-    assert!(unused && at_the_read, "the document is read under the lock");
-    assert!(loads.newest().is_none(), "and the snapshot is let go");
-    task.abort();
-}
-
-/// A second telling as a case hears it. The word it is handed, whether
-/// the task's snapshot is still the channel's newest, is noted in `words`,
-/// and the telling counts as made where that word says so.
-fn noted(words: &mut Vec<bool>, standing: &dyn Fn() -> bool) -> bool {
-    let stands = standing();
-    words.push(stands);
-    stands
-}
-
-/// The task keeps its snapshot behind its telling, and a document may come
-/// in force between the task's borrow and that store. Such a document is
-/// handed none. The channel may hold a newer snapshot by then, and a
-/// decision would read it ahead of the report the task still tells. The
-/// task's own snapshot stands from its store on, and the task comes to
-/// tell it once more there: a request of the document may have read no
-/// report meanwhile. That telling is handed the word that a newer
-/// snapshot stands on the channel, and so tells the load limits nothing:
-/// a request may have given them the newer one already. The newer one
-/// waits for the task's next step, and the telling stays owed: that step
-/// keeps the newer snapshot and tells it once more, and the step behind
-/// it owes none. The telling stands outside the channel's lock, which the
-/// document's call takes itself.
-#[tokio::test(start_paused = true)]
-async fn a_document_that_comes_in_force_inside_a_telling_is_handed_no_snapshot() {
-    let engine = preset("random");
-    let (feed, channel) = monitor(&reports(4, 2));
-    let mut own = channel.clone();
-    engine.set_loads(channel);
-    let task = running(&engine).await;
-    let loads = &engine.loads;
-
-    let (mut handed, mut again) = (true, Vec::new());
-    loads.keep(
-        Some(&mut own),
-        |_told| {
-            feed.publish(&reports(4, 1));
-            loads.put_in_force(true, || handed = loads.newest().is_some());
-        },
-        |_told, standing| noted(&mut again, standing),
-    );
-    assert!(!handed, "nothing is put at hand inside the telling");
-    assert_eq!(again, [false], "once more, behind a newer snapshot");
-    {
-        let kept = loads.newest();
-        let kept = kept.as_ref().expect("the task's snapshot is kept");
-        assert!(
-            !Arc::ptr_eq(kept, &own.borrow()),
-            "the newer snapshot waits for the task's next step"
-        );
-    }
-    let waits = own.has_changed().expect("the monitor stands");
-    assert!(waits, "the task takes it at its next step");
-
-    // The next step keeps the newer snapshot and makes the telling that
-    // the step before it owed. The step behind that one owes none.
-    loads.keep(
-        Some(&mut own),
-        |_| {},
-        |_, standing| noted(&mut again, standing),
-    );
-    assert_eq!(again, [false, true], "owed, and made of the newest");
-    loads.keep(
-        Some(&mut own),
-        |_| {},
-        |_, standing| noted(&mut again, standing),
-    );
-    assert_eq!(again.len(), 2, "made once");
-    task.abort();
-}
-
-/// A channel that the task follows already begins no step where the task
-/// takes it again behind a new document. A document that reads load
-/// reports, put in force ahead of the task's keep, is handed the channel's
-/// newest. A channel that the task did not follow begins a step where the
-/// task takes it. Nothing is handed until the task has kept its first
-/// snapshot of it, and that keep tells the snapshot once more behind its
-/// store: a request of the document may have read no report up to there.
-/// The second telling is handed the word that the snapshot is still the
-/// channel's newest: nothing was published since the task's borrow.
-#[tokio::test(start_paused = true)]
-async fn a_step_begins_where_the_task_takes_a_channel_it_did_not_follow() {
-    let engine = preset("random");
-    let (_first, channel) = monitor(&reports(4, 2));
-    engine.set_loads(channel);
-    let task = running(&engine).await;
-    let loads = &engine.loads;
-
-    loads.handed_again();
-    assert!(loads.handed_past(0).is_some(), "taken again");
-    loads.put_in_force(true, || {});
-    assert!(loads.newest().is_some(), "handed: no step began");
-
-    assert!(loads.let_go(|| true), "the snapshot is let go");
-    let (_second, channel) = monitor(&reports(4, 3));
-    let mut own = channel.clone();
-    engine.set_loads(channel);
-    assert!(loads.handed_past(0).is_some(), "the new channel is taken");
-    loads.put_in_force(true, || {});
-    assert!(loads.newest().is_none(), "none inside the step");
-    let (mut told, mut again) = (0, Vec::new());
-    loads.keep(
-        Some(&mut own),
-        |_| told += 1,
-        |_, standing| noted(&mut again, standing),
-    );
-    assert_eq!(told, 1, "told ahead of the store");
-    assert_eq!(again, [true], "and once more behind it, as the newest");
-    assert!(loads.newest().is_some(), "kept at the step's end");
-    loads.keep(
-        Some(&mut own),
-        |_| told += 1,
-        |_, standing| noted(&mut again, standing),
-    );
-    assert_eq!((told, again.len()), (2, 1), "none came in force");
-    task.abort();
-}
-
-/// A document that reads load reports finds the snapshot the task kept and
-/// reads it: its call hands it none. The monitor published since, and the
-/// task has not told that publication yet. So no decision reads it: not one
-/// under the document that stood, whose stages have not heard it, and not
-/// one under the new document. The task tells it at its next step, and the
-/// decisions behind that read it.
-#[tokio::test(start_paused = true)]
-async fn a_document_that_finds_a_snapshot_kept_reads_it_until_the_task_tells_the_next() {
-    let engine = preset("least_load");
-    let list = pool(4);
-    let members = PublishedList::new(Arc::clone(&list));
-    let (feed, channel) = monitor(&reports(4, 2));
-    engine.set_loads(channel);
-    let task = running(&engine).await;
-
+    // A publication that the task has not told yet, and then the document.
     feed.publish(&reports(4, 1));
     let applied = engine.apply(stock("least_load", 2));
     applied.expect("a number above the standing one");
@@ -661,7 +398,33 @@ async fn a_document_that_finds_a_snapshot_kept_reads_it_until_the_task_tells_the
         let place = picked(&engine, &asks(seed, &members, None));
         assert_eq!(place, 1, "seed {seed}: the next one, behind its telling");
     }
+
+    let applied = engine.apply(stock("random", 3));
+    applied.expect("a number above the standing one");
+    sleep(Duration::from_secs(1)).await;
+    assert!(engine.loads.newest().is_some(), "kept under the third");
     task.abort();
+}
+
+/// An engine whose task was never spawned reads no report behind a
+/// document that starts to read them: nothing follows the channel its
+/// host handed, so no snapshot is kept at hand.
+#[tokio::test(start_paused = true)]
+async fn an_engine_with_no_task_reads_no_report_behind_a_document_that_reads_them() {
+    let engine = preset("random");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (_feed, channel) = monitor(&reports(4, 2));
+    engine.set_loads(channel);
+
+    let applied = engine.apply(stock("least_load", 2));
+    applied.expect("a number above the standing one");
+    assert!(engine.loads.newest().is_none(), "no snapshot is kept");
+    let mut unread = [0_u32; 4];
+    for seed in 0..64 {
+        unread[picked(&engine, &asks(seed, &members, None)) as usize] += 1;
+    }
+    assert!(unread.iter().all(|&picks| picks > 0), "{unread:?}");
 }
 
 /// The engine of a document that reads two named signals and no load

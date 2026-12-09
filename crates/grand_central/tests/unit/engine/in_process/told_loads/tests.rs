@@ -434,33 +434,6 @@ async fn a_new_documents_stage_is_told_each_report_at_the_next_upkeep() {
     task.abort();
 }
 
-/// Two documents put in force inside one second, with no step of the task
-/// between them. The first one's stage keeps reports and its decisions
-/// read none, so its coming in force hands it no snapshot. The second
-/// reads reports at its decisions and finds the channel's newest at hand:
-/// the call that puts a document in force hands it that snapshot wherever
-/// none is kept, whatever the document before it says of reports.
-#[tokio::test(start_paused = true)]
-async fn a_second_document_inside_one_second_is_handed_the_newest_snapshot() {
-    let engine = Arc::new(InProcess::new(stock("random", 1)));
-    engine.set_registry(registry(2) as Arc<dyn Members>);
-    let (_feed, channel) = monitor(&reports(&[1, 2], 0));
-    let newest = Arc::clone(&channel.borrow());
-    engine.set_loads(channel);
-    let task = running(&engine).await;
-
-    let (keeps, _heard, own) = keeping_spec("random", 2, false, false);
-    own.set(Arc::downgrade(&engine)).expect("set once");
-    let applied = engine.apply(keeps);
-    applied.expect("a number above the standing one");
-    assert!(at_hand(&engine).is_none(), "its decisions read none");
-    let applied = engine.apply(stock("least_load", 3));
-    applied.expect("a number above the standing one");
-    let handed = at_hand(&engine).expect("the snapshot the second was handed");
-    assert!(Arc::ptr_eq(&handed, &newest), "the channel's newest");
-    task.abort();
-}
-
 /// A whole read of the registry that a program's own code panics in is made
 /// again at the next upkeep, and tells there. A stage that keeps reports,
 /// under a document put in force on a running engine, hears each standing

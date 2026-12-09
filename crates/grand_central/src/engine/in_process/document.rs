@@ -1563,16 +1563,12 @@ impl InProcess {
     /// ([`Self::run`]). A stage that keeps load reports is told each
     /// worker's report then, as behind a start. Until then a decision
     /// under a document that reads load reports reads the snapshot the
-    /// task kept last. Where the task kept none, the call puts the newest
-    /// snapshot of the host's channel at hand itself, untold to any stage,
-    /// where the engine's task follows that channel: the document's first
-    /// decision reads the report its host published last. A call that
-    /// comes inside a step of the task on the channel is handed none: its
-    /// document reads the task's snapshot from the step's end. An engine
-    /// whose task was never spawned is handed none either, as before, and
-    /// so is one handed its channel since the task's last upkeep: until
-    /// that upkeep its decisions read what the task kept last, or no
-    /// report. The
+    /// task kept last, whatever the document before it read: the task
+    /// keeps one under every document. A call that lands while the task
+    /// tells a newer snapshot reads the one before until the task has
+    /// kept the newer one, and its document's load limits read the newest
+    /// at the task's next step: the monitor's next publication, or that
+    /// upkeep. The
     /// task fills the cells of the program's lists under the new document
     /// at that upkeep too ([`Self::set_lists`]): a request that asks a
     /// list ahead of it makes the list's value itself.
@@ -1722,16 +1718,7 @@ impl InProcess {
         if self.asks.load(Ordering::Acquire) {
             Self::hear_no_report(engine);
         }
-        // The document comes in force under the lock of the host's load
-        // channel, which the task lets a kept snapshot go under: the task
-        // lets none go between the two steps there. Where the document
-        // reads load reports and the task keeps no snapshot, the channel's
-        // newest is put at hand first, where the task follows that channel
-        // and is inside no step on it. So the document's first decision
-        // reads the report its host published last, not none until the
-        // task's next upkeep (`Loads::put_in_force`).
-        let reads = next.reads_loads;
-        self.loads.put_in_force(reads, || self.document.store(next));
+        self.document.store(next);
         // A case's step runs here, behind the store.
         #[cfg(test)]
         tests::run_behind_the_store();
