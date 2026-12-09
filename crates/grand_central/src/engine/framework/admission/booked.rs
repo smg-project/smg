@@ -545,11 +545,15 @@ impl LoadLimits {
     /// stand on the right, so with none of them the bound is the share of
     /// the room.
     ///
-    /// The share is the part in force, read once for the bound: the
-    /// hold's own number, or where the hold follows the count of hosts
-    /// the part that the engine's upkeep stated last
-    /// ([`super::Admitted::turn`]). At a part of one the bound is the
-    /// room.
+    /// The word in force is read once for the bound: the hold's own
+    /// number, or where the hold follows the count of hosts that count,
+    /// as the engine's upkeep stated it last ([`super::Admitted::turn`]):
+    /// above 1 from two hosts on, where no share is. Under a count the
+    /// bound is the same one, over the count itself. So a room that the
+    /// count divides whole gives that whole number: times a rounded part
+    /// of one it may fall just under it, and hold a part that stands
+    /// inside the host's share. At one host, and at a share of 1, the
+    /// bound is the room.
     ///
     /// A booking holds the host's parts beside the one judged to it
     /// ([`LoadLimits::book`]). The look for a request to put out lacks by
@@ -557,7 +561,11 @@ impl LoadLimits {
     #[inline(always)]
     pub(super) fn own_bound(&self, room: f64, sent: f64) -> f64 {
         let share = f64::from_bits(self.share.load(Relaxed));
-        share * room - (1.0 - share) * sent
+        if share > 1.0 {
+            (room - (share - 1.0) * sent) / share
+        } else {
+            share * room - (1.0 - share) * sent
+        }
     }
 
     /// What the admission's document says of the requests it holds.

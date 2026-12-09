@@ -1,8 +1,8 @@
 //! The cases of a limit whose host's share follows the count of hosts that
 //! decide alone (`share: auto`). Until a first count its share reads as 0:
 //! it keeps each request out for one second, and takes nothing. A turn
-//! states its budget as a limit built at that share holds it, and settles
-//! its counters first by the amounts that stood. A counter keeps what was
+//! states each amount over the count itself, and settles its counters
+//! first by the amounts that stood. A counter keeps what was
 //! spent, so a count that moves refuses no request for good. A limit
 //! under a share that its document writes as a number never turns.
 
@@ -25,7 +25,7 @@ fn awaiting(tokens: u32, seconds: u32) -> Limit {
 /// [`awaiting`], told a count of one host: the whole share.
 fn following(tokens: u32, seconds: u32) -> Limit {
     let limit = awaiting(tokens, seconds);
-    limit.turn(1.0, 0);
+    limit.turn(1, 0);
     limit
 }
 
@@ -108,33 +108,57 @@ fn until_a_first_count_a_limit_keeps_each_request_out_for_one_second() {
     let kind = kind.enforcing(true).following();
     assert_eq!(refusal(&kind), one_second(LimitAmount::UncachedTokens));
 
-    limit.turn(0.5, 62 * MINUTE);
+    limit.turn(2, 62 * MINUTE);
     assert_eq!(hint(&limit, 3_000, 62 * MINUTE), None, "a full counter");
     assert_eq!(hint(&limit, 1, 62 * MINUTE), Some(1));
 }
 
-/// A turn states the budget that a limit built at that share holds, to the
-/// bit: each amount, each bucket under the limit's seconds of burst, and a
-/// kind's budget too.
+/// A turn states each amount over the count itself, to the bit: each
+/// amount, each bucket under the limit's seconds of burst, and a kind's
+/// budget too. At one host that is the budget of a limit built at the
+/// whole share.
 #[test]
-fn a_turn_states_the_budget_of_a_limit_built_at_that_share() {
-    let built = |share: f64| {
-        let limit = Limit::new(RateLimitBy::Tenant, Some(90), Some(60_000), share);
+fn a_turn_states_each_amount_over_the_count_itself() {
+    let built = || {
+        let limit = Limit::new(RateLimitBy::Tenant, Some(90), Some(60_000), 1.0);
         limit
-            .with_kinds([Some(700), None, Some(11)], share)
+            .with_kinds([Some(700), None, Some(11)], 1.0)
             .bursting(7)
     };
-    let limit = built(1.0).following();
+    let limit = built().following();
     assert!(limit.follows());
     for hosts in [2_u32, 3, 7, 1, 64, 5, 1] {
-        let share = 1.0 / f64::from(hosts);
-        limit.turn(share, 0);
-        assert_eq!(
-            bits(&limit.budget),
-            bits(&built(share).budget),
-            "{hosts} hosts"
-        );
+        limit.turn(hosts, 0);
+        for amount in &limit.budget.0 {
+            let whole = amount.stated / f64::from(hosts);
+            let numbers = [
+                (amount.whole.get(), whole),
+                (amount.bucket.get(), whole * 7.0 / MINUTE_SECS),
+                (amount.a_micro.get(), whole / MINUTE_MICROS),
+            ];
+            for (read, stated) in numbers {
+                assert_eq!(read.to_bits(), stated.to_bits(), "{hosts} hosts");
+            }
+        }
+        if hosts == 1 {
+            assert_eq!(bits(&limit.budget), bits(&built().budget));
+        }
     }
+}
+
+/// An amount that the count divides whole is that whole number. 98
+/// requests a minute among 49 hosts are two a host: a full counter takes
+/// two requests in one instant, and no third. Times 1 over 49 the amount
+/// read just under two, and the second request found no room.
+#[test]
+fn an_amount_that_the_count_divides_whole_is_that_whole_number() {
+    let limit = Limit::new(RateLimitBy::Admission, Some(98), None, 1.0);
+    let limit = limit.enforcing(true).following();
+    limit.turn(49, 0);
+    assert_eq!(limit.budget.0[0].whole.get().to_bits(), 2.0_f64.to_bits());
+    assert_eq!(hint(&limit, 10, MINUTE), None);
+    assert_eq!(hint(&limit, 10, MINUTE), None, "the second of two");
+    assert!(hint(&limit, 10, MINUTE).is_some(), "and no third");
 }
 
 /// A limit under a share that its document writes as a number never
@@ -144,7 +168,7 @@ fn a_limit_under_a_written_share_never_turns() {
     let limit = numbered(60_000, 60, 0.5);
     assert!(!limit.follows());
     let built = bits(&limit.budget);
-    limit.turn(0.125, MINUTE);
+    limit.turn(8, MINUTE);
     assert_eq!(bits(&limit.budget), built);
     assert_eq!(hint(&limit, 30_000, MINUTE), None, "a half of the amount");
 }
@@ -159,7 +183,7 @@ fn a_turn_settles_each_counter_by_the_amounts_that_stood() {
     let limit = following(6_000, 60);
     assert_eq!(hint(&limit, 6_000, MINUTE), None);
     assert_eq!(spent(&limit), 6_000.0);
-    limit.turn(0.5, MINUTE + 30 * SECOND);
+    limit.turn(2, MINUTE + 30 * SECOND);
     assert_eq!(spent(&limit), 3_000.0, "paid at the old rate");
     assert_eq!(hint(&limit, 0, 2 * MINUTE), None);
     assert_eq!(spent(&limit), 1_500.0, "paid at the new rate");
@@ -175,14 +199,14 @@ fn a_turn_settles_each_counter_by_the_amounts_that_stood() {
 fn a_smaller_part_refuses_until_the_refill_has_paid_and_a_larger_one_opens_at_once() {
     let limit = following(6_000, 60);
     assert_eq!(hint(&limit, 3_000, MINUTE), None);
-    limit.turn(0.25, MINUTE);
+    limit.turn(4, MINUTE);
     assert_eq!(hint(&limit, 100, MINUTE), Some(64));
     let paid = MINUTE + 65 * SECOND;
     let other = following(6_000, 60);
     assert_eq!(hint(&other, 3_000, MINUTE), None);
-    other.turn(0.25, MINUTE);
+    other.turn(4, MINUTE);
     assert_eq!(hint(&other, 100, paid), None, "the refill has paid");
-    limit.turn(1.0, MINUTE);
+    limit.turn(1, MINUTE);
     assert_eq!(hint(&limit, 100, MINUTE), None, "a larger part, at once");
 }
 
@@ -202,7 +226,7 @@ fn a_count_that_moves_under_traffic_refuses_no_request_for_good() {
         .take(44)
         .enumerate()
     {
-        limit.turn(1.0 / f64::from(hosts), now);
+        limit.turn(hosts, now);
         if let Some(wait) = hint(&limit, 2_000, now) {
             assert_ne!(wait, 0, "round {round}, {hosts} hosts: no retry helps");
             now += (u64::from(wait) + 1) * SECOND;
@@ -230,7 +254,7 @@ fn a_count_that_moves_under_traffic_refuses_no_request_for_good() {
 fn a_table_by_tenant_keeps_what_each_tenant_spent_across_a_turn() {
     let limit = Limit::new(RateLimitBy::Tenant, None, Some(6_000), 1.0);
     let limit = limit.enforcing(true).following();
-    limit.turn(1.0, 0);
+    limit.turn(1, 0);
     let (busy, idle) = (tenant(1), tenant(2));
     assert_eq!(hint_of(&limit, busy, 5_000, MINUTE), None);
     assert_eq!(hint_of(&limit, idle, 10, MINUTE), None);
@@ -238,7 +262,7 @@ fn a_table_by_tenant_keeps_what_each_tenant_spent_across_a_turn() {
     // Thirty seconds on, the turn pays each counter 100 a second: the
     // idle tenant's is full again, and the busy one's holds 2,000.
     let turned = MINUTE + 30 * SECOND;
-    limit.turn(0.5, turned);
+    limit.turn(2, turned);
     assert_eq!(limit.held(), 1, "the full counter is dropped");
     // At two hosts the bucket holds 3,000: the busy tenant has room for
     // 900 more, and for no 200 behind them.
@@ -257,7 +281,7 @@ fn a_table_by_tenant_awaits_a_first_count_and_keeps_no_counter() {
         assert_eq!(hint_of(&limit, of, 10, MINUTE), Some(1));
     }
     assert_eq!(limit.held(), 0, "a refusal leaves no counter");
-    limit.turn(0.5, MINUTE);
+    limit.turn(2, MINUTE);
     assert_eq!(hint_of(&limit, tenant(1), 3_000, MINUTE), None);
     assert_eq!(hint_of(&limit, tenant(2), 3_000, MINUTE), None);
     assert_eq!(limit.held(), 2);
@@ -276,7 +300,7 @@ fn a_read_beside_a_turn_reads_one_budget() {
     thread::scope(|scope| {
         scope.spawn(|| {
             for round in 0..200_000_u32 {
-                limit.turn(if round % 2 == 0 { half } else { whole }, 0);
+                limit.turn(if round % 2 == 0 { 2 } else { 1 }, 0);
             }
             stop.store(true, Relaxed);
         });

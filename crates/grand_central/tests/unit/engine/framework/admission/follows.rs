@@ -1,7 +1,8 @@
 //! The cases of a hold whose part follows the count of hosts that decide
 //! alone (`share: auto`): it keeps a booking from its start, holds a part
-//! of zero until a count is stated, and reads the part in force behind
-//! each turn. The share's rule holds under a count that moves:
+//! of zero until a count is stated, and reads the count in force behind
+//! each turn, which it divides by. The share's rule holds under a count
+//! that moves:
 //! nothing placed is taken back, and a part over the host's new part still
 //! holds where the room takes it.
 
@@ -56,7 +57,8 @@ fn of_a_thousand(start: Instant) -> Room {
     room
 }
 
-/// The part in force of `load_limits`.
+/// The word in force of `load_limits`: a part of one at the most, or
+/// above one the count of hosts that a following hold divides by.
 fn part_of(load_limits: &LoadLimits) -> f64 {
     f64::from_bits(load_limits.share.load(Relaxed))
 }
@@ -134,7 +136,7 @@ fn a_turn_moves_the_part_and_takes_nothing_back() {
     let part = Part::of(&request(-100));
     room.admitted.turn(|| 4, &room.clock, start);
     assert_eq!(room.admitted.hosts(), 4);
-    assert_eq!(part_of(&room.load_limits), 0.25);
+    assert_eq!(part_of(&room.load_limits), 4.0, "the count itself");
     assert_eq!(booking(&room, part), 7, "a quarter of 24, and one more");
     room.admitted.turn(|| 2, &room.clock, start);
     assert_eq!(booking(&room, part), 6, "a half of 24 and one more: 13");
@@ -152,11 +154,28 @@ fn a_turn_moves_the_part_and_takes_nothing_back() {
     // The load limits of a model asked later start at the part in force.
     let later = room.admitted.load_limits(0, "model-b");
     let later = later.expect("the admission is on");
-    assert_eq!(part_of(&later), 0.125);
-    assert_eq!(part_of(&room.load_limits), 0.125, "{MODEL}");
+    assert_eq!(part_of(&later), 8.0);
+    assert_eq!(part_of(&room.load_limits), 8.0, "{MODEL}");
     // Back at one host the whole room books: twenty more beside the four.
     room.admitted.turn(|| 1, &room.clock, start);
     assert_eq!(booking(&room, part), 20);
+}
+
+/// A room that the count divides whole gives that whole number. One
+/// worker holds 98, and of 49 hosts each has two: two parts book inside
+/// the host's part, and one more where the room takes it. Times 1 over
+/// 49 the room read just under two, and the third was held.
+#[test]
+fn a_room_that_the_count_divides_whole_gives_that_whole_number() {
+    let start = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)];
+    let rule = load_limit(&terms, 98.0, Some(&tally));
+    let room = room_holding(FOLLOWING, |_| vec![rule], 1);
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    room.admitted.turn(|| 49, &room.clock, start);
+    let part = Part::of(&request(-100));
+    assert_eq!(booking(&room, part), 3, "two of 98 among 49, and one more");
 }
 
 /// The share's rule holds under a count that moves. A part of 400 is

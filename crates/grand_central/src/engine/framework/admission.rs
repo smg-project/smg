@@ -967,11 +967,12 @@ pub(crate) struct LoadLimits {
     /// What the admission's document says of the requests it holds.
     hold: Hold,
     /// The part of each load limit's room this host may use, in force, as
-    /// its bits: the hold's own `share` where the document writes a
+    /// a float's bits: the hold's own `share` where the document writes a
     /// number. Where the hold follows the count of hosts
-    /// ([`Hold::FOLLOWS`]) it is 1 over the count that the engine stated
-    /// last ([`Admitted::turn`]), and zero until it states one. A
-    /// judgment under a share reads it ([`Self::own_bound`]).
+    /// ([`Hold::FOLLOWS`]) the word is that count itself, as the engine
+    /// stated it last ([`Admitted::turn`]), and zero until it states one.
+    /// A judgment under a share reads it, and divides by a count
+    /// ([`Self::own_bound`]).
     share: AtomicU64,
     /// The admission's name in its document: a ticket stays with it.
     name: Box<str>,
@@ -1605,10 +1606,10 @@ struct Admission {
     bands: (i32, i32),
     rules: Arc<[LoadLimitRule]>,
     hold: Hold,
-    /// The part in force of a hold that follows the count of hosts, as
-    /// its bits ([`Admitted::turn`]): what the load limits made later
-    /// start at. Zero until a count is stated, and unread under a hold
-    /// that states a number.
+    /// The count in force of a hold that follows the count of hosts, as
+    /// a float's bits ([`Admitted::turn`]): what the load limits made
+    /// later start at. Zero until a count is stated, and unread under a
+    /// hold that states a number.
     part: AtomicU64,
     counts: ArcSwap<Counts>,
 }
@@ -2289,7 +2290,9 @@ impl Admitted {
     /// States the amounts of the admissions that follow the count of
     /// hosts anew, for the hosts that decide alone as `stated` reads
     /// them, this one among them: each such admission's part is 1 over
-    /// that count. A count the amounts stand at already changes nothing,
+    /// that count, and each amount is divided by the count itself
+    /// ([`Limit::turn`], [`LoadLimits::own_bound`]). A count the amounts
+    /// stand at already changes nothing,
     /// and neither does a document none of whose admissions follows.
     /// Zero says that no count is stated, and changes nothing either:
     /// until a first count the part is zero, as the admission was built.
@@ -2332,23 +2335,24 @@ impl Admitted {
         if stands(hosts) {
             return;
         }
-        let part = 1.0 / f64::from(hosts);
         let now_micros = clock.micros(now);
         for limited in &self.limited {
             for limit in &limited.limits {
-                limit.turn(part, now_micros);
+                limit.turn(hosts, now_micros);
             }
         }
+        // The count itself, as a hold's word of its part.
+        let among = f64::from(hosts).to_bits();
         {
             let kept = self.kept.lock();
             for (at, of) in self.admissions.iter().enumerate() {
                 if !of.hold.follows() {
                     continue;
                 }
-                of.part.store(part.to_bits(), Relaxed);
+                of.part.store(among, Relaxed);
                 let made = kept.known.iter().filter(|known| known.admission == at);
                 for known in made {
-                    known.load_limits.share.store(part.to_bits(), Relaxed);
+                    known.load_limits.share.store(among, Relaxed);
                 }
             }
         }

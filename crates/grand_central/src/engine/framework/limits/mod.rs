@@ -331,13 +331,17 @@ impl Budget {
         }))
     }
 
-    /// The budget of the same stated amounts in a host that holds `share`
-    /// of them, each bucket at its whole amount: what [`Self::of`] makes
-    /// of those amounts at that share, to the bit. An amount that the
-    /// limit does not state stays infinite.
-    fn at_share(&self, share: f64) -> Self {
+    /// The budget of the same stated amounts in a host that is one of
+    /// `hosts` that decide alone, each bucket at its whole amount: each
+    /// amount over the count itself. So an amount that the count divides
+    /// whole is that whole number. Times a rounded part of one it may
+    /// fall just under it, as 98 times 1 over 49 does, and a full counter
+    /// would then refuse its last request. An amount that the limit does
+    /// not state stays infinite.
+    fn among(&self, hosts: u32) -> Self {
+        let hosts = f64::from(hosts);
         Self(self.0.each_ref().map(|amount| {
-            let whole = amount.stated * share;
+            let whole = amount.stated / hosts;
             Amount::at(amount.stated, [whole, whole, whole / MINUTE_MICROS])
         }))
     }
@@ -1235,9 +1239,9 @@ impl Limit {
 
     /// States the budget of a limit that follows the count of hosts anew,
     /// at `now`, the engine's clock in microseconds: its amounts in a host
-    /// that holds `share` of them, each bucket at the limit's seconds of
-    /// burst, as a limit built at that share holds them. Any other limit
-    /// is left as it is.
+    /// that is one of `hosts` that decide alone, each over that count
+    /// itself ([`Budget::among`]), each bucket at the limit's seconds of
+    /// burst. Any other limit is left as it is.
     ///
     /// The counters are settled first, by the budget that stood
     /// ([`Self::settle`]): the time a counter idled ahead of the turn is
@@ -1263,12 +1267,12 @@ impl Limit {
     /// (`Admitted::turn`), at its upkeep and where it puts a document in
     /// force, behind that document's take-over of the standing counters
     /// ([`Self::succeed`]). No request calls it: one call at a time.
-    pub(crate) fn turn(&self, share: f64, now: u64) {
+    pub(crate) fn turn(&self, hosts: u32, now: u64) {
         if !self.follows {
             return;
         }
         self.settle(now);
-        let next = self.budget.at_share(share).bursting(self.burst_s);
+        let next = self.budget.among(hosts).bursting(self.burst_s);
         self.locked(|| self.budget.put(&next));
     }
 
