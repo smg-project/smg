@@ -483,6 +483,14 @@ impl LinkKeeper {
     /// thread: the reader is polled on a blocking thread of the runtime,
     /// off the threads that serve requests.
     ///
+    /// The reader states the controller's count of gateways to `engine`
+    /// ([`InProcess::set_hosts`]), as that call does, and says the word of
+    /// a host that states one on `catalog`
+    /// ([`StageRegistry::stating_hosts`]). So a pushed document's
+    /// `share: auto` follows that count, whatever the catalog said that its
+    /// host handed over: `engine` decides the requests its controller
+    /// leaves to it at one part in the count that the controller told last.
+    ///
     /// [`Self::stop`] ends the reader ahead of the keeper's task and waits
     /// for it: for one push at the most, with its pass and its apply. A
     /// push that waits behind that one is not read. A keeper dropped

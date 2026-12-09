@@ -16,7 +16,7 @@ It turns these words of [The spec](#the-spec), which stand below as main has the
 | A scheduler that a load limit requires | Load limits may stand with no scheduler: the filter `has-capacity` then reads them alone. |
 | `scheduler.queues`: 1 to 4, each a range of bands | 1 to 8, each of one priority value. |
 | `scheduler.mode` | Removed: a scheduler that is written holds requests. |
-| `share: auto` in a gateway, which states no count of gateways: `auto` reads the whole | A gateway takes one part in as many as there are gateways. A number still states the part. |
+| `share: auto` in a gateway's own spec: the gateway states no count of gateways, and `auto` reads the whole | A gateway takes one part in as many as there are gateways. A number still states the part. |
 | The two example specs | Their filter `not-overloaded`, their `used` maps, their ranges of bands and their `mode` are main's. |
 
 The target design also adds words that this page does not have: a block `refusal`, a queue's `limit_percent` and `preemptible`, and a table `view.priority`.

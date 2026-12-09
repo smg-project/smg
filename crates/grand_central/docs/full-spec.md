@@ -451,7 +451,6 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 
 | On main | In the target spec | What changed |
 |---|---|---|
-| `bindings[].routing_key` | `view.routing_key` | Moved: the spec states one routing key, for every binding. |
 | No key: the gateway's four classes, by the header `x-smg-priority` | `view.priority`, with `header`, `values` and `default` | New: a spec may state a header and values of its own. |
 | The filter `not-overloaded` | Removed | `has-capacity` asks the question, and its two numbers stay built in. |
 | The filter `has-room`, with `used`, `capacity_per_worker` and `headroom` | Removed | `has-capacity` writes `limits` of its own. |

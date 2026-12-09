@@ -519,8 +519,8 @@ pub(super) enum SingleFirst {
     /// request is charged and picked behind the pick ahead, which names
     /// no place of it ([`FirstAsk::picks_charged`]).
     Place,
-    /// The worker the request names: a binding of the document names a
-    /// target source ([`AppliedSpec::names_target`]), and the request's
+    /// The worker the request names: the spec names a target source
+    /// ([`AppliedSpec::names_target`]), and the request's
     /// number is read ahead of a decision.
     Target,
     /// Whether the request states a key of its place's sessions rule,
@@ -548,7 +548,7 @@ pub(super) enum SingleFirst {
     /// names ([`Engine::singles_drawn`](crate::engine::Engine::singles_drawn)),
     /// or decides each for the requests its binding takes, under a match
     /// by a fact of the request ([`FirstAsk::drawn_by_request`]),
-    /// no binding names a source of a routing value
+    /// no binding reads a source of a routing value
     /// ([`AppliedSpec::names_key_source`]), so no request states a key,
     /// and a count of sends is all that takes a word of a lease
     /// ([`InForce::owes_sends_alone`]), so the place owes its send and
@@ -711,7 +711,7 @@ impl InForce {
         }
     }
 
-    /// One warning at the document's start, where a binding names no
+    /// One warning at the document's start, where a binding reads no
     /// source of a routing key and a profile it names scores by a
     /// `consistent-hash` stage with no `prefix_tokens`
     /// ([`AppliedSpec::keyless_rings`]). No request of such a binding
@@ -731,7 +731,7 @@ impl InForce {
         warn!(
             generation = spec.generation(),
             bindings = %places.join(", "),
-            "a binding names no source of a routing key, and a profile it names scores by a consistent-hash stage with no prefix_tokens: no request of the binding carries a key, and that stage scores every worker 0 for a request with none"
+            "a binding reads no source of a routing key, and a profile it names scores by a consistent-hash stage with no prefix_tokens: no request of the binding carries a key, and that stage scores every worker 0 for a request with none"
         );
     }
 

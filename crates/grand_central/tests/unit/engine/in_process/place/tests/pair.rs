@@ -100,7 +100,7 @@ fn paired_told(keyed: bool, decode: DecodePick) -> (&'static InProcess, HeardBy,
             rid: true,
             ..KeySourceSpec::default()
         };
-        document.bindings[0].routing_key = Some(RoutingKeySpec {
+        document.view.routing_key = Some(RoutingKeySpec {
             sources: vec![rid],
             strip_lineage: false,
         });

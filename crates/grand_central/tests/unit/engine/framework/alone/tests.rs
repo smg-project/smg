@@ -637,7 +637,7 @@ fn no_other_place_of_a_ring_is_one_picks() {
     ring_of(&mut bounded).score = vec![ScoreStage::ConsistentHash(rule).into()];
     let mut second = preset("consistent_hashing");
     ring_of(&mut second).score.push("least-load".into());
-    // A rule beside a `routing_key` block takes its key from the block's
+    // A rule under a `view.routing_key` block takes its key from the block's
     // sources and names no header of its own.
     let mut ruled = preset("consistent_hashing");
     let mut rule = preset("manual").rule(0).cloned();

@@ -554,7 +554,7 @@ fn the_schema_states_a_header_name_wherever_a_document_writes_one() {
             "{def}.{name}"
         );
     }
-    // A binding that names `routing_key` leaves the sticky header out, so
+    // A spec that names `view.routing_key` leaves the sticky header out, so
     // the same characters are taken there with none at all.
     assert_eq!(
         property(&schema, "SessionsSpec", "sticky_header")["pattern"],

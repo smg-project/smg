@@ -833,6 +833,16 @@ const CELLS: &[Cell] = &[
         document: || preset("least_load"),
         ..Cell::PLAIN
     },
+    // The `least_load` cell's binding ahead of the hash ring's preset,
+    // whose binding takes every other model: no turn asks one. The spec
+    // names the ring's key sources and its target source, and the cell's
+    // profile reads no key. Counted against `least_load`, the same turn
+    // under a spec that names no key.
+    Cell {
+        name: "least_load_beside_a_keyed_ring",
+        document: || beside_a_keyed_ring("least_load"),
+        ..Cell::PLAIN
+    },
     // The `least_load` cell under a canary that takes every request. The
     // canary's profile places by a prompt's heads on a hash ring, and the
     // binding's own reads none. By the one call each turn lends its ring
@@ -1462,6 +1472,14 @@ const CELLS: &[Cell] = &[
         document: || preset("round_robin"),
         ..Cell::PLAIN
     },
+    // The `round_robin` cell's binding ahead of the hash ring's preset, as
+    // `least_load_beside_a_keyed_ring` has it: one pick decides each turn.
+    // Counted against `round_robin`.
+    Cell {
+        name: "round_robin_beside_a_keyed_ring",
+        document: || beside_a_keyed_ring("round_robin"),
+        ..Cell::PLAIN
+    },
     // The `round_robin` cell with a request that bounds its completion: a
     // hard demand every worker of the list meets, since no worker of a run
     // states a window. Such a request is made and decided whole: its count
@@ -1739,6 +1757,21 @@ fn drawn_beside_two_rings() -> PolicySpec {
     longest.profile = Some("deep".into());
     longest.matcher.prompt_tokens = serde_json::from_str(r#"{"min":2000000}"#).ok();
     document.bindings.insert(0, longest);
+    document
+}
+
+/// The document of the two cells named `..._beside_a_keyed_ring`: the
+/// `consistent_hashing` preset behind a binding that takes the cells'
+/// model for the profile of the preset `name`. The ring's binding takes
+/// every other model. The spec names the ring's key sources and its
+/// target source, and the profile of `name` reads no key.
+fn beside_a_keyed_ring(name: &str) -> PolicySpec {
+    let mut document = preset("consistent_hashing");
+    let mut own = preset(name);
+    document.profiles.append(&mut own.profiles);
+    let mut binding = own.bindings.remove(0);
+    MODEL.clone_into(&mut binding.matcher.model);
+    document.bindings.insert(0, binding);
     document
 }
 

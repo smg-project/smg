@@ -34,7 +34,9 @@ async fn a_session_that_fails_to_open_takes_no_report_from_the_line() {
 
 /// A session can start with its frame stream gone: the call was reset
 /// behind its welcome. Its queue refuses the waiting reports, and they
-/// keep their place in the line for the session after.
+/// keep their place in the line for the session after. Its readers end
+/// where that session is welcomed: the link holds no count, and the reader
+/// of an ended session stays a grace period for no welcome that came.
 #[tokio::test]
 async fn a_session_whose_stream_is_gone_at_its_start_leaves_the_line_standing() {
     let mut peer = Peer::patient(1);

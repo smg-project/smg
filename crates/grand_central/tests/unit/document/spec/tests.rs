@@ -250,6 +250,15 @@ pub(super) fn spec_with_rule(binding: &str, rule: &str) -> PolicySpec {
     document
 }
 
+/// [`spec_with_rule`] over a binding of the profile `p`, under a view that
+/// lists `sources` as its routing key.
+fn spec_with_session_sources(rule: &str, sources: &str) -> PolicySpec {
+    let mut document = spec_with_rule(r#""profile":"p""#, rule);
+    let block = format!(r#"{{"sources":[{sources}]}}"#);
+    document.view.routing_key = Some(serde_json::from_str(&block).expect("a routing key block"));
+    document
+}
+
 pub(in crate::document) fn spec_with_view(view: &str) -> PolicySpec {
     doc(&format!(
         r#"{{"apiVersion":"smg.policy/v1","view":{view},"profiles":{{"p":{{"pick":"best"}}}}}}"#
@@ -596,6 +605,12 @@ fn a_kind_line_is_refused_naming_the_decision_and_an_unknown_field_by_name() {
           "bindings": [ { "profile": "p", "fallback": "p" } ] }"#,
     );
     assert!(err.contains("unknown field `fallback`"), "{err}");
+    let err = parse_error(
+        r#"{ "apiVersion": "smg.policy/v1",
+          "profiles": { "p": { "pick": "random" } },
+          "bindings": [ { "profile": "p", "routing_key": { "sources": [ { "rid": true } ] } } ] }"#,
+    );
+    assert!(err.contains("unknown field `routing_key`"), "{err}");
     let err = parse_error(
         r#"{ "apiVersion": "smg.policy/v1",
           "profiles": { "p": { "pick": "random" } },

@@ -1,7 +1,7 @@
-//! Cases of a binding's own fields in a spec: the start built by hand, the
-//! rules checked in shape and by the build, a canary's profiles, a
-//! routing key block, the matchers, a tenant and a priority band, and an
-//! overload block.
+//! Cases of bindings in a spec: the start built by hand, the rules
+//! checked in shape and by the build, a canary's profiles, the view's
+//! routing key block, the matchers, a tenant and a priority band, and
+//! an overload block.
 
 use super::*;
 
@@ -125,7 +125,7 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
             "issuing a session id"
         )
     );
-    // A rule names its key's header, or the binding names `routing_key`.
+    // A rule names its key's header, or the spec names `view.routing_key`.
     assert_eq!(
         spec_with_rule(r#""profile":"p""#, r#"{"ttl_s":1}"#)
             .validate()
@@ -134,7 +134,7 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
             index: 0,
             rule: "sticky".into(),
             name: "sticky_header",
-            reason: "named while the binding names no routing_key",
+            reason: "named while the spec names no view.routing_key",
         })
     );
 
@@ -419,15 +419,14 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
     assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
 }
 
-/// A binding's `routing_key` block names one to eight sources, each a
-/// header outside the credential names or the request's own id, each
-/// once, with a byte cap inside the schema's. Beside it a sessions rule
-/// names no header of its own.
+/// The view's `routing_key` block names one to eight session sources,
+/// each a header outside the credential names or the request's own id,
+/// each once, with a byte cap inside the schema's. Client and target
+/// sources have their own bounds. Beside the block a sessions rule names
+/// no header of its own.
 #[test]
 fn a_routing_key_block_is_checked_in_shape() {
-    let block = |block: &str| {
-        spec_with_binding(&format!(r#"{{"profile":"p","routing_key":{block}}}"#)).validate()
-    };
+    let block = |block: &str| spec_with_view(&format!(r#"{{"routing_key":{block}}}"#)).validate();
     // Every form of a source, `cookie` among the headers: no value of
     // these enters a view, so none is held to `view.headers`.
     assert!(block(
@@ -452,72 +451,64 @@ fn a_routing_key_block_is_checked_in_shape() {
     for (text, message) in [
         (
             r#"{"sources":[]}"#,
-            "bindings[0].routing_key.sources = 0 entries is not a list of one to eight sources",
+            "view.routing_key.sources = 0 entries is not a list of one to eight sources",
         ),
         (
             nine.as_str(),
-            "bindings[0].routing_key.sources = 9 entries is not a list of one to eight sources",
+            "view.routing_key.sources = 9 entries is not a list of one to eight sources",
         ),
         (
             five.as_str(),
-            "bindings[0].routing_key.sources = 5 client entries is not a list of four client sources at most",
+            "view.routing_key.sources = 5 client entries is not a list of four client sources at most",
         ),
         (
             r#"{"sources":[{}]}"#,
-            "bindings[0].routing_key.sources[0] = neither is not one of header and rid",
+            "view.routing_key.sources[0] = neither is not one of header and rid",
         ),
         (
             r#"{"sources":[{"header":"x-a","rid":true}]}"#,
-            "bindings[0].routing_key.sources[0] = both is not one of header and rid",
+            "view.routing_key.sources[0] = both is not one of header and rid",
         ),
         (
             r#"{"sources":[{"header":"X-A"}]}"#,
-            "bindings[0].routing_key.sources[0].header = X-A is not a lowercase header name",
+            "view.routing_key.sources[0].header = X-A is not a lowercase header name",
         ),
         (
             r#"{"sources":[{"header":"authorization"}]}"#,
-            "bindings[0].routing_key.sources[0].header: header \"authorization\" is on the deny-list",
+            "view.routing_key.sources[0].header: header \"authorization\" is on the deny-list",
         ),
         (
             r#"{"sources":[{"header":"x-a"},{"header":"x-a"}]}"#,
-            "bindings[0].routing_key.sources[1]: \"x-a\" appears twice",
+            "view.routing_key.sources[1]: \"x-a\" appears twice",
         ),
         (
             r#"{"sources":[{"rid":true},{"rid":true}]}"#,
-            "bindings[0].routing_key.sources[1]: \"rid\" appears twice",
+            "view.routing_key.sources[1]: \"rid\" appears twice",
         ),
         (
             r#"{"sources":[{"rid":true,"max_bytes":0}]}"#,
-            "bindings[0].routing_key.sources[0].max_bytes = 0 is not between 1 and 8192",
+            "view.routing_key.sources[0].max_bytes = 0 is not between 1 and 8192",
         ),
         (
             r#"{"sources":[{"rid":true,"max_bytes":8193}]}"#,
-            "bindings[0].routing_key.sources[0].max_bytes = 8193 is not between 1 and 8192",
+            "view.routing_key.sources[0].max_bytes = 8193 is not between 1 and 8192",
         ),
     ] {
         assert_eq!(refused(text), message);
     }
     // A host's own denied name, its tenant header, is refused as a
     // credential is.
-    let tenant = spec_with_binding(
-        r#"{"profile":"p","routing_key":{"sources":[{"header":"x-tenant-id"}]}}"#,
-    );
+    let tenant = spec_with_view(r#"{"routing_key":{"sources":[{"header":"x-tenant-id"}]}}"#);
     assert!(tenant.validate().is_ok());
     assert_eq!(
         tenant.validate_with(&["x-tenant-id"]).err(),
         Some(SpecError::DeniedHeader {
-            path: "bindings[0].routing_key.sources[0].header".to_string(),
+            path: "view.routing_key.sources[0].header".to_string(),
             name: "x-tenant-id".to_string(),
         })
     );
     // A client source is a header read whole.
-    let client = |source: &str| {
-        spec_with_binding(&format!(
-            r#"{{"profile":"p","routing_key":{{"sources":[{source}]}}}}"#
-        ))
-        .validate()
-        .err()
-    };
+    let client = |source: &str| block(&format!(r#"{{"sources":[{source}]}}"#)).err();
     assert_eq!(
         client(r#"{"header":"x-a"},{"header":"cookie","client":true}"#),
         None
@@ -527,7 +518,7 @@ fn a_routing_key_block_is_checked_in_shape() {
     assert_eq!(
         client(r#"{"header":"cookie","client":true}"#).map(|refused| refused.to_string()),
         Some(
-            "bindings[0].routing_key.sources = client entries alone is not a list of one to eight sources"
+            "view.routing_key.sources = client entries alone is not a list of one to eight sources"
                 .to_string()
         )
     );
@@ -547,7 +538,7 @@ fn a_routing_key_block_is_checked_in_shape() {
         assert!(
             matches!(
                 client(refused),
-                Some(SpecError::BadField { path, .. }) if path.ends_with("sources[0].client")
+                Some(SpecError::BadField { path, .. }) if path == "view.routing_key.sources[0].client"
             ),
             "{refused}"
         );
@@ -566,7 +557,7 @@ fn a_routing_key_block_is_checked_in_shape() {
         assert_eq!(
             client(alone).map(|refused| refused.to_string()),
             Some(
-                "bindings[0].routing_key.sources = a target entry and no source of a key is not a list of one to eight sources"
+                "view.routing_key.sources = a target entry and no source of a key is not a list of one to eight sources"
                     .to_string()
             ),
             "{alone}"
@@ -582,7 +573,7 @@ fn a_routing_key_block_is_checked_in_shape() {
         client(r#"{"header":"x-a","target":true},{"header":"x-b","target":true}"#)
             .map(|refused| refused.to_string()),
         Some(
-            "bindings[0].routing_key.sources = 2 target entries is not a list of one target source at most"
+            "view.routing_key.sources = 2 target entries is not a list of one target source at most"
                 .to_string()
         )
     );
@@ -595,32 +586,37 @@ fn a_routing_key_block_is_checked_in_shape() {
         assert!(
             matches!(
                 client(refused),
-                Some(SpecError::BadField { path, .. }) if path.ends_with("sources[0].target")
+                Some(SpecError::BadField { path, .. }) if path == "view.routing_key.sources[0].target"
             ),
             "{refused}"
         );
     }
     // One spelling or the other beside a sessions rule.
     let beside = |sessions: &str| {
-        spec_with_rule(
-            r#""profile":"p","routing_key":{"sources":[{"rid":true}]}"#,
-            sessions,
-        )
-        .validate()
-        .err()
+        spec_with_session_sources(sessions, r#"{"rid":true}"#)
+            .validate()
+            .err()
     };
     assert_eq!(beside(r#"{"ttl_s":600}"#), None);
+    let spelled_twice = || {
+        Some(SpecError::BadField {
+            path: "sessions.sticky.sticky_header".into(),
+            value: "x-session-id".into(),
+            reason: "left out while the spec names view.routing_key",
+        })
+    };
     assert_eq!(
         beside(r#"{"sticky_header":"x-session-id"}"#),
-        Some(SpecError::BadSessions {
-            index: 0,
-            rule: "sticky".into(),
-            name: "sticky_header",
-            reason: "left out while the binding names routing_key",
-        })
+        spelled_twice()
     );
+    // A rule that no binding names is held to the same word: a check of
+    // the spec says so before a binding follows the rule.
+    let rule = r#"{"sticky_header":"x-session-id"}"#;
+    let mut unused = spec_with_session_sources(rule, r#"{"rid":true}"#);
+    unused.bindings[0].sessions = None;
+    assert_eq!(unused.validate().err(), spelled_twice());
     // A rule that lists `headers` alone is refused at the rule, whatever
-    // the binding names: no binding can follow it.
+    // the view names: no binding can follow it.
     assert_eq!(
         beside(r#"{"headers":["x-session-id"]}"#),
         Some(SpecError::BadField {

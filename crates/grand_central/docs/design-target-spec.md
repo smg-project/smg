@@ -808,7 +808,7 @@ The sources are read in order, and the first that has a value gives the key.
 Here that is the header `x-smg-routing-key`, and the request's own id where the header is missing.
 
 The spec states the routing key once, for every binding.
-Its keys are main's, moved from a binding to `view`.
+Main reads this block today, with the same keys.
 
 ## What a gateway refuses beside a spec
 
@@ -920,9 +920,8 @@ The interfaces that a gateway or a plugin builds on stay.
 | A pair's wait for a prefill or decode worker | A line of the gateway's own, set by five flags. A request can wait twice. | The scheduler's queue: one wait. The gateway refuses the five flags beside a spec. |
 | A decode worker's free places | Each decode worker states its own number, and a request takes one place for each sub-request. | A load limit on `candidate.in_flight`, against the worker's own number by `load.max_running`. A request counts once. |
 | The metric that an admission's load limits must name | A `sent.` name. | A `sent.` name, or `candidate.in_flight`. |
-| A binding | It holds settings: `overload`, `routing_key`, `match.phase` and `match.labels`. It names its profile by two keys. | Who and what: `match`, and the names of things defined elsewhere. One key names the profile. |
+| A binding | It holds settings: `overload`, `match.phase` and `match.labels`. It names its profile by two keys. | Who and what: `match`, and the names of things defined elsewhere. One key names the profile. |
 | A single request, where the first binding that matches is of `pd-pair` or `epd` | It is refused with 501. | It passes over that binding, and the next that matches decides. A spec writes those bindings first, and the spec check says so where it does not. |
-| The routing key | Each binding states its own. | The spec states one, under `view`. |
 | A tenant that a binding or a canary names | It needs no entry. | It is listed under `tenants`, as a tenant that a rate limit names is. |
 
 ## Open questions

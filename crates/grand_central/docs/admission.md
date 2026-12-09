@@ -16,7 +16,7 @@ None of it is built, so this page still states the step as main has it.
 | [A scheduler by band](#a-scheduler-by-band) | A scheduler has up to eight queues, each of one priority value. A queue's `limit_percent` replaces `reserved_share`, and `starvation_threshold_ms` keeps one job. |
 | The same section, on preemption | A queue's `preemptible` says how far an eviction reaches. An evicted request whose client received nothing is put back in its queue, where main answers 503. |
 | [The order inside a band](#the-order-inside-a-band) | The five orders stand. Inside a queue the priority number plays no part, and no order needs `starvation_threshold_ms`. |
-| [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here a gateway states no count of gateways, and takes the whole. |
+| [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here it does so under a pushed spec alone. |
 | [The SMG gateway](#the-smg-gateway) | The prefill admission does not stay the gateway's. Under a spec the gateway's own prefill admission and decode admission do not apply. |
 | The same section, on its answers | A full queue and a wait that ran out answer 503 by default, and a block `refusal` may state another status. |
 | [The road for the gateway's flags](#the-road-for-the-gateways-flags) | Rows 42 and 43 are replaced: a load limit bounds one worker, the scheduler's queue is the one wait, and a gateway refuses the five flags beside a spec. |
@@ -1486,8 +1486,42 @@ A number keeps its meaning.
 
 - **A controller takes `auto` as it takes a number**: it judges at the whole, as ever, and says no such line.
 
-- **Built: the engine's side.**
-  An SMG gateway states no count in this build, so it is one host alone.
+- **Beneath a controller the count is the controller's.**
+  Each frame of a session states how many gateways are present at the leader, the reader among them.
+  The reader of the controller's pushes states that count to the gateway's engine, and says the catalog word for its host.
+
+- **A gateway counts from its `Welcome`** until its grace period ends with no new `Hello`.
+
+- **A moved count is told at the sweep's next pass**, by a frame with no member where no other frame is due.
+  Told at the move, a wave of gateways would wake every session at each `Hello`.
+  That frame goes to a session whose `Hello` says that its gateway reads its counts, as the reader of the controller's pushes says.
+
+- **A frame that states 0 states no count**, and the count before stands.
+  A standby states 0, and so does a leader for one grace period behind its take.
+  Its list fills one `Hello` at a time, and an early count would hand each early gateway the whole.
+
+- **A gateway with no count yet hands out nothing of its part** until its controller states one: a grace period behind the leader's take, at the sweep's next pass.
+  From the take that is 12 seconds: the grace period of 10 seconds, a tenth more for one pass of the sweep, and one upkeep of the engine.
+
+- **What such a gateway decides alone meanwhile**: a rate limit has room for no request, and where it refuses one, the retry hint is one second.
+  A load limit has room for one request at a time, where the room holds it.
+
+- **Such a gateway is ready all the while**: a gateway's readiness asks nothing of the count in this build.
+
+- **A controller that states no count leaves its gateway one host alone** from its `Welcome`: a build before the field writes none on any frame, and one that states its count writes a 0 too.
+  The gateway then takes the whole, as it did before the field, whatever count it held, and its log says so in one line.
+  A count that comes later takes its place, so a gateway and its controller upgrade in either order.
+
+- **A gateway whose controller left ahead of its first count is one host alone one grace period later**, where no controller welcomed it since.
+  So an outage of the controller keeps no request out for good.
+
+- **A gateway that started under its controller's own spec applies it once more** at its first push, where its start read `auto` as one host alone.
+  The spec then follows the count, and the gateway shows one more applied generation.
+  A spec with no `auto`, and each later push of the spec in force, is no change.
+
+- **Built: the engine's side, and the controller's count.**
+  An SMG gateway states no count of its own in this build, so it is one host alone under its own spec.
+  Beneath a controller a pushed spec's `auto` follows the controller's count; no gateway case proves that path yet.
 
 ## The SMG gateway
 
@@ -2499,11 +2533,14 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 
     A frame is made where no estimate is taken: its key, its ring places and the profile it names are read off the binding that its whole prompt finds.
     So a controller refuses `override: allowed` on a binding that matches by the estimate, and on a later one that can take the same request.
-    It refuses two such bindings that differ in their key, or whose profiles read a hash ring by two rules or one alone.
+    If two such bindings read different key sources through their sessions rules, the controller refuses the later binding at `bindings[N].sessions`.
+    It also refuses profiles that read the ring by different rules or where only one reads a ring.
     It refuses the match on a `pd-pair` or an `epd` binding.
 
-    A prompt over a binding's `max` finds no binding where its frame is made, unless a later binding takes every request.
-    Such a frame states no key and no ring place, so a controller refuses a key or a hash ring's reading on that binding.
+    A prompt over a binding's `max` can find no binding where its frame is made, unless a later binding takes every request left.
+    Such a frame states no key and no ring place.
+    The controller refuses `view.routing_key` there, or `bindings[N].sessions` if the rule supplies the key.
+    It also refuses a profile that reads a ring on that binding.
 
     A frame that hashes text matches no block of that index.
     A gateway under a controller hears no cache event, so it hashes a prompt by `view.block_size`, or by 16 tokens where the spec states none.

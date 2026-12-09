@@ -808,6 +808,9 @@ The `client` feature turns on `follower` and `controller` together.
 
 - A spec the gateway runs already is answered taken and is not applied again, so a session dialed again costs no generation.
 
+- One spec the gateway runs already is applied once more: the one it started under, where a `share` of `auto` stood as one host alone.
+  Its first push puts it in force under the controller's count of gateways.
+
 - A pushed spec can be an [audit's](guarantees.md#an-audit): the standing spec with the audit's shadows, under profile names that begin with `audit/`.
   The gateway checks it as it checks every pushed spec.
 
@@ -883,6 +886,11 @@ The `client` feature turns on `follower` and `controller` together.
 **The reference client.**
 
 - It dials and asks `Leader`, opens a session and sends one decision at a time.
+
+- It reads the session's frames at each report: a pushed spec leaves the stream's window then.
+  Its `Hello` says no `reads_counts`, so a controller sends it no count frame.
+  A client that reports nothing reads none.
+  A gateway that stays holds a `Link`, which reads every frame.
 
 - A session opened on a standby is answered `NotLeader`, with the leader's address where the standby knows it.
 
@@ -964,6 +972,32 @@ The call takes no principal.
 
 - A `SpecAck` ends nothing.
   The session keeps the last one, and `GetPolicySpec` lists it for each gateway whose session stands.
+
+- Each frame states how many gateways are present at the leader, the reader's own among them (`ControllerFrame.gateways`).
+  A gateway counts from its `Welcome` until its grace period ends with no new `Hello`.
+  A gateway's own engine reads the count where its spec states `share: auto`.
+
+- A count that moved is told within a tenth of the grace period.
+  Where no other frame is due, a frame with no member tells it.
+  Such a frame is never a session's first, and a reader of any build takes it: it reads the frame's term and no member.
+
+- That frame goes only to a session whose `Hello` says `reads_counts`: its gateway reads its counts.
+  A `Link` says so always, and is told each moved count with or without a pushed spec.
+  A client that reads no frame says no such word: no count frame fills its window.
+
+- A count of 0 states none, and the count stated before stands.
+  A standby's `NotLeader` states 0, and so does a leader for one grace period behind its take.
+  Its list fills one `Hello` at a time, and an early count would hand each early gateway the whole.
+
+- The field has presence: a controller that states its count writes it on every frame, a 0 too.
+  A gateway that holds no count awaits one while such a session stands.
+
+- A `Welcome` without the field is of a build before it, whose controller states none ever.
+  Its gateway is one host alone from that `Welcome`, whatever count it held: it takes the whole, and its log says so in one line.
+  A later frame's count takes its place.
+
+- A gateway that holds no count and had no session for one grace period is one host alone too, by its last `Welcome.grace_period_ms`.
+  So a controller that left ahead of its first count keeps no request out for good.
 
 - A `Hello` on protocol 3 that counts a lease or a pin is followed by its `HelloPage` frames, ahead of the `Welcome`.
   The controller restores the single leases and the pairs' sides they list, and `Welcome.leases_restored` counts them.
@@ -1050,18 +1084,18 @@ The call takes no principal.
   The controller derives none.
   Under a spec that matches on a fact of the request, a [sessions rule](policy-spec.md#sessions) pins a request by that key, under the binding that takes the request.
 
-- So a client owes one thing: the key it states is read by the sources of the binding that takes the request.
+- So a client owes one thing: the key it states is read by `view.routing_key`, or by the sessions rule of the binding that takes the request.
   `InProcess::place_asked` does that.
 
-- A client that reads the sources by the model states the key a model's bindings name alike.
-  Where they name two keys it states none for a model whose first binding matches on such a fact.
+- A client that reads the sources by the model states the key a model's bindings read alike.
+  Where they read two keys it states none for a model whose first binding matches on such a fact.
   The controller pins no request of that model, and says no word of it.
 
 - The controller pushes such a spec too.
-  A host whose catalog does not say `keying_by_binding` takes a push of one key named by `sessions` rules alone.
-  It refuses a push of two keys by the later binding's `sessions`, with a warning, and its engine keeps the spec it ran before.
+  Every host takes its `view.routing_key`, whatever its catalog says.
 
-- That host refuses a push with a `routing_key` beside a match on such a fact too, by the key's path, with one key or two.
+- A host whose catalog does not say `keying_by_binding` takes a push of one key.
+  It refuses a push of two keys, which `sessions` rules alone name, by the later binding's `sessions`, with a warning, and its engine keeps the spec it ran before.
 
 - That host still asks the controller.
   Its frames state the key its kept spec reads, or none where that spec names no key source.
@@ -1524,6 +1558,9 @@ Where a controller pushes its policy spec over a session, `apply_pushes` reads e
 - A spec the engine runs already is answered as taken and is not applied again.
   The test is the spec's digest, never a number.
 
+- One such spec is applied once more: one whose `share: auto` stands as one host alone, pushed over a catalog that says `stating_hosts()`.
+  Its `auto` follows the count from there.
+
 - Any other spec is handed to the host's function with the generation it validated into.
   A host with nothing to do around the apply passes `|_, spec| engine.apply(spec)`.
 
@@ -1533,6 +1570,25 @@ Where a controller pushes its policy spec over a session, `apply_pushes` reads e
 - Use one reader a link.
   It reads one push at a time.
   A reader that starts behind a push reads the last one first, and a push another replaced unread is answered by nothing.
+
+- The reader states the controller's count of gateways to the engine, by `InProcess::set_hosts`.
+  It states the count the link read last, then each one that differs.
+  Under `share: auto` the engine decides what its controller leaves to it at one part in that many.
+
+- At a push the reader states the count of the push's own frame first, so the spec goes in force under it.
+
+- A controller of an earlier build states no count, and its `Welcome` shows it.
+  The reader states one host to the engine from that `Welcome`: the gateway takes the whole.
+
+- An engine that holds no count reads `share: auto` as a part of nothing: [Admissions](policy-spec.md#admissions) says what it answers.
+  It holds none while a controller that states its count has stated none yet: one grace period behind its take, and one pass of its sweep.
+
+- Where a session ends ahead of its count and no controller welcomes the next, the reader states one host a grace period later.
+
+- A pushed `share: auto` follows that count over a catalog that says `stating_hosts()`.
+  Over one that does not it reads as one host alone, whatever the reader stated.
+  A host that calls `apply_pushes` itself says the word on its catalog.
+  A keeper's `read_pushes()` says it for its host.
 
 ### Health and admin
 

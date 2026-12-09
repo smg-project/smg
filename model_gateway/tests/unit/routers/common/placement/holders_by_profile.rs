@@ -129,9 +129,7 @@ fn two_holders_profiles_of_one_model_each_place_by_their_own_rows() {
 /// 200 tokens or more goes by the key that its header states, on the ring
 /// of the stock `consistent_hashing` profile, which reads no holder. Every
 /// other request goes by the preset's own profile, which reads who holds a
-/// prompt. Beside a match on the request the binding reads its key off
-/// headers: the preset's source that names a worker is not in this build
-/// there.
+/// prompt. The view lists the preset's key sources except its target source.
 fn keyed_beside_a_reader() -> RouterConfig {
     let reader = supplied("cache_aware", "cache_aware").policy_spec;
     let spec = serde_json::to_value(reader.expect("the supplied spec"));
@@ -143,12 +141,12 @@ fn keyed_beside_a_reader() -> RouterConfig {
     profiles.remove("indexed");
     let walked = ring["profiles"]["consistent_hashing"].clone();
     profiles.insert("consistent_hashing".to_owned(), walked);
-    let mut key = ring["bindings"][0]["routing_key"].clone();
+    let mut key = ring["view"]["routing_key"].clone();
     let sources = key["sources"].as_array_mut();
     let sources = sources.expect("the preset's sources");
     sources.retain(|source| source.get("target").is_none());
     spec["bindings"][0]["profile"] = json!("consistent_hashing");
-    spec["bindings"][0]["routing_key"] = key;
+    spec["view"]["routing_key"] = key;
     RouterConfig {
         grand_central: true,
         policy_spec: Some(serde_json::from_value(spec).expect("a well-formed spec")),

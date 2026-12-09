@@ -7,7 +7,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     is_default, Admission, BindingSpec, ExplainSpec, IndexSpec, NamedPlugin, PlansSpec, PolicySpec,
-    ProfileSpec, SessionsSpec, SignalSpec, SpecError, TenantSpec, ViewSpec,
+    ProfileSpec, RoutingKeySpec, SessionsSpec, SignalSpec, SpecError, TenantSpec, ViewSpec,
 };
 
 impl PolicySpec {
@@ -112,6 +112,8 @@ struct ViewHashed<'a> {
     zones: &'a [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     engines: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing_key: Option<&'a RoutingKeySpec>,
 }
 
 impl<'a> ViewHashed<'a> {
@@ -128,6 +130,7 @@ impl<'a> ViewHashed<'a> {
             labels,
             zones,
             engines,
+            routing_key,
         } = view;
         (!is_default(view)).then_some(Self {
             headers,
@@ -138,6 +141,7 @@ impl<'a> ViewHashed<'a> {
             labels,
             zones,
             engines,
+            routing_key: routing_key.as_ref(),
         })
     }
 }

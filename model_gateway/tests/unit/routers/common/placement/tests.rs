@@ -4879,7 +4879,7 @@ fn the_engines_routing_value_counts_the_request_on_its_worker() {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a stock preset");
     let mut source = KeySourceSpec::default();
     source.rid = true;
-    document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
     let spec = AppliedSpec::validate(&document);
     engine_on(&policies, spec.expect("a valid document"));
     let keyed = PlacementInputs {
@@ -5223,6 +5223,95 @@ fn a_pinned_request_that_names_its_worker_counts_the_workers_on_its_wire() {
     assert_eq!(by_classic[2], None, "the wire has two workers");
     let by_engine: Vec<_> = (0..3).map(|number| named(&engine, number)).collect();
     assert_eq!(by_engine, by_classic, "the engine counts as classic does");
+}
+
+/// The target header moves the requests of the policy that reads it, and
+/// no other's. A gateway runs `round_robin`, and one model's label names
+/// `consistent_hashing`: two policies in one set of routing settings.
+/// Their document names the hash ring's sources once, under the view, so
+/// both bindings read the target source. A single request of the
+/// labelled model goes to the worker its number counts. A request of any
+/// other model takes its turn as one that carries no header does,
+/// whatever the number: past the list too, where a request that names
+/// its worker would be shed.
+///
+/// The classic policies read the header under `consistent_hashing` alone
+/// (`model_gateway/src/policies/consistent_hashing.rs`).
+#[test]
+fn only_the_consistent_hashing_model_takes_its_worker_from_the_target_header() {
+    use smg_worker::test_support::ready_worker;
+
+    use crate::config::RouterConfig;
+
+    const RING_MODEL: &str = "ring-model";
+    const TARGET: &str = "x-smg-target-worker";
+    let settings = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        ..Default::default()
+    };
+    let labels = BTreeMap::from([(RING_MODEL.to_owned(), "consistent_hashing".to_owned())]);
+    let document = settings
+        .policy_document_with_labels(&labels)
+        .expect("the settings' document");
+    let written = serde_json::to_value(&document).expect("the written document");
+    assert_eq!(
+        written["view"]["routing_key"]["sources"],
+        serde_json::json!([
+            { "header": "x-smg-routing-key" },
+            { "header": "x-forwarded-for", "client": true },
+            { "header": "cookie", "client": true },
+            { "header": TARGET, "target": true }
+        ])
+    );
+    let bindings = written["bindings"].as_array().expect("the bindings");
+    assert_eq!(
+        bindings.len(),
+        2,
+        "the label's binding and the main policy's"
+    );
+
+    let policies = PolicyRegistry::for_engine(settings.policy, settings.routing_key_override);
+    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    engine_on(&policies, spec);
+    let (registry, workers) = fleet(3);
+    for port in 1..=2 {
+        let worker = ready_worker(&format!("http://[::1]:{port}"), RING_MODEL);
+        registry.register(worker).expect("worker registers");
+    }
+    let pool = RoutingPool::HttpRegular;
+    let ring_workers = registry.get_routing_pool(RING_MODEL, pool);
+    let mut headers = keyed_headers();
+    for at in [1, 1, 0] {
+        headers.insert(TARGET, at.to_string().parse().unwrap());
+        let worker = select_single(
+            &registry,
+            &policies,
+            RING_MODEL,
+            pool,
+            None,
+            with_headers(&headers),
+            Stated::nothing,
+        )
+        .expect("the number names a worker");
+        assert_eq!(worker.url(), ring_workers[at].url(), "target {at}");
+    }
+
+    let mut named = HeaderMap::new();
+    named.insert(TARGET, HeaderValue::from_static("1"));
+    let mut past = HeaderMap::new();
+    past.insert(TARGET, workers.len().to_string().parse().unwrap());
+    let plain = PlacementInputs::default();
+    let first = placed(&registry, &policies, &workers, plain).expect("a first turn");
+    for inputs in [with_headers(&named), plain, with_headers(&past)] {
+        for step in 1..=workers.len() {
+            assert_eq!(
+                placed(&registry, &policies, &workers, inputs),
+                Some((first + step) % workers.len()),
+                "turn {step} with {:?}",
+                inputs.headers
+            );
+        }
+    }
 }
 
 /// A pinned request whose own rule takes only workers off its wire has
@@ -8145,7 +8234,7 @@ pub(crate) fn keyed_pairs_on(policies: &PolicyRegistry) {
     document.generation = 1;
     let mut source = KeySourceSpec::default();
     source.rid = true;
-    document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
     let spec = AppliedSpec::validate(&document);
     engine_on(policies, spec.expect("a valid document"));
 }

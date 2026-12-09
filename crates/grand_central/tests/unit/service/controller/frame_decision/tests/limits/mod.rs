@@ -427,7 +427,7 @@ fn charged(store: &MemoryStore) -> [u64; 2] {
 }
 
 /// A single request's frame that names its worker is charged by the size
-/// it states on each road its number takes: under a binding that names no
+/// it states on each road its number takes: under a view that names no
 /// target source, at the place the number reaches, and where no worker can
 /// be counted. The limit counts ten tokens a minute: a frame of eleven is
 /// refused with the tokens amount on each road.
@@ -445,7 +445,7 @@ fn a_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
     assert_eq!(lacking(&decision), Some(LimitAmount::Tokens));
     assert_eq!(charged(&store), [0, 1], "under no target source");
 
-    // The stock hash ring document's binding names a target source.
+    // The stock hash ring's view names a target source.
     let ring = PolicySpec::preset("consistent_hashing").expect("a preset of this build");
     let store = store_serving(&counting(&ring));
     let objects = holder(&store);
@@ -472,7 +472,7 @@ fn a_frame_that_names_its_worker_is_charged_by_the_size_it_states() {
 }
 
 /// A pair's frame that names its worker is charged by the size it states
-/// on each road its number takes: under a binding that names no target
+/// on each road its number takes: under a view that names no target
 /// source, where both sides read the number, and where the decode's side
 /// alone reads it. The refusal names the tokens amount.
 #[test]

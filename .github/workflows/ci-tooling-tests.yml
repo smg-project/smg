@@ -4,6 +4,11 @@ on:
   pull_request:
     paths:
       - .github/workflows/ci-tooling-tests.yml
+      - .github/workflows/cancel-pr-workflows.yml
+      - .github/workflows/e2e-discovery.yml
+      - .github/workflows/pr-grand-central-image.yml
+      - .github/workflows/codex-code-review.yml
+      - .github/workflows/claude-code-review.yml
       - .github/workflows/api-review-events.yml
       - .github/workflows/api-review-approval.yml
       - .github/workflows/fork-pr-policy.yml
@@ -11,6 +16,9 @@ on:
       - .github/workflows/e2e-gpu-job.yml
       - .github/workflows/nightly-benchmark-amd.yml
       - .github/workflows/nightly-bfcl.yml
+      - .github/workflows/nightly-pd.yml
+      - .github/workflows/rust-cache-warmer.yml
+      - .github/actions/setup-rust/action.yml
       - .github/workflows/pr-naming-check.yml
       - .pre-commit-config.yaml
       - scripts/**

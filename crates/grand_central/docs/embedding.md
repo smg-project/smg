@@ -216,7 +216,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 - The stages of a profile whose name and text did not change stand too, with what they hold.
 
-- That holds where the new spec changes no `signals`, and its `view` is the same or differs in its header list alone.
+- That holds where `signals` and every view field except `headers` and `routing_key` agree.
 
 - A profile that names a plugin is built anew where the plugin's entry under `plugins` changed.
 
@@ -974,16 +974,17 @@ These calls belong to a host's own code, not to a spec.
 
 - The host resolves a key and supplies it as `RequestFacts::session_key`, or as `facts.session_key` on the wire.
 
-- The header fields say what the host reads.
+- The host reads `view.routing_key` for every binding, or the binding's sessions headers where the view names no key.
   Sending the header in a `DecideRequest` alone creates no key.
 
 - A host reads a binding's sources with `AppliedSpec::key_sources_for` and derives a request's key with `KeySources::derive`.
 
 - Under a spec that matches on a fact of the request, the host asks `AppliedSpec::key_sources_of` with the request's facts.
-  For a model whose first binding states such a fact, `key_sources_for` answers the sources that model's bindings name alike, and none where they differ.
+  If the model's first binding asks such a fact, `key_sources_for` answers only when its bindings read the same sources.
+  Where their sessions rules give them different sources, it answers none.
 
 - A host that keys by the request says it where it validates a spec: its catalog says `StageRegistry::keying_by_binding`.
-  Over any other catalog the validator holds the bindings one request can be taken by to one key.
+  Over any other catalog it refuses sessions rules that give different key sources to bindings that can take the same request.
 
 - The placing calls keep that word by themselves.
   A host that asks the engine by them alone says `StageRegistry::asking_by_placing_calls`, the sum of such words, and no single one.

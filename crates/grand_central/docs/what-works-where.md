@@ -50,8 +50,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | [`labels`](policy-spec.md#the-workers-labels) | Yes | Yes | Yes | `holding_labels` |
 | [`override: allowed`](policy-spec.md#a-request-that-names-its-profile) | Yes | Yes | Yes | `naming_profiles` |
 | [`issue_session_id`](policy-spec.md#a-session-id-the-engine-issues) | Yes | Yes | Yes: it uses the id that a gateway issued | `issuing_session_ids` |
-| A [`routing_key`](policy-spec.md#the-requests-key) on a `single` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
-| A `routing_key` on a `pd-pair` or `epd` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
+| [`view.routing_key`](policy-spec.md#the-requests-key), including its target entry, beside a match on the request under any plan | Yes | Yes | Yes | Yes |
 | A `pd-pair` binding on the HTTP pair route, in a spec with a match on the request | Yes | Yes by a tenant, a header, a prompt size or a priority | Yes | Yes |
 | A [shadow](policy-spec.md#a-shadow-profile) | Yes | Yes over gRPC: `single`, `pd-pair` and `epd` bindings. Yes over HTTP: `single` and `pd-pair` bindings. Each side at a pair's first decision. A later decode's shadow: not yet proved | Yes | Yes |
 | A [canary](policy-spec.md#a-canary-profile) on a `single` binding | Yes | Yes by `tenants` and by a header, over gRPC. By `percent`: not yet proved | Yes | Yes |
@@ -77,7 +76,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | A rate limit's budget of output tokens, `output_tokens_per_minute` | Yes over gRPC, for requests that state no tenant. Otherwise not yet proved | Not yet proved | Yes | Yes |
 | A rate limit's [amounts for a named tenant](rate-limit-tenants.md#one-tenants-own-budget), `tenants` | Not yet proved | Not yet proved | Not yet proved | `stating_tenants` |
 | A rate limit's `burst_s` | Yes for requests that state no tenant, on a `single` binding over gRPC. Otherwise not yet proved | Not yet proved | Yes | Yes |
-| An admission's [`share: auto`](policy-spec.md#admissions), the default | It takes the whole: the gateway states no count of hosts yet | It takes the whole of what it decides alone | It judges at the whole share | `stating_hosts`, and a count stated through `InProcess::set_hosts`: the part follows the count. Without them the program takes the whole |
+| An admission's [`share: auto`](policy-spec.md#admissions), the default | It takes the whole: the gateway states no count of hosts yet | Not yet proved. A pushed spec parts by the controller's count. A fresh gateway under a new leader is ready with no count for up to 12 seconds | It judges at the whole share | `stating_hosts`, and a count stated through `InProcess::set_hosts`: the part follows the count. Without them the program takes the whole |
 | A [plugin](extending.md#name-a-plugin-in-a-spec) | No | No | No | Yes, loaded by the program's code |
 | An [audit](guarantees.md#an-audit) of a whole spec | No | The controller runs it | Yes | No |
 | A spec change without a restart | Yes: the gateway watches its spec file | Yes: the controller pushes its spec | Yes | Yes, by `InProcess::apply` |

@@ -272,7 +272,7 @@ fn a_ruled_first_attempt_and_a_ruled_retry_turn_one_rotation_of_their_workers() 
 /// pick among them where a plain request of its place is one pick: no
 /// request is made for it, so its placement names no routing value, as a
 /// plain request's names none. Under the preset with a routing key by
-/// the request's own id on its binding, a request with no rule and one
+/// the request's own id in its view, a request with no rule and one
 /// whose rule refuses the second of four workers are each placed with no
 /// value named. With a scorer behind the picker a whole decision decides
 /// both, and each placement names the request's id. With the scorer that
@@ -287,7 +287,7 @@ fn a_request_held_to_its_rules_workers_is_one_pick_where_its_place_is() {
             rid: true,
             ..KeySourceSpec::default()
         };
-        document.bindings[0].routing_key = Some(RoutingKeySpec {
+        document.view.routing_key = Some(RoutingKeySpec {
             sources: vec![rid],
             strip_lineage: false,
         });

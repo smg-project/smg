@@ -163,7 +163,7 @@ struct Sheet {
 /// The engine of a row, as a host holds it: its two presets under the pair
 /// plan, a side that takes the fewest requests picking by count with no
 /// draw, and the row's word for a pool vetoed on every worker. A side under
-/// the hash policy brings the binding its target source.
+/// the hash policy sets the view's target source.
 fn engine(row: &Row) -> Result<&'static InProcess, String> {
     let preset = |policy: &str| match policy {
         FEWEST => Ok("power_of_two"),

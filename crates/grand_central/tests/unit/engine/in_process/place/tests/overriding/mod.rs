@@ -8,6 +8,7 @@ use crate::{
         decision::PROFILE_OVERRIDE,
         in_process::{document::SingleFirst, single::ID_RUN},
     },
+    policies::consistent_hashing,
     tracking::lease::LeaseId,
 };
 
@@ -82,7 +83,7 @@ fn manual_allowed() -> PolicySpec {
 
 /// Whether `places` are the turns of one rotation over four workers: each
 /// the worker behind the one before it.
-fn rotates(places: &[usize]) -> bool {
+pub(super) fn rotates(places: &[usize]) -> bool {
     places.windows(2).all(|turn| turn[1] == (turn[0] + 1) % 4)
 }
 
@@ -427,26 +428,34 @@ fn a_shadow_beside_a_named_profile_counts_for_the_binding() {
     assert_eq!(counted(), 8, "and one a request that named its profile");
 }
 
-/// A request that names its worker and its profile goes to the worker it
-/// names, under the profile it names.
+/// The profile that decides the request says whether its number holds it.
+/// The named ring takes the worker at that number. The named rotation
+/// takes a turn, and the binding's own profile takes the first worker.
 #[test]
-fn a_request_that_names_its_worker_too_goes_to_that_worker() {
+fn the_profile_a_request_names_decides_whether_its_number_holds_it() {
     let mut document = spec(r#"{ "profile": "first", "override": "allowed" }"#);
+    let ring = consistent_hashing::profile();
+    document.profiles.insert("ring".to_owned(), ring);
     target::names_target(&mut document);
     let engine = hosted(naming(&document));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
-    for at in [2, 0, 3] {
+    let mut turns = Vec::new();
+    for at in [2, 0, 3, 2] {
         let number = at.to_string();
         let headers = [(target::TARGET, number.as_str())];
         let request = PlaceRequest {
             headers: &headers,
             ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
         };
-        let named = went(&list, engine.place_overriding(&request, b"turns"));
-        assert_eq!(named, (at, "turns"));
-        assert_eq!(went(&list, engine.place(&request)), (at, "first"));
+        let named = went(&list, engine.place_overriding(&request, b"ring"));
+        assert_eq!(named, (at, "ring"));
+        let (turn, profile) = went(&list, engine.place_overriding(&request, b"turns"));
+        assert_eq!(profile, "turns");
+        turns.push(turn);
+        assert_eq!(went(&list, engine.place(&request)), (0, "first"));
     }
+    assert!(rotates(&turns), "{turns:?}");
 }
 
 /// A request that names a profile is decided by it under the one spec its

@@ -389,18 +389,20 @@ fn a_request_that_states_a_key_is_its_rules_with_its_key_derived_once() {
 
 /// A request of a binding that names no rule is asked no key: under a
 /// document whose rule stands on another binding, a request that carries
-/// the header its own binding names as a routing value's source is picked
+/// the header the view names as a routing value's source is picked
 /// with no read of it, and takes no lease. Asked through the call as asked
 /// a decision at once.
 #[test]
 fn a_request_of_a_binding_with_no_rule_pays_no_read_of_a_header() {
     let plain = PolicySpec::preset("round_robin").expect("a built-in preset");
     let mut document = ruled_ahead(plain);
+    let rule = document.rule_mut(0).expect("the stock rule");
+    rule.sticky_header.clear();
     let source = KeySourceSpec {
         header: Some(MANUAL_SESSION_HEADER.to_owned()),
         ..KeySourceSpec::default()
     };
-    document.bindings[1].routing_key = Some(RoutingKeySpec::of(vec![source]));
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
     let engine = hosted(engine_of(&document));
     assert_eq!(first_under(engine), SingleFirst::Key);
     let list = pool(3);

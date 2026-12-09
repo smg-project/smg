@@ -187,23 +187,20 @@ async fn a_retry_behind_a_pushed_spec_is_decided_by_the_binding_its_caller_names
 
 /// [`workers_stage`] under a spec whose long prompts are placed on a hash
 /// ring by the routing key. A prompt of eight token ids or more goes by the
-/// profile `ring`, keyed by the header `x-talk`. Every other request takes
-/// the workers in turn, keyed by `x-chat`. The spec is checked as a gateway
-/// checks the one it hosts (`RouterConfig::hosted_policy`), over the
-/// gateway's own table: the check takes a ring by the routing key beside a
-/// match, and a key for each binding.
+/// profile `ring`. Every other request takes the workers in turn.
+/// The view reads `x-talk` and then `x-chat`. The gateway checks the spec
+/// over its own table (`RouterConfig::hosted_policy`).
 fn ring_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     hosting(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-talk","x-chat"]},
+        "view":{"headers":["x-talk","x-chat"],
+                "routing_key":{"sources":[{"header":"x-talk"},{"header":"x-chat"}]}},
         "profiles":{
             "ring":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"},
             "turns":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[
-            {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"ring",
-             "routing_key":{"sources":[{"header":"x-talk"}]}},
-            {"match":{"model":"*"},"profile":"turns",
-             "routing_key":{"sources":[{"header":"x-chat"}]}}]}"#,
+            {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"ring"},
+            {"match":{"model":"*"},"profile":"turns"}]}"#,
     )
 }
 
@@ -276,21 +273,19 @@ async fn a_long_prompts_key_keeps_one_worker_on_the_lent_ring() {
 /// [`hosting`] a spec that names two hash ring profiles of one rule for the
 /// model's requests. A prompt of eight token ids or more goes by `long`,
 /// and every other request by `short`. Both read the ring by the routing
-/// key, and both bindings key a request by the header `x-talk`. The check
+/// key, and the view keys a request by the header `x-talk`. The check
 /// takes a second ring profile beside a match where one model's requests
 /// read the ring alike.
 fn two_rings_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     hosting(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-talk"]},
+        "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{
             "long":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"},
             "short":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}},
         "bindings":[
-            {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long",
-             "routing_key":{"sources":[{"header":"x-talk"}]}},
-            {"match":{"model":"*"},"profile":"short",
-             "routing_key":{"sources":[{"header":"x-talk"}]}}]}"#,
+            {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long"},
+            {"match":{"model":"*"},"profile":"short"}]}"#,
     )
 }
 
