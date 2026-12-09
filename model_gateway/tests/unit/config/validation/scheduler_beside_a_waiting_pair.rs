@@ -81,6 +81,9 @@ fn taken(config: &RouterConfig) {
     ConfigValidator::validate_scheduler_beside_a_waiting_pair(config).expect("nothing to refuse");
 }
 
+/// What a refusal by a prefill cap says makes the pair wait.
+const CAP_SET: &str = "here --prefill-max-inflight-requests-per-worker sets a prefill cap.";
+
 /// A prefill cap beside both switches is refused under the switch's field,
 /// by the cap's flag. The whole validator answers in the same words: the
 /// rule stands ahead of the prefill admission's own refusal of a cap beside
@@ -92,10 +95,7 @@ fn a_prefill_cap_beside_both_switches_is_refused_by_the_caps_flag() {
         ..both_switches(pair(), ConnectionMode::Http)
     };
     let reason = refusal(&config);
-    assert!(
-        reason.contains("here --prefill-max-inflight-requests-per-worker sets a prefill cap."),
-        "{reason}"
-    );
+    assert!(reason.contains(CAP_SET), "{reason}");
     let whole = config.validate().expect_err("the validator refuses it");
     assert_eq!(
         whole.to_string(),
@@ -134,19 +134,18 @@ fn a_pair_with_encoders_beside_both_switches_is_refused() {
         ..config
     };
     let reason = refusal(&capped);
-    assert!(
-        reason.contains("here --prefill-max-inflight-requests-per-worker sets a prefill cap."),
-        "{reason}"
-    );
+    assert!(reason.contains(CAP_SET), "{reason}");
 }
 
 /// A gateway of many routers plans a pair in every mode, and its decode
 /// admission holds a dispatch over HTTP too. With both switches it is
 /// refused in the regular mode and in the pair mode.
 ///
-/// A prefill cap in the regular mode names no pair's wait: the refusal
-/// there is the decode admission's, and the cap is the prefill admission's
-/// own to refuse.
+/// Its pair routers hold a pair in a prefill cap's queue in the regular
+/// mode too. Beside a decode admission that holds, the refusal names that
+/// admission: the prefill admission refuses a cap in that mode by itself.
+/// Where the decode admission holds nobody the cap is the one wait, and the
+/// refusal names the cap.
 #[test]
 fn a_gateway_of_many_routers_with_both_switches_is_refused() {
     for mode in [single_workers(), pair()] {
@@ -163,11 +162,17 @@ fn a_gateway_of_many_routers_with_both_switches_is_refused() {
         ..both_switches(single_workers(), ConnectionMode::Http)
     };
     assert!(refusal(&capped).contains(DECODES_WAIT));
-    let capped_and_unheld = RouterConfig {
+    let disabled = RouterConfig {
         disable_pd_admission: true,
+        ..capped.clone()
+    };
+    let never_waits = RouterConfig {
+        pd_admission_wait_secs: 0,
         ..capped
     };
-    taken(&capped_and_unheld);
+    for unheld in [disabled, never_waits] {
+        assert!(refusal(&unheld).contains(CAP_SET));
+    }
 }
 
 /// A gateway that follows a controller takes both switches, as it did: the
@@ -319,7 +324,8 @@ fn beside_a_loaded_policy_spec_the_rule_reads_nothing() {
 /// A path whose document was never loaded leaves the flags' document in
 /// force: a configuration that no builder made holds the path alone. The
 /// rule reads it as a gateway that supplies no spec, so a start that is
-/// handed such a configuration unvalidated is refused the switch too.
+/// handed such a configuration unvalidated is refused the switch too. The
+/// whole validator names the path's own fault first.
 #[test]
 fn a_path_whose_document_was_never_loaded_runs_the_flags_document() {
     let path_alone = RouterConfig {
@@ -328,6 +334,13 @@ fn a_path_whose_document_was_never_loaded_runs_the_flags_document() {
     };
     assert!(path_alone.policy_spec.is_none());
     assert!(refusal(&path_alone).contains(DECODES_WAIT));
+    let whole = path_alone
+        .validate()
+        .expect_err("the document was never read");
+    assert_eq!(
+        whole.to_string(),
+        "Invalid value for field 'policy_spec': routing.yaml - the policy document of this path is not loaded: the builder reads it, or set policy_spec"
+    );
 }
 
 /// A gateway whose every router is one provider's is placed for by no

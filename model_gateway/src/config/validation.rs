@@ -530,6 +530,9 @@ impl ConfigValidator {
         .map_err(|error| ConfigError::ValidationFailed {
             reason: error.to_string(),
         })?;
+        // A path whose document was never loaded is refused for that first:
+        // the rule below reads such a path as a gateway with no spec.
+        Self::validate_policy_document(config)?;
         Self::validate_scheduler_beside_a_waiting_pair(config)?;
         Self::validate_rl(config)?;
         Self::validate_prefill_admission(config)?;
@@ -650,11 +653,13 @@ impl ConfigValidator {
     ///   ([`Self::validate_policy_document`]).
     /// - That document plans a pair: the gateway is in a pair mode, or it
     ///   is one of many routers.
-    /// - A pair can wait: a pair mode sets a prefill cap, or the decode
-    ///   admission holds a dispatch. It does for a pair over gRPC or ZMQ
-    ///   and in a gateway of many routers, unless `disable_pd_admission` is
-    ///   set or `pd_admission_wait_secs` is zero: with no wait the
-    ///   admission refuses at a full window and holds nobody.
+    /// - A pair can wait: a prefill cap is set, or the decode admission
+    ///   holds a dispatch. A cap holds a pair in a pair mode and in a
+    ///   gateway of many routers, whose pair routers take the cap's queue.
+    ///   The decode admission holds for a pair over gRPC or ZMQ and in a
+    ///   gateway of many routers, unless `disable_pd_admission` is set or
+    ///   `pd_admission_wait_secs` is zero: with no wait the admission
+    ///   refuses at a full window and holds nobody.
     ///
     /// A request waits in one hold alone, and the scheduler holds it for
     /// its class already: the reason a document's holding admission is
@@ -671,8 +676,8 @@ impl ConfigValidator {
     /// nothing either, and a prefill cap beside the scheduler keeps the
     /// prefill admission's own refusal
     /// ([`Self::validate_prefill_admission`]). This rule stands ahead of
-    /// that one, so under Grand Central a pair mode's cap is refused in
-    /// these words.
+    /// that one, so under Grand Central a cap that holds a pair is refused
+    /// by this rule.
     pub(crate) fn validate_scheduler_beside_a_waiting_pair(
         config: &RouterConfig,
     ) -> ConfigResult<()> {
@@ -693,9 +698,12 @@ impl ConfigValidator {
         let decodes_wait = !config.disable_pd_admission
             && config.pd_admission_wait_secs > 0
             && (config.enable_igw || config.connection_mode != ConnectionMode::Http);
-        // A cap outside a pair mode is the prefill admission's own to
-        // refuse: it names no pair's wait.
-        let waits = if pair_mode && config.prefill_max_inflight_requests_per_worker > 0 {
+        let capped = config.prefill_max_inflight_requests_per_worker > 0;
+        // The start builds a cap's queue in every mode, and the pair routers
+        // of a gateway of many routers hold a pair in it. Outside a pair
+        // mode the decode admission is named first where it holds: the
+        // prefill admission refuses a cap in that mode by itself.
+        let waits = if capped && (pair_mode || !decodes_wait) {
             "--prefill-max-inflight-requests-per-worker sets a prefill cap"
         } else if decodes_wait {
             "the decode admission holds a dispatch for --pd-admission-wait-secs, as it does for a pair over gRPC or ZMQ and in a gateway of many routers"

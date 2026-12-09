@@ -94,6 +94,42 @@ fn the_starts_step_refuses_the_switch_beside_a_path_that_was_never_loaded() {
     assert_eq!(refused, format!("Grand Central: {words}"));
 }
 
+/// A gateway of many routers holds a pair in a prefill cap's queue in the
+/// regular mode too: the start builds the queue for any cap, and the pair
+/// routers take it. With the decode admission disabled, or with no wait,
+/// the cap is the one wait beside the scheduler. The start's step refuses
+/// the switch by the cap's flag: no validator stood ahead of it to refuse
+/// the cap for its mode.
+#[test]
+fn the_starts_step_refuses_a_cap_of_many_routers_in_the_regular_mode() {
+    let capped = RouterConfig {
+        mode: RoutingMode::Regular {
+            worker_urls: Vec::new(),
+        },
+        connection_mode: ConnectionMode::Http,
+        enable_igw: true,
+        prefill_max_inflight_requests_per_worker: 2,
+        ..a_pair_that_waits_beside_both_switches()
+    };
+    let disabled = RouterConfig {
+        disable_pd_admission: true,
+        ..capped.clone()
+    };
+    let never_waits = RouterConfig {
+        pd_admission_wait_secs: 0,
+        ..capped
+    };
+    for config in [disabled, never_waits] {
+        let refused = AppContextBuilder::spec_checked(&config, None)
+            .map(drop)
+            .expect_err("the first step is refused");
+        assert!(
+            refused.contains("here --prefill-max-inflight-requests-per-worker sets a prefill cap."),
+            "{refused}"
+        );
+    }
+}
+
 /// The check of a spec and the check of an edit both run beside a supplied
 /// spec. The command line takes `--check-policy-spec` with `--policy-spec`
 /// alone, and a file is watched only where one was supplied

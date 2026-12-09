@@ -250,10 +250,12 @@ A prefill-decode gateway serves a request by a *pair* of workers: one reads the 
 Over HTTP, the token-count request of such a gateway (`/v1/messages/count_tokens`, which counts a prompt's tokens) is a single request, and it is refused too.
 
 With no `--policy-spec` and under no controller, the start also refuses `--priority-scheduler-enabled` where your other flags make a pair wait.
-They do where a pair gateway's `--prefill-max-inflight-requests-per-worker` sets a prefill cap, or where the decode admission holds a dispatch: the gateway's limit on what a decode worker runs at once.
+A request waits in one hold alone, and the priority scheduler holds it already.
+A pair waits where `--prefill-max-inflight-requests-per-worker` sets a prefill cap, in a pair gateway or under `--enable-igw`.
+
+A pair also waits where the decode admission holds a dispatch: the gateway's limit on what a decode worker runs at once.
 The decode admission holds one for a pair over gRPC or ZMQ and under `--enable-igw`.
 It holds none where you state `--disable-pd-admission`, or `--pd-admission-wait-secs 0`: with no wait it refuses at a full worker.
-A request waits in one hold alone, and the priority scheduler holds it already.
 
 The refusal names three ways out.
 Switch the scheduler off; or set no prefill cap and state `--disable-pd-admission` or `--pd-admission-wait-secs 0`; or hold requests by priority in the queues of a spec's [admission](glossary.md#holding-requests).

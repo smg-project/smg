@@ -2607,9 +2607,9 @@ class RouterArgs:
                 " the legacy concurrency-limit middleware stays wired. Refused together"
                 " with --grand-central on, where no --policy-spec and no"
                 " --grand-central-address is given and the flags make a pair wait: a"
-                " pair mode's prefill cap, or the decode admission (a pair over gRPC"
-                " or ZMQ, or --enable-igw; not with --disable-pd-admission, nor with"
-                " --pd-admission-wait-secs 0)."
+                " prefill cap (a pair mode, or --enable-igw), or the decode admission"
+                " (a pair over gRPC or ZMQ, or --enable-igw; not with"
+                " --disable-pd-admission, nor with --pd-admission-wait-secs 0)."
             ),
         )
         scheduler_group.add_argument(
