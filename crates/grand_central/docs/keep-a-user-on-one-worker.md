@@ -218,7 +218,7 @@ The id is a key, not a credential: a client that sends another session's id join
 The gateway writes one list of key sources for the spec.
 The rings and the sticky override put the list under `view.routing_key`.
 The `manual` policy names plain headers in its sessions rules when no other policy's side reads them.
-Two keyed policies that need different lists cannot share a spec.
+Where two keyed policies need different lists, the gateway refuses the settings at its start and names both policies.
 
 | Gateway flag | What it writes |
 |---|---|

@@ -169,8 +169,8 @@ The `least-cost` weight is at most 1e15.
 
 ## `sessions.<name>`
 
-With `view.routing_key`, the validator refuses a rule's `sticky_header` as `left out while the spec names view.routing_key`.
-Without the block, it requires `sticky_header` as `named while the spec names no view.routing_key`.
+With `view.routing_key`, write no `sticky_header`: the validator says it must be `left out while the spec names view.routing_key`.
+Without the block, write `sticky_header`: the validator says it must be `named while the spec names no view.routing_key`.
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|

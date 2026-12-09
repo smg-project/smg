@@ -145,7 +145,7 @@ The `view` block bounds what a decision reads of a request and of a worker.
 | `labels` | The worker labels a stage may read and a binding may list. | Up to 64 unique names. | Empty |
 | `zones` | The zones a stage may tell apart. | Up to 256 unique names. | Empty |
 | `runtimes` | The runtime families a stage may tell apart. | Up to 64 unique names. | Empty |
-| `routing_key` | Where a request's routing key is read from: one block for the spec. | One to eight sources. | Unset |
+| `routing_key` | Where a request's routing key is read from: one block for the spec. | One to eight entries, with up to four client entries and one target entry beside them. | Unset |
 
 Some fields have rules of their own:
 
@@ -1518,7 +1518,7 @@ Both pick their decode by `decode`.
   Where no binding takes that request, it asks the shadow of the first binding that names the model.
 
 - The spec's [`view.routing_key`](#the-requests-key) reaches a `pd-pair` and an `epd` binding there, in every host.
-  Each decision of a pair reads the key by the sources of the binding its request takes: a decode picked after its prefill too.
+  Each decision of a pair reads the key by `view.routing_key`, or by the sessions rule of the binding its request takes: a decode picked after its prefill too.
 
 - The pair of a request with encode items reads the key so too.
   The key places that pair's sides alone: each item's encoder is picked by the item's own key.
@@ -1881,7 +1881,7 @@ In a host whose catalog says `StageRegistry::keying_by_binding` the bindings one
 - The word says that the host keys a request by the request's own binding.
   The engine's own calls do: `InProcess::place` and `InProcess::place_overriding`.
 
-- A request's key is read by the sources of the binding that takes the request.
+- A request's key is read by `view.routing_key`, or by the sessions rule of the binding that takes the request.
   So two bindings of one model can read two headers, each by its own rule.
 
 - All rules share one session table in the engine.
@@ -2248,7 +2248,7 @@ A spec that [matches on a fact of the request](#what-a-match-on-the-request-chan
   The refusal names the entry's path, `view.routing_key.sources[M].target`.
 
 - The block reaches a binding under `pd-pair` or `epd` there too.
-  Each of a pair's two decisions reads the key by the sources of the binding that takes its own request.
+  Each of a pair's two decisions reads the key by the block, under the binding that takes its own request.
   So does an encode request's pair.
   The key places no item: an item's own key picks its encoder.
 
