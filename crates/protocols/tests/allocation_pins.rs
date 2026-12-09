@@ -11,7 +11,7 @@
 //! the bytes it holds at its peak.
 //! The read of one accepted request of each family through the entry check
 //! is counted, in calls and in bytes asked, printed as a `RESULT` line and
-//! held under a ceiling of today's calls.
+//! pinned at today's calls.
 //! A separate executable, so it can declare the counting allocator the pins
 //! need.
 
@@ -301,16 +301,14 @@ fn calls_and_bytes_during<T>(work: impl FnOnce() -> T) -> (T, usize, usize) {
 /// Reads `body` as `T` through the entry check twice on one thread, once to
 /// warm and once counted, prints the count as a `RESULT` line (the
 /// allocation calls and the bytes asked from the posted request to the
-/// parsed, normalized and validated value) and holds the calls at or under
-/// `ceiling`, today's count: a change that lowers a count passes as the case
-/// stands, and the ceiling comes down in a change of its own. A body the
-/// check refuses is the error, as the text of its answer.
+/// parsed, normalized and validated value) and pins the calls at `pinned`,
+/// today's count. A count that falls fails as one that rises does, so a
+/// change that saves an allocation lowers the pin with it, and a read that
+/// moves to another thread, where the counters of this one do not see it,
+/// fails rather than passing as a saving. A body the check refuses is the
+/// error, as the text of its answer.
 #[cfg(feature = "axum")]
-fn entry_check_allocations<T>(
-    family: &str,
-    ceiling: usize,
-    body: &'static str,
-) -> Result<(), String>
+fn entry_check_allocations<T>(family: &str, pinned: usize, body: &'static str) -> Result<(), String>
 where
     T: serde::de::DeserializeOwned + validator::Validate + Normalizable + Send + 'static,
 {
@@ -348,10 +346,10 @@ where
     let (accepted, calls, bytes) = calls_and_bytes_during(|| read(request));
     accepted.map_err(refusal)?;
     eprintln!("RESULT family={family} calls={calls} bytes={bytes}");
-    assert!(
-        calls <= ceiling,
+    assert_eq!(
+        calls, pinned,
         "a {family} request reads through the entry check in {calls} allocation calls \
-         ({bytes} bytes); the ceiling is {ceiling}"
+         ({bytes} bytes), {pinned} pinned: a count that falls lowers the pin with it"
     );
     Ok(())
 }
@@ -475,6 +473,28 @@ fn reading_an_interactions_request_through_the_entry_check() {
         "interactions",
         4,
         r#"{"model":"m","input":"Tell me a short joke."}"#,
+    )
+    .expect("the body is accepted");
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_decisions_request_through_the_entry_check() {
+    entry_check_allocations::<DecisionsRequest>(
+        "decisions",
+        7,
+        r#"{"model":"m","input":"The food was delicious and the waiter was friendly.","questions":[{"type":"predicate","instructions":"Is this review positive?"}]}"#,
+    )
+    .expect("the body is accepted");
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_a_system_one_request_through_the_entry_check() {
+    entry_check_allocations::<openai_protocol::systemone::SystemOneRequest>(
+        "systemone",
+        9,
+        r#"{"model":"m","state":"The connection failed again after the update.","questions":{"urgent":{"type":"noul","instructions":"Is it urgent?"}}}"#,
     )
     .expect("the body is accepted");
 }
