@@ -1,8 +1,13 @@
 use std::{
     collections::HashMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+use smg_data_connector::{
+    create_storage, ConversationItemId, ConversationItemStorageError, HistoryBackend,
+    NewConversationItem, StorageFactoryConfig,
+};
 use wasmtime::{Instance, Module, Trap, TypedFunc};
 
 use super::*;
@@ -185,7 +190,8 @@ fn invalid_wasm_bytes_returns_error() {
 /// A component that links and runs: it exports the hook's two interfaces and
 /// answers every call with nothing (`before` continues with no extra column,
 /// `after` returns none). Both functions return address 0, which stays zero:
-/// `cabi_realloc` hands out the memory behind the first kibibyte.
+/// `cabi_realloc` hands out the memory behind the first kibibyte, and grows
+/// the memory to hold what it hands out, as a guest's allocator does.
 const QUIET_GUEST: &[u8] = br#"
     (component
         (core module $guest
@@ -199,6 +205,13 @@ const QUIET_GUEST: &[u8] = br#"
                         (i32.add (global.get $next) (i32.sub (local.get $align) (i32.const 1)))
                         (i32.sub (i32.const 0) (local.get $align))))
                 (global.set $next (i32.add (local.get $at) (local.get $size)))
+                (if (i32.gt_u (global.get $next) (i32.shl (memory.size) (i32.const 16)))
+                    (then
+                        (drop (memory.grow
+                            (i32.sub
+                                (i32.shr_u (i32.add (global.get $next) (i32.const 0xffff))
+                                    (i32.const 16))
+                                (memory.size))))))
                 (local.get $at))
             (func (export "before") (param i32 i32 i32 i32 i32) (result i32)
                 (i32.const 0))
@@ -279,6 +292,93 @@ async fn a_hook_links_its_component_once_for_any_number_of_calls() -> TestResult
 
     // The one pass is that of `new`: none of the six calls linked again.
     assert_eq!(LINK_PASSES.get() - linked_at_first, 1);
+    Ok(())
+}
+
+/// A guest built against the interface before `create-items` (the quiet
+/// guest with the 17 operations it had then) links by its export names, but
+/// no call of it could pass the type check: it is refused at once, and the
+/// error says to rebuild it.
+#[test]
+fn a_guest_of_another_interface_version_is_refused_at_load() -> TestResult {
+    let earlier = std::str::from_utf8(QUIET_GUEST)?.replace(" \"create-items\"", "");
+    let refused = WasmStorageHook::new(earlier.as_bytes())
+        .err()
+        .ok_or("a guest of the earlier interface was accepted")?;
+    assert!(
+        refused.contains("names 17 operations, this one 18") && refused.contains("rebuild it"),
+        "{refused}"
+    );
+    Ok(())
+}
+
+/// A batch of items the guest's memory cannot hold is refused; the same
+/// payload as one item is not.
+#[tokio::test]
+async fn a_batch_the_guest_cannot_hold_is_refused() -> TestResult {
+    let hook = WasmStorageHook::new(QUIET_GUEST)?;
+    let past_the_limit = Value::String("x".repeat(11 * 1024 * 1024));
+
+    let batch = hook
+        .before(StorageOperation::CreateItems, None, &past_the_limit)
+        .await;
+    assert!(
+        matches!(batch, Ok(BeforeHookResult::Reject(ref reason)) if reason.contains("smaller batches")),
+        "{batch:?}"
+    );
+    let item = hook
+        .before(StorageOperation::CreateItem, None, &past_the_limit)
+        .await;
+    assert!(matches!(item, Err(HookError::Internal(_))), "{item:?}");
+    Ok(())
+}
+
+/// Through the storage the gateway builds: a batch whose items the guest takes
+/// one by one, but not together, writes none of them; each created alone is
+/// written, and a batch the guest can hold goes through.
+#[tokio::test]
+async fn a_batch_the_guest_cannot_hold_writes_none_of_its_items() -> TestResult {
+    let hook: Arc<dyn StorageHook> = Arc::new(WasmStorageHook::new(QUIET_GUEST)?);
+    let items = create_storage(StorageFactoryConfig {
+        backend: &HistoryBackend::Memory,
+        oracle: None,
+        postgres: None,
+        redis: None,
+        memory: None,
+        hook: Some(hook),
+    })
+    .await?
+    .conversation_item_storage;
+    // About 4 MB an item: one fits the guest's 10 MiB, three do not.
+    let item = |n: usize, bytes: usize| NewConversationItem {
+        id: Some(ConversationItemId::from(format!("msg_{n}"))),
+        response_id: None,
+        item_type: "message".to_string(),
+        role: Some("user".to_string()),
+        content: Value::String("x".repeat(bytes)),
+        status: Some("completed".to_string()),
+        tenant: None,
+    };
+
+    let refused = items
+        .create_items((0..3).map(|n| item(n, 4_000_000)).collect())
+        .await
+        .err();
+    assert_eq!(
+        items.stored_record_count(),
+        Some(0),
+        "the store was not called"
+    );
+    assert!(
+        matches!(refused, Some(ConversationItemStorageError::Rejected(ref reason)) if reason.contains("smaller batches")),
+        "{refused:?}"
+    );
+
+    for n in 0..3 {
+        items.create_item(item(n, 4_000_000)).await?;
+    }
+    items.create_items(vec![item(3, 16)]).await?;
+    assert_eq!(items.stored_record_count(), Some(4));
     Ok(())
 }
 

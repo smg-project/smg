@@ -382,6 +382,12 @@ pub trait ConversationItemStorage: Send + Sync + 'static {
     /// holds under its id answers the stored item. Default implementation
     /// loops over `create_item`; backends may override with a batched
     /// approach.
+    ///
+    /// An error answers no item, and the items ahead of the one that failed
+    /// may be stored already: the default stops at the first `create_item`
+    /// that fails. A caller that may try the batch again gives every item its
+    /// id before the first call, so that a second call answers what the first
+    /// one stored rather than storing it again under a fresh id.
     async fn create_items(
         &self,
         items: Vec<NewConversationItem>,

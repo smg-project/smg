@@ -330,8 +330,11 @@ impl ConversationItemStorage for BoundedConversationItemStorage {
             .await
     }
 
-    /// Forwarded as one bounded call: a backend may store the batch in one
-    /// round trip.
+    /// Forwarded as one bounded call, so a backend that stores the batch in one
+    /// round trip keeps doing so behind the bound. The remote stores keep the
+    /// trait's default, one `create_item` after another: the whole batch then
+    /// runs within the one bound, and a batch can time out where each of its
+    /// items alone would not.
     async fn create_items(
         &self,
         items: Vec<NewConversationItem>,

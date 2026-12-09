@@ -1125,6 +1125,101 @@ async fn a_link_is_written_only_for_an_item_the_store_holds() {
         .unwrap());
 }
 
+/// A batch create keeps and answers what a create of each item in turn does:
+/// with room for one item and `a` stored, the batch `[b, a again]` drops `a`
+/// as `b` goes in, then stores the new `a` and drops `b`.
+#[tokio::test]
+async fn a_batch_create_keeps_what_creating_its_items_in_turn_keeps() {
+    let config = MemoryConfig {
+        max_responses: 10,
+        max_items: 1,
+        retention_secs: None,
+    };
+    let item = |id: &str, text: &str| NewConversationItem {
+        id: Some(ConversationItemId::from(id)),
+        ..make_item("message", Some("user"), json!(text))
+    };
+    let in_turn = MemoryConversationItemStorage::with_config(&config);
+    let batched = MemoryConversationItemStorage::with_config(&config);
+    for store in [&in_turn, &batched] {
+        store.create_item(item("msg_a", "first")).await.unwrap();
+    }
+
+    let mut answered_in_turn = Vec::new();
+    for new_item in [item("msg_b", "b"), item("msg_a", "again")] {
+        answered_in_turn.push(in_turn.create_item(new_item).await.unwrap());
+    }
+    let answered_batched = batched
+        .create_items(vec![item("msg_b", "b"), item("msg_a", "again")])
+        .await
+        .unwrap();
+
+    let contents = |items: &[ConversationItem]| -> Vec<(String, serde_json::Value)> {
+        items
+            .iter()
+            .map(|item| (item.id.0.clone(), item.content.clone()))
+            .collect()
+    };
+    assert_eq!(contents(&answered_batched), contents(&answered_in_turn));
+    assert_eq!(
+        contents(&answered_batched),
+        [
+            ("msg_b".to_string(), json!("b")),
+            ("msg_a".to_string(), json!("again"))
+        ]
+    );
+    let (a, b) = (
+        ConversationItemId::from("msg_a"),
+        ConversationItemId::from("msg_b"),
+    );
+    for store in [&in_turn, &batched] {
+        assert!(
+            store.get_item(&b).await.unwrap().is_none(),
+            "b went for the new a"
+        );
+        assert_eq!(
+            store.get_item(&a).await.unwrap().map(|item| item.content),
+            Some(json!("again"))
+        );
+        assert_eq!(store.stored_record_count(), Some(1));
+    }
+}
+
+/// A batch that takes an id twice while its first item is held answers that
+/// first item both times and keeps it, as two creates in turn do.
+#[tokio::test]
+async fn a_batch_that_takes_an_id_twice_answers_and_keeps_its_first_item() {
+    let item = |text: &str| NewConversationItem {
+        id: Some(ConversationItemId::from("msg_x")),
+        ..make_item("message", Some("user"), json!(text))
+    };
+    let in_turn = MemoryConversationItemStorage::new();
+    let batched = MemoryConversationItemStorage::new();
+
+    let mut answered_in_turn = Vec::new();
+    for new_item in [item("one"), item("two")] {
+        answered_in_turn.push(in_turn.create_item(new_item).await.unwrap().content);
+    }
+    let answered_batched: Vec<serde_json::Value> = batched
+        .create_items(vec![item("one"), item("two")])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|item| item.content)
+        .collect();
+
+    assert_eq!(answered_batched, answered_in_turn);
+    assert_eq!(answered_batched, [json!("one"), json!("one")]);
+    let x = ConversationItemId::from("msg_x");
+    for store in [&in_turn, &batched] {
+        assert_eq!(
+            store.get_item(&x).await.unwrap().map(|item| item.content),
+            Some(json!("one"))
+        );
+        assert_eq!(store.stored_record_count(), Some(1));
+    }
+}
+
 #[tokio::test]
 async fn test_conversation_item_storage_clone_shares_state() {
     let store = MemoryConversationItemStorage::new();

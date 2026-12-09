@@ -544,8 +544,9 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
         Ok(Arc::unwrap_or_clone(stored))
     }
 
-    /// Each item as [`Self::create_item`] stores it, under one write lock and
-    /// with one eviction pass of the bounds behind the inserts.
+    /// Each item as [`Self::create_item`] stores it, in turn, under one write
+    /// lock: an insert is followed by the eviction pass of the bounds, so the
+    /// batch keeps and answers what that many creates would.
     async fn create_items(
         &self,
         new_items: Vec<NewConversationItem>,
@@ -568,27 +569,24 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
                 })
             })
             .collect();
-        let Some(last_created_at) = items.last().map(|item| item.created_at) else {
-            return Ok(Vec::new());
-        };
         let stored: Vec<Arc<ConversationItem>> = {
             let mut store = self.inner.write();
-            let stored = items
+            items
                 .into_iter()
                 .map(|item| {
                     // An id already stored answers its item, untouched, as in
-                    // `create_item`; so does an id an earlier item of the batch took.
+                    // `create_item`; so does an id an earlier item of the batch
+                    // took, until the bounds drop it.
                     if let Some(stored) = store.items.get(&item.id) {
                         Arc::clone(stored)
                     } else {
                         store.items.insert(item.id.clone(), Arc::clone(&item));
                         store.order.push(item.created_at, item.id.clone());
+                        store.evict(&self.bounds, item.created_at);
                         item
                     }
                 })
-                .collect();
-            store.evict(&self.bounds, last_created_at);
-            stored
+                .collect()
         };
         Ok(stored.into_iter().map(Arc::unwrap_or_clone).collect())
     }

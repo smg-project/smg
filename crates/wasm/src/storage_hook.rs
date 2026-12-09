@@ -17,8 +17,12 @@ use smg_data_connector::{
     hooks::{BeforeHookResult, ExtraColumns, HookError, StorageHook, StorageOperation},
 };
 use wasmtime::{
-    component::{Component, Linker, ResourceTable},
-    Config, Engine, Store, StoreLimitsBuilder,
+    component::{
+        types::{ComponentItem, Type},
+        wit_parser::{Resolve, TypeDefKind},
+        Component, Linker, ResourceTable,
+    },
+    Config, Engine, ResourceLimiter, Store, StoreLimitsBuilder,
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
@@ -37,11 +41,17 @@ const EPOCH_INTERVAL_MS: u64 = 100;
 /// its store is created, so instantiation is included.
 const CALL_BUDGET_MS: u64 = 5_000;
 
+/// The interface the bindings of `storage_spec` are generated from.
+const INTERFACE: &str = include_str!("interface/storage/storage-hooks.wit");
+
+/// The export of a guest's `before` hook.
+const BEFORE_EXPORT: &str = "smg:storage/storage-hook-before";
+
 /// WASI state for storage hook WASM execution.
 struct StorageHookWasiState {
     ctx: WasiCtx,
     table: ResourceTable,
-    limits: StoreLimits,
+    limits: CallLimits,
 }
 
 impl WasiView for StorageHookWasiState {
@@ -55,6 +65,59 @@ impl WasiView for StorageHookWasiState {
 
 type StoreLimits = wasmtime::StoreLimits;
 
+/// The limits of one call's store, answered as its [`StoreLimits`] answer
+/// them, and whether a growth of the guest's memory failed under them: a
+/// call that fails after that could not hold what it was handed.
+struct CallLimits {
+    limits: StoreLimits,
+    memory_refused: bool,
+}
+
+impl ResourceLimiter for CallLimits {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        let grows = self.limits.memory_growing(current, desired, maximum);
+        if !matches!(grows, Ok(true)) {
+            self.memory_refused = true;
+        }
+        grows
+    }
+
+    fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.memory_refused = true;
+        self.limits.memory_grow_failed(error)
+    }
+
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        self.limits.table_growing(current, desired, maximum)
+    }
+
+    fn table_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.limits.table_grow_failed(error)
+    }
+
+    fn instances(&self) -> usize {
+        self.limits.instances()
+    }
+
+    fn tables(&self) -> usize {
+        self.limits.tables()
+    }
+
+    fn memories(&self) -> usize {
+        self.limits.memories()
+    }
+}
+
 /// A [`StorageHook`] backed by a WASM component.
 ///
 /// Compiles the WASM component once at construction. Each `before()`/`after()`
@@ -66,6 +129,10 @@ type StoreLimits = wasmtime::StoreLimits;
 /// the number of calls in flight shortens it. A call still running when its
 /// budget is spent traps with an interrupt and fails with
 /// [`HookError::Internal`].
+///
+/// A `before()` call on a batch of items (`CreateItems`) that fails because
+/// the guest's memory could not grow under its limit answers a rejection,
+/// so the hooked wrapper refuses the batch before the store is called.
 pub struct WasmStorageHook {
     engine: Engine,
     /// The component linked against the hook's imports, with the exports a
@@ -85,7 +152,10 @@ impl WasmStorageHook {
     /// The component is linked here, once; a call instantiates the result.
     /// A component that compiles but does not link (an import the hook does
     /// not provide, a hook export it lacks) is still accepted: every call
-    /// fails with the reason.
+    /// fails with the reason. A component built against another version of
+    /// the storage hook interface (its `before` takes an `operation` enum
+    /// with other cases) is refused, and the error says to rebuild it: every
+    /// call of it would fail the type check of its exports.
     ///
     /// Also starts the thread that advances the engine's epoch every
     /// `EPOCH_INTERVAL_MS` for as long as the hook lives; dropping the hook
@@ -98,6 +168,7 @@ impl WasmStorageHook {
         let engine = Engine::new(&config).map_err(|e| format!("engine creation failed: {e}"))?;
         let component = Component::new(&engine, wasm_bytes)
             .map_err(|e| format!("component compilation failed: {e}"))?;
+        check_interface(&engine, &component)?;
 
         let mut linker = Linker::<StorageHookWasiState>::new(&engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)
@@ -129,7 +200,10 @@ impl WasmStorageHook {
             StorageHookWasiState {
                 ctx: builder.build(),
                 table: ResourceTable::new(),
-                limits,
+                limits: CallLimits {
+                    limits,
+                    memory_refused: false,
+                },
             },
         );
         store.limiter(|state| &mut state.limits);
@@ -176,6 +250,66 @@ fn link(
         .instantiate_pre(component)
         .and_then(StorageHookPre::new)
         .map_err(|e| e.to_string())
+}
+
+/// Refuses a component whose `before` takes an `operation` enum with other
+/// cases than this interface's: one built against another version of the
+/// interface. Linking looks its exports up by name alone, so such a component
+/// links, and the type check of every call's instantiation fails. A component
+/// without that export is left to `link`.
+fn check_interface(engine: &Engine, component: &Component) -> Result<(), String> {
+    let Some(theirs) = guest_operations(engine, component) else {
+        return Ok(());
+    };
+    let ours = interface_operations()?;
+    if theirs == ours {
+        return Ok(());
+    }
+    Err(format!(
+        "the component was built against another version of the storage hook interface \
+         (its `operation` enum names {} operations, this one {}): rebuild it against this \
+         version's `storage-hooks.wit`",
+        theirs.len(),
+        ours.len()
+    ))
+}
+
+/// The cases of the `operation` enum the component's `before` export takes,
+/// in order; `None` where it has no such export.
+fn guest_operations(engine: &Engine, component: &Component) -> Option<Vec<String>> {
+    let component = component.component_type();
+    let ComponentItem::ComponentInstance(before) = component.get_export(engine, BEFORE_EXPORT)?.ty
+    else {
+        return None;
+    };
+    let ComponentItem::ComponentFunc(before) = before.get_export(engine, "before")?.ty else {
+        return None;
+    };
+    let (_, Type::Enum(operation)) = before.params().next()? else {
+        return None;
+    };
+    Some(operation.names().map(str::to_string).collect())
+}
+
+/// The cases of the `operation` enum of [`INTERFACE`], in order.
+fn interface_operations() -> Result<Vec<String>, String> {
+    let mut resolve = Resolve::new();
+    let package = resolve
+        .push_str("storage-hooks.wit", INTERFACE)
+        .map_err(|e| format!("the storage hook interface does not parse: {e}"))?;
+    let operation = resolve.packages[package]
+        .interfaces
+        .get("storage-hook-types")
+        .and_then(|types| resolve.interfaces[*types].types.get("operation"))
+        .map(|operation| &resolve.types[*operation].kind);
+    let Some(TypeDefKind::Enum(operation)) = operation else {
+        return Err("the storage hook interface has no `operation` enum".to_string());
+    };
+    Ok(operation
+        .cases
+        .iter()
+        .map(|case| case.name.clone())
+        .collect())
 }
 
 /// The epoch deadline, in ticks of `interval_ms`, that gives a store
@@ -309,11 +443,29 @@ impl StorageHook for WasmStorageHook {
         let wit_ctx = to_wit_context(context);
         let payload_str = payload.to_string();
 
-        let result = bindings
+        let result = match bindings
             .smg_storage_storage_hook_before()
             .call_before(&mut store, wit_op, &wit_ctx, &payload_str)
             .await
-            .map_err(|e| HookError::Internal(format!("WASM before() call failed: {e}")))?;
+        {
+            Ok(result) => result,
+            // A batch the guest's memory could not hold is refused.
+            Err(_)
+                if operation == StorageOperation::CreateItems
+                    && store.data().limits.memory_refused =>
+            {
+                return Ok(BeforeHookResult::Reject(format!(
+                    "the storage hook's memory cannot hold a batch of {} bytes: create its \
+                     items in smaller batches",
+                    payload_str.len()
+                )));
+            }
+            Err(e) => {
+                return Err(HookError::Internal(format!(
+                    "WASM before() call failed: {e}"
+                )))
+            }
+        };
 
         match result {
             WitBeforeResult::DoContinue(extra_cols) => Ok(BeforeHookResult::Continue(

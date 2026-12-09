@@ -403,6 +403,90 @@ async fn hooked_item_create_calls_hooks() {
     assert!(!item.id.0.is_empty());
 }
 
+/// A batch create is one `CreateItems` operation: one before-hook with the new
+/// items as its payload, one after-hook with the stored items as its result.
+/// A batch the hook refuses is `Rejected`, and none of its items is written.
+#[tokio::test]
+async fn hooked_batch_create_is_one_operation_and_a_refused_batch_writes_nothing() {
+    // What each hook call was handed: the payload before, the result after.
+    struct RecordingHook(parking_lot::Mutex<Vec<(StorageOperation, serde_json::Value)>>);
+
+    #[async_trait]
+    impl StorageHook for RecordingHook {
+        async fn before(
+            &self,
+            operation: StorageOperation,
+            _context: Option<&RequestContext>,
+            payload: &serde_json::Value,
+        ) -> Result<BeforeHookResult, HookError> {
+            self.0.lock().push((operation, payload.clone()));
+            Ok(BeforeHookResult::Continue(ExtraColumns::new()))
+        }
+
+        async fn after(
+            &self,
+            operation: StorageOperation,
+            _context: Option<&RequestContext>,
+            _payload: &serde_json::Value,
+            result: &serde_json::Value,
+            extra: &ExtraColumns,
+        ) -> Result<ExtraColumns, HookError> {
+            self.0.lock().push((operation, result.clone()));
+            Ok(extra.clone())
+        }
+    }
+
+    let new_item = |id: Option<&str>| NewConversationItem {
+        id: id.map(ConversationItemId::from),
+        response_id: None,
+        item_type: "message".to_string(),
+        role: Some("user".to_string()),
+        content: json!("hello"),
+        status: Some("completed".to_string()),
+        tenant: None,
+    };
+    let inner = Arc::new(MemoryConversationItemStorage::new());
+
+    let hook = Arc::new(RecordingHook(parking_lot::Mutex::new(Vec::new())));
+    let hooked = HookedConversationItemStorage::new(inner.clone(), hook.clone());
+    let batch = vec![new_item(Some("msg_1")), new_item(None)];
+    let payload = serde_json::to_value(&batch).unwrap();
+    let created = hooked.create_items(batch).await.unwrap();
+    assert_eq!(
+        *hook.0.lock(),
+        [
+            (StorageOperation::CreateItems, payload),
+            (
+                StorageOperation::CreateItems,
+                serde_json::to_value(&created).unwrap()
+            ),
+        ]
+    );
+
+    let refusing = Arc::new(MockHook::new());
+    refusing.set_reject("tenant quota");
+    let hooked = HookedConversationItemStorage::new(inner.clone(), refusing.clone());
+    let err = hooked
+        .create_items(vec![new_item(Some("msg_2")), new_item(None)])
+        .await
+        .expect_err("the hook refuses the batch");
+    assert!(
+        matches!(err, ConversationItemStorageError::Rejected(ref msg) if msg == "tenant quota"),
+        "{err}"
+    );
+    assert_eq!((refusing.before_calls(), refusing.after_calls()), (1, 0));
+    assert_eq!(
+        inner.stored_record_count(),
+        Some(2),
+        "the first batch alone"
+    );
+    assert!(inner
+        .get_item(&ConversationItemId::from("msg_2"))
+        .await
+        .unwrap()
+        .is_none());
+}
+
 // ── Request context integration ──────────────────────────────────────
 
 #[tokio::test]

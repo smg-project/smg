@@ -24,8 +24,7 @@ use data_connector::{
 use serde_json::{json, Value};
 
 /// How a scenario writes a turn's items: one call each to create and to link,
-/// as the Conversations API does, or the turn in one call of each, as the
-/// response persist does.
+/// as the response persist does, or the turn in one call of each.
 #[derive(Clone, Copy)]
 enum TurnWrite {
     ItemByItem,
