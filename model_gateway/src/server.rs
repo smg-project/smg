@@ -3278,11 +3278,11 @@ async fn startup_with_inner(
     // `observability_guard` and releasing the metrics/probe sockets before
     // returning).
     let secrets_auto_reload = if config.secrets_auto_reload {
-        let worker_tls_reloader = WorkerTlsReloader::from_router_config(
+        let worker_tls_reloader = try_guarded!(WorkerTlsReloader::from_router_config(
             &config.router_config,
             Arc::clone(&app_context.worker_client_cache),
             app_context.followed_worker_client_cache(),
-        )
+        ))
         .map(Arc::new);
         let mut watched_names: Vec<&str> = Vec::new();
         if let Some(reloader) = &secrets {

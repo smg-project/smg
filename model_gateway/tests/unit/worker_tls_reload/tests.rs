@@ -912,8 +912,9 @@ async fn reloader_keeps_programmatic_ca_while_rotating_and_retiring_file_ca() {
         config.worker_http_client_settings(),
     ));
     let slot = cache.slot(&HttpPoolConfig::default(), false).expect("slot");
-    let reloader =
-        WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None).expect("reloader");
+    let reloader = WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None)
+        .expect("valid CA source digests")
+        .expect("reloader");
 
     // Before rotation: programmatic CA and file CA 1 both succeed; file CA 2 fails.
     assert_eq!(
@@ -1067,8 +1068,9 @@ async fn reloader_keeps_prepended_programmatic_ca_even_when_ca_file_rotates_befo
         config.worker_http_client_settings(),
     ));
     let slot = cache.slot(&HttpPoolConfig::default(), false).expect("slot");
-    let reloader =
-        WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None).expect("reloader");
+    let reloader = WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None)
+        .expect("valid CA source digests")
+        .expect("reloader");
 
     // Before reload: programmatic CA and initial file CA 1 succeed; file CA 2 fails.
     assert_eq!(
@@ -1249,6 +1251,7 @@ async fn followed_rl_control_client_rotates_ca_without_presenting_client_cert() 
         Arc::clone(&ctx.worker_client_cache),
         Some(followed_cache),
     )
+    .expect("valid CA source digests")
     .expect("reloader");
     assert!(reloader.reload().expect("reload primary and follower CAs"));
 
@@ -1452,8 +1455,9 @@ async fn reloader_retires_post_build_appended_ca_file_alongside_builder_loaded_c
         config.worker_http_client_settings(),
     ));
     let slot = cache.slot(&HttpPoolConfig::default(), false).expect("slot");
-    let reloader =
-        WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None).expect("reloader");
+    let reloader = WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None)
+        .expect("valid CA source digests")
+        .expect("reloader");
 
     assert_eq!(
         slot.client()
@@ -1565,8 +1569,9 @@ async fn reloader_retires_builder_ca_even_when_source_path_is_rewritten_before_r
         config.worker_http_client_settings(),
     ));
     let slot = cache.slot(&HttpPoolConfig::default(), false).expect("slot");
-    let reloader =
-        WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None).expect("reloader");
+    let reloader = WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None)
+        .expect("valid CA source digests")
+        .expect("reloader");
 
     assert!(reloader
         .reload()
@@ -1643,8 +1648,9 @@ async fn reloader_retires_replaced_ca_path_and_pem_after_build() {
         config.worker_http_client_settings(),
     ));
     let slot = cache.slot(&HttpPoolConfig::default(), false).expect("slot");
-    let reloader =
-        WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None).expect("reloader");
+    let reloader = WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None)
+        .expect("valid CA source digests")
+        .expect("reloader");
 
     // Rotate B -> C; B must NOT be retained as programmatic.
     fs::write(&path_b, &ca_c).expect("rotate b -> c");
@@ -1711,8 +1717,9 @@ async fn reloader_does_not_double_consume_builder_record_for_prepended_symlink_a
         config.worker_http_client_settings(),
     ));
     let slot = cache.slot(&HttpPoolConfig::default(), false).expect("slot");
-    let reloader =
-        WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None).expect("reloader");
+    let reloader = WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None)
+        .expect("valid CA source digests")
+        .expect("reloader");
 
     // Rotate `path_a` from A -> B; BOTH copies of A must be retired.
     fs::write(&path_a, &ca_b).expect("rotate a -> b");
@@ -1774,8 +1781,9 @@ async fn reloader_preserves_independent_copy_of_root_when_builder_ca_file_is_ren
         config.worker_http_client_settings(),
     ));
     let slot = cache.slot(&HttpPoolConfig::default(), false).expect("slot");
-    let reloader =
-        WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None).expect("reloader");
+    let reloader = WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None)
+        .expect("valid CA source digests")
+        .expect("reloader");
 
     // Rotate the renamed file from A -> B; the independent programmatic copy
     // of A must remain trusted alongside B.
@@ -1857,8 +1865,9 @@ async fn reloader_retires_shared_root_when_renamed_builder_file_and_appended_fil
         config.worker_http_client_settings(),
     ));
     let slot = cache.slot(&HttpPoolConfig::default(), false).expect("slot");
-    let reloader =
-        WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None).expect("reloader");
+    let reloader = WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None)
+        .expect("valid CA source digests")
+        .expect("reloader");
 
     // Now rotate file2 -> D; BOTH files have moved off root A, so root A MUST
     // be retired and no longer trusted.
@@ -1940,8 +1949,9 @@ async fn reloader_retires_post_build_appended_ca_rotated_before_reloader_constru
         config.worker_http_client_settings(),
     ));
     let slot = cache.slot(&HttpPoolConfig::default(), false).expect("slot");
-    let reloader =
-        WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None).expect("reloader");
+    let reloader = WorkerTlsReloader::from_router_config(&config, Arc::clone(&cache), None)
+        .expect("valid CA source digests")
+        .expect("reloader");
 
     assert!(reloader
         .reload()
@@ -1977,4 +1987,38 @@ async fn reloader_retires_post_build_appended_ca_rotated_before_reloader_constru
     handle1.shutdown();
     handle2.shutdown();
     handle3.shutdown();
+}
+
+#[test]
+fn reloader_rejects_unmatched_ca_source_digest_naming_source_path() {
+    let certs1 = TestCertificates::generate().expect("certs1");
+    let certs2 = TestCertificates::generate().expect("certs2");
+
+    let ca1 = fs::read(&certs1.ca_cert_path).expect("ca1");
+    let ca2 = fs::read(&certs2.ca_cert_path).expect("ca2");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ca_path = dir.path().join("refreshed-ca.crt");
+    let ca_path_str = ca_path.to_str().expect("utf8").to_string();
+    fs::write(&ca_path, &ca1).expect("write ca1");
+
+    // Build with ca_path (records digest of ca1), then simulate a caller
+    // refreshing `config.ca_certificates[0]` from the rotated file without
+    // updating `WorkerTlsCaSource::loaded_digest`.
+    let mut config = RouterConfigBuilder::default()
+        .add_ca_certificates(vec![ca_path_str.clone()])
+        .build()
+        .expect("build RouterConfig");
+    fs::write(&ca_path, &ca2).expect("rotate ca file to ca2");
+    config.ca_certificates[0] = fs::read(&ca_path).expect("re-read rotated ca2");
+
+    let cache = Arc::new(WorkerHttpClientCache::new(
+        config.worker_http_client_settings(),
+    ));
+    let err = WorkerTlsReloader::from_router_config(&config, cache, None)
+        .expect_err("unmatched CA source digest must fail reloader setup");
+    assert!(
+        err.contains(&ca_path_str),
+        "error must name the mismatched CA source path ({ca_path_str}), got: {err}"
+    );
 }

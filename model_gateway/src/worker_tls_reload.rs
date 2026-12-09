@@ -148,18 +148,26 @@ impl WorkerTlsReloader {
     /// in-memory `client_identity` or `ca_certificates` alongside the
     /// configured file paths, and optionally reloading `followed_cache`'s CA
     /// roots on change.
+    ///
+    /// Returns `Err` if any recorded [`crate::config::WorkerTlsCaSource`]
+    /// has a `loaded_digest` that matches no entry in `config.ca_certificates`,
+    /// refusing to silently treat an updated file-backed CA as a permanent
+    /// programmatic trust root.
     pub fn from_router_config(
         config: &RouterConfig,
         cache: Arc<WorkerHttpClientCache>,
         followed_cache: Option<Arc<WorkerHttpClientCache>>,
-    ) -> Option<Self> {
+    ) -> Result<Option<Self>, String> {
         let files = WorkerTlsFiles::from_router_config(config);
-        let programmatic_cas = extract_programmatic_ca_certificates(config);
-        Self::new(files, cache).map(|reloader| {
+        let Some(reloader) = Self::new(files, cache) else {
+            return Ok(None);
+        };
+        let programmatic_cas = extract_programmatic_ca_certificates(config)?;
+        Ok(Some(
             reloader
                 .with_followed_cache(followed_cache)
-                .with_programmatic_tls(config.client_identity.clone(), programmatic_cas)
-        })
+                .with_programmatic_tls(config.client_identity.clone(), programmatic_cas),
+        ))
     }
 
     /// Attach a Grand Central followed-worker client cache whose CA roots
@@ -244,25 +252,32 @@ impl WorkerTlsReloader {
 /// digest of the PEM bytes loaded from it, so renames, symlink aliases,
 /// `ca_certificates` reordering, post-build registered files, and
 /// startup-time rotations each account for their own entry one-to-one
-/// without filesystem re-reads or cross-file interference.
-fn extract_programmatic_ca_certificates(config: &RouterConfig) -> Vec<Vec<u8>> {
+/// without filesystem re-reads or cross-file interference. Returns an error
+/// naming `source.path` if any recorded digest matches no remaining entry in
+/// `config.ca_certificates` (for example if a caller refreshed
+/// `ca_certificates` after `build()` without updating `loaded_digest`).
+fn extract_programmatic_ca_certificates(config: &RouterConfig) -> Result<Vec<Vec<u8>>, String> {
     let Some(sources) = config.worker_tls_source_paths.as_deref() else {
-        return config.ca_certificates.clone();
+        return Ok(config.ca_certificates.clone());
     };
     if sources.ca_certs.is_empty() {
-        return config.ca_certificates.clone();
+        return Ok(config.ca_certificates.clone());
     }
 
     let mut remaining = config.ca_certificates.clone();
     for source in &sources.ca_certs {
-        if let Some(pos) = remaining
+        let Some(pos) = remaining
             .iter()
             .position(|entry| *blake3::hash(entry).as_bytes() == source.loaded_digest)
-        {
-            remaining.remove(pos);
-        }
+        else {
+            return Err(format!(
+                "worker TLS CA source '{}' has a recorded loaded_digest that matches no entry in RouterConfig::ca_certificates",
+                source.path
+            ));
+        };
+        remaining.remove(pos);
     }
-    remaining
+    Ok(remaining)
 }
 
 #[derive(Debug, PartialEq, Eq)]
