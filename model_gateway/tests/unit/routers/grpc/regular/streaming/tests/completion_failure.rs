@@ -102,7 +102,7 @@ async fn two_prompt_reading(
     tokenizer: Arc<dyn Tokenizer>,
     tx: SseSender,
 ) -> ReadingEnd {
-    let processor = processor(false);
+    let processor = processor();
     let spec = completion_spec();
     let body_first_frame = AtomicBool::new(false);
     let outcomes = try_join_all([
@@ -193,7 +193,7 @@ async fn the_first_tokens_frame_is_pending_to_the_connection_before_the_burst_is
     )
     .await;
     let (tx, rx) = driven_channel();
-    let processor = processor(false);
+    let processor = processor();
     let spec = completion_spec();
     let reading = async move {
         let result = processor
@@ -277,7 +277,7 @@ async fn a_chunk_that_fails_to_decode_after_the_first_frame_flushes_the_chunks_w
     .await;
     let spec = completion_spec();
     let (tx, mut rx) = sse_channel();
-    let processor = processor(false);
+    let processor = processor();
     let reading = async {
         let result = processor
             .process_completion_streaming_chunks(
@@ -436,7 +436,7 @@ async fn a_failed_finish_of_a_later_choice_flushes_the_earlier_choice_s_tail_wri
     .expect("a two-choice completion request");
     let spec = CompletionResponseSpec::new(&request, Vec::new());
     let (tx, mut rx) = sse_channel();
-    let processor = processor(false);
+    let processor = processor();
     let reading = async {
         let result = processor
             .process_completion_streaming_chunks(
@@ -596,10 +596,24 @@ async fn an_earlier_prompts_token_less_finish_is_the_bodys_first_frame_and_a_lat
 
 /// The character tokenizer, counting the tokens it decoded (`decoded`): a
 /// test reads how far the reading got when the body handed a frame out.
+/// `eager` counts the eager steps alone; `byte_fallback` is what it says of
+/// its vocabulary.
 #[derive(Default)]
-struct CountsDecodedTokens {
+pub(super) struct CountsDecodedTokens {
     inner: CharacterTokenizer,
-    decoded: AtomicUsize,
+    pub(super) decoded: AtomicUsize,
+    pub(super) eager: AtomicUsize,
+    byte_fallback: bool,
+}
+
+impl CountsDecodedTokens {
+    /// One whose vocabulary says it falls back to bytes.
+    pub(super) fn with_byte_fallback() -> Self {
+        Self {
+            byte_fallback: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl Encoder for CountsDecodedTokens {
@@ -619,6 +633,10 @@ impl Encoder for CountsDecodedTokens {
 impl Decoder for CountsDecodedTokens {
     fn decode(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> anyhow::Result<String> {
         self.inner.decode(ids, skip_special_tokens)
+    }
+
+    fn uses_byte_fallback(&self) -> bool {
+        self.byte_fallback
     }
 
     fn decode_step(
@@ -643,6 +661,7 @@ impl Decoder for CountsDecodedTokens {
         skip_special_tokens: bool,
     ) -> anyhow::Result<Option<String>> {
         self.decoded.fetch_add(1, Ordering::Relaxed);
+        self.eager.fetch_add(1, Ordering::Relaxed);
         self.inner
             .decode_step_eager(token_id, ids, prefix, prefix_index, skip_special_tokens)
     }

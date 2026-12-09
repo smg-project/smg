@@ -113,6 +113,12 @@ fn a_status_alone_names_the_reason_of_the_workers_answer() {
         error_reason_for_refused_selection(StatusCode::SERVICE_UNAVAILABLE),
         REASON_NO_AVAILABLE_WORKERS
     );
+    // A policy spec that binds no plan of the request's kind refuses with
+    // a 501: a configuration verdict, and no capacity lost.
+    assert_eq!(
+        error_reason_for_refused_selection(StatusCode::NOT_IMPLEMENTED),
+        REASON_NO_CAPABLE_WORKER
+    );
 }
 
 /// Every sample of the router error family carries its `reason` next to

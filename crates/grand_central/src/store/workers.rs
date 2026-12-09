@@ -1,6 +1,6 @@
 //! The membership store: the worker row the handshake produces, the writes
-//! that change it and the watch the gateways' pools derive from (design 5.1,
-//! the workers row; 5.2, `WatchWorkers`).
+//! that change it and the watch the gateways' pools derive from (design 10.1,
+//! the worker records row and `WatchWorkers`).
 
 #![expect(
     clippy::exhaustive_enums,
@@ -116,6 +116,21 @@ pub enum Reachability {
     Gateway(GatewayId),
 }
 
+/// The HTTP version a worker answered on a clear-text URL, as the
+/// registration that probed it found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HttpVersion {
+    /// No registration found one: the worker is dialed over HTTP/1.1.
+    #[default]
+    Unknown,
+    /// HTTP/1.1. The worker answered no HTTP/2 by prior knowledge, or its
+    /// registration probed for none.
+    Http11,
+    /// HTTP/2 by prior knowledge.
+    Http2,
+}
+
 /// What the registration handshake learned about a worker before its row
 /// exists: the workers row of the design, in the host's own words.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -148,7 +163,9 @@ pub struct WorkerFacts {
     /// What the worker offers a prefill-decode partner, when the handshake
     /// learned any of it. A worker host derives its pair classes from it,
     /// with the engine kind as the runtime ([`pairing`](super::pairing)): a
-    /// registration hands no class in, and the store derives none. The
+    /// registration hands no class in, and the store derives none. A host
+    /// that keeps worker objects reads one fact of the worker object in
+    /// its place: the prepared-input contract. The
     /// door drops a blank value and reads a name past its blanks. Behind a
     /// shared pointer: a worker that reports none holds one word for it,
     /// and every copy of a row shares the one its worker reported.
@@ -162,8 +179,11 @@ pub struct WorkerFacts {
     /// The worker takes images, as its registration states: an encoder
     /// encodes them and a decode attends to them. A request that needs
     /// vision ([`Demands::vision`](crate::engine::demands::Demands::vision)) takes
-    /// no other worker, so a registration that changes the bit starts
-    /// another life ([`Self::compare_to_standing`]).
+    /// no other worker, but for a decode that its host holds to no such
+    /// bit: a worker host lends a decode of a named runtime other than the
+    /// one held to it as a worker that takes images, as a gateway's own
+    /// selection reads it. A registration that changes the bit changes the
+    /// row in place ([`Self::compare_to_standing`]): the worker keeps its id.
     pub vision: bool,
     /// The engine's admission window (maximum running requests); `None`
     /// when it reports none.
@@ -186,8 +206,25 @@ pub struct WorkerFacts {
     /// What the worker states for a request's hard demands beside its
     /// vision ([`DemandFacts`]), in its registering host's own numbers. A
     /// host that states none registers a worker that meets no demand that
-    /// reads them.
+    /// reads them, but a demand for a runtime at a controller, which reads
+    /// such a row by a number of its own ([`DemandFacts::runtime`]).
     pub demand_facts: DemandFacts,
+    /// The HTTP version the worker answered on a clear-text URL, where the
+    /// registration that wrote the row probed for one: a controller's own
+    /// registration does. A host that builds the worker's object from the
+    /// row dials it over HTTP/2 where the row states so and the host's own
+    /// clients are built for HTTP/2 upstreams. A row on another wire and a
+    /// row under `https://` state none.
+    pub http_version: HttpVersion,
+    /// The number the controller that told this row gives its runtime over
+    /// its transport, on a row a gateway follows: the gateway's watcher
+    /// keeps what its controller told. `0` on every other row. No
+    /// registration states it, and a controller's own row holds none: a
+    /// controller derives the number where it tells a row and where it
+    /// decides a request. A host under a controller asks for a request
+    /// held to one runtime and transport by the number its followed rows
+    /// state.
+    pub wire_number: u32,
 }
 
 /// The bytes of a URL: the bound of a worker's URL and of a provider's key.
@@ -220,6 +257,54 @@ impl WorkerFacts {
         }
         self.models == other.models || named(&self.models) == named(&other.models)
     }
+}
+
+/// What a registration's facts make of the row that stands under their key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerFactsChange {
+    /// The facts are equal.
+    Unmoved,
+    /// The facts change within the same life.
+    InPlace,
+    /// The facts start another life.
+    Another,
+}
+
+impl WorkerFacts {
+    /// How these facts change a standing registration under the same key.
+    ///
+    /// The facts carry the standing row's incarnation, as a registration
+    /// laid over the row does: the one write that asks this copies it first.
+    /// The facts are compared whole, so facts that state another number are
+    /// never `Unmoved`.
+    ///
+    /// Another life starts where the facts register another worker
+    /// (`same_worker`): its role, its wires or its models moved.
+    /// The store pays a publication at the write of another life, so a
+    /// decision that starts once the write is answered reads none of the old
+    /// life's facts. A decision that loaded its publication before the write
+    /// still decides over the old life.
+    ///
+    /// Every other fact changes in place, and so do the two that say which
+    /// requests the same worker takes: whether it takes images, and what it
+    /// states beside that for a request's hard demands. It is the same
+    /// reachable worker. It keeps its id, and with the id what is kept by
+    /// it: the work that runs on the worker, its health and a gateway's veto.
+    pub fn compare_to_standing(&self, standing: &Self) -> WorkerFactsChange {
+        if self == standing {
+            WorkerFactsChange::Unmoved
+        } else if same_worker(standing, self) {
+            WorkerFactsChange::InPlace
+        } else {
+            WorkerFactsChange::Another
+        }
+    }
+}
+
+/// Whether `new` registers the worker `old` was: its role, its models and
+/// its wires. A registration that differs in one is another worker.
+pub(super) fn same_worker(old: &WorkerFacts, new: &WorkerFacts) -> bool {
+    old.role == new.role && old.same_models(new) && old.wire_modes == new.wire_modes
 }
 
 /// Who made a row: the caller whose registration put it there. A row has

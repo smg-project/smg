@@ -25,8 +25,9 @@
 //!
 //! # Token Count
 //!
-//! For LLaMA 4, tokens = num_tiles * (tile_size / patch_size)²
-//! where patch_size is typically 14, giving 576 tokens per tile.
+//! For LLaMA 4, tokens = num_tiles * (tile_size / patch_size)² / 4: the
+//! pixel shuffle packs four of a tile's 576 patches into one embedding, so a
+//! tile takes 144 positions in the prompt (the global tile counts as one).
 
 use std::{
     borrow::Cow,
@@ -65,6 +66,10 @@ pub(crate) const DEFAULT_MAX_PATCHES: usize = 16;
 /// Patch size used in vision encoder.
 pub(crate) const PATCH_SIZE: usize = 14;
 
+/// Embedding positions of one tile at the default tile size, patch size and
+/// pixel shuffle ratio of 0.5: a quarter of the tile's 576 patches.
+pub(crate) const DEFAULT_TOKENS_PER_TILE: usize = (TILE_SIZE as usize / PATCH_SIZE).pow(2) / 4;
+
 /// LLaMA 4 Vision image processor.
 ///
 /// Implements tile-based processing with dynamic resolution selection.
@@ -76,10 +81,16 @@ pub struct Llama4VisionProcessor {
     max_patches: usize,
     /// Whether to resize to max canvas (upscale aggressively).
     resize_to_max_canvas: bool,
+    /// Embedding positions one tile takes in the prompt: its patches behind
+    /// the pixel shuffle. The feature count is counted in them.
+    tokens_per_tile: usize,
     /// Normalization mean.
     mean: [f64; 3],
     /// Normalization std.
     std: [f64; 3],
+    /// What `validate` says of a `max_patches` of zero: the config key it
+    /// was read from and, where the value there is no count, that value.
+    max_patches_refusal: Cow<'static, str>,
 }
 
 impl Default for Llama4VisionProcessor {
@@ -95,13 +106,21 @@ impl Llama4VisionProcessor {
             tile_size: TILE_SIZE,
             max_patches: DEFAULT_MAX_PATCHES,
             resize_to_max_canvas: false,
+            tokens_per_tile: DEFAULT_TOKENS_PER_TILE,
             mean: LLAMA4_MEAN,
             std: LLAMA4_STD,
+            max_patches_refusal: "max_image_tiles must be positive".into(),
         }
     }
 
     /// Create a processor from preprocessor config.
     pub fn from_preprocessor_config(config: &PreProcessorConfig) -> Self {
+        Self::from_typed_keys(config).with_canvas_keys(config)
+    }
+
+    /// The processor of the keys the config type holds: the tile size, the
+    /// normalization and `max_image_tiles`.
+    fn from_typed_keys(config: &PreProcessorConfig) -> Self {
         Self {
             tile_size: config
                 .size
@@ -110,6 +129,7 @@ impl Llama4VisionProcessor {
                 .unwrap_or(TILE_SIZE),
             max_patches: config.max_image_tiles.unwrap_or(DEFAULT_MAX_PATCHES),
             resize_to_max_canvas: false,
+            tokens_per_tile: DEFAULT_TOKENS_PER_TILE,
             mean: config
                 .image_mean
                 .as_ref()
@@ -120,22 +140,54 @@ impl Llama4VisionProcessor {
                 .as_ref()
                 .map(|v| [v[0], v[1], v[2]])
                 .unwrap_or(LLAMA4_STD),
+            max_patches_refusal: "max_image_tiles must be positive".into(),
         }
+    }
+
+    /// The processor counting `tokens_per_tile` embedding positions a tile:
+    /// the figure the model's prompt expansion writes, which follows the
+    /// pixel shuffle ratio of the model config.
+    pub(crate) fn with_tokens_per_tile(mut self, tokens_per_tile: usize) -> Self {
+        self.tokens_per_tile = tokens_per_tile;
+        self
     }
 
     /// Refuse a tile size of zero, which the canvas divides by, and a tile
     /// count of zero, which leaves no canvas to pick.
     pub(crate) fn validate(&self) -> Result<(), TransformError> {
-        let zero = if self.tile_size == 0 {
-            "size.height"
+        let refusal = if self.tile_size == 0 {
+            "size.height must be positive"
         } else if self.max_patches == 0 {
-            "max_image_tiles"
+            self.max_patches_refusal.as_ref()
         } else {
             return Ok(());
         };
-        Err(TransformError::ShapeError(format!(
-            "Llama 4 {zero} must be positive"
-        )))
+        Err(TransformError::ShapeError(format!("Llama 4 {refusal}")))
+    }
+
+    /// Read the canvas keys of the model's processor where the config sets
+    /// them: `max_patches`, ahead of `max_image_tiles`, and
+    /// `resize_to_max_canvas`, which that processor tests for truth whatever
+    /// type the config holds there. A `max_patches` that is no count is kept
+    /// as zero for [`validate`](Self::validate) to refuse by key and value: a
+    /// silent default would lay out another canvas than the model's processor.
+    fn with_canvas_keys(mut self, config: &PreProcessorConfig) -> Self {
+        match config.extra_usize("max_patches") {
+            Ok(None) => {}
+            Ok(Some(max_patches)) => {
+                self.max_patches = max_patches;
+                self.max_patches_refusal = "max_patches must be positive".into();
+            }
+            Err(value) => {
+                self.max_patches = 0;
+                self.max_patches_refusal =
+                    format!("max_patches must be a positive integer, got {value}").into();
+            }
+        }
+        if let Some(fill) = config.extra.get("resize_to_max_canvas") {
+            self.resize_to_max_canvas = python_truth(fill);
+        }
+        self
     }
 
     /// Get all factors of a number.
@@ -396,7 +448,9 @@ impl Llama4VisionProcessor {
         }
     }
 
-    /// Calculate number of image tokens for a given aspect ratio.
+    /// The feature tokens of an image on a canvas of `aspect_ratio` tiles:
+    /// the embedding positions its prompt expansion takes, the unit of the
+    /// engine's encoder budget.
     pub(crate) fn calculate_num_tokens_for_aspect_ratio(
         &self,
         aspect_ratio: (usize, usize),
@@ -409,8 +463,7 @@ impl Llama4VisionProcessor {
         } else {
             num_tiles
         };
-        let tokens_per_tile = (self.tile_size as usize / PATCH_SIZE).pow(2);
-        total_tiles * tokens_per_tile
+        total_tiles * self.tokens_per_tile
     }
 }
 
@@ -492,6 +545,22 @@ fn tile_blocks(
         }
     }
     buffer_pool::recycle(bytes);
+}
+
+/// Whether Python reads a JSON value as true: null, `false`, zero and an
+/// empty string, list or map are not, every other value is. The model's
+/// processor tests `resize_to_max_canvas` so, and a string or a number there
+/// fills the canvas as `true` does.
+fn python_truth(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }
 }
 
 /// The request's error for a patch output that cannot be reserved.
@@ -783,18 +852,12 @@ mod tests {
     #[test]
     fn test_token_count_calculation() {
         let processor = Llama4VisionProcessor::new();
-        // 1x1 tile: 576 tokens
-        assert_eq!(processor.calculate_num_tokens_for_aspect_ratio((1, 1)), 576);
-        // 2x2 tiles + 1 global: 5 * 576 = 2880 tokens
-        assert_eq!(
-            processor.calculate_num_tokens_for_aspect_ratio((2, 2)),
-            2880
-        );
-        // 1x2 tiles + 1 global: 3 * 576 = 1728 tokens
-        assert_eq!(
-            processor.calculate_num_tokens_for_aspect_ratio((1, 2)),
-            1728
-        );
+        // 1x1 tile: 144 embedding positions
+        assert_eq!(processor.calculate_num_tokens_for_aspect_ratio((1, 1)), 144);
+        // 2x2 tiles + 1 global: 5 * 144 = 720
+        assert_eq!(processor.calculate_num_tokens_for_aspect_ratio((2, 2)), 720);
+        // 1x2 tiles + 1 global: 3 * 144 = 432
+        assert_eq!(processor.calculate_num_tokens_for_aspect_ratio((1, 2)), 432);
     }
 
     #[test]
@@ -1343,5 +1406,132 @@ mod tests {
         let f32s =
             differing(&|value, level| value.to_bits() == u32::from(REFERENCE_BF16[level]) << 16);
         assert_eq!((bf16, f16, f32s), (128, 240, 254));
+    }
+
+    /// The processor of a config given as JSON.
+    fn processor_of(config: serde_json::Value) -> Llama4VisionProcessor {
+        let config = PreProcessorConfig::from_value(config).unwrap();
+        Llama4VisionProcessor::from_preprocessor_config(&config)
+    }
+
+    /// The normalization takes the mean and std of a set config, each channel
+    /// its own value; a config without them keeps the defaults.
+    #[test]
+    fn the_normalization_follows_the_config_mean_and_std() {
+        let set = processor_of(serde_json::json!({
+            "image_mean": [0.25, 0.5, 0.75],
+            "image_std": [0.125, 0.25, 0.375]
+        }));
+        assert_eq!(set.mean, [0.25, 0.5, 0.75]);
+        assert_eq!(set.std, [0.125, 0.25, 0.375]);
+
+        let unset = processor_of(serde_json::json!({}));
+        assert_eq!((unset.mean, unset.std), (LLAMA4_MEAN, LLAMA4_STD));
+    }
+
+    /// A set config's canvas keys are read as the model's processor reads
+    /// them (canvases and tile counts from a run of that processor):
+    /// `max_patches` bounds the canvas, ahead of `max_image_tiles`, and
+    /// `resize_to_max_canvas` fills the largest canvas an upscale reaches.
+    #[test]
+    fn a_set_config_reads_its_canvas_keys() {
+        use serde_json::json;
+        // config, (width, height), canvas (rows, columns), tiles with the global one
+        let rows = [
+            (json!({}), (337, 336), (1, 2), 3),
+            (json!({"max_patches": 1}), (337, 336), (1, 1), 1),
+            (json!({}), (673, 337), (2, 3), 7),
+            (json!({"max_patches": 4}), (673, 337), (2, 2), 5),
+            (json!({"max_patches": 4.0}), (673, 337), (2, 2), 5),
+            (json!({"max_image_tiles": 4}), (673, 337), (2, 2), 5),
+            (
+                json!({"max_patches": 16, "max_image_tiles": 4}),
+                (673, 337),
+                (2, 3),
+                7,
+            ),
+            (json!({}), (64, 64), (1, 1), 1),
+            (json!({"resize_to_max_canvas": false}), (64, 64), (1, 1), 1),
+            (json!({"resize_to_max_canvas": true}), (64, 64), (4, 4), 17),
+            (
+                json!({"resize_to_max_canvas": true}),
+                (336, 336),
+                (4, 4),
+                17,
+            ),
+        ];
+        for (config, size, grid, tiles) in rows {
+            let processor = processor_of(config.clone());
+            processor.validate().unwrap();
+            let plan = processor.plan(size);
+            assert_eq!(
+                (plan.grid, plan.tiles()),
+                (grid, tiles),
+                "{config} {size:?}"
+            );
+        }
+        // The upscale stops at one tile unless the canvas is to be filled.
+        let resized = |config| processor_of(config).plan((64, 64)).resized;
+        assert_eq!(resized(json!({})), (336, 336));
+        assert_eq!(resized(json!({"resize_to_max_canvas": true})), (1344, 1344));
+    }
+
+    /// `resize_to_max_canvas` is read by its truth, as the model's processor
+    /// tests it (canvases from a run of that processor over each value): a
+    /// string, `"false"` too, a non-zero number and a non-empty list fill
+    /// the canvas; null, zero and an empty string, list or map do not.
+    #[test]
+    fn resize_to_max_canvas_is_read_by_its_truth() {
+        use serde_json::json;
+        let fills = [
+            json!(true),
+            json!("true"),
+            json!("false"),
+            json!(1),
+            json!([0]),
+        ];
+        let keeps = [
+            json!(false),
+            json!(null),
+            json!(0),
+            json!(0.0),
+            json!(""),
+            json!([]),
+            json!({}),
+        ];
+        let rows = fills
+            .into_iter()
+            .map(|value| (value, (4, 4), 17))
+            .chain(keeps.into_iter().map(|value| (value, (1, 1), 1)));
+        for (value, grid, tiles) in rows {
+            let processor = processor_of(json!({"resize_to_max_canvas": value.clone()}));
+            processor.validate().unwrap();
+            let plan = processor.plan((64, 64));
+            assert_eq!((plan.grid, plan.tiles()), (grid, tiles), "{value}");
+        }
+    }
+
+    /// A `max_patches` that is no count, null among them, is refused by key
+    /// and value, a zero under its own name, and the key read before it
+    /// keeps its words.
+    #[test]
+    fn a_max_patches_that_is_no_count_is_refused_by_name() {
+        use serde_json::json;
+        let refusal = |config| processor_of(config).validate().unwrap_err().to_string();
+        for value in [json!("4"), json!(-1), json!(4.5), json!(null)] {
+            let message = refusal(json!({"max_patches": value.clone(), "max_image_tiles": 4}));
+            let named = format!("Llama 4 max_patches must be a positive integer, got {value}");
+            assert!(message.contains(&named), "{value}: {message}");
+        }
+        let message = refusal(json!({"max_patches": 0, "max_image_tiles": 4}));
+        assert!(
+            message.contains("Llama 4 max_patches must be positive"),
+            "{message}"
+        );
+        let message = refusal(json!({"max_image_tiles": 0}));
+        assert!(
+            message.contains("Llama 4 max_image_tiles must be positive"),
+            "{message}"
+        );
     }
 }

@@ -1,6 +1,7 @@
 //! An encode request whose encoders take a prepared input: the engine of a
 //! host's own process reads each encoder's count of requests and its limit
-//! of running requests off the worker object.
+//! of running requests off the worker object, also under a document no
+//! stage of which reads a count.
 
 use super::*;
 use crate::store::EncodeHandoff;
@@ -74,5 +75,33 @@ fn the_bound_reads_an_encoders_count_and_its_limit_off_its_worker_object() {
     for fleet in [&counted, &limited, &other] {
         let by_ring = taken(fleet, [of(1); 2]);
         assert!(by_ring.contains(&0) && by_ring.contains(&1), "{by_ring:?}");
+    }
+}
+
+/// A spread reads what the worker objects say under every document. Under
+/// one whose sides all take turns no stage reads a count, and the host
+/// fills its rows with no read of a worker object where its lists stand.
+/// The rows of a request the pass may spread are read all the same. The
+/// first encoder holds two requests, the second is idle and the third
+/// holds the one request its registration limits it to: the second alone
+/// is light, and takes both items of every request.
+#[test]
+fn a_spread_reads_the_encoders_counts_under_a_document_that_reads_none() {
+    let turns = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let spec = AppliedSpec::validate(&turns.expect("the presets")).expect("a valid document");
+    let encoders = vec![
+        encoder(0, 2, None),
+        encoder(1, 0, None),
+        encoder(2, 1, Some(1)),
+    ];
+    let mut host = Host::under(spec, 1, 1, encoders.len());
+    host.lists[2] = PublishedList::with_facts(encoders.into(), |_| FixedFacts::default());
+    let keys = [Identity::plain("item-0"), Identity::plain("item-1")];
+    let mut placed = EncodePlaced::new();
+    for request in 0..4 {
+        let said = (&[PREPARED; 3][..], &[1][..]);
+        let (decision, _, taken) = host.decide(said, &keys, None, &mut placed);
+        assert!(decision.pick().is_some(), "{decision:?}");
+        assert_eq!(taken, [1], "request {request}");
     }
 }

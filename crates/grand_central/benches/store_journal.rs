@@ -127,7 +127,6 @@ fn pool_on(n: usize, log: Option<Log>) -> Pool {
             let id = row.id;
             let registered = MembershipChange::Registered { id };
             store.follow(Position::default(), epoch + 1, registered, Some(row));
-            store.publish_now();
             epoch += 2;
             moved(
                 &store,
@@ -140,7 +139,7 @@ fn pool_on(n: usize, log: Option<Log>) -> Pool {
         })
         .collect();
     landed(&store, epoch);
-    filled::filled(&store, &ids, MODEL);
+    filled::filled(&ids, MODEL);
     Pool { store, log, ids }
 }
 
@@ -201,7 +200,6 @@ fn member_write(c: &mut Criterion) {
                     let refreshed = MembershipChange::Relabelled { id };
                     let store = &pool.store;
                     store.follow(Position::default(), epoch, refreshed, Some(black_box(row)));
-                    store.publish_now();
                 });
             });
             landed(&pool.store, epoch);

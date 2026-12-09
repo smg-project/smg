@@ -284,6 +284,19 @@ fn single_engine(profile: Profile) -> Engine {
     Engine::new(vec![profile], vec![binding], 1, Needs::default())
 }
 
+/// [`single_engine`]'s binding over `live`, with `shadow` as its shadow
+/// profile.
+fn shadowed_engine(live: Profile, shadow: Profile) -> Engine {
+    let mut binding = Binding::of("*".into(), 0);
+    binding.phases = vec![];
+    binding.plan = Plan::Single;
+    binding.decode_profile = None;
+    binding.shadow = Some(1);
+    binding.decode_shadow = None;
+    binding.sessions = None;
+    Engine::new(vec![live, shadow], vec![binding], 1, Needs::default())
+}
+
 fn plugin_engine(plugin: &Arc<Plugin>) -> Engine {
     single_engine(plugin_profile(plugin, None, None, None))
 }

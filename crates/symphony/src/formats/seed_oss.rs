@@ -40,7 +40,7 @@ pub fn seed_oss() -> Format {
         .transition("calls", "call_open", "calls")
         .calls(CallSyntax::Tagged(Spelling::Python, Placement::Direct))
         .opens_turn("<seed:bos>assistant")
-        .with_layout(super::thought_layout("</seed:think>", "\n"))
+        .with_layout(super::thought_layout("</seed:think>", "\n", "\n"))
 }
 
 #[cfg(test)]

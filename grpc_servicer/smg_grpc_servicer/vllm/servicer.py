@@ -38,6 +38,7 @@ from smg_grpc_servicer.constrained_decoding import (
     answer_schema_in_place_of_tag,
     answer_schema_the_engine_judges,
     structural_tag_vocabulary,
+    warn_not_a_refusal,
 )
 from smg_grpc_servicer.kv_relay import Engine, relay
 from smg_grpc_servicer.load_record import engine_load_from
@@ -46,7 +47,12 @@ from smg_grpc_servicer.trace_context import trace_headers
 from smg_grpc_servicer.vllm import attach_vllm_logging, settle_logging
 from smg_grpc_servicer.vllm.admin import flush_cache, start_profile, stop_profile
 from smg_grpc_servicer.vllm.config_view import EngineConfigView, uses_mrope
-from smg_grpc_servicer.vllm.errors import GracefulHTTPError, VLLMClientError, grpc_code_for
+from smg_grpc_servicer.vllm.errors import (
+    CLIENT_ERRORS,
+    GracefulHTTPError,
+    VLLMClientError,
+    grpc_code_for,
+)
 from smg_grpc_servicer.vllm.kv_events import (
     rank_sources_for,
     resolve_kv_events_config,
@@ -118,6 +124,24 @@ try:
     )
 except Exception:  # pragma: no cover - a release without it still starts
     _XGRAMMAR_VALIDATES = None
+# The engine's own validation of a request under each backend that compiles
+# no structural tag, by the name the engine pins it with: a release whose
+# validation refuses the tag raises by it, one whose validation names no tag
+# returns; empty on a release that has none.
+try:
+    from vllm.v1.structured_output.backend_lm_format_enforcer import (
+        validate_structured_output_request_lm_format_enforcer as _LM_FORMAT_ENFORCER_VALIDATES,
+    )
+    from vllm.v1.structured_output.backend_outlines import (
+        validate_structured_output_request_outlines as _OUTLINES_VALIDATES,
+    )
+
+    _TAGLESS_BACKEND_VALIDATES = {
+        "outlines": _OUTLINES_VALIDATES,
+        "lm-format-enforcer": _LM_FORMAT_ENFORCER_VALIDATES,
+    }
+except Exception:  # pragma: no cover - a release without them still starts
+    _TAGLESS_BACKEND_VALIDATES = {}
 
 
 def _valid_cpu_ec_handle(handle) -> bool:
@@ -1359,7 +1383,13 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             kv_transfer_params: Connector KV-transfer params dict (PD disaggregation)
             structured_outputs_backend: The backend the engine was started with; a
                 structural tag that is a JSON answer's schema alone goes as that
-                schema to one the tag is not spelled for
+                schema to one the tag is not spelled for, and every other tag is
+                refused under one that compiles none where the engine's own
+                validation admits it
+
+        Raises:
+            ValueError: a structural tag the pinned backend cannot compile and
+                the engine's own validation admits
 
         Returns:
             vLLM SamplingParams with detokenize=False and structured_outputs
@@ -1384,7 +1414,8 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                 )
                 if schema is None:
                     # The engine validates a request: it is handed one of its
-                    # own that holds the plain schema alone.
+                    # own that holds the plain schema alone, and refuses by
+                    # its client errors.
                     schema = answer_schema_the_engine_judges(
                         params.structural_tag,
                         structured_outputs_backend,
@@ -1396,6 +1427,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                                 )
                             )
                         ),
+                        CLIENT_ERRORS,
                     )
                 if schema is not None:
                     logger.debug(
@@ -1408,6 +1440,51 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                     structured_outputs = StructuredOutputsParams(
                         structural_tag=params.structural_tag
                     )
+                    # `outlines` and `lm-format-enforcer` compile no structural
+                    # tag. The engine's own validation under the pinned one is
+                    # handed the tag: where it raises, generate() refuses the
+                    # request itself and answers the caller; where it returns,
+                    # the engine would admit a tag that fails at compile, so
+                    # the request is refused here, as the Rust servicer
+                    # refuses it by its table. One rule of the engine is kept
+                    # here, as in that table: these two backends compile no
+                    # structural tag. The release decides only whether its
+                    # own validation refuses one already, and the request
+                    # goes on for an error of any kind: one of the engine's
+                    # client errors is its refusal, another kind is a call
+                    # that broke, which a warning says once.
+                    validates = _TAGLESS_BACKEND_VALIDATES.get(structured_outputs_backend)
+                    if validates is not None:
+                        try:
+                            # A request of its own, so the one the engine is
+                            # handed stays as it was built.
+                            validates(
+                                SamplingParams(
+                                    structured_outputs=StructuredOutputsParams(
+                                        structural_tag=params.structural_tag
+                                    )
+                                )
+                            )
+                        except Exception as error:
+                            if not isinstance(error, CLIENT_ERRORS):
+                                warn_not_a_refusal(
+                                    type(error),
+                                    "the structural tag goes to the engine, which may admit "
+                                    "one its backend cannot compile",
+                                )
+                            logger.debug(
+                                "the engine's validation raised on the structural tag itself: %r",
+                                error,
+                            )
+                        else:
+                            raise ValueError(
+                                "The structural tag constraint (the tool parameters of a "
+                                "constrained tool call: `tool_choice` required, a named "
+                                "function, or every turn on an always-constrained worker; or "
+                                "a JSON answer's schema) cannot be enforced: "
+                                f"`{structured_outputs_backend}`, the structured-output "
+                                "backend this engine runs, compiles no structural tag"
+                            )
             elif constraint_field == "json_object":
                 structured_outputs = StructuredOutputsParams(json_object=params.json_object)
             elif constraint_field == "choice":

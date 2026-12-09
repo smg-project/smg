@@ -50,7 +50,7 @@ async fn thinking_token_budget_retries_only_on_a_pair_that_accepts_the_built_req
                 );
             }
         }
-        let deps = PipelineDeps::pair(
+        let deps = PipelineDeps::new(
             registry.clone(),
             Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
             None,

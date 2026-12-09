@@ -35,9 +35,8 @@ use validator::Validate;
 use super::{events, read, tokens};
 use crate::{common, scripted_tokenizer, scripted_worker};
 
-/// A model id under the profile that reads tools declared on system and developer messages;
-/// its parsers read the channel format below.
-const MODEL: &str = "kimi-k3-scripted";
+/// The registered Kimi checkpoint accepts message-level tools and reads the scripted output below.
+const MODEL: &str = "moonshotai/Kimi-K3";
 const EOS: &str = "<|im_end|>";
 /// The model's output: text in its response channel, then one call in its tools channel.
 /// Every `<|...|>` chunk is a special token.
@@ -108,7 +107,6 @@ async fn serve() -> Gateway {
         .max_payload_size(1024 * 1024)
         .build_unchecked();
     config.health_check.disable_health_check = true;
-    // The parsers are the model's own, resolved from its name.
     let tokenizer: Arc<dyn Tokenizer> =
         Arc::new(ScriptedTokenizer::from_chunks(chunks).with_special_tokens(EOS));
     let tokenizers = Arc::new(TokenizerRegistry::new());

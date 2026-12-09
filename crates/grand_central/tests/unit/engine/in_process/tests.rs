@@ -1,12 +1,24 @@
 use std::{cell::Cell, collections::BTreeSet};
 
 use openai_protocol::worker::WorkerStatus;
-use smg_worker::{runtime::StallReason, test_support::ready_worker};
+use smg_worker::{
+    identity::builder::BasicWorkerBuilder,
+    runtime::StallReason,
+    test_support::{no_health_check, ready_worker},
+    worker::WorkerSpec,
+};
 
 use super::*;
 use crate::{
     document::spec::{Needs, PolicySpec},
-    engine::{framework::InTheWay, in_process::lists::PublishedList},
+    engine::{
+        decision::Targets,
+        framework::{InTheWay, TieBand},
+        in_process::lists::PublishedList,
+        view::RequestFacts,
+    },
+    policies::random::Random,
+    stages::{registry::StageRegistry, Lifecycle},
 };
 
 impl InProcess {
@@ -64,15 +76,14 @@ fn round_robin_with(filter: &str) -> InProcess {
 fn a_lists_records_take_the_image_bit_its_host_says() {
     let engine = preset("round_robin");
     let (list, asked) = (pool(4), Cell::new(0));
-    let members = engine
-        .loaded()
-        .pool_members_with_fixed_facts(&list, |worker| {
-            asked.set(asked.get() + 1);
-            FixedFacts {
-                vision: Arc::ptr_eq(worker, &list[1]),
-                ..FixedFacts::default()
-            }
-        });
+    let spec = engine.standing_spec();
+    let members = engine.pool_members_with_fixed_facts(spec, &list, |worker| {
+        asked.set(asked.get() + 1);
+        FixedFacts {
+            vision: Arc::ptr_eq(worker, &list[1]),
+            ..FixedFacts::default()
+        }
+    });
     assert_eq!(asked.get(), 4, "asked at the call, once a worker");
     let sees = |members: &PoolMembers| {
         let fixed = members
@@ -690,6 +701,226 @@ fn a_pick_among_a_list_turns_the_rotation_of_the_workers_that_pass() {
             .expect("a worker")] += 1;
     }
     assert_eq!(times, [7, 7, 0, 7, 7, 7]);
+}
+
+/// What a [`NamesSets`] picker was handed: the word each pass named its
+/// set by, and the key of the rows each whole decision kept, as the
+/// crate's own rotation makes it ([`RoundRobin::set_key`]).
+#[derive(Debug, Default)]
+struct Names {
+    passes: Mutex<Vec<u64>>,
+    decisions: Mutex<Vec<u64>>,
+}
+
+impl Names {
+    /// The one word of `heard`, which is left empty.
+    fn one(heard: &Mutex<Vec<u64>>) -> u64 {
+        let mut heard = heard.lock();
+        assert_eq!(heard.len(), 1, "one set was named");
+        heard.pop().expect("a word")
+    }
+}
+
+/// A host's picker that picks alone and keeps nobody at its own pick, so
+/// each pick asked of it is a pass's, and that keeps the name of every set
+/// it is handed ([`Names`]). Of the workers that passed it takes the
+/// first, and its pick over rows is the `random` picker's.
+#[derive(Debug)]
+struct NamesSets(Arc<Names>);
+
+impl Lifecycle for NamesSets {}
+
+impl Picker for NamesSets {
+    fn name(&self) -> &'static str {
+        "names-sets"
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        let key = RoundRobin::set_key(candidates, kept);
+        self.0.decisions.lock().push(key);
+        Random.pick(facts, candidates, kept, scores, band, out);
+    }
+
+    // It refuses no request: a picker that may is not picked alone.
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+
+    fn picks_alone(&self) -> bool {
+        true
+    }
+
+    fn pick_among(&self, set: u64, _: usize) -> usize {
+        self.0.passes.lock().push(set);
+        0
+    }
+}
+
+/// Round robin's preset with a [`NamesSets`] picker in its pick's place,
+/// and what that picker is handed.
+fn naming_sets() -> (InProcess, Arc<Names>) {
+    let names = Arc::new(Names::default());
+    let kept = Arc::clone(&names);
+    let mut stages = StageRegistry::builtin();
+    let make = move || -> Box<dyn Picker> { Box::new(NamesSets(Arc::clone(&kept))) };
+    stages.picker("names-sets", make).expect("a free name");
+    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    document.generation = 1;
+    let profile = document.profiles.get_mut("round_robin");
+    profile.expect("the preset's profile").pick = "names-sets".into();
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+    let engine = InProcess::new(spec.expect("the stages hold the picker"));
+    (engine, names)
+}
+
+/// The two names of one set of `members`: the word the one pick's pass
+/// hands its picker, and the key of the rows a retry's whole decision over
+/// the same list keeps. The retry tried a worker that stands in the list
+/// no more, so it is decided whole and keeps every worker that passes.
+fn named_on_both_roads(engine: &InProcess, names: &Names, members: &PublishedList) -> (u64, u64) {
+    use super::single::tests::{request, Asks};
+
+    let gone = [WorkerId(7)];
+    let handle = engine.spec();
+    let at = engine.pick(
+        &handle,
+        alone(engine),
+        members.lent(),
+        RoutingState::eligible,
+    );
+    assert!(at.is_some(), "a worker passes");
+    let pass = Names::one(&names.passes);
+    let mut retry = request();
+    retry.facts.attempt = 1;
+    retry.facts.tried = &gone;
+    let asks = Asks::of(retry, Some(members));
+    let decided = engine.decide_at(&asks, Instant::now);
+    let (outcome, _) = decided
+        .expect("a decision")
+        .whole()
+        .expect("a retry is decided whole");
+    assert!(outcome.decision.pick().is_some(), "a pick");
+    (pass, Names::one(&names.decisions))
+}
+
+/// A pass names a set as a whole decision names the rows it kept: by each
+/// row's id and DP rank, as the list's records hold them. So one set of
+/// workers turns one rotation, whichever road reaches it. Three workers,
+/// the second not ready. Over a list whose host states nothing, the one
+/// pick's pass and a retry's whole decision hand the picker one word.
+/// Over the same workers under ids their program states they hand it one
+/// word again, and another than before: the stated ids name the set, and
+/// not the workers' addresses.
+#[test]
+fn a_pass_names_a_set_as_a_whole_decision_names_the_rows_it_kept() {
+    let (engine, names) = naming_sets();
+    let list = pool(3);
+    list[1].set_status(WorkerStatus::NotReady);
+    let plain = PublishedList::new(Arc::clone(&list));
+    let (pass, decision) = named_on_both_roads(&engine, &names, &plain);
+    assert_eq!(pass, decision, "nothing stated");
+    let mut next = 1000;
+    let stated = PublishedList::with_facts(Arc::clone(&list), |_| {
+        next += 1;
+        FixedFacts {
+            id: Some(WorkerId(next)),
+            ..FixedFacts::default()
+        }
+    });
+    let (own_pass, own_decision) = named_on_both_roads(&engine, &names, &stated);
+    assert_eq!(own_pass, own_decision, "ids the program states");
+    assert_ne!(own_pass, pass, "the stated ids name the set");
+}
+
+/// Two ranks of one data-parallel engine stand at one address, so their
+/// rows carry one id, and the rank tells them apart in a set's name. Two
+/// ranks of an engine and a worker that stands alone: with the first rank
+/// not ready, and then with the second, the pass and the whole decision
+/// hand the picker one word each time, and the two sets' words differ.
+#[test]
+fn a_pass_names_a_rank_of_an_engine_as_a_whole_decision_names_its_row() {
+    let (engine, names) = naming_sets();
+    let rank = |rank: usize| -> Arc<dyn Worker> {
+        let built = <BasicWorkerBuilder>::from_spec(WorkerSpec::new("grpc://engine:9000"));
+        let built = built.dp_config(rank, 2).health_config(no_health_check());
+        let worker = built.build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+    let alone = Arc::clone(&pool(1)[0]);
+    let list: Arc<[Arc<dyn Worker>]> = [rank(0), rank(1), alone].into();
+    let members = PublishedList::new(Arc::clone(&list));
+    let named_less = |at: usize| {
+        list[at].set_status(WorkerStatus::NotReady);
+        let (pass, decision) = named_on_both_roads(&engine, &names, &members);
+        list[at].set_status(WorkerStatus::Ready);
+        assert_eq!(pass, decision, "less the rank {at}");
+        pass
+    };
+    assert_ne!(named_less(0), named_less(1), "the rank is in the name");
+}
+
+/// A caller's own list keeps a rotation of its own: the engine keeps no
+/// record of it, so its set is named by its workers' handles
+/// ([`InProcess::pick_among`]). Three workers, each ready. A pass over
+/// them as a caller's own list hands the picker one word, call after
+/// call, and another than a pass over the engine's list of the same
+/// workers hands it. New worker objects at the same addresses are other
+/// handles and the same rows: the caller's own list takes a new word, and
+/// the engine's list keeps its own.
+#[test]
+fn a_callers_own_list_keeps_a_rotation_of_its_own() {
+    let (engine, names) = naming_sets();
+    let profile = alone(&engine);
+    let handle = engine.spec();
+    let own = |list: &[Arc<dyn Worker>]| {
+        let at = engine.pick_among(&handle, profile, list, RoutingState::eligible);
+        assert_eq!(at, Some(0), "the first that passes");
+        Names::one(&names.passes)
+    };
+    let lent = |list: &Arc<[Arc<dyn Worker>]>| {
+        let members = PublishedList::new(Arc::clone(list));
+        let at = engine.pick(&handle, profile, members.lent(), RoutingState::eligible);
+        assert_eq!(at, Some(0), "the first that passes");
+        Names::one(&names.passes)
+    };
+    let (first, again) = (pool(3), pool(3));
+    let word = own(&first);
+    assert_eq!(own(&first), word, "one list, one word");
+    assert_ne!(lent(&first), word, "a rotation of its own");
+    assert_ne!(own(&again), word, "other handles");
+    assert_eq!(lent(&again), lent(&first), "the same rows");
+}
+
+/// A pass makes no records. A list made with none is the crate's own, for
+/// a decision's inner functions ([`InProcess::pool_members`]): a pick
+/// over it that leaves the pool open keeps nobody and names no set, where
+/// a worker of the list passes. The whole decision behind such a pick
+/// makes the list's records first. From then on the pass names the set by
+/// them, as that decision names the rows it keeps: one rotation.
+#[test]
+fn a_list_made_with_no_records_is_not_passed_over() {
+    let (engine, names) = naming_sets();
+    let profile = alone(&engine);
+    let list = pool(3);
+    list[1].set_status(WorkerStatus::NotReady);
+    let bare = engine.pool_members(&list);
+    let own = engine.loaded();
+    let pick = || own.pick_over(profile, &bare, RoutingState::eligible);
+    assert_eq!(pick(), None, "no records: nobody is kept");
+    assert!(names.passes.lock().is_empty(), "and no set is named");
+    let rows = bare.records(&own.document.spec, &own.clock).fixed();
+    assert_eq!(pick(), Some(0), "the first that passes");
+    let word = Names::one(&names.passes);
+    assert_eq!(word, RoundRobin::set_key(rows, &[0, 2]));
 }
 
 /// The maker receives the document that governs the single request.

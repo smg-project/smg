@@ -596,7 +596,11 @@ impl GrpcClient {
                         multimodal_inputs: sglang_mm,
                         tool_call_constraint: constraint.tool,
                         format_set_aside: constraint.set_aside,
-                        require_reasoning,
+                        // Mirror the ZMQ SGLang lane (`backend_client.rs`): a grammar led with
+                        // the thought for the first token needs no reasoning gate in front of it,
+                        // otherwise SGLang's `ReasonerGrammarBackend` defers grammar enforcement
+                        // behind its reasoning parser.
+                        require_reasoning: require_reasoning && !first_token_grammar,
                         thinking_disabled,
                     },
                 )?;
@@ -650,7 +654,7 @@ impl GrpcClient {
                 })
             }
         }?;
-        request.set_grammar_from_first_token(first_token_grammar);
+        request.set_grammar_from_first_token(first_token_grammar, require_reasoning);
         Ok(request)
     }
 

@@ -25,7 +25,7 @@ mod wire_bytes;
 
 pub use audio::AudioPreProcessor;
 pub use encoder_inputs::{
-    f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, EncoderInputView,
+    f32_to_bf16_bits, f32_to_f16_bits, EncoderDtype, EncoderInput, EncoderInputView, FirstDimSpan,
     ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
 };
 pub use error::{
@@ -34,7 +34,8 @@ pub use error::{
 };
 pub use media::{
     init_log_video_decode_timing, missing_video_decoder, FrameSampling, ImageFetchConfig,
-    MediaConnector, MediaConnectorConfig, MediaSource, RawMedia, VideoFetchConfig,
+    MediaConnector, MediaConnectorConfig, MediaFetchRetryConfig, MediaSource, RawMedia,
+    VideoFetchConfig,
 };
 pub use registry::{
     EncoderInputFormat, MediaItemInfo, MediaPartOrder, ModelMetadata, ModelProcessorSpec,

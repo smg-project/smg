@@ -28,8 +28,9 @@ serde = { workspace = true, features = ["derive"] }
 # Native tool arguments must preserve the reference's parsed f64 values (`float_roundtrip`). The Unigram
 # loader takes a score as its text (`raw_value`) and reads it by the parser's plain rule.
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
+tempfile = "3.27"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["sync", "rt-multi-thread", "macros", "process", "io-util", "time"] }
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4", "serde"] }
 # Only used by tokenizer
@@ -79,7 +80,6 @@ reqwest = { workspace = true, features = ["blocking", "rustls-no-provider"] }
 http.workspace = true
 reqwest-hub = { package = "reqwest", version = "0.12", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-tempfile = "3.27"
 # The bellwether fixtures test reads the fixture manifests (TOML).
 toml = "1.1"
 

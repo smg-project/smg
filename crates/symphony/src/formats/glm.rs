@@ -32,6 +32,7 @@ pub fn glm() -> Format {
         .transition("call", "call_open", "call")
         .calls(CallSyntax::Keyed(keyed::Tags::PLAIN))
         .opens_turn("<|assistant|>")
+        .with_layout(super::calls_layout(""))
 }
 
 #[cfg(test)]

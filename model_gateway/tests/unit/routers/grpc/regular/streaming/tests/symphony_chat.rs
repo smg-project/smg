@@ -1,5 +1,4 @@
-//! Symphony reading the chat stream: the assignment on the response spec switches the drivers
-//! from the tool and reasoning parsers to one engine per choice, with the same chunks on the wire.
+//! Symphony reading streamed and collected chat and Messages responses.
 
 use std::sync::Arc;
 
@@ -10,16 +9,14 @@ use llm_tokenizer::{
 };
 use openai_protocol::{
     chat::{ChatChoice, ChatCompletionRequest},
-    common::{ChatLogProbs, StringOrArray},
+    common::{ChatLogProbs, StringOrArray, Tool},
     messages::CreateMessageRequest,
     profile::ProviderProfile,
 };
 use serde_json::{json, Value};
 use smg_grpc_client::{tokenspeed_proto::GenerateComplete, vllm_engine::proto};
 use symphony::{
-    formats::{
-        deepseek_v4, deepseek_v4_1, gemma4, glm, glm4, kimi_k3, llama4, plain, qwen3, Table,
-    },
+    formats::{deepseek_v4, deepseek_v4_1, gemma4, glm, glm4, kimi_k3, llama4, qwen3, Table},
     grammar::GrammarStart,
     CallSyntax, Format,
 };
@@ -28,24 +25,22 @@ use super::{
     super::*,
     eof::{
         chat_spec, chat_text, chunk, chunk_with_logprobs, collect_events, complete, dispatch,
-        logprob_carriers, named_processor, processor, scripted_stream, CharacterTokenizer,
+        logprob_carriers, processor, scripted_stream, CharacterTokenizer,
     },
 };
-use crate::{
-    config::ParserChoice,
-    routers::grpc::{
-        proto_wrapper::ProtoGenerateComplete,
-        regular::{
-            processor::ResponseProcessor,
-            symphony::{
-                assign, assign_for, telemetry,
-                template::Templates,
-                testing::{tools, Refusing},
-                Asks, Assignment, Forbids, Reading,
-            },
+use crate::routers::grpc::{
+    proto_wrapper::ProtoGenerateComplete,
+    regular::{
+        processor::ResponseProcessor,
+        stages::reading::forced_call_schema,
+        symphony::{
+            assign, assign_for, telemetry,
+            template::Templates,
+            testing::{tools, Refusing},
+            Asks, Assignment, Forbids, Reading,
         },
-        utils::ModelNames,
     },
+    utils::ModelNames,
 };
 
 /// The spec with Symphony assigned `format`, replaying `prompt`.
@@ -54,7 +49,7 @@ pub(super) fn assigned(
     format: Format,
     prompt: &str,
 ) -> ChatResponseSpec {
-    spec.symphony = Some(Assignment {
+    spec.symphony = Assignment {
         format: Arc::new(format),
         prompt: prompt.to_string(),
         forbids_calls: Forbids::Nothing,
@@ -64,8 +59,8 @@ pub(super) fn assigned(
         forced_ids: None,
         json_answer: false,
         span: Span::none(),
-        marked: Arc::default(),
-    });
+        marked: None,
+    };
     spec
 }
 
@@ -75,26 +70,18 @@ const QWEN3_OUTPUT: &str = "<think>plan</think>Hello <tool_call>\n\
 
 async fn stream_events(
     responses: Vec<proto::GenerateResponse>,
-    with_tools: bool,
     spec: ChatResponseSpec,
 ) -> (Result<(), utils::StreamFailure>, Vec<Value>) {
-    stream_events_through(
-        Arc::new(CharacterTokenizer::default()),
-        responses,
-        with_tools,
-        spec,
-    )
-    .await
+    stream_events_through(Arc::new(CharacterTokenizer::default()), responses, spec).await
 }
 
 /// [`stream_events`] decoding through `tokenizer`.
 async fn stream_events_through(
     tokenizer: Arc<dyn Tokenizer>,
     responses: Vec<proto::GenerateResponse>,
-    with_tools: bool,
     spec: ChatResponseSpec,
 ) -> (Result<(), utils::StreamFailure>, Vec<Value>) {
-    stream_events_by(processor(with_tools), tokenizer, responses, spec).await
+    stream_events_by(processor(), tokenizer, responses, spec).await
 }
 
 /// The events of `responses` streamed by `processor` under `spec`, decoding through `tokenizer`.
@@ -147,7 +134,7 @@ async fn symphony_streams_reasoning_content_and_a_tool_call_from_a_qwen3_output(
         chunk(0, &QWEN3_OUTPUT[32..]),
         complete(0, "stop"),
     ];
-    let (result, events) = stream_events(responses, true, spec).await;
+    let (result, events) = stream_events(responses, spec).await;
     assert!(result.is_ok(), "{result:?}");
 
     assert_eq!(chat_text(&events, 0, "reasoning_content"), "plan");
@@ -196,7 +183,7 @@ async fn symphony_streams_every_chunks_logprobs_once() {
         chunk_with_logprobs(0, &QWEN3_OUTPUT[25..]),
         complete(0, "stop"),
     ];
-    let (result, events) = stream_events(responses, true, spec).await;
+    let (result, events) = stream_events(responses, spec).await;
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(chat_text(&events, 0, "reasoning_content"), "plan");
     assert_eq!(
@@ -265,14 +252,12 @@ async fn a_call_the_conversation_established_is_a_call_without_a_tool_inventory(
     // the block the model writes for the retry comes back as a call, not as content.
     let request = retry_request();
     let assignment = assign(
-        ParserChoice::Symphony,
         &ModelNames::default(),
         Asks::Chat(&request),
         None,
         RETRY_PROMPT,
         &Templates::new(Arc::new(TokenizerRegistry::new())),
     )
-    .expect("no template named")
     .expect("the registry's table");
     assert_eq!(
         assignment.prompt, "]~b]ai\n",
@@ -283,7 +268,7 @@ async fn a_call_the_conversation_established_is_a_call_without_a_tool_inventory(
         spec.tools.as_deref().is_some_and(<[Tool]>::is_empty),
         "scanned for calls, with no inventory"
     );
-    spec.symphony = Some(assignment);
+    spec.symphony = assignment;
     let output = "<mm:think>The user asks for the tool again.</mm:think>\
                   <tool_call>\n<invoke name=\"list_skills\"></invoke>\n</tool_call>";
     let responses = vec![
@@ -291,7 +276,7 @@ async fn a_call_the_conversation_established_is_a_call_without_a_tool_inventory(
         chunk(0, &output[30..]),
         complete(0, "stop"),
     ];
-    let (result, events) = stream_events(responses, false, spec).await;
+    let (result, events) = stream_events(responses, spec).await;
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
         chat_text(&events, 0, "reasoning_content"),
@@ -327,7 +312,7 @@ async fn stream_events_stopping(
     let (stream, server) = scripted_stream(responses, "0").await;
     let (tx, rx) = sse_channel();
     let stop = Some(StringOrArray::String(stop.to_string()));
-    let result = processor(true)
+    let result = processor()
         .process_streaming_chunks(
             stream,
             dispatch(),
@@ -375,7 +360,7 @@ async fn a_stop_the_decoder_matches_without_a_complete_frame_still_ends_with_too
         "<|im_start|>assistant\n",
     );
     let responses = vec![chunk(0, QWEN3_OUTPUT)];
-    let (result, events) = stream_events(responses, true, spec).await;
+    let (result, events) = stream_events(responses, spec).await;
     assert!(result.is_ok(), "{result:?}");
     assert!(!tool_call_deltas(&events).is_empty(), "{events:#?}");
     assert!(events
@@ -391,7 +376,7 @@ async fn the_prompts_open_thought_is_replayed_so_the_output_starts_inside_it() {
         "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n",
     );
     let responses = vec![chunk(0, "plan</think>Hi"), complete(0, "stop")];
-    let (result, events) = stream_events(responses, false, spec).await;
+    let (result, events) = stream_events(responses, spec).await;
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(chat_text(&events, 0, "reasoning_content"), "plan");
     assert_eq!(chat_text(&events, 0, "content").trim(), "Hi");
@@ -403,19 +388,17 @@ async fn the_prompts_open_thought_is_replayed_so_the_output_starts_inside_it() {
 }
 
 #[tokio::test]
-async fn without_an_assignment_the_older_parsers_read_the_stream() {
-    let responses = || vec![chunk(0, "<think>plan</think>Hi"), complete(0, "stop")];
-    // Assigned the plain table, Symphony reads the thought as content.
-    let spec = assigned(chat_spec(false), plain(), "");
-    let (result, events) = stream_events(responses(), false, spec).await;
+async fn a_plain_stream_keeps_reasoning_markers_in_content() {
+    let mut spec = chat_spec(false);
+    spec.symphony = Assignment::plain();
+    let (result, events) = stream_events(
+        vec![chunk(0, "<think>plan</think>Hi"), complete(0, "stop")],
+        spec,
+    )
+    .await;
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(chat_text(&events, 0, "content"), "<think>plan</think>Hi");
     assert_eq!(chat_text(&events, 0, "reasoning_content"), "");
-    // With no assignment, the configured reasoning parser takes it, as before.
-    let (result, events) = stream_events(responses(), false, chat_spec(false)).await;
-    assert!(result.is_ok(), "{result:?}");
-    assert_eq!(chat_text(&events, 0, "reasoning_content"), "plan");
-    assert_eq!(chat_text(&events, 0, "content"), "Hi");
 }
 
 /// A whole `output` read by the non-streaming driver with the Qwen3 table, one logprob per
@@ -469,11 +452,7 @@ async fn fold_through(
     let mut decoder =
         StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), false);
     let spec = assigned(chat_spec(true), format, prompt);
-    let processor = ResponseProcessor::new(
-        ToolParserFactory::new(),
-        ReasoningParserFactory::new(),
-        utils::ParserResolver::disabled(),
-    );
+    let processor = ResponseProcessor::new();
     processor
         .process_single_choice(
             "test-request",
@@ -483,11 +462,6 @@ async fn fold_through(
             "Qwen/Qwen3-8B",
             &tokenizer,
             &mut decoder,
-            0,
-            false,
-            false,
-            None,
-            None,
         )
         .await
 }
@@ -559,7 +533,7 @@ async fn streamed_cut_call_keeps_its_bytes(
     output: &str,
     arguments: &str,
 ) -> String {
-    let (result, events) = stream_events(responses, true, spec).await;
+    let (result, events) = stream_events(responses, spec).await;
     assert!(result.is_ok(), "{output:?}: {result:?}");
     let calls = tool_call_deltas(&events);
     assert_eq!(
@@ -662,7 +636,7 @@ async fn a_streamed_json_call_starts_at_its_name_before_its_arguments_come() {
         )
     };
     let mut forbidden = marked();
-    forbidden.symphony.as_mut().expect("assigned").forbids_calls = Forbids::Every;
+    forbidden.symphony.forbids_calls = Forbids::Every;
     let mut one_call = marked();
     one_call.first_tool_call_only = true;
     let lookup = vec![("lookup".to_string(), String::new())];
@@ -734,7 +708,7 @@ async fn a_streamed_json_call_starts_at_its_name_before_its_arguments_come() {
     ] {
         let mut frames: Vec<_> = output.chars().map(|ch| chunk(0, &ch.to_string())).collect();
         frames.push(complete(0, finish));
-        let (result, events) = stream_events(frames, true, spec).await;
+        let (result, events) = stream_events(frames, spec).await;
         assert!(result.is_ok(), "{output}: {result:?}");
         let said = format!(
             "{output} ended by {finish}: calls {:?}, content {:?}, finish {:?}",
@@ -804,6 +778,13 @@ async fn a_one_call_message_stream_keeps_the_bytes_of_a_call_cut_behind_its_name
         let (result, events) = message_events(responses, spec, None).await;
         assert!(result.is_ok(), "{output}: {result:?}");
         assert_eq!(message_blocks(&events), blocks, "{output}: {events:?}");
+        // The engine cut the answer short of the request's budget: the stop reason says so, with
+        // a whole call ahead of the cut one as without.
+        assert_eq!(
+            message_stop_reason(&events),
+            "model_context_window_exceeded",
+            "{output}: {events:?}"
+        );
     }
 }
 
@@ -935,13 +916,11 @@ pub(super) fn assigned_message(
         first_tool_call_only: false,
         thinking_requested: thinking,
         thinking_text_returned: true,
-        reasoning_in_prefill: false,
-        tool_choice: None,
+
         has_tools: true,
-        history_tool_calls_count: 0,
         chat_tools: tools().into(),
         stop_sequences: None,
-        symphony: Some(Assignment {
+        symphony: Assignment {
             format: Arc::new(format),
             prompt: prompt.to_string(),
             forbids_calls: Forbids::Nothing,
@@ -951,9 +930,8 @@ pub(super) fn assigned_message(
             forced_ids: None,
             json_answer: false,
             span: Span::none(),
-            marked: Arc::default(),
-        }),
-        parser_names: None,
+            marked: None,
+        },
     }
 }
 
@@ -981,7 +959,7 @@ async fn message_events_through(
     let (stream, server) = scripted_stream(responses, "0").await;
     let (tx, rx) = sse_channel();
     let stop = stop.map(|stop| StringOrArray::String(stop.to_string()));
-    let result = processor(true)
+    let result = processor()
         .process_messages_streaming_chunks(
             stream,
             dispatch(),
@@ -1256,7 +1234,7 @@ async fn a_conversation_that_ends_with_a_system_turn_keeps_the_thought_out_of_th
         chunk(0, call),
         complete(0, "stop"),
     ];
-    let (result, events) = stream_events(responses, true, spec).await;
+    let (result, events) = stream_events(responses, spec).await;
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
         chat_text(&events, 0, "reasoning_content"),
@@ -1285,19 +1263,13 @@ async fn a_message_whose_tool_use_input_cannot_carry_the_arguments_is_refused() 
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, true);
     let (result, scrape) = scraped(
-        ResponseProcessor::new(
-            ToolParserFactory::new(),
-            ReasoningParserFactory::new(),
-            utils::ParserResolver::disabled(),
-        )
-        .process_non_streaming_messages_response(
+        ResponseProcessor::new().process_non_streaming_messages_response(
             context::ExecutionResult::Single {
                 stream,
                 dispatch_start: Instant::now(),
             },
             spec(),
             dispatch(),
-            tokenizer,
             &mut decoder,
         ),
     )
@@ -1379,19 +1351,13 @@ async fn a_message_whose_tool_use_input_is_a_string_carries_an_empty_object() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, true);
     let (result, scrape) = scraped(
-        ResponseProcessor::new(
-            ToolParserFactory::new(),
-            ReasoningParserFactory::new(),
-            utils::ParserResolver::disabled(),
-        )
-        .process_non_streaming_messages_response(
+        ResponseProcessor::new().process_non_streaming_messages_response(
             context::ExecutionResult::Single {
                 stream,
                 dispatch_start: Instant::now(),
             },
             spec(),
             dispatch(),
-            tokenizer,
             &mut decoder,
         ),
     )
@@ -1545,7 +1511,6 @@ async fn arguments_that_are_not_json_reach_the_client_whole_and_are_counted() {
             chunk(0, "th.PI}}\n</tool_call>"),
             complete(0, "stop"),
         ],
-        true,
         spec,
     ))
     .await;
@@ -1591,19 +1556,13 @@ async fn a_messages_call_whose_arguments_are_not_json_carries_the_prefixes_value
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, true);
     let (result, scrape) = scraped(
-        ResponseProcessor::new(
-            ToolParserFactory::new(),
-            ReasoningParserFactory::new(),
-            utils::ParserResolver::disabled(),
-        )
-        .process_non_streaming_messages_response(
+        ResponseProcessor::new().process_non_streaming_messages_response(
             context::ExecutionResult::Single {
                 stream,
                 dispatch_start: Instant::now(),
             },
             spec(),
             dispatch(),
-            tokenizer,
             &mut decoder,
         ),
     )
@@ -1784,7 +1743,6 @@ async fn a_malformed_region_in_a_stream_is_counted_and_written_once() {
             chunk(0, "</tool_call>"),
             complete(0, "stop"),
         ],
-        true,
         spec,
     ))
     .await;
@@ -1817,14 +1775,13 @@ async fn a_marker_in_a_stream_run_past_the_models_end_is_content_and_counts_as_n
         qwen3(CallSyntax::Json),
         "<|im_start|>assistant\n",
     );
-    spec.symphony.as_mut().expect("assigned").past_the_end = true;
+    spec.symphony.past_the_end = true;
     let ((result, events), scrape) = scraped(stream_events(
         vec![
             chunk(0, "OK"),
             chunk(0, "OK</think> OK"),
             complete(0, "length"),
         ],
-        true,
         spec,
     ))
     .await;
@@ -1875,7 +1832,7 @@ async fn a_streamed_call_to_an_undeclared_function_goes_out_as_written_and_is_co
         chunk(0, &output[32..]),
         complete(0, "stop"),
     ];
-    let ((result, events), scrape) = scraped(stream_events(responses, true, spec)).await;
+    let ((result, events), scrape) = scraped(stream_events(responses, spec)).await;
     assert!(result.is_ok(), "{result:?}");
     let calls = tool_call_deltas(&events);
     assert_eq!(calls[0]["function"]["name"], "lookup_v2", "{calls:#?}");
@@ -1969,7 +1926,7 @@ async fn a_stream_of_whitespace_alone_carries_it_as_one_delta_and_is_recorded_em
         .map(|piece| chunk(0, piece))
         .collect();
     responses.push(complete(0, "length"));
-    let ((result, events), scrape) = scraped(stream_events(responses, false, spec)).await;
+    let ((result, events), scrape) = scraped(stream_events(responses, spec)).await;
     result.expect("the stream ends well");
     // The opening chunk, one content delta of the whole answer, the finish chunk: the opening
     // chunk's empty content is the public API's shape, not a delta.
@@ -2013,8 +1970,7 @@ async fn a_stream_of_no_tokens_is_recorded_empty_too() {
         qwen3(CallSyntax::Json),
         "<|im_start|>assistant\n",
     );
-    let ((result, events), scrape) =
-        scraped(stream_events(vec![complete(0, "stop")], false, spec)).await;
+    let ((result, events), scrape) = scraped(stream_events(vec![complete(0, "stop")], spec)).await;
     result.expect("the stream ends well");
     let chunks: Vec<&Value> = events
         .iter()
@@ -2055,7 +2011,6 @@ async fn a_stream_whose_only_answer_is_a_python_call_in_the_tag_carries_it_as_co
             chunk(0, &output[40..]),
             complete(0, "stop"),
         ],
-        true,
         spec,
     ))
     .await;
@@ -2118,7 +2073,6 @@ async fn a_stream_of_two_refused_blocks_carries_the_bytes_between_them_before_th
             chunk(0, &output[47..]),
             complete(0, "stop"),
         ],
-        true,
         spec,
     ))
     .await;
@@ -2179,7 +2133,6 @@ async fn a_stream_whose_text_ends_in_a_python_call_in_the_tag_carries_the_block_
             chunk(0, "\"downtown\")</tool_call>"),
             complete(0, "stop"),
         ],
-        true,
         spec,
     ))
     .await;
@@ -2286,7 +2239,6 @@ async fn a_decoders_end_that_fails_counts_the_output_as_failed_on_the_chat_paths
         let ((result, _), scrape) = scraped(stream_events_through(
             Arc::new(Refusing::the_end()),
             frames,
-            true,
             assigned(chat_spec(true), format(), prompt),
         ))
         .await;
@@ -2309,19 +2261,13 @@ async fn a_decoders_end_that_fails_counts_the_output_as_failed_on_the_messages_p
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::the_end());
     let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, true);
     let (result, scrape) = scraped(
-        ResponseProcessor::new(
-            ToolParserFactory::new(),
-            ReasoningParserFactory::new(),
-            utils::ParserResolver::disabled(),
-        )
-        .process_non_streaming_messages_response(
+        ResponseProcessor::new().process_non_streaming_messages_response(
             context::ExecutionResult::Single {
                 stream,
                 dispatch_start: Instant::now(),
             },
             spec(),
             dispatch(),
-            tokenizer,
             &mut decoder,
         ),
     )
@@ -2542,7 +2488,7 @@ async fn a_kimi_k3_thought_closed_by_the_answers_closer_reaches_the_client_once_
     // The chat stream: the reply once, as the thought it was streamed as; no content, and the
     // closer never in the text.
     let spec = assigned(chat_spec(false), kimi_k3(), KIMI_K3_THINKING_PROMPT);
-    let (result, events) = stream_events(frames(), false, spec).await;
+    let (result, events) = stream_events(frames(), spec).await;
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
         chat_text(&events, 0, "reasoning_content"),
@@ -2588,22 +2534,17 @@ async fn a_kimi_k3_thought_closed_by_the_answers_closer_reaches_the_client_once_
     let (stream, server) = scripted_stream(vec![frame], "0").await;
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, true);
-    let result = ResponseProcessor::new(
-        ToolParserFactory::new(),
-        ReasoningParserFactory::new(),
-        utils::ParserResolver::disabled(),
-    )
-    .process_non_streaming_messages_response(
-        context::ExecutionResult::Single {
-            stream,
-            dispatch_start: Instant::now(),
-        },
-        spec(),
-        dispatch(),
-        tokenizer,
-        &mut decoder,
-    )
-    .await;
+    let result = ResponseProcessor::new()
+        .process_non_streaming_messages_response(
+            context::ExecutionResult::Single {
+                stream,
+                dispatch_start: Instant::now(),
+            },
+            spec(),
+            dispatch(),
+            &mut decoder,
+        )
+        .await;
     server.abort();
     let (message, _) = match result {
         Ok(message) => message,
@@ -2647,9 +2588,7 @@ fn forced_spec(table: Table, tool_choice: &Value, prompt: &str) -> ChatResponseS
     )
 }
 
-/// The spec of `request` as the gateway's JSON schema makes `table` read the response after
-/// `prompt`, for a model whose workers start a grammar at `start` together. The schema is the
-/// older registry's over the tools the request's choice calls, as request building passes it.
+/// Assign the table to a forced call under its concrete JSON schema and grammar start.
 fn spec_under_the_schema(
     table: Table,
     request: &ChatCompletionRequest,
@@ -2661,39 +2600,30 @@ fn spec_under_the_schema(
     let callable = choice
         .narrow_tools(declared)
         .unwrap_or_else(|| declared.to_vec());
-    let schema = ToolParserFactory::new()
-        .registry()
-        .generate_tool_constraint(None, &callable, choice, false)
+    let schema = forced_call_schema(&callable, choice)
         .expect("a constraint")
-        .expect("the older registry's schema")
+        .expect("a forced call has a schema")
         .to_tuple();
     assert_eq!(schema.0, "json_schema", "{} reads", table.name());
     let mut spec = ChatResponseSpec::from(request);
     spec.symphony = assign_for(
-        Reading::Table(table.shared(), false),
+        Reading(table.shared(), false),
         Asks::Chat(request),
         Some(&schema),
         prompt,
         ProviderProfile::for_model(&request.model),
         || start,
     );
-    assert!(spec.symphony.is_some(), "{} reads", table.name());
     spec
 }
 
 /// `output` read whole under `spec` and ended with the engine's `finish_reason`: the choice.
 async fn forced_whole(spec: &ChatResponseSpec, output: &str, finish_reason: &str) -> ChatChoice {
-    whole_choice(spec, output, finish_reason, None).await
+    whole_choice(spec, output, finish_reason).await
 }
 
-/// [`forced_whole`]; with `reasoning`, a spec without a table is read as the older arm reads it
-/// behind the reasoning parser of that name, the `json` parser named for the calls.
-async fn whole_choice(
-    spec: &ChatResponseSpec,
-    output: &str,
-    finish_reason: &str,
-    reasoning: Option<&str>,
-) -> ChatChoice {
+/// Read the tokenized output as one collected choice.
+async fn whole_choice(spec: &ChatResponseSpec, output: &str, finish_reason: &str) -> ChatChoice {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
     let whole = ProtoGenerateComplete::TokenSpeed(GenerateComplete {
         output_ids: output.chars().map(u32::from).collect(),
@@ -2702,48 +2632,34 @@ async fn whole_choice(
     });
     let mut decoder =
         StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), false);
-    let (choice, _) = ResponseProcessor::new(
-        ToolParserFactory::new(),
-        ReasoningParserFactory::new(),
-        utils::ParserResolver::disabled(),
-    )
-    .process_single_choice(
-        "test-request",
-        &whole,
-        0,
-        spec,
-        "Qwen/Qwen3-8B",
-        &tokenizer,
-        &mut decoder,
-        0,
-        reasoning.is_some(),
-        reasoning.is_some(),
-        reasoning,
-        reasoning.map(|_| "json"),
-    )
-    .await
-    .expect("a choice");
+    let (choice, _) = ResponseProcessor::new()
+        .process_single_choice(
+            "test-request",
+            &whole,
+            0,
+            spec,
+            "Qwen/Qwen3-8B",
+            &tokenizer,
+            &mut decoder,
+        )
+        .await
+        .expect("a choice");
     choice
 }
 
-/// What `output` says under `spec`, streamed one character at a time and collected. A spec with
-/// no table is read by the older arm, behind the reasoning parser `older` names.
-async fn said_both_ways(
-    spec: &ChatResponseSpec,
-    output: &str,
-    older: Option<&str>,
-) -> (Said, Said) {
+/// Compare the streamed deltas and collected response to the same output.
+async fn said_both_ways(spec: &ChatResponseSpec, output: &str) -> (Said, Said) {
     let mut frames: Vec<_> = output.chars().map(|ch| chunk(0, &ch.to_string())).collect();
     frames.push(complete(0, "stop"));
     let (result, events) = stream_events_by(
-        named_processor("json", older.unwrap_or("qwen3")),
+        processor(),
         Arc::new(CharacterTokenizer::default()),
         frames,
         spec.clone(),
     )
     .await;
     assert!(result.is_ok(), "{output}: {result:?}");
-    let whole = whole_choice(spec, output, "stop", older).await;
+    let whole = whole_choice(spec, output, "stop").await;
     (stream_said(&events), whole_said(&whole))
 }
 
@@ -2838,7 +2754,6 @@ async fn symphony_reads_the_thought_and_then_the_call_a_json_schema_forces() {
         let spec = || {
             let mut spec = ChatResponseSpec::from(&request);
             spec.symphony = assign(
-                ParserChoice::Symphony,
                 &ModelNames::default(),
                 Asks::Chat(&request),
                 Some(&schema),
@@ -2847,15 +2762,15 @@ async fn symphony_reads_the_thought_and_then_the_call_a_json_schema_forces() {
             )
             .expect("no template named");
             assert_eq!(
-                spec.symphony.as_ref().map(Assignment::table),
-                Some("qwen3"),
+                spec.symphony.table(),
+                "qwen3",
                 "the model's table reads the forced call"
             );
             spec
         };
         let mut frames: Vec<_> = output.chars().map(|ch| chunk(0, &ch.to_string())).collect();
         frames.push(complete(0, "stop"));
-        let (result, events) = stream_events(frames, true, spec()).await;
+        let (result, events) = stream_events(frames, spec()).await;
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(chat_text(&events, 0, "reasoning_content"), "plan");
         assert_eq!(chat_text(&events, 0, "content"), "");
@@ -2900,7 +2815,8 @@ async fn symphony_reads_the_thought_and_then_the_call_a_json_schema_forces() {
 }
 
 /// A forced call the token limit cut keeps the bytes that arrived, and its stream ends with the
-/// engine's `length`, never `tool_calls`. What a required call's list still held at the cut is
+/// engine's `length`, never `tool_calls`. A cut inside the thought made no call and leaves no
+/// content: the thought is the whole answer. What a required call's list still held at the cut is
 /// no content: behind a whole call the comma after an item and the next item cut before its
 /// arguments began, behind an item's whole arguments the rest of its object (the whitespace an
 /// indented list writes before the closing brace, a name written after the parameters). A list
@@ -2913,6 +2829,10 @@ async fn a_forced_call_cut_short_or_without_parameters_reads_the_same_streamed_a
     let named = json!({"type": "function", "function": {"name": "lookup"}});
     let required = json!("required");
     for (tool_choice, output, engine_finish, arguments, content, finish) in [
+        // The limit cut the thought, before the close, for the function the request names and
+        // for a required call's list.
+        (&named, "plan", "length", vec![], "", "length"),
+        (&required, "plan", "length", vec![], "", "length"),
         // The limit cut the arguments of the function the request names.
         (
             &named,
@@ -2999,7 +2919,7 @@ async fn a_forced_call_cut_short_or_without_parameters_reads_the_same_streamed_a
             .collect();
         let mut frames: Vec<_> = output.chars().map(|ch| chunk(0, &ch.to_string())).collect();
         frames.push(complete(0, engine_finish));
-        let (result, events) = stream_events(frames, true, spec.clone()).await;
+        let (result, events) = stream_events(frames, spec.clone()).await;
         assert!(result.is_ok(), "{output}: {result:?}");
         assert_eq!(streamed_calls(&events), expected, "{output}: {events:#?}");
         assert_eq!(
@@ -3038,18 +2958,9 @@ async fn a_forced_call_cut_short_or_without_parameters_reads_the_same_streamed_a
     }
 }
 
-/// The stream of a call the JSON schema forces reads through a table as through the older arm:
-/// the same calls by name and by JSON value, no content and the same finish reason, at every
-/// split of the output into two frames, for the function the request names and for a required
-/// call's list. A list of two calls arrives whole through a table however the frames fall. The
-/// older arm reads the end of one call per frame, so it stands as the reference only where the
-/// first frame holds the whole first call; elsewhere it loses the second call, which the table
-/// keeps. Five tables stand for the registry here: `plain`, which reads no thought, and four
-/// that read one (`qwen3`, `inkling`, `kimi_k3`, `deepseek_v4`). The reader's own tests read
-/// every table at every cut against the older arm's whole answer
-/// (`every_table_reads_the_json_a_schema_forces_as_the_older_arm_does`).
+/// A forced call yields the same arguments and finish reason at every chunk boundary.
 #[tokio::test]
-async fn a_forced_calls_stream_reads_through_a_table_as_through_the_older_arm_at_every_split() {
+async fn a_forced_call_is_read_at_every_chunk_split() {
     /// A stream's calls by name and JSON value, its content and its finish reason.
     fn said(events: &[Value]) -> (Vec<(String, Value)>, String, String) {
         let calls = streamed_calls(events)
@@ -3069,25 +2980,20 @@ async fn a_forced_calls_stream_reads_through_a_table_as_through_the_older_arm_at
     let required = json!("required");
     let two_calls =
         r#"[{"name":"lookup","parameters":{"q":1}},{"name":"lookup","parameters":{"q":"b"}}]"#;
-    // Where the list's first call ends: the older arm reads both calls from this split on.
-    let first_call = two_calls.find("},{").expect("two calls") + 1;
-    for (tool_choice, output, older_from, calls) in [
+    for (tool_choice, output, calls) in [
         (
             &required,
             r#"[{"name":"lookup","parameters":{"q":1}}]"#,
-            1,
             vec![json!({"q": 1})],
         ),
         (
             &required,
             two_calls,
-            first_call,
             vec![json!({"q": 1}), json!({"q": "b"})],
         ),
         (
             &named,
             r#"{"q":"P","n":[1,{"d":null}]}"#,
-            1,
             vec![json!({"q": "P", "n": [1, {"d": null}]})],
         ),
     ] {
@@ -3107,17 +3013,6 @@ async fn a_forced_calls_stream_reads_through_a_table_as_through_the_older_arm_at
                     complete(0, "stop"),
                 ]
             };
-            if split >= older_from {
-                // The older arm: the same request with no table assigned.
-                let older = ChatResponseSpec::from(&forced_request(tool_choice));
-                let (result, events) = stream_events(frames(), true, older).await;
-                assert!(result.is_ok(), "split {split}: {result:?}");
-                assert_eq!(
-                    said(&events),
-                    expected,
-                    "the older arm, split {split}: {events:#?}"
-                );
-            }
             for table in [
                 Table::Plain,
                 Table::Qwen3,
@@ -3126,7 +3021,7 @@ async fn a_forced_calls_stream_reads_through_a_table_as_through_the_older_arm_at
                 Table::DeepSeekV4,
             ] {
                 let spec = forced_spec(table, tool_choice, "");
-                let (result, events) = stream_events(frames(), true, spec).await;
+                let (result, events) = stream_events(frames(), spec).await;
                 let case = format!("{} split {split}", table.name());
                 assert!(result.is_ok(), "{case}: {result:?}");
                 assert_eq!(said(&events), expected, "{case}: {events:#?}");
@@ -3151,7 +3046,7 @@ async fn a_message_reads_the_thought_and_then_the_tool_a_json_schema_forces() {
     let schema = ("json_schema".to_string(), "{}".to_string());
     let mut spec = MessagesResponseSpec::from(&request);
     spec.symphony = assign_for(
-        Reading::Table(Table::Qwen3.shared(), false),
+        Reading(Table::Qwen3.shared(), false),
         Asks::for_messages(&request, false),
         Some(&schema),
         "<|im_start|>assistant\n<think>\n",
@@ -3159,9 +3054,7 @@ async fn a_message_reads_the_thought_and_then_the_tool_a_json_schema_forces() {
         || GrammarStart::Unknown,
     );
     assert_eq!(
-        spec.symphony
-            .as_ref()
-            .and_then(|assignment| assignment.forcing.as_deref()),
+        spec.symphony.forcing.as_deref(),
         Some("lookup"),
         "the table reads the forced tool"
     );
@@ -3206,7 +3099,7 @@ async fn a_message_whose_required_tools_the_token_limit_cut_has_no_text_block() 
     ] {
         let mut spec = MessagesResponseSpec::from(&request);
         spec.symphony = assign_for(
-            Reading::Table(Table::Qwen3.shared(), false),
+            Reading(Table::Qwen3.shared(), false),
             Asks::for_messages(&request, false),
             Some(&schema),
             "<|im_start|>assistant\n<think>\n",
@@ -3214,8 +3107,8 @@ async fn a_message_whose_required_tools_the_token_limit_cut_has_no_text_block() 
             || GrammarStart::Unknown,
         );
         assert_eq!(
-            spec.symphony.as_ref().map(Assignment::table),
-            Some("qwen3"),
+            spec.symphony.table(),
+            "qwen3",
             "the model's table reads the required tools"
         );
         let mut frames: Vec<_> = output.chars().map(|ch| chunk(0, &ch.to_string())).collect();
@@ -3244,17 +3137,14 @@ async fn a_message_whose_required_tools_the_token_limit_cut_has_no_text_block() 
     }
 }
 
-/// Two calls a required choice forces arrive when one frame ends the first call and holds the
-/// second: the frame shape at which the older arm's stream delivered the first call alone. The
-/// reader is the one the gateway's own assignment gives the request, so the case is red where
-/// the assignment leaves the response to the older arm.
+/// A frame ending one forced call and starting another delivers both calls.
 #[tokio::test]
 async fn a_frame_that_ends_one_forced_call_and_holds_the_next_delivers_both() {
     let request = forced_request(&json!("required"));
     let schema = ("json_schema".to_string(), "{}".to_string());
     let mut spec = ChatResponseSpec::from(&request);
     spec.symphony = assign_for(
-        Reading::Table(Table::Qwen3.shared(), false),
+        Reading(Table::Qwen3.shared(), false),
         Asks::Chat(&request),
         Some(&schema),
         "",
@@ -3266,7 +3156,7 @@ async fn a_frame_that_ends_one_forced_call_and_holds_the_next_delivers_both() {
         chunk(0, r#""}},{"name":"lookup","parameters":{"q":"b"}}]"#),
         complete(0, "stop"),
     ];
-    let (result, events) = stream_events(frames, true, spec).await;
+    let (result, events) = stream_events(frames, spec).await;
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
         streamed_calls(&events),
@@ -3294,29 +3184,7 @@ fn said(calls: &[&str], reasoning: &str, content: &str, finish: &str) -> Said {
     )
 }
 
-/// A forced call under the gateway's JSON schema after a prompt that opened the thought, cell by
-/// cell: where the model's workers start a grammar (at the first token, once the thought is
-/// over, without saying, at both places), the reasoning separated or kept in the content, the
-/// JSON alone or after the thought and its close, the function named or a call required, each
-/// streamed one character at a time and collected. The reader starts where the grammar starts:
-///
-/// - at the first token the schema holds the output before the model writes anything, so the
-///   reader starts in the call and the JSON alone is the call;
-/// - once the thought is over the thought comes first, so the prompt's replay stands: the
-///   thought is reasoning, or content where the request keeps it there, and the JSON after its
-///   close is the call;
-/// - workers that do not say, or that start at both places, leave the shape to the output, and
-///   its first bytes say which: the JSON's opener and then a byte the JSON writes after it make
-///   the output the call from the opener, and any other output is read where the prompt's
-///   replay leaves the reader.
-///
-/// An output the workers' start cannot produce reads as that start reads it: the thought first
-/// where the reader starts in the call is the call's bytes or, for a list, content, and the JSON
-/// alone where the replay stands is the thought's text. Workers that do not say produce either
-/// shape, and both read as the call with the thought where the request asks for it. The older
-/// arm reads the same whatever the workers say, here behind the `qwen3` reasoning parser; its
-/// stream and its collected answer disagree where the thought is kept in the content and
-/// written first.
+/// A forced call begins at the grammar start configured on the worker.
 #[tokio::test]
 async fn a_forced_calls_reader_starts_where_the_workers_start_a_grammar() {
     const OPENED: &str = "<|im_start|>assistant\n<think>\n";
@@ -3334,35 +3202,6 @@ async fn a_forced_calls_reader_starts_where_the_workers_start_a_grammar() {
             for output in [json_alone, thought_first] {
                 let alone = output == json_alone;
                 let case = format!("separated {separated}, {output}");
-                // The older arm: no table assigned, the open thought recorded on the spec.
-                let mut older = ChatResponseSpec::from(&request);
-                older.reasoning_in_prefill = true;
-                let expected = match (separated, alone) {
-                    (true, true) => {
-                        let thought = said(&[], json_alone, "", "stop");
-                        (thought.clone(), thought)
-                    }
-                    (true, false) => {
-                        let read = said(&[arguments], "plan", "", "tool_calls");
-                        (read.clone(), read)
-                    }
-                    (false, true) => (call.clone(), call.clone()),
-                    // Its stream reads the thought into a named call's arguments and as content
-                    // ahead of a required call; its collected answer is content and no call.
-                    (false, false) => (
-                        if by_name {
-                            said(&[thought_first], "", "", "tool_calls")
-                        } else {
-                            said(&[arguments], "", "plan</think>", "tool_calls")
-                        },
-                        said(&[], "", thought_first, "stop"),
-                    ),
-                };
-                assert_eq!(
-                    said_both_ways(&older, output, Some("qwen3")).await,
-                    expected,
-                    "the older arm, {case}"
-                );
                 for start in [
                     GrammarStart::FirstToken,
                     GrammarStart::AfterReasoning,
@@ -3387,7 +3226,7 @@ async fn a_forced_calls_reader_starts_where_the_workers_start_a_grammar() {
                     };
                     let table = spec_under_the_schema(Table::Qwen3, &request, OPENED, start);
                     assert_eq!(
-                        said_both_ways(&table, output, None).await,
+                        said_both_ways(&table, output).await,
                         (expected.clone(), expected),
                         "{start:?}, {case}"
                     );
@@ -3397,12 +3236,7 @@ async fn a_forced_calls_reader_starts_where_the_workers_start_a_grammar() {
     }
 }
 
-/// The one place a thinking table of the registry has no tag for a forced call: the prompt's
-/// thought open, on workers that start a grammar at the first token. Where no tool-call parser
-/// is named the call takes the JSON schema there and the output is the JSON alone: the table
-/// reads the call, streamed and collected, the reasoning separated or kept in the content. The
-/// older arm, behind the reasoning parser that answers to the table's name, reads a separated
-/// request's stream as the thought and no call, and its collected answer as the call.
+/// With a first-token schema the JSON is the forced call even on a thinking table.
 #[tokio::test]
 async fn a_forced_call_the_schema_holds_from_the_first_token_is_the_call_on_a_thinking_table() {
     const THINKING: &str = "<|message_model|><|content_thinking|>";
@@ -3414,21 +3248,9 @@ async fn a_forced_call_the_schema_holds_from_the_first_token_is_the_call_on_a_th
         let table =
             spec_under_the_schema(Table::Inkling, &request, THINKING, GrammarStart::FirstToken);
         assert_eq!(
-            said_both_ways(&table, output, None).await,
+            said_both_ways(&table, output).await,
             (call.clone(), call.clone()),
             "separated {separated}"
-        );
-        let mut older = ChatResponseSpec::from(&request);
-        older.reasoning_in_prefill = true;
-        let streamed = if separated {
-            said(&[], output, "", "stop")
-        } else {
-            call.clone()
-        };
-        assert_eq!(
-            said_both_ways(&older, output, Some("inkling")).await,
-            (streamed, call.clone()),
-            "the older arm, separated {separated}"
         );
     }
 }
@@ -3450,12 +3272,12 @@ async fn a_forced_calls_first_bytes_decide_on_a_table_with_an_unopened_turn() {
         let spec =
             spec_under_the_schema(Table::DeepSeekV4, &request, prompt, GrammarStart::Unknown);
         assert_eq!(
-            said_both_ways(&spec, output, None).await,
+            said_both_ways(&spec, output).await,
             (call.clone(), call.clone()),
             "{prompt}"
         );
         assert_eq!(
-            said_both_ways(&spec, &thought_first, None).await,
+            said_both_ways(&spec, &thought_first).await,
             (thought_then_call.clone(), thought_then_call.clone()),
             "{prompt}, the thought first"
         );
@@ -3492,7 +3314,7 @@ async fn a_thought_that_begins_with_the_forced_jsons_opener_is_the_thought_and_t
             for start in [GrammarStart::Unknown, GrammarStart::Either] {
                 let table = spec_under_the_schema(Table::Qwen3, &request, OPENED, start);
                 assert_eq!(
-                    said_both_ways(&table, &output, None).await,
+                    said_both_ways(&table, &output).await,
                     (expected.clone(), expected.clone()),
                     "{start:?}, separated {separated}, {output}"
                 );
@@ -3507,7 +3329,7 @@ async fn a_thought_that_begins_with_the_forced_jsons_opener_is_the_thought_and_t
         for start in [GrammarStart::Unknown, GrammarStart::Either] {
             let table = spec_under_the_schema(Table::MistralV13, &request, "[/INST][THINK]", start);
             assert_eq!(
-                said_both_ways(&table, &closed_at_once, None).await,
+                said_both_ways(&table, &closed_at_once).await,
                 (call.clone(), call.clone()),
                 "{start:?}, separated {separated}, {closed_at_once}"
             );
@@ -3562,7 +3384,7 @@ async fn whitespace_that_fills_a_forced_calls_deciding_bytes_is_the_calls() {
                     false,
                 ),
             ] {
-                let expected = said_both_ways(reads_as, &output, None).await;
+                let expected = said_both_ways(reads_as, &output).await;
                 let whole_call = |said: &Said| {
                     matches!(said.0.as_slice(), [(name, written)] if name == "lookup"
                         && serde_json::from_str::<Value>(written).ok()
@@ -3576,7 +3398,7 @@ async fn whitespace_that_fills_a_forced_calls_deciding_bytes_is_the_calls() {
                 for start in [GrammarStart::Unknown, GrammarStart::Either] {
                     let table = spec_under_the_schema(Table::Qwen3, &request, OPENED, start);
                     assert_eq!(
-                        said_both_ways(&table, &output, None).await,
+                        said_both_ways(&table, &output).await,
                         expected,
                         "{start:?}, separated {separated}, {output:?}"
                     );
@@ -3587,19 +3409,15 @@ async fn whitespace_that_fills_a_forced_calls_deciding_bytes_is_the_calls() {
             let table =
                 spec_under_the_schema(Table::Qwen3, &request, OPENED, GrammarStart::Unknown);
             assert_eq!(
-                said_both_ways(&table, &run, None).await,
-                said_both_ways(&in_the_call, &run, None).await,
+                said_both_ways(&table, &run).await,
+                said_both_ways(&in_the_call, &run).await,
                 "separated {separated}, the run alone"
             );
         }
     }
 }
 
-/// A named function whose arguments the schema does not hold to an object, on workers that do
-/// not say or that start at both places, with the reasoning kept in the content and the prompt's
-/// thought open: the JSON alone is the call whatever byte it opens with, as the older arm reads
-/// it, streamed one character at a time and collected. No opener is named for it: read after
-/// the prompt's replay, a string, a number or a list alone would be content and no call.
+/// A named call can carry JSON values other than an object when the tool permits them.
 #[tokio::test]
 async fn a_named_call_not_held_to_an_object_is_the_call_where_the_thought_is_kept() {
     const OPENED: &str = "<|im_assistant|>assistant<|im_middle|><think>";
@@ -3628,17 +3446,10 @@ async fn a_named_call_not_held_to_an_object_is_the_call_where_the_thought_is_kep
             String::new(),
             "tool_calls".to_string(),
         );
-        let mut older = ChatResponseSpec::from(&request);
-        older.reasoning_in_prefill = true;
-        assert_eq!(
-            said_both_ways(&older, &written, Some("kimi_k25")).await,
-            (call.clone(), call.clone()),
-            "the older arm, {written}"
-        );
         for start in [GrammarStart::Unknown, GrammarStart::Either] {
             let spec = spec_under_the_schema(Table::KimiK2, &request, OPENED, start);
             assert_eq!(
-                said_both_ways(&spec, &written, None).await,
+                said_both_ways(&spec, &written).await,
                 (call.clone(), call.clone()),
                 "{start:?}, {written}"
             );
@@ -3736,12 +3547,12 @@ async fn a_forced_call_on_workers_that_do_not_say_reads_the_call_for_every_tool_
                     );
                     let spec = spec_under_the_schema(table, &request, prompt, start);
                     assert_eq!(
-                        said_both_ways(&spec, &json_alone, None).await,
+                        said_both_ways(&spec, &json_alone).await,
                         (call("", ""), call("", "")),
                         "{case}: the JSON alone"
                     );
                     assert_eq!(
-                        said_both_ways(&spec, &thought_first, None).await,
+                        said_both_ways(&spec, &thought_first).await,
                         (after_the_thought.clone(), after_the_thought.clone()),
                         "{case}: the thought first"
                     );

@@ -48,6 +48,7 @@
 use std::{
     cell::Cell,
     collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
+    hash::Hash,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -117,6 +118,12 @@ pub struct Answer {
     /// request asks for logprobs too, as the engine computes the row only
     /// then; one that does not is refused.
     pub token_id_logprobs: Option<Vec<f32>>,
+    /// How long the call is held before it is answered (`stall_ms`): its
+    /// first frame comes behind the hold, with the head of the response on
+    /// the gRPC and HTTP wires, and so does the status of an answer that
+    /// states one. A call of several choices is held for the longest of
+    /// its answers.
+    pub stall: Duration,
     /// The pause before every frame but the first.
     pub delay: Duration,
     /// Tokens per frame.
@@ -131,11 +138,17 @@ pub struct Answer {
     /// wire ends the call with it, behind the frames the call's answers
     /// hold. Beside the finish reason `error` (what a line with a status
     /// reads when it states none) the engine left the choice open: its
-    /// frames are sent and no completion.
+    /// frames are sent and no completion, unless the line counts the ids of
+    /// a completion that came (`recorded.complete_ids`).
     pub status: Option<Refusal>,
     /// The gRPC wire a recorded line was read off (`recorded.wire`): the
     /// count the line states is that wire's ([`Answer::counted_on`]).
     pub(crate) recorded_wire: Option<SchedulerWire>,
+    /// Whether a recorded line counts the ids of the choice's completion
+    /// (`recorded.complete_ids`; the recorder writes null where none came):
+    /// that completion came, whatever reason it stated, so the engine did
+    /// not leave the choice open.
+    pub(crate) recorded_complete: bool,
 }
 
 /// The status an engine refused a request with, as a recorded line keeps it.
@@ -194,35 +207,90 @@ pub struct TopAlternatives {
     pub values: Vec<f32>,
 }
 
-/// Up to `k` alternatives for `sampled`: itself first at `logprob`, then the
-/// pool's other distinct entries in order from its first occurrence on
-/// (wrapping), each half a nat less likely than the one before. Keyed by
-/// value, not by position: a repeated entry reads the same alternatives
-/// wherever it stands, which keeps a streamed chunk's reading the whole
-/// answer's.
-fn top_k<T: Clone + PartialEq>(
-    pool: &[T],
-    sampled: &T,
-    logprob: f32,
+/// The top alternatives of the entries of one pool, `k` at most for each:
+/// the sampled entry first at its logprob, then the pool's other distinct
+/// entries in order from its first occurrence on (wrapping), each half a nat
+/// less likely than the one before. Keyed by value, not by position: a
+/// repeated entry reads the same alternatives wherever it stands, which keeps
+/// a streamed chunk's reading the whole answer's. A table walks the pool
+/// for each position on its own until those walks have looked at more
+/// entries than the pool holds; then it finds the first places in one pass
+/// and walks each distinct entry's alternatives once. A reader of a few
+/// positions so looks at what it did, and a reader of a whole answer, at
+/// once or a frame at a time, does not walk it once per position.
+pub(crate) struct TopTable<T> {
     k: usize,
-) -> (Vec<T>, Vec<f32>) {
-    let mut picked = vec![sampled.clone()];
-    let start = pool
-        .iter()
-        .position(|entry| entry == sampled)
-        .map_or(0, |at| at + 1);
-    for other in pool.iter().cycle().skip(start).take(pool.len()) {
-        if picked.len() == k {
-            break;
-        }
-        if !picked.contains(other) {
-            picked.push(other.clone());
+    /// The entries the walks on their own have looked at.
+    looked: usize,
+    first: Option<HashMap<T, usize>>,
+    picked: HashMap<T, Vec<T>>,
+}
+
+impl<T: Clone + Eq + Hash> TopTable<T> {
+    pub(crate) fn new(k: usize) -> Self {
+        Self {
+            k,
+            looked: 0,
+            first: None,
+            picked: HashMap::new(),
         }
     }
-    let values = (0..picked.len())
-        .map(|rank| logprob - 0.5 * rank as f32)
-        .collect();
-    (picked, values)
+
+    /// The alternatives of `sampled` with their logprobs; `pool` is the one
+    /// every call of this table reads.
+    fn top(&mut self, pool: &[T], sampled: &T, logprob: f32) -> (Vec<T>, Vec<f32>) {
+        // One alternative is the sampled entry itself, wherever it stands.
+        if self.k == 1 {
+            return (vec![sampled.clone()], vec![logprob]);
+        }
+        if self.first.is_none() && self.looked > pool.len() {
+            let mut first = HashMap::new();
+            for (at, entry) in pool.iter().enumerate() {
+                if !first.contains_key(entry) {
+                    first.insert(entry.clone(), at);
+                }
+            }
+            self.first = Some(first);
+        }
+        let picked = match &self.first {
+            None => {
+                let at = pool.iter().position(|entry| entry == sampled);
+                let (picked, walked) = self.walk(pool, sampled, at.map_or(0, |at| at + 1));
+                self.looked += at.map_or(pool.len(), |at| at + 1) + walked;
+                picked
+            }
+            Some(first) => match self.picked.get(sampled) {
+                Some(picked) => picked.clone(),
+                None => {
+                    let start = first.get(sampled).map_or(0, |at| at + 1);
+                    let (picked, _) = self.walk(pool, sampled, start);
+                    self.picked.insert(sampled.clone(), picked.clone());
+                    picked
+                }
+            },
+        };
+        let values = (0..picked.len())
+            .map(|rank| logprob - 0.5 * rank as f32)
+            .collect();
+        (picked, values)
+    }
+
+    /// Up to `k` alternatives for `sampled` from `start` on, with the count
+    /// of entries the walk looked at.
+    fn walk(&self, pool: &[T], sampled: &T, start: usize) -> (Vec<T>, usize) {
+        let mut picked = vec![sampled.clone()];
+        let mut looked = 0;
+        for other in pool.iter().cycle().skip(start).take(pool.len()) {
+            if picked.len() == self.k {
+                break;
+            }
+            looked += 1;
+            if !picked.contains(other) {
+                picked.push(other.clone());
+            }
+        }
+        (picked, looked)
+    }
 }
 
 /// An answer with what it is filed under, when it is: the prompt's key, or
@@ -234,6 +302,16 @@ pub struct Scripted {
 }
 
 impl Answer {
+    /// How long a call of `answers` is held before it is answered: the
+    /// longest stall among them.
+    pub(crate) fn stall_of(answers: &[Answer]) -> Duration {
+        answers
+            .iter()
+            .map(|answer| answer.stall)
+            .max()
+            .unwrap_or_default()
+    }
+
     /// Read one answer from its JSON object:
     ///
     /// ```json
@@ -242,7 +320,7 @@ impl Answer {
     ///  "finish_reason": "stop", "matched_stop": 2 | "</s>",
     ///  "cached_tokens": 0, "prompt_tokens": 12, "completion_tokens": 3,
     ///  "logprobs": [-0.1, ...],
-    ///  "token_id_logprobs": [-0.2, ...], "delay_ms": 0, "chunk_tokens": 1,
+    ///  "token_id_logprobs": [-0.2, ...], "stall_ms": 0, "delay_ms": 0, "chunk_tokens": 1,
     ///  "chunks": [2, 1], "status": {"code": 3, "message": "...", "trailers": {}}}
     /// ```
     ///
@@ -275,13 +353,15 @@ impl Answer {
             "completion_tokens",
             "logprobs",
             "token_id_logprobs",
+            "stall_ms",
             "delay_ms",
             "chunk_tokens",
             "chunks",
             "status",
             // What a recorded line says beside its answer (the recorder's
             // facts of the exchange): `asked` joins the key, `wire` says
-            // whose count the line states, the rest is for people and tools.
+            // whose count the line states, `complete_ids` that the choice's
+            // completion came, the rest is for people and tools.
             "recorded",
         ];
         if let Some(unknown) = object.keys().find(|k| !known.contains(&k.as_str())) {
@@ -323,6 +403,10 @@ impl Answer {
             ),
             Some(other) => return Err(format!("recorded.wire: expected a string, got {other}")),
         };
+        let recorded_complete = object
+            .get("recorded")
+            .and_then(|r| r.get("complete_ids"))
+            .is_some_and(Value::is_u64);
         let prompt_contains = match object.get("prompt_contains") {
             None | Some(Value::Null) => None,
             Some(Value::String(text)) if text.is_empty() => {
@@ -467,6 +551,7 @@ impl Answer {
                 return Err(format!("token_id_logprobs: expected an array, got {other}"))
             }
         };
+        let stall = Duration::from_millis(count("stall_ms")?.unwrap_or(0));
         let delay = Duration::from_millis(count("delay_ms")?.unwrap_or(0));
         let chunk_tokens = match count("chunk_tokens")? {
             None => 1,
@@ -561,11 +646,13 @@ impl Answer {
                 logprobs,
                 sampled_logprobs,
                 token_id_logprobs,
+                stall,
                 delay,
                 chunk_tokens,
                 chunks,
                 status,
                 recorded_wire,
+                recorded_complete,
             },
         })
     }
@@ -655,9 +742,10 @@ impl Answer {
     }
 
     /// Whether the engine left this choice open: the call ended with a
-    /// status ahead of the choice's completion.
+    /// status ahead of the choice's completion (a recorded line counts the
+    /// ids of one that came).
     pub(crate) fn left_open(&self) -> bool {
-        self.status.is_some() && self.finish_reason == "error"
+        self.status.is_some() && self.finish_reason == "error" && !self.recorded_complete
     }
 
     /// The prompt tokens to report for a prompt of `prompt_len` ids.
@@ -768,13 +856,24 @@ impl Answer {
     /// fewer distinct tokens than `k` reports fewer. Empty when `k` is 0 or
     /// the logprobs do not align with the tokens.
     pub fn top_logprobs(&self, ids: &[u32], logprobs: &[f32], k: usize) -> Vec<TopAlternatives> {
-        if k == 0 || ids.len() != logprobs.len() {
+        self.top_logprobs_in(&mut TopTable::new(k), ids, logprobs)
+    }
+
+    /// [`Self::top_logprobs`] through `table`, which the frames of one
+    /// answer share (its `k` is the one the request asks).
+    pub(crate) fn top_logprobs_in(
+        &self,
+        table: &mut TopTable<u32>,
+        ids: &[u32],
+        logprobs: &[f32],
+    ) -> Vec<TopAlternatives> {
+        if table.k == 0 || ids.len() != logprobs.len() {
             return Vec::new();
         }
         ids.iter()
             .zip(logprobs)
             .map(|(sampled, &logprob)| {
-                let (ids, values) = top_k(&self.output_ids, sampled, logprob, k);
+                let (ids, values) = table.top(&self.output_ids, sampled, logprob);
                 TopAlternatives { ids, values }
             })
             .collect()
@@ -789,7 +888,18 @@ impl Answer {
         logprobs: &[f32],
         k: usize,
     ) -> Vec<Vec<(String, f32)>> {
-        if k == 0 || pieces.len() != logprobs.len() {
+        self.top_pieces_in(&mut TopTable::new(k), pieces, logprobs)
+    }
+
+    /// [`Self::top_pieces`] through `table`, which the frames of one answer
+    /// share (its `k` is the one the request asks).
+    pub(crate) fn top_pieces_in(
+        &self,
+        table: &mut TopTable<String>,
+        pieces: &[String],
+        logprobs: &[f32],
+    ) -> Vec<Vec<(String, f32)>> {
+        if table.k == 0 || pieces.len() != logprobs.len() {
             return Vec::new();
         }
         let pool = self.output_text.as_deref().unwrap_or(&[]);
@@ -797,7 +907,7 @@ impl Answer {
             .iter()
             .zip(logprobs)
             .map(|(sampled, &logprob)| {
-                let (pieces, values) = top_k(pool, sampled, logprob, k);
+                let (pieces, values) = table.top(pool, sampled, logprob);
                 pieces.into_iter().zip(values).collect()
             })
             .collect()
@@ -942,6 +1052,13 @@ fn names_an_ask(key: &str) -> bool {
     key.contains('/')
 }
 
+/// The prompt's key of a key that names what its request asked
+/// ([`asked_key`]): what stands ahead of its slash. `None` for the key of
+/// a prompt alone.
+fn asked_prompt(key: &str) -> Option<&str> {
+    key.split_once('/').map(|(prompt, _)| prompt)
+}
+
 /// A logprob as a line states it: a number, or one of the three values JSON
 /// has no number for as the recorder writes them (`"NaN"`, `"inf"`, `"-inf"`).
 fn logprob(value: &Value) -> Option<f32> {
@@ -1041,6 +1158,43 @@ fn unread_fetch(call: &str, answer: &[u8]) -> Option<String> {
     None
 }
 
+/// How many calls that took a scripted answer a worker keeps for [`asked`]:
+/// the newest; the oldest leaves as another comes.
+const ASKED_KEPT: usize = 8;
+
+/// What a call that took a scripted answer asked, as [`asked`] reads it.
+#[derive(Default)]
+pub(crate) struct Asked {
+    pub(crate) request_id: String,
+    pub(crate) prompt_ids: Vec<u32>,
+    pub(crate) choices: usize,
+    pub(crate) max_new: Option<u32>,
+    pub(crate) stream: bool,
+    pub(crate) logprobs: Option<i64>,
+    pub(crate) score_ids: Vec<u32>,
+    /// The `traceparent` of the call's metadata, where it carried one.
+    pub(crate) traceparent: Option<String>,
+}
+
+impl Asked {
+    fn to_json(&self) -> Value {
+        let mut asked = json!({
+            "request_id": self.request_id,
+            "prompt_ids": self.prompt_ids,
+            "n": self.choices,
+            "max_new_tokens": self.max_new,
+            "stream": self.stream,
+            "logprobs": self.logprobs,
+            "score_ids": self.score_ids,
+        });
+        // A call without a trace context leaves the entry out.
+        if let Some(traceparent) = &self.traceparent {
+            asked["traceparent"] = json!(traceparent);
+        }
+        asked
+    }
+}
+
 #[derive(Default)]
 struct Store {
     /// Answers by key, from `--script` lines and keyed enqueues, with how
@@ -1049,6 +1203,10 @@ struct Store {
     /// lines in file order, served in turn and from the first again (a
     /// recorded request sent many times).
     keyed: HashMap<String, (Vec<Answer>, usize)>,
+    /// The prompts' keys of the recorded lines in `keyed` ([`asked_prompt`]),
+    /// which a miss asks ([`Store::holds_prompt`]). No key leaves `keyed`,
+    /// so none leaves this set.
+    recorded_prompts: HashSet<String>,
     /// Whether a recording was ever loaded: a recorded line, or a record
     /// file with no line beside its recorder's info file. A gRPC worker
     /// fails a request that finds nothing from then on ([`not_recorded`]).
@@ -1070,6 +1228,9 @@ struct Store {
     /// The workers that started in this process, by name: what the admin
     /// routes accept besides [`ALL`].
     workers: HashSet<String>,
+    /// What the newest calls of each worker that took a scripted answer
+    /// asked, the oldest first, [`ASKED_KEPT`] at most ([`asked`]).
+    asked: HashMap<String, VecDeque<Arc<Asked>>>,
 }
 
 impl Store {
@@ -1122,7 +1283,8 @@ impl Store {
         let count = answers.len();
         self.loaded.insert(path.to_path_buf(), count);
         for (key, answer) in answers {
-            if names_an_ask(&key) {
+            if let Some(prompt) = asked_prompt(&key) {
+                self.keep_prompt(prompt);
                 self.keyed.entry(key).or_default().0.push(answer);
                 self.recorded = true;
                 RECORDED.store(true, Ordering::Release);
@@ -1264,12 +1426,27 @@ impl Store {
         worker == ALL || self.workers.contains(worker)
     }
 
+    /// Keep `prompt`, the prompt's key of a recorded line ([`asked_prompt`]),
+    /// once however many lines the prompt has.
+    fn keep_prompt(&mut self, prompt: &str) {
+        if !self.recorded_prompts.contains(prompt) {
+            self.recorded_prompts.insert(prompt.to_string());
+        }
+    }
+
+    /// Whether a recorded line of the prompt under `key` is held, whatever
+    /// its request asked: one lookup, however many lines the store holds.
+    fn holds_prompt(&self, key: &str) -> bool {
+        self.recorded_prompts.contains(key)
+    }
+
     fn enqueue(&mut self, worker: &str, answers: Vec<Scripted>) {
         self.activate();
         for scripted in answers {
             match (scripted.key, scripted.prompt_contains) {
                 (Some(key), _) => {
-                    if names_an_ask(&key) {
+                    if let Some(prompt) = asked_prompt(&key) {
+                        self.keep_prompt(prompt);
                         self.recorded = true;
                         RECORDED.store(true, Ordering::Release);
                     }
@@ -1321,14 +1498,42 @@ impl Store {
     }
 
     /// A worker starts under `worker`: the name is known to the admin
-    /// routes, with nothing queued or filed for it and its counters at
-    /// zero, whatever a worker of that name left before.
+    /// routes, with nothing queued or filed for it, its counters at zero
+    /// and no call kept, whatever a worker of that name left before.
     fn start(&mut self, worker: &str) {
         self.queues.remove(worker);
         self.marked.remove(worker);
         self.hits.remove(worker);
         self.misses.remove(worker);
+        self.asked.remove(worker);
         self.workers.insert(worker.to_string());
+    }
+
+    /// Keep what a call of `worker` that took a scripted answer asked; the
+    /// oldest kept call leaves where [`ASKED_KEPT`] stand.
+    fn note_asked(&mut self, worker: &str, asked: Asked) {
+        let asked = Arc::new(asked);
+        match self.asked.get_mut(worker) {
+            Some(kept) => {
+                if kept.len() == ASKED_KEPT {
+                    kept.pop_front();
+                }
+                kept.push_back(asked);
+            }
+            None => {
+                self.asked
+                    .insert(worker.to_string(), VecDeque::from([asked]));
+            }
+        }
+    }
+
+    /// The calls kept for `worker`, the oldest first: shared rows, so a
+    /// reader builds its answer once the lock is released.
+    fn asked(&self, worker: &str) -> Vec<Arc<Asked>> {
+        self.asked
+            .get(worker)
+            .map(|kept| kept.iter().cloned().collect())
+            .unwrap_or_default()
     }
 }
 
@@ -1392,20 +1597,22 @@ pub(crate) fn recorded_fetch(call: &str) -> Option<Result<Bytes, tonic::Status>>
 
 /// Why a request with `prompt_ids` that asks `ask` beyond them and found
 /// nothing fails, once the process's store holds a recording: the key it
-/// missed, and whether its prompt is recorded asked otherwise. `None` while
+/// missed, and whether its prompt is recorded asked otherwise, in words and
+/// as the fact (the log of such a request says what it asked). `None` while
 /// the store holds no recording: the request goes on to the engine.
 #[cold]
-pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<String> {
-    let store = store();
+pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<(String, bool)> {
+    not_recorded_in(&store(), prompt_ids, ask)
+}
+
+/// [`not_recorded`] in `store`, whose lock is the caller's.
+fn not_recorded_in(store: &Store, prompt_ids: &[u32], ask: u64) -> Option<(String, bool)> {
     if !store.recorded {
         return None;
     }
     let key = script_key(prompt_ids);
-    let prompt = store.keyed.keys().any(|held| {
-        held.strip_prefix(key.as_str())
-            .is_some_and(|ask| ask.starts_with('/'))
-    });
-    Some(format!(
+    let prompt = store.holds_prompt(&key);
+    let why = format!(
         "mock-worker: no recorded answer under the key {}: {}",
         asked_key(&key, ask),
         if prompt {
@@ -1414,7 +1621,8 @@ pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<String> {
         } else {
             "this prompt is not in the record file"
         }
-    ))
+    );
+    Some((why, prompt))
 }
 
 /// A worker that started, by name (`grpc:<port>`, `http:<port>`,
@@ -1651,24 +1859,29 @@ pub fn take_per_choice(
     if !active() {
         return Ok(None);
     }
-    take_asked(worker, prompt_ids, None, prompt_text, n)
+    take_asked(worker, prompt_ids, None, prompt_text, n, None)
 }
 
-/// [`take_per_choice`] for a request that asks `ask` beyond its prompt.
+/// [`take_per_choice`] for a request that asks `ask` beyond its prompt. A
+/// call that takes its answers is kept as `kept` reads it ([`asked`]), under
+/// the lock of the take: beside its hits, in the order of the takes.
 fn take_asked(
     worker: &str,
     prompt_ids: &[u32],
     ask: Option<u64>,
     prompt_text: Option<&str>,
     n: usize,
+    kept: Option<&dyn Fn() -> Asked>,
 ) -> Result<Option<Vec<Answer>>, String> {
     let key = script_key(prompt_ids);
-    store()
-        .take_n(worker, &key, ask, prompt_text, n.max(1))
-        .map_err(|why| {
-            tracing::error!("{worker}: {why}");
-            why
-        })
+    let mut store = store();
+    let taken = store.take_n(worker, &key, ask, prompt_text, n.max(1));
+    match (&taken, kept) {
+        (Ok(Some(_)), Some(kept)) => store.note_asked(worker, kept()),
+        (Err(why), _) => tracing::error!("{worker}: {why}"),
+        _ => {}
+    }
+    taken
 }
 
 /// [`take_per_choice`] on a token wire: the prompt read for the answers
@@ -1685,11 +1898,27 @@ pub fn take_ids_per_choice(
     n: usize,
     ask: Option<u64>,
 ) -> Result<Option<Vec<Answer>>, String> {
+    take_ids_kept(cfg, worker, prompt_ids, rendered, n, ask, None)
+}
+
+/// [`take_ids_per_choice`] for a call of a gRPC worker: where it takes its
+/// answers it is kept as `kept` reads it ([`asked`]), under the lock of the
+/// take, so also where an answer then cannot be encoded for the wire.
+pub(crate) fn take_ids_kept(
+    cfg: &Config,
+    worker: &str,
+    prompt_ids: &[u32],
+    rendered: &str,
+    n: usize,
+    ask: Option<u64>,
+    kept: Option<&dyn Fn() -> Asked>,
+) -> Result<Option<Vec<Answer>>, String> {
     if !active() {
         return Ok(None);
     }
     let prompt_text = prompt_text_when_marked(cfg, worker, prompt_ids, rendered)?;
-    let Some(answers) = take_asked(worker, prompt_ids, ask, prompt_text.as_deref(), n)? else {
+    let Some(answers) = take_asked(worker, prompt_ids, ask, prompt_text.as_deref(), n, kept)?
+    else {
         return Ok(None);
     };
     answers
@@ -1761,6 +1990,28 @@ pub fn clear(worker: &str) -> Option<Value> {
     }
     store.clear(worker);
     Some(store.status(worker))
+}
+
+/// What the newest calls of the gRPC worker `worker` that took a scripted
+/// answer asked, the oldest first, eight at most: the request id
+/// (`request_id`), the prompt ids (`prompt_ids`), the choices as the request
+/// names them (`n`: 0 where it names none, and one answer serves it), the
+/// token limit (`max_new_tokens`), the stream flag (`stream`), the top
+/// logprobs (`logprobs`) and the ids to score (`score_ids`), both as the
+/// request names them, whatever the worker serves of them: a wire's -1 for
+/// every alternative reads -1, and ids are kept on a wire whose answer has
+/// no scores row; the trace context its metadata names (`traceparent`), left
+/// out where it names none. A call is kept as it takes its answers, beside
+/// its hits: the calls stand in the order of their takes, and one whose
+/// answer then cannot be encoded for the wire is kept all the same. A call
+/// that found no scripted answer is not kept. A clear leaves the kept calls;
+/// a start of the worker drops them. [`ALL`] reads none: a call is kept
+/// under its worker. `None` for a name no worker of the process has.
+pub fn asked(worker: &str) -> Option<Vec<Value>> {
+    let store = store();
+    let kept = store.knows(worker).then(|| store.asked(worker));
+    drop(store);
+    Some(kept?.iter().map(|call| call.to_json()).collect())
 }
 
 #[cfg(test)]
@@ -1846,6 +2097,32 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_long_run_of_one_token_is_one_frame_under_a_chunk_of_its_length() {
+        let run = serde_json::json!({"output_ids": vec![65_533; 131_072], "chunk_tokens": 131_072});
+        let answer = Answer::parse(&run).expect("a long run").answer;
+        let frames = answer.chunk_frames();
+        assert_eq!(frames.len(), 1);
+        let frame = frames.first().expect("one frame");
+        assert_eq!(frame.ids.len(), 131_072);
+        assert!(frame.last);
+    }
+
+    #[test]
+    fn a_stall_is_read_in_milliseconds_and_a_call_takes_the_longest() {
+        let held = parse(r#"{"output_ids": [1], "stall_ms": 250}"#)
+            .expect("a stalled answer")
+            .answer;
+        assert_eq!(held.stall, Duration::from_millis(250));
+        let plain = parse(r#"{"output_ids": [1]}"#).expect("an answer").answer;
+        assert_eq!(plain.stall, Duration::ZERO);
+        assert_eq!(
+            Answer::stall_of(&[plain.clone(), held, plain]),
+            Duration::from_millis(250)
+        );
+        assert_eq!(Answer::stall_of(&[]), Duration::ZERO);
     }
 
     #[test]
@@ -2210,6 +2487,55 @@ mod tests {
             .contains("needs key or input_ids"));
     }
 
+    /// Per-piece logprobs align with the ids of an encoded text only where
+    /// the pieces were tokens: more logprobs than the encode gives ids are
+    /// refused with both counts, as fewer are (the case below).
+    #[test]
+    fn more_logprobs_than_encoded_ids_are_refused() {
+        use llm_tokenizer::{traits::Encoder, MockTokenizer};
+        let tokenizer = MockTokenizer::new();
+        let ids = tokenizer
+            .encode("hello world", false)
+            .expect("the mock tokenizer encodes")
+            .token_ids()
+            .len();
+        let pieces: Vec<String> = "hello world".chars().map(|c| format!("\"{c}\"")).collect();
+        let (count, pieces) = (pieces.len(), pieces.join(","));
+        assert!(ids < count, "fewer ids than characters");
+        let logprobs = vec!["-0.5"; count].join(",");
+        let line = format!(r#"{{"output_text": [{pieces}], "logprobs": [{logprobs}]}}"#);
+        let refused = parse(&line)
+            .expect("an answer of a piece a character")
+            .answer
+            .encoded_with(&tokenizer)
+            .expect_err("logprobs that outnumber the encoded ids are refused");
+        let counts = format!("{count} logprobs for {ids} encoded ids");
+        assert!(refused.starts_with(&counts), "{refused}");
+        assert!(refused.contains("give output_ids"), "{refused}");
+    }
+
+    /// Fewer logprobs than the encode gives ids are refused the same way: a
+    /// text of one piece that encodes to two ids holds one logprob.
+    #[test]
+    fn fewer_logprobs_than_encoded_ids_are_refused() {
+        use llm_tokenizer::{traits::Encoder, MockTokenizer};
+        let tokenizer = MockTokenizer::new();
+        let ids = tokenizer
+            .encode("Hello world", false)
+            .expect("the mock tokenizer encodes")
+            .token_ids()
+            .len();
+        assert!(ids > 1, "more ids than the one logprob");
+        let refused = parse(r#"{"output_text": "Hello world", "logprobs": [-0.5]}"#)
+            .expect("an answer of one piece")
+            .answer
+            .encoded_with(&tokenizer)
+            .expect_err("logprobs that fall short of the encoded ids are refused");
+        let counts = format!("1 logprobs for {ids} encoded ids");
+        assert!(refused.starts_with(&counts), "{refused}");
+        assert!(refused.contains("give output_ids"), "{refused}");
+    }
+
     #[test]
     fn sampled_logprobs_are_made_up_once_the_ids_are_known() {
         use llm_tokenizer::MockTokenizer;
@@ -2424,6 +2750,138 @@ mod tests {
             cfg.engine_for("http:18000").output_table.is_none(),
             "the HTTP worker takes none"
         );
+    }
+
+    /// Alternatives need one logprob a position: a list of logprobs of
+    /// another length than the ids, or than the pieces, gives none, and so
+    /// does a `k` of 0.
+    #[test]
+    fn alternatives_need_one_logprob_a_position() {
+        let answer = parse(r#"{"output_ids": [4, 5], "output_text": "hello world"}"#)
+            .expect("answer")
+            .answer;
+        assert_eq!(answer.top_logprobs(&[4, 5], &[-0.5, -1.0], 2).len(), 2);
+        assert!(answer.top_logprobs(&[4, 5], &[-0.5], 2).is_empty());
+        assert!(answer.top_logprobs(&[4], &[-0.5, -1.0], 2).is_empty());
+        assert!(answer.top_logprobs(&[4, 5], &[-0.5, -1.0], 0).is_empty());
+
+        let pieces = ["hello".to_string(), " world".to_string()];
+        assert_eq!(answer.top_pieces(&pieces, &[-0.5, -1.0], 2).len(), 2);
+        assert!(answer.top_pieces(&pieces, &[-0.5], 2).is_empty());
+        assert!(answer.top_pieces(&pieces[..1], &[-0.5, -1.0], 2).is_empty());
+        assert!(answer.top_pieces(&pieces, &[-0.5, -1.0], 0).is_empty());
+    }
+
+    thread_local! {
+        static COMPARES: Cell<u64> = const { Cell::new(0) };
+        static HASHES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// An entry that counts how often it is compared and hashed.
+    #[derive(Clone, Debug)]
+    struct Counted(u32);
+
+    impl PartialEq for Counted {
+        fn eq(&self, other: &Self) -> bool {
+            COMPARES.with(|compares| compares.set(compares.get() + 1));
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for Counted {}
+
+    impl Hash for Counted {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            HASHES.with(|hashes| hashes.set(hashes.get() + 1));
+            self.0.hash(state);
+        }
+    }
+
+    /// A table asked for one position walks the pool on its own, as a reader
+    /// of a few positions did: the first of 8,000 distinct entries takes a
+    /// handful of compares and no hash.
+    #[test]
+    fn a_table_asked_for_one_position_hashes_nothing() {
+        let pool = (0..8_000).map(Counted).collect::<Vec<_>>();
+        COMPARES.with(|compares| compares.set(0));
+        HASHES.with(|hashes| hashes.set(0));
+        TopTable::new(5).top(&pool, &pool[0], -0.5);
+        assert!(COMPARES.with(Cell::get) < 20);
+        assert_eq!(HASHES.with(Cell::get), 0);
+    }
+
+    /// Reading the alternatives of every position of an answer through one
+    /// table compares entries in step with the answer's length: eight times
+    /// the answer is not sixty-four times the compares, whether its entries
+    /// are all distinct or one entry fills it.
+    #[test]
+    fn alternatives_of_a_whole_answer_grow_with_its_length() {
+        fn compares(pool: &[Counted]) -> u64 {
+            let mut table = TopTable::new(5);
+            COMPARES.with(|compares| compares.set(0));
+            for sampled in pool {
+                table.top(pool, sampled, -0.5);
+            }
+            COMPARES.with(Cell::get)
+        }
+        let distinct = |len: u32| (0..len).map(Counted).collect::<Vec<_>>();
+        let one_entry = |len: u32| (0..len).map(|_| Counted(7)).collect::<Vec<_>>();
+        for (shape, short, long) in [
+            (
+                "all distinct",
+                compares(&distinct(1_000)),
+                compares(&distinct(8_000)),
+            ),
+            (
+                "one entry",
+                compares(&one_entry(1_000)),
+                compares(&one_entry(8_000)),
+            ),
+        ] {
+            assert!(
+                long < 16 * short,
+                "{shape}: {short} compares at 1,000 entries, {long} at 8,000"
+            );
+        }
+    }
+
+    /// A table walks the pool from an entry's first place on, wrapping, the
+    /// entry itself first, up to `k`, and reads the same at every ask; an
+    /// entry the pool does not hold walks it from its start, and a pool of
+    /// fewer distinct entries than `k` gives what it holds.
+    #[test]
+    fn a_table_walks_the_pool_from_an_entrys_first_place() {
+        let pool = [3, 1, 3, 2, 1, 4];
+        let mut three = TopTable::new(3);
+        for (sampled, picked) in [
+            (3, [3, 1, 2]),
+            (1, [1, 3, 2]),
+            (2, [2, 1, 4]),
+            (4, [4, 3, 1]),
+            (9, [9, 3, 1]),
+            (3, [3, 1, 2]),
+        ] {
+            assert_eq!(three.top(&pool, &sampled, -1.0).0, picked, "{sampled}");
+        }
+        assert_eq!(three.top(&pool, &2, -1.0).1, [-1.0, -1.5, -2.0]);
+        assert_eq!(TopTable::new(6).top(&pool, &2, -1.0).0, [2, 1, 4, 3]);
+    }
+
+    /// The made-up logprobs of a sampled answer are eight values, repeating:
+    /// the second eight ids read the values of the first eight, in order.
+    #[test]
+    fn sampled_logprobs_repeat_after_eight_values() {
+        use llm_tokenizer::MockTokenizer;
+        let ids: Vec<u32> = (1..=16).collect();
+        let sampled = parse(&format!(
+            r#"{{"output_ids": {ids:?}, "logprobs": "sampled"}}"#
+        ))
+        .expect("answer")
+        .answer
+        .encoded_with(&MockTokenizer::new())
+        .expect("encoded");
+        let cycle = [-0.125_f32, -0.25, -0.375, -0.5, -0.625, -0.75, -0.875, -1.0];
+        assert_eq!(sampled.logprobs, Some([cycle, cycle].concat()));
     }
 
     #[test]
@@ -2726,6 +3184,30 @@ mod tests {
     }
 
     #[test]
+    fn a_choice_is_left_open_by_a_status_whose_line_states_no_completion() {
+        // A status with no stated finish reason, or beside a stated `error`,
+        // ended the call ahead of the choice's completion. A line that says
+        // how the choice completed ahead of the status holds no open choice,
+        // and neither does a finish reason of `error` with no status.
+        for (line, open) in [
+            (r#"{"output_ids": [1], "status": {"code": 14}}"#, true),
+            (
+                r#"{"output_ids": [1], "status": {"code": 14}, "finish_reason": "error"}"#,
+                true,
+            ),
+            (
+                r#"{"output_ids": [1], "status": {"code": 14}, "finish_reason": "stop"}"#,
+                false,
+            ),
+            (r#"{"output_ids": [1], "finish_reason": "error"}"#, false),
+            (r#"{"output_ids": [1]}"#, false),
+        ] {
+            let answer = parse(line).expect("answer").answer;
+            assert_eq!(answer.left_open(), open, "{line}");
+        }
+    }
+
+    #[test]
     fn a_status_states_the_code_of_a_failure() {
         // OK ends no call ahead of its answer and a number past the last
         // code names none: a line that states either is refused.
@@ -2743,6 +3225,26 @@ mod tests {
         for code in [1, 16] {
             let status = stating(code).expect("the code of a failure").answer.status;
             assert_eq!(status.map(|status| status.code), Some(code));
+        }
+    }
+
+    #[test]
+    fn a_recorded_count_of_complete_ids_holds_a_completed_choice() {
+        // A count holds a completed choice, zero too; null and a value that
+        // is no count hold none.
+        for (complete_ids, open) in [
+            (json!(2), false),
+            (json!(0), false),
+            (Value::Null, true),
+            (json!("2"), true),
+            (json!(-1), true),
+        ] {
+            let line = json!({
+                "output_ids": [1], "status": {"code": 14}, "finish_reason": "error",
+                "recorded": {"complete_ids": complete_ids},
+            });
+            let answer = Answer::parse(&line).expect("answer").answer;
+            assert_eq!(answer.left_open(), open, "{line}");
         }
     }
 
@@ -2853,5 +3355,85 @@ mod tests {
             .answer;
         assert_eq!(scored.logprobs, Some(vec![f32::NEG_INFINITY, -0.5]));
         assert!(parse(r#"{"output_ids": [1], "logprobs": ["-0.5"]}"#).is_err());
+    }
+
+    #[test]
+    fn a_miss_asks_the_recorded_prompts_however_many_lines_are_held() {
+        // One recorded line a prompt, by enqueue: the set a miss asks holds
+        // one entry a recorded prompt. Then two misses on the path of
+        // production: of a prompt that is not recorded, the one that read
+        // every held key, and of a recorded prompt asked otherwise.
+        let recorded = |prompt: u32| {
+            let line = json!({
+                "input_ids": [prompt],
+                "output_ids": [1],
+                "recorded": {"asked": {"stream": true}},
+            });
+            parse(&line.to_string()).expect("a recorded line")
+        };
+        let miss = |store: &Store, prompt: u32| {
+            let (_, held) =
+                not_recorded_in(store, &[prompt], 7).expect("the store holds a recording");
+            held
+        };
+        let (mut prompts, mut absent, mut asked_otherwise) = (Vec::new(), Vec::new(), Vec::new());
+        for lines in [1_u32, 10, 100] {
+            let mut store = Store::default();
+            store.enqueue(ALL, (0..lines).map(recorded).collect());
+            prompts.push(store.recorded_prompts.len());
+            absent.push(miss(&store, lines));
+            asked_otherwise.push(miss(&store, 0));
+        }
+        assert_eq!(prompts, [1, 10, 100], "the recorded prompts the set holds");
+        assert_eq!(absent, [false; 3], "recorded or not at 1, 10 and 100 lines");
+        assert_eq!(asked_otherwise, [true; 3]);
+
+        // A key written by hand with slashes of its own is told by what
+        // stands ahead of the first. The prompt held under its own key
+        // alone, which begins that key, is not recorded.
+        let mut store = Store::default();
+        store.enqueue(
+            ALL,
+            vec![
+                parse(r#"{"key": "1:70/a/b", "output_ids": [1]}"#).expect("a key with slashes"),
+                parse(r#"{"input_ids": [7], "output_ids": [1]}"#).expect("a prompt alone"),
+            ],
+        );
+        assert_eq!(store.recorded_prompts.len(), 1);
+        assert!(miss(&store, 70));
+        assert!(!miss(&store, 7));
+
+        // A miss asks the set and nothing else: with the set emptied, the
+        // recorded prompt reads as not recorded, though its line is held.
+        store.recorded_prompts.clear();
+        assert!(!miss(&store, 70));
+    }
+
+    /// A worker keeps its newest eight calls that took a scripted answer,
+    /// the oldest first: of nine the first leaves; a clear leaves them and a
+    /// start drops them.
+    #[test]
+    fn a_worker_keeps_its_newest_scripted_calls() {
+        let mut store = Store::default();
+        for call in 0..9 {
+            store.note_asked(
+                "w",
+                Asked {
+                    request_id: call.to_string(),
+                    ..Asked::default()
+                },
+            );
+        }
+        let ids: Vec<String> = store
+            .asked("w")
+            .iter()
+            .map(|call| call.request_id.clone())
+            .collect();
+        assert_eq!(ids, ["1", "2", "3", "4", "5", "6", "7", "8"]);
+        assert!(store.asked("other").is_empty());
+        store.clear("w");
+        assert_eq!(store.asked("w").len(), 8);
+        store.start("w");
+        assert!(store.asked("w").is_empty());
     }
 }

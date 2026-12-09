@@ -1,17 +1,24 @@
 # Presets
 
-A *preset* is a complete policy spec under a name. This page shows the spec each preset builds, and the key sources its binding names.
+A *preset* is a complete policy spec under a name.
+This page shows the spec each preset builds, and the key sources its binding names.
 
-[The built-in stages](stages.md) has the stages' rules and parameters. [The policy spec's page](policy-spec.md) has a spec's fields outside its stages.
+[The built-in stages](stages.md) has the stages' rules and parameters.
+[The policy spec's page](policy-spec.md) has a spec's fields outside its stages.
 
 ## What a preset holds
 
-`PolicySpec::preset("least_load")` builds a complete spec with generation 1. A name the crate does not hold is refused.
+`PolicySpec::preset("least_load")` builds a complete spec with generation 1.
+A name the crate does not hold is refused.
 
 - Each preset has one profile, under the preset's own name.
+
 - Each profile starts with the same three filters: `healthy`, `not-overloaded` and `not-tried`.
+
 - Where those filters leave no worker, a fallback can still place the request: [When no worker is left](guarantees.md#when-no-worker-is-left) has the rules.
-- One binding sends every model to that profile.
+
+- One binding sends every request that takes one worker to that profile, whatever its model.
+
 - The specs below leave the `generation` line out.
 
 | Preset | Scorers | Picker |
@@ -43,26 +50,40 @@ The [preset constructors](../src/document/spec/presets.rs) build them.
 | `ResidentTokens` | `resident-work` | `best` |
 
 - `ExpectedWait` is the preset under its bare name.
+
 - `ResidentTokens { request_tokens }` hands its number to `resident-work` as the stage's `request_tokens`.
+
 - The last two forms draw no two workers: each compares every worker the filters keep.
 
 ### A pair, and a pair with an encode side
 
-`PolicySpec::pair_presets(prefill, decode)` builds a spec for a prefill and decode pair from two preset names. `PolicySpec::epd_presets(encode, prefill, decode)` adds an encode side.
+`PolicySpec::pair_presets(prefill, decode)` builds a spec for a prefill and decode pair from two preset names.
+`PolicySpec::epd_presets(encode, prefill, decode)` adds an encode side.
 
 - The profiles are named `prefill` and `decode`, and the third `encode`.
-- The prefill profile gains the filter `has-capacity`, and the decode profile gains `has-room`. Each stands behind `not-overloaded`.
+
+- The prefill profile gains the filter `has-capacity`, and the decode profile gains `has-room`.
+  Each stands behind `not-overloaded`.
+
 - The plan is `pd-pair`, or `epd` with an encode side.
-- The binding is built anew, with no sessions rule. Its routing key is the prefill's preset's or the decode's, whichever names more sources. It names none where neither preset names one.
-- [The host's two bits](stages.md#the-hosts-two-bits) says what the two filters read. [Plans](policy-spec.md#plans) says how a pair is picked.
+
+- The binding is built anew, with no sessions rule.
+  Its routing key is the prefill's preset's or the decode's, whichever names more sources.
+  It names none where neither preset names one.
+
+- [The host's two bits](stages.md#the-hosts-two-bits) says what the two filters read.
+  [Plans](policy-spec.md#plans) says how a pair is picked.
 
 ## Each preset's spec
 
-A binding's key sources say what a host reads. The host resolves a key from them and supplies it: a header in a `DecideRequest` alone creates no key. [Keys and shadows](embedding.md#keys-and-shadows-a-hosts-calls) has the calls.
+A binding's key sources say what a host reads.
+The host resolves a key from them and supplies it: a header in a `DecideRequest` alone creates no key.
+[Keys and shadows](embedding.md#keys-and-shadows-a-hosts-calls) has the calls.
 
 ### `random`
 
-The picker draws among the workers that pass the filters. The profile names no scorer.
+The picker draws among the workers that pass the filters.
+The profile names no scorer.
 
 <!-- preset: random -->
 ```yaml
@@ -78,11 +99,16 @@ bindings:
 
 ### `round_robin`
 
-The picker rotates through a worker list, or through a set of survivors. [`round-robin`](stages.md#round-robin) has the rule.
+The picker rotates through a worker list, or through a set of survivors.
+[`round-robin`](stages.md#round-robin) has the rule.
 
-- A retry takes no turn of its list. It rotates among the workers it is left.
+- A retry takes no turn of its list.
+  It rotates among the workers it is left.
+
 - As a rule another set of survivors turns a rotation of its own.
-- The picker keeps a bounded table of rotations. A set whose place another set took starts again at a drawn worker.
+
+- The picker keeps a bounded table of rotations.
+  A set whose place another set took starts again at a drawn worker.
 
 <!-- preset: round_robin -->
 ```yaml
@@ -114,7 +140,8 @@ bindings:
 
 ### `power_of_two`
 
-The picker compares the estimated waits of two random draws. A draw that meets refused workers can leave the pick to a pass over the whole pool.
+The picker compares the estimated waits of two random draws.
+A draw that meets refused workers can leave the pick to a pass over the whole pool.
 
 <!-- preset: power_of_two -->
 ```yaml
@@ -131,7 +158,8 @@ bindings:
 
 ### `least_load`
 
-The one scorer favors the shortest estimated wait, and `best` picks by that score. [`least-load`](stages.md#least-load) says how the wait is estimated.
+The one scorer favors the shortest estimated wait, and `best` picks by that score.
+[`least-load`](stages.md#least-load) says how the wait is estimated.
 
 <!-- preset: least_load -->
 ```yaml
@@ -150,12 +178,21 @@ bindings:
 
 The scorer favors the key's owner on a hash ring, then the ring's next members.
 
-- The binding names four sources. [The request's key](policy-spec.md#the-requests-key) has the rules for each kind.
-- The last source names a worker by a number, under `x-smg-target-worker`. The next three items are for a request that names none.
+- The binding names four sources.
+  [The request's key](policy-spec.md#the-requests-key) has the rules for each kind.
+
+- The last source names a worker by a number, under `x-smg-target-worker`.
+  The next three items are for a request that names none.
+
 - The key's source is the header `x-smg-routing-key`.
-- With no such key the scorer takes the client's key. That key's source is `x-forwarded-for`, or `cookie` where the request carries no `x-forwarded-for`.
+
+- With no such key the scorer takes the client's key.
+  That key's source is `x-forwarded-for`, or `cookie` where the request carries no `x-forwarded-for`.
+
 - With neither key the scorer gives the same score to every worker it scores, and `best` draws among them.
-- A sessions rule added to the binding can pin the key of `x-smg-routing-key`. It pins no client's key.
+
+- A sessions rule added to the binding can pin the key of `x-smg-routing-key`.
+  It pins no client's key.
 
 <!-- preset: consistent_hashing -->
 ```yaml
@@ -184,15 +221,31 @@ bindings:
 The ring places a request by its routing key, or by its prompt's prefix where it has none.
 
 - The binding names one key source: the header `x-smg-routing-key`.
-- A request with no such key is keyed by its prompt's prefix. The spec shown states no `view.boundaries`, so the depth is the stage's `prefix_tokens`: 256 tokens.
-- The key folds the prompt's block hashes through its last whole block within that depth. A prompt with no whole block that shallow has no key.
-- On a ring the request's caller lends, the prefix is the prompt's first tokens to that depth, and no block is rounded off. A text counts four characters a token.
-- Under `view.boundaries` a prompt as a rule has a key at each boundary it reaches. The ring tries the deepest first, and the next one down where the bound passes an owner over. A prompt that reaches none falls to `prefix_tokens`.
+
+- A request with no such key is keyed by its prompt's prefix.
+  The spec shown states no `view.boundaries`, so the depth is the stage's `prefix_tokens`: 256 tokens.
+
+- The key folds the prompt's block hashes through its last whole block within that depth.
+  A prompt with no whole block that shallow has no key.
+
+- On a ring the request's caller lends, the prefix is the prompt's first tokens to that depth, and no block is rounded off.
+  A text counts four characters a token.
+
+- Under `view.boundaries` a prompt as a rule has a key at each boundary it reaches.
+  The ring tries the deepest first, and the next one down where the bound passes an owner over.
+  A prompt that reaches none falls to `prefix_tokens`.
+
 - A prompt reaches a boundary on the crate's own ring by holding the boundary's last whole block, and on a lent ring by its tokens.
+
 - As a rule two prompts that differ anywhere in that prefix take different keys, so they spread over the workers.
+
 - A load bound can pass the key's owner over: [`consistent-hash`](stages.md#consistent-hash) has its two parameters.
-- `least-requests` places a request when no key can be used. [A ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) has a ring's other rules.
-- A sessions rule added to the binding can pin the key of `x-smg-routing-key`. It pins no prefix's key.
+
+- `least-requests` places a request when no key can be used.
+  [A ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) has a ring's other rules.
+
+- A sessions rule added to the binding can pin the key of `x-smg-routing-key`.
+  It pins no prefix's key.
 
 <!-- preset: prefix_hash -->
 ```yaml
@@ -217,12 +270,19 @@ bindings:
 
 ### `manual`
 
-The picker `manual` places by the binding's sessions rule: its assignment and its pins. The rule can pin the key that the host resolves from the header `x-smg-routing-key`. The profile names no scorer.
+The picker `manual` places by the binding's sessions rule: its assignment and its pins.
+The rule can pin the key that the host resolves from the header `x-smg-routing-key`.
+The profile names no scorer.
 
-- As a rule a key seen for the first time takes a random worker. So does a request with no key, which takes no pin.
+- As a rule a key seen for the first time takes a random worker.
+  So does a request with no key, which takes no pin.
+
 - Where the filters leave no worker, a fallback can place the request with no pin: [When no worker is left](guarantees.md#when-no-worker-is-left) has it.
+
 - The rule sweeps idle keys every 60 seconds.
+
 - An `inflight_cap` of 65535 means no cap.
+
 - [Sessions](policy-spec.md#sessions) has each field's rule.
 
 <!-- preset: manual -->
@@ -247,13 +307,20 @@ bindings:
 
 ### `cache_aware`
 
-Four scorers blend cache warm-up, prefix reuse and least load. The picker is `best` with a sample of 16.
+Four scorers blend cache warm-up, prefix reuse and least load.
+The picker is `best` with a sample of 16.
 
 - The bare `kv-pressure` leaves its gate off: [`kv-pressure`](stages.md#kv-pressure) has the two limits.
-- The prefix stage names no `source`, so it reads `merged`. [`prefix-affinity`](stages.md#prefix-affinity) has the three values.
+
+- The prefix stage names no `source`, so it reads `merged`.
+  [`prefix-affinity`](stages.md#prefix-affinity) has the three values.
+
 - [`warmup-slice`](stages.md#warmup-slice) says which workers a request warms, and when it warms none.
+
 - [`best` with a sample](stages.md#best-with-a-sample) says when the picker draws its sample.
+
 - [The record of sent prefixes](embedding.md#the-record-of-sent-prefixes) says what the engine records for a profile that reads sent prefixes.
+
 - The stock controller can ask a gRPC engine for its cache events: [Cargo features](embedding.md#cargo-features) says through which row.
 
 <!-- preset: cache_aware -->
@@ -276,7 +343,8 @@ bindings:
 
 ### `bucket`
 
-The scorer groups prefill prompts by size. The standalone controller serves this preset.
+The scorer groups prefill prompts by size.
+The standalone controller serves this preset.
 
 <!-- preset: bucket -->
 ```yaml

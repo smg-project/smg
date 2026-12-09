@@ -375,6 +375,21 @@ impl ConversationItemStorage for BoundedConversationItemStorage {
             .await
     }
 
+    async fn list_page(
+        &self,
+        conversation_id: &ConversationId,
+        params: ListParams,
+    ) -> ConversationItemResult<(Vec<ConversationItem>, bool)> {
+        // The page read is the store's list read: it runs under that operation's name.
+        self.bound
+            .run(
+                "list_items",
+                self.inner.list_page(conversation_id, params),
+                ConversationItemStorageError::Timeout,
+            )
+            .await
+    }
+
     async fn get_item(
         &self,
         item_id: &ConversationItemId,

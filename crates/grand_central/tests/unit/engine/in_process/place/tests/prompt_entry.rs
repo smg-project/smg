@@ -54,10 +54,7 @@ impl<'a> Entry<'a> {
 impl PromptEntry for Entry<'_> {
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
         self.asked.set(self.asked.get() + 1);
-        Some(TokenKey {
-            tokens: Cow::Borrowed(self.tokens),
-            marker: 0,
-        })
+        Some(TokenKey::of(Cow::Borrowed(self.tokens), 0))
     }
 }
 
@@ -145,7 +142,7 @@ fn lent_in_order() -> (&'static InProcess, Arc<TokenTree>, Heard) {
 
 /// The workers `tree` holds `tokens` whole for, by their ids. A page is
 /// sixteen tokens, and every prompt here is whole pages.
-fn holders(tree: &TokenTree, tokens: &[u32]) -> Vec<WorkerId> {
+pub(super) fn holders(tree: &TokenTree, tokens: &[u32]) -> Vec<WorkerId> {
     let found = tree.match_prefix_with_counts(tokens);
     if found.matched_token_count < tokens.len() {
         return Vec::new();
@@ -423,8 +420,12 @@ fn a_prompt_is_stored_for_the_worker_its_rule_admits() {
 }
 
 /// A request whose route's rule takes no worker is shed under the rule's
-/// name behind one decision, and that decision leaves no holder in the
-/// tree: the call could send to none of its targets.
+/// name, and no holder is left in the tree. The profile's stages order by
+/// their rows, so the rule is asked of the list ahead of a decision: a
+/// rule that takes no worker there is shed with no decision made. One that
+/// takes every worker there and none at a pick is shed behind one
+/// decision, which leaves no holder: the call could send to none of its
+/// targets.
 ///
 /// The classic router asks its policy for nothing over a list its rule
 /// emptied (`model_gateway/src/routers/common/placement.rs:504-509`,
@@ -436,24 +437,38 @@ fn a_call_shed_under_the_rules_name_leaves_no_holder() {
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
     let tokens: Vec<u32> = (0..256).collect();
-    let entry = Entry::of(&tokens);
-    let admits = |_: &dyn Worker| false;
-    let request = stating(&members, &entry, Some(&admits));
-    let shed = Unplaced::Shed {
+    let shed = || Unplaced::Shed {
         reason: ShedReason::NoEndpoints,
         emptied_by: "admits",
         retry_after_secs: 1,
         side: None,
     };
-    assert_eq!(engine.place(&request).err(), Some(shed));
+    let entry = Entry::of(&tokens);
+    let admits = |_: &dyn Worker| false;
+    let request = stating(&members, &entry, Some(&admits));
+    assert_eq!(engine.place(&request).err(), Some(shed()));
+    assert_eq!(entry.asked.get(), 0, "no decision");
+    assert!(tree.get_tenant_token_counts().is_empty());
+
+    // The list's eight answers ahead of the decision pass, and no later one.
+    let calls = Cell::new(0);
+    let turns = |_: &dyn Worker| {
+        calls.set(calls.get() + 1);
+        calls.get() <= 8
+    };
+    let entry = Entry::of(&tokens);
+    let request = stating(&members, &entry, Some(&turns));
+    assert_eq!(engine.place(&request).err(), Some(shed()));
     assert_eq!(entry.asked.get(), 1, "one decision");
     assert!(tree.get_tenant_token_counts().is_empty());
 }
 
 /// A call that decides again asks the entry once for each of its
 /// decisions, and the tree stores the prompt once, for the worker the call
-/// sends to. The route's rule takes one worker here, the one a retry
-/// tried: the first decision passes it over, the rule refuses that
+/// sends to. The route's rule takes every worker while the call asks it
+/// of the list ahead of its first decision, and from then on one worker
+/// alone, the one a retry tried. The first decision passes that worker
+/// over, the rule refuses that
 /// decision's targets, which stores nothing, and the second decision is
 /// held to the rule's worker ([`hold_to_rule`]).
 #[test]
@@ -465,7 +480,11 @@ fn a_call_that_decides_again_asks_the_entry_once_a_decision() {
     let tokens: Vec<u32> = (0..256).collect();
     let entry = Entry::of(&tokens);
     let only = worker_id(list[15].as_ref());
-    let admits = |worker: &dyn Worker| worker_id(worker) == only;
+    let calls = Cell::new(0);
+    let admits = |worker: &dyn Worker| {
+        calls.set(calls.get() + 1);
+        calls.get() <= 16 || worker_id(worker) == only
+    };
     let tried = [only];
     let retry = PlaceRequest {
         attempt: 1,
@@ -480,7 +499,9 @@ fn a_call_that_decides_again_asks_the_entry_once_a_decision() {
 
 /// A rule that panics inside the tree's lookup passes its panic to the
 /// caller, as a rule's panic does where the walk asks it. The rule here
-/// panics once and admits every worker behind that: the first call still
+/// takes the list's four workers ahead of the decision, panics once
+/// inside the lookup and admits every worker behind that: the first call
+/// still
 /// ends in the panic, with no later target asked, nothing stored in the
 /// tree and nothing left unheard. The request placed again goes through.
 #[test]
@@ -494,14 +515,14 @@ fn a_rule_that_panics_inside_the_lookup_passes_its_panic_to_the_caller() {
     let calls = Cell::new(0);
     let admits = |_: &dyn Worker| {
         calls.set(calls.get() + 1);
-        assert!(calls.get() > 1, "this rule panics once");
+        assert!(calls.get() != 5, "this rule panics once");
         true
     };
     let request = stating(&members, &entry, Some(&admits));
     let placed = catch_unwind(AssertUnwindSafe(|| engine.place(&request).is_ok()));
     assert!(placed.is_err(), "the rule's panic reaches the caller");
     assert_eq!(entry.asked.get(), 1, "one decision");
-    assert_eq!(calls.get(), 1, "no target is asked behind the panic");
+    assert_eq!(calls.get(), 5, "no target is asked behind the panic");
     assert!(tree.get_tenant_token_counts().is_empty());
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 
@@ -510,11 +531,16 @@ fn a_rule_that_panics_inside_the_lookup_passes_its_panic_to_the_caller() {
 }
 
 /// A request decided inside a lent tree asks its route's rule of a target
-/// once: the answer the lookup was given is the pick's. The first turn asks
-/// it of the worker it is placed on, and of no other. The next turn's first
-/// target is that worker, which the rule now refuses: the rule is asked of
+/// once: the answer the lookup was given is the pick's. The profile's
+/// stages order by their rows, so the rule is asked of the list's workers
+/// ahead of the decision, in the list's order. The first turn then asks it
+/// of the worker it is placed on, and of no other. The next turn's first
+/// target is that worker, which the rule refuses at its pick alone: the
+/// rule is asked of
 /// it and of the target behind it, once each, and the tree names the
-/// second alone.
+/// second alone. A rule that refuses a worker from the first leaves it out
+/// of the decision: the third turn's rule refuses the prompt's holder so,
+/// and is asked of the list and of one target.
 ///
 /// The classic policy asks the rule of each candidate once, ahead of its
 /// policy (`model_gateway/src/routers/common/placement.rs:504-509`).
@@ -524,20 +550,25 @@ fn a_rule_is_asked_of_a_target_once_a_decision() {
     let engine = hosted(engine);
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
+    let listed: Vec<WorkerId> = list.iter().map(|one| worker_id(one.as_ref())).collect();
+    let behind_the_list = |picks: &[WorkerId]| [&listed[..], picks].concat();
     let asked = RefCell::new(Vec::new());
-    let refused = Cell::new(None);
+    // The worker the rule refuses, and how many of a call's answers pass
+    // ahead of its refusal.
+    let refused = Cell::new((None, 0));
     let admits = |worker: &dyn Worker| {
         let id = worker_id(worker);
         asked.borrow_mut().push(id);
-        refused.get() != Some(id)
+        let (refused, passed) = refused.get();
+        refused != Some(id) || asked.borrow().len() <= passed
     };
     let first: Vec<u32> = (0..256).collect();
     let entry = Entry::of(&first);
     let request = stating(&members, &entry, Some(&admits));
     let placed = engine.place(&request).expect("a placement").id();
-    assert_eq!(*asked.borrow(), [placed]);
+    assert_eq!(*asked.borrow(), behind_the_list(&[placed]));
 
-    refused.set(Some(placed));
+    refused.set((Some(placed), 8));
     asked.borrow_mut().clear();
     let next: Vec<u32> = (0..512).collect();
     let entry = Entry::of(&next);
@@ -545,8 +576,23 @@ fn a_rule_is_asked_of_a_target_once_a_decision() {
     let moved = engine.place(&request).expect("a placement").id();
     assert_eq!(entry.asked.get(), 1, "one decision");
     assert_ne!(moved, placed);
-    assert_eq!(*asked.borrow(), [placed, moved]);
+    assert_eq!(*asked.borrow(), behind_the_list(&[placed, moved]));
     assert_eq!(holders(&tree, &next), [moved]);
+
+    // The worker that holds the prompt whole is refused from the first:
+    // the decision is made among the other seven, and the rule is asked
+    // of its one target, which the tree then names beside the holder.
+    refused.set((Some(moved), 0));
+    asked.borrow_mut().clear();
+    let entry = Entry::of(&next);
+    let request = stating(&members, &entry, Some(&admits));
+    let among = engine.place(&request).expect("a placement").id();
+    assert_eq!(entry.asked.get(), 1, "one decision");
+    assert_ne!(among, moved);
+    assert_eq!(*asked.borrow(), behind_the_list(&[among]));
+    let mut both = [among, moved];
+    both.sort_unstable_by_key(|id| id.0);
+    assert_eq!(holders(&tree, &next), both);
 }
 
 /// A target that cannot be sent to is passed over inside the lookup: the
@@ -576,7 +622,8 @@ fn a_target_that_cannot_be_sent_to_is_passed_over_inside_the_lookup() {
 
 /// The decision whose lookup the rule panicked in is given up by name
 /// before the panic goes on: the stage that heard its lease issued hears
-/// it released, and no lease is left behind.
+/// it released, and no lease is left behind. The rule takes the list's
+/// four workers ahead of the decision, and panics from then on.
 #[test]
 fn a_rule_that_panics_inside_the_lookup_leaves_no_lease_behind() {
     let (engine, tree, heard) = lent_in_order();
@@ -584,8 +631,10 @@ fn a_rule_that_panics_inside_the_lookup_leaves_no_lease_behind() {
     let members = PublishedList::new(Arc::clone(&list));
     let tokens: Vec<u32> = (0..256).collect();
     let entry = Entry::of(&tokens);
+    let calls = Cell::new(0);
     let admits = |_: &dyn Worker| {
-        assert!(tokens.is_empty(), "this rule panics");
+        calls.set(calls.get() + 1);
+        assert!(calls.get() <= 4, "this rule panics");
         true
     };
     let request = stating(&members, &entry, Some(&admits));
@@ -600,7 +649,7 @@ fn a_rule_that_panics_inside_the_lookup_leaves_no_lease_behind() {
 
 /// `holder`'s cache events store the prompt `tokens` whole in `index`, by
 /// the hashes `engine` reads a prompt under.
-fn stores(engine: &InProcess, index: &ChainIndex, holder: &dyn Worker, tokens: &[u32]) {
+pub(super) fn stores(engine: &InProcess, index: &ChainIndex, holder: &dyn Worker, tokens: &[u32]) {
     let number = index.intern_worker(holder.url()).expect("a worker number");
     let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
     let mut stated = RequestFacts::default();
@@ -931,6 +980,10 @@ fn a_text_is_hashed_where_a_lookup_reads_its_hashes() {
     let first = asked.expect("a placement").id();
     let hashed = matches!(call.whole.get(), Some(Some(_)));
     assert!(hashed, "the column's fill hashed them");
+    // The repeats read the workers' real admission times, as the one
+    // call does: the list's eight are admitted in one step and the
+    // repeats follow at once, inside the warm-up window of sixty
+    // seconds. No run that stalls between them was tried.
     for turn in 0..16 {
         let again = column.place(&request).expect("a placement");
         assert_eq!(again.id(), first, "turn {turn}");

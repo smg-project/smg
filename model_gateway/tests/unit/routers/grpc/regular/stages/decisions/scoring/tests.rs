@@ -65,7 +65,7 @@ fn request() -> DecisionsRequest {
 
 #[tokio::test]
 async fn matches_pinned_native_prompts_and_contextual_label_ids() {
-    let (prompts, _) = prepare_decisions(&request(), tokenizer(TEMPLATE), false)
+    let (prompts, _) = prepare_decisions(&request(), tokenizer(TEMPLATE))
         .await
         .unwrap();
     assert_eq!(prompts.len(), 3);
@@ -83,7 +83,7 @@ async fn preserves_structured_evidence_instead_of_joining_text() {
     let mut raw = serde_json::to_value(request()).unwrap();
     raw["input"] = json!([{"role":"user","content":[{"type":"input_text","text":"A"},{"type":"input_text","text":"B"}]}]);
     let request = serde_json::from_value(raw).unwrap();
-    let (prompts, _) = prepare_decisions(&request, tokenizer(TEMPLATE), false)
+    let (prompts, _) = prepare_decisions(&request, tokenizer(TEMPLATE))
         .await
         .unwrap();
     assert!(prompts[0].text.starts_with("<user>[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"A\"},{\"type\":\"input_text\",\"text\":\"B\"}]}]\n\n"));
@@ -94,7 +94,7 @@ async fn uses_native_pair_labels_for_more_than_twenty_six_choices() {
     let mut raw = serde_json::to_value(request()).unwrap();
     raw["questions"] = json!([{"type":"choice","instructions":"Choose.","choices":(0..27).map(|i| json!({"value":format!("value{i}")})).collect::<Vec<_>>()}]);
     let request = serde_json::from_value(raw).unwrap();
-    let (prompts, _) = prepare_decisions(&request, tokenizer(TEMPLATE), false)
+    let (prompts, _) = prepare_decisions(&request, tokenizer(TEMPLATE))
         .await
         .unwrap();
     assert!(prompts[0].text.contains("\nAA: o0 -"));
@@ -105,7 +105,7 @@ async fn uses_native_pair_labels_for_more_than_twenty_six_choices() {
 #[tokio::test]
 async fn rejects_labels_that_change_the_prompt_boundary() {
     let template = "{% for message in messages %}{{ message.content }}{% endfor %}prefix";
-    let result = prepare_decisions(&request(), tokenizer(template), false).await;
+    let result = prepare_decisions(&request(), tokenizer(template)).await;
     assert!(result.err().unwrap().contains("distinct token"));
 }
 
@@ -117,8 +117,72 @@ async fn rejects_reasoning_that_cannot_be_disabled() {
         "{% for message in messages %}{{ message.content }}{% endfor %}<assistant>◁think▷",
         "{% for message in messages %}{{ message.content }}{% endfor %}<assistant><|START_THINKING|>",
     ] {
-        let result = prepare_decisions(&request(), tokenizer(template), false).await;
+        let result = prepare_decisions(&request(), tokenizer(template)).await;
         assert!(result.err().unwrap().contains("reasoning"));
+    }
+}
+
+/// A template may strip completed reasoning and leave a marker-free generation prompt.
+/// R1 and V3 use the same output format but only R1 requires a closed thought here.
+#[tokio::test]
+async fn decisions_preparation_scores_an_answer_only_at_its_first_token() {
+    use crate::routers::grpc::{
+        common::stages::PipelineStage,
+        context::{PreparationOutput, RequestContext},
+        regular::stages::{decisions::DecisionsPreparationStage, testing::components},
+    };
+    const STRIPPED: &str = "{% for message in messages %}<{{ message.role }}>{{ message.content }}</{{ message.role }}>{% endfor %}{% if add_generation_prompt %}<assistant>{% endif %}";
+    let closed = STRIPPED.replace("<assistant>", "<assistant><think></think>");
+    for (model, template, scores) in [
+        ("deepseek-ai/DeepSeek-R1-0528", STRIPPED, false),
+        ("deepseek-ai/DeepSeek-V3-0324", STRIPPED, true),
+        ("deepseek-ai/DeepSeek-R1-0528", closed.as_str(), true),
+        ("deepseek-ai/DeepSeek-V3-0324", TEMPLATE, true),
+        ("moonshotai/Kimi-K2-Thinking", STRIPPED, false),
+        ("Qwen/Qwen3-4B-Thinking-2507", STRIPPED, false),
+        ("MiniMaxAI/MiniMax-M2.5", STRIPPED, false),
+        ("stepfun-ai/step3", STRIPPED, false),
+    ] {
+        let components = components();
+        let tokenizer = tokenizer(template);
+        components
+            .tokenizer_registry
+            .load(model, model, model, || async move { Ok(tokenizer) })
+            .await
+            .unwrap();
+        let mut request = request();
+        request.model = model.to_owned();
+        let mut ctx =
+            RequestContext::for_decisions(Arc::new(request), None, model.to_owned(), components);
+        let result = DecisionsPreparationStage.execute(&mut ctx).await;
+        if scores {
+            assert!(result.is_ok(), "{model}");
+            assert!(
+                matches!(
+                    ctx.state.preparation,
+                    Some(PreparationOutput::Decisions { .. })
+                ),
+                "{model}"
+            );
+        } else {
+            let refusal = result.unwrap_err();
+            assert_eq!(refusal.status(), http::StatusCode::BAD_REQUEST, "{model}");
+            let bytes = axum::body::to_bytes(refusal.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body["error"]["code"], "unsupported_decisions_request",
+                "{model}: {body}"
+            );
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("close the reasoning block"),
+                "{model}: {body}"
+            );
+        }
     }
 }
 
@@ -185,16 +249,18 @@ async fn short_probes_after_a_spent_share_stay_in_place() {
 #[tokio::test]
 async fn rejects_deferred_encoders_before_label_scoring() {
     let tokenizer = Arc::new(MockTokenizer::new().with_deferred_chat_ids(vec![1]));
-    let result = prepare_decisions(&request(), tokenizer, false).await;
+    let result = prepare_decisions(&request(), tokenizer).await;
     assert!(result.err().unwrap().contains("deferred encode"));
 }
 
 #[tokio::test]
-async fn always_reasoning_parser_requires_an_explicitly_closed_block() {
-    let result = prepare_decisions(&request(), tokenizer(TEMPLATE), true).await;
+async fn a_reasoning_first_checkpoint_requires_an_explicitly_closed_block() {
+    let mut request = request();
+    request.model = "deepseek-ai/DeepSeek-R1".into();
+    let result = prepare_decisions(&request, tokenizer(TEMPLATE)).await;
     assert!(result.err().unwrap().contains("reasoning"));
     let template = "{% for message in messages %}<{{ message.role }}>{{ message.content }}</{{ message.role }}>{% endfor %}{% if add_generation_prompt %}<assistant><think></think>{% endif %}";
-    assert!(prepare_decisions(&request(), tokenizer(template), true)
+    assert!(prepare_decisions(&request, tokenizer(template))
         .await
         .is_ok());
 }
@@ -205,18 +271,18 @@ async fn validates_suffixed_reasoning_markers_at_the_answer_position() {
         "{% for message in messages %}{{ message.content }}{% endfor %}<assistant><think:6124c78e>",
         "{% for message in messages %}{% if message.role == 'assistant' %}<think:6124c78e>{% endif %}{{ message.content }}{% endfor %}{% if add_generation_prompt %}<assistant>{% endif %}",
     ] {
-        let result = prepare_decisions(&request(), tokenizer(template), false).await;
+        let result = prepare_decisions(&request(), tokenizer(template)).await;
         assert!(result.err().unwrap().contains("reasoning"));
     }
     let closed = "{% for message in messages %}{{ message.content }}{% endfor %}<assistant><think:6124c78e></think:6124c78e>";
-    assert!(prepare_decisions(&request(), tokenizer(closed), true)
-        .await
-        .is_ok());
+    let mut request = request();
+    request.model = "deepseek-ai/DeepSeek-R1".into();
+    assert!(prepare_decisions(&request, tokenizer(closed)).await.is_ok());
 }
 
 #[tokio::test]
 async fn normalizes_selected_logprobs_stably_and_maps_native_confidence() {
-    let (_, scoring) = prepare_decisions(&request(), tokenizer(TEMPLATE), false)
+    let (_, scoring) = prepare_decisions(&request(), tokenizer(TEMPLATE))
         .await
         .unwrap();
     let response = finish_decisions(
@@ -246,7 +312,7 @@ async fn normalizes_selected_logprobs_stably_and_maps_native_confidence() {
 
 #[tokio::test]
 async fn rejects_missing_extra_and_nonfinite_scoring_results() {
-    let (_, scoring) = prepare_decisions(&request(), tokenizer(TEMPLATE), false)
+    let (_, scoring) = prepare_decisions(&request(), tokenizer(TEMPLATE))
         .await
         .unwrap();
     for rows in [

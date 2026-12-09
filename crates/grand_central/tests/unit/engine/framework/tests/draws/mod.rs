@@ -1,0 +1,1388 @@
+use super::*;
+
+#[cfg(feature = "in-process")]
+mod claims;
+mod fewest_sessions;
+mod named_rows;
+mod refused_rows;
+mod rotations;
+
+/// The fleets a draw is held against the whole pass over: every row
+/// ready, one in seventeen not, every second not, one row ready, none.
+const REFUSED: [fn(u32) -> bool; 5] = [
+    |_| false,
+    |i| i % 17 == 5,
+    |i| i % 2 == 1,
+    |i| i != 6,
+    |_| true,
+];
+
+#[test]
+fn a_draw_hands_out_only_rows_the_whole_pass_keeps() {
+    let mut drew = 0u32;
+    let mut widened = 0u32;
+    const NAMES: [&str; 5] = [
+        "passthrough",
+        "random",
+        "round_robin",
+        "power_of_two",
+        "power_of_two/requests",
+    ];
+    let mut drew_by = [0u32; NAMES.len()];
+    for (which, name) in NAMES.into_iter().enumerate() {
+        // Round robin turns a rotation at each decision: the pass that
+        // answers for it runs on a twin, so neither turns the other's.
+        let (engine, twin) = (preset(name), preset(name));
+        for rows in [8u32, 9, 17, 64, 257] {
+            for (fleet, refused) in REFUSED.into_iter().enumerate() {
+                let pool = pool_of(rows, refused);
+                for seed in 0..40u64 {
+                    // Every third request already tried a row: the
+                    // soft filter is asked of the rows drawn too.
+                    let tried = [pool[(seed as usize * 7) % pool.len()].id];
+                    let facts = RequestFacts {
+                        tried: if seed % 3 == 0 { &tried } else { &[] },
+                        ..request(seed ^ u64::from(rows) << 32)
+                    };
+                    let untried = |c: &&Candidate| !facts.tried.contains(&c.id);
+                    let ready = || pool.iter().filter(|c| c.health.healthy);
+                    // What the pass keeps: the ready rows not tried, or
+                    // every ready row when that leaves none.
+                    let kept: Vec<u32> = if ready().any(|c| untried(&c)) {
+                        ready().filter(untried).map(|c| c.position).collect()
+                    } else {
+                        ready().map(|c| c.position).collect()
+                    };
+                    let got = drawn(&engine, &facts, &pool);
+                    let want = whole_pass(&twin, &facts, &pool);
+                    let at = format!("{name}, {rows} rows, fleet {fleet}, seed {seed}");
+                    assert_eq!(got.trace().seed, facts.seed, "{at}: the request's seed");
+                    if kept.is_empty() {
+                        assert_eq!(got, want, "{at}: a shed is the whole pass's own");
+                        continue;
+                    }
+                    let pick = got.pick().unwrap_or_else(|| panic!("{at}: a pick"));
+                    if pick.trace.drew_first() {
+                        drew += 1;
+                        drew_by[which] += 1;
+                        assert_eq!(pick.trace.survivors.get(), None, "{at}: no count");
+                    } else {
+                        widened += 1;
+                        assert_eq!(pick.trace.survivors.get(), Some(kept.len() as u32), "{at}");
+                    }
+                    let (got, want) = (positions(&got), positions(&want));
+                    assert!(
+                        got.iter().all(|row| kept.contains(row)),
+                        "{at}: {got:?} holds a row a filter refuses (kept {kept:?})"
+                    );
+                    let mut once = got.clone();
+                    once.sort_unstable();
+                    once.dedup();
+                    assert_eq!(once.len(), got.len(), "{at}: a row handed out twice");
+                    assert!(got.len() <= want.len(), "{at}: {got:?} against {want:?}");
+                    if fleet == 0 && facts.tried.is_empty() {
+                        assert_eq!(got.len(), want.len(), "{at}: every target, no row refused");
+                    }
+                    if name == "passthrough" {
+                        assert_eq!(got, want[..got.len()], "{at}: row for row");
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        drew > 1_000 && widened > 100,
+        "{drew} drew, {widened} widened"
+    );
+    // Each of the five draws, the requests form of `power_of_two` too.
+    assert!(
+        drew_by.iter().all(|&drew| drew > 100),
+        "{drew_by:?} drew, by picker"
+    );
+}
+
+#[test]
+fn a_pool_under_the_draws_size_is_read_whole() {
+    for name in ["passthrough", "random", "round_robin", "power_of_two"] {
+        let engine = preset(name);
+        let facts = request(3);
+        let under = pool_of(DRAW_FROM as u32 - 1, |_| false);
+        let trace = *drawn(&engine, &facts, &under).trace();
+        assert!(!trace.drew_first(), "{name}");
+        assert_eq!(trace.survivors.get(), Some(DRAW_FROM as u32 - 1), "{name}");
+        let at = pool_of(DRAW_FROM as u32, |_| false);
+        let trace = *drawn(&engine, &facts, &at).trace();
+        assert!(trace.drew_first(), "{name}");
+        assert_eq!(
+            trace.survivors.get(),
+            None,
+            "{name}: a draw counts no survivor"
+        );
+    }
+}
+
+/// A picker that draws two rows is asked to draw before the pool's records
+/// are written from its own floor on, under the draw's size, and every
+/// other picker of the written road from the draw's size. Over a pool
+/// between the two the draw is the whole pass's rule: with every row ready
+/// it hands out the pass's targets in the pass's order, writes two records
+/// and counts no survivor; with rows refused it hands out rows the pass
+/// keeps, as many as the pass, a draw that lands on a refused row gives up
+/// at that row, and the pass behind it hands out its own pick of the seed;
+/// and a pool that keeps one row or none is the pass's own.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_pick_of_two_draws_over_a_small_pool_before_its_records_are_written() {
+    const PAIRS: [&str; 2] = ["power_of_two", "power_of_two/requests"];
+    let (shared, cx) = (PoolFacts::default(), Constraints::default());
+    let sizes = [
+        WRITTEN_PAIR_FROM - 1,
+        WRITTEN_PAIR_FROM,
+        DRAW_FROM - 1,
+        DRAW_FROM,
+    ];
+    for name in ["passthrough", "random", "round_robin"]
+        .into_iter()
+        .chain(PAIRS)
+    {
+        let from = if PAIRS.contains(&name) {
+            WRITTEN_PAIR_FROM
+        } else {
+            DRAW_FROM
+        };
+        let engine = preset(name);
+        for rows in sizes {
+            let asked = engine.drawn_for(&request(3), &shared, rows).is_some();
+            assert_eq!(asked, rows >= from, "{name} over {rows} rows");
+        }
+    }
+    let (mut same, mut gave_up) = (0u32, 0u32);
+    for name in PAIRS {
+        let engine = preset(name);
+        // The decision over the same rows handed written (the whole pass,
+        // under the draw's size), the draw's over rows written as it asks
+        // about them, and the records it wrote.
+        let both = |facts: &RequestFacts<'_>, pool: &[Candidate]| {
+            let want = drawn(&engine, facts, pool);
+            let draw = engine.drawn_for(facts, &shared, pool.len());
+            let mut written = 0u32;
+            let mut write = |fixed: &Candidate, row: &mut Candidate| {
+                written += 1;
+                *row = *fixed;
+            };
+            let mut buffer = vec![Candidate::default(); pool.len()];
+            let got = engine.decide_drawn::<false>(
+                draw.expect("a pair's draw"),
+                facts,
+                &shared,
+                pool,
+                &mut buffer,
+                &mut write,
+                &cx,
+                &mut Scratch::new(),
+            );
+            (got, want, written)
+        };
+        for rows in WRITTEN_PAIR_FROM..DRAW_FROM {
+            for (fleet, refused) in REFUSED.into_iter().enumerate() {
+                let pool = pool_of(rows as u32, refused);
+                // The same fleet with a count of its own on every row: no
+                // two rows tie.
+                let mut loaded = pool.clone();
+                for row in &mut loaded {
+                    row.in_flight = row.position;
+                }
+                for seed in 0..64u64 {
+                    let facts = request(seed ^ (rows as u64) << 32);
+                    let at = format!("{name}, {rows} rows, fleet {fleet}, seed {seed}");
+                    let (got, want, written) = both(&facts, &pool);
+                    let kept = pool.iter().filter(|c| c.health.healthy).count();
+                    if kept < 2 {
+                        assert_eq!(positions(&got), positions(&want), "{at}: the pass's own");
+                        assert_eq!(got.pick().is_some(), kept == 1, "{at}");
+                        continue;
+                    }
+                    let (got_rows, want_rows) = (positions(&got), positions(&want));
+                    assert_eq!(got_rows.len(), 2, "{at}: the pick and its alternate");
+                    assert_eq!(want_rows.len(), 2, "{at}: the pass hands out two");
+                    assert_ne!(got_rows[0], got_rows[1], "{at}: a row handed out twice");
+                    assert!(
+                        got_rows.iter().all(|&row| !refused(row)),
+                        "{at}: {got_rows:?} holds a row a filter refuses"
+                    );
+                    if fleet != 0 {
+                        // A draw that stands was refused no row and wrote
+                        // its two alone. One that lands on a refused row
+                        // gives up there, and the pass behind it reads the
+                        // stream as it came: its pick of the seed is the
+                        // one it makes with no draw before it.
+                        if got.trace().survivors.get().is_none() {
+                            assert_eq!(written, 2, "{at}: two records of {rows}");
+                        } else {
+                            assert_eq!(got_rows, want_rows, "{at}: the pass's own pick");
+                            gave_up += 1;
+                        }
+                        continue;
+                    }
+                    // Every row ready: the two rows drawn are the pass's
+                    // two, in the pass's order. Tied, as here, both order
+                    // them by the request's own seed.
+                    assert_eq!(written, 2, "{at}: two records of {rows}");
+                    assert_eq!(got.trace().survivors.get(), None, "{at}: no count");
+                    let counted = want.trace().survivors.get();
+                    assert_eq!(counted, Some(rows as u32), "{at}: the pass counts");
+                    assert_eq!(got_rows, want_rows, "{at}: the pass's two rows");
+                    // And where they do not tie the better leads in both.
+                    let (got, want, _) = both(&facts, &loaded);
+                    assert_eq!(positions(&got), positions(&want), "{at}: the pass's order");
+                    same += 1;
+                }
+            }
+        }
+    }
+    let sizes = (DRAW_FROM - WRITTEN_PAIR_FROM) as u32;
+    assert_eq!(same, 2 * sizes * 64, "the decisions over a ready pool");
+    assert!(gave_up > 0, "no draw gave up at a refused row");
+}
+
+#[test]
+fn a_profile_with_a_stage_that_is_not_row_wise_never_draws() {
+    /// A filter that keeps every row and does not say its word on one
+    /// row is its whole word: a plugin's filter is such a one.
+    #[derive(Debug)]
+    struct Whole;
+    impl Filter for Whole {
+        fn name(&self) -> &'static str {
+            "whole"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+    }
+    // A scorer that does not say it may be handed drawn rows, as a
+    // plugin's does not.
+    let engine = Engine::new(
+        vec![Profile {
+            name: "two".into(),
+            filters: vec![Box::new(Healthy)],
+            scorers: vec![WeightedScorer {
+                scorer: Box::new(Handed(Arc::default())),
+                weight: 1.0,
+            }],
+            picker: Box::new(PowerOfTwo),
+        }],
+        vec![single_binding()],
+        1,
+        Needs::default(),
+    );
+    let pool = pool_of(64, |_| false);
+    let trace = *drawn(&engine, &request(1), &pool).trace();
+    assert!(!trace.drew_first());
+    assert_eq!(trace.survivors.get(), Some(64));
+    // Nor does a picker that compares every survivor.
+    let trace = *drawn(&preset("least_load"), &request(1), &pool).trace();
+    assert!(!trace.drew_first());
+    // Nor does a filter that is not row-wise, under a picker that draws
+    // and at the first size it draws from.
+    let engine = Engine::new(
+        vec![Profile {
+            name: "whole".into(),
+            filters: vec![Box::new(Healthy), Box::new(Whole)],
+            scorers: Vec::new(),
+            picker: Box::new(Passthrough),
+        }],
+        vec![single_binding()],
+        1,
+        Needs::default(),
+    );
+    let pool = pool_of(DRAW_FROM as u32, |_| false);
+    let trace = *drawn(&engine, &request(1), &pool).trace();
+    assert!(!trace.drew_first());
+    assert_eq!(trace.survivors.get(), Some(DRAW_FROM as u32));
+}
+
+/// A pick of two over `least-requests`, as a document of an operator's own
+/// writes it, over the healthy rows.
+fn two_by_requests() -> Engine {
+    let profile = Profile {
+        name: "two".into(),
+        filters: vec![Box::new(Healthy)],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(LeastRequests),
+            weight: 1.0,
+        }],
+        picker: Box::new(PowerOfTwo),
+    };
+    Engine::new(vec![profile], vec![single_binding()], 1, Needs::default())
+}
+
+/// `least-requests` says it may be handed the rows a picker drew: a row's
+/// count is that row's own, and the counts are normalized over the rows
+/// handed. Under a pick of two the whole pass hands its scorers the two
+/// rows its picker's narrowing draws, so with every row kept the draw
+/// hands out the pass's two rows, at each size a draw is asked from, and
+/// the row with fewer requests leads on both roads. Two rows that tie are
+/// ordered by a value of the seed's stream on each road, a later one
+/// under the draw: either may lead. The draw writes no count of
+/// survivors. Behind refused rows it hands out two rows the filters keep.
+#[test]
+fn a_pick_of_two_over_least_requests_draws_the_whole_passs_two_rows() {
+    let engine = two_by_requests();
+    assert!(draws_first(&engine.profiles[0]));
+    let mut tied = 0u32;
+    for rows in [DRAW_FROM as u32, 64, 512] {
+        // Two rows a count: half of the drawn pairs that are neighbours
+        // tie.
+        let counted = |refused: fn(u32) -> bool| -> Vec<Candidate> {
+            pool_of(rows, refused)
+                .into_iter()
+                .map(|row| Candidate {
+                    in_flight: row.position / 2,
+                    ..row
+                })
+                .collect()
+        };
+        let pool = counted(|_| false);
+        let thinned = counted(|i| i % 17 == 5);
+        for seed in 0..64u64 {
+            let facts = request(seed ^ u64::from(rows) << 32);
+            let at = format!("{rows} rows, seed {seed}");
+            let got = drawn(&engine, &facts, &pool);
+            let want = whole_pass(&engine, &facts, &pool);
+            assert!(got.trace().drew_first(), "{at}: the decision drew");
+            assert_eq!(got.trace().survivors.get(), None, "{at}: no count");
+            assert_eq!(want.trace().survivors.get(), Some(rows), "{at}");
+            let (got, mut want) = (positions(&got), positions(&want));
+            assert_eq!(got.len(), 2, "{at}: the pick and its alternate");
+            if got[0] / 2 == got[1] / 2 {
+                tied += 1;
+                want.sort_unstable_by_key(|row| *row != got[0]);
+            } else {
+                assert!(got[0] / 2 < got[1] / 2, "{at}: the fewer in flight leads");
+            }
+            assert_eq!(got, want, "{at}: the pass's two rows");
+            let got = positions(&drawn(&engine, &facts, &thinned));
+            assert_eq!(got.len(), 2, "{at}: two rows behind refused ones");
+            assert!(got.iter().all(|row| row % 17 != 5), "{at}: {got:?}");
+        }
+    }
+    assert!(tied > 0, "no two drawn rows tied");
+}
+
+/// Behind refused rows a pick of two over `least-requests` keeps its law on
+/// both roads, over 16 rows: the draw draws again past a refused row, the
+/// whole pass draws among the rows it keeps, and each leads with every kept
+/// row alike. Every count is equal here, so the two rows drawn tie.
+#[test]
+fn a_pick_of_two_over_least_requests_is_uniform_behind_refused_rows_on_both_roads() {
+    type Road = fn(&Engine, &RequestFacts<'_>, &[Candidate]) -> Decision;
+    const DECISIONS: u32 = 26_000;
+    let engine = two_by_requests();
+    let pool: Vec<Candidate> = pool_of(16, |i| [3, 7, 11].contains(&i))
+        .into_iter()
+        .map(|c| Candidate { in_flight: 0, ..c })
+        .collect();
+    let roads: [(&str, bool, Road); 2] = [
+        ("the draw", true, drawn),
+        ("the whole pass", false, whole_pass),
+    ];
+    for (road, draws, decide) in roads {
+        let mut first = [0u32; 16];
+        for seed in 0..u64::from(DECISIONS) {
+            let decision = decide(&engine, &request(seed), &pool);
+            assert_eq!(decision.trace().drew_first(), draws, "{road}");
+            first[positions(&decision)[0] as usize] += 1;
+        }
+        // 2,000 a row expected, a standard deviation of 43: five of them.
+        for row in 0..16usize {
+            if [3, 7, 11].contains(&row) {
+                assert_eq!(first[row], 0, "{road}: a refused row handed out");
+            } else {
+                assert!(
+                    first[row].abs_diff(DECISIONS / 13) < 220,
+                    "{road}: {first:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Under 16 rows such a pick is asked by its draw where a host writes its
+/// rows as the draw asks about them, from the first size a pick of two is.
+/// A draw that asks about no refused row writes its two rows alone. One
+/// that lands on a refused row ends there, and the whole pass answers: its
+/// own pick of the seed.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_small_pools_pick_of_two_over_least_requests_ends_its_draw_at_a_refused_row() {
+    let engine = two_by_requests();
+    let (shared, cx) = (PoolFacts::default(), Constraints::default());
+    let (mut stood, mut gave_up) = (0u32, 0u32);
+    for rows in WRITTEN_PAIR_FROM..DRAW_FROM {
+        // One row in five is not ready, and no two rows hold one count.
+        let pool: Vec<Candidate> = pool_of(rows as u32, |i| i % 5 == 2)
+            .into_iter()
+            .map(|row| Candidate {
+                in_flight: row.position,
+                ..row
+            })
+            .collect();
+        for seed in 0..64u64 {
+            let facts = request(seed ^ (rows as u64) << 32);
+            let at = format!("{rows} rows, seed {seed}");
+            // Under the draw's size a decision over rows handed written
+            // is the whole pass's.
+            let want = drawn(&engine, &facts, &pool);
+            let draw = engine.drawn_for(&facts, &shared, pool.len());
+            let mut written = 0u32;
+            let mut write = |fixed: &Candidate, row: &mut Candidate| {
+                written += 1;
+                *row = *fixed;
+            };
+            let mut buffer = vec![Candidate::default(); pool.len()];
+            let got = engine.decide_drawn::<false>(
+                draw.expect("a draw of two"),
+                &facts,
+                &shared,
+                &pool,
+                &mut buffer,
+                &mut write,
+                &cx,
+                &mut Scratch::new(),
+            );
+            let got_rows = positions(&got);
+            assert!(
+                got_rows.iter().all(|row| row % 5 != 2),
+                "{at}: {got_rows:?}"
+            );
+            if got.trace().survivors.get().is_none() {
+                assert_eq!(written, 2, "{at}: two records of {rows}");
+                stood += 1;
+            } else {
+                assert_eq!(got_rows, positions(&want), "{at}: the pass's own pick");
+                gave_up += 1;
+            }
+        }
+    }
+    assert!(stood > 0 && gave_up > 0, "{stood} stood, {gave_up} gave up");
+}
+
+/// A picker that reads no score draws beside `least-requests` as it draws
+/// with no scorer. Over a pool whose every row is kept, `passthrough` and
+/// `random` hand out the whole pass's rows for a seed, row for row: the
+/// draw reads the values of the seed's stream that the pass reads, in the
+/// pass's order. `round-robin` takes turns on both roads: over as many
+/// turns as the pool holds rows, each row leads once.
+#[test]
+fn a_picker_that_reads_no_score_draws_beside_least_requests_as_the_pass_picks() {
+    let beside = |picker: Box<dyn Picker>| {
+        let profile = Profile {
+            name: "beside".into(),
+            filters: vec![Box::new(Healthy)],
+            scorers: vec![WeightedScorer {
+                scorer: Box::new(LeastRequests),
+                weight: 1.0,
+            }],
+            picker,
+        };
+        assert!(draws_first(&profile));
+        Engine::new(vec![profile], vec![single_binding()], 1, Needs::default())
+    };
+    for rows in [DRAW_FROM as u32, 64] {
+        let pool = pool_of(rows, |_| false);
+        let seeded = [
+            ("passthrough", beside(Box::new(Passthrough))),
+            ("random", beside(Box::new(Random))),
+        ];
+        for (name, engine) in seeded {
+            for seed in 0..64u64 {
+                let facts = request(seed ^ u64::from(rows) << 32);
+                let at = format!("{name}, {rows} rows, seed {seed}");
+                let got = drawn(&engine, &facts, &pool);
+                assert!(got.trace().drew_first(), "{at}: the decision drew");
+                let want = whole_pass(&engine, &facts, &pool);
+                assert_eq!(positions(&got), positions(&want), "{at}: row for row");
+            }
+        }
+        // Each road turns a rotation of its own engine's.
+        type Road = fn(&Engine, &RequestFacts<'_>, &[Candidate]) -> Decision;
+        let roads: [(&str, Road); 2] = [("the draw", drawn), ("the whole pass", whole_pass)];
+        for (road, decide) in roads {
+            let engine = beside(Box::<RoundRobin>::default());
+            let mut led = vec![0u32; rows as usize];
+            for turn in 0..u64::from(rows) {
+                let decision = decide(&engine, &request(turn), &pool);
+                led[positions(&decision)[0] as usize] += 1;
+            }
+            assert!(led.iter().all(|&turns| turns == 1), "{road}: {led:?}");
+        }
+    }
+}
+
+/// The word of `least-requests` moves no preset's road: each preset's
+/// profile draws first or does not, as listed, whatever that scorer says.
+/// `prefix_hash` names it under `best` with no sample, which draws nothing,
+/// and no other preset names it. No preset names `fewest-sessions`, so its
+/// word moves none either.
+#[test]
+fn every_preset_draws_first_or_not_as_listed() {
+    const DRAWS: [(&str, bool); 11] = [
+        ("round_robin", true),
+        ("random", true),
+        ("passthrough", true),
+        ("power_of_two", true),
+        ("power_of_two/requests", true),
+        ("least_load", false),
+        ("bucket", false),
+        ("cache_aware", true),
+        ("prefix_hash", false),
+        ("consistent_hashing", false),
+        ("manual", false),
+    ];
+    let said: Vec<(&str, bool)> = DRAWS
+        .into_iter()
+        .map(|(name, _)| {
+            let engine = preset(name);
+            (
+                name,
+                engine.profiles.iter().all(|profile| draws_first(profile)),
+            )
+        })
+        .collect();
+    assert_eq!(said, DRAWS);
+}
+
+/// Beside rows a host named, `best` with a sample draws under
+/// `least-requests` as it draws under the other stages that read a row
+/// alone: the rows drawn and named are costed among themselves, and the
+/// fewest in flight of them leads. Over a pool of more than twice the
+/// sample that is another worker than the whole pass names, which reads
+/// every row: the sample's own trade. A request no row is named for is
+/// decided over the pool whole.
+#[test]
+fn a_sampled_best_draws_under_the_least_requests_stage() {
+    let engine = Engine::new(
+        vec![Profile {
+            name: "sampled".into(),
+            filters: vec![Box::new(Healthy)],
+            scorers: vec![WeightedScorer {
+                scorer: Box::new(LeastRequests),
+                weight: 1.0,
+            }],
+            picker: Box::new(pickers::SampledBest::new(4)),
+        }],
+        vec![Binding {
+            model: "m".into(),
+            profile: 0,
+            ..single_binding()
+        }],
+        1,
+        Needs::default(),
+    );
+    // Fewer requests the further a row's place: no two rows hold the same
+    // count, and the last row holds the fewest of the pool.
+    let pool: Vec<Candidate> = pool_of(64, |_| false)
+        .into_iter()
+        .map(|row| Candidate {
+            in_flight: 64 - row.position,
+            ..row
+        })
+        .collect();
+    let holders = [holding(20, 8)];
+    let mut led = 0;
+    for seed in 0..64u64 {
+        let facts = naming(seed, &holders);
+        let got = drawn(&engine, &facts, &pool);
+        assert!(got.trace().drew_first(), "seed {seed}: the decision drew");
+        let handed = positions(&got);
+        assert_eq!(
+            handed.first(),
+            handed.iter().max(),
+            "seed {seed}: the furthest of the rows handed leads"
+        );
+        led += u32::from(handed.first() == Some(&63));
+        let whole = whole_pass(&engine, &facts, &pool);
+        assert_eq!(positions(&whole).first(), Some(&63), "seed {seed}");
+    }
+    assert!(
+        led < 32,
+        "the pool's least row led {led} of 64 decisions over a sample of four"
+    );
+    let whole = drawn(&engine, &request(1), &pool);
+    assert!(!whole.trace().drew_first(), "no row named: the pool whole");
+    assert_eq!(positions(&whole).first(), Some(&63));
+}
+
+#[test]
+fn the_drawing_pickers_keep_their_law_over_the_rows_the_pass_keeps() {
+    // Thirteen rows kept of sixteen, equal loads: the pick is uniform
+    // over them, under `random` and under a tie of the two drawn.
+    let pool: Vec<Candidate> = pool_of(16, |i| [3, 7, 11].contains(&i))
+        .into_iter()
+        .map(|c| Candidate { in_flight: 0, ..c })
+        .collect();
+    const DECISIONS: u32 = 26_000;
+    for name in ["random", "power_of_two"] {
+        let engine = preset(name);
+        let mut scratch = Scratch::new();
+        let mut first = [0u32; 16];
+        let mut any = [0u32; 16];
+        for seed in 0..u64::from(DECISIONS) {
+            let decision = engine.decide(
+                &request(seed),
+                &PoolFacts::default(),
+                &pool,
+                &Constraints::default(),
+                &mut scratch,
+            );
+            let rows = positions(&decision);
+            first[rows[0] as usize] += 1;
+            for row in rows {
+                any[row as usize] += 1;
+            }
+        }
+        // 2,000 a row expected, a standard deviation of 43: five of them.
+        for row in 0..16usize {
+            if [3, 7, 11].contains(&row) {
+                assert_eq!(any[row], 0, "{name}: a refused row handed out");
+            } else {
+                assert!(
+                    first[row].abs_diff(DECISIONS / 13) < 220,
+                    "{name}: {first:?}"
+                );
+            }
+        }
+        let (low, high) = (any.iter().filter(|n| **n > 0).min(), any.iter().max());
+        let (low, high) = (*low.expect("a row"), *high.expect("a row"));
+        assert!(
+            high - low < high / 10,
+            "{name}: every target, by row: {any:?}"
+        );
+    }
+}
+
+#[test]
+fn an_encode_item_never_draws() {
+    // The `epd` plan's compatibility rule is the whole pass's own: under
+    // an encode profile whose picker draws first, an encode item over a
+    // pool of the draw's size is still read whole, and the incompatible
+    // encoder that leads the pool is handed to nobody.
+    let engine = PolicySpec::epd_presets("passthrough", "least_load", "least_load")
+        .expect("the presets")
+        .validate()
+        .expect("the spec validates");
+    let pool: Vec<Candidate> = (0..16).map(|i| encode_candidate(i, i != 0, true)).collect();
+    let decision = drawn(&engine, &encode_facts(0), &pool);
+    assert_eq!(positions(&decision), [1, 2, 3, 4]);
+    assert!(!decision.trace().drew_first());
+    assert_eq!(decision.trace().survivors.get(), Some(15));
+}
+
+#[test]
+fn a_drawn_decision_replays_from_its_seed_and_a_widened_one_too() {
+    for name in ["random", "power_of_two"] {
+        let engine = preset(name);
+        for (fleet, refused) in REFUSED.into_iter().enumerate() {
+            let pool = pool_of(64, refused);
+            for seed in 0..200 {
+                let facts = request(seed);
+                let first = drawn(&engine, &facts, &pool);
+                assert_eq!(
+                    first,
+                    drawn(&engine, &facts, &pool),
+                    "{name}, fleet {fleet}"
+                );
+            }
+        }
+    }
+}
+
+// ---- a draw the rows a host named join
+
+fn holding(row: u32, overlap_blocks: u32) -> crate::engine::AffinityHolder {
+    crate::engine::AffinityHolder {
+        row,
+        overlap_blocks,
+        predicted_blocks: 0,
+    }
+}
+
+/// A request of sixteen blocks whose host names `holders`.
+fn naming(seed: u64, holders: &[crate::engine::AffinityHolder]) -> RequestFacts<'_> {
+    static HASHES: [u64; 16] = [0; 16];
+    RequestFacts {
+        block_hashes: &HASHES,
+        prompt_tokens: 256,
+        named: Some(AffinityRows {
+            holders,
+            ..AffinityRows::default()
+        }),
+        ..request(seed)
+    }
+}
+
+/// Two profiles whose `best` takes a sample of four and of sixteen, for
+/// the models `narrow` and `wide`.
+fn two_samples() -> Engine {
+    let bound = |model: &str, profile| Binding {
+        model: model.into(),
+        profile,
+        ..single_binding()
+    };
+    sampled_under(vec![bound("narrow", 0), bound("wide", 1)])
+}
+
+/// Two profiles that draw, under `bindings`: a sample of four (profile
+/// 0) and a sample of sixteen (profile 1).
+fn sampled_under(bindings: Vec<Binding>) -> Engine {
+    let sampled = |name: &str, sample| Profile {
+        name: name.into(),
+        filters: vec![Box::new(Healthy)],
+        scorers: Vec::new(),
+        picker: Box::new(pickers::SampledBest::new(sample)),
+    };
+    Engine::new(
+        vec![sampled("narrow", 4), sampled("wide", 16)],
+        bindings,
+        1,
+        Needs::default(),
+    )
+}
+
+// ---- a scorer that weighs every holder
+
+/// A scorer that reads the column and answers row by row, with the word
+/// it says of every holder ([`Scorer::weighs_every_holder`]). It keeps the
+/// rows it was handed, and a holder among them scores the ceiling.
+#[derive(Debug)]
+struct Weighs {
+    every: bool,
+    handed: Arc<Mutex<Vec<u32>>>,
+}
+
+impl Lifecycle for Weighs {}
+
+impl Scorer for Weighs {
+    fn name(&self) -> &'static str {
+        "weighs"
+    }
+
+    fn score(
+        &self,
+        facts: &RequestFacts<'_>,
+        _: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+    ) -> TieBand {
+        *self.handed.lock().expect("the probe's rows") = kept.to_vec();
+        for (o, &row) in out.iter_mut().zip(kept) {
+            let holds = facts.affinity_at(row).overlap_blocks > 0;
+            *o = if holds { 1.0 } else { 0.5 };
+        }
+        TieBand::NORMALIZED
+    }
+
+    fn row_wise(&self) -> bool {
+        true
+    }
+
+    fn weighs_every_holder(&self) -> bool {
+        self.every
+    }
+
+    fn needs(&self) -> Needs {
+        Needs {
+            affinity: true,
+            ..Needs::default()
+        }
+    }
+}
+
+/// The scorer [`Weighs`] under `picker` behind `filter`, with the rows the
+/// scorer was handed last.
+fn weighing(
+    every: bool,
+    filter: Box<dyn Filter>,
+    picker: Box<dyn Picker>,
+) -> (Engine, Arc<Mutex<Vec<u32>>>) {
+    let handed = Arc::new(Mutex::new(Vec::new()));
+    let scorer = Weighs {
+        every,
+        handed: Arc::clone(&handed),
+    };
+    let profile = Profile {
+        name: "weighing".into(),
+        filters: vec![filter],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(scorer),
+            weight: 1.0,
+        }],
+        picker,
+    };
+    let engine = Engine::new(vec![profile], vec![single_binding()], 1, Needs::default());
+    (engine, handed)
+}
+
+/// A scorer that weighs every holder leaves its profile the sample and
+/// takes the cap off the rows named. A request named no more rows than the
+/// sample, in each list, is decided behind the draw: the scorer is handed
+/// the rows drawn and each holder. A request named one row more is read
+/// whole, and the scorer is handed every row: past the sample a holder
+/// costs less there than behind a draw. With the word left unsaid the cap
+/// is the sample, as it was.
+#[test]
+fn a_scorer_that_weighs_every_holder_is_handed_each_one_on_either_road() {
+    let sampled = || -> Box<dyn Picker> { Box::new(pickers::SampledBest::new(4)) };
+    let (capped, _) = weighing(false, Box::new(Healthy), sampled());
+    assert_eq!(capped.sample_for("m", Phase::Single), 4);
+    assert_eq!(capped.affinity_rows_cap("m", Phase::Single), 4);
+
+    let (engine, handed) = weighing(true, Box::new(Healthy), sampled());
+    assert_eq!(engine.sample_for("m", Phase::Single), 4);
+    assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
+    // The word's own mark stands in the place of the draw's two.
+    assert_eq!(engine.marks[0].ahead(), Marks::EVERY_HOLDER);
+    assert_eq!(capped.marks[0].ahead(), Marks::DRAWS_FIRST | Marks::JOINED);
+    let pool = pool_of(64, |_| false);
+    let holders: Vec<crate::engine::AffinityHolder> =
+        (40..45).map(|row| holding(row, 12)).collect();
+    let warming = [1, 2, 3, 4, 5];
+    for seed in 0..40 {
+        // Four holders, the sample's count: the draw, and each joins it.
+        let got = drawn(&engine, &naming(seed, &holders[..4]), &pool);
+        assert!(got.trace().drew_first(), "seed {seed}: the sample stands");
+        let rows = handed.lock().expect("the probe's rows").clone();
+        let joined = rows.iter().filter(|row| (40..44).contains(*row)).count();
+        assert_eq!(joined, 4, "seed {seed}: each holder once, in {rows:?}");
+        assert!(rows.len() <= 4 + 4, "seed {seed}: {rows:?}");
+        assert!(lead(&got).is_some_and(|row| (40..44).contains(&row)));
+        // Five holders, or five warming rows: the pool is read whole.
+        let past = [
+            naming(seed, &holders),
+            RequestFacts {
+                named: Some(AffinityRows {
+                    holders: &holders[..2],
+                    warming: &warming,
+                    ..AffinityRows::default()
+                }),
+                ..naming(seed, &[])
+            },
+        ];
+        for facts in &past {
+            let got = drawn(&engine, facts, &pool);
+            assert!(!got.trace().drew_first(), "seed {seed}: past the sample");
+            let rows = handed.lock().expect("the probe's rows").len();
+            assert_eq!(rows, 64, "seed {seed}: every row is handed");
+            assert!(lead(&got).is_some_and(|row| (40..45).contains(&row)));
+        }
+    }
+}
+
+/// The cap of the rows named is said in one order. A profile that takes no
+/// sample and shows its rows to a plugin is named no row, whatever its
+/// scorer says. A profile that keeps its sample under a scorer that weighs
+/// every holder is named without a cap, and one that takes no sample is
+/// too. Any other profile is capped at its sample.
+#[test]
+fn the_cap_of_the_rows_named_is_said_in_one_order() {
+    #[derive(Debug)]
+    struct Shown;
+
+    impl Lifecycle for Shown {}
+
+    impl DecisionScope for Shown {
+        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+
+        fn close(&self) {}
+    }
+
+    impl Filter for Shown {
+        fn name(&self) -> &'static str {
+            "shown"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            true
+        }
+
+        fn scope(&self) -> Option<&dyn DecisionScope> {
+            Some(self)
+        }
+    }
+
+    let sampled = || -> Box<dyn Picker> { Box::new(pickers::SampledBest::new(4)) };
+    let read = |engine: &Engine| {
+        let sample = engine.sample_for("m", Phase::Single);
+        (sample, engine.affinity_rows_cap("m", Phase::Single))
+    };
+    for every in [false, true] {
+        let (shown, _) = weighing(every, Box::new(Shown), sampled());
+        assert_eq!(read(&shown), (0, 0), "shown to a plugin, the word {every}");
+        let (whole, _) = weighing(every, Box::new(Healthy), Box::new(Best));
+        assert_eq!(read(&whole), (0, u32::MAX), "no sample, the word {every}");
+    }
+    let (weighed, _) = weighing(true, Box::new(Healthy), sampled());
+    assert_eq!(read(&weighed), (4, u32::MAX));
+    let (capped, _) = weighing(false, Box::new(Healthy), sampled());
+    assert_eq!(read(&capped), (4, 4));
+}
+
+/// The rows named join the draw of one picker, `best` with a sample. Under
+/// any other picker that draws first nothing hands a scorer the holders the
+/// draw did not land on, so a scorer that weighs every holder is asked of
+/// the whole pool there, as a scorer that is not row-wise is. `random`
+/// reads no score: with the word unsaid its draw hands the scorer the four
+/// rows it hands out. The word turns no cap under it: such a profile takes
+/// no sample. A request that names no holder is read the same way: the
+/// profile does not draw, so its pick for a seed stands as it was.
+#[test]
+fn a_scorer_that_weighs_every_holder_draws_under_no_picker_the_rows_named_do_not_join() {
+    let pool = pool_of(64, |_| false);
+    let holders: Vec<crate::engine::AffinityHolder> =
+        (40..60).map(|row| holding(row, 12)).collect();
+    for every in [false, true] {
+        let (engine, handed) = weighing(every, Box::new(Healthy), Box::new(Random));
+        assert_eq!(engine.sample_for("m", Phase::Single), 0);
+        assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
+        for named in [&holders[..], &[]] {
+            for seed in 0..40 {
+                let got = drawn(&engine, &naming(seed, named), &pool);
+                let said = format!("{} named, seed {seed}", named.len());
+                assert_eq!(got.trace().drew_first(), !every, "{said}");
+                let rows = handed.lock().expect("the probe's rows").len();
+                assert_eq!(rows, if every { 64 } else { 4 }, "{said}");
+            }
+        }
+    }
+}
+
+/// Under a temperature the cache-aware preset keeps its sample of sixteen,
+/// and its decision over a sampled pool weighs every holder on either
+/// road. Eight workers hold eight blocks of the request and eight its
+/// first four: the sample's count of holders, so the decision draws its
+/// rows first and each holder joins them. A holder of the shallow match
+/// leads by its holders' weight, 8 exp(-1) against 8. With one shallow
+/// holder more the pool is read whole, and the shallow match leads by
+/// 9 exp(-1) against 8. A draw over rows not written is asked of such a
+/// profile within its sample, and of no request named more.
+#[test]
+fn under_a_temperature_a_sampled_decision_weighs_every_holder_on_either_road() {
+    use crate::document::spec::{ScoreSpec, ScoreStage};
+
+    const SEEDS: u64 = 10_000;
+    let cache_aware = |temperature: Option<f32>| {
+        let mut document = PolicySpec::preset("cache_aware").expect("a preset");
+        let profile = document.profiles.get_mut("cache_aware");
+        for stage in &mut profile.expect("the preset's profile").score {
+            if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                prefix.temperature = temperature;
+            }
+        }
+        document.validate().expect("the document validates")
+    };
+    let engine = cache_aware(Some(1.0));
+    assert_eq!(engine.sample_for("m", Phase::Single), 16);
+    assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
+    let pool = pool_of(64, |_| false);
+    let holders: Vec<crate::engine::AffinityHolder> = (0..17)
+        .map(|row| holding(row, if row < 8 { 8 } else { 4 }))
+        .collect();
+    // How often a holder of the shallow match led, and whether every
+    // decision drew its rows first or none did.
+    let shallow = |holders: &[crate::engine::AffinityHolder], draws: bool| {
+        let mut led = 0u64;
+        for seed in 0..SEEDS {
+            let got = drawn(&engine, &naming(seed, holders), &pool);
+            assert_eq!(got.trace().drew_first(), draws, "seed {seed}");
+            let lead = lead(&got).expect("a pick");
+            assert!((lead as usize) < holders.len(), "seed {seed}: row {lead}");
+            led += u64::from(lead >= 8);
+        }
+        led as f64 / SEEDS as f64
+    };
+    let within = shallow(&holders[..16], true);
+    assert!((within - 0.269).abs() < 0.02, "{within}");
+    let past = shallow(&holders, false);
+    assert!((past - 0.293).abs() < 0.02, "{past}");
+    #[cfg(feature = "in-process")]
+    {
+        let unwritten = PoolFacts::default();
+        let within = naming(1, &holders[..16]);
+        assert!(engine.drawn_for(&within, &unwritten, 64).is_some());
+        assert!(engine
+            .drawn_for(&naming(1, &holders), &unwritten, 64)
+            .is_none());
+        let plain = cache_aware(None);
+        assert!(plain.drawn_for(&within, &unwritten, 64).is_some());
+    }
+}
+
+/// Under an accounting time the cache-aware preset keeps its sample of
+/// sixteen, and its decision behind the draw leads as the whole pass
+/// does. The index names two holders, at two blocks and at one. The record
+/// names a third worker at three blocks: under the share a predicted
+/// placement must clear with no time, and counted at any share under one.
+/// Three holders are fewer than the sample, so the decision draws its rows
+/// first and each holder joins them. The recorded worker leads there and
+/// on the whole pass, whether the draw reached its row or not. Named one
+/// holder more than the sample the request is read whole, to the same
+/// lead. With no time the deeper holder of the index leads on both roads.
+#[test]
+fn under_an_accounting_time_a_sampled_decision_leads_as_the_whole_pass_does() {
+    use crate::document::spec::{ScoreSpec, ScoreStage};
+
+    let cache_aware = |time: Option<u64>| {
+        let mut document = PolicySpec::preset("cache_aware").expect("a preset");
+        let profile = document.profiles.get_mut("cache_aware");
+        for stage in &mut profile.expect("the preset's profile").score {
+            if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                prefix.accounting_ttl_ms = time;
+            }
+        }
+        document.validate().expect("the document validates")
+    };
+    let recorded = crate::engine::AffinityHolder {
+        row: 40,
+        overlap_blocks: 0,
+        predicted_blocks: 3,
+    };
+    let few = [holding(20, 2), holding(30, 1), recorded];
+    let many: Vec<crate::engine::AffinityHolder> = (0..16)
+        .map(|row| holding(row, 1 + row % 2))
+        .chain([recorded])
+        .collect();
+    let pool = pool_of(64, |_| false);
+    for (time, leads) in [(Some(200), 40), (None, 20)] {
+        let engine = cache_aware(time);
+        assert_eq!(engine.sample_for("m", Phase::Single), 16, "{time:?}");
+        let cap = if time.is_some() { u32::MAX } else { 16 };
+        assert_eq!(engine.affinity_rows_cap("m", Phase::Single), cap);
+        for seed in 0..200 {
+            let within = naming(seed, &few);
+            let got = drawn(&engine, &within, &pool);
+            assert!(got.trace().drew_first(), "{time:?}, seed {seed}");
+            assert_eq!(lead(&got), Some(leads), "{time:?}, seed {seed}");
+            let whole = whole_pass(&engine, &within, &pool);
+            assert_eq!(lead(&whole), Some(leads), "{time:?}, seed {seed}");
+            if time.is_some() {
+                let got = drawn(&engine, &naming(seed, &many), &pool);
+                assert!(!got.trace().drew_first(), "seed {seed}: read whole");
+                assert_eq!(lead(&got), Some(40), "seed {seed}: read whole");
+            }
+        }
+    }
+}
+
+/// The mean in flight is the engine's to set behind a draw. A host that
+/// writes one stops a debug build, by the assertion's own words: on a
+/// pool read whole the stages would read its number for their rows'.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "beside an empty column and no mean in flight")]
+fn a_mean_in_flight_a_host_wrote_stops_a_debug_build() {
+    let engine = preset("cache_aware");
+    let holders = [holding(3, 12)];
+    let facts = RequestFacts {
+        named: Some(AffinityRows {
+            holders: &holders,
+            mean_in_flight: Some(2.0),
+            ..AffinityRows::default()
+        }),
+        ..request(1)
+    };
+    let decision = drawn(&engine, &facts, &pool_of(8, |_| false));
+    panic!("a mean the host wrote answered {decision:?}");
+}
+
+/// A sampled `best` counts no refused rows: under a filter that refuses
+/// half of the pool every decision still draws, and none of its targets
+/// is a refused row. A pool refused whole is the whole pass's to shed.
+#[test]
+fn a_sampled_draw_stands_under_a_filter_that_refuses_half_of_the_pool() {
+    let engine = preset("cache_aware");
+    let holders = [holding(5, 12)];
+    let pool = pool_of(64, |i| i % 2 == 0);
+    for seed in 0..500u64 {
+        let got = drawn(&engine, &naming(seed, &holders), &pool);
+        assert!(got.trace().drew_first(), "seed {seed}");
+        let rows = positions(&got);
+        assert!(rows.iter().all(|row| row % 2 == 1), "seed {seed}: {rows:?}");
+    }
+    let got = drawn(&engine, &naming(1, &holders), &pool_of(64, |_| true));
+    assert!(!got.trace().drew_first());
+    assert!(got.pick().is_none());
+}
+
+/// What a read of the best scores leaves in `K` slots, each score by its
+/// bits, and the count it answers. A slot the read left alone keeps the
+/// place and the score no row has.
+fn best_bits<const K: usize>(
+    read: impl Fn(&[f32], &mut [(usize, f32); K]) -> usize,
+    scores: &[f32],
+) -> ([(usize, u32); K], usize) {
+    let mut top = [(usize::MAX, f32::NEG_INFINITY); K];
+    let len = read(scores, &mut top);
+    (top.map(|(i, score)| (i, score.to_bits())), len)
+}
+
+/// The pass's law over a list that grows, a row at a time. A row past a
+/// full list enters only where it beats the last row kept, which then
+/// leaves. It stands above each kept row it strictly beats, from the last
+/// one up, and under the first it does not.
+fn a_row_at_a_time<const K: usize>(scores: &[f32], top: &mut [(usize, f32); K]) -> usize {
+    let mut kept: Vec<(usize, f32)> = Vec::with_capacity(K);
+    for (i, &score) in scores.iter().enumerate() {
+        if kept.len() == K {
+            if score <= kept[K - 1].1 {
+                continue;
+            }
+            kept.pop();
+        }
+        let mut at = kept.len();
+        while at > 0 && score > kept[at - 1].1 {
+            at -= 1;
+        }
+        kept.insert(at, (i, score));
+    }
+    top[..kept.len()].copy_from_slice(&kept);
+    kept.len()
+}
+
+/// The pass keeps the rows a read of one row at a time keeps, slot for
+/// slot and score for score by its bits, under the trace's count of slots
+/// and the ranked push's five. The lists are of every length around those
+/// counts and far past them, with ties, scores under zero and scores
+/// without an order. They rise, fall and stand level, and one row that
+/// differs stands at each place of a level list.
+#[test]
+fn the_pass_keeps_the_rows_a_read_of_one_row_at_a_time_keeps() {
+    fn held<const K: usize>(scores: &[f32]) {
+        assert_eq!(
+            best_bits(top_pass::<K>, scores),
+            best_bits(a_row_at_a_time::<K>, scores),
+            "{K} slots over {scores:?}"
+        );
+    }
+    fn held_at_every_count(scores: &[f32]) {
+        held::<1>(scores);
+        held::<TRACE_TOP>(scores);
+        held::<5>(scores);
+    }
+    let values = [
+        0.0f32,
+        -0.0,
+        0.25,
+        0.5,
+        0.5,
+        0.75,
+        1.0,
+        -1.0e-40,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize
+    };
+    for round in 0..3_000usize {
+        // Every tenth list is long: most of its rows beat nobody kept.
+        let rows = if round % 10 == 9 {
+            64 + next() % 600
+        } else {
+            round % 41
+        };
+        // Every third list holds three values alone, so its ties run
+        // long. Of the others every second holds no score without an
+        // order.
+        let among = if round % 3 == 0 {
+            3
+        } else {
+            values.len() - round % 2
+        };
+        let scores: Vec<f32> = (0..rows).map(|_| values[next() % among]).collect();
+        held_at_every_count(&scores);
+    }
+    for rows in [0usize, 1, 4, 5, 6, 7, 8, 9, 16, 17, 64, 512] {
+        // Rising, every row enters. Falling, none behind the slots does.
+        let rising: Vec<f32> = (0..rows).map(|row| row as f32).collect();
+        let falling: Vec<f32> = rising.iter().rev().copied().collect();
+        held_at_every_count(&rising);
+        held_at_every_count(&falling);
+        held_at_every_count(&vec![0.5; rows]);
+        for place in 0..rows.min(40) {
+            for odd in [1.0f32, 0.25, f32::NAN] {
+                let mut scores = vec![0.5f32; rows];
+                scores[place] = odd;
+                held_at_every_count(&scores);
+            }
+        }
+    }
+}
+
+/// A draw's read of the best scores is the whole pass's, slot for slot:
+/// ties, scores under zero, scores without an order and every count of
+/// rows around the count kept. The keys' own read is held to the pass's
+/// at every count, under the count a draw reads by keys too.
+#[test]
+fn the_best_scores_of_a_draw_are_the_best_scores_of_a_pass() {
+    fn held<const K: usize>(scores: &[f32]) {
+        assert_eq!(
+            best_bits(top_drawn::<K>, scores),
+            best_bits(top_pass::<K>, scores),
+            "{scores:?}"
+        );
+        if !scores.iter().any(|score| score.is_nan()) {
+            assert_eq!(
+                best_bits(top_keyed::<K>, scores),
+                best_bits(top_pass::<K>, scores),
+                "{scores:?}"
+            );
+        }
+    }
+    let values = [
+        0.0f32,
+        -0.0,
+        0.25,
+        0.5,
+        0.5,
+        0.75,
+        1.0,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+    // Scores under zero alone, a tiny one among them: their order is the
+    // keys' turn of every bit under a set sign.
+    let under = [
+        -0.0f32,
+        -1.0e-40,
+        -0.25,
+        -0.25,
+        -1.0,
+        -3.5,
+        f32::MIN,
+        f32::NEG_INFINITY,
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for round in 0..4_000usize {
+        let scores: Vec<f32> = (0..round % 41)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let pick = (state >> 33) as usize;
+                match round % 4 {
+                    // Every fourth list holds scores under zero alone.
+                    3 => under[pick % under.len()],
+                    // Every second list holds no score without an order.
+                    _ => values[pick % (values.len() - round % 2)],
+                }
+            })
+            .collect();
+        held::<1>(&scores);
+        held::<TRACE_TOP>(&scores);
+        held::<5>(&scores);
+    }
+}
+
+/// A list past the keys' places is read as the pass reads it, and a list
+/// that ends at their last place by keys: its last row's place is zero.
+#[test]
+fn a_list_past_the_keys_places_is_read_as_the_pass_reads_it() {
+    let last = 1usize << PLACE_BITS;
+    for len in [last - 1, last, last + 1, last + 7] {
+        // One score everywhere but at both ends: the best rows stand at
+        // the first place and at the last ones, ties among them.
+        let mut scores = vec![0.25f32; len];
+        scores[0] = 1.0;
+        for (back, score) in [1.0f32, 0.5, 0.75, 1.0, 0.5].into_iter().enumerate() {
+            scores[len - 1 - back] = score;
+        }
+        let mut drawn = [(usize::MAX, f32::NEG_INFINITY); 5];
+        let mut pass = drawn;
+        assert_eq!(top_drawn(&scores, &mut drawn), top_pass(&scores, &mut pass));
+        assert_eq!(drawn, pass, "{len} rows");
+    }
+}
+
+/// A draw's trace names the best of its rows as a pass's trace does,
+/// equal scores among them, and does not count its survivors.
+#[test]
+fn a_draws_trace_names_its_best_rows_as_a_passes_trace_does() {
+    let pool = pool_of(60, |_| false);
+    let facts = request(7);
+    // A draw's order, and scores that tie: twenty rows, which a draw
+    // reads by keys.
+    let kept: Vec<u32> = (0..60u32).rev().step_by(3).collect();
+    assert!(kept.len() >= KEYED_FROM);
+    let scores: Vec<f32> = kept.iter().map(|&row| (row % 7) as f32 / 8.0).collect();
+    let pass = trace_of(3, &facts, &PoolFacts::default(), &pool, &kept, &scores);
+    let draw = trace_drawn(3, &facts, &PoolFacts::default(), &pool, &kept, &scores);
+    assert_eq!(usize::from(pass.top_len), TRACE_TOP);
+    assert_eq!(draw.survivors, Survivors::NOT_COUNTED);
+    assert_eq!(
+        Trace {
+            survivors: pass.survivors,
+            ..draw
+        },
+        pass
+    );
+}
+
+/// A decode decision of a model that also pairs is decided by its own
+/// profile, and the rows a host names for it are capped by that
+/// profile's sample ([`Engine::sample_for`]). A decode worker's needs
+/// carry the pair's decode side too ([`Engine::needs_for`]), whose
+/// sample is the larger here: a list capped by them stands past the
+/// cap.
+#[test]
+fn a_decode_decision_of_a_model_that_also_pairs_is_capped_by_its_own_profile() {
+    let alone = Binding {
+        model: "mixed".into(),
+        phases: vec![Phase::Decode],
+        ..single_binding()
+    };
+    let pair = Binding {
+        model: "mixed".into(),
+        profile: 1,
+        decode_profile: Some(1),
+        ..pair_binding()
+    };
+    let engine = sampled_under(vec![alone, pair]);
+    assert_eq!(engine.needs_for("mixed", Phase::Decode).sample, 16);
+    assert_eq!(engine.sample_for("mixed", Phase::Decode), 4);
+    assert_eq!(engine.sample_for("nobody", Phase::Decode), 0);
+    let holders: Vec<crate::engine::AffinityHolder> = (0..4).map(|row| holding(row, 12)).collect();
+    let facts = RequestFacts {
+        model: "mixed",
+        phase: Phase::Decode,
+        ..naming(1, &holders)
+    };
+    let got = drawn(&engine, &facts, &pool_of(64, |_| false));
+    assert!(
+        got.trace().drew_first(),
+        "capped by its own profile, it draws"
+    );
+}
+
+/// The engine asks a draw of a pool of [`DRAW_FROM`] rows or more,
+/// whatever the sample: under a sample of four a pool of nine to
+/// fifteen rows, more than twice the sample, is still read whole.
+#[test]
+fn a_sample_under_eight_draws_from_sixteen_rows_on() {
+    let engine = two_samples();
+    let holders = [holding(0, 12)];
+    let facts = RequestFacts {
+        model: "narrow",
+        ..naming(1, &holders)
+    };
+    for (rows, drew) in [(9, false), (12, false), (15, false), (16, true)] {
+        let got = drawn(&engine, &facts, &pool_of(rows, |_| false));
+        assert_eq!(got.trace().drew_first(), drew, "{rows} rows");
+    }
+}

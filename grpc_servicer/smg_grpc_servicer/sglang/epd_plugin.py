@@ -65,6 +65,14 @@ def register():
             ),
         ]
         if role == "prefill":
+            from sglang.srt.managers.scheduler import Scheduler
+
+            # SGLang renamed the completion queue from inflight to transfer.
+            completion_queue = "process_disagg_prefill_transfer_queue"
+            if not hasattr(Scheduler, completion_queue):
+                completion_queue = "process_disagg_prefill_inflight_queue"
+                if not hasattr(Scheduler, completion_queue):
+                    raise ValueError("managed EPD missing Scheduler prefill completion queue")
             hooks.extend(
                 [
                     (
@@ -74,7 +82,7 @@ def register():
                     ),
                     (f"{_SCHEDULER}._add_request_to_queue", before_queue, HookType.AROUND),
                     (
-                        f"{_SCHEDULER}.process_disagg_prefill_inflight_queue",
+                        f"{_SCHEDULER}.{completion_queue}",
                         release_inflight_owners,
                         HookType.AFTER,
                     ),
@@ -189,13 +197,14 @@ def advertise(result, scheduler):
     import msgspec
 
     native.verify_contract(scheduler)
-    result = msgspec.to_builtins(result)
-    result["sglang_managed"] = {
-        "version": 1,
-        "role": os.environ[ROLE_ENV],
-        "layout": native.LAYOUT,
-    }
-    return result
+    return msgspec.structs.replace(
+        result,
+        sglang_managed={
+            "version": 1,
+            "role": os.environ[ROLE_ENV],
+            "layout": native.LAYOUT,
+        },
+    )
 
 
 def initialized(result, scheduler, *args, **kwargs):
@@ -312,7 +321,7 @@ def release_mm_features_owner(result, mm_inputs, *args, **kwargs):
 
 
 def release_inflight_owners(result, scheduler, *args, **kwargs):
-    """AFTER ``Scheduler.process_disagg_prefill_inflight_queue``: free GPU slots for done reqs."""
+    """Drop receiver ownership for requests returned by the prefill completion queue."""
     if result:
         for req in result:
             _release_req_receiver_owner(req)

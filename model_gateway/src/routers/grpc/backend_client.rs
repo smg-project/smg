@@ -40,8 +40,8 @@ use smg_grpc_client::{
 };
 use smg_worker::{
     connection::engine::{
-        AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, HealthAnswer, LoadSource,
-        ZmqLink,
+        AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
+        HealthAnswer, LoadSource, ZmqLink,
     },
     identity::{
         basic::{RuntimeType, Worker},
@@ -65,8 +65,8 @@ use crate::{
         },
         utils::tonic_ext::TonicStatusExt,
         zmq_client::{
-            self, fold_tokenizer_eos_backstop, EncodeRendezvous, SglangProfileStart, ZmqDialect,
-            ZmqEngineClient,
+            self, fold_tokenizer_eos_backstop, CacheSessionHeaders, EncodeRendezvous,
+            SglangProfileStart, ZmqDialect, ZmqEngineClient,
         },
         MultimodalData,
     },
@@ -247,6 +247,14 @@ impl BackendClient {
         &mut self,
         req: ProtoGenerateRequest,
     ) -> Result<ProtoStream, tonic::Status> {
+        self.generate_with_cache_session(req, None).await
+    }
+
+    pub(crate) async fn generate_with_cache_session(
+        &mut self,
+        req: ProtoGenerateRequest,
+        session_headers: Option<&CacheSessionHeaders<'_>>,
+    ) -> Result<ProtoStream, tonic::Status> {
         match self {
             Self::Grpc(client) => client.generate(req).await,
             // The ZMQ submit future is boxed so that its state (the per-dialect
@@ -256,7 +264,7 @@ impl BackendClient {
             // backends, which never take this arm, were paying one jemalloc size
             // class (10,240 -> 12,288 B per request) for the ZMQ arm's growth.
             Self::Zmq(client) => Ok(ProtoStream::Zmq(
-                Box::pin(zmq_client::generate(client, req)).await?,
+                Box::pin(zmq_client::generate(client, req, session_headers)).await?,
             )),
         }
     }
@@ -389,6 +397,11 @@ impl BackendClient {
 /// the call cannot resolve to itself.
 #[async_trait]
 impl EngineConnection for BackendClient {
+    fn routable_zmq_ranks(&self) -> Option<usize> {
+        self.connected_engines()
+            .filter(|n| *n > 1 && self.pinnable_ranks() == Some(*n))
+    }
+
     /// Whether the backend answers the admin RPCs (cache flush, profiling):
     /// a gRPC servicer does, a ZMQ engine when its wire carries control calls
     /// (an SGLang scheduler, or a TokenSpeed one that declares them).
@@ -547,6 +560,9 @@ impl EngineConnector for BackendConnector {
     }
 
     async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        if link.runtime == RuntimeType::TokenSpeed {
+            zmq_client::validate_cache_session_config()?;
+        }
         let client = zmq_client::connect_for_worker(
             &link.base_url,
             link.model_id,
@@ -637,6 +653,7 @@ enum Back {
         base_url: String,
         runtime: RuntimeType,
         client: OnceCell<Option<Arc<BackendClient>>>,
+        failed: FailedConnects,
     },
 }
 
@@ -663,6 +680,7 @@ impl Fronted {
             base_url: base_url.to_string(),
             runtime,
             client: OnceCell::new(),
+            failed: FailedConnects::default(),
         };
         Self { front, back }
     }
@@ -686,24 +704,33 @@ impl Fronted {
     /// engine that speaks the wire keeps the client. One that does not is
     /// kept too, as `None`, and is not dialed again: so is a runtime the
     /// client has no wire for, which is known ahead of any dial. A connect
-    /// that fails, or an ask the channel itself ends, is the error: nothing
-    /// is kept, and the next call tries again.
+    /// that fails, or an ask the channel itself ends, is the error, also of
+    /// the calls queued behind it ([`FailedConnects`]): nothing is kept, and
+    /// the next call tries again.
     async fn make(&self) -> Result<Option<Arc<BackendClient>>, String> {
         let Back::Made {
             base_url,
             runtime,
             client,
+            failed,
         } = &self.back
         else {
             return Ok(self.standing().flatten());
         };
+        let failed_before = failed.count();
         let made = client.get_or_try_init(|| async {
+            if let Some(reason) = failed.since(failed_before) {
+                return Err(reason);
+            }
             let url = Endpoint::redacted_str(base_url);
             if !GrpcClient::has_wire(*runtime) {
                 tracing::warn!(worker_url = %url, %runtime, "The gateway's client has no wire for the runtime behind a host's connection");
                 return Ok(None);
             }
-            let stock = connect_stock_grpc(base_url, *runtime).await?;
+            let stock = match connect_stock_grpc(base_url, *runtime).await {
+                Ok(stock) => stock,
+                Err(reason) => return Err(failed.record(reason)),
+            };
             match asked(stock.health_check()).await {
                 Asked::Speaks => {
                     tracing::info!(worker_url = %url, %runtime, "Connected the gateway's client behind a host's connection");
@@ -713,7 +740,7 @@ impl Fronted {
                     tracing::warn!(worker_url = %url, %runtime, "The engine behind a host's connection does not speak the gateway's wire");
                     Ok(None)
                 }
-                Asked::Lost(reason) => Err(reason),
+                Asked::Lost(reason) => Err(failed.record(reason)),
             }
         });
         made.await.cloned()
@@ -1038,27 +1065,53 @@ pub(crate) async fn send_tokenspeed_encode_rpc(
     Ok(())
 }
 
+/// Why an EPD encode dispatch failed.
+///
+/// `Status` preserves the gRPC error returned by an encoder worker (code,
+/// message, and metadata trailers such as `smg-media-fault` / `smg-media-code`)
+/// so the gateway can surface client and media errors accurately instead of
+/// collapsing them into a generic 502. `Transport` covers connection, protocol,
+/// and rendezvous-dispatch failures without a worker gRPC status.
+#[derive(Clone, Debug)]
+pub(crate) enum EncodeDispatchFailure {
+    Status(Box<tonic::Status>),
+    Transport(String),
+}
+
+impl std::fmt::Display for EncodeDispatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(status) => std::fmt::Display::fmt(status, f),
+            Self::Transport(message) => f.write_str(message),
+        }
+    }
+}
+
 /// Hand one encode request of a prepared request to an SGLang gRPC encode
 /// worker over its worker's own connection, under `timeout`. A worker
 /// without a connection, or on another wire, fails the send before the
-/// request leaves; a request the worker refuses fails it with the worker's
-/// own words.
+/// request leaves; a request the worker refuses preserves its `tonic::Status`
+/// (including media trailers) for the gateway to classify.
 pub(crate) async fn send_sglang_encode_rpc(
     worker: &dyn Worker,
     request: sglang_encoder::EncodeRequest,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<(), EncodeDispatchFailure> {
     let backend = get_backend_client(worker)
         .await
-        .map_err(|e| e.to_string())?
-        .ok_or("encoder connection unavailable")?;
+        .map_err(|e| EncodeDispatchFailure::Transport(e.to_string()))?
+        .ok_or_else(|| {
+            EncodeDispatchFailure::Transport("encoder connection unavailable".to_string())
+        })?;
     let BackendClient::Grpc(GrpcClient::Sglang(client)) = backend.as_ref() else {
-        return Err("encoder requires SGLang gRPC".into());
+        return Err(EncodeDispatchFailure::Transport(
+            "encoder requires SGLang gRPC".into(),
+        ));
     };
     client
         .encode_native(request, timeout)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|status| EncodeDispatchFailure::Status(Box::new(status)))
 }
 
 /// Build a multimodal-carrying request (chat, messages) for a ZMQ backend: one
@@ -1095,7 +1148,10 @@ fn build_zmq_request<B>(
                     },
                 )
             })?;
-            request.set_grammar_from_first_token(options.first_token_grammar);
+            request.set_grammar_from_first_token(
+                options.first_token_grammar,
+                options.require_reasoning,
+            );
             Ok(request)
         }
         ZmqDialect::TokenSpeed => {
@@ -1471,6 +1527,55 @@ mod tests {
                 "{refusal}"
             );
             assert!(backend_client_if_initialized(&worker).unwrap().is_none());
+        }
+    }
+
+    /// The first requests that queue behind a connect that fails take its
+    /// failure: one connect between them, where each queued request dialed
+    /// again and waited out a connect of its own. The next request connects
+    /// anew. The listener holds each connection unanswered a while, then
+    /// closes it, so the back's health ask is ended by the channel.
+    #[tokio::test]
+    async fn the_requests_queued_behind_a_failed_connect_take_its_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("grpc://{}", listener.local_addr().unwrap());
+        let accepts = AtomicUsize::new(0);
+        let server = async {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                drop(socket);
+            }
+        };
+        let worker = hosted(&url, RuntimeType::TokenSpeed);
+        let refused = |refusal: Option<WorkerError>| {
+            let refusal = refusal.expect("no engine answers").to_string();
+            assert!(
+                refusal.contains("the gateway's client behind the host's connection"),
+                "{refusal}"
+            );
+        };
+        let requests = async {
+            let (first, second, third) = tokio::join!(
+                get_backend_client(&worker),
+                get_backend_client(&worker),
+                get_backend_client(&worker),
+            );
+            for refusal in [first, second, third] {
+                refused(refusal.err());
+            }
+            assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+            refused(get_backend_client(&worker).await.err());
+            assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        };
+
+        tokio::select! {
+            () = server => panic!("the listener serves until the requests end"),
+            () = requests => {}
         }
     }
 

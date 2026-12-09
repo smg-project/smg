@@ -85,10 +85,14 @@ pub fn gpt_oss() -> Format {
         .closes_at_stop("call")
         .turn_anchor("<|start|>assistant")
         .stop_tokens(["<|return|>", "<|call|>"])
+        .stops_the_engine_at([("<|call|>", 200_012), ("<|return|>", 200_002)])
         .with_layout(layout())
         .close_ends_every_message()
         .keeps_exits_out_of_json()
         .reads_undeclared_calls()
+        .reads_thought_beside_calls_under("thinking")
+        .joins_every_tool_description()
+        .writes_the_first_call_alone()
 }
 
 /// How a forced call is written: the commentary message to the tool, its header the recipient
@@ -98,8 +102,8 @@ pub fn gpt_oss() -> Format {
 /// gets the same tag. A thought before it closes with `<|end|>` and the next message's
 /// `<|start|>assistant` follows. The answer has no layout of its own.
 ///
-/// The header is the spelling the gateway's Harmony pipeline holds a turn to, with no space before
-/// `<|constrain|>`; the model itself writes a space there, and the reader takes both
+/// The header is written with no space before `<|constrain|>`, as the gateway has always held a
+/// forced call of this format; the model itself writes a space there, and the reader takes both
 /// (`docs/tables.md`). The same layout writes the tag of a request that owes no call, and the
 /// text after the thought's close stands in a JSON answer's tag. That close ends every message
 /// of the conversation, a user's too, so every generation prompt ends with it and the turn's
@@ -185,7 +189,7 @@ mod tests {
 
     /// Each turn reads as the Harmony token parser reads it: the thought, the answer, a call
     /// under either order of its header, and every header whose body is a thought, the stop
-    /// token hidden as the stop decoder hides it. The one turn it reads otherwise says so.
+    /// token hidden as the stop decoder hides it. Each turn it reads otherwise says so.
     #[test]
     fn a_turn_reads_as_the_harmony_parser_reads_it() {
         let call = ("get_weather", r#"{"city": "Paris"}"#);
@@ -247,6 +251,12 @@ mod tests {
                 None,
                 vec![call],
             ),
+            // A channel whose name begins with a named one and runs on reads as that channel;
+            // `final` is named whole, so its body is the answer. Not the token parser's read: it
+            // takes each such channel as one of its own.
+            ("<|channel|>analysisX<|message|>Hmm.".into(), Some("Hmm."), None, vec![]),
+            ("<|channel|>commentaryX<|message|>Hmm.".into(), Some("Hmm."), None, vec![]),
+            ("<|channel|>finalX<|message|>Done.".into(), None, Some("Done."), vec![]),
             // A recipient that is no function and no tool of the model's own: the channel decides.
             (
                 "<|channel|>commentary to=repo_browser.print_tree <|constrain|>json<|message|>\
@@ -264,6 +274,17 @@ mod tests {
             ),
             // A header that names no channel.
             ("<|message|>Plain.".into(), None, Some("Plain."), vec![]),
+            // A channel the table does not name: its body is the answer.
+            ("<|channel|>notes<|message|>Plain.".into(), None, Some("Plain."), vec![]),
+            // A call whose body is no JSON value: the body as written is its arguments.
+            (
+                "<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>\
+                 city=Paris"
+                    .into(),
+                None,
+                None,
+                vec![("get_weather", "city=Paris")],
+            ),
         ];
         // The model's own tools, under either order of the header and on every channel.
         for tool in ["python", "browser", "container"] {
@@ -341,7 +362,7 @@ mod tests {
         assert_eq!(format.layout(), Some(&layout()));
     }
 
-    /// The bytes the gateway's Harmony pipeline holds a forced call to, before the arguments.
+    /// The bytes a forced call of this format has always been held to, before the arguments.
     /// What the tag takes and refuses around them, wherever the prompt and the engine leave the
     /// model, is held as text in `tests/bellwether_templates.rs`.
     const FORCED: &str =
@@ -470,7 +491,8 @@ mod tests {
 
     /// The word is this table's own: every other table of the registry whose layout writes text
     /// after the thought's close still reads a prompt that ends with that close and that text as
-    /// a closed thought. The walk passes this table by its name, so it holds where the registry
+    /// a closed thought. The walk passes this table and Beam, whose close also ends every message,
+    /// by their names, so it holds where the registry
     /// lists the table, and it counts the tables it read, so it does not hold by reading none.
     #[test]
     fn the_close_and_its_text_still_read_closed_in_every_other_registry_table() {
@@ -485,7 +507,7 @@ mod tests {
             let Some(close) = thought.close.as_deref() else {
                 continue;
             };
-            if thought.after.is_empty() || table.name() == own.name() {
+            if thought.after.is_empty() || [own.name(), "beam"].contains(&table.name()) {
                 continue;
             }
             assert!(

@@ -15,7 +15,10 @@ use smg_worker::{
 use tokio::sync::Semaphore;
 
 use super::*;
-use crate::{middleware::scheduler, policies::cost as selection_cost, tenant::MAX_TENANT_ID_LEN};
+use crate::{
+    middleware::scheduler, policies::cost as selection_cost,
+    routers::grpc::regular::symphony::check_names, tenant::MAX_TENANT_ID_LEN,
+};
 
 /// The credential header names `routing_key_override.headers` may not carry
 /// (see [`ConfigValidator::validate_routing_key_headers`]). The Grand
@@ -397,39 +400,24 @@ pub fn runtime_worker_threads_oversubscription(threads: usize, cpus: usize) -> O
     })
 }
 
-/// The deprecation line for `dp_aware` set (`--dp-aware`, the settings
-/// field, a binding's argument), `None` where it is left out. The setting is
-/// accepted and does nothing: every registration reads an engine's
-/// data-parallel size and registers one worker per rank, with it or without.
-/// Pure over the setting so the rule is testable; start-up logs it with the
-/// configuration's other warnings.
+/// The global DP-awareness switch is deprecated. Each disaggregated role now
+/// controls whether its routable ranks register as separate workers.
 pub fn dp_aware_deprecation_warning(dp_aware: bool) -> Option<String> {
     dp_aware.then(|| {
-        "dp_aware (--dp-aware) is deprecated and does nothing: every registration reads an \
-         engine's data-parallel size and registers one worker per rank; remove the setting"
+        "dp_aware (--dp-aware) is deprecated and does nothing. Registration exposes one worker per rank \
+         by default. Set --prefill-dp-aware, --decode-dp-aware or --encode-dp-aware to false to group that role."
             .to_string()
     })
 }
 
-/// The warning for `--dp-minimum-tokens-scheduler` set, `None` where it is
-/// not. The scheduler chooses a data-parallel rank for a request from the
-/// ranks' reported token loads where an engine is registered as one worker
-/// (the HTTP prefill-decode router's rank choice). An engine that reports
-/// its data-parallel size registers as one worker per rank, the routing
-/// policy's pick among those workers is the rank choice, and the scheduler,
-/// asked about a worker that is one rank, can only answer that rank: it
-/// chooses nothing there, and its cache of per-rank token loads is kept up
-/// for nothing. It still chooses for an engine that registered as one worker
-/// because the registration read no size. Advice at start-up, not a
-/// refusal. Pure over the setting so the rule is testable; start-up logs it
-/// with the configuration's other warnings.
+/// The HTTP PD router's token-load scheduler chooses among a grouped worker's
+/// ranks. A policy that selects a rank worker has already made that choice.
 pub fn dp_minimum_tokens_scheduler_scope_warning(
     dp_minimum_tokens_scheduler: bool,
 ) -> Option<String> {
     dp_minimum_tokens_scheduler.then(|| {
-        "dp_minimum_tokens_scheduler chooses nothing for an engine that reports its \
-         data-parallel size: the engine's ranks are registered as workers and the routing \
-         policy's pick among them is the rank choice; the scheduler applies to the HTTP \
+        "dp_minimum_tokens_scheduler chooses nothing for an engine registered as separate rank \
+         workers: the routing policy picks the rank; the scheduler applies to the HTTP \
          prefill-decode router for an engine registered as one worker"
             .to_string()
     })
@@ -525,6 +513,7 @@ impl ConfigValidator {
     pub(crate) fn validate(config: &RouterConfig) -> ConfigResult<()> {
         Self::validate_routing_shapes(config)?;
         Self::validate_server_settings(config)?;
+        Self::validate_server_tls(config)?;
         Self::validate_cors_allowed_origins(config)?;
         Self::validate_value_shapes(config)?;
         Self::validate_log_dir(config)?;
@@ -534,6 +523,13 @@ impl ConfigValidator {
         Self::validate_tenant_api_keys(config)?;
         Self::validate_memory_history(config)?;
         Self::validate_model_aliases(config)?;
+        check_names(
+            config.tool_call_parser.as_deref(),
+            config.reasoning_parser.as_deref(),
+        )
+        .map_err(|error| ConfigError::ValidationFailed {
+            reason: error.to_string(),
+        })?;
         Self::validate_rl(config)?;
         Self::validate_prefill_admission(config)?;
         Self::validate_priority_scheduler(config)?;
@@ -601,6 +597,41 @@ impl ConfigValidator {
         Self::validate_tokenizer_cache(&config.tokenizer_cache)?;
         Self::validate_tokenizer_sources(config)?;
 
+        Ok(())
+    }
+
+    /// Validates inbound server TLS / mTLS configuration regardless of how
+    /// `RouterConfig` was constructed (CLI, Python binding, or Rust library).
+    fn validate_server_tls(config: &RouterConfig) -> ConfigResult<()> {
+        let has_cert = config.server_cert.is_some();
+        let has_key = config.server_key.is_some();
+        if has_cert != has_key {
+            return Err(ConfigError::ValidationFailed {
+                reason: "Both --tls-cert-path and --tls-key-path must be specified together"
+                    .to_string(),
+            });
+        }
+        let has_server_tls = has_cert && has_key;
+        if let Some(client_tls) = config.server_client_tls.as_deref() {
+            if !client_tls.ca_paths.is_empty() && client_tls.ca_certs.is_empty() {
+                return Err(ConfigError::ValidationFailed {
+                    reason:
+                        "--tls-client-ca-paths was specified without loaded client CA certificates"
+                            .to_string(),
+                });
+            }
+            if !client_tls.ca_certs.is_empty() && !has_server_tls {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--tls-client-ca-paths requires --tls-cert-path and --tls-key-path"
+                        .to_string(),
+                });
+            }
+            if client_tls.auth_mode.is_some() && client_tls.ca_certs.is_empty() {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--tls-client-auth requires --tls-client-ca-paths".to_string(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -693,6 +724,40 @@ impl ConfigValidator {
         let invalid = |field: &str, value: &str, reason: &str| {
             ConfigError::invalid_value(field, value, reason)
         };
+        for (field, count) in [
+            ("engine_count", config.engine_count),
+            ("zmq_engine_count", config.zmq_engine_count),
+            ("decode_zmq_engine_count", config.decode_zmq_engine_count),
+            ("prefill_engine_count", config.prefill_engine_count),
+            ("decode_engine_count", config.decode_engine_count),
+            ("encode_engine_count", config.encode_engine_count),
+        ] {
+            if let Some(count) = count {
+                require_positive(field, count)?;
+            }
+        }
+        for (field, count, legacy, old) in [
+            (
+                "engine_count",
+                config.engine_count,
+                "zmq_engine_count",
+                config.zmq_engine_count,
+            ),
+            (
+                "decode_engine_count",
+                config.decode_engine_count,
+                "decode_zmq_engine_count",
+                config.decode_zmq_engine_count,
+            ),
+        ] {
+            if let (Some(value), Some(_)) = (count, old) {
+                return Err(ConfigError::invalid_value(
+                    field,
+                    value,
+                    format!("also set through {legacy}"),
+                ));
+            }
+        }
         for name in config.request_id_headers.iter().flatten() {
             if HeaderName::try_from(name.as_str()).is_err() {
                 return Err(invalid(
@@ -1352,6 +1417,11 @@ impl ConfigValidator {
         ];
         let listeners: Vec<_> = listeners.into_iter().flatten().collect();
         validate_distinct_listener_ports(&listeners)?;
+
+        #[cfg(feature = "gateway-api")]
+        config
+            .gateway_api
+            .validate(config.port, config.admin_port, config.health_check_port)?;
 
         require_positive("max_payload_size", config.max_payload_size)?;
 
@@ -2013,13 +2083,23 @@ impl ConfigValidator {
     /// the list it follows with its own engine, so the address needs Grand
     /// Central on, in a mode that places by a routing policy. The
     /// controller supplies the workers, so the address stands beside no
-    /// worker URL and no discovery provider. The crate's client builds on
-    /// Linux and macOS, so the address is refused on any other target. The
-    /// validator holds a configuration to them, and so can a start that is
-    /// handed a configuration it never validated.
+    /// worker URL and no discovery provider. The cases of a gateway under a
+    /// controller serve one, and the controller builds on Linux and macOS
+    /// alone, so the address is refused elsewhere. The
+    /// root of the dial (`--grand-central-ca-cert-path`) proves that
+    /// controller's certificate, so it is refused where no address is
+    /// given. The validator holds a configuration to them, and so can a
+    /// start that is handed a configuration it never validated.
     pub(crate) fn validate_grand_central_address(config: &RouterConfig) -> ConfigResult<()> {
         let Some(address) = &config.grand_central_address else {
-            return Ok(());
+            return match &config.grand_central_ca_cert_path {
+                Some(path) => Err(ConfigError::invalid_value(
+                    "grand_central_ca_cert_path",
+                    path,
+                    "the file proves a controller's certificate: set --grand-central-address",
+                )),
+                None => Ok(()),
+            };
         };
         let refuse = |reason: &str| {
             Err(ConfigError::invalid_value(
@@ -2063,6 +2143,57 @@ impl ConfigValidator {
             );
         }
         Ok(())
+    }
+
+    /// The warning for the settings stated beside a controller's address
+    /// (`--grand-central-address`) that reach no followed worker, each by
+    /// its name in the configuration; `None` with no address, and where
+    /// each of them is as a configuration that states nothing has it. The
+    /// controller probes and polls the workers it tells, so this gateway's
+    /// health, load and overload settings act on none of them, nor do its
+    /// stall and stale bounds. Its wedge bound (`worker_wedge_secs`) is not
+    /// listed: the stages of a prefill and decode pair read it at each
+    /// request. The breaker's settings are not listed either: a followed
+    /// worker's breaker takes them, the off switch among them. A followed
+    /// worker is dialed with no client certificate of this gateway and is
+    /// sent no key of it. The certificate is listed, and the warning
+    /// says that it reaches no followed worker, never that it does nothing.
+    /// The key (`api_key`) is not listed: it guards this gateway's own
+    /// routes too, so a gateway that keeps its routes behind a key would be
+    /// warned at every start. The warning's last sentence says both facts
+    /// wherever a listed setting is named. A setting that starts to reach a
+    /// followed worker leaves this list. Pure over the configuration so the
+    /// rule is testable; start-up logs it with the configuration's other
+    /// warnings.
+    pub(crate) fn grand_central_address_scope_warning(config: &RouterConfig) -> Option<String> {
+        // The name of each listed field that `$said` holds otherwise than
+        // `$stock` does, in the order of the list.
+        macro_rules! stated {
+            ($said:ident, $stock:ident: $($($field:ident).+)*) => {
+                [$(($said.$($field).+ != $stock.$($field).+).then_some(stringify!($($field).+))),*]
+            };
+        }
+        config.grand_central_address.as_ref()?;
+        let stock = RouterConfig::default();
+        let stated = stated!(config, stock:
+            health_check.failure_threshold health_check.success_threshold health_check.timeout_secs
+            health_check.check_interval_secs health_check.endpoint health_check.disable_health_check
+            health_check.remove_unhealthy_workers health_check.drain_settle_secs
+            load_monitor_interval_secs load_monitor_interval_ms disable_load_monitoring
+            engine_metrics worker_stall_secs worker_stale_secs
+            worker_overload_protection worker_overload_waiting_requests worker_overload_token_usage
+            worker_overload_shed client_identity
+        );
+        let stated: Vec<&str> = stated.into_iter().flatten().collect();
+        (!stated.is_empty()).then(|| {
+            format!(
+                "under grand_central_address (--grand-central-address) these settings reach no \
+                 followed worker: {}. The controller probes and polls its workers. A followed \
+                 worker is dialed with no client certificate (--client-cert-path) and no key \
+                 (--api-key) of this gateway; the key still guards the gateway's own routes",
+                stated.join(", ")
+            )
+        })
     }
 
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {

@@ -28,6 +28,7 @@ use llm_tokenizer::{
 use mock_worker::{
     admin_ops::AdminOps,
     config::{Config, Role, SchedulerWire},
+    engine::EngineParams,
 };
 use serde_json::{json, Value};
 use smg::{
@@ -42,6 +43,9 @@ use crate::common;
 const MODEL: &str = "pd-prepared-input-test-model";
 /// The tokens every worker answers a request with.
 const OUTPUT_TOKENS: u32 = 3;
+/// The ids of those tokens, words the test's tokenizer decodes: a turn's
+/// text is "Hello world .".
+const ANSWER: [u32; OUTPUT_TOKENS as usize] = [1, 2, 6];
 /// A one-pixel PNG as a data URL: the reference the gateway hands on.
 const IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 /// A chat template that walks a turn's content parts and writes a marker
@@ -110,6 +114,10 @@ async fn worker(role: Role, name: &str, bootstrap: Option<TcpListener>) -> u16 {
         tokenizer_path: MODEL.to_string(),
         gen_delay: Duration::ZERO,
         output_tokens: OUTPUT_TOKENS,
+        engine: EngineParams {
+            output_prefix: ANSWER.to_vec(),
+            ..EngineParams::default()
+        },
         realistic: false,
         supports_vision: Some(true),
         ..Config::default()
@@ -196,17 +204,48 @@ async fn chat_naming(
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
+/// One streaming chat turn of `content` through `router`, its usage asked
+/// for in a last chunk: the status and the whole body.
+async fn streamed_chat(router: &dyn RouterTrait, content: Value) -> (http::StatusCode, String) {
+    let tenant = TenantRequestMeta::new(TenantKey::new("pd-prepared-input-test-tenant"));
+    let request = serde_json::from_value(json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": content}],
+        "max_completion_tokens": 8,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+    }))
+    .expect("a chat request");
+    let response = router
+        .route_chat(None, &tenant, Arc::new(request), MODEL)
+        .await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("the response body");
+    (
+        status,
+        String::from_utf8(bytes.to_vec()).expect("a UTF-8 body"),
+    )
+}
+
 /// The three workers register from the router configuration, the encode
 /// list's as an encode worker, each with the capability its server info
 /// reports. A text turn is then answered with the decode worker's tokens
 /// and the encode worker counts no request. A turn with an image is
 /// answered the same way and the encode worker counts its one encode
 /// request: the prefill worker answered the layout first and the decode
-/// worker took it, or the turn had been refused. The gateway runs with its
+/// worker took it, or the turn had been refused. A turn with two images is
+/// answered so too: the one encode worker takes both. The gateway runs with its
 /// media processing mode unset: it hands the image's reference on because
 /// the encode worker reports that it processes references itself. A turn
 /// with an image that names a LoRA adapter is refused before any worker is
 /// asked: a prepared request holds no adapter.
+///
+/// A streamed turn with an image, last, is answered as the turn with an image
+/// was: its deltas join to that turn's text, one chunk finishes as it did, the
+/// usage chunk counts its prompt and the decode worker's tokens, the stream
+/// ends on its marker, and the encode worker counts one more encode request.
 #[tokio::test]
 async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_alone() {
     // The prefill worker's bootstrap port, bound ahead of every worker and
@@ -352,6 +391,7 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         "the image is one encode request of the encode worker, and the turn one more request \
          of the prefill and of the decode worker"
     );
+    let image_turn = body.clone();
 
     let (status, body) = chat_naming(
         router.as_ref(),
@@ -376,5 +416,88 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         [[0, 1], [2, 0], [2, 0]],
         "a prepared request holds no LoRA adapter: the turn is refused before the encode, the \
          prefill or the decode worker is asked"
+    );
+
+    let (status, body) = chat(
+        router.as_ref(),
+        json!([
+            {"type": "text", "text": "What is in these pictures?"},
+            {"type": "image_url", "image_url": {"url": IMAGE}},
+            {"type": "image_url", "image_url": {"url": IMAGE}},
+        ]),
+    )
+    .await;
+    assert_eq!(
+        status,
+        http::StatusCode::OK,
+        "a turn with two images: {body}"
+    );
+    assert_eq!(
+        body["usage"]["completion_tokens"], OUTPUT_TOKENS,
+        "a turn with two images: {body}"
+    );
+    assert_eq!(
+        counted_since(ports, before),
+        [[0, 2], [3, 0], [3, 0]],
+        "the two images are one encode request of the one encode worker, and the turn one more \
+         request of the prefill and of the decode worker"
+    );
+
+    let (status, stream) = streamed_chat(
+        router.as_ref(),
+        json!([
+            {"type": "text", "text": "What is in this picture?"},
+            {"type": "image_url", "image_url": {"url": IMAGE}},
+        ]),
+    )
+    .await;
+    assert_eq!(
+        status,
+        http::StatusCode::OK,
+        "a streamed turn with an image: {stream}"
+    );
+    let events: Vec<&str> = stream
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .collect();
+    let (end, events) = events.split_last().expect("a streamed event");
+    assert_eq!(
+        *end, "[DONE]",
+        "a streamed turn with an image ends on its marker: {stream}"
+    );
+    let chunks: Vec<Value> = events
+        .iter()
+        .map(|event| serde_json::from_str(event).expect("a chunk"))
+        .collect();
+    let text: String = chunks
+        .iter()
+        .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(
+        text, image_turn["choices"][0]["message"]["content"],
+        "the streamed deltas join to the text of the turn with an image: {stream}"
+    );
+    let finishes: Vec<&Value> = chunks
+        .iter()
+        .map(|chunk| &chunk["choices"][0]["finish_reason"])
+        .filter(|reason| !reason.is_null())
+        .collect();
+    assert_eq!(
+        finishes,
+        [&image_turn["choices"][0]["finish_reason"]],
+        "one chunk finishes as the turn with an image did: {stream}"
+    );
+    let usage = chunks.last().map(|chunk| &chunk["usage"]);
+    assert_eq!(
+        usage.map(|usage| [&usage["prompt_tokens"], &usage["completion_tokens"]]),
+        Some([&image_turn["usage"]["prompt_tokens"], &json!(OUTPUT_TOKENS)]),
+        "the usage chunk counts the prompt of the turn with an image and the decode worker's \
+         tokens: {stream}"
+    );
+    assert_eq!(
+        counted_since(ports, before),
+        [[0, 3], [4, 0], [4, 0]],
+        "the streamed image is one more encode request of the encode worker, and the turn one \
+         more request of the prefill and of the decode worker"
     );
 }

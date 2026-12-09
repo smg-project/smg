@@ -349,19 +349,24 @@ mod tests {
         assert!(!older.contains_key("cache_partition_fields"));
     }
 
-    /// A vLLM worker that applies a media reference's per-item hints says so
-    /// as the `mm_item_hints` label, `"true"`, the spelling the router reads;
-    /// one that does not (any processor but `smg`, the Python servicer) reads
-    /// `"false"`, which the router treats as no capability.
+    /// A vLLM worker that applies a media reference's per-item hints or detail
+    /// says so as `mm_item_hints` / `mm_item_detail` (`"true"`), the spellings
+    /// the router reads; one that does not (any processor but `smg`, the
+    /// Python servicer) reads `"false"`, which the router treats as no
+    /// capability.
     #[test]
     fn vllm_item_hints_flatten_into_a_label() {
         let info = ServerInfo::Vllm(Box::new(vllm_proto::GetServerInfoResponse {
             mm_item_hints: true,
+            mm_item_detail: true,
             ..Default::default()
         }));
-        assert_eq!(info.to_labels()["mm_item_hints"], "true");
+        let labels = info.to_labels();
+        assert_eq!(labels["mm_item_hints"], "true");
+        assert_eq!(labels["mm_item_detail"], "true");
         let without = ServerInfo::Vllm(Box::default()).to_labels();
         assert_eq!(without["mm_item_hints"], "false");
+        assert_eq!(without["mm_item_detail"], "false");
     }
 
     /// A vLLM worker's `GetServerInfo` fields flatten into labels as they

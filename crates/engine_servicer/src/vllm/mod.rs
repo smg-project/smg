@@ -210,25 +210,27 @@ pub struct VllmModelInfo {
 /// What the engine enforces of a structured request, read off the
 /// launcher's facts: the backend `structured_outputs_backend` names.
 /// `outlines` and `lm-format-enforcer` compile JSON schemas, regular
-/// expressions and choices and fail a structural tag at compile. Neither
-/// compiles an EBNF grammar either; that kind stays set for them because a
-/// choice is judged by it, so a grammar still goes to the engine. `guidance`
-/// compiles all four, a structural tag by its `structures` and `triggers`
-/// alone: the adapter refuses it a tag without them. Every other name
-/// compiles all four kinds or is not judged here. The adapter refuses a
-/// constraint outside this before the engine, as on every wire.
+/// expressions and choices, `lm-format-enforcer` a bare JSON object too.
+/// Each fails an EBNF grammar and a structural tag at compile, and
+/// `outlines` a bare JSON object. `guidance` compiles every kind, a
+/// structural tag by its `structures` and `triggers` alone: the adapter
+/// refuses it a tag without them. Every other name compiles every kind or
+/// is not judged here. The adapter refuses a constraint outside this before
+/// the engine, as on every wire.
 pub(super) fn structured_outputs_support(model: &VllmModelInfo) -> StructuredOutputsSupport {
     use StructuredOutputBackend::{LmFormatEnforcer, Outlines};
 
     let backend = structured_outputs_backend_from_config(&model.structured_outputs_backend);
     match backend {
-        StructuredOutputsBackendConfig::Pinned(Outlines | LmFormatEnforcer) => {
+        StructuredOutputsBackendConfig::Pinned(pinned @ (Outlines | LmFormatEnforcer)) => {
             StructuredOutputsSupport::new(
                 backend,
                 ConstraintKinds {
                     json_schema: true,
+                    json_object: pinned == LmFormatEnforcer,
                     regex: true,
-                    ebnf: true,
+                    ebnf: false,
+                    choice: true,
                     structural_tag: false,
                 },
             )
@@ -247,6 +249,10 @@ pub struct VllmServicerConfig {
     /// `tokenizer_dir`, requests carrying string stops are refused.
     pub servicer: ServicerConfig,
     pub model: VllmModelInfo,
+    /// The leader's vLLM `ParallelConfig` fields shared with every DP rank in
+    /// the handshake `INIT` message (empty for same-host or independent-DP
+    /// launches).
+    pub parallel_config: std::collections::BTreeMap<String, engine_zmq_client::codec::OpaqueValue>,
     /// Worker-side media processing for `media_refs`; `None` refuses them, as
     /// the Python servicer does with `--mm-processor off`.
     pub media_processor: Option<Arc<dyn MediaProcessor>>,
@@ -257,6 +263,7 @@ impl std::fmt::Debug for VllmServicerConfig {
         f.debug_struct("VllmServicerConfig")
             .field("servicer", &self.servicer)
             .field("model", &self.model)
+            .field("parallel_config", &self.parallel_config)
             .field(
                 "media_processor",
                 &self
@@ -351,13 +358,21 @@ impl VllmServicerServer {
             ));
         }
         // One publisher per data-parallel rank: the launcher's width (the
-        // handshake's figure, which may differ, is not known yet).
-        let kv_relay = KvEventRelay::for_publisher(
-            &config.model.kv_events_endpoint,
-            Some(&config.model.kv_events_replay_endpoint),
-            &config.model.kv_events_topic,
-            u32::try_from(config.model.data_parallel_size).unwrap_or(1),
-        );
+        // handshake's figure, which may differ, is not known yet). Over
+        // `tcp://` (multi-node DP), remote ranks' publisher addresses are not
+        // known until the engines report `kv_events_config` at handshake, so
+        // the relay is installed in `engine::connect_engine` instead of
+        // dialing loopback ports for remote ranks at boot.
+        let kv_relay = if config.servicer.ipc_base_url.starts_with("tcp://") {
+            servicer::KvRelayState::Pending
+        } else {
+            servicer::KvRelayState::from(KvEventRelay::for_publisher(
+                &config.model.kv_events_endpoint,
+                Some(&config.model.kv_events_replay_endpoint),
+                &config.model.kv_events_topic,
+                u32::try_from(config.model.data_parallel_size).unwrap_or(1),
+            ))
+        };
         let metrics = ServicerMetrics::new(
             &Identity {
                 model: config.model.served_model_name.clone(),
@@ -399,7 +414,8 @@ impl VllmServicerServer {
             "vLLM",
             &state,
             routes,
-            move |inputs| {
+            move |mut inputs| {
+                inputs.parallel_config = config.parallel_config;
                 // The stats line runs beside the connect, from the start.
                 #[expect(
                     clippy::disallowed_methods,

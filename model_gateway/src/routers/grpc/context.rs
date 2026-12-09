@@ -18,13 +18,10 @@ use openai_protocol::{
     generate::{GenerateRequest, GenerateResponse},
     messages::{CreateMessageRequest, Message},
     profile::ProviderProfile,
-    responses::ResponsesRequest,
     transcription::{AudioFile, TranscriptionRequest},
 };
-use reasoning_parser::ParserFactory as ReasoningParserFactory;
-use smg_grpc_client::RequestDeadline;
+use smg_grpc_client::{vllm_proto as vllm, RequestDeadline};
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
-use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, error};
 
 use super::{
@@ -32,6 +29,7 @@ use super::{
     common::{
         response_formatting::TokenCounts,
         stages::{
+            cache_partition::CachePartitionDemand,
             encode::{EncodeDispatchPlan, PreparedInputPlan},
             helpers::{IdStamp, SamplingBaseline, SamplingDefaultsMask, ToolConstraintStamp},
             pd_protocol::{EncodeHandoff, PdProtocol},
@@ -55,7 +53,6 @@ use super::{
     utils::{Names, ParserResolver, WorkerDecoding},
 };
 use crate::{
-    config::ParserChoice,
     middleware::{RequestStarted, TenantRequestMeta},
     observability::{cache_trace, metrics::Metrics},
     policies::CacheNamespace,
@@ -107,7 +104,6 @@ pub(crate) enum RequestType {
     Chat(Arc<ChatCompletionRequest>),
     Generate(Arc<GenerateRequest>),
     Completion(Arc<CompletionRequest>),
-    Responses(Arc<ResponsesRequest>),
     Embedding(Arc<EmbeddingRequest>),
     Classify(Arc<ClassifyRequest>),
     Decisions(Arc<DecisionsRequest>),
@@ -161,7 +157,6 @@ impl RequestType {
             Self::Chat(request) => replace(&mut Arc::make_mut(request).model, model_id),
             Self::Generate(request) => replace(&mut Arc::make_mut(request).model, model_id),
             Self::Completion(request) => replace(&mut Arc::make_mut(request).model, model_id),
-            Self::Responses(request) => replace(&mut Arc::make_mut(request).model, model_id),
             Self::Embedding(request) => replace(&mut Arc::make_mut(request).model, model_id),
             Self::Classify(request) => replace(&mut Arc::make_mut(request).model, model_id),
             Self::Decisions(request) => replace(&mut Arc::make_mut(request).model, model_id),
@@ -195,7 +190,7 @@ impl RequestType {
             Self::Embedding(r) => r.rid.as_deref(),
             Self::Classify(r) => r.rid.as_deref(),
             Self::Messages(r) => r.rid.as_deref(),
-            Self::Responses(_) | Self::Decisions(_) | Self::Transcription { .. } => None,
+            Self::Decisions(_) | Self::Transcription { .. } => None,
         }
     }
 }
@@ -206,7 +201,6 @@ impl std::fmt::Display for RequestType {
             Self::Chat(_) => write!(f, "Chat"),
             Self::Generate(_) => write!(f, "Generate"),
             Self::Completion(_) => write!(f, "Completion"),
-            Self::Responses(_) => write!(f, "Responses"),
             Self::Embedding(_) => write!(f, "Embedding"),
             Self::Classify(_) => write!(f, "Classify"),
             Self::Decisions(_) => write!(f, "Decisions"),
@@ -235,8 +229,6 @@ impl std::fmt::Display for FinalResponse {
 pub(crate) struct SharedComponents {
     pub tokenizer_registry: Arc<TokenizerRegistry>,
     pub worker_registry: Arc<WorkerRegistry>,
-    pub tool_parser_factory: ToolParserFactory,
-    pub reasoning_parser_factory: ReasoningParserFactory,
     /// Per-request parser-name resolution (model-card override → configured
     /// CLI `--tool-call-parser`/`--reasoning-parser` names).
     pub parser_resolver: ParserResolver,
@@ -252,9 +244,6 @@ pub(crate) struct SharedComponents {
     /// is answered 503 `tokenizer_load_failed` without a retry hint, instead
     /// of the not-ready 503 of a load in flight.
     pub tokenizer_load_failures: Arc<TokenizerLoadFailures>,
-    /// Which parser reads a chat completion's or a message's output unless the request's
-    /// `X-SMG-Parser` header says otherwise (see `regular::symphony`).
-    pub parser: ParserChoice,
     /// The tables the registered tokenizers' response templates compile into, which the parser
     /// name `hf` selects (see `regular::symphony::template`).
     pub templates: Arc<Templates>,
@@ -266,13 +255,6 @@ pub(crate) struct SharedComponents {
 pub(crate) struct ProcessingState {
     // Stage 1: Preparation outputs
     pub preparation: Option<PreparationOutput>,
-
-    /// The parser for this chat completion or message. Preparation sets the request's choice,
-    /// from its `X-SMG-Parser` header or the configured default; request building then sets the
-    /// parser that reads the response, Symphony when a table takes the request and legacy
-    /// otherwise, which the response reports as `x-smg-parser`. `None` on the other endpoints,
-    /// which keep the legacy parsers.
-    pub parser: Option<ParserChoice>,
 
     /// The parser names the request's model's cards set (its workers' labels), resolved once
     /// in preparation (`reading::prepare`: one resolution, a walk over the model's workers per
@@ -296,16 +278,7 @@ pub(crate) struct ProcessingState {
     pub prompt_thought: Option<PromptReplay>,
     /// The media inputs for re-rendering a budgeted chat without its generation header.
     pub chat_budget_media: Option<Box<(MediaPartOrder, Option<PlaceholderTokens>)>>,
-    /// The table decision for the request's model under its parser (`regular::symphony::reading`:
-    /// the table that reads the response, or why the legacy parsers do), as the chat and Messages
-    /// preparations made it once for the replay, the constraint and the decoder's special tokens
-    /// (`reading::prepare`): request building's assignment reads it in its place
-    /// (`reading::decide`), so those four share one decision. The whole turn's grammar and the
-    /// `auto` tag still decide over the same inputs, shaped for the selected worker's start
-    /// (`regular::symphony::turn_constraint`, `AutoTag`). Transcription shares the chat
-    /// preparation and keeps the legacy decision it makes, which nothing reads. `None` on the
-    /// endpoints whose preparation decides nothing, and when the names refused (the constraint
-    /// carries the refusal); the assignment then decides itself.
+    /// The output format selected during preparation, retained for request building.
     pub reading: Option<Reading>,
 
     /// A Messages request's tools, taken out of the request by the route
@@ -323,6 +296,12 @@ pub(crate) struct ProcessingState {
     /// Media references kept for a worker that processes them itself; never
     /// `Some` together with `multimodal_intermediate`. Request building takes it.
     pub multimodal_refs: Option<MediaPlan>,
+
+    /// `multimodal_refs` as worker selection assembled it to key an
+    /// encode-prefill-decode request's encoders: request building sets this
+    /// list on the wire in place of assembling the plan again. `None` where
+    /// selection assembled none.
+    pub assembled_media_refs: Option<vllm::MediaRefs>,
 
     /// Resolved image anchor for vLLM's image-only encoder fan-out.
     pub image_anchor: Option<u32>,
@@ -349,6 +328,12 @@ pub(crate) struct ProcessingState {
     /// worker that applies them may take the plan. Set in preparation with
     /// `multimodal_refs`; worker selection and the retry pin read it.
     pub media_refs_hints: bool,
+
+    /// With forwarded references: they carry non-`auto` per-item `detail`, so
+    /// only a worker that applies `detail` (`mm_item_detail`, or a
+    /// prepared-input encoder) may take the plan. Set in preparation with
+    /// `multimodal_refs`; worker selection and the retry pin read it.
+    pub media_refs_detail: bool,
 
     /// `Some` iff the request is multimodal EPD and worker selection produced
     /// encode assignments: the encode stage's plan, by handoff. Request building
@@ -402,9 +387,14 @@ pub(crate) struct RoutingSnapshot {
     /// Captured when the prompt has no token ids, or when a configured policy
     /// reads request text next to them.
     pub routing_text: Option<String>,
+    /// Image markers for the classic Prefill token tree, retained on retry.
+    pub prefill_image_prefix: Option<crate::policies::PrefillImagePrefix>,
     /// The body's `rid`, kept at first selection where a retry reads it: the
     /// sticky key derives from it again. It stands in the derived key's
-    /// place, so the dispatch context keeps its size class.
+    /// place, so the dispatch context keeps its size class. A pair's stage
+    /// of a gateway that runs an engine keeps it too where no key derives
+    /// from it, for the call of a decode asked again behind its prefill: a
+    /// pair's retry drops that one, and neither of its calls states it.
     pub rid: Option<String>,
     /// The request's cache namespace, derived once at first selection.
     pub cache_namespace: Option<CacheNamespace>,
@@ -431,16 +421,23 @@ pub(crate) struct RoutingSnapshot {
     /// keeps the refusal, for every other request. The snapshot has no
     /// default: worker selection writes every field.
     pub language_model_reads_grids: bool,
+    /// The cache partition fields the request carries. The first selection
+    /// writes it. A retry and `decode_again` use it to keep the workers that
+    /// apply the fields.
+    pub cache_partition: CachePartitionDemand,
 }
 
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
 
 impl WireConstraint {
+    /// Capture the wire-compatibility constraints implied by `workers` and the
+    /// request's media-reference flags so retries keep compatible candidates.
     fn of(
         workers: &WorkerSelection,
         requires_media_refs: bool,
         pipeline: PipelinePin,
         hints: bool,
+        detail: bool,
     ) -> Self {
         match workers {
             WorkerSelection::Single { worker } => Self {
@@ -449,6 +446,7 @@ impl WireConstraint {
                 requires_media_refs,
                 pipeline,
                 hints,
+                detail,
             },
             // The prefill side builds the request, so its transport is the
             // plan's (a gRPC servicer, or a TokenSpeed engine's ZMQ wire).
@@ -462,6 +460,7 @@ impl WireConstraint {
                 requires_media_refs,
                 pipeline,
                 hints,
+                detail,
             },
         }
     }
@@ -481,8 +480,6 @@ pub(crate) struct DispatchContext {
     /// unlike `root_request_id`, which cache tracing alone fills.
     pub request_id: Option<String>,
     pub cache_trace: Option<String>,
-    /// The parser that read a chat completion, for the response's `x-smg-parser` header.
-    pub parser: Option<ParserChoice>,
     pub attempt: u32,
     /// The request's bookkeeping across attempts: circuit-breaker charges
     /// and the workers whose answer was definitive.
@@ -502,6 +499,10 @@ pub(crate) struct DispatchContext {
     /// at the edge (see `helpers::request_wall_clock`).
     pub created: u64,
     pub headers: Option<HeaderMap>,
+    /// The request's caller, as its route's meta names it, moved here at
+    /// the build: a retry's selection states it to Grand Central again,
+    /// under the spec in force at that attempt.
+    pub caller: Option<TenantRequestMeta>,
     pub rate_limit_cell: Option<Arc<RateLimitCell>>,
     pub routing: RoutingSnapshot,
     pub wire: WireConstraint,
@@ -935,14 +936,6 @@ pub(crate) enum PreparationOutput {
     /// The inputs of an embedding or classification request, one per input
     /// of the batch, in the request's order.
     Embedding { inputs: Vec<EmbeddingInput> },
-    Harmony {
-        token_ids: Vec<u32>,
-        selection_text: String,
-        tool_constraints: Option<(String, String)>,
-        /// Request with response_format cleared (when converted to structural tag)
-        modified_request: Option<Box<ChatCompletionRequest>>,
-        harmony_stop_ids: Vec<u32>,
-    },
 }
 
 /// One tokenized completion prompt.
@@ -970,8 +963,7 @@ impl PreparationOutput {
             Self::Chat { token_ids, .. }
             | Self::Messages { token_ids, .. }
             | Self::Transcription { token_ids, .. }
-            | Self::Generate { token_ids, .. }
-            | Self::Harmony { token_ids, .. } => token_ids,
+            | Self::Generate { token_ids, .. } => token_ids,
             Self::Completion { items, .. } => {
                 items.first().map_or(&[], |item| item.token_ids.as_slice())
             }
@@ -1019,7 +1011,7 @@ impl PreparationOutput {
         }
     }
 
-    /// Text for worker routing: original_text for regular pipelines, selection_text for Harmony.
+    /// Text for worker routing: the request's original text.
     /// Chat/Messages borrow from processed_messages.text to avoid a redundant clone.
     pub fn routing_text(&self) -> Option<&str> {
         match self {
@@ -1041,7 +1033,6 @@ impl PreparationOutput {
                 .or_else(|| items.first().map(|item| item.text.as_str())),
             Self::Embedding { inputs } => inputs.first().and_then(|input| input.text.as_deref()),
             Self::Generate { original_text, .. } => original_text.as_deref(),
-            Self::Harmony { selection_text, .. } => Some(selection_text),
         }
     }
 }
@@ -1358,14 +1349,6 @@ pub(crate) struct ResponseState {
     /// not on the response spec: every attempt but the last dispatches a
     /// clone of the spec, and the text is moved to the answer, never copied.
     pub prompt_text: Option<String>,
-
-    /// Responses API iteration result (Harmony only, for tool loop
-    /// orchestration). Behind a pointer: the field is empty on every other
-    /// path, and the dispatch context is boxed once per request; inline, its
-    /// 208 bytes (a usage object among them) had pushed that box over the
-    /// allocator's 2,560-byte class edge on every chat, completion and
-    /// Messages request.
-    pub responses_iteration_result: Option<Box<super::harmony::ResponsesIterationResult>>,
 }
 
 impl RequestContext {
@@ -1396,7 +1379,6 @@ impl RequestContext {
             RequestType::Chat(req) => req.stream,
             RequestType::Generate(req) => req.stream,
             RequestType::Completion(req) => req.stream,
-            RequestType::Responses(req) => req.stream.unwrap_or(false),
             RequestType::Messages(req) => req.stream.unwrap_or(false),
             // Transcription is whole-file only; streaming is rejected in
             // preparation by capability check, never handed off here.
@@ -1455,7 +1437,6 @@ impl RequestContext {
                 openai_response_model(&req.model, req.lora_path.as_deref())
             }
             RequestType::Generate(_) => model_id.clone(),
-            RequestType::Responses(req) => req.model.clone(),
             RequestType::Embedding(req) => req.model.clone(),
             RequestType::Classify(req) => req.model.clone(),
             RequestType::Decisions(req) => req.model.clone(),
@@ -1463,7 +1444,6 @@ impl RequestContext {
             RequestType::Transcription { request, .. } => request.model.clone(),
         };
         drop(request_type);
-        let parser = self.state.parser;
         drop(self.components);
         let routing = self.state.routing_snapshot.ok_or_else(|| {
             error!(
@@ -1484,6 +1464,7 @@ impl RequestContext {
                 PipelinePin::Any
             },
             self.state.media_refs_forwarded && self.state.media_refs_hints,
+            self.state.media_refs_forwarded && self.state.media_refs_detail,
         );
         let request_id =
             super::common::stages::helpers::middleware_request_id(tenant_request_meta.as_ref())
@@ -1498,7 +1479,6 @@ impl RequestContext {
             },
             request_id,
             cache_trace: None,
-            parser,
             attempt: 0,
             ledger: AttemptLedger::default(),
             tried: Vec::new(),
@@ -1507,6 +1487,7 @@ impl RequestContext {
             streaming,
             created,
             headers,
+            caller: tenant_request_meta,
             rate_limit_cell,
             routing,
             wire,
@@ -1575,21 +1556,6 @@ impl RequestContext {
     ) -> Self {
         Self::new(
             RequestType::Completion(request),
-            headers,
-            model_id,
-            components,
-        )
-    }
-
-    /// Create context for Responses API request
-    pub fn for_responses(
-        request: Arc<ResponsesRequest>,
-        headers: Option<HeaderMap>,
-        model_id: String,
-        components: Arc<SharedComponents>,
-    ) -> Self {
-        Self::new(
-            RequestType::Responses(request),
             headers,
             model_id,
             components,
@@ -1704,14 +1670,6 @@ impl RequestContext {
     pub fn completion_request_arc(&self) -> Arc<CompletionRequest> {
         let RequestType::Completion(req) = &self.input.request_type else {
             expected_shape("completion")
-        };
-        Arc::clone(req)
-    }
-
-    /// Get Arc clone of responses request (panics if not responses)
-    pub fn responses_request_arc(&self) -> Arc<ResponsesRequest> {
-        let RequestType::Responses(req) = &self.input.request_type else {
-            expected_shape("responses")
         };
         Arc::clone(req)
     }
@@ -2062,7 +2020,7 @@ pub(crate) enum ExecutionResult {
         /// `Some` only for sequential PD, where the execution stage drains the
         /// prefill stream before the streaming layer runs; parallel/fan-out PD
         /// leaves this `None` and the streaming layer drains the stream itself.
-        prefill_input_logprobs: Option<ProtoInputLogProbs>,
+        prefill_input_logprobs: Option<ProtoInputLogProbs<'static>>,
     },
     /// An embedding request's answers, one per input in the request's
     /// order: each a response in hand, not a stream.
@@ -2138,19 +2096,27 @@ impl ExecutionResult {
     /// ([`ProtoStream::report_through`]). A pair's decode stream tells the
     /// decode's end the same way: the handle is the decode's
     /// ([`WorkerSelection::decode_end`]). The pair's prefill tells its own end
-    /// through its load. The streams of a batch share
+    /// through its load, and its stream notes the pair's cached part for
+    /// the decode's end ([`ProtoStream::report_pair_through`]). The
+    /// streams of a batch share
     /// its one placement's end ([`SharedEnd`]): the first failure one of them
     /// meets stands, and the worker's 200 is told once every stream ended well.
     /// A batch of pairs shares it among its decode streams. An embedding is its
     /// answers, in hand and all good. The worker's 200 is told here, the status
-    /// the circuit breaker sampled for them. An embedding of no answer tells
-    /// nothing: the breaker took no sample of it.
+    /// the circuit breaker sampled for them, behind their prompt counts summed:
+    /// an embedding has no output, and a classification's answers are the same
+    /// message. An embedding of no answer tells nothing: the breaker took no
+    /// sample of it.
     pub(crate) fn report_through(&mut self, end: RequestEnd) {
         match self {
             Self::Single { stream, .. } => stream.report_through(end),
-            Self::PrefillDecode { decode, .. } => decode.report_through(end),
+            Self::PrefillDecode {
+                prefill, decode, ..
+            } => ProtoStream::report_pair_through(prefill, decode, end),
             Self::Embedding { responses } => {
                 if !responses.is_empty() {
+                    let prompts = responses.iter().map(ProtoEmbedComplete::prompt_tokens);
+                    end.add_tokens(prompts.fold(0, u32::saturating_add), 0);
                     end.report(200, || true);
                 }
             }
@@ -2168,8 +2134,11 @@ impl ExecutionResult {
                         Self::Single { stream, .. } => {
                             stream.put_report_layer(RequestEnd::default(), shares.pop());
                         }
-                        Self::PrefillDecode { decode, .. } => {
-                            decode.put_report_layer(RequestEnd::default(), shares.pop());
+                        Self::PrefillDecode {
+                            prefill, decode, ..
+                        } => {
+                            let (end, share) = (RequestEnd::default(), shares.pop());
+                            ProtoStream::put_pair_layers(prefill, decode, end, share);
                         }
                         // A batch holds the streams of its sub-requests
                         // alone. A result of another kind takes no share

@@ -129,6 +129,41 @@ fn rgb_frames_are_rescaled_and_stay_self_consistent() {
 }
 
 #[test]
+fn rgb_resize_reserves_the_overlapping_destination_buffers() {
+    let frame = DecodedRgbFrame {
+        width: 56,
+        height: 56,
+        offset: 0,
+        len: 56 * 56 * 3,
+    };
+    let picks = 65;
+    let source_bytes = frame.len;
+    let decoded = DecodedVideoFrames::Rgb {
+        video: DecodedRgbVideo::new(Bytes::from(vec![0; source_bytes]), vec![frame; picks]),
+        sample_fps: 2.0,
+        sampling: None,
+    };
+
+    // Repeated picks share a source frame. The packed destination still
+    // appends each capped pick and can grow beyond the source-sized buffer.
+    let mut destination = Vec::with_capacity(source_bytes);
+    let capped = [0u8; 28 * 28 * 3];
+    let mut peak = destination.capacity();
+    for _ in 0..picks {
+        let old_capacity = destination.capacity();
+        destination.extend_from_slice(&capped);
+        if destination.capacity() > old_capacity {
+            peak = peak.max(old_capacity + destination.capacity());
+        }
+    }
+    let reserved = video_resize_bytes(&decoded, 28);
+    assert!(
+        reserved >= peak,
+        "resize reserved {reserved} bytes for a {peak}-byte peak"
+    );
+}
+
+#[test]
 fn rgb_frames_within_the_cap_are_untouched() {
     let original = rgb_video(320, 240, 2);
     let capped = cap_decoded_frames(original, Some(1008));

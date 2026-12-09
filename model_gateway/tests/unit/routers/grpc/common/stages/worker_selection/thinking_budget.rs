@@ -165,21 +165,27 @@ fn thinking_token_budget_on_epd_only_requires_the_generation_workers_to_advertis
             WorkerSelectionMode::EncodePrefillDecode,
             None,
         );
-        let (encoders, prefill, decode, _) = stage
-            .select_encode_prefill_decode_workers(
-                MODEL,
-                PlacementInputs::default(),
-                &[vec![1]],
-                EpdDemands {
-                    needs_thinking_budget: true,
-                    wire: None,
-                    encode: MediaDemands::NONE,
-                    decode_vision: false,
-                    image_fanout: false,
-                },
-                None,
-            )
-            .unwrap_or_else(|_| panic!("a compatible E/P/D set exists"));
+        let select = |needs_thinking_budget| {
+            stage
+                .select_encode_prefill_decode_workers(
+                    MODEL,
+                    PlacementInputs::default(),
+                    &[vec![1]],
+                    EpdDemands {
+                        partition: CachePartitionDemand::default(),
+                        needs_thinking_budget,
+                        wire: None,
+                        encode: MediaDemands::NONE,
+                        decode_vision: false,
+                        image_fanout: false,
+                    },
+                    None,
+                )
+                .unwrap_or_else(|_| panic!("a compatible E/P/D set exists"))
+        };
+        // A budgeted request can follow an ordinary one on the same routing snapshot.
+        select(false);
+        let (encoders, prefill, decode, _) = select(true);
         assert_eq!(encoders.len(), 1);
         assert_eq!(encoders[0].worker.url(), "grpc://127.0.0.1:9300");
         assert_eq!(prefill.url(), "grpc://127.0.0.1:9303");

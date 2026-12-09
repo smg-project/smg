@@ -129,7 +129,7 @@ impl Types {
     /// `oneOf` members; and, when it has no `type`, `string` for an `enum` of strings, and `null`
     /// too when `null` is among them (what Pydantic writes for `Literal["a", "b", None]`), with a
     /// `const` read as an enum of one. An `allOf` of several members narrows those to what each of
-    /// its members that admits a type admits ([`Lookup::narrowed_by_all`]). `null` joins the rest
+    /// its members that admits a type admits ([`Reading::finished`]). `null` joins the rest
     /// when the schema is OpenAPI's `"nullable": true`. A `$ref` into `root` admits what its
     /// target admits.
     fn admitted(root: &Value, schema: &Value) -> Self {
@@ -156,25 +156,96 @@ struct Lookup<'a> {
 }
 
 impl<'a> Lookup<'a> {
+    /// What `schema` admits. The node being read reads its members in turn, and the nodes that
+    /// asked for it stand on a stack of their own, innermost last, so a chain of references and
+    /// unions however long takes no deeper stack than one of them; the members are read in the
+    /// order a recursive reading reads them, so a node met while it is still being read is the
+    /// same node. A node with no members is done where it is met ([`Lookup::begin`]), so a plain
+    /// schema, or a union of plain ones, puts nothing on the stack.
     fn admitted(&mut self, schema: &'a Value) -> Types {
+        let mut node = match self.begin(schema) {
+            Begun::Known(types) => return types,
+            Begun::Reading(node) => node,
+        };
+        let mut askers = Vec::new();
+        loop {
+            if let Some(member) = node.member() {
+                node.next += 1;
+                match self.begin(member) {
+                    Begun::Known(types) => node.take(types),
+                    Begun::Reading(member) => askers.push(std::mem::replace(&mut node, member)),
+                }
+                continue;
+            }
+            let types = node.finished();
+            self.read
+                .insert(std::ptr::from_ref(node.schema), Some(types));
+            let Some(asker) = askers.pop() else {
+                return types;
+            };
+            node = asker;
+            node.take(types);
+        }
+    }
+
+    /// `schema` with its `$ref` followed, as far as it is known: what it admits when it was read
+    /// (nothing when it leads nowhere, or while it is still being read) or when it has no members
+    /// to read, else the node to read, marked as being read.
+    fn begin(&mut self, schema: &'a Value) -> Begun<'a> {
         let Some(schema) = resolve(self.root, schema) else {
-            return Types::NONE;
+            return Begun::Known(Types::NONE);
         };
         let node = std::ptr::from_ref(schema);
         match self.read.get(&node) {
-            Some(Some(types)) => return *types,
-            Some(None) => return Types::NONE,
+            Some(Some(types)) => return Begun::Known(*types),
+            Some(None) => return Begun::Known(Types::NONE),
             None => {}
         }
-        self.read.insert(node, None);
-        let types = self.read_node(schema);
+        let reading = Reading::of(schema);
+        if reading.member().is_some() {
+            self.read.insert(node, None);
+            return Begun::Reading(reading);
+        }
+        let types = reading.finished();
         self.read.insert(node, Some(types));
-        types
+        Begun::Known(types)
     }
+}
 
-    /// What `schema`, with its `$ref` followed, admits, as [`Types::admitted`] lists it.
-    fn read_node(&mut self, schema: &'a Value) -> Types {
-        let (mut types, typed) = match schema.get("type") {
+/// Where [`Lookup::begin`] leaves a schema: known, or to be read.
+enum Begun<'a> {
+    Known(Types),
+    Reading(Reading<'a>),
+}
+
+/// A node [`Lookup::admitted`] is reading: what it admits so far, and the members it reads, in
+/// turn, before it is done.
+struct Reading<'a> {
+    /// The node, its `$ref` followed.
+    schema: &'a Value,
+    /// What its `type` admits, joined with what each wrapper member read so far admits.
+    types: Types,
+    /// Whether it has a `type`, which decides over an `enum` or a `const` beside it.
+    typed: bool,
+    /// Its members, list by list, read in place: those of its `anyOf`, its `oneOf` and its
+    /// `allOf`, in that order. The first two lists, and an `allOf` of one member, hold its
+    /// wrapper members ([`members`]); the members of an `allOf` of several narrow the rest
+    /// ([`Reading::finished`]).
+    lists: [&'a [Value]; 3],
+    /// How many of its members are the wrapper members.
+    wrapped: usize,
+    /// The next member to read.
+    next: usize,
+    /// Whether it has an `allOf` of several members.
+    narrowed: bool,
+    /// What every member of that `allOf` read so far admits, of those that admit a type.
+    all: Option<Types>,
+}
+
+impl<'a> Reading<'a> {
+    /// `schema`, its `$ref` followed, before any member is read.
+    fn of(schema: &'a Value) -> Self {
+        let (types, typed) = match schema.get("type") {
             Some(Value::String(name)) => (Types::named(name), true),
             Some(Value::Array(names)) => (
                 names
@@ -186,9 +257,53 @@ impl<'a> Lookup<'a> {
             ),
             _ => (Types::NONE, false),
         };
-        for member in members(schema) {
-            types = types.join(self.admitted(member));
+        let listed = |key: &str| {
+            schema
+                .get(key)
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        };
+        let [any, one, all] = [listed("anyOf"), listed("oneOf"), listed("allOf")];
+        let narrowed = all.len() > 1;
+        Self {
+            schema,
+            types,
+            typed,
+            lists: [any, one, all],
+            wrapped: any.len() + one.len() + if narrowed { 0 } else { all.len() },
+            next: 0,
+            narrowed,
+            all: None,
         }
+    }
+
+    /// The member `next` stands at, if one is left.
+    fn member(&self) -> Option<&'a Value> {
+        let mut at = self.next;
+        for list in self.lists {
+            match list.get(at) {
+                Some(member) => return Some(member),
+                None => at -= list.len(),
+            }
+        }
+        None
+    }
+
+    /// Takes what the member last read admits: a wrapper member's types join the node's, an
+    /// `allOf` member's meet those of the members before it, when it admits a type.
+    fn take(&mut self, types: Types) {
+        if self.next <= self.wrapped {
+            self.types = self.types.join(types);
+        } else if types != Types::NONE {
+            self.all = Some(self.all.map_or(types, |all| all.meet(types)));
+        }
+    }
+
+    /// What the node admits once every member is read, as [`Types::admitted`] lists it.
+    fn finished(&self) -> Types {
+        let schema = self.schema;
+        let mut types = self.types;
         // A `type` decides over an `enum` or a `const` beside it.
         let constant = schema.get("const").map(std::slice::from_ref);
         if let Some(values) = schema
@@ -196,7 +311,7 @@ impl<'a> Lookup<'a> {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .or(constant)
-            .filter(|_| !typed)
+            .filter(|_| !self.typed)
         {
             let strings_or_null = values
                 .iter()
@@ -208,34 +323,26 @@ impl<'a> Lookup<'a> {
                 }
             }
         }
-        types = self.narrowed_by_all(schema, types);
+        // An `allOf` of several members narrows what the rest of the schema admits to the types
+        // that every member and the rest admit, of those that admit a type, since every keyword
+        // of a schema holds of the same value. So `{"type": ["string", "null"], "allOf":
+        // [{"type": "string"}, {"maxLength": 8}]}` is a string and never null. A member that
+        // admits no type (`{"maxLength": 8}`, a description) narrows nothing, nor does a schema
+        // that names no type beside its `allOf`. A one-member `allOf` is a wrapper, read with the
+        // `anyOf` members ([`members`]).
+        if self.narrowed {
+            let own = Some(types).filter(|own| *own != Types::NONE);
+            types = match (self.all, own) {
+                (Some(all), Some(own)) => all.meet(own),
+                (Some(all), None) => all,
+                (None, Some(own)) => own,
+                (None, None) => Types::NONE,
+            };
+        }
         if schema.get("nullable") == Some(&Value::Bool(true)) {
             types = types.join(Types::NULL);
         }
         types
-    }
-
-    /// What `schema` admits once its `allOf` of several members is read, `own` being what the
-    /// rest of the schema admits: the types that every member and `own` admit, of those that
-    /// admit a type, since every keyword of a schema holds of the same value. So `{"type":
-    /// ["string", "null"], "allOf": [{"type": "string"}, {"maxLength": 8}]}` is a string and
-    /// never null. A member that admits no type (`{"maxLength": 8}`, a description) narrows
-    /// nothing, nor does a schema that names no type beside its `allOf`. A one-member `allOf` is
-    /// a wrapper, read with the `anyOf` members ([`members`]).
-    fn narrowed_by_all(&mut self, schema: &'a Value, own: Types) -> Types {
-        let Some(all) = schema
-            .get("allOf")
-            .and_then(Value::as_array)
-            .filter(|all| all.len() > 1)
-        else {
-            return own;
-        };
-        all.iter()
-            .map(|member| self.admitted(member))
-            .chain(std::iter::once(own))
-            .filter(|types| *types != Types::NONE)
-            .reduce(Types::meet)
-            .unwrap_or(Types::NONE)
     }
 }
 
@@ -259,13 +366,34 @@ fn resolve<'a>(root: &'a Value, schema: &'a Value) -> Option<&'a Value> {
     schema.get("$ref").is_none().then_some(schema)
 }
 
+/// The schema of the parameter `segment` of a function whose whole `parameters` schema is
+/// `root`: a property of the object a call's arguments are, never a list's items, so a root
+/// declared as a list declares no parameter by name.
+pub(crate) fn parameter_below<'a>(root: &'a Value, segment: &str) -> Option<&'a Value> {
+    let admitted = Types::admitted(root, root);
+    if admitted.has(Types::ARRAY) {
+        return None;
+    }
+    below_admitting(root, root, segment, admitted)
+}
+
 /// The schema one level below `schema` at `segment`: an array's items, or an object's property
 /// `segment`. A schema that admits the array or the object through `anyOf` or `oneOf` (Pydantic
 /// writes `Optional[List[T]]` so, with the array inline, and `Optional[Model]` with a `$ref` into
 /// `$defs`) is looked into for the member that has the items or the properties, since the wrapper
 /// itself has neither; a `$ref` is followed into `root` wherever it stands.
 pub(crate) fn below<'a>(root: &'a Value, schema: &'a Value, segment: &str) -> Option<&'a Value> {
-    let admitted = Types::admitted(root, schema);
+    below_admitting(root, schema, segment, Types::admitted(root, schema))
+}
+
+/// [`below`] with the types `schema` admits already read, so a caller that tests them first
+/// reads them once.
+fn below_admitting<'a>(
+    root: &'a Value,
+    schema: &'a Value,
+    segment: &str,
+    admitted: Types,
+) -> Option<&'a Value> {
     let (array, object) = (admitted.has(Types::ARRAY), admitted.has(Types::OBJECT));
     if array && object {
         // A schema that admits an array and an object alike says nothing about what is below:
@@ -308,15 +436,36 @@ fn with_members<'a>(
     into: &mut Vec<&'a Value>,
     seen: &mut HashSet<*const Value>,
 ) {
-    let Some(schema) = resolve(root, schema) else {
+    let mut read = |schema: &'a Value| {
+        let schema = resolve(root, schema)?;
+        seen.insert(std::ptr::from_ref(schema)).then(|| {
+            into.push(schema);
+            schema
+        })
+    };
+    let Some(schema) = read(schema) else {
         return;
     };
-    if !seen.insert(std::ptr::from_ref(schema)) {
-        return;
-    }
-    into.push(schema);
-    for member in members(schema) {
-        with_members(root, member, into, seen);
+    // The members left of the node being read and, in place of recursion, those left of each
+    // node above it, innermost last: the order a recursive reading takes, and a chain of
+    // wrappers however long takes no deeper stack. A node waits there only while a member with
+    // members of its own is read, so a plain schema, or a union of plain ones, puts nothing on it.
+    let mut left = members(schema);
+    let mut above = Vec::new();
+    loop {
+        let Some(member) = left.next() else {
+            let Some(rest) = above.pop() else {
+                return;
+            };
+            left = rest;
+            continue;
+        };
+        let Some(member) = read(member) else {
+            continue;
+        };
+        if members(member).next().is_some() {
+            above.push(std::mem::replace(&mut left, members(member)));
+        }
     }
 }
 
@@ -391,19 +540,54 @@ fn inferred(text: &str) -> String {
 /// The JSON a Python literal stands for, written with `json.dumps`'s separators, or `None` when
 /// `text` is not one. The literals a template's `{{ value }}` writes for a JSON value: `None`,
 /// `True`, `False`, numbers, strings in single or double quotes with Python's escapes, lists,
-/// tuples and dicts, with trailing commas allowed. Anything else, a bare word or an apostrophe in
+/// tuples and dicts, with trailing commas allowed. Two `\u` escapes that spell the halves of a
+/// surrogate pair are the one character, which is how the JSON `json.dumps` writes for them reads
+/// back; a half without the other is not a literal. Anything else, a bare word or an apostrophe in
 /// prose among them, is not a literal.
 pub(crate) fn python_literal(text: &str) -> Option<String> {
+    literal(text, DoubleQuoted::Python)
+}
+
+/// [`python_literal`] for a literal a JSON writer wrote parts of, a dict whose values a grammar
+/// writes as JSON: a double-quoted string the strict JSON read takes is that JSON string, its
+/// bytes kept, so JSON's own escapes read as JSON has them (an escaped slash is the slash). Any
+/// other string is Python's.
+pub(crate) fn literal_with_json_strings(text: &str) -> Option<String> {
+    literal(text, DoubleQuoted::JsonBytes)
+}
+
+/// [`python_literal`] for a literal whose values a template wrote with `tojson`: in a
+/// double-quoted string the one escape JSON has and Python does not, the escaped slash, is the
+/// slash. Every string is still decoded and written again, so a literal without that escape
+/// reads as [`python_literal`] reads it.
+pub(crate) fn literal_with_json_slashes(text: &str) -> Option<String> {
+    literal(text, DoubleQuoted::JsonSlash)
+}
+
+fn literal(text: &str, double_quoted: DoubleQuoted) -> Option<String> {
     let mut reader = Literal {
         bytes: text.as_bytes(),
         text,
         at: 0,
         out: String::with_capacity(text.len()),
         depth: 0,
+        double_quoted,
     };
     reader.value()?;
     reader.skip_space();
     (reader.at == text.len()).then_some(reader.out)
+}
+
+/// How a literal's double-quoted strings are read; a single-quoted one is always Python's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DoubleQuoted {
+    /// As Python's ([`python_literal`]).
+    Python,
+    /// As Python's, but for `\/`, which is the slash ([`literal_with_json_slashes`]).
+    JsonSlash,
+    /// As a JSON string, its bytes kept, before it is read as Python's
+    /// ([`literal_with_json_strings`]).
+    JsonBytes,
 }
 
 /// A reader over one Python literal, writing its JSON as it goes.
@@ -414,6 +598,7 @@ struct Literal<'a> {
     out: String,
     /// Containers open around the value being read; past [`DEEPEST`] the literal is refused.
     depth: usize,
+    double_quoted: DoubleQuoted,
 }
 
 /// The deepest nesting the reader follows: `serde_json`'s own limit, which the result has to pass
@@ -486,6 +671,18 @@ impl Literal<'_> {
 
     fn string(&mut self) -> Option<()> {
         let quote = *self.bytes.get(self.at)?;
+        if self.double_quoted == DoubleQuoted::JsonBytes && quote == b'"' {
+            // One JSON string, read strictly: where the text opens with one, its bytes are its
+            // JSON and stand as written. A string the read refuses is read as Python's below.
+            let mut strings =
+                serde_json::Deserializer::from_str(&self.text[self.at..]).into_iter::<String>();
+            if let Some(Ok(_)) = strings.next() {
+                let end = self.at + strings.byte_offset();
+                self.out.push_str(&self.text[self.at..end]);
+                self.at = end;
+                return Some(());
+            }
+        }
         self.at += 1;
         let mut value = String::new();
         loop {
@@ -533,11 +730,28 @@ impl Literal<'_> {
                         _ => 8,
                     };
                     let hex = self.text.get(self.at..self.at + digits)?;
-                    let code = u32::from_str_radix(hex, 16).ok()?;
-                    value.push(char::from_u32(code)?);
+                    let mut code = u32::from_str_radix(hex, 16).ok()?;
                     self.at += digits;
+                    // JSON's spelling of a character past the basic plane, two `\u` halves, which
+                    // `json.dumps` writes back as they came and a JSON reader takes as the one
+                    // character. A half without the other right behind it is no character and
+                    // is refused below.
+                    if escaped == 'u' && (0xd800..=0xdbff).contains(&code) {
+                        let low = self
+                            .text
+                            .get(self.at..self.at + 6)
+                            .and_then(|next| next.strip_prefix("\\u"))
+                            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                            .filter(|low| (0xdc00..=0xdfff).contains(low))?;
+                        self.at += 6;
+                        code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                    }
+                    value.push(char::from_u32(code)?);
                 }
                 '\\' | '\'' | '"' => value.push(escaped),
+                '/' if self.double_quoted == DoubleQuoted::JsonSlash && quote == b'"' => {
+                    value.push('/');
+                }
                 // A backslash before a line ending is the continuation Python drops; Python reads
                 // `\r\n` and a lone `\r` as line endings too.
                 '\n' => {}
@@ -758,7 +972,12 @@ pub(crate) fn json_prefix(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::json::PartialJsonError;
+    use crate::{
+        engine::Engine,
+        formats::olmo3,
+        json::PartialJsonError,
+        testing::{arguments, drive, weather_declared},
+    };
 
     #[test]
     fn a_declared_string_is_its_text_exactly() {
@@ -1144,6 +1363,61 @@ mod tests {
             "an exponent with no digits"
         );
         assert_eq!(json(r"1e", None), string("1e"));
+    }
+
+    #[test]
+    fn a_surrogate_pair_written_as_two_escapes_is_the_one_character() {
+        // A model that keeps JSON's habit inside a Python literal writes a character past the
+        // basic plane as two `\u` halves. `json.dumps` writes the two back as they came and a
+        // JSON reader takes them as the one character; a half without the other right behind it
+        // is no character, and the text stays the string it was.
+        let pairs = [
+            (r"'\ud83d\ude00'", "\"\u{1f600}\""),
+            (
+                r"{'emoji': '\ud83d\ude00', 'ok': True}",
+                "{\"emoji\": \"\u{1f600}\", \"ok\": true}",
+            ),
+            (r#"["\uD83D\uDE00", 'a']"#, "[\"\u{1f600}\", \"a\"]"),
+            (r"'\ud800\udc00'", "\"\u{10000}\""),
+            (r"'\udbff\udfff'", "\"\u{10ffff}\""),
+            // Strict JSON keeps the bytes the model wrote.
+            (r#""\ud83d\ude00""#, r#""\ud83d\ude00""#),
+        ];
+        let halves = [
+            r"'\ud83d'",
+            r"'\ude00'",
+            r"'\ud83d\u0041'",
+            r"'\ud83d \ude00'",
+            r"'\ude00\ud83d'",
+            r"'\ud83d\U0000de00'",
+        ];
+        // A pythonic table asks the literal reader before the JSON one, so there a pair between
+        // double quotes is decoded as every other escape is.
+        let calls = [
+            r"get_weather(city='\ud83d\ude00')",
+            r#"get_weather(city="\ud83d\ude00")"#,
+        ];
+        let through_a_table = calls.map(|call| {
+            let output = format!("<function_calls>\n{call}\n</function_calls>");
+            arguments(&drive(
+                &mut Engine::new(olmo3(), weather_declared()),
+                "<|im_start|>assistant\n",
+                &[output.as_str()],
+            ))
+        });
+        let decoded = "{\"city\": \"\u{1f600}\"}".to_string();
+        assert_eq!(
+            (
+                pairs.map(|(text, _)| json(text, None)),
+                halves.map(|text| json(text, None)),
+                through_a_table,
+            ),
+            (
+                pairs.map(|(_, expected)| expected.to_string()),
+                halves.map(string),
+                [decoded.clone(), decoded],
+            ),
+        );
     }
 
     #[test]

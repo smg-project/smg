@@ -1626,3 +1626,93 @@ fn a_lent_ring_walked_by_place_hands_out_the_rows_the_whole_pass_ranks() {
         );
     }
 }
+
+/// [`walked`] held to the most rows the walk hands out
+/// ([`Scorer::own_by_place_most`]), with every place it asked about.
+fn walked_to(
+    facts: &RequestFacts<'_>,
+    rows: u32,
+    most: usize,
+    refused: &[u32],
+) -> (Vec<u32>, usize, Vec<u32>) {
+    let ids: Vec<WorkerId> = addressed(rows).iter().map(|row| row.id).collect();
+    let place_of = |id: WorkerId| ids.iter().position(|&own| own == id).map(|at| at as u32);
+    let (mut kept, mut asked) = (Vec::new(), Vec::new());
+    let handed = ConsistentHash::new(None).own_by_place_most(
+        facts,
+        rows as usize,
+        most,
+        &place_of,
+        &mut |place| {
+            assert!(!asked.contains(&place), "place {place} asked twice");
+            asked.push(place);
+            let keep = !refused.contains(&place);
+            if keep {
+                kept.push(place);
+            }
+            keep
+        },
+    );
+    (kept, handed, asked)
+}
+
+/// A lent ring walked to its most hands out the first rows of one walk:
+/// at one, at two and at four, the first one, two and four rows the walk
+/// of four hands out, in its order, and it asks about no place behind
+/// the row that makes them the most. The hook with no bound is the walk
+/// at four. Eight rows refused ahead of the first kept leave the request
+/// to the whole pass at every bound, and so does a ring that ends short of
+/// the most with a row of the pool not asked. A bound of none is read as
+/// one, and one past four as four.
+#[test]
+fn a_lent_ring_walked_to_its_most_hands_out_the_first_rows_of_one_walk() {
+    let ring = reaches(&[5, 9, 2, 0, 7, 3, 1, 1, 6, 4]);
+    let facts = lent(&ring, &[0]);
+    for refused in [&[][..], &[5, 2], &[5, 2, 0, 7, 3], &[6, 4, 1]] {
+        let (four, handed) = walked(&facts, 8, refused);
+        assert_eq!(handed, four.len(), "{refused:?}");
+        assert_eq!(walked_to(&facts, 8, MAX_TARGETS, refused).0, four);
+        for most in [1, 2, MAX_TARGETS] {
+            let (places, handed, asked) = walked_to(&facts, 8, most, refused);
+            let first = &four[..most.min(four.len())];
+            assert_eq!(places, first, "{refused:?} at {most}");
+            assert_eq!(handed, places.len(), "{refused:?} at {most}");
+            // The last place asked about is the last one kept: none is
+            // asked behind the row that makes the kept rows the most.
+            if places.len() == most {
+                assert_eq!(asked.last(), places.last(), "{refused:?} at {most}");
+            }
+        }
+        assert_eq!(walked_to(&facts, 8, 0, refused).0, four[..1]);
+        assert_eq!(walked_to(&facts, 8, 9, refused).0, four);
+    }
+    // One row asked where the ring's first worker is kept and one is the
+    // most: the walk of four asks four.
+    assert_eq!(walked_to(&facts, 8, 1, &[]).2, [5]);
+    assert_eq!(walked_to(&facts, 8, MAX_TARGETS, &[]).2.len(), MAX_TARGETS);
+    // Eight refused ahead of the first kept say nothing of the rows behind
+    // them, at every bound. Seven do.
+    let long = reaches(&(0..20).collect::<Vec<u32>>());
+    let facts = lent(&long, &[0]);
+    for most in [1, 2, MAX_TARGETS] {
+        let (_, handed, asked) = walked_to(&facts, 20, most, &[0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!((handed, asked.len()), (0, 8), "at {most}");
+        let (places, handed, _) = walked_to(&facts, 20, most, &[0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(places, (7..7 + most as u32).collect::<Vec<u32>>());
+        assert_eq!(handed, most, "at {most}");
+    }
+    // A ring of two of three rows names no third. The walk of four, and of
+    // two behind a row refused, leaves it to the whole pass, which says
+    // what stands behind the ring's two. A walk that ends at its most
+    // kept decides by them: the pool's third row stands behind them.
+    let short = reaches(&[2, 0]);
+    let facts = lent(&short, &[0]);
+    assert_eq!(
+        walked_to(&facts, 3, MAX_TARGETS, &[]),
+        (vec![2, 0], 0, vec![2, 0])
+    );
+    assert_eq!(walked_to(&facts, 3, 2, &[2]), (vec![0], 0, vec![2, 0]));
+    assert_eq!(walked_to(&facts, 3, 2, &[]), (vec![2, 0], 2, vec![2, 0]));
+    assert_eq!(walked_to(&facts, 3, 1, &[]), (vec![2], 1, vec![2]));
+    assert_eq!(walked_to(&facts, 3, 1, &[2]), (vec![0], 1, vec![2, 0]));
+}
