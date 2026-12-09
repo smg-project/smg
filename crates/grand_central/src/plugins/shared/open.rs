@@ -66,7 +66,8 @@ impl OpenDecisions {
 /// never below zero. The decision's last close forgets it
 /// ([`Budget::close`]): the next open seeds it anew. That rule is of the
 /// fields: a whole budget can still be assigned through
-/// [`OpenDecisions::on_this_thread`].
+/// [`OpenDecisions::on_this_thread`] or any `&mut Budget`, and such an
+/// assignment takes the decision's number and its count of opens with it.
 #[derive(Debug, Default)]
 pub(crate) struct Budget {
     remaining_micros: u64,
