@@ -47,7 +47,10 @@ use crate::{
         port::{HealthSink, ProbeAnswer},
     },
     identity::{
-        basic::{try_http_client, ConnectionMode, RuntimeType, Worker, WorkerType, WorkerTypeExt},
+        basic::{
+            engine_dial, try_http_client, ConnectionMode, RuntimeType, Worker, WorkerType,
+            WorkerTypeExt,
+        },
         endpoint::{grpc_base_url, Endpoint},
         error::WorkerResult,
     },
@@ -66,8 +69,8 @@ use crate::{
     runtime::WorkerRuntime,
     settings::UnhealthyRemovalScope,
     worker::{
-        EngineAggregateMetricsSnapshot, EngineDial, FlushCacheResult, HealthCheckConfig,
-        ProfileOptions, ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
+        EngineAggregateMetricsSnapshot, FlushCacheResult, HealthCheckConfig, ProfileOptions,
+        ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
     },
 };
 
@@ -1514,9 +1517,7 @@ async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String
     let connected = match worker.engine_connector() {
         Some(connector) => {
             let runtime = worker.metadata().spec.runtime_type;
-            let dial = worker.api_key().map_or_else(EngineDial::default, |key| {
-                EngineDial::default().with_api_key(key.as_str())
-            });
+            let dial = engine_dial(worker.api_key().map(String::as_str));
             connector
                 .connect_grpc_with(&grpc_base_url(worker.base_url()), runtime, &dial)
                 .await

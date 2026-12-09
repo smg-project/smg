@@ -22,8 +22,10 @@ use super::{
 };
 use crate::{
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::LazyHttpClient},
-    identity::{basic::ConnectionMode, endpoint::Endpoint},
-    worker::EngineDial,
+    identity::{
+        basic::{engine_dial, ConnectionMode},
+        endpoint::Endpoint,
+    },
 };
 
 /// Detects the connection mode (HTTP or gRPC).
@@ -154,12 +156,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
         let url = config.url.clone();
         // The worker's key rides each gRPC health call, as on every later
         // call to the worker.
-        let dial = config
-            .api_key
-            .as_deref()
-            .map_or_else(EngineDial::default, |key| {
-                EngineDial::default().with_api_key(key)
-            });
+        let dial = engine_dial(config.api_key.as_deref());
         // The address as the step's lines and messages write it: a secret in
         // its userinfo masked.
         let shown = Endpoint::redacted_str(&url);

@@ -544,6 +544,8 @@ The controller asks the connector for each read of a worker whose row states the
 | A load read | `get_loads` on that connection at each poll, or `subscribe_load_records` where the connection serves the stream. |
 | The cache feed | `subscribe_kv_events` on that connection, for a worker whose cache events an index reads. |
 
+A host's own connector that answers `connect_grpc` alone, as the `own_client` example does, sends no worker key: `connect_grpc_with` defaults to it.
+
 - A registration that is told no runtime asks for each runtime the worker crate knows.
   The row states the first one the connector answers for as its engine kind.
 

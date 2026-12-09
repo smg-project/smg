@@ -74,7 +74,8 @@ async fn a_grpc_worker_connects_with_its_api_key() {
 
 /// A gRPC worker whose key a gRPC header cannot carry (a space or tab at its
 /// end, a line break) is dialed with no key, as before keys were sent, and
-/// says so once, in words that name the worker and no part of the key.
+/// says so once for the connection it makes, in words that name the worker
+/// and no part of the key.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_key_no_grpc_header_carries_is_not_sent_and_said_once() {

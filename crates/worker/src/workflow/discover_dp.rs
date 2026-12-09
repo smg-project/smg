@@ -17,14 +17,14 @@ use super::{
 use crate::{
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
     identity::{
-        basic::{ConnectionMode, RuntimeType},
+        basic::{engine_dial, ConnectionMode, RuntimeType},
         endpoint::{grpc_base_url, Endpoint},
     },
     load::{
         counts::FetchFailure,
         monitor::{NativeLoads, WorkerMonitor, ENGINE_LOADS_ROUTE},
     },
-    worker::{EngineDial, WorkerSpec, WorkerType},
+    worker::{WorkerSpec, WorkerType},
     UNKNOWN_MODEL_ID,
 };
 
@@ -140,9 +140,7 @@ async fn vllm_fallback_width<H: WorkflowHost>(
     };
     check_guard()?;
     // The worker's key rides the read, as on every call to the worker.
-    let dial = api_key.map_or_else(EngineDial::default, |key| {
-        EngineDial::default().with_api_key(key)
-    });
+    let dial = engine_dial(api_key);
     let read = async {
         let connection = host
             .engine_connector()

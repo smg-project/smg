@@ -13,9 +13,9 @@ use super::{
     registration::DISCOVER_METADATA_STEP,
     runtimes::DEFAULT_RUNTIME,
 };
-use crate::{
-    identity::{basic::ConnectionMode, endpoint::Endpoint},
-    worker::EngineDial,
+use crate::identity::{
+    basic::{engine_dial, ConnectionMode},
+    endpoint::Endpoint,
 };
 
 /// Reads what a local worker's engine reports about itself into
@@ -89,12 +89,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                     .as_deref()
                     .unwrap_or(&config_runtime);
                 let connector = require_host(context.data.host.as_ref())?.engine_connector();
-                let dial = config
-                    .api_key
-                    .as_deref()
-                    .map_or_else(EngineDial::default, |key| {
-                        EngineDial::default().with_api_key(key)
-                    });
+                let dial = engine_dial(config.api_key.as_deref());
                 fetch_grpc_metadata_guarded(
                     connector.as_ref(),
                     &config.url,
