@@ -7031,27 +7031,15 @@ impl Binding {
         (self.plan == Plan::Single).then_some(self.shadow).flatten()
     }
 
-    /// Whether a request of `model` in `phase` resolves to the binding,
-    /// where no binding in front of it matches. `glob` is what the
-    /// binding's pattern asks ([`Self::pattern`]): an engine reads it once,
-    /// when it is built ([`Entry`]).
-    #[inline(always)]
-    fn matches_as(&self, glob: &Glob, model: &str, phase: Phase) -> bool {
-        // One id is the commonest pattern: asked first, by a plain branch.
-        let model_ok = if matches!(glob, Glob::Exact) {
-            self.model == model
-        } else {
-            glob.covers(&self.model, model)
-        };
-        model_ok && self.covers(phase)
-    }
-
     /// Whether the binding's plan has a profile for a request of `phase`
     /// ([`profile_index`]). The one profile of the `single` plan decides a
     /// request of any phase that stands alone. A plan of several sides has
     /// one for each of its sides' phases. A request of any other phase
     /// passes over the binding: a single request over a pair's, and a
     /// request of the encode phase over a `pd-pair` binding.
+    ///
+    /// The build and the validator ask it, once a document. A request's
+    /// lookup asks the byte that the engine keeps of it ([`Entry::covers`]).
     fn covers(&self, phase: Phase) -> bool {
         profile_index(self, phase).is_some()
     }
@@ -8851,9 +8839,9 @@ impl ByModel {
             // The id matches the model. Ask whether the plan has a
             // profile for this phase.
             let matches = if named {
-                entry.binding.covers(phase)
+                entry.covers(phase)
             } else {
-                entry.binding.matches_as(&entry.glob, model, phase)
+                entry.takes(model, phase)
             };
             if matches {
                 return Some(at);
@@ -8934,6 +8922,11 @@ struct Entry {
     /// What the binding's model pattern asks ([`Binding::pattern`]), read
     /// once when the engine is built.
     glob: Glob,
+    /// The phases the binding's plan has a profile for
+    /// ([`Binding::covers`]), a bit each by the phase's slot ([`slot`]).
+    /// Written once when the engine is built: a lookup's cover test is
+    /// one load and one test of this byte ([`Self::covers`]).
+    covered: u8,
     /// The assignment that places a request of the binding ([`placed_by`]):
     /// the rule's own, or `delegate` where no rule stands, as the binding's
     /// profile reads it under the single plan. Written once when the engine
@@ -9046,6 +9039,30 @@ const _: () = {
         i += 1;
     }
 };
+
+impl Entry {
+    /// Whether a request of `model` in `phase` resolves to the binding,
+    /// where no binding in front of it matches: its pattern covers the
+    /// model, and its plan has a profile for the phase.
+    #[inline(always)]
+    fn takes(&self, model: &str, phase: Phase) -> bool {
+        // One id is the commonest pattern: asked first, by a plain branch.
+        let named = if matches!(self.glob, Glob::Exact) {
+            self.binding.model == model
+        } else {
+            self.glob.covers(&self.binding.model, model)
+        };
+        named && self.covers(phase)
+    }
+
+    /// Whether the binding's plan has a profile for a request of `phase`
+    /// ([`Binding::covers`]), by the byte that the build kept: one load
+    /// and one test.
+    #[inline(always)]
+    fn covers(&self, phase: Phase) -> bool {
+        self.covered & (1 << slot(phase)) != 0
+    }
+}
 
 /// What a binding's sessions rule reads for a decision of `phase` beyond
 /// its profile's stages: the key under the view's headers, and the per-key
@@ -9876,6 +9893,9 @@ impl Engine {
                     holders_by: binding.profile,
                     sides: u32::try_from(place).ok().filter(|_| shadowed),
                     glob: binding.pattern().glob(),
+                    covered: PHASES.iter().fold(0, |bits, &phase| {
+                        bits | (u8::from(binding.covers(phase)) << slot(phase))
+                    }),
                     placing: placed_by(declared, by_assignment),
                     vetoed: AllVetoed::default(),
                     sides_placed,
@@ -11994,7 +12014,7 @@ impl Engine {
             Some(by_model) => by_model.entry(&self.bindings, model, phase),
             None => {
                 let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, model, phase))
+                bindings.find(|entry| entry.takes(model, phase))
             }
         }
     }
@@ -12012,10 +12032,18 @@ impl Engine {
 
     /// The place of the first binding that matches a request of `model`
     /// at `phase`, by a walk of the bindings in the document's order.
+    ///
+    /// A plain loop, read inside each caller: the model and the phase stay
+    /// in registers there. A walk that stands apart as a function of its
+    /// own is handed its state through its caller's memory at each lookup.
     #[inline(always)]
     fn walked(&self, model: &str, phase: Phase) -> Option<usize> {
-        let mut bindings = self.bindings.iter();
-        bindings.position(|entry| entry.binding.matches_as(&entry.glob, model, phase))
+        for (at, entry) in self.bindings.iter().enumerate() {
+            if entry.takes(model, phase) {
+                return Some(at);
+            }
+        }
+        None
     }
 
     pub(crate) fn binding_at(&self, at: u32) -> Option<&Binding> {
@@ -13609,6 +13637,7 @@ impl Engine {
             holders_by: _,
             sides: _,
             glob: _,
+            covered: _,
             placing,
             vetoed,
             sides_placed: _,
@@ -13944,7 +13973,7 @@ impl Engine {
             }
             None => {
                 let mut bound = self.bindings.iter().zip(&self.shadow_placing);
-                bound.find(|(entry, _)| entry.binding.matches_as(&entry.glob, model, phase))?
+                bound.find(|(entry, _)| entry.takes(model, phase))?
             }
         };
         let placing = (*placing)?;

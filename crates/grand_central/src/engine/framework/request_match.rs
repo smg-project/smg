@@ -389,8 +389,7 @@ impl ByModel {
             None => band,
         };
         let takes = |(entry, asks): &(&Entry, &RequestMatch)| {
-            entry.binding.matches_as(&entry.glob, facts.model, phase)
-                && asks.holds::<ESTIMATED>(facts, band)
+            entry.takes(facts.model, phase) && asks.holds::<ESTIMATED>(facts, band)
         };
         // Under a document that states no request field the list is empty.
         bindings
@@ -517,7 +516,7 @@ impl ByModel {
 /// whatever it asks of a request.
 fn first(bindings: &[Entry], model: &str, phase: Phase) -> Option<usize> {
     let mut bindings = bindings.iter();
-    bindings.position(|entry| entry.binding.matches_as(&entry.glob, model, phase))
+    bindings.position(|entry| entry.takes(model, phase))
 }
 
 impl Engine {
@@ -680,7 +679,7 @@ impl Engine {
             Some(by_model) => by_model.entry_of(&self.bindings, facts, phase),
             None => {
                 let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, facts.model, phase))
+                bindings.find(|entry| entry.takes(facts.model, phase))
             }
         }
     }
@@ -741,8 +740,7 @@ impl Engine {
             }
             None => {
                 let mut bindings = self.bindings.iter();
-                let named =
-                    |entry: &&Entry| entry.binding.matches_as(&entry.glob, facts.model, phase);
+                let named = |entry: &&Entry| entry.takes(facts.model, phase);
                 (bindings.find(named), None)
             }
         }
@@ -783,7 +781,7 @@ impl Engine {
         }
         let mut takers = Vec::new();
         for ((at, entry), asks) in (0_u32..).zip(&self.bindings).zip(&*table.asked) {
-            if !entry.binding.matches_as(&entry.glob, model, phase) {
+            if !entry.takes(model, phase) {
                 continue;
             }
             let (sizes, bands) = asks.sizes_and_bands()?;
@@ -842,7 +840,7 @@ impl Engine {
             }
             None => {
                 let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, facts.model, phase))?
+                bindings.find(|entry| entry.takes(facts.model, phase))?
             }
         };
         let index = profile_index(&entry.binding, phase)?;
@@ -902,7 +900,7 @@ impl Engine {
             }
             None => {
                 let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, facts.model, phase))
+                bindings.find(|entry| entry.takes(facts.model, phase))
             }
         }
     }
@@ -965,7 +963,7 @@ impl Engine {
             Some(by_model) => by_model.first_taker(&self.bindings, model, phase),
             None => {
                 let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, model, phase))
+                bindings.find(|entry| entry.takes(model, phase))
             }
         }
     }
@@ -993,7 +991,7 @@ impl Engine {
             Some(by_model) => by_model.first_decoder::<CANARYS>(&self.bindings, model),
             None => {
                 let mut bindings = self.bindings.iter();
-                bindings.find(|entry| entry.binding.matches_as(&entry.glob, model, Phase::Prefill))
+                bindings.find(|entry| entry.takes(model, Phase::Prefill))
             }
         }
     }
@@ -1089,7 +1087,7 @@ impl Engine {
         let mut open = asked.is_some();
         let named = self.bindings.iter().enumerate();
         named
-            .filter(move |(_, entry)| entry.binding.matches_as(&entry.glob, model, phase))
+            .filter(move |(_, entry)| entry.takes(model, phase))
             .map(move |(at, entry)| (at, entry, asked.and_then(|table| table.asks(at))))
             .take_while(move |(.., asks)| {
                 let taken = open;
