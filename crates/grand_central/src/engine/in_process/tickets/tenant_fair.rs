@@ -79,14 +79,19 @@ impl Line {
     }
 }
 
+/// What a place says beside its count: a turn of the ring sent its tenant
+/// there. A place without it is where its tenant joined the ring.
+const TURN: u64 = 1;
+
 /// The rings of one order: the waiting tickets of each of its bands that
 /// says `tenant-fair`, by tenant.
 #[derive(Debug, Default)]
 pub(super) struct Rings {
     /// Each band's ring: its tenants' lines in the order of their turns.
-    /// A line stands under its band and its place, the count at which its
-    /// tenant joined the ring's back, and a band's lowest place takes its
-    /// next turn.
+    /// A line stands under its band and its place, and a band's lowest
+    /// place takes its next turn. A place is twice the count at which its
+    /// tenant went to the ring's back, and one more where a turn of the
+    /// ring sent it there ([`TURN`]): the count alone orders two places.
     lines: BTreeMap<(i32, u64), Line>,
     /// Each waiting tenant's place in a band's ring, by the band and the
     /// tenant's fingerprint.
@@ -94,8 +99,14 @@ pub(super) struct Rings {
     /// The tenant of each ticket a ring holds, by the ticket's number:
     /// what a ticket that leaves is found by.
     tenants: FxHashMap<u64, u64>,
-    /// How many times a tenant joined a ring's back.
+    /// How many times a tenant went to a ring's back, with a ticket that
+    /// joined the ring or by a turn of it: one count for every ring.
     joined: u64,
+    /// The turn that a ring's last line took where it stood: its band,
+    /// its place and the count at that turn ([`Self::stays`]). The line
+    /// takes the place of that count before a place is read beside
+    /// another ring's ([`Self::settle`]).
+    stayed: Option<(i32, u64, u64)>,
     /// Whether a later document moved a ticket to another queue since the
     /// order last asked ([`Self::met`]): one that stands in a line, or one
     /// that stands in none.
@@ -140,7 +151,7 @@ impl Rings {
         unfiled.insert(tenant);
         let place = *self.places.entry((band, tenant)).or_insert_with(|| {
             self.joined += 1;
-            self.joined
+            self.joined << 1
         });
         self.stand(band, place, id, tenant);
     }
@@ -188,20 +199,24 @@ impl Rings {
     /// ([`Order::refiled`]). It stands in its tenant's line there, where
     /// its number stands. A tenant that held no ticket of that queue joins
     /// its ring at the place it holds in the ring it leaves, and not at
-    /// the back: a place is the count at which its tenant last joined a
-    /// ring's back, and one count serves every ring. A tenant that stands
-    /// in both rings takes the lower of its two places ([`Self::lower`]).
-    /// So the tenants of a ring keep the order of their turns in the ring
-    /// they move to, and where two rings meet, the tenant that went
-    /// longest with no turn goes first, in whatever order the tickets
-    /// move. Its tenant keeps its place in the ring it leaves with a
-    /// ticket left there.
+    /// the back: one count serves every ring, so where two rings meet,
+    /// the tenant that went to a ring's back first goes first, and the
+    /// tenants of one ring keep the order of their turns. A tenant that
+    /// stands in both rings keeps one of its two places
+    /// ([`Self::of_both`]), in whatever order the tickets move. Its
+    /// tenant keeps its place in the ring it leaves with a ticket left
+    /// there.
+    ///
+    /// A ring's last line may stand at a place older than its last turn
+    /// ([`Self::stays`]). It takes that turn's place first, so every
+    /// place read here says when its tenant last went to a ring's back.
     ///
     /// A ticket that stands in no line moves into none: one lookup. The
     /// order is told of its move all the same ([`Self::met`]): it may come
     /// to stand behind a ticket that stands in a line and waited less.
     pub(super) fn moved(&mut self, from: i32, id: u64, to: i32) {
         self.met = true;
+        self.settle();
         let Some(&tenant) = self.tenants.get(&id) else {
             return;
         };
@@ -210,29 +225,47 @@ impl Rings {
         };
         self.leave(from, id);
         self.tenants.insert(id, tenant);
-        let place = self.lower(to, tenant, stood);
+        let place = self.place_in(to, tenant, stood);
         self.stand(to, place, id, tenant);
     }
 
     /// The place of `tenant` in the ring of `band`, where a ticket of it
     /// comes from a ring in which it held the place `stood`: that place,
-    /// or the one it holds in the ring already, whichever is lower. Its
-    /// line of the ring moves to the lower place with it. A place is one
-    /// tenant's in every ring, so no other tenant's line stands there.
-    fn lower(&mut self, band: i32, tenant: u64, stood: u64) -> u64 {
+    /// or, where it holds one in the ring already, the one of the two
+    /// that it keeps ([`Self::of_both`]). Its line of the ring moves to
+    /// that place with it. A place is one tenant's in every ring, so no
+    /// other tenant's line stands there.
+    fn place_in(&mut self, band: i32, tenant: u64, stood: u64) -> u64 {
         match self.places.entry((band, tenant)) {
             hash_map::Entry::Vacant(free) => *free.insert(stood),
             hash_map::Entry::Occupied(mut held) => {
                 let at = *held.get();
-                if at <= stood {
-                    return at;
+                let kept = Self::of_both(at, stood);
+                if kept != at {
+                    held.insert(kept);
+                    if let Some(line) = self.lines.remove(&(band, at)) {
+                        self.lines.insert((band, kept), line);
+                    }
                 }
-                held.insert(stood);
-                if let Some(line) = self.lines.remove(&(band, at)) {
-                    self.lines.insert((band, stood), line);
-                }
-                stood
+                kept
             }
+        }
+    }
+
+    /// The place that a tenant of two rings keeps where they meet, of its
+    /// places `one` and `other`. A place that a turn sent it to goes over
+    /// one that it joined at, and of two such places the later one: its
+    /// last turn of either ring puts it behind the tenants that went
+    /// longer with none. Of two places that it joined at it keeps the
+    /// earlier one: it waits since then with no turn, and a ticket in a
+    /// second queue costs it no place. A turn that took its last ticket
+    /// of a ring left it no place there, and says nothing here.
+    fn of_both(one: u64, other: u64) -> u64 {
+        match (one & TURN, other & TURN) {
+            (TURN, TURN) => one.max(other),
+            (TURN, _) => one,
+            (_, TURN) => other,
+            _ => one.min(other),
         }
     }
 
@@ -253,11 +286,48 @@ impl Rings {
             return false;
         };
         self.joined += 1;
-        if let Some(stands) = self.places.get_mut(&(band, line.tenant)) {
-            *stands = self.joined;
-        }
-        self.lines.insert((band, self.joined), line);
+        self.sent_back(band, self.joined, line);
         true
+    }
+
+    /// Stands `line` in the ring of `band` at the place of `count`, the
+    /// count at a turn of the ring that its ticket took ([`TURN`]).
+    fn sent_back(&mut self, band: i32, count: u64, line: Line) {
+        let place = (count << 1) | TURN;
+        if let Some(stands) = self.places.get_mut(&(band, line.tenant)) {
+            *stands = place;
+        }
+        self.lines.insert((band, place), line);
+    }
+
+    /// The line at `place` of the ring of `band` took a turn of the ring
+    /// as the ring's last line. It stands at the back already and keeps
+    /// its place, so its turn moves nothing. The rings keep the count at
+    /// that turn, of one line at a time: another line's such turn has
+    /// the kept one take its place first ([`Self::settle`]).
+    pub(super) fn stays(&mut self, band: i32, place: u64) {
+        if self
+            .stayed
+            .is_some_and(|(of, at, _)| (of, at) != (band, place))
+        {
+            self.settle();
+        }
+        self.joined += 1;
+        self.stayed = Some((band, place, self.joined));
+    }
+
+    /// The line whose last turn left it where it stood ([`Self::stays`])
+    /// takes the place of that turn's count, as [`Self::back`] gives one
+    /// at a turn. Its ring keeps its order by it: the line was the ring's
+    /// last at that turn, and a tenant that went to the ring's back since
+    /// counts higher. A line that left that place since moves nowhere.
+    fn settle(&mut self) {
+        let Some((band, place, count)) = self.stayed.take() else {
+            return;
+        };
+        if let Some(line) = self.lines.remove(&(band, place)) {
+            self.sent_back(band, count, line);
+        }
     }
 
     /// Reads the lines of the ring of `band` that stand behind `after`
@@ -395,9 +465,11 @@ impl Chooses for TenantFair {
     }
 
     /// A ticket that took its turn sends its tenant to the ring's back,
-    /// where the pass comes to it again with its next ticket. One whose
-    /// part did not book keeps its tenant's place, and the pass is past
-    /// it: the room its look saw went to another request.
+    /// where the pass comes to it again with its next ticket. The ring's
+    /// last line stands there already and keeps its place: the rings keep
+    /// the count at its turn ([`Rings::stays`]). One whose part did not
+    /// book keeps its tenant's place, and the pass is past it: the room
+    /// its look saw went to another request.
     #[inline(always)]
     fn went(&mut self, order: &mut Order, (Reverse(band), _): Key, booked: bool) {
         if !booked {
@@ -405,6 +477,9 @@ impl Chooses for TenantFair {
         } else if self.at == self.held && !self.more {
             // The ring's last line stands at its back already: it keeps
             // its place, and the next read starts at it.
+            if let Some(rings) = order.tenants.as_deref_mut() {
+                rings.stays(band, self.after);
+            }
             self.after = self.after.saturating_sub(1);
             self.more = true;
         } else if let Some(rings) = order.tenants.as_deref_mut() {
