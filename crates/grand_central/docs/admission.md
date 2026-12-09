@@ -831,7 +831,7 @@ Decision 57 gave the block these three parts.
 |---|---|---|---|
 | `priority` | A table from a band to its queue, built where the spec is applied. | One lookup of its queue. | It reads the band on each ask. |
 | `size`, `timeout_ms` | A count of tickets by queue. A ticket states its wait already. | One compare where a ticket is issued. | It keeps one count for the fleet, and the wait runs on the gateway's clock. With no controller each gateway counts alone. |
-| `limit_percent` | One percent for each level, five at the most, fixed where the spec is applied. A load limit's crossing is kept by level. | One multiply and one divide at each load limit, for a band of a queue that states under 100; a band that reads the whole ceiling computes nothing. Without the word, a passing request is tested for nothing. | A band's ceiling is one number for the fleet. With no controller each gateway takes it inside its `share`. |
+| `limit_percent` | One percent for each level, as two whole numbers, five levels at the most, fixed where the spec is applied. A load limit's crossing is kept by level. | One compare, one multiply and one divide at each load limit, for a band of a queue that states under 100; a band that reads the whole ceiling computes nothing. Without the word, a passing request is tested for nothing. | A band's ceiling is one number for the fleet. With no controller each gateway takes it inside its `share`. |
 | `starvation_threshold_ms` | Nothing more: a ticket keeps its arrival. | For each queue that ages: one read of the order and one compare of its first ticket's age, where an order is woken or a request arrives behind a ticket. | It ages a ticket by its own clock, from the ticket's filing. |
 | `max_priority` | A map from a tenant's id to its band. | One lookup by tenant where its band is cut, and one more at each walk of bindings that match by a fact. | It cuts the band of each ask, by one table for the fleet. |
 | `can_preempt` | A list, by band, of the placed requests that have sent no byte, for the bands under a queue with the right. | One listing and one un-listing for a request that may be put out. An arrival that would wait reads the counts, and looks at 32 requests at the most. | It chooses among its leases, and tells the gateway that holds the one it names. |
@@ -848,6 +848,8 @@ Decision 57 gave the block these three parts.
 
 - **A queue's own ceiling.**
   A band's ceiling on a load limit is its queue's `limit_percent` of the load limit's ceiling.
+  The percent is read as the decimal number that the spec writes, and kept as two whole numbers: 5.1 is 51 over 1,000.
+  So a percent that makes a whole number of a ceiling gives exactly that number.
   A request fits under its band's ceiling, and a load limit is crossed and clears for a band by it.
   No queue states more than the queue above it, so what a queue leaves over its ceiling stays free for the bands above.
   `headroom` stays what every held band leaves free.

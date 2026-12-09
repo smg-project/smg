@@ -701,6 +701,8 @@ A queue states what the scheduler keeps for a range of bands:
   A request fits under its band's ceiling, and a load limit is crossed and clears for a band by that ceiling.
   Under `count-only` a request at its band's ceiling is placed and counted `would-hold`.
 
+- The percent is read as the decimal number that the spec writes: 5.1 percent of 100,000 is exactly 5,100.
+
 - No queue states a higher `limit_percent` than the queue above it: the same percent is taken.
   A queue that leaves the word out states 100, so it is refused under a queue that states less.
   The highest queue may state less than 100, and so may a scheduler's one queue.

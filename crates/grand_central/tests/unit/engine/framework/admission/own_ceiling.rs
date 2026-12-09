@@ -139,37 +139,106 @@ fn a_part_over_its_bands_ceiling_alone_takes_no_room_over_it() {
 }
 
 /// A percent that gives a whole number of a load limit's ceiling gives
-/// exactly that number: the ceiling is multiplied by the percent ahead of
-/// the division. Here 29 percent of 100 tokens is 29, so a part of 29
-/// tokens of the entry's band books on an idle load limit, and one of 30
-/// does not. The percent divided first reads a hair under 0.29: the
-/// band's ceiling would stand under 29, and the part of 29 would not fit.
+/// exactly that number, with decimal places too: it is read as the decimal
+/// number that the spec wrote. So a part of that many tokens of the
+/// entry's band books on an idle load limit, and one token more does not.
+/// As floats each row reads a hair under its whole number one way: 29
+/// percent of 100 by the percent divided first, the other two by the
+/// product first.
 #[test]
 fn a_percent_that_gives_a_whole_number_of_a_ceiling_holds_that_number() {
-    let entries = BandEntries::of([entry((-100, -11), 29.0)]);
-    assert_eq!(entries.ceiling_of(1, 100.0).to_bits(), 29.0_f64.to_bits());
-    let books = |tokens| {
-        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-        let hold = Hold {
-            entries,
-            ..COUNT_ONLY
+    // The entry's percent, the load limit's tokens, and the band's.
+    let rows = [(29.0, 100, 29), (5.1, 100_000, 5_100), (4.6, 1_500, 69)];
+    for (percent, ceiling, whole) in rows {
+        let entries = BandEntries::of([entry((-100, -11), percent)]);
+        let read = entries.ceiling_of(1, f64::from(ceiling));
+        assert_eq!(read.to_bits(), f64::from(whole).to_bits(), "{percent}");
+        let books = |tokens| {
+            let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+            let hold = Hold {
+                entries,
+                ..COUNT_ONLY
+            };
+            let terms = [(CostTerm::SentTokens, 1.0)];
+            let rule = load_limit(&terms, f64::from(ceiling), Some(&tally));
+            let room = room_holding(hold, |_| vec![rule], 1);
+            let start = Instant::now();
+            room.staffed(&room.loads(&[(0, 0)], start), start);
+            let level = room.load_limits.hold().entries.level_of(-100);
+            let part = Under {
+                part: Part {
+                    tokens,
+                    uncached: 0,
+                },
+                level,
+            };
+            room.load_limits.book(part, FIRST)
         };
-        let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 100.0, Some(&tally));
-        let room = room_holding(hold, |_| vec![rule], 1);
-        let start = Instant::now();
-        room.staffed(&room.loads(&[(0, 0)], start), start);
-        let level = room.load_limits.hold().entries.level_of(-100);
-        let part = Under {
-            part: Part {
-                tokens,
-                uncached: 0,
-            },
-            level,
-        };
-        room.load_limits.book(part, FIRST)
+        assert!(books(whole), "{percent} percent of {ceiling}: {whole}");
+        assert!(!books(whole + 1), "one token over {whole}");
+    }
+    // A float that no decimal number of few places gives is taken as it
+    // is: a third of 100.
+    let third = 100.0 / 3.0;
+    let entries = BandEntries::of([entry((-100, -11), third)]);
+    let read = entries.ceiling_of(1, 3.0);
+    assert_eq!(read.to_bits(), (3.0 * third / 100.0).to_bits());
+}
+
+/// Every percent of one decimal place, from 0.1 to 100, gives each whole
+/// number that it makes of a ceiling from 1 to 2,000 exactly: 17,000
+/// pairs. The float's own product gives 268 of them a hair off.
+#[test]
+fn every_percent_of_one_decimal_place_holds_its_whole_numbers() {
+    let mut pairs = 0;
+    for tenths in 1..=1000_u32 {
+        let percent = f64::from(tenths) / 10.0;
+        let entries = BandEntries::of([entry((-100, -11), percent)]);
+        for ceiling in 1..=2000_u32 {
+            let thousandths = ceiling * tenths;
+            if !thousandths.is_multiple_of(1000) {
+                continue;
+            }
+            pairs += 1;
+            let whole = f64::from(thousandths / 1000);
+            let read = entries.ceiling_of(1, f64::from(ceiling));
+            assert_eq!(read.to_bits(), whole.to_bits(), "{percent} of {ceiling}");
+        }
+    }
+    assert_eq!(pairs, 17_000);
+}
+
+/// A ceiling too large to multiply by a percent is divided first: the
+/// band's ceiling stays finite, and the host's share still bounds what it
+/// books. The load limit holds 1e307 tokens, the entry reads half of it,
+/// and the host's share of that half is 27.5 tokens. So 28 parts of one
+/// token book, the last beside 27 others, and no more. An infinite
+/// ceiling would hold nobody.
+#[test]
+fn a_ceiling_too_large_to_multiply_still_holds_the_hosts_share() {
+    let entries = BandEntries::of([entry((-100, -11), 50.0)]);
+    assert_eq!(entries.ceiling_of(1, 1e307).to_bits(), 5e306_f64.to_bits());
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let hold = Hold {
+        enforce: true,
+        share: 5.5e-306,
+        entries,
+        ..COUNT_ONLY
     };
-    assert!(books(29), "29 of 100 tokens under 29 percent");
-    assert!(!books(30), "one token over the band's ceiling");
+    let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1e307, Some(&tally));
+    let room = room_holding(hold, |_| vec![rule], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let level = room.load_limits.hold().entries.level_of(-100);
+    let part = Under {
+        part: Part {
+            tokens: 1,
+            uncached: 0,
+        },
+        level,
+    };
+    let booked = (0..40).filter(|_| room.load_limits.book(part, FIRST));
+    assert_eq!(booked.count(), 28, "27.5 tokens beside the part judged");
 }
 
 /// The highest entry may state a ceiling of its own too: its bands then
