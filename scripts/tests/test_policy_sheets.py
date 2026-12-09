@@ -9,7 +9,10 @@ declares it: a filter that names no test, or a file no parent declares, runs non
 sheet. A sheet of picks states its sequence rows and its drawn rows; the pair sheet picks nothing
 and states its pair rows, each an outcome on both pair wires; the overload sheet picks nothing
 either and states its verdict rows, each a verdict after every step; a sheet of one hard demand
-picks nothing and states its demand rows, each the gateway's answer to every request of a pool.
+picks nothing and states its demand rows, each the gateway's answer to every request of a pool. A
+sheet of turns states its turn rows, each a round of requests placed again and again, and a sheet
+of a pair's turns its pair turn rows: a request's share counts every worker of a pool, and its
+counts sum to the rounds the row places.
 
 A recorder stands under the source root its layout line is beneath: the gateway's, or the worker
 crate's for a recorder that is a child of code the crate holds. Its file is the one its parent
@@ -39,9 +42,13 @@ SHEETS = ROOT / "crates" / "grand_central" / "tests" / "classic" / "sheets"
 ROW = re.compile(
     r"^\| `(?P<sheet>[a-z_]+\.json)` \| [^|]+ \| `(?P<commit>[0-9a-f]{40})` "
     r"\| (?:(?P<rows>\d+): (?P<sequence>\d+) sequence, (?P<drawn>\d+) drawn"
-    r"|(?P<pairs>\d+) pair rows|(?P<verdicts>\d+) verdict rows|(?P<demands>\d+) demand rows) "
+    r"|(?P<pairs>\d+) pair rows|(?P<verdicts>\d+) verdict rows|(?P<demands>\d+) demand rows"
+    r"|(?P<turns>\d+) turn rows|(?P<pair_turns>\d+) pair turn rows) "
     r"\| `(?P<sha256>[0-9a-f]{64})` \| `(?P<recorder>[a-z_]+\.rs)` \|$"
 )
+# What a row of a sheet of turns holds, of a pair's turns too: its pool, one round of requests, how
+# many times the round is placed, where its first rounds went and what each worker took.
+TURN = {"workers", "round", "rounds", "first", "shares"}
 # A line of the README's layout that opens a source root: the root, then what stands under it.
 UNDER = re.compile(r"^(?P<root>[a-z_/]+/src/) {2,}\S")
 # A line of the README's layout: a recorder's path under the root above it, then its sheet.
@@ -159,6 +166,29 @@ def shown(path: pathlib.Path) -> pathlib.Path:
     return path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
 
 
+def turned(at: str, recorded: dict, paired: bool) -> None:
+    """Holds one row of a sheet of turns to its own counts.
+
+    A turn row states one pool by its count of workers. A pair turn row states two, the
+    prefills' first. Each round of `first` names a pick a request of the round, and the shares
+    hold a line a request. A request's share counts every worker of each pool, and each pool's
+    counts sum to the rounds the row places: a round places each of its requests once.
+    """
+    workers, asked = recorded["workers"], len(recorded["round"])
+    assert isinstance(workers, list) == paired, f"{at}: a row of the other kind of turn"
+    pools = workers if paired else [workers]
+    for picks in recorded["first"]:
+        assert len(picks) == asked, f"{at}: a round of {len(picks)} picks for {asked} requests"
+    shares = recorded["shares"]
+    assert len(shares) == asked, f"{at}: {len(shares)} shares for {asked} requests"
+    for share in shares:
+        counts = share if paired else [share]
+        assert [len(pool) for pool in counts] == pools, f"{at}: a share that counts another pool"
+        assert all(sum(pool) == recorded["rounds"] for pool in counts), (
+            f"{at}: a share that does not sum to its rounds"
+        )
+
+
 def test_every_sheet_has_a_row_and_every_row_a_sheet_and_a_recorder():
     rows = table()
     assert sorted(rows) == sorted(path.name for path in SHEETS.glob("*.json"))
@@ -206,12 +236,22 @@ def test_a_row_states_its_sheets_commit_row_counts_and_sha256():
         data = (SHEETS / name).read_bytes()
         sheet = json.loads(data)
         names = [recorded["name"] for recorded in sheet["rows"]]
-        # A demand row holds answers and no outcome.
+        # A demand row holds answers and no outcome, and a row of turns holds its shares.
         demands = row["demands"] is not None
-        outcomes = [] if demands else [recorded["outcome"] for recorded in sheet["rows"]]
+        paired = row["pair_turns"] is not None
+        turns = row["pair_turns"] if paired else row["turns"]
+        no_outcome = demands or turns is not None
+        outcomes = [] if no_outcome else [recorded["outcome"] for recorded in sheet["rows"]]
         assert len(set(names)) == len(names), f"{name}: a row name repeats"
         assert sheet["recorded_from"] == row["commit"], name
-        if demands:
+        if turns is not None:
+            assert all(TURN <= set(recorded) for recorded in sheet["rows"]), (
+                f"{name}: a row that is no turn row"
+            )
+            for recorded in sheet["rows"]:
+                turned(f"{name}: {recorded['name']}", recorded, paired)
+            assert len(names) == int(turns), name
+        elif demands:
             for recorded in sheet["rows"]:
                 # A row that lists no request holds the answer to the one request its sheet asks.
                 asked = len(recorded["requests"]) if "requests" in recorded else 1
@@ -398,3 +438,123 @@ def test_both_checks_take_a_layout_whose_recorder_is_kept_elsewhere(tmp_path, mo
     # So is a row whose recorder is not the file its layout line names.
     (top / "sheets" / "README.md").write_text(page.replace("`rows.rs` |", "`other.rs` |"))
     refuses(first, r"one\.json: the layout says side/moved/rows\.rs")
+
+
+def test_a_row_is_read_under_each_form_of_its_count():
+    forms = {
+        "7: 5 sequence, 2 drawn": {"rows": "7", "sequence": "5", "drawn": "2"},
+        "3 pair rows": {"pairs": "3"},
+        "4 verdict rows": {"verdicts": "4"},
+        "6 demand rows": {"demands": "6"},
+        "8 turn rows": {"turns": "8"},
+        "15 pair turn rows": {"pair_turns": "15"},
+    }
+    counts = {count for stated in forms.values() for count in stated}
+    cells = f"| a sheet | `{'0' * 40}` | {{}} | `{'0' * 64}` | `rows.rs` |"
+
+    def row(form: str) -> re.Match | None:
+        return ROW.match("| `one.json` " + cells.format(form))
+
+    for form, stated in forms.items():
+        read = row(form)
+        assert read, f"a row of {form} is not read"
+        assert {count: read[count] for count in counts if read[count]} == stated, form
+    # A count in a form the pattern does not know leaves its row unread, and the table then holds
+    # no row for the sheet: this file's first case refuses that sheet.
+    assert not row("8 round rows")
+
+
+def test_a_sheet_of_turns_is_held_to_its_rows(tmp_path, monkeypatch):
+    sheets = tmp_path.resolve()
+    commit = "0" * 40
+    digests: dict[str, str] = {}
+    # Six rounds of two requests over three workers. A rule of the first request refuses the
+    # first worker, and the second request states none.
+    ruled = {
+        "name": "ruled",
+        "workers": 3,
+        "round": [{"refused": [0]}, {}],
+        "rounds": 6,
+        "first": [[1, 0], [2, 1], [1, 2], [2, 0], [1, 1], [2, 2]],
+        "shares": [[0, 3, 3], [2, 2, 2]],
+    }
+    plain = {
+        "name": "plain",
+        "workers": 2,
+        "round": [{}],
+        "rounds": 4,
+        "first": [[0], [1], [0], [1]],
+        "shares": [[2, 2]],
+    }
+    # The same of a pair, over two prefills and three decodes: a pick is a pair of places, and a
+    # share holds each pool's counts.
+    pair = {
+        "name": "pair",
+        "workers": [2, 3],
+        "round": [{"refused": [[0], []]}],
+        "rounds": 6,
+        "first": [[[1, 0]], [[1, 1]], [[1, 2]], [[1, 0]], [[1, 1]], [[1, 2]]],
+        "shares": [[[0, 6], [2, 2, 2]]],
+    }
+
+    def put(name: str, rows: list[dict]) -> None:
+        data = json.dumps({"recorded_from": commit, "rows": rows}).encode()
+        (sheets / name).write_bytes(data)
+        digests[name] = hashlib.sha256(data).hexdigest()
+
+    def page(turns: str = "2 turn rows", pairs: str = "1 pair turn rows") -> None:
+        counts = {"turns.json": turns, "pair_turns.json": pairs}
+        rows = [
+            f"| `{name}` | a sheet | `{commit}` | {count} | `{digests[name]}` | `rows.rs` |\n"
+            for name, count in counts.items()
+        ]
+        (sheets / "README.md").write_text("".join(rows))
+
+    def refuses(line: str) -> None:
+        with pytest.raises(AssertionError, match=f"(?m)^{re.escape(line)}$"):
+            held()
+
+    put("turns.json", [ruled, plain])
+    put("pair_turns.json", [pair])
+    page()
+    # The case of a row's counts reads the table and the sheets of the folder this name points at.
+    monkeypatch.setitem(globals(), "SHEETS", sheets)
+    held = test_a_row_states_its_sheets_commit_row_counts_and_sha256
+    held()
+    # A row that states another count of turn rows than its sheet holds is refused, and so is
+    # one of pair turn rows.
+    page(turns="3 turn rows")
+    refuses("turns.json")
+    page(pairs="2 pair turn rows")
+    refuses("pair_turns.json")
+    # So is a sheet of one kind of turn under the other kind's count.
+    page(turns="2 pair turn rows")
+    refuses("turns.json: ruled: a row of the other kind of turn")
+    page(pairs="1 turn rows")
+    refuses("pair_turns.json: pair: a row of the other kind of turn")
+
+    def turned_to(**stated) -> None:
+        put("turns.json", [{**ruled, **stated}, plain])
+        page()
+
+    # A round of `first` names a pick a request of the round, and the shares hold a line a
+    # request.
+    turned_to(first=[[1], *ruled["first"][1:]])
+    refuses("turns.json: ruled: a round of 1 picks for 2 requests")
+    turned_to(shares=[[0, 3, 3]])
+    refuses("turns.json: ruled: 1 shares for 2 requests")
+    # A share counts every worker of its pool, and its counts sum to the row's rounds.
+    turned_to(shares=[[0, 6], [2, 2, 2]])
+    refuses("turns.json: ruled: a share that counts another pool")
+    turned_to(shares=[[0, 3, 3], [3, 2, 2]])
+    refuses("turns.json: ruled: a share that does not sum to its rounds")
+    # A pair's share holds both pools to that: here the decodes' counts sum to one round more.
+    turned_to()
+    put("pair_turns.json", [{**pair, "shares": [[[0, 6], [2, 2, 3]]]}])
+    page()
+    refuses("pair_turns.json: pair: a share that does not sum to its rounds")
+    # A row of another kind in a sheet of turns is refused: it holds no shares.
+    put("pair_turns.json", [pair])
+    put("turns.json", [{"name": "picked", "outcome": {"sequence": [1]}}, plain])
+    page()
+    refuses("turns.json: a row that is no turn row")

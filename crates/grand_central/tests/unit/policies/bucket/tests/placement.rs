@@ -324,6 +324,59 @@ fn the_balance_rule_spills_to_every_row_of_the_least_booked_worker() {
 }
 
 #[test]
+fn the_balance_rule_leads_by_the_row_that_took_the_least_booked_worker() {
+    // The second of three workers is the least booked: 40 apart, 100 over
+    // 90. In another order of the view it stands in the last row, off its
+    // member's place, and that row leads.
+    let (scorer, pool) = booked(32, 1.5, &[100, 60, 80]);
+    let turned: Vec<Candidate> = [2, 0, 1]
+        .iter()
+        .enumerate()
+        .map(|(position, &row)| Candidate {
+            position: position as u32,
+            ..pool[row]
+        })
+        .collect();
+    assert_eq!(led(&scorer, &turned, 0, SECOND), Some(2));
+
+    // Two rows of one worker behind the row of the least booked one: the
+    // lead is told by the place of the row that took its member, and no
+    // row of the other worker leads.
+    let pool = self::pool(2);
+    let listed = [
+        pool[0],
+        Candidate {
+            position: 1,
+            dp_rank: 1,
+            ..pool[0]
+        },
+        Candidate {
+            position: 2,
+            ..pool[1]
+        },
+    ];
+    let scorer = self::scorer(32, 1.5, 5);
+    led(&scorer, &listed, 0, SECOND);
+    book(&scorer, &listed, 0, 100, SECOND);
+    let turned = [
+        Candidate {
+            position: 0,
+            ..pool[1]
+        },
+        Candidate {
+            position: 1,
+            ..pool[0]
+        },
+        Candidate {
+            position: 2,
+            dp_rank: 1,
+            ..pool[0]
+        },
+    ];
+    assert_eq!(led(&scorer, &turned, 0, SECOND), Some(0));
+}
+
+#[test]
 fn the_preset_places_a_prefill_request_by_its_size_and_books_what_is_issued() {
     let engine = PolicySpec::preset("bucket")
         .expect("the preset's form")
@@ -364,24 +417,117 @@ fn the_preset_places_a_prefill_request_by_its_size_and_books_what_is_issued() {
     assert_eq!(placed, [2, 0, 1]);
 }
 
-/// The stage and its preset are built by a host that holds its decisions
-/// and by one whose leases are on file, the standalone controller: each
-/// makes the calls the stage needs.
+/// The stage and its preset are built by the stock catalog, the one a
+/// host that holds its decisions and one whose leases are on file, the
+/// standalone controller, both validate by: each makes the calls the stage
+/// needs.
 #[test]
 fn every_host_builds_the_stage_and_the_preset() {
-    let held = StageRegistry::builtin();
-    let on_file = StageRegistry::builtin().without_lifecycle();
+    let stock = StageRegistry::builtin();
     let named: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":["bucket"],"pick":"best"}}}"#,
     )
     .expect("a well-formed document");
     let preset = PolicySpec::preset("bucket").expect("the preset's form");
     for spec in [&named, &preset] {
-        for catalog in [&held, &on_file] {
-            let engine = spec
-                .validate_in(catalog, &[])
-                .expect("every host makes the calls");
-            assert!(engine.needs_lifecycle());
+        let engine = spec
+            .validate_in(&stock, &[])
+            .expect("every host makes the calls");
+        assert!(engine.needs_lifecycle());
+    }
+}
+
+/// The engine writes a decision's rows with no read of a worker object
+/// under this scorer, by its name
+/// ([`Engine::rows_stand_under`](crate::engine::framework::Engine)), and
+/// such rows state no count. The scorer reads none: over rows that state
+/// their requests in flight, a load report and a session's requests it
+/// scores each row as it scores a row that states none, through a spill
+/// and a cut, and at a phase it orders nothing at.
+#[test]
+fn rows_that_state_counts_are_scored_as_rows_that_state_none() {
+    let bare = pool(3);
+    let counted: Vec<Candidate> = bare
+        .iter()
+        .map(|row| Candidate {
+            in_flight: 7 + row.position,
+            load: Some(view::LoadRow {
+                running: 5,
+                queued: 3 + row.position,
+                waiting_uncached_tokens: 900,
+                ..view::LoadRow::default()
+            }),
+            load_sampled_at_micros: SECOND,
+            session_hit: row.position == 1,
+            session_in_flight: 2,
+            ..*row
+        })
+        .collect();
+    // A balance rule that spills only toward a worker with no booking.
+    let scorers = [scorer(64, 1_000.0, 5), scorer(64, 1_000.0, 5)];
+    let pools = [&bare, &counted];
+    // What each scorer says of one request over its pool, with the
+    // request's tokens booked on the worker it leads with.
+    let said = |phase: Phase, tokens: u32, at: u64| {
+        [0, 1].map(|side| {
+            let (scorer, pool) = (&scorers[side], pools[side]);
+            let facts = RequestFacts {
+                phase,
+                ..prefill("m", tokens, at)
+            };
+            let mut out = vec![0.5; pool.len()];
+            let band = scorer.score(&facts, pool, &all(pool), &mut out);
+            let led = out.iter().position(|&score| score > 0.5);
+            if let Some(led) = led {
+                book(scorer, pool, led as u32, tokens, at);
+            }
+            (out, band, led)
+        })
+    };
+    let mut leaders = Vec::new();
+    let asked = [
+        (400, 10 * SECOND),
+        (400, 10 * SECOND),
+        (400, 10 * SECOND),
+        (100, 11 * SECOND),
+        (3_000, 12 * SECOND),
+        (400, 15 * SECOND),
+        (100, 15 * SECOND),
+        (3_000, 15 * SECOND),
+    ];
+    for (tokens, at) in asked {
+        let [bare, counted] = said(Phase::Prefill, tokens, at);
+        assert_eq!(bare, counted, "{tokens} tokens at {at}");
+        leaders.push(bare.2);
+    }
+    // The owner of 400 tokens in an even split of three, two spills to
+    // the idle workers, two sizes led by their owners, and the ranges cut
+    // at fifteen seconds: 400 tokens are another worker's.
+    let leaders: Vec<usize> = leaders.into_iter().flatten().collect();
+    assert_eq!(leaders, [0, 1, 2, 0, 2, 1, 0, 2], "a spill and a cut");
+    let cut = [(0, 0, 100), (1, 101, 400), (2, 401, u32::MAX)];
+    assert_eq!(scorers.each_ref().map(ranges), [cut.to_vec(), cut.to_vec()]);
+    let [bare, counted] = said(Phase::Decode, 400, 16 * SECOND);
+    assert_eq!(bare, counted, "a phase the scorer orders nothing at");
+    assert_eq!(bare.2, None);
+}
+
+/// Loads at the top of their type are seated as any others. No load
+/// reads under the value the pass starts its least from, so the first
+/// worker seated holds the least, nothing spills, and each size's owner
+/// leads.
+#[test]
+fn loads_at_the_top_of_their_type_are_seated() {
+    let (scorer, pool) = booked(64, 1.5, &[1, 1, 1]);
+    {
+        let partition = of(&scorer, "m");
+        let mut listed = partition.lock();
+        for member in &mut listed.members {
+            member.load = u64::MAX;
         }
     }
+    // An even split of the span over three workers.
+    assert_eq!(led(&scorer, &pool, 100, SECOND), Some(0));
+    assert_eq!(led(&scorer, &pool, 2_000, SECOND), Some(1));
+    assert_eq!(led(&scorer, &pool, 4_000, SECOND), Some(2));
 }

@@ -36,13 +36,14 @@ pub(crate) async fn execute(router: &RouterContext, mut req_ctx: RequestContext)
     // MCP tool loop path
     let session_id = format!("msg_{}", uuid::Uuid::now_v7());
     let mcp_servers = req_ctx.mcp_servers.take().unwrap_or_default();
-    let session = McpToolSession::new(&router.mcp_orchestrator, mcp_servers, &session_id);
+    let session = McpToolSession::new(&router.mcp_orchestrator, mcp_servers, session_id);
 
     // Inject MCP tools into the request as regular tools
     mcp::inject_mcp_tools_into_request(&mut req_ctx.request, &session);
 
     let mut all_mcp_calls: Vec<mcp::McpToolCall> = Vec::new();
     let mut prior_content_blocks: Vec<ContentBlock> = Vec::new();
+    let mut calls_run = 0;
 
     let mut message = match send_one_request(router, &req_ctx).await {
         Ok(m) => m,
@@ -53,7 +54,7 @@ pub(crate) async fn execute(router: &RouterContext, mut req_ctx: RequestContext)
         Metrics::record_mcp_tool_iteration(&req_ctx.model_id);
 
         let result = mcp::IterationResult::take_from(&mut message);
-        match mcp::process_iteration(&result, &session, &req_ctx.model_id).await {
+        match mcp::process_iteration(&result, &session, &req_ctx.model_id, &mut calls_run).await {
             mcp::ToolLoopAction::Done => {
                 // The final answer's blocks go back where the rebuild reads them.
                 message.content = result.content_blocks;
@@ -129,8 +130,9 @@ async fn send_to_worker(
 
     worker::record_router_request(model_id, false);
     let (url, req_headers) = worker::build_request(&*req_ctx.worker, req_ctx.headers.as_ref());
+    let client = req_ctx.worker.http_client();
     let response = worker::send_request(
-        &router.http_client,
+        &client,
         &url,
         &req_headers,
         &req_ctx.request,

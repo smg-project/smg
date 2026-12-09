@@ -1,7 +1,6 @@
 use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
-    messages::CreateMessageRequest, responses::ResponsesRequest,
-    sampling_params::SamplingParams as GenerateSamplingParams,
+    messages::CreateMessageRequest, sampling_params::SamplingParams as GenerateSamplingParams,
 };
 use tonic::Request;
 use tracing::{debug, warn};
@@ -311,64 +310,6 @@ impl SglangSchedulerClient {
         Ok(grpc_request)
     }
 
-    /// Build a GenerateRequest from ResponsesRequest (OpenAI Responses API)
-    ///
-    /// NOTE: This is used by the Harmony router only. The Regular router uses
-    /// responses_to_chat() conversion and goes through the chat pipeline.
-    #[expect(
-        clippy::unused_self,
-        reason = "method receiver kept for consistent public API"
-    )]
-    pub fn build_generate_request_from_responses(
-        &self,
-        request_id: String,
-        body: &ResponsesRequest,
-        processed_text: String,
-        token_ids: Vec<u32>,
-        constraint: Option<(String, String)>,
-    ) -> Result<proto::GenerateRequest, String> {
-        Self::build_generate_request_from_responses_parts(
-            request_id,
-            body,
-            processed_text,
-            token_ids,
-            constraint,
-        )
-    }
-
-    /// [`Self::build_generate_request_from_responses`] without a receiver,
-    /// for callers that hold no client (the ZMQ lane builds the same proto).
-    pub fn build_generate_request_from_responses_parts(
-        request_id: String,
-        body: &ResponsesRequest,
-        processed_text: String,
-        token_ids: Vec<u32>,
-        constraint: Option<(String, String)>,
-    ) -> Result<proto::GenerateRequest, String> {
-        // Build sampling params from ResponsesRequest
-        let sampling_params = Self::build_grpc_sampling_params_from_responses(body, constraint)?;
-
-        let grpc_request = proto::GenerateRequest {
-            request_id,
-            tokenized: Some(proto::TokenizedInput {
-                original_text: processed_text,
-                input_ids: token_ids,
-            }),
-            mm_inputs: None, // Responses API doesn't support multimodal yet
-            sampling_params: Some(sampling_params),
-            // TODO: Logprobs for Responses API is not fully supported yet
-            return_logprob: false,
-            logprob_start_len: -1,
-            top_logprobs_num: 0,
-            return_hidden_states: false,
-            stream: body.stream.unwrap_or(false),
-            require_reasoning: false,
-            ..Default::default()
-        };
-
-        Ok(grpc_request)
-    }
-
     /// Build gRPC SamplingParams from ChatCompletionRequest
     fn build_grpc_sampling_params_from_chat(
         request: &ChatCompletionRequest,
@@ -456,41 +397,10 @@ impl SglangSchedulerClient {
         }
     }
 
-    /// Build gRPC SamplingParams from ResponsesRequest
-    fn build_grpc_sampling_params_from_responses(
-        request: &ResponsesRequest,
-        constraint: Option<(String, String)>,
-    ) -> Result<proto::SamplingParams, String> {
-        // Used by Harmony models only. Regular models use Chat API path.
-        // Constraints come from Harmony preparation stage (structural_tag) or tool handling.
-
-        let max_new_tokens = request.max_output_tokens;
-
-        Ok(proto::SamplingParams {
-            temperature: request.temperature.unwrap_or(1.0),
-            top_p: request.top_p.unwrap_or(1.0),
-            top_k: request.top_k,
-            min_p: request.min_p,
-            frequency_penalty: request.frequency_penalty.unwrap_or(0.0),
-            presence_penalty: request.presence_penalty.unwrap_or(0.0),
-            repetition_penalty: request.repetition_penalty,
-            max_new_tokens,
-            stop: stop_strings(request.stop.as_ref()),
-            stop_token_ids: vec![],     // Handled by Harmony stop tokens
-            skip_special_tokens: false, // Keep special tokens for Harmony
-            spaces_between_special_tokens: true,
-            ignore_eos: false,
-            no_stop_trim: false,
-            n: 1, // Responses API doesn't support n>1
-            constraint: Self::build_constraint_for_responses(constraint)?,
-            ..Default::default()
-        })
-    }
-
-    /// Build constraint for Responses API
+    /// Build the constraint of a Messages request
     ///
-    /// Handles constraints from Harmony preparation stage (structural_tag for Harmony models,
-    /// structured output via text field, or tool call constraints).
+    /// Handles the constraint its preparation hands over as a kind and a value (a structural
+    /// tag, a JSON schema, a grammar or a regex).
     ///
     /// Note: Regular gRPC models use Chat API path with response_format, not this function.
     fn build_constraint_for_responses(
@@ -499,7 +409,7 @@ impl SglangSchedulerClient {
         if let Some((constraint_type, constraint_value)) = constraint {
             let parsed_constraint = match constraint_type.as_str() {
                 "structural_tag" => {
-                    // Harmony models: structural tag from preparation stage
+                    // A structural tag from the preparation stage
                     proto::sampling_params::Constraint::StructuralTag(constraint_value)
                 }
                 "json_schema" => proto::sampling_params::Constraint::JsonSchema(constraint_value),
@@ -1181,66 +1091,6 @@ mod tests {
     }
 
     // TODO: SessionParams not in current proto - skip test
-
-    #[test]
-    fn test_responses_sampling_params_are_passed_through() {
-        use openai_protocol::responses::ResponsesRequest;
-
-        let request = ResponsesRequest {
-            top_k: 40,
-            min_p: 0.05,
-            repetition_penalty: 1.2,
-            frequency_penalty: Some(0.3),
-            presence_penalty: Some(-0.4),
-            temperature: Some(0.7),
-            top_p: Some(0.9),
-            max_output_tokens: Some(128),
-            ..Default::default()
-        };
-
-        let params =
-            SglangSchedulerClient::build_grpc_sampling_params_from_responses(&request, None)
-                .expect("build sampling params");
-
-        assert_eq!(params.top_k, 40);
-        assert!((params.min_p - 0.05).abs() < 1e-6);
-        assert!((params.repetition_penalty - 1.2).abs() < 1e-6);
-        assert!((params.frequency_penalty - 0.3).abs() < 1e-6);
-        assert!((params.presence_penalty - (-0.4)).abs() < 1e-6);
-
-        // Default top_k (-1) passes through as SGLang's disabled sentinel.
-        let disabled = ResponsesRequest {
-            top_k: -1,
-            ..Default::default()
-        };
-        let disabled_params =
-            SglangSchedulerClient::build_grpc_sampling_params_from_responses(&disabled, None)
-                .expect("build sampling params");
-        assert_eq!(disabled_params.top_k, -1);
-    }
-
-    #[test]
-    fn a_responses_request_s_stop_sequences_reach_the_sampling_params() {
-        use openai_protocol::responses::ResponsesRequest;
-
-        // The string form, as the chat builder forwards it.
-        let request = ResponsesRequest {
-            stop: Some(openai_protocol::common::StringOrArray::String(
-                "STOP".to_string(),
-            )),
-            ..Default::default()
-        };
-        let params =
-            SglangSchedulerClient::build_grpc_sampling_params_from_responses(&request, None)
-                .expect("build sampling params");
-        assert_eq!(params.stop, vec!["STOP"]);
-
-        // A request without `stop` leaves the list empty.
-        let unset = ResponsesRequest::default();
-        let params = SglangSchedulerClient::build_grpc_sampling_params_from_responses(&unset, None)
-            .expect("build sampling params");
-        assert!(params.stop.is_empty());
-    }
 
     #[test]
     fn test_plain_generate_request_forwards_require_reasoning_bool_only() {

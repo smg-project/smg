@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use super::{
     values::{self, Kind, Root, Source, ValueOption},
-    Output, OutputChoice, OutputPosition, OutputSpelling, Syntax,
+    Output, OutputChoice, OutputPosition, OutputSpelling, Required, Syntax,
 };
 
 /// The keywords of a string schema that raw text does not hold a value to.
@@ -103,11 +103,10 @@ impl OutputSpelling {
                 "required parameter '{key}', which it does not declare"
             ));
         }
+        let required = Required::from(required);
         for (key, schema) in declared.into_iter().flatten() {
             let what = format!("parameter '{key}'");
-            if let Some(why) =
-                self.loose_value(root, schema, &what, required.contains(&key.as_str()))
-            {
+            if let Some(why) = self.loose_value(root, schema, &what, required.holds(key)) {
                 return Some(why);
             }
         }

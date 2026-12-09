@@ -1,4 +1,4 @@
-//! Pipeline stages for regular (non-harmony) model processing
+//! Pipeline stages for regular model processing
 //!
 //! This module defines stages specific to regular tokenizer-based models.
 

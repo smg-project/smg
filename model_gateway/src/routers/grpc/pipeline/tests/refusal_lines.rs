@@ -246,7 +246,7 @@ async fn both_doors_over(
         .expect("load the tokenizer");
     let worker_registry = Arc::new(WorkerRegistry::new());
     let components = shared_components(tokenizer_registry, worker_registry.clone(), false);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry,
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,
@@ -745,13 +745,10 @@ async fn a_failure_in_the_server_class_keeps_the_pipelines_error_line() {
         templates: Arc::new(Templates::new(Arc::new(TokenizerRegistry::new()))),
         tokenizer_registry: Arc::new(TokenizerRegistry::new()),
         worker_registry,
-        tool_parser_factory: ToolParserFactory::default(),
-        reasoning_parser_factory: ReasoningParserFactory::default(),
         parser_resolver: utils::ParserResolver::disabled(),
         multimodal: None,
         tokenizer_autoload: false,
         tokenizer_load_failures: Arc::default(),
-        parser: ParserChoice::Legacy,
     });
     let lines = LinesAtWarnOrAbove::default();
     let _subscriber = test_subscriber(lines.clone());

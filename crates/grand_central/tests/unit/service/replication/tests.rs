@@ -19,8 +19,8 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::view::WorkerId,
     store::{
-        identity, GatewayId, Journal, MembershipChange, MemoryStore, OutsideLists, Position,
-        StoreCheckpoint, WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
+        identity, GatewayId, Journal, MembershipChange, MemoryStore, Position, StoreCheckpoint,
+        WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
     },
 };
 
@@ -270,7 +270,6 @@ fn a_write_the_store_refused_and_an_entry_off_the_journal_tell_nothing() {
     );
     // A gateway's own fact: its veto.
     store.gateway_veto(GatewayId(1), a, Some(now + Duration::from_secs(5)));
-    store.publish(now + Duration::from_secs(1));
     assert_eq!(
         log.head(),
         Position { seq: 1, term: 0 },
@@ -717,26 +716,19 @@ fn twins(standby: &MemoryStore, leader: &MemoryStore) {
         let found = standby.by_key(&row.facts.key).map(|found| found.id);
         assert_eq!(found, Some(row.id), "{}", row.facts.key);
     }
-    let at = later();
-    assert_eq!(pool(standby, at), pool(leader, at));
+    assert_eq!(pool(standby), pool(leader));
 }
 
-/// An instant past the window any earlier read of a pool opened: a second
-/// after the last one handed out, so each read publishes what waits.
-fn later() -> Instant {
-    static READS: AtomicU64 = AtomicU64::new(0);
-    Instant::now() + Duration::from_secs(READS.fetch_add(1, Ordering::SeqCst) + 1)
-}
-
-/// The workers on file that a world of the store lists at `at`, by id:
-/// none of them waits for a membership build. A world holds no row of a
-/// worker, and the rows of record are compared whole by the checkpoint.
-fn pool(store: &MemoryStore, at: Instant) -> Vec<WorkerId> {
-    store.publish(at);
+/// The workers on file that the store's standing world lists, by id. A
+/// world lists its members for a controller alone: in any other build
+/// these are the workers on file. A world holds no row of a worker, and
+/// the rows of record are compared whole by the checkpoint.
+fn pool(store: &MemoryStore) -> Vec<WorkerId> {
     let on_file = store.checkpoint().rows;
     let mut ids: Vec<WorkerId> = on_file.iter().map(|row| row.id).collect();
     ids.sort_unstable();
-    ids.retain(|&id| !store.unlisted(id));
+    #[cfg(feature = "controller")]
+    ids.retain(|&id| store.lists(id));
     ids
 }
 
@@ -787,7 +779,7 @@ fn a_standby_that_follows_holds_the_leaders_tables_and_its_log() {
     let entries = all(&led);
     assert!(entries.len() > 200, "{} entries", entries.len());
     assert_eq!(all(&followed), entries);
-    assert!(!pool(&standby, later()).is_empty());
+    assert!(!pool(&standby).is_empty());
     assert_eq!(standby.term(), 3, "the leader's term, told under its guard");
     assert_eq!(followed.followed(), Some(3));
 }
@@ -982,11 +974,9 @@ fn a_restore_leaves_nothing_of_the_tables_it_replaces() {
     store.gateway_veto(ASKER, kept, Some(now + Duration::from_secs(3_600)));
     // Whether the published world hands the asker a held veto on the row.
     let held = |store: &MemoryStore| {
-        let at = later();
-        store.publish(at);
         let world = store.snapshot();
         let listed = [(kept, 0)];
-        let mut standing = world.gateway_vetoes(ASKER).standing_among(&listed, at);
+        let mut standing = world.gateway_vetoes(ASKER).standing_among(&listed, now);
         standing.any(|veto| veto.held)
     };
     assert!(held(&store));
@@ -999,46 +989,6 @@ fn a_restore_leaves_nothing_of_the_tables_it_replaces() {
         store.upsert(facts("http://gone:8000", 1)),
         MembershipChange::Registered { id: gone }
     );
-}
-
-#[test]
-fn a_restore_reads_each_row_it_brings_under_the_lists_and_carries_no_field() {
-    // A generation that lists one zone: a member outside it is counted.
-    let listing = || {
-        let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
-        document.generation = 1;
-        document.view.zones = vec!["east".to_owned()];
-        AppliedSpec::validate(&document).expect("the document validates")
-    };
-    // Two leaders admit one key in two zones: each mints the same id at
-    // the same revision.
-    let lead = |zone: &str| {
-        let (leader, _led) = journaled(64);
-        leader.set_term(1);
-        let member = WorkerFacts {
-            zone: Some(zone.to_owned()),
-            ..facts("http://a:8000", 1)
-        };
-        let id = leader.upsert(member).id();
-        let at = revision(&leader, id);
-        (leader, id, at)
-    };
-    let (inside, id, at) = lead("east");
-    let (outside, again, revised) = lead("west");
-    assert_eq!((again, revised), (id, at));
-    let (standby, _log) = journaled(64);
-    standby.apply(listing()).expect("applied");
-    assert!(standby.restore_from(inside.checkpoint()));
-    assert_eq!(standby.outside_lists(), OutsideLists::default());
-    // The next cut brings a row at the id and the revision the standby's
-    // world read one at, in the other zone. No field of the row that left
-    // is carried: the row is read under the lists again.
-    assert!(standby.restore_from(outside.checkpoint()));
-    let counted = OutsideLists {
-        engines: 0,
-        zones: 1,
-    };
-    assert_eq!(standby.outside_lists(), counted);
 }
 
 #[test]
@@ -1252,6 +1202,251 @@ fn a_change_that_does_not_fit_the_tables_is_not_applied_and_takes_no_place() {
     standby.follow(at, next, Registered { id: b }, Some(other));
     assert!(adopting.landed());
     assert_eq!(standby.epoch(), next);
+}
+
+/// A change over a member that comes to the store's handed entry with no
+/// row before is not written: that entry reads no row of the table in
+/// its place. Each of the four kinds, at a store that tells a log: the
+/// epoch, the log's head and the member stand, and the change takes no
+/// place. A handed row that is not the member's is none either: by its
+/// revision, or by a key that names another member or none. With the
+/// member's row the change lands, and the store keeps no row of what the
+/// handed entry laid: its two words alone.
+#[test]
+fn a_change_over_a_member_that_comes_with_no_row_before_is_not_written() {
+    use MembershipChange::{Relabelled, Removed, Replaced, StatusChanged};
+    let (leader, led) = journaled(64);
+    leader.set_term(1);
+    let a = leader.upsert(facts("http://a:8000", 1)).id();
+    leader.upsert(facts("http://b:8000", 1));
+    let (standby, followed) = journaled(64);
+    for entry in &all(&led) {
+        follows(&standby, &followed, entry);
+    }
+    let held = standby.row(a).expect("the row");
+    let relabelled = WorkerRow {
+        revision: held.revision + 1,
+        ..held.clone()
+    };
+    let next_life = WorkerRow {
+        id: identity("http://a:8000", 2),
+        facts: facts("http://a:8000", 2),
+        ..held.clone()
+    };
+    let (from, to) = (held.status, WorkerStatus::Ready);
+    let replaced = Replaced {
+        old: a,
+        new: next_life.id,
+    };
+    let changes = [
+        ("a change in place", Relabelled { id: a }, Some(relabelled)),
+        ("a key's next life", replaced, Some(next_life)),
+        ("a removal", Removed { id: a }, None),
+        ("a status", StatusChanged { id: a, from, to }, None),
+    ];
+    let stands = |standby: &MemoryStore| {
+        let cut = standby.checkpoint();
+        (cut.at, cut.epoch, Twin::of(&cut), all(&followed))
+    };
+    let before = stands(&standby);
+    let next = standby.epoch() + 1;
+    let at = Position {
+        seq: before.0.seq + 1,
+        term: 1,
+    };
+    for (kind, change, row) in &changes {
+        let adopting = followed.adopt(at).expect("the next position");
+        standby.follow_handed(at, next, *change, row.clone(), None);
+        assert!(!adopting.landed(), "{kind}");
+        drop(adopting);
+        assert_eq!(stands(&standby), before, "{kind}");
+    }
+    let wrong = [
+        (
+            "another revision",
+            WorkerRow {
+                revision: held.revision + 7,
+                ..held.clone()
+            },
+        ),
+        (
+            "another member's key",
+            WorkerRow {
+                facts: facts("http://b:8000", 1),
+                ..held.clone()
+            },
+        ),
+        (
+            "a key no member holds",
+            WorkerRow {
+                facts: facts("http://c:8000", 1),
+                ..held.clone()
+            },
+        ),
+    ];
+    for (kind, mut handed) in wrong {
+        let adopting = followed.adopt(at).expect("the next position");
+        standby.follow_handed(at, next, Removed { id: a }, None, Some(&mut handed));
+        assert!(!adopting.landed(), "{kind}");
+        drop(adopting);
+        assert_eq!(stands(&standby), before, "{kind}");
+    }
+    let (kind, change, row) = &changes[0];
+    let adopting = followed.adopt(at).expect("the next position");
+    standby.follow_handed(at, next, *change, row.clone(), standby.row(a).as_mut());
+    assert!(adopting.landed(), "{kind}");
+    assert_eq!(standby.epoch(), next);
+    assert_eq!(
+        standby.row(a),
+        None,
+        "the store keeps no row the handed entry laid"
+    );
+    let words = standby.revision_and_status(a);
+    let laid = (held.revision + 1, held.status);
+    assert_eq!(words, Some(laid), "its revision and its status stand");
+}
+
+/// The store keeps no row of a member the handed entry wrote: its writer
+/// holds the row. A change over such a member that comes by the bare
+/// entry, with no row before, is not written: each of the three kinds,
+/// and a status too at a store that tells a log, whose entry would name
+/// the row's models. The epoch, the log's head and the status the store
+/// holds stand, and the change takes no place. The handed entry still
+/// writes the member.
+#[test]
+fn a_bare_change_over_a_member_the_handed_entry_wrote_is_not_written() {
+    use MembershipChange::{Registered, Relabelled, Removed, Replaced, StatusChanged};
+    let (standby, followed) = journaled(64);
+    let at = |seq| Position { seq, term: 1 };
+    let row = WorkerRow {
+        id: identity("http://a:8000", 1),
+        facts: facts("http://a:8000", 1),
+        status: WorkerStatus::Pending,
+        revision: 1,
+        admitted_at: Instant::now(),
+        maker: Default::default(),
+    };
+    let a = row.id;
+    let adopting = followed.adopt(at(1)).expect("the next position");
+    standby.follow_term(at(1));
+    drop(adopting);
+    let adopting = followed.adopt(at(2)).expect("the next position");
+    standby.follow_handed(at(2), 1, Registered { id: a }, Some(row.clone()), None);
+    assert!(adopting.landed(), "a registration comes with no row before");
+    drop(adopting);
+    assert_eq!(standby.row(a), None, "the store kept no row");
+    let relabelled = WorkerRow {
+        revision: 2,
+        ..row.clone()
+    };
+    let next_life = WorkerRow {
+        id: identity("http://a:8000", 2),
+        facts: facts("http://a:8000", 2),
+        ..row.clone()
+    };
+    let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
+    let replaced = Replaced {
+        old: a,
+        new: next_life.id,
+    };
+    let changes = [
+        (
+            "a change in place",
+            Relabelled { id: a },
+            Some(relabelled.clone()),
+        ),
+        ("a key's next life", replaced, Some(next_life)),
+        ("a removal", Removed { id: a }, None),
+        ("a status", StatusChanged { id: a, from, to }, None),
+    ];
+    let stands = |standby: &MemoryStore| {
+        let words = standby.revision_and_status(a);
+        (standby.epoch(), all(&followed), words)
+    };
+    let before = stands(&standby);
+    assert_eq!(before.2, Some((1, from)));
+    for (kind, change, laid) in &changes {
+        let adopting = followed.adopt(at(3)).expect("the next position");
+        standby.follow(at(3), 2, *change, laid.clone());
+        assert!(!adopting.landed(), "{kind}");
+        drop(adopting);
+        assert_eq!(stands(&standby), before, "{kind}");
+    }
+    let mut held = row;
+    let adopting = followed.adopt(at(3)).expect("the next position");
+    let change = Relabelled { id: a };
+    standby.follow_handed(at(3), 2, change, Some(relabelled), Some(&mut held));
+    assert!(adopting.landed());
+    assert_eq!(standby.revision_and_status(a), Some((2, from)));
+}
+
+/// At a store that tells no log, a status of such a member by the bare
+/// entry is written: no entry names the row's models there.
+#[test]
+fn a_bare_status_of_a_member_the_handed_entry_wrote_lands_where_no_log_is_told() {
+    let store = MemoryStore::new();
+    let row = WorkerRow {
+        id: identity("http://a:8000", 1),
+        facts: facts("http://a:8000", 1),
+        status: WorkerStatus::Pending,
+        revision: 1,
+        admitted_at: Instant::now(),
+        maker: Default::default(),
+    };
+    let a = row.id;
+    let registered = MembershipChange::Registered { id: a };
+    store.follow_handed(Position::default(), 1, registered, Some(row), None);
+    assert_eq!(store.epoch(), 1, "the handed registration landed");
+    let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
+    let status = MembershipChange::StatusChanged { id: a, from, to };
+    store.follow(Position::default(), 2, status, None);
+    assert_eq!(store.epoch(), 2, "the status landed");
+    assert_eq!(store.revision_and_status(a), Some((1, to)));
+}
+
+/// A replica that takes the lead tells a status by its holder's door. Of
+/// a member the handed entry wrote the store kept no row, so a status
+/// that comes with no models is not written where the store tells a log:
+/// no row names the models its entry would tell. The answer is the stale
+/// one, and the epoch, the log and the status the store holds stand. The
+/// same status with its models handed is told and written.
+#[cfg(feature = "worker-host")]
+#[test]
+fn a_told_status_with_no_models_of_a_member_the_handed_entry_wrote_is_not_written() {
+    use crate::store::{HealthWrite, LeadWord};
+    let (store, log) = journaled(64);
+    let at = |seq| Position { seq, term: 1 };
+    let row = WorkerRow {
+        id: identity("http://a:8000", 1),
+        facts: facts("http://a:8000", 1),
+        status: WorkerStatus::Pending,
+        revision: 1,
+        admitted_at: Instant::now(),
+        maker: Default::default(),
+    };
+    let a = row.id;
+    let adopting = log.adopt(at(1)).expect("the next position");
+    store.follow_term(at(1));
+    drop(adopting);
+    let adopting = log.adopt(at(2)).expect("the next position");
+    let registered = MembershipChange::Registered { id: a };
+    store.follow_handed(at(2), 1, registered, Some(row), None);
+    assert!(adopting.landed(), "a registration comes with no row before");
+    drop(adopting);
+    assert_eq!(store.row(a), None, "the store kept no row");
+    store.set_term(2);
+    let (from, to) = (WorkerStatus::Pending, WorkerStatus::Ready);
+    let stands = || (store.epoch(), all(&log), store.revision_and_status(a));
+    let before = stands();
+    assert_eq!(before.2, Some((1, from)));
+    let told = store.status_told(a, to, 1, LeadWord::FREE, None);
+    assert_eq!(told, HealthWrite::Stale, "no row names the models to tell");
+    assert_eq!(stands(), before);
+    let models: Arc<[String]> = Arc::from(vec!["m".to_owned()]);
+    let told = store.status_told(a, to, 1, LeadWord::FREE, Some(models));
+    assert_eq!(told, HealthWrite::Moved { from, to });
+    assert_eq!(store.revision_and_status(a), Some((1, to)));
+    assert_eq!(all(&log).len(), before.1.len() + 1, "one entry more");
 }
 
 #[test]

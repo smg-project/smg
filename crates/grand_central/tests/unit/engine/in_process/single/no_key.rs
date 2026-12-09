@@ -6,14 +6,14 @@ use super::*;
 
 /// A request stated ahead whose maker says whether it states a key of its
 /// place's sessions rule, and how many times the engine asked it.
-struct Says<'a> {
-    asks: Asks<'a>,
+pub(super) struct Says<'a> {
+    pub(super) asks: Asks<'a>,
     states: bool,
-    asked: Cell<u32>,
+    pub(super) asked: Cell<u32>,
 }
 
 impl<'a> Says<'a> {
-    fn of(request: Request<'a>, members: &'a PublishedList, states: bool) -> Self {
+    pub(super) fn of(request: Request<'a>, members: &'a PublishedList, states: bool) -> Self {
         Self {
             asks: Asks::of(request, Some(members)),
             states,
@@ -48,13 +48,13 @@ impl LendsLists for Says<'_> {
 }
 
 /// What the one entry answers the request of `says`.
-fn answered_to(engine: &InProcess, says: &Says<'_>) -> Decided {
+pub(super) fn answered_to(engine: &InProcess, says: &Says<'_>) -> Decided {
     let decided = engine.decide_under(GatewayId::LOCAL, says, Instant::now());
     decided.expect("an answer")
 }
 
 /// The whole decision the entry answers the request of `says`: no place.
-fn decided_for(engine: &InProcess, says: &Says<'_>) -> DecideOutcome {
+pub(super) fn decided_for(engine: &InProcess, says: &Says<'_>) -> DecideOutcome {
     match answered_to(engine, says) {
         Decided::Whole(decided, _) => decided,
         Decided::Alone(pick) => panic!("a whole decision, not {pick:?}"),
@@ -73,13 +73,13 @@ fn manual(assignment: Assignment, rule_placed: RulePlaced) -> PolicySpec {
     document
 }
 
-fn engine_of(document: &PolicySpec) -> InProcess {
+pub(super) fn engine_of(document: &PolicySpec) -> InProcess {
     InProcess::new(AppliedSpec::validate(document).expect("the document validates"))
 }
 
 /// What a decision's pick says of its placing: where its first target
 /// stands in the list, the session verdict and who placed it.
-fn placing(decided: &DecideOutcome) -> (u32, SessionVerdict, PlacedBy) {
+pub(super) fn placing(decided: &DecideOutcome) -> (u32, SessionVerdict, PlacedBy) {
     let pick = decided.decision.pick().expect("a pick");
     let first = pick.targets.first().expect("a target");
     (first.position, pick.session_verdict, pick.placed_by())

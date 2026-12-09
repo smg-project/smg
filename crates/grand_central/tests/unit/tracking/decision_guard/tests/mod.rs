@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
 use super::DecisionGuard;
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 use crate::engine::decision_engine::{DecisionRefused, DecodeRefused};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
@@ -30,7 +30,7 @@ const MODEL: &str = "model-a";
 
 /// How long a case waits for an answer it expects back. The cases of the
 /// client's link alone read it, so it stands under their feature.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// What a stage heard of a lease.
@@ -180,6 +180,7 @@ fn outcome(served: WorkerId, class: TransportClass) -> Outcome {
         tokens_in: 12,
         tokens_out: 34,
         duration_micros: 5_000,
+        tokens_cached: 0,
     }
 }
 
@@ -569,7 +570,7 @@ fn a_single_handle_ends_under_a_decode_outcome_and_says_nothing_else_of_a_decode
     assert_eq!(*host.heard.lock(), told, "the drop says nothing more");
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 mod linked {
     use std::pin::pin;
 
@@ -604,6 +605,8 @@ mod linked {
         tracking::ReleaseReason,
     };
 
+    mod later;
+
     fn picked() -> proto::Decision {
         proto::Decision {
             leases: vec![proto::Lease {
@@ -624,6 +627,7 @@ mod linked {
                     .collect(),
             })),
             trace: None,
+            would_refuse: 0,
         }
     }
 
@@ -732,6 +736,7 @@ mod linked {
                     tokens_in: 12,
                     tokens_out: 34,
                     duration_micros: 5_000,
+                    tokens_cached: 0,
                 }),
             ],
         )
@@ -772,6 +777,7 @@ mod linked {
                     tokens_in: 12,
                     tokens_out: 34,
                     duration_micros: 5_000,
+                    tokens_cached: 0,
                 }),
             ],
         )
@@ -838,6 +844,7 @@ mod linked {
                         tokens_in: 0,
                         tokens_out: 0,
                         duration_micros: if release { 7_000 } else { 0 },
+                        tokens_cached: 0,
                     }),
                 ],
             )
@@ -872,6 +879,7 @@ mod linked {
                     tokens_in: 12,
                     tokens_out: 34,
                     duration_micros: 5_000,
+                    tokens_cached: 0,
                 }),
             ],
         )
@@ -962,6 +970,7 @@ mod linked {
             tokens_in: 12,
             tokens_out: 34,
             duration_micros: 5_000,
+            tokens_cached: 0,
         })
     }
 
@@ -1047,15 +1056,16 @@ mod linked {
         .await;
     }
 
-    /// A handle asked over a link asks no decode later: the link's
-    /// request drops the word, so its controller issues both sides, and
-    /// the handle owes the decode its dispatch or its release. The
-    /// engine's own decode call on such a handle is refused as not chosen,
-    /// and nothing crosses the link for it.
+    /// A handle asked over a session of protocol 1 asks no decode later:
+    /// such a controller may predate the word, so the link's request drops
+    /// it. Its controller issues both sides, and the handle owes the
+    /// decode its dispatch or its release. The engine's own decode call on
+    /// such a handle is refused as not chosen, and nothing crosses the
+    /// link for it.
     #[tokio::test(start_paused = true)]
-    async fn a_linked_pair_asked_with_its_decode_later_is_held_as_issued_and_takes_no_call() {
+    async fn a_linked_pair_asked_with_its_decode_later_over_protocol_1_takes_no_call() {
         let now = Instant::now();
-        let mut peer = Peer::new(1);
+        let mut peer = Peer::speaking(1, 1);
         let mut ask = stated(&[1]);
         ask.facts.budget_micros = 200_000;
         ask.constraints.decode_later = true;
@@ -1200,10 +1210,10 @@ mod linked {
 
     /// An encode request over a link is its pair's one request. Its
     /// frame states the encode phase and its items, a key that is none
-    /// at its place. The handle is a pair's, and the host's room takes
-    /// each item's encoder in the keys' order, by its worker and its
-    /// rank. The room is emptied at the ask: an earlier answer's
-    /// encoders are gone.
+    /// at its place, and no number: this ask names no worker. The handle
+    /// is a pair's, and the host's room takes each item's encoder in the
+    /// keys' order, by its worker and its rank. The room is emptied at
+    /// the ask: an earlier answer's encoders are gone.
     #[tokio::test(start_paused = true)]
     async fn a_linked_encode_request_states_its_items_and_takes_its_encoders() {
         let mut peer = Peer::new(1);
@@ -1218,6 +1228,7 @@ mod linked {
         let asked = (Phase::Prefill, items);
         let beside = Some(two_encoders());
         let (sent, handle) = encode_answered(&mut peer, asked, &mut placed, paired(), beside).await;
+        assert_eq!(sent.named_worker, None, "this ask names no worker");
         let facts = sent.facts.expect("request facts");
         assert_eq!(facts.phase, i32::from(proto::Phase::Encode));
         let stated = sent.encode.expect("the frame states its items");
@@ -1294,20 +1305,18 @@ mod linked {
 
     /// An answer whose encoders do not fit its request is one the
     /// handle cannot read: a pick that names no encoder for its keys,
-    /// a count that is not one a key, an encoder that names a pair.
+    /// more encoders than keys, an encoder that names a pair.
     /// Its pair's lease is released late, whole, as any unreadable
     /// pair's is, and the room is left empty.
     #[tokio::test(start_paused = true)]
     async fn an_encode_answer_the_handle_cannot_read_is_released_late() {
-        let short = proto::EncodePlaced {
-            encoders: two_encoders().encoders[..1].to_vec(),
-            ..two_encoders()
-        };
+        let mut long = two_encoders();
+        long.encoders.push(long.encoders[0]);
         let mut paired_encoder = two_encoders();
         paired_encoder.encoders[1].pair = Some(proto::Pair::default());
         for (beside, path) in [
             (None, "encode:"),
-            (Some(short), "encode.encoders:"),
+            (Some(long), "encode.encoders:"),
             (Some(paired_encoder), "encode.encoders.pair:"),
         ] {
             let mut peer = Peer::new(1);
@@ -1375,7 +1384,7 @@ mod linked {
     /// time passes.
     #[tokio::test(start_paused = true)]
     async fn a_request_that_states_a_demand_is_refused_before_anything_is_sent() {
-        use crate::service::controller::PROTOCOL_VERSION;
+        use crate::service::protocol::PROTOCOL_VERSION;
 
         for protocol in [0, 1, PROTOCOL_VERSION + 1] {
             let mut peer = Peer::speaking(1, protocol);
@@ -1443,6 +1452,7 @@ mod linked {
                 input_window: 4_096,
                 output_window: 512,
                 decoding: 3,
+                realtime: true,
             };
             peer.read_hello().await;
             let link = peer.link.clone();
@@ -1473,6 +1483,7 @@ mod linked {
                     input_window: 4_096,
                     output_window: 512,
                     decoding: 3,
+                    realtime: true,
                 }),
                 "{phase:?} {named:?}"
             );
@@ -1537,7 +1548,64 @@ mod linked {
                 input_window: 4_096,
                 output_window: 0,
                 decoding: 0,
+                realtime: false,
             })
         );
+    }
+
+    /// An encode request that names its worker states the number on its
+    /// frame, beside its items: the number its host read, zero among
+    /// them, and the widest one for a text that is no number. A request
+    /// that names none states no number, as
+    /// [`DecisionGuard::asked_encode`] states none. Each ask is answered
+    /// as any encode ask is.
+    #[tokio::test(start_paused = true)]
+    async fn a_linked_encode_request_that_names_its_worker_states_its_number() {
+        let keys = [Identity::hashed(11), Identity::NONE];
+        let items = EncodeItems {
+            keys: &keys,
+            ..EncodeItems::default()
+        };
+        for named in [Some(Some(3)), Some(Some(0)), Some(None), None] {
+            let mut peer = Peer::new(1);
+            let mut placed = EncodePlaced::new();
+            let mut ask = stated(&[1]);
+            ask.facts.budget_micros = 200_000;
+            ask.facts.phase = Phase::Prefill;
+            peer.read_hello().await;
+            let link = peer.link.clone();
+            let exchange = async {
+                let sent = peer.requests.next().await.expect("an ask went out");
+                let beside = Some(two_encoders());
+                peer.answer_beside(1, link.term_floor(), Answer::Decision(paired()), beside);
+                sent
+            };
+            let both = async {
+                let now = Instant::now();
+                let held = pin!(DecisionGuard::<&InProcess>::asked_encode_naming(
+                    &link,
+                    &ask,
+                    items,
+                    named,
+                    &mut placed,
+                    now,
+                    PATIENCE
+                ));
+                tokio::join!(exchange, held)
+            };
+            let (sent, handle) = timeout(PATIENCE, both).await.expect("an answer came back");
+            assert!(
+                handle.is_ok(),
+                "{named:?}: the ask is answered: {:?}",
+                handle.err()
+            );
+            assert!(
+                sent.encode.is_some(),
+                "{named:?}: the frame states its items"
+            );
+            let number = named.map(|number| number.unwrap_or(u32::MAX));
+            assert_eq!(sent.named_worker, number, "{named:?}");
+            assert_eq!(placed.encoders().len(), 2, "{named:?}: an encoder a key");
+        }
     }
 }

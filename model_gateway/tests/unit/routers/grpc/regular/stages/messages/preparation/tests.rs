@@ -40,15 +40,12 @@ async fn the_stage_renders_output_config_effort() {
     use openai_protocol::messages::CreateMessageRequest;
     use serde_json::{json, Value};
 
-    use crate::{
-        config::ParserChoice,
-        routers::{
-            common::snapshot::WorkerRegistry,
-            grpc::{
-                common::stages::PipelineStage,
-                context::{PreparationOutput, RequestContext},
-                regular::stages::{messages::MessagePreparationStage, testing::components_over},
-            },
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            common::stages::PipelineStage,
+            context::{PreparationOutput, RequestContext},
+            regular::stages::{messages::MessagePreparationStage, testing::components_over},
         },
     };
 
@@ -62,11 +59,7 @@ async fn the_stage_renders_output_config_effort() {
         .load(MODEL, MODEL, "test", || async move { Ok(tokenizer) })
         .await
         .unwrap();
-    let components = components_over(
-        tokenizer_registry,
-        Arc::new(WorkerRegistry::new()),
-        ParserChoice::Legacy,
-    );
+    let components = components_over(tokenizer_registry, Arc::new(WorkerRegistry::new()));
     for (output_config, rendered) in [
         (json!({"effort": "high"}), Ok("effort=high")),
         (json!({"effort": 2}), Ok("effort=2")),
@@ -110,15 +103,12 @@ async fn the_stage_hands_the_render_the_request_models_profile() {
     use openai_protocol::{messages::CreateMessageRequest, profile::ProviderProfile};
     use serde_json::json;
 
-    use crate::{
-        config::ParserChoice,
-        routers::{
-            common::snapshot::WorkerRegistry,
-            grpc::{
-                common::stages::PipelineStage,
-                context::{PreparationOutput, RequestContext},
-                regular::stages::{messages::MessagePreparationStage, testing::components_over},
-            },
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            common::stages::PipelineStage,
+            context::{PreparationOutput, RequestContext},
+            regular::stages::{messages::MessagePreparationStage, testing::components_over},
         },
     };
 
@@ -135,11 +125,7 @@ async fn the_stage_hands_the_render_the_request_models_profile() {
             .await
             .unwrap();
     }
-    let components = components_over(
-        tokenizer_registry,
-        Arc::new(WorkerRegistry::new()),
-        ParserChoice::Legacy,
-    );
+    let components = components_over(tokenizer_registry, Arc::new(WorkerRegistry::new()));
     for (model, profile, rendered) in [
         (
             "MiniMax-M3",
@@ -192,17 +178,14 @@ async fn the_stage_constrains_the_answer_to_the_output_formats_schema() {
     use openai_protocol::messages::CreateMessageRequest;
     use serde_json::json;
 
-    use crate::{
-        config::ParserChoice,
-        routers::{
-            common::snapshot::WorkerRegistry,
-            grpc::{
-                common::stages::PipelineStage,
-                context::{PreparationOutput, RequestContext},
-                regular::{
-                    stages::{messages::MessagePreparationStage, testing::components_over},
-                    symphony,
-                },
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            common::stages::{helpers::TagForStart, PipelineStage},
+            context::{PreparationOutput, RequestContext},
+            regular::{
+                stages::{messages::MessagePreparationStage, testing::components_over},
+                symphony,
             },
         },
     };
@@ -216,11 +199,7 @@ async fn the_stage_constrains_the_answer_to_the_output_formats_schema() {
         .load(MODEL, MODEL, "test", || async move { Ok(tokenizer) })
         .await
         .unwrap();
-    let components = components_over(
-        tokenizer_registry,
-        Arc::new(WorkerRegistry::new()),
-        ParserChoice::Legacy,
-    );
+    let components = components_over(tokenizer_registry, Arc::new(WorkerRegistry::new()));
     let schema = json!({
         "type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]
     });
@@ -264,6 +243,9 @@ async fn the_stage_constrains_the_answer_to_the_output_formats_schema() {
                 assert!(!first_token, "{extra}");
                 Some(constraint.to_tuple())
             }
+            Ok(symphony::Prepared::Answer(answer)) => answer
+                .schema()
+                .map(|schema| ("json_schema".to_string(), schema.to_string())),
             Ok(symphony::Prepared::None) => None,
             other => panic!("{extra}: {other:?}"),
         };
@@ -353,4 +335,103 @@ async fn media_without_a_spec_is_judged_by_the_template_the_request_renders_thro
             );
         }
     }
+}
+
+/// The stage hands the constraint what the prepared set of the tools its
+/// template rendered keeps for forced calls: of two forced requests over one
+/// list the first builds the constraint and keeps it, and the second keeps
+/// nothing more: both are given the same constraint and the set keeps one
+/// behind each.
+#[test]
+fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_its_template_rendered() {
+    use std::sync::Arc;
+
+    use llm_tokenizer::TokenizerRegistry;
+    use openai_protocol::messages::CreateMessageRequest;
+    use serde_json::json;
+
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            common::stages::PipelineStage,
+            context::{PreparationOutput, RequestContext},
+            regular::{
+                stages::{messages::MessagePreparationStage, testing::components_over},
+                symphony,
+            },
+            utils::{forced_calls, PREPARED_TOOLS_SERIAL},
+        },
+    };
+
+    const MODEL: &str = "Qwen/Qwen3-8B";
+    let (_dir, tokenizer) = byte_tokenizer_with_template(
+        "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}",
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // The table is the process's, so its tests run one at a time: the test
+    // holds the lock around the runtime, not inside the stage's future.
+    let _serial = PREPARED_TOOLS_SERIAL
+        .lock()
+        .expect("the table's tests run one at a time");
+    let behind_each = runtime.block_on(async {
+        let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+        tokenizer_registry
+            .load(MODEL, MODEL, "test", || async move { Ok(tokenizer) })
+            .await
+            .unwrap();
+        let components = components_over(tokenizer_registry, Arc::new(WorkerRegistry::new()));
+        let mut behind_each = Vec::new();
+        for _ in 0..2 {
+            let request: CreateMessageRequest = serde_json::from_value(json!({
+                "model": MODEL, "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [
+                    {"name": "stage_kept_messages_search", "input_schema": {"type": "object",
+                        "properties": {"q": {"type": "string"}}, "required": ["q"]}},
+                    {"name": "stage_kept_messages_fetch", "input_schema": {"type": "object",
+                        "properties": {"q": {"type": "string"}}, "required": ["q"]}},
+                ],
+                "tool_choice": {"type": "any"},
+            }))
+            .unwrap();
+            let mut ctx = RequestContext::for_messages_carrying_its_tools(
+                Arc::new(request),
+                None,
+                MODEL.into(),
+                components.clone(),
+            );
+            MessagePreparationStage::new(&[])
+                .execute(&mut ctx)
+                .await
+                .unwrap_or_else(|response| panic!("refused: {}", response.status()));
+            let Some(PreparationOutput::Messages {
+                tool_constraints,
+                spec,
+                ..
+            }) = ctx.state.preparation.take()
+            else {
+                panic!("no messages preparation");
+            };
+            assert!(
+                matches!(tool_constraints, Ok(symphony::Prepared::Constraint { .. })),
+                "{tool_constraints:?}"
+            );
+            // `any` narrows nothing: the template rendered every tool.
+            let kept = forced_calls(&spec.chat_tools).map_or(0, |calls| calls.kept().len());
+            behind_each.push((format!("{tool_constraints:?}"), kept));
+        }
+        behind_each
+    });
+    let [(first, behind_the_first), (second, behind_the_second)] = behind_each.as_slice() else {
+        panic!("two requests");
+    };
+    assert_eq!(
+        (*behind_the_first, *behind_the_second),
+        (1, 1),
+        "the first request builds the constraint and keeps it, the second keeps nothing more"
+    );
+    assert_eq!(first, second, "both are given the same constraint");
 }

@@ -592,27 +592,6 @@ class TestRouterConstructorSignature:
         assert tail == sorted(tail), out_of_place(tail)
 
 
-class TestRouterParserChoice:
-    """The launcher reads with Symphony unless ``--parser legacy`` is given: ``RouterArgs.parser``
-    is what ``Router.from_args`` hands to ``_Router(...)``, by name, so the binding's own
-    signature default never decides for a launcher-started router. The binding stores the
-    name and checks it, like every other name, when the router starts."""
-
-    @staticmethod
-    def parser_handed_to_the_binding(args: RouterArgs) -> str:
-        with patch("smg.router._Router") as binding:
-            Router.from_args(args)
-        binding.assert_called_once()
-        return binding.call_args.kwargs["parser"]
-
-    def test_the_launcher_hands_its_default_symphony_to_the_binding(self):
-        assert RouterArgs().parser == "symphony"
-        assert self.parser_handed_to_the_binding(RouterArgs()) == "symphony"
-
-    def test_legacy_is_handed_to_the_binding_as_spelled(self):
-        assert self.parser_handed_to_the_binding(RouterArgs(parser="legacy")) == "legacy"
-
-
 class TestControlPlaneAuthHalfJwt:
     """An issuer without an audience (or the reverse) is refused, not a silently open control plane."""
 

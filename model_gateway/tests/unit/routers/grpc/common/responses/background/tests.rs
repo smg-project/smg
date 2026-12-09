@@ -350,7 +350,7 @@ async fn a_background_result_that_finds_the_store_unreachable_is_stored_once_it_
         Arc::new(smg_data_connector::MemoryConversationStorage::new()),
         Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
         storage.clone(),
-        &response,
+        std::borrow::Cow::Borrowed(&response),
         &request,
         None,
         None,
@@ -434,7 +434,7 @@ async fn a_background_result_is_not_stored_over_a_record_closed_while_the_store_
         Arc::new(smg_data_connector::MemoryConversationStorage::new()),
         Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
         storage.clone(),
-        &response,
+        std::borrow::Cow::Borrowed(&response),
         &request,
         None,
         None,
@@ -1174,7 +1174,8 @@ async fn an_unstored_background_response_is_polled_through_its_window_then_retir
     drive(storage.clone(), None, slot, async move {
         finish_unstored(
             &store,
-            &completed_response("resp_u", &unstored_request()),
+            "resp_u",
+            serde_json::to_value(completed_response("resp_u", &unstored_request())).unwrap(),
             None,
         )
         .await;
@@ -1248,7 +1249,8 @@ async fn a_closed_unstored_record_is_retired_and_every_other_record_is_kept() {
     // A result that arrives after the cancel does not revive the record.
     finish_unstored(
         &storage,
-        &completed_response("resp_cancelled", &request),
+        "resp_cancelled",
+        serde_json::to_value(completed_response("resp_cancelled", &request)).unwrap(),
         None,
     )
     .await;
@@ -1409,7 +1411,7 @@ async fn a_late_result_is_refused_by_the_store_while_the_record_cannot_be_read()
         Arc::new(smg_data_connector::MemoryConversationStorage::new()),
         Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
         storage.clone(),
-        &response,
+        std::borrow::Cow::Borrowed(&response),
         &request,
         None,
         None,
@@ -1433,7 +1435,7 @@ async fn a_late_result_is_refused_by_the_store_while_the_record_cannot_be_read()
         Arc::new(smg_data_connector::MemoryConversationStorage::new()),
         Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
         storage,
-        &response,
+        std::borrow::Cow::Borrowed(&response),
         &request,
         None,
         None,
@@ -1473,7 +1475,7 @@ async fn a_record_that_cannot_be_read_takes_no_late_result_without_an_atomic_che
         Arc::new(smg_data_connector::MemoryConversationStorage::new()),
         Arc::new(smg_data_connector::MemoryConversationItemStorage::new()),
         storage,
-        &response,
+        std::borrow::Cow::Borrowed(&response),
         &request,
         None,
         None,
@@ -1497,4 +1499,38 @@ async fn a_record_that_cannot_be_read_takes_no_late_result_without_an_atomic_che
         .unwrap()
         .expect("the record is still there");
     assert_eq!(stored.raw_response["status"], "cancelled");
+}
+
+/// A work that holds `N` bytes across its wait: its future is at least that
+/// large.
+async fn work_holding<const N: usize>() -> Result<(), Value> {
+    let room = [0u8; N];
+    tokio::task::yield_now().await;
+    std::hint::black_box(&room);
+    Ok(())
+}
+
+/// The size of the future a streamed background response's task runs over
+/// `work`.
+fn stream_task_size<F>(work: F) -> usize
+where
+    F: Future<Output = Result<(), Value>>,
+{
+    let registry = Arc::new(BackgroundResponses::new(1));
+    let slot = registry.admit("resp_1").unwrap();
+    let task = BackgroundStream::new(slot).run(storage(), None, work);
+    size_of_val(&task)
+}
+
+#[test]
+fn a_streams_task_holds_its_work_once() {
+    // The task's future holds a pointer to its work, which lies in a block
+    // of its own, so the future has one size whatever the size of the work.
+    let (small, large) = (work_holding::<1024>(), work_holding::<8192>());
+    assert!(size_of_val(&large) >= 8192);
+    assert_eq!(
+        stream_task_size(small),
+        stream_task_size(large),
+        "the task of a streamed background response does not grow with its work"
+    );
 }

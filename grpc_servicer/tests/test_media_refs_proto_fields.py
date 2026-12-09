@@ -46,6 +46,22 @@ class TestGenerateRequestMediaRefs:
         field = vllm_engine_pb2.MediaRef.DESCRIPTOR.fields_by_name["modality"]
         assert field.enum_type is common_pb2.Modality.DESCRIPTOR
 
+    def test_media_ref_detail_field_and_roundtrip(self):
+        fields = vllm_engine_pb2.MediaRef.DESCRIPTOR.fields_by_name
+        if "detail" not in fields:
+            pytest.skip("the installed proto predates MediaRef.detail")
+        assert fields["detail"].number == 5
+        plain = vllm_engine_pb2.MediaRef(modality=common_pb2.IMAGE, url="https://a/1.png")
+        assert not plain.HasField("detail")
+        detailed = vllm_engine_pb2.MediaRef(
+            modality=common_pb2.IMAGE,
+            url="https://a/1.png",
+            detail="high",
+        )
+        parsed = vllm_engine_pb2.MediaRef.FromString(detailed.SerializeToString())
+        assert parsed.HasField("detail")
+        assert parsed.detail == "high"
+
 
 class TestGetServerInfoResponseMediaFields:
     def test_field_numbers(self):
@@ -55,6 +71,10 @@ class TestGetServerInfoResponseMediaFields:
         assert fields["mm_item_limits"].number == 21
         assert fields["multimodal_encoder_dtype"].number == 22
         assert fields["mm_encoder_budget"].number == 25
+        if "mm_item_hints" in fields:
+            assert fields["mm_item_hints"].number == 32
+        if "mm_item_detail" in fields:
+            assert fields["mm_item_detail"].number == 33
 
     def test_empty_by_default(self):
         info = vllm_engine_pb2.GetServerInfoResponse()
@@ -62,6 +82,8 @@ class TestGetServerInfoResponseMediaFields:
         assert info.mm_media_ref_schemes == ""
         assert info.mm_item_limits == ""
         assert info.multimodal_encoder_dtype == ""
+        if "mm_item_detail" in info.DESCRIPTOR.fields_by_name:
+            assert info.mm_item_detail is False
 
     def test_roundtrip(self):
         info = vllm_engine_pb2.GetServerInfoResponse(

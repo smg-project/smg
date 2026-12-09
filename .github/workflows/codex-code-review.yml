@@ -52,9 +52,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'pull_request_review_comment' }}
 
 env:
-  CODEX_MODEL: gpt-6-astra
+  CODEX_MODEL: gpt-6.2-astra
   CODEX_EFFORT: xhigh
-  CODEX_VERSION: '0.167.0'
+  CODEX_VERSION: '0.174.0'
   CODEX_OTHER_BOT: claude[bot]
   CODEX_BOT: smg-codex-review[bot]  # the GitHub App Codex posts as; scripts/codex_review_post.py agrees
   AI_KEY_PROXY: http://127.0.0.1:8787

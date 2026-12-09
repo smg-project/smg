@@ -15,7 +15,7 @@ use std::{
 use bytes::Bytes;
 use symphonia::{
     core::{
-        codecs::audio::AudioDecoderOptions,
+        codecs::audio::{well_known::CODEC_ID_VORBIS, AudioCodecParameters, AudioDecoderOptions},
         errors::Error as SymphoniaError,
         formats::{probe::Hint, FormatOptions, TrackType},
         io::MediaSourceStream,
@@ -26,7 +26,13 @@ use symphonia::{
 use tokio::{process::Command, task, time};
 use tracing::debug;
 
-use crate::error::{MediaConnectorError, TransformError};
+use crate::{
+    error::{MediaConnectorError, TransformError},
+    media::{
+        external_decode_failed, ffmpeg_input_command, ffprobe_command, read_decoder_text,
+        read_pipe, VIDEO_COMMAND_TEXT_BYTES,
+    },
+};
 
 const DEFAULT_AUDIO_PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_AUDIO_MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
@@ -105,14 +111,14 @@ async fn decode_audio_with_symphonia_blocking(
 /// size refusal, told apart from a decode failure by its code.
 fn audio_decode(error: TransformError) -> MediaConnectorError {
     match error {
-        TransformError::DecodedTooLarge { bytes, limit, knob } => {
-            MediaConnectorError::DecodedTooLarge {
-                media: "audio",
-                bytes,
-                limit,
-                knob,
-            }
-        }
+        TransformError::DecodedTooLarge {
+            bytes, limit, knob, ..
+        } => MediaConnectorError::DecodedTooLarge {
+            media: "audio",
+            bytes,
+            limit,
+            knob,
+        },
         other => MediaConnectorError::AudioDecode(other.to_string()),
     }
 }
@@ -139,6 +145,7 @@ fn decode_audio_mono_f32_symphonia_with_limits(
     }
 
     // The clip's own buffer is the media source; nothing is copied before the first packet.
+    let clip_bytes = bytes.len();
     let cursor = Cursor::new(bytes);
     let media_source = MediaSourceStream::new(Box::new(cursor), Default::default());
     let mut format = get_probe()
@@ -163,17 +170,43 @@ fn decode_audio_mono_f32_symphonia_with_limits(
                 "Symphonia audio track is missing codec parameters".to_string(),
             )
         })?;
+    ensure_vorbis_tables_within(audio_params, max_decoded_bytes)?;
     // The header's rate is held to the bound before a decoder is built; a
     // container that states none is judged by its first decoded buffer.
     let mut sample_rate = audio_params.sample_rate.map(|rate| rate as usize);
     if let Some(rate) = sample_rate {
         ensure_sample_rate_within_bounds(rate)?;
     }
+    // A decoder sizes its buffer by the largest packet the track states and
+    // builds it before the first packet is read: that buffer is held to the
+    // decoded-size cap before the decoder is built.
+    if let Some(frames) = audio_params.max_frames_per_packet {
+        let channels = audio_params
+            .channels
+            .as_ref()
+            .map_or(1, |channels| channels.count());
+        let packet_bytes = usize::try_from(frames)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(channels)
+            .saturating_mul(size_of::<f32>());
+        ensure_decoded_byte_limit(packet_bytes, max_decoded_bytes)?;
+    }
+    let reserved_samples = stated_samples_bound(
+        track.num_frames,
+        audio_params,
+        clip_bytes,
+        max_decoded_bytes,
+    );
     let mut decoder = get_codecs()
         .make_audio_decoder(audio_params, &AudioDecoderOptions::default())
         .map_err(|e| TransformError::ShapeError(format!("Symphonia decoder failed: {e}")))?;
 
     let mut mono = Vec::new();
+    mono.try_reserve_exact(reserved_samples).map_err(|error| {
+        TransformError::ShapeError(format!(
+            "failed to reserve {reserved_samples} decoded audio samples: {error}"
+        ))
+    })?;
     let mut interleaved = Vec::new();
     loop {
         ensure_symphonia_deadline(started, timeout)?;
@@ -225,10 +258,15 @@ fn decode_audio_mono_f32_symphonia_with_limits(
                 "failed to reserve {additional_samples} decoded audio samples: {error}"
             ))
         })?;
-        interleaved.resize(interleaved_samples, 0.0);
-        audio_buf.copy_to_slice_interleaved(&mut interleaved);
-        for frame in interleaved.chunks_exact(channels) {
-            mono.push(frame.iter().copied().sum::<f32>() / channels as f32);
+        if channels == 1 {
+            // One channel is the mono clip itself: copied straight into place.
+            let start = mono.len();
+            mono.resize(start + additional_samples, 0.0);
+            audio_buf.copy_to_slice_interleaved(&mut mono[start..]);
+        } else {
+            interleaved.resize(interleaved_samples, 0.0);
+            audio_buf.copy_to_slice_interleaved(&mut interleaved);
+            mix_to_mono(&mut mono, &interleaved, channels);
         }
     }
 
@@ -236,6 +274,24 @@ fn decode_audio_mono_f32_symphonia_with_limits(
         TransformError::ShapeError("decoded audio is missing sample rate".to_string())
     })?;
     finish_decoded_audio(mono, sample_rate)
+}
+
+/// Appends the mean of each frame of `interleaved` to `mono`, in one pass. Two
+/// channels take their halved sum, the value the sum over the count gives
+/// (one half is exact, so both forms round the same quotient); a frame of
+/// more channels divides its sum by the count.
+fn mix_to_mono(mono: &mut Vec<f32>, interleaved: &[f32], channels: usize) {
+    if channels == 2 {
+        let (frames, _) = interleaved.as_chunks::<2>();
+        mono.extend(frames.iter().map(|&[left, right]| (left + right) * 0.5));
+    } else {
+        let count = channels as f32;
+        mono.extend(
+            interleaved
+                .chunks_exact(channels)
+                .map(|frame| frame.iter().copied().sum::<f32>() / count),
+        );
+    }
 }
 
 async fn decode_audio_with_ffmpeg(bytes: Bytes) -> Result<DecodedAudio, MediaConnectorError> {
@@ -247,31 +303,26 @@ async fn decode_audio_with_ffmpeg(bytes: Bytes) -> Result<DecodedAudio, MediaCon
         .saturating_add(size_of::<f32>())
         .to_string();
 
-    let mut command = Command::new("ffmpeg");
-    command
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
-        .arg(input_file.path())
-        .args([
-            "-map",
-            "0:a:0",
-            "-vn",
-            "-ac",
-            "1",
-            "-fs",
-            &output_limit,
-            "-f",
-            "f32le",
-            "-sample_fmt",
-            "flt",
-            "pipe:1",
-        ]);
-    let output = run_audio_command_output(command, "ffmpeg").await?;
-    if !output.status.success() {
-        return Err(MediaConnectorError::AudioDecode(format!(
-            "ffmpeg failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
+    let mut command = ffmpeg_input_command(
+        &["-hide_banner", "-loglevel", "error", "-nostdin"],
+        input_file.path(),
+    );
+    command.args([
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-ac",
+        "1",
+        "-fs",
+        &output_limit,
+        "-f",
+        "f32le",
+        "-sample_fmt",
+        "flt",
+        "pipe:1",
+    ]);
+    let pcm_limit = audio_max_decoded_bytes().saturating_add(size_of::<f32>());
+    let output = run_audio_command_checked(command, "ffmpeg", pcm_limit).await?;
     ensure_decoded_byte_limit(output.stdout.len(), audio_max_decoded_bytes())
         .map_err(audio_decode)?;
     if output.stdout.len() % 4 != 0 {
@@ -289,6 +340,34 @@ async fn decode_audio_with_ffmpeg(bytes: Bytes) -> Result<DecodedAudio, MediaCon
         .map(|bytes| f32::from_le_bytes(*bytes))
         .collect();
     finish_decoded_audio(samples, sample_rate).map_err(audio_decode)
+}
+
+/// The mono samples reserved before the first packet: the frame count the track
+/// states, held to what `clip_bytes` carry at the coded width and to
+/// `max_decoded_bytes`. A track that states no coded width or no channel count
+/// (a compressed codec) reserves none and grows as it decodes.
+fn stated_samples_bound(
+    stated_frames: Option<u64>,
+    params: &AudioCodecParameters,
+    clip_bytes: usize,
+    max_decoded_bytes: usize,
+) -> usize {
+    let (Some(frames), Some(bits), Some(channels)) = (
+        stated_frames,
+        params.bits_per_coded_sample,
+        params.channels.as_ref(),
+    ) else {
+        return 0;
+    };
+    let bits_per_frame = u64::from(bits).saturating_mul(channels.count() as u64);
+    if bits_per_frame == 0 {
+        return 0;
+    }
+    let carried = (clip_bytes as u64).saturating_mul(8) / bits_per_frame;
+    let bounded = frames
+        .min(carried)
+        .min((max_decoded_bytes / size_of::<f32>()) as u64);
+    usize::try_from(bounded).unwrap_or(0)
 }
 
 fn ensure_symphonia_deadline(started: Instant, timeout: Duration) -> Result<(), TransformError> {
@@ -317,18 +396,211 @@ fn ensure_decoded_sample_limit(
     ensure_decoded_byte_limit(decoded_bytes, max_decoded_bytes)
 }
 
-fn ensure_decoded_byte_limit(
+pub(super) fn ensure_decoded_byte_limit(
     decoded_bytes: usize,
     max_decoded_bytes: usize,
 ) -> Result<(), TransformError> {
-    if decoded_bytes > max_decoded_bytes {
+    ensure_audio_byte_limit("decoded", decoded_bytes, max_decoded_bytes)
+}
+
+/// Refuses `bytes` of audio over `max_bytes`, naming the `stage` it
+/// measured (`"decoded"` or `"resampled"`).
+pub(super) fn ensure_audio_byte_limit(
+    stage: &'static str,
+    bytes: usize,
+    max_bytes: usize,
+) -> Result<(), TransformError> {
+    if bytes > max_bytes {
         return Err(TransformError::DecodedTooLarge {
-            bytes: decoded_bytes,
-            limit: max_decoded_bytes,
+            stage,
+            bytes,
+            limit: max_bytes,
             knob: "SMG_AUDIO_MAX_DECODED_BYTES",
         });
     }
     Ok(())
+}
+
+/// Holds to `max_decoded_bytes` the tables a Vorbis decoder builds from the
+/// codebooks of its setup header when it is made, before the first packet is
+/// read, and refuses a codebook of codewords of a length the decoder does not
+/// take.
+/// A header that does not reach its codebooks is left to the decoder.
+fn ensure_vorbis_tables_within(
+    params: &AudioCodecParameters,
+    max_decoded_bytes: usize,
+) -> Result<(), TransformError> {
+    if params.codec != CODEC_ID_VORBIS {
+        return Ok(());
+    }
+    match params.extra_data.as_deref().and_then(vorbis_table_bytes) {
+        Some(Ok(bytes)) => ensure_decoded_byte_limit(bytes, max_decoded_bytes),
+        Some(Err(length)) => Err(TransformError::ShapeError(format!(
+            "Vorbis codebook has codewords of {length} bits; the decoder takes 1 to 32"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The bytes of the tables the Vorbis setup header in `extra_data` makes the
+/// decoder build, codebook by codebook, or the length of the first codeword
+/// the decoder does not take (see [`codebook_table_bytes`]). The decoder keeps
+/// every table it builds until a codebook does not read; the sum stops at the
+/// first codebook whose fields do not read. The extra data is the
+/// identification header followed by the setup header, or the three headers
+/// in Xiph lacing.
+fn vorbis_table_bytes(extra_data: &[u8]) -> Option<Result<usize, u8>> {
+    let setup = if extra_data.first() == Some(&2) {
+        let (ident, rest) = xiph_lace(extra_data.get(1..)?)?;
+        let (comment, rest) = xiph_lace(rest)?;
+        rest.get(ident.checked_add(comment)?..)?
+    } else {
+        extra_data.get(30..)?
+    };
+    let mut bits = LsbBits::new(setup.strip_prefix(b"\x05vorbis")?);
+    let mut bytes = 0_usize;
+    for _ in 0..=bits.read(8)? {
+        match codebook_table_bytes(&mut bits) {
+            Some(Ok(table)) => bytes = bytes.saturating_add(table),
+            Some(Err(length)) => return Some(Err(length)),
+            None => break,
+        }
+    }
+    Some(Ok(bytes))
+}
+
+/// The bytes the decoder builds for the codebook at the front of `bits`: the
+/// codeword table of its used entries and its lookup table, where it carries
+/// one; `Err` with the length where a run of entries stands at a length the
+/// decoder does not take (a byte, as it stores a length, outside 1 to 32, the
+/// lengths its own table holds); or `None` where a field the walk reads (the
+/// sync, the bounds, the lengths, the lookup type) does not read. Past that
+/// bound, the walk does not check that the lengths form a code the decoder
+/// takes.
+fn codebook_table_bytes(bits: &mut LsbBits<'_>) -> Option<Result<usize, u8>> {
+    if bits.read(24)? != 0x56_4342 {
+        return None;
+    }
+    let dimensions = bits.read(16)?;
+    let entries = bits.read(24)?;
+    // These bounds, and the lookup type 1 count below, are the ones the
+    // decoder applies itself; a new symphonia release is read against them.
+    if dimensions == 0 || dimensions > 32 || entries > 128 * 1024 {
+        return None;
+    }
+    // The codewords of each length, as the decoder stores a length (a byte).
+    let mut lengths = [0_u32; 256];
+    if bits.read(1)? == 1 {
+        // Lengths in order: a length, then runs of entries, one a length.
+        let mut length = bits.read(5)? + 1;
+        let mut entry = 0;
+        while entry < entries {
+            let run = bits.read(32 - (entries - entry).leading_zeros())?;
+            let byte = length as u8;
+            if run > 0 && !(1..=32).contains(&byte) {
+                return Some(Err(byte));
+            }
+            lengths[usize::from(byte)] += run;
+            entry += run;
+            length += 1;
+        }
+        if entry > entries {
+            return None;
+        }
+    } else {
+        let sparse = bits.read(1)? == 1;
+        for _ in 0..entries {
+            if !sparse || bits.read(1)? == 1 {
+                lengths[bits.read(5)? as usize + 1] += 1;
+            }
+        }
+    }
+    let bytes = codeword_table_bytes(&lengths);
+    let values = match bits.read(4)? {
+        0 => return Some(Ok(bytes)),
+        1 => (entries as f32).powf(1.0 / dimensions as f32).floor() as u32,
+        2 => entries * dimensions,
+        _ => return None,
+    };
+    // The least value and the step, the bits a value and the sequence flag.
+    bits.read(32)?;
+    bits.read(32)?;
+    let value_bits = bits.read(4)? + 1;
+    bits.read(1)?;
+    bits.skip(u64::from(values) * u64::from(value_bits))?;
+    Some(Ok(bytes.saturating_add(
+        entries as usize * dimensions as usize * size_of::<f32>(),
+    )))
+}
+
+/// The bytes of the codeword table the decoder builds for a codebook with
+/// `lengths[n]` used entries of `n` bits: blocks of `b` bits (the longest
+/// codeword, held to 4 to 8) of 2^b entries of 8 bytes, one at the root and
+/// one for every distinct prefix of a multiple of `b` bits that a longer
+/// codeword passes through. In the complete code the decoder takes, the
+/// prefixes of `d` bits number the sum of 2^(d - n) over codewords longer
+/// than `d`; a length past 32 is no codeword the decoder takes. The decoder
+/// grows the table block after block on one vector and keeps it as grown, and
+/// a growth at most doubles what the vector holds, so a table past its root
+/// block counts twice its entries; the root block alone is one exact
+/// allocation and counts as it is.
+fn codeword_table_bytes(lengths: &[u32; 256]) -> usize {
+    let Some(longest) = (1..=32).rev().find(|&n| lengths[n] > 0) else {
+        return 0;
+    };
+    let block_bits = longest.clamp(4, 8);
+    let mut blocks = 1_u64;
+    for depth in (block_bits..longest).step_by(block_bits) {
+        let below: u64 = (depth + 1..=longest)
+            .map(|n| u64::from(lengths[n]) << (32 - n))
+            .sum();
+        blocks += (below >> (32 - depth)).min(1 << depth);
+    }
+    let kept = if blocks > 1 { blocks * 2 } else { blocks };
+    usize::try_from(kept << block_bits)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(8)
+}
+
+/// One Xiph lacing size from the front of `bytes`, and what follows it.
+fn xiph_lace(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let mut size = 0_usize;
+    for (at, &byte) in bytes.iter().enumerate() {
+        size += usize::from(byte);
+        if byte < 255 {
+            return Some((size, bytes.get(at + 1..)?));
+        }
+    }
+    None
+}
+
+/// Bits read from the least significant end of each byte first, as a Vorbis
+/// header packs them.
+struct LsbBits<'a> {
+    bytes: &'a [u8],
+    at: u64,
+}
+
+impl<'a> LsbBits<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    /// The next `count` bits (at most 32), the first read the lowest.
+    fn read(&mut self, count: u32) -> Option<u32> {
+        let mut value = 0_u32;
+        for shift in 0..count {
+            let byte = *self.bytes.get(usize::try_from(self.at / 8).ok()?)?;
+            value |= u32::from((byte >> (self.at % 8)) & 1) << shift;
+            self.at += 1;
+        }
+        Some(value)
+    }
+
+    fn skip(&mut self, count: u64) -> Option<()> {
+        self.at = self.at.checked_add(count)?;
+        (self.at <= self.bytes.len() as u64 * 8).then_some(())
+    }
 }
 
 fn finish_decoded_audio(
@@ -365,9 +637,8 @@ fn ensure_sample_rate_within_bounds(sample_rate: usize) -> Result<(), TransformE
 }
 
 async fn probe_audio_sample_rate(input_path: &Path) -> Result<usize, MediaConnectorError> {
-    let mut command = Command::new("ffprobe");
-    command
-        .args([
+    let command = ffprobe_command(
+        &[
             "-v",
             "error",
             "-select_streams",
@@ -376,15 +647,10 @@ async fn probe_audio_sample_rate(input_path: &Path) -> Result<usize, MediaConnec
             "stream=sample_rate",
             "-of",
             "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(input_path);
-    let output = run_audio_command_output(command, "ffprobe").await?;
-    if !output.status.success() {
-        return Err(MediaConnectorError::AudioDecode(format!(
-            "ffprobe failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
+        ],
+        input_path,
+    );
+    let output = run_audio_command_checked(command, "ffprobe", VIDEO_COMMAND_TEXT_BYTES).await?;
     parse_probed_sample_rate(&String::from_utf8_lossy(&output.stdout)).map_err(audio_decode)
 }
 
@@ -435,17 +701,23 @@ fn write_temp_audio_file(
 /// process's ([`MediaConnectorError::DecoderUnavailable`]), reported in the
 /// operator's terms, and so is the command's own I/O (a pipe that breaks:
 /// [`MediaConnectorError::DecodeIo`]); only what the decoder says about the
-/// clip, and a decode that runs out of its time, is the media's.
+/// clip, and a decode that runs out of its time, is the media's. Standard
+/// output is read to `stdout_limit`, the bound of the caller (a decode its
+/// decoded byte limit and a sample past it, a probe the text bound of the
+/// video probes); one byte more ends the run, refused as over the decoded
+/// limit where it passes it and as over the bound of the caller otherwise.
+/// Of the diagnostics, what [`read_decoder_text`] keeps is kept.
 async fn run_audio_command_output(
     mut command: Command,
     program: &'static str,
+    stdout_limit: usize,
 ) -> Result<Output, MediaConnectorError> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let child = command.spawn().map_err(|e| {
+    let mut child = command.spawn().map_err(|e| {
         let message = if e.kind() == std::io::ErrorKind::NotFound {
             format!("{program} executable not found; install {program} to decode audio inputs")
         } else {
@@ -454,15 +726,65 @@ async fn run_audio_command_output(
         MediaConnectorError::DecoderUnavailable(std::io::Error::new(e.kind(), message))
     })?;
 
+    let (mut stdout_pipe, mut stderr_pipe) = (child.stdout.take(), child.stderr.take());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let run = futures::future::try_join3(
+        async { child.wait().await.map_err(MediaConnectorError::DecodeIo) },
+        async {
+            read_pipe(
+                &mut stdout_pipe,
+                &mut stdout,
+                stdout_limit.saturating_add(1),
+            )
+            .await?;
+            if stdout.len() > stdout_limit {
+                ensure_decoded_byte_limit(stdout.len(), audio_max_decoded_bytes())
+                    .map_err(audio_decode)?;
+                return Err(MediaConnectorError::AudioDecode(format!(
+                    "{program} wrote more than the {stdout_limit} bytes its caller reads"
+                )));
+            }
+            Ok(())
+        },
+        read_decoder_text(&mut stderr_pipe, &mut stderr),
+    );
     let timeout = audio_process_timeout();
-    match time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(error)) => Err(MediaConnectorError::DecodeIo(error)),
+    let ended = time::timeout(timeout, run).await;
+    match ended {
+        Ok(Ok((status, (), ()))) => Ok(Output {
+            status,
+            stdout,
+            stderr,
+        }),
+        Ok(Err(error)) => Err(error),
         Err(_) => Err(MediaConnectorError::AudioDecode(format!(
             "{program} timed out after {:.3} seconds",
             timeout.as_secs_f64()
         ))),
     }
+}
+
+/// [`run_audio_command_output`] for a command whose exit status is the
+/// decoder's verdict on the clip: a failure is the media's
+/// ([`MediaConnectorError::AudioDecode`]) and reads
+/// [`external_decode_failed`]; the decoder's stderr goes to a debug line.
+async fn run_audio_command_checked(
+    command: Command,
+    program: &'static str,
+    stdout_limit: usize,
+) -> Result<Output, MediaConnectorError> {
+    let output = run_audio_command_output(command, program, stdout_limit).await?;
+    if !output.status.success() {
+        debug!(
+            program,
+            stderr = %String::from_utf8_lossy(&output.stderr),
+            "external audio decode failed"
+        );
+        return Err(MediaConnectorError::AudioDecode(external_decode_failed(
+            program,
+        )));
+    }
+    Ok(output)
 }
 
 fn audio_decode_backend_override() -> Option<&'static str> {
@@ -488,7 +810,7 @@ fn audio_process_timeout() -> Duration {
     })
 }
 
-fn audio_max_decoded_bytes() -> usize {
+pub(super) fn audio_max_decoded_bytes() -> usize {
     *AUDIO_MAX_DECODED_BYTES.get_or_init(|| {
         std::env::var("SMG_AUDIO_MAX_DECODED_BYTES")
             .ok()
@@ -597,23 +919,142 @@ mod tests {
         assert!((decoded.samples[2] + 0.5).abs() < 1e-4);
     }
 
+    /// A 32-bit float WAV (format 3) of interleaved `samples`.
+    fn wav_f32(sample_rate: u32, channels: u16, samples: &[f32]) -> Vec<u8> {
+        let block_align = channels * 4;
+        let data_bytes = samples.len() as u32 * 4;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(38 + data_bytes).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&18_u32.to_le_bytes());
+        bytes.extend_from_slice(&3_u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&32_u16.to_le_bytes());
+        bytes.extend_from_slice(&0_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn each_frame_decodes_to_the_mean_of_its_channels_bit_for_bit() {
+        let values = [
+            0.0_f32,
+            -0.0,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            0.1,
+            -0.3,
+            1.0 / 3.0,
+            1.0,
+            -1.0,
+            f32::MAX,
+            -f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for channels in 1..=3_u16 {
+            let mut frames = vec![Vec::new()];
+            for _ in 0..channels {
+                frames = frames
+                    .iter()
+                    .flat_map(|frame| {
+                        values.iter().map(move |&value| {
+                            let mut next = frame.clone();
+                            next.push(value);
+                            next
+                        })
+                    })
+                    .collect();
+            }
+            let samples: Vec<f32> = frames.concat();
+            let decoded =
+                decode_audio_mono_f32_symphonia(Bytes::from(wav_f32(16_000, channels, &samples)))
+                    .unwrap();
+            assert_eq!(decoded.samples.len(), frames.len(), "{channels} channels");
+            for (frame, sample) in frames.iter().zip(&decoded.samples) {
+                let mean =
+                    frame.iter().fold(-0.0_f32, |sum, &value| sum + value) / f32::from(channels);
+                if mean.is_nan() {
+                    assert!(sample.is_nan(), "{channels} channels, {frame:?}: {sample}");
+                } else {
+                    assert_eq!(
+                        sample.to_bits(),
+                        mean.to_bits(),
+                        "{channels} channels, {frame:?}: {sample} against {mean}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stated_frame_count_is_reserved_once() {
+        let wav = wav_i16_mono(16_000, &[1_000; 3_000]);
+        let decoded = decode_audio_mono_f32_symphonia(Bytes::from(wav)).unwrap();
+        assert_eq!(decoded.samples.len(), 3_000);
+        assert_eq!(decoded.samples.capacity(), 3_000);
+    }
+
+    #[test]
+    fn a_stated_frame_count_is_held_to_the_clip_bytes_and_the_decoded_bound() {
+        use symphonia::core::audio::Channels;
+
+        let mut pcm = AudioCodecParameters::new();
+        pcm.with_bits_per_coded_sample(16)
+            .with_channels(Channels::Discrete(2));
+        // 4,000 bytes of 16-bit stereo carry 1,000 frames.
+        assert_eq!(
+            stated_samples_bound(Some(1_000_000), &pcm, 4_000, usize::MAX),
+            1_000
+        );
+        assert_eq!(
+            stated_samples_bound(Some(600), &pcm, 4_000, usize::MAX),
+            600
+        );
+        assert_eq!(
+            stated_samples_bound(Some(1_000), &pcm, 4_000, 400 * size_of::<f32>()),
+            400
+        );
+        assert_eq!(stated_samples_bound(None, &pcm, 4_000, usize::MAX), 0);
+
+        let mut compressed = AudioCodecParameters::new();
+        compressed.with_channels(Channels::Discrete(2));
+        assert_eq!(
+            stated_samples_bound(Some(1_000), &compressed, 4_000, usize::MAX),
+            0
+        );
+    }
+
     #[test]
     fn symphonia_enforces_decoded_byte_limit() {
-        let wav = wav_i16_mono(16_000, &[0, 1, 2]);
+        // The cap holds the largest packet the WAV reader states (1,152
+        // frames), so the clip one sample longer is refused in its decode.
+        let wav = wav_i16_mono(16_000, &[0; 1_153]);
         let error = decode_audio_mono_f32_symphonia_with_limits(
             Bytes::from(wav),
-            2 * size_of::<f32>(),
+            1_152 * size_of::<f32>(),
             Duration::from_secs(1),
         )
         .unwrap_err();
 
-        assert!(error.to_string().contains("SMG_AUDIO_MAX_DECODED_BYTES=8"));
+        assert!(error
+            .to_string()
+            .contains("SMG_AUDIO_MAX_DECODED_BYTES=4608"));
         assert!(
             matches!(
                 error,
                 TransformError::DecodedTooLarge {
-                    bytes: 12,
-                    limit: 8,
+                    bytes: 4_612,
+                    limit: 4_608,
                     ..
                 }
             ),
@@ -625,8 +1066,68 @@ mod tests {
         assert_eq!(refused.code(), MediaErrorCode::TooLarge);
         assert_eq!(
             refused.to_string(),
-            "decoded audio payload would be 12 bytes, exceeding SMG_AUDIO_MAX_DECODED_BYTES=8"
+            "decoded audio payload would be 4612 bytes, exceeding SMG_AUDIO_MAX_DECODED_BYTES=4608"
         );
+    }
+
+    /// A CAF clip of one channel of 16-bit PCM holding one sample, whose
+    /// description states `frames_per_packet` frames a packet.
+    fn caf_i16_mono(frames_per_packet: u32, sample: i16) -> Vec<u8> {
+        let mut caf = b"caff".to_vec();
+        caf.extend_from_slice(&1_u16.to_be_bytes());
+        caf.extend_from_slice(&0_u16.to_be_bytes());
+        caf.extend_from_slice(b"desc");
+        caf.extend_from_slice(&32_i64.to_be_bytes());
+        caf.extend_from_slice(&16_000.0_f64.to_be_bytes());
+        caf.extend_from_slice(b"lpcm");
+        // Integer samples, big endian; two bytes a packet.
+        caf.extend_from_slice(&0_u32.to_be_bytes());
+        caf.extend_from_slice(&2_u32.to_be_bytes());
+        caf.extend_from_slice(&frames_per_packet.to_be_bytes());
+        // One channel of 16 bits.
+        caf.extend_from_slice(&1_u32.to_be_bytes());
+        caf.extend_from_slice(&16_u32.to_be_bytes());
+        caf.extend_from_slice(b"data");
+        caf.extend_from_slice(&6_i64.to_be_bytes());
+        // No edits, then the sample.
+        caf.extend_from_slice(&0_u32.to_be_bytes());
+        caf.extend_from_slice(&sample.to_be_bytes());
+        caf
+    }
+
+    /// A track that states its largest packet has the decoder build a buffer
+    /// of that many frames before the first packet is read. A packet past the
+    /// decoded-size cap is the size refusal before the decoder is built; the
+    /// same clip stating a packet the cap holds decodes its one sample.
+    #[test]
+    fn a_stated_packet_past_the_decoded_cap_is_refused_before_the_decoder_is_built() {
+        let cap = 256 * size_of::<f32>();
+        let error = decode_audio_mono_f32_symphonia_with_limits(
+            Bytes::from(caf_i16_mono(4_096, 1)),
+            cap,
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TransformError::DecodedTooLarge {
+                    bytes: 16_384,
+                    limit: 1_024,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+
+        let decoded = decode_audio_mono_f32_symphonia_with_limits(
+            Bytes::from(caf_i16_mono(256, 1)),
+            cap,
+            Duration::from_secs(1),
+        )
+        .unwrap_or_else(|error| panic!("a packet the cap holds: {error}"));
+        assert_eq!(decoded.sample_rate, 16_000);
+        assert_eq!(decoded.samples.len(), 1);
     }
 
     #[test]
@@ -750,9 +1251,10 @@ mod tests {
     async fn a_decoder_that_cannot_start_is_our_fault() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let missing = dir.path().join("ffprobe");
-        let error = run_audio_command_output(Command::new(&missing), "ffprobe")
-            .await
-            .expect_err("a decoder that is not there");
+        let error =
+            run_audio_command_output(Command::new(&missing), "ffprobe", VIDEO_COMMAND_TEXT_BYTES)
+                .await
+                .expect_err("a decoder that is not there");
         assert!(
             matches!(&error, MediaConnectorError::DecoderUnavailable(io) if io.kind() == std::io::ErrorKind::NotFound),
             "{error}"
@@ -767,9 +1269,13 @@ mod tests {
 
         let not_executable = dir.path().join("ffmpeg");
         std::fs::write(&not_executable, b"not a program").expect("a plain file");
-        let error = run_audio_command_output(Command::new(&not_executable), "ffmpeg")
-            .await
-            .expect_err("a decoder that cannot be run");
+        let error = run_audio_command_output(
+            Command::new(&not_executable),
+            "ffmpeg",
+            VIDEO_COMMAND_TEXT_BYTES,
+        )
+        .await
+        .expect_err("a decoder that cannot be run");
         assert!(
             matches!(&error, MediaConnectorError::DecoderUnavailable(io) if io.kind() == std::io::ErrorKind::PermissionDenied),
             "{error}"
@@ -777,6 +1283,65 @@ mod tests {
         assert_eq!(error.fault(), MediaFault::Internal);
         assert!(
             error.to_string().contains("ffmpeg could not be started"),
+            "{error}"
+        );
+    }
+
+    /// A stand-in for a decoder that fails, built here: it writes
+    /// `stderr_bytes` bytes of diagnostics and exits 1. No media and no
+    /// decoder take part.
+    #[cfg(unix)]
+    fn failing_decoder(stderr_bytes: usize) -> Command {
+        let script = format!("head -c {stderr_bytes} /dev/zero >&2; exit 1");
+        let mut command = Command::new("sh");
+        command.args(["-c", script.as_str()]);
+        command
+    }
+
+    /// What a failed decoder writes is kept to the bound the video commands
+    /// hold, and the client reads one sentence, none of that text.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_decoder_text_is_bounded_and_not_answered() {
+        let written = 2 * VIDEO_COMMAND_TEXT_BYTES;
+        let output =
+            run_audio_command_output(failing_decoder(written), "ffmpeg", VIDEO_COMMAND_TEXT_BYTES)
+                .await
+                .expect("the stand-in runs");
+        assert!(!output.status.success());
+        assert_eq!(output.stderr.len(), VIDEO_COMMAND_TEXT_BYTES);
+
+        let error = run_audio_command_checked(
+            failing_decoder(written),
+            "ffprobe",
+            VIDEO_COMMAND_TEXT_BYTES,
+        )
+        .await
+        .expect_err("a failed decode");
+        assert!(
+            matches!(&error, MediaConnectorError::AudioDecode(text) if *text == external_decode_failed("ffprobe")),
+            "{error}"
+        );
+        assert_eq!(error.fault(), MediaFault::Client);
+    }
+
+    /// A probe answers a short text: one that writes past the text bound of
+    /// the video probes is refused as over that bound, not by the size error
+    /// of a decode, and its read ends there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_probe_past_the_text_bound_is_refused_as_a_probe() {
+        let script = format!("head -c {} /dev/zero", 2 * VIDEO_COMMAND_TEXT_BYTES);
+        let mut probe = Command::new("sh");
+        probe.args(["-c", script.as_str()]);
+        let error = run_audio_command_output(probe, "ffprobe", VIDEO_COMMAND_TEXT_BYTES)
+            .await
+            .expect_err("a probe past its bound");
+        let expected = format!(
+            "ffprobe wrote more than the {VIDEO_COMMAND_TEXT_BYTES} bytes its caller reads"
+        );
+        assert!(
+            matches!(&error, MediaConnectorError::AudioDecode(text) if *text == expected),
             "{error}"
         );
     }
@@ -818,6 +1383,273 @@ mod tests {
             assert!(
                 words.contains("Symphonia") && words.contains("ffmpeg"),
                 "{words}"
+            );
+        }
+    }
+
+    /// Bits packed from the least significant end of each byte, as a Vorbis
+    /// header packs them.
+    #[derive(Default)]
+    struct LsbWriter {
+        bytes: Vec<u8>,
+        bits: usize,
+    }
+
+    impl LsbWriter {
+        fn put(&mut self, value: u32, count: u32) {
+            for shift in 0..count {
+                if self.bits / 8 == self.bytes.len() {
+                    self.bytes.push(0);
+                }
+                let last = self.bytes.len() - 1;
+                self.bytes[last] |= (((value >> shift) & 1) as u8) << (self.bits % 8);
+                self.bits += 1;
+            }
+        }
+    }
+
+    /// Vorbis extra data: the identification header, then a setup header of
+    /// `codebooks` of 512 entries of 16 dimensions, each with the lookup type
+    /// given, its lengths in order (one run) and one-bit values (512 entries
+    /// of 16 dimensions take one value). The setup ends with the codebooks.
+    fn vorbis_extra_data(lookups: &[u32]) -> Vec<u8> {
+        vorbis_setup(lookups.len() as u32, |bits| {
+            for &lookup in lookups {
+                bits.put(0x56_4342, 24);
+                bits.put(16, 16);
+                bits.put(512, 24);
+                bits.put(1, 1);
+                bits.put(0, 5);
+                bits.put(512, 10);
+                bits.put(lookup, 4);
+                if lookup == 1 {
+                    bits.put(0, 32);
+                    bits.put(0, 32);
+                    bits.put(0, 4);
+                    bits.put(0, 1);
+                    bits.put(0, 1);
+                }
+            }
+        })
+    }
+
+    /// The bytes the walk counts beside its lookup table for a codebook of
+    /// [`vorbis_extra_data`]: a codeword table of one block of 2^4 entries.
+    /// Its lengths (512 of one bit) form no code the decoder takes: the
+    /// decoder refuses that codebook and builds no codeword table for it; the
+    /// walk does not check the code.
+    const PER_CODEBOOK: usize = 16 * 8;
+
+    /// Vorbis extra data: the identification header, then a setup header of
+    /// `count` codebooks that `codebooks` writes. The setup ends with them.
+    fn vorbis_setup(count: u32, codebooks: impl FnOnce(&mut LsbWriter)) -> Vec<u8> {
+        let mut data = b"\x01vorbis".to_vec();
+        data.extend_from_slice(&0_u32.to_le_bytes());
+        data.push(1);
+        data.extend_from_slice(&16_000_u32.to_le_bytes());
+        data.extend_from_slice(&[0; 12]);
+        data.extend_from_slice(&[0xb8, 1]);
+        data.extend_from_slice(b"\x05vorbis");
+        let mut bits = LsbWriter::default();
+        bits.put(count - 1, 8);
+        codebooks(&mut bits);
+        data.extend_from_slice(&bits.bytes);
+        data
+    }
+
+    /// The lookup tables a Vorbis setup header unpacks when its decoder is
+    /// made are held to the decoded-size cap before that, in both forms of the
+    /// extra data: two tables pass a cap that holds one and fit a cap that
+    /// holds both; a codebook with no table adds nothing.
+    #[test]
+    fn the_lookup_tables_of_a_vorbis_setup_are_held_to_the_decoded_cap() {
+        let one_table = 512 * 16 * size_of::<f32>();
+        let unlaced = vorbis_extra_data(&[1, 0, 1]);
+        let mut laced = vec![2, 30, 16];
+        laced.extend_from_slice(&unlaced[..30]);
+        laced.extend_from_slice(b"\x03vorbis");
+        laced.extend_from_slice(&[0; 8]);
+        laced.push(1);
+        laced.extend_from_slice(&unlaced[30..]);
+        for extra_data in [unlaced.clone(), laced] {
+            let mut params = AudioCodecParameters::default();
+            params
+                .for_codec(CODEC_ID_VORBIS)
+                .with_extra_data(extra_data.into_boxed_slice());
+            let error = ensure_vorbis_tables_within(&params, one_table).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    TransformError::DecodedTooLarge { bytes, limit, .. }
+                        if bytes == 2 * one_table + 3 * PER_CODEBOOK && limit == one_table
+                ),
+                "{error}"
+            );
+            ensure_vorbis_tables_within(&params, 2 * one_table + 3 * PER_CODEBOOK)
+                .unwrap_or_else(|error| panic!("two tables under a cap of two: {error}"));
+        }
+    }
+
+    /// The walk keeps the sum of the tables ahead of a codebook it does not
+    /// read: two tables ahead of a codebook of a lookup type the decoder
+    /// refuses pass a cap that holds one. A setup cut inside its first
+    /// codebook holds no table; a header cut ahead of its codebooks is left to
+    /// the decoder. The case pins the walk: the lengths of this fixture form
+    /// no code the decoder takes, so the decoder itself stops at the first
+    /// codebook, holding its lookup table alone.
+    #[test]
+    fn the_tables_ahead_of_a_vorbis_codebook_that_does_not_read_are_held() {
+        let one_table = 512 * 16 * size_of::<f32>();
+        let mut params = AudioCodecParameters::default();
+        params
+            .for_codec(CODEC_ID_VORBIS)
+            .with_extra_data(vorbis_extra_data(&[1, 1, 3]).into_boxed_slice());
+        let error = ensure_vorbis_tables_within(&params, one_table).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TransformError::DecodedTooLarge { bytes, limit, .. }
+                    if bytes == 2 * (one_table + PER_CODEBOOK) && limit == one_table
+            ),
+            "{error}"
+        );
+        let cut = vorbis_extra_data(&[1, 0, 1]);
+        assert_eq!(vorbis_table_bytes(&cut[..40]), Some(Ok(0)));
+        assert_eq!(vorbis_table_bytes(&cut[..37]), None);
+    }
+
+    /// The codeword table the decoder builds for a codebook counts as the
+    /// decoder keeps it: one codebook without a lookup table whose 512
+    /// codewords take 9 bits builds a root block and a block for each 8-bit
+    /// prefix, 2^8 entries each, grown on one vector that may hold twice
+    /// those entries, and passes a cap that holds the table's entries alone.
+    #[test]
+    fn the_codeword_table_of_a_vorbis_codebook_is_held_to_the_decoded_cap() {
+        let setup = vorbis_setup(1, |bits| {
+            bits.put(0x56_4342, 24);
+            bits.put(1, 16);
+            bits.put(512, 24);
+            bits.put(1, 1);
+            bits.put(8, 5);
+            bits.put(512, 10);
+            bits.put(0, 4);
+        });
+        let root_block = 256 * 8;
+        let table_entries = (1 + 256) * root_block;
+        let codeword_table = 2 * table_entries;
+        assert_eq!(vorbis_table_bytes(&setup), Some(Ok(codeword_table)));
+        let mut params = AudioCodecParameters::default();
+        params
+            .for_codec(CODEC_ID_VORBIS)
+            .with_extra_data(setup.into_boxed_slice());
+        let error = ensure_vorbis_tables_within(&params, table_entries).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TransformError::DecodedTooLarge { bytes, limit, .. }
+                    if bytes == codeword_table && limit == table_entries
+            ),
+            "{error}"
+        );
+    }
+
+    /// A codebook whose lengths in order leave 1 to 32 bits, as the decoder
+    /// stores a length (a byte), is refused before the decoder is built,
+    /// whatever the cap. After a first length of 32, runs of no entries up to
+    /// a run of two leave two codewords of 33 bits, or of 0 bits where the
+    /// length wraps to 256; where it wraps to 257, two codewords of 1 bit are a
+    /// code the decoder takes, and the codebook passes.
+    #[test]
+    fn a_vorbis_codebook_of_codewords_past_32_bits_is_refused() {
+        let check = |last: u32| {
+            let setup = vorbis_setup(1, |bits| {
+                bits.put(0x56_4342, 24);
+                bits.put(1, 16);
+                bits.put(2, 24);
+                bits.put(1, 1);
+                bits.put(31, 5);
+                for _ in 32..last {
+                    bits.put(0, 2);
+                }
+                bits.put(2, 2);
+                bits.put(0, 4);
+            });
+            let mut params = AudioCodecParameters::default();
+            params
+                .for_codec(CODEC_ID_VORBIS)
+                .with_extra_data(setup.into_boxed_slice());
+            ensure_vorbis_tables_within(&params, usize::MAX)
+        };
+        for (last, words) in [(33, "of 33 bits"), (256, "of 0 bits")] {
+            let error = check(last).unwrap_err();
+            assert!(
+                matches!(&error, TransformError::ShapeError(message) if message.contains(words)),
+                "{error}"
+            );
+        }
+        check(257).unwrap_or_else(|error| panic!("a length that wraps to 1 bit: {error}"));
+    }
+
+    /// One Ogg page: the header type `flags` (2 opens a stream, 4 ends it),
+    /// stream 1, granule 0, `packets` laced in order, and its CRC.
+    fn ogg_page(flags: u8, sequence: u32, packets: &[&[u8]]) -> Vec<u8> {
+        use symphonia::core::{checksum::Crc32, io::Monitor};
+
+        let mut lacing = Vec::new();
+        for packet in packets {
+            lacing.resize(lacing.len() + packet.len() / 255, 255);
+            lacing.push((packet.len() % 255) as u8);
+        }
+        let mut page = b"OggS\0".to_vec();
+        page.push(flags);
+        page.extend_from_slice(&0_u64.to_le_bytes());
+        page.extend_from_slice(&1_u32.to_le_bytes());
+        page.extend_from_slice(&sequence.to_le_bytes());
+        page.extend_from_slice(&[0; 4]);
+        page.push(lacing.len() as u8);
+        page.extend_from_slice(&lacing);
+        page.extend(packets.concat());
+        let mut crc = Crc32::new(0);
+        crc.process_buf_bytes(&page);
+        page[22..26].copy_from_slice(&crc.crc().to_le_bytes());
+        page
+    }
+
+    /// The tables of a Vorbis setup are held to the decoded-size cap on the
+    /// decode path: an Ogg clip of the three headers and one audio packet is
+    /// refused for its two tables under a cap that holds one, before its
+    /// decoder is built, and passes that check under a cap of two.
+    #[test]
+    fn an_ogg_vorbis_clip_is_held_to_the_decoded_cap_before_its_decoder_is_built() {
+        let one_table = 512 * 16 * size_of::<f32>();
+        let extra_data = vorbis_extra_data(&[1, 0, 1]);
+        let (identification, setup) = extra_data.split_at(30);
+        let comment: &[u8] = b"\x03vorbis\0\0\0\0\0\0\0\0\x01";
+        let audio: &[u8] = &[0];
+        let mut clip = ogg_page(2, 0, &[identification]);
+        clip.extend(ogg_page(0, 1, &[comment, setup]));
+        clip.extend(ogg_page(4, 2, &[audio]));
+        let decode = |limit| {
+            decode_audio_mono_f32_symphonia_with_limits(
+                Bytes::from(clip.clone()),
+                limit,
+                Duration::from_secs(1),
+            )
+        };
+
+        let error = decode(one_table).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TransformError::DecodedTooLarge { bytes, limit, .. }
+                    if bytes == 2 * one_table + 3 * PER_CODEBOOK && limit == one_table
+            ),
+            "{error}"
+        );
+        if let Err(error) = decode(2 * one_table + 3 * PER_CODEBOOK) {
+            assert!(
+                !matches!(error, TransformError::DecodedTooLarge { .. }),
+                "two tables under a cap of two: {error}"
             );
         }
     }

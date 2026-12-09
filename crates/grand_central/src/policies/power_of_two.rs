@@ -49,9 +49,10 @@ pub enum PowerOfTwoMetric {
 
 impl PolicySpec {
     /// The `power_of_two` preset in the form its load metric names, bound to
-    /// every model and phase: the count forms compare the requests in flight
-    /// before the score through the count-first pickers, and the resident
-    /// form scores every candidate and takes the best, with no draw of two.
+    /// every model and phase under the `single` plan: the count forms compare
+    /// the requests in flight before the score through the count-first
+    /// pickers, and the resident form scores every candidate and takes the
+    /// best, with no draw of two.
     pub fn power_of_two(metric: PowerOfTwoMetric) -> Result<Self, SpecError> {
         const NAME: &str = "power_of_two";
         let mut spec = Self::preset(NAME)?;
@@ -234,6 +235,12 @@ impl Picker for PowerOfTwo {
 
     // Picks the better score of two draws.
     fn refuses_by_reports(&self) -> bool {
+        false
+    }
+
+    // It draws by the request's seed and reads the rows: no other fact of
+    // the request.
+    fn reads_request(&self) -> bool {
         false
     }
 

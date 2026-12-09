@@ -8,7 +8,8 @@
 //! ([`TokenSpeedEncoder`]): its `Encode` takes a request's one media item
 //! with its rendezvous room, and its `Generate` is refused as the wrong pool.
 //! A prefill worker checks the rooms a request's `encode_bootstrap_info`
-//! hands it against the request's media items.
+//! hands it against the request's media items, and under
+//! `--encode-ms-per-item` answers behind the encode of each room.
 //! The admin fan-out's flush and profile RPCs are answered by the core, the
 //! same on every wire.
 
@@ -16,7 +17,7 @@ use std::{collections::BTreeMap, pin::Pin};
 
 use enc::token_speed_encoder_server::{TokenSpeedEncoder, TokenSpeedEncoderServer};
 use engine_zmq_adapter::{tensor_dtype_width, wire_tensor_tokenspeed};
-use futures::{Stream, StreamExt};
+use futures::{future::try_join_all, Stream, StreamExt};
 use prost::Message;
 use smg_grpc_client::{
     common_proto as common, tokenspeed_encoder_proto as enc,
@@ -29,10 +30,11 @@ use ts::{
 };
 
 use super::{
-    constraint, media_id, media_identity, Frame, GenerateInput, LogProbs, MediaSpan, MockScheduler,
-    Rendezvous, Shaping, TokenizerStream,
+    constraint, media_id, media_identity, media_of, Frame, GenerateInput, LogProbs, MediaSpan,
+    MockScheduler, Rendezvous, Shaping, TokenizerStream,
 };
 use crate::{
+    bootstrap::await_encode_room,
     config::Role,
     drain::InFlight,
     engine::KvEventStream,
@@ -142,6 +144,7 @@ impl TokenSpeedScheduler for MockScheduler {
                 "mock-worker: an encode worker on this wire takes Encode, not Generate",
             ));
         }
+        let traceparent = super::trace_context(request.metadata());
         let req = request.into_inner();
         // Record before anything else: the line is in the file before the
         // stream is returned, so before the gateway can read any frame.
@@ -153,7 +156,19 @@ impl TokenSpeedScheduler for MockScheduler {
         }
         check_encode_bootstrap(&req)?;
         check_mm_inputs(&req, self.cfg.role)?;
-        let ask = script::recorded().then(|| script::ask_fold(&asked(&req)));
+        if self.cfg.role == Some(Role::Prefill) {
+            if let Some(info) = &req.encode_bootstrap_info {
+                let _awaiting = InFlight::enter_on(&self.in_flight);
+                let mut stopped = self.stopped.clone();
+                tokio::select! {
+                    res = await_encode_bootstrap(info) => res?,
+                    _ = stopped.wait_for(|stop| *stop) => {
+                        return Err(Status::unavailable("mock-worker: stopping"));
+                    }
+                }
+            }
+        }
+        let asked = script::recorded().then(|| asked(&req));
         // An item's content hash, with its modality, keys each of the item's
         // placeholder spans.
         let media: Vec<MediaSpan> = req
@@ -181,6 +196,10 @@ impl TokenSpeedScheduler for MockScheduler {
                 port: info.bootstrap_port,
                 room: info.bootstrap_room,
             });
+        let encode_items = req
+            .encode_bootstrap_info
+            .as_ref()
+            .map_or(0, |info| info.items.len());
         let frames = self
             .generate_frames(GenerateInput {
                 request_id: req.request_id.clone(),
@@ -194,10 +213,14 @@ impl TokenSpeedScheduler for MockScheduler {
                     .then(|| usize::try_from(req.top_logprobs_num).unwrap_or(0)),
                 // This proto carries no scores row for requested token ids.
                 score_ids: Vec::new(),
+                named_logprobs: req.return_logprob.then(|| i64::from(req.top_logprobs_num)),
+                named_score_ids: req.token_ids_logprob,
                 pin: req.data_parallel_rank,
                 rendezvous,
+                encode_items,
                 media: Box::new(move || media),
-                ask,
+                asked,
+                traceparent,
             })
             .await?;
         let request_id = req.request_id;
@@ -290,16 +313,19 @@ impl TokenSpeedScheduler for MockScheduler {
             super::state_tokenizer(&self.cfg, info.server_args.as_mut(), "tokenizer");
             return Ok(Response::new(info));
         }
+        let server_args = self.server_args();
+        let scheduler_info = stated_scheduler_info(server_args.as_ref());
+        let constrained_decoding = stated_constrained_decoding(server_args.as_ref());
         Ok(Response::new(ts::GetServerInfoResponse {
-            server_args: self.server_args(),
-            scheduler_info: None,
+            server_args,
+            scheduler_info,
             active_requests: 0,
             is_paused: false,
             uptime_seconds: 0.0,
             max_total_num_tokens: 1_000_000,
             tokenspeed_version: "mock".to_string(),
             start_time: None,
-            constrained_decoding: String::new(),
+            constrained_decoding,
         }))
     }
 
@@ -384,6 +410,59 @@ impl TokenSpeedScheduler for MockScheduler {
     }
 }
 
+/// The scheduler map of a server info: the stated `shm_namespace_id` and
+/// `cache_trace_epochs`, each in its kind, as an engine servicer answers
+/// them. A gateway reads the two there and not in the server args, where
+/// each stays too; a worker that states neither answers no map. Epochs are
+/// a list there: a text of them that spells a JSON array of strings, as a
+/// configured server arg states them, enters the map as that list.
+fn stated_scheduler_info(args: Option<&prost_types::Struct>) -> Option<prost_types::Struct> {
+    let fields: BTreeMap<_, _> = ["shm_namespace_id", "cache_trace_epochs"]
+        .into_iter()
+        .filter_map(|key| {
+            let value = args?.fields.get(key)?;
+            let listed = match key {
+                "cache_trace_epochs" => listed_epochs(value),
+                _ => None,
+            };
+            Some((key.to_string(), listed.unwrap_or_else(|| value.clone())))
+        })
+        .collect();
+    (!fields.is_empty()).then_some(prost_types::Struct { fields })
+}
+
+/// The list a text of epochs spells: the members of a JSON array of strings,
+/// each a string value, as an engine servicer answers its epochs. A value
+/// that is no text, and a text that spells anything else, spells no list.
+fn listed_epochs(value: &prost_types::Value) -> Option<prost_types::Value> {
+    use prost_types::value::Kind;
+
+    let Some(Kind::StringValue(text)) = &value.kind else {
+        return None;
+    };
+    let epochs: Vec<String> = serde_json::from_str(text).ok()?;
+    let values = epochs
+        .into_iter()
+        .map(|epoch| prost_types::Value {
+            kind: Some(Kind::StringValue(epoch)),
+        })
+        .collect();
+    Some(prost_types::Value {
+        kind: Some(Kind::ListValue(prost_types::ListValue { values })),
+    })
+}
+
+/// The constrained decoding policy of a server info: a stated
+/// `constrained_decoding` text, which a gateway reads in the field of that
+/// name and not in the server args, where it stays too. A worker that states
+/// no such text answers the empty policy of an engine that does not say.
+fn stated_constrained_decoding(args: Option<&prost_types::Struct>) -> String {
+    match args.and_then(|args| args.fields.get("constrained_decoding")?.kind.as_ref()) {
+        Some(prost_types::value::Kind::StringValue(policy)) => policy.clone(),
+        _ => String::new(),
+    }
+}
+
 /// The rendezvous a prefill side receives for an encode-prefill-decode
 /// request: one entry per media item, each naming the item, the encode
 /// worker's bootstrap server and the room the embedding travels under. The
@@ -431,6 +510,22 @@ fn check_encode_bootstrap(req: &ts::GenerateRequest) -> Result<(), Status> {
         )));
     }
     Ok(())
+}
+
+/// Wait for each item's `bootstrap_room` on the mock encode worker's bootstrap
+/// server so mock prefill does not complete before the concurrent `Encode` RPC
+/// reaches the encode worker.
+async fn await_encode_bootstrap(info: &ts::EncodeBootstrapInfo) -> Result<(), Status> {
+    try_join_all(info.items.iter().map(|entry| async move {
+        let Ok(port) = u16::try_from(entry.bootstrap_port) else {
+            return Ok(());
+        };
+        await_encode_room(&entry.bootstrap_host, port, entry.bootstrap_room)
+            .await
+            .map_err(Status::unavailable)
+    }))
+    .await
+    .map(|_| ())
 }
 
 /// A request's media items against the shape the engine requires before it
@@ -714,7 +809,7 @@ impl TokenSpeedEncoder for MockScheduler {
         // prefill role, and the request counts in flight until its answer; an
         // armed `finish=error` is the engine refusing the request.
         let _in_flight = InFlight::enter_on(&self.in_flight);
-        let finish_error = self.admit_without_tokens(&req.request_id, None).await?;
+        let (finish_error, rank) = self.admit_without_tokens(&req.request_id, None).await?;
         self.ops.record_encode();
         let rooms: Vec<i64> = req.items.iter().map(|item| item.bootstrap_room).collect();
         tracing::info!(
@@ -727,6 +822,19 @@ impl TokenSpeedEncoder for MockScheduler {
                 "accepted"
             }
         );
+        // An accepted request's one item is the media the encoder takes.
+        let item = req.mm_inputs.as_ref().and_then(|mm| mm.items.first());
+        if let Some(item) = item.filter(|_| !finish_error) {
+            self.encode_media(rank, &[(media_of(item.modality()), 1)])
+                .await;
+        }
+        if !finish_error {
+            if let Some(rooms) = &self.encode_rooms {
+                for item in &req.items {
+                    rooms.record(item.bootstrap_room);
+                }
+            }
+        }
         Ok(Response::new(enc::EncodeResponse {
             accepted: !finish_error,
         }))
@@ -791,6 +899,7 @@ fn logprobs(logprobs: LogProbs) -> ts::OutputLogProbs {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use tokio::sync::watch;
     use tonic::Code;
 
@@ -801,6 +910,21 @@ mod tests {
         MockScheduler::for_tests(
             Config {
                 grpc_wire: SchedulerWire::TokenSpeed,
+                ..Config::default()
+            },
+            port,
+        )
+    }
+
+    /// A mock of this wire whose configured server args are `stated`.
+    fn configured(port: u16, stated: &[(&str, &str)]) -> (MockScheduler, watch::Sender<bool>) {
+        MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::TokenSpeed,
+                server_args: stated
+                    .iter()
+                    .map(|&(key, text)| (key.to_string(), text.to_string()))
+                    .collect(),
                 ..Config::default()
             },
             port,
@@ -853,6 +977,72 @@ mod tests {
             Err(status) => status,
             Ok(_) => panic!("the malformed media item was accepted"),
         }
+    }
+
+    /// A call on this wire that takes a scripted answer leaves what it asked
+    /// under its worker ([`script::asked`]): a request that names no `n`
+    /// reads 0 there, the top logprobs come from `return_logprob` with
+    /// `top_logprobs_num` as the request names it (-1 here, where the worker
+    /// serves no alternative), and the ids to score are kept though an
+    /// answer of this wire has no scores row.
+    #[tokio::test]
+    async fn a_scripted_call_leaves_what_it_asked() {
+        let (service, _stop) = service(65_475);
+        script::enqueue(
+            &service.name,
+            vec![
+                script::Answer::parse(&json!({"output_ids": [21, 22], "logprobs": [-0.1, -0.2]}))
+                    .expect("an answer"),
+            ],
+        )
+        .expect("a registered worker");
+        let mut req = request("ts-asked", &[3, 4, 5]);
+        req.return_logprob = true;
+        req.top_logprobs_num = -1;
+        req.token_ids_logprob = vec![42, 5];
+        let mut stream = service
+            .generate(Request::new(req))
+            .await
+            .expect("accepted")
+            .into_inner();
+        while let Some(frame) = stream.next().await {
+            frame.expect("a frame");
+        }
+
+        assert_eq!(
+            script::asked(&service.name),
+            Some(vec![json!({
+                "request_id": "ts-asked",
+                "prompt_ids": [3, 4, 5],
+                "n": 0,
+                "max_new_tokens": 2,
+                "stream": true,
+                "logprobs": -1,
+                "score_ids": [42, 5],
+            })])
+        );
+    }
+
+    /// A scripted call keeps the `traceparent` its metadata carries.
+    #[tokio::test]
+    async fn a_scripted_call_keeps_its_trace_context() {
+        let (service, _stop) = service(65_480);
+        script::enqueue(
+            &service.name,
+            vec![script::Answer::parse(&json!({"output_ids": [11]})).expect("an answer")],
+        )
+        .expect("a registered worker");
+        let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let mut call = Request::new(request("ts-trace", &[7, 8]));
+        call.metadata_mut()
+            .insert("traceparent", traceparent.parse().expect("an ASCII value"));
+        let mut stream = service.generate(call).await.expect("accepted").into_inner();
+        while let Some(item) = stream.next().await {
+            item.expect("a frame");
+        }
+        let asked = script::asked(&service.name).expect("a registered worker");
+        assert_eq!(asked.len(), 1, "one scripted call");
+        assert_eq!(asked[0]["traceparent"], traceparent, "TokenSpeed");
     }
 
     /// The prompt `[1, 9, 9, 2]`: one image under tokens 1..=2.
@@ -1036,6 +1226,94 @@ mod tests {
             .generate(Request::new(req))
             .await
             .expect("the roomed item is accepted without its feature");
+    }
+
+    /// A prefill worker given `--encode-ms-per-item` holds a request whose
+    /// `encode_bootstrap_info` names a room that long before it answers, as
+    /// the engine's prefill waits on the embedding the room brings, the
+    /// request counted on its rank meanwhile; a request with no room answers
+    /// at once.
+    #[tokio::test]
+    async fn a_prefill_answers_behind_the_encode_of_its_room() {
+        prefill_behind_the_encode_of_its_room(false, 65_477, "ts-enc-wait").await;
+    }
+
+    /// The same on a prefill worker that runs its engine: the request waits
+    /// after its admission and before its engine takes it, counted once on
+    /// its rank.
+    #[tokio::test]
+    async fn a_prefill_on_its_engine_answers_behind_the_encode_of_its_room() {
+        prefill_behind_the_encode_of_its_room(true, 65_479, "ts-enc-wait-engine").await;
+    }
+
+    async fn prefill_behind_the_encode_of_its_room(prefill_engine: bool, port: u16, id: &str) {
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        let (prefill, _stop) = MockScheduler::for_tests(
+            Config {
+                realistic: true,
+                grpc_dp_size: 2,
+                role: Some(Role::Prefill),
+                grpc_wire: SchedulerWire::TokenSpeed,
+                bootstrap_base_port: Some(8998),
+                encode_ms_per_item: 60_000,
+                prefill_engine,
+                engine: crate::engine::EngineParams {
+                    timing: crate::engine::TimingModel::linear(),
+                    ..Default::default()
+                },
+                ..Config::default()
+            },
+            port,
+        );
+        let held = |service: &MockScheduler| -> usize {
+            service
+                .ranks
+                .iter()
+                .map(|rank| rank.in_flight.load(Ordering::Relaxed))
+                .sum()
+        };
+        let disaggregated = |mut req: ts::GenerateRequest| {
+            req.kv_bootstrap_info = Some(ts::KvBootstrapInfo {
+                bootstrap_host: "127.0.0.1".to_string(),
+                bootstrap_port: 8998,
+                bootstrap_room: 7,
+            });
+            req
+        };
+        let mut roomed = disaggregated(with_items(request(id, &PROMPT), vec![image_item(1, 2)]));
+        roomed.encode_bootstrap_info = Some(ts::EncodeBootstrapInfo {
+            items: vec![ts::EncodeItemBootstrapInfo {
+                item_index: 0,
+                bootstrap_host: "127.0.0.1".to_string(),
+                bootstrap_port: 8999,
+                bootstrap_room: 11,
+            }],
+        });
+        let mut answer = Box::pin(prefill.generate(Request::new(roomed)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), answer.as_mut())
+                .await
+                .is_err(),
+            "the room holds the answer one encode long"
+        );
+        assert_eq!(held(&prefill), 1, "the held request counts on its rank");
+        assert!(
+            !crate::engine::records_since(0, usize::MAX)
+                .iter()
+                .any(|record| record.request_id == id),
+            "the engine takes the request only behind its encode"
+        );
+        let plain = disaggregated(request("ts-enc-none", &PROMPT));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            prefill.generate(Request::new(plain)),
+        )
+        .await
+        .expect("a request with no room is not held")
+        .expect("the plain prefill request is accepted");
+        drop(answer);
+        assert_eq!(held(&prefill), 0, "a dropped request leaves its rank");
     }
 
     /// The gateway's decode side is the request's pixel-free clone (every
@@ -1365,5 +1643,226 @@ mod tests {
             "a struct with its member: {:?}",
             kind("kv_cache_dtype")
         );
+    }
+
+    /// A worker that states its shared memory namespace, its cache trace
+    /// epochs and its constrained decoding policy answers each where a
+    /// gateway reads it on this wire, so the labels a gateway makes of the
+    /// answer hold all three; each entry stays in the server args.
+    #[tokio::test]
+    async fn a_stated_namespace_epochs_and_policy_reach_the_labels_a_gateway_reads() {
+        use smg_grpc_client::engine_labels::ServerInfo;
+
+        let (service, _stop) = service(65_383);
+        let patch = serde_json::json!({
+            "shm_namespace_id": "boot-a:26",
+            "cache_trace_epochs": ["epoch-a", "epoch-b"],
+            "constrained_decoding": "always",
+        });
+        service.overrides.patch_info(patch.as_object().unwrap());
+        let info = service
+            .get_server_info(Request::new(ts::GetServerInfoRequest {}))
+            .await
+            .expect("info")
+            .into_inner();
+        assert_eq!(info.server_args, service.server_args());
+        let args = info.server_args.clone().expect("server args").fields;
+        for key in patch.as_object().unwrap().keys() {
+            assert!(args.contains_key(key), "{key} stays in the server args");
+        }
+        let labels = ServerInfo::TokenSpeed(Box::new(info)).to_labels();
+        let label = |key: &str| labels.get(key).map(String::as_str);
+        assert_eq!(label("shm_namespace_id"), Some("boot-a:26"));
+        assert_eq!(
+            label("cache_trace_epochs"),
+            Some(r#"["epoch-a","epoch-b"]"#)
+        );
+        assert_eq!(label("constrained_decoding"), Some("always"));
+    }
+
+    /// A worker that states none of the three answers no scheduler map and
+    /// the empty policy, whatever else its info holds. A policy that is no
+    /// text is no policy: it stays in the server args alone.
+    #[tokio::test]
+    async fn a_worker_that_states_none_of_them_answers_no_scheduler_map_and_no_policy() {
+        let (service, _stop) = service(65_384);
+        let patch = serde_json::json!({"weight_version": "v2", "constrained_decoding": true});
+        service.overrides.patch_info(patch.as_object().unwrap());
+        let info = service
+            .get_server_info(Request::new(ts::GetServerInfoRequest {}))
+            .await
+            .expect("info")
+            .into_inner();
+        assert_eq!(info.scheduler_info, None);
+        assert_eq!(info.constrained_decoding, "");
+        let args = info.server_args.expect("server args").fields;
+        for key in patch.as_object().unwrap().keys() {
+            assert!(args.contains_key(key), "{key} stays in the server args");
+        }
+    }
+
+    /// A stated policy is answered as the patch spells it: the mock corrects
+    /// no spelling, so a gateway judges the text a worker declares.
+    #[tokio::test]
+    async fn a_stated_policy_is_answered_as_the_patch_spells_it() {
+        let (service, _stop) = service(65_385);
+        let patch = serde_json::json!({"constrained_decoding": "Always"});
+        service.overrides.patch_info(patch.as_object().unwrap());
+        let info = service
+            .get_server_info(Request::new(ts::GetServerInfoRequest {}))
+            .await
+            .expect("info")
+            .into_inner();
+        assert_eq!(info.constrained_decoding, "Always");
+    }
+
+    /// A worker whose configured server args state the three reaches the
+    /// same labels. A configured arg is a text, so its epochs are the text
+    /// of a JSON array of strings: they enter the scheduler map as that
+    /// list, where a gateway reads a list alone, and stay the text in the
+    /// server args.
+    #[tokio::test]
+    async fn configured_namespace_epochs_and_policy_reach_the_labels_a_gateway_reads() {
+        use prost_types::value::Kind;
+        use smg_grpc_client::engine_labels::ServerInfo;
+
+        let stated = [
+            ("shm_namespace_id", "boot-a:26"),
+            ("cache_trace_epochs", r#"["epoch-a","epoch-b"]"#),
+            ("constrained_decoding", "always"),
+        ];
+        let (service, _stop) = configured(65_386, &stated);
+        let info = service
+            .get_server_info(Request::new(ts::GetServerInfoRequest {}))
+            .await
+            .expect("info")
+            .into_inner();
+        let args = info.server_args.clone().expect("server args").fields;
+        for (key, text) in stated {
+            assert_eq!(
+                args.get(key).and_then(|value| value.kind.as_ref()),
+                Some(&Kind::StringValue(text.to_string())),
+                "{key} stays the configured text in the server args"
+            );
+        }
+        let labels = ServerInfo::TokenSpeed(Box::new(info)).to_labels();
+        let label = |key: &str| labels.get(key).map(String::as_str);
+        assert_eq!(label("shm_namespace_id"), Some("boot-a:26"));
+        assert_eq!(
+            label("cache_trace_epochs"),
+            Some(r#"["epoch-a","epoch-b"]"#)
+        );
+        assert_eq!(label("constrained_decoding"), Some("always"));
+    }
+
+    /// Only a text of epochs that spells a list of strings becomes one. A
+    /// configured text of epochs that spells another thing enters the
+    /// scheduler map as the text it is, of which a gateway makes no label,
+    /// and a namespace stays a text whatever it spells.
+    #[tokio::test]
+    async fn a_configured_text_that_spells_no_list_of_epochs_stays_a_text() {
+        use prost_types::value::Kind;
+        use smg_grpc_client::engine_labels::ServerInfo;
+
+        let stated = [
+            ("shm_namespace_id", r#"["boot-a"]"#),
+            ("cache_trace_epochs", r#"["epoch-a",7]"#),
+        ];
+        let (service, _stop) = configured(65_387, &stated);
+        let info = service
+            .get_server_info(Request::new(ts::GetServerInfoRequest {}))
+            .await
+            .expect("info")
+            .into_inner();
+        let map = info.scheduler_info.clone().expect("a scheduler map").fields;
+        for (key, text) in stated {
+            assert_eq!(
+                map.get(key).and_then(|value| value.kind.as_ref()),
+                Some(&Kind::StringValue(text.to_string())),
+                "{key} goes out as the text it is"
+            );
+        }
+        let labels = ServerInfo::TokenSpeed(Box::new(info)).to_labels();
+        let label = |key: &str| labels.get(key).map(String::as_str);
+        assert_eq!(label("shm_namespace_id"), Some(r#"["boot-a"]"#));
+        assert_eq!(label("cache_trace_epochs"), None);
+    }
+
+    /// The encode role's `Encode` counts its one media item by modality in
+    /// the admin answer and, under `encode_ms_per_item`, waits for it before
+    /// it answers: the answer is still pending at its first poll, the item
+    /// counted, its wait the cost per item times the items counted, and then
+    /// it comes. At the default 0 it answers at its first poll. The wait is
+    /// the cost per item times the items, saturating.
+    #[tokio::test]
+    async fn an_encode_worker_takes_its_item_at_the_cost_per_item() {
+        use std::time::Duration;
+
+        use common::Modality::{Audio, Image, Video};
+        use futures::FutureExt;
+
+        use crate::{config::Role, grpc::encode_wait};
+
+        assert_eq!(encode_wait(25, 3), Duration::from_millis(75));
+        assert_eq!(encode_wait(0, 3), Duration::ZERO);
+        assert_eq!(encode_wait(u64::MAX, 2), Duration::from_millis(u64::MAX));
+        let encode = |modality: common::Modality| {
+            Request::new(enc::EncodeRequest {
+                request_id: "tw-encode".to_string(),
+                mm_inputs: Some(ts::MultimodalInputs {
+                    items: vec![ts::MultimodalItem {
+                        modality: modality as i32,
+                        ..image_item(0, 1)
+                    }],
+                }),
+                items: vec![enc::EncodeItemAssignment { bootstrap_room: 7 }],
+            })
+        };
+        let worker = |encode_ms_per_item, port| {
+            MockScheduler::for_tests(
+                Config {
+                    role: Some(Role::Encode),
+                    grpc_wire: SchedulerWire::TokenSpeed,
+                    encode_ms_per_item,
+                    ..Config::default()
+                },
+                port,
+            )
+        };
+        let (free, _stop) = worker(0, 65_411);
+        for modality in [Image, Image, Video, Audio] {
+            let answer = TokenSpeedEncoder::encode(&free, encode(modality))
+                .now_or_never()
+                .expect("no cost per item: answered at the first poll")
+                .expect("accepted");
+            assert!(answer.into_inner().accepted);
+        }
+        let status = free.ops.status();
+        assert_eq!(status["encodes"], 4);
+        assert_eq!(
+            status["encode_references"],
+            json!({"image": 2, "video": 1, "audio": 1})
+        );
+
+        let (priced, _stop) = worker(20, 65_412);
+        let call = TokenSpeedEncoder::encode(&priced, encode(Image));
+        tokio::pin!(call);
+        assert!(
+            call.as_mut().now_or_never().is_none(),
+            "the answer waits for its item"
+        );
+        let status = priced.ops.status();
+        assert_eq!(status["encodes"], 1);
+        assert_eq!(status["encode_references"]["image"], 1);
+        assert_eq!(
+            encode_wait(20, 1),
+            Duration::from_millis(20),
+            "the wait: 20 ms for the one item counted"
+        );
+        let answer = tokio::time::timeout(Duration::from_secs(60), call)
+            .await
+            .expect("the priced answer comes")
+            .expect("accepted");
+        assert!(answer.into_inner().accepted);
     }
 }

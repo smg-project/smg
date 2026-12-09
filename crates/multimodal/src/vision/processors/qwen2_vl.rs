@@ -329,7 +329,10 @@ mod tests {
     use super::*;
     use crate::{
         test_support::{assert_two_image_batch, create_test_image, lcg_rgb_image},
-        vision::{preprocessor_config::PatchSize, processor::ModelSpecificValue},
+        vision::{
+            preprocessor_config::PatchSize, processor::ModelSpecificValue,
+            transforms::TENSOR_PIXEL_BYTES,
+        },
     };
 
     #[test]
@@ -717,5 +720,46 @@ mod tests {
         assert_eq!(processor.calculate_num_tokens(224, 224).unwrap(), 256);
         assert_eq!(processor.min_pixels(), 256 * 28 * 28);
         assert_eq!(processor.video_min_pixels(), DEFAULT_VIDEO_MIN_PIXELS);
+    }
+
+    #[test]
+    fn a_pixel_budget_past_the_image_decoders_allocation_limit_is_refused_on_the_plan() {
+        // A pixel budget this large (2^25) plans an ordinary image whose float
+        // tensor, the image laid over the whole temporal patch of two, passes
+        // the limit the image decoder admits for one decoded image, while one
+        // layer of it (12 bytes a pixel) fits; the plan alone is read, no
+        // buffer is built.
+        let config =
+            PreProcessorConfig::from_json(r#"{"min_pixels":33554432,"max_pixels":33554432}"#)
+                .unwrap();
+        let limit = image::Limits::default().max_alloc.unwrap();
+        assert!(33_554_432 * TENSOR_PIXEL_BYTES <= limit);
+        let processor = Qwen2VLProcessor::from_config_for(&config, Modality::Image);
+        assert!(processor.calculate_num_tokens(640, 480).is_err());
+        // A config that plans within the limit reads as before.
+        let within =
+            Qwen2VLProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Image);
+        assert!(within.calculate_num_tokens(640, 480).is_ok());
+    }
+
+    #[test]
+    fn a_video_pixel_budget_past_the_image_decoders_allocation_limit_is_refused_on_the_plan() {
+        // The same pixel floor as a video bound plans an ordinary frame far
+        // past the limit the image decoder admits for one decoded image; the
+        // plan alone is read, no frame buffer is built.
+        let config =
+            PreProcessorConfig::from_json(r#"{"min_pixels":268435456,"max_pixels":268435456}"#)
+                .unwrap();
+        let processor = Qwen2VLProcessor::from_config_for(&config, Modality::Video);
+        // A shape error, as the other plans answer theirs: the gateway answers
+        // it from the RGB path of a clip and runs no second pass.
+        assert!(matches!(
+            processor.smart_resize_video(2, 480, 640),
+            Err(TransformError::ShapeError(_))
+        ));
+        // A config that plans within the limit reads as before.
+        let within =
+            Qwen2VLProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Video);
+        assert!(within.smart_resize_video(2, 480, 640).is_ok());
     }
 }

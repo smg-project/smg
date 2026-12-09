@@ -4,10 +4,7 @@
 
 use std::{error::Error, sync::Arc, time::Duration};
 
-use axum::{
-    body::to_bytes,
-    http::{HeaderMap, HeaderValue, StatusCode},
-};
+use axum::{body::to_bytes, http::StatusCode};
 use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
 use openai_protocol::{
     model_card::ModelCard, responses::ResponsesRequest, worker::HealthCheckConfig,
@@ -57,15 +54,10 @@ async fn responses_result_with_final_answer(
         stream,
         final_answer_after.map(|limit| (limit, "Final answer after tools")),
         vec!["stop"],
-        false,
     )
     .await
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one case: its script, its request and its reader"
-)]
 async fn responses_result_with_finishes(
     tools: Value,
     output: Option<&str>,
@@ -74,7 +66,6 @@ async fn responses_result_with_finishes(
     stream: bool,
     final_answer_after: Option<(usize, &str)>,
     finish_reasons: Vec<&'static str>,
-    legacy_reader: bool,
 ) -> (Value, Vec<Value>) {
     responses_result_for_input(
         json!("Hello"),
@@ -85,7 +76,6 @@ async fn responses_result_with_finishes(
         stream,
         final_answer_after,
         finish_reasons,
-        legacy_reader,
     )
     .await
 }
@@ -110,7 +100,6 @@ async fn responses_result_for_input(
     stream: bool,
     final_answer_after: Option<(usize, &str)>,
     finish_reasons: Vec<&'static str>,
-    legacy_reader: bool,
 ) -> (Value, Vec<Value>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -156,7 +145,7 @@ async fn responses_result_for_input(
     config.health_check.disable_health_check = true;
     let tokenizers = Arc::new(TokenizerRegistry::new());
     if output.is_some() {
-        config.tool_call_parser = Some("qwen".into());
+        config.tool_call_parser = Some("qwen3".into());
     }
     let tokenizer: Arc<dyn Tokenizer> = match output_chunks {
         Some(chunks) => {
@@ -194,20 +183,13 @@ async fn responses_result_for_input(
         "max_output_tokens": 16, "tools": tools, "max_tool_calls": max_tool_calls,
     }))
     .unwrap();
-    let headers = legacy_reader.then(|| {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-smg-parser", HeaderValue::from_static("legacy"));
-        headers
-    });
-    let (status, content_type, parser, bytes) = timeout(Duration::from_secs(30), async {
-        let response = router
-            .route_responses(headers.as_ref(), &tenant, request, MODEL)
-            .await;
+    let (status, content_type, bytes) = timeout(Duration::from_secs(30), async {
+        let response = router.route_responses(None, &tenant, request, MODEL).await;
         let status = response.status();
         let content_type = response.headers().get("content-type").cloned();
-        let parser = response.headers().get("x-smg-parser").cloned();
+        assert!(!response.headers().contains_key("x-smg-parser"));
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-        (status, content_type, parser, bytes)
+        (status, content_type, bytes)
     })
     .await
     .expect("Responses stream should terminate");
@@ -227,28 +209,6 @@ async fn responses_result_for_input(
         StatusCode::OK,
         "{}",
         String::from_utf8_lossy(&bytes)
-    );
-    // Every answer names the parser that read it, as the chat route does: the
-    // JSON answer and the SSE answer, with and without MCP tools (the MCP
-    // stream's header comes from the startup barrier, the non-stream tool
-    // loop's from its last completion). Which reader it is follows the
-    // parser rule the route test pins, and this helper's own setup decides
-    // it: the `qwen` tool parser is configured exactly when an output is
-    // scripted, and under a configured tool parser the Symphony reader is
-    // chosen, so every scripted-output case names `symphony` (the scripted
-    // plain answer included) and the two unscripted cases `legacy`, as does
-    // a case whose request asks for the legacy reader.
-    let parser = parser.as_ref().and_then(|value| value.to_str().ok());
-    let expected = if output.is_some() && !legacy_reader {
-        "symphony"
-    } else {
-        "legacy"
-    };
-    assert_eq!(
-        parser,
-        Some(expected),
-        "x-smg-parser on the {} answer",
-        if stream { "SSE" } else { "JSON" }
     );
     if !stream {
         let response: Value = serde_json::from_slice(&bytes).unwrap();
@@ -708,6 +668,16 @@ async fn openai_mode_tool_turn_events(
     instructions: &str,
     max_tool_calls: Option<u32>,
 ) -> Result<Vec<Value>, Box<dyn Error + Send + Sync>> {
+    openai_mode_turn_events(instructions, max_tool_calls, None).await
+}
+
+/// [`openai_mode_tool_turn_events`] for a request that may declare a
+/// function of its own, `own_function`, beside its MCP tool.
+async fn openai_mode_turn_events(
+    instructions: &str,
+    max_tool_calls: Option<u32>,
+    own_function: Option<&str>,
+) -> Result<Vec<Value>, Box<dyn Error + Send + Sync>> {
     let mut mcp = common::mock_mcp_server::MockMCPServer::start().await?;
     let dir = tempfile::tempdir()?;
     let mcp_config = dir.path().join("mcp.yaml");
@@ -741,6 +711,16 @@ async fn openai_mode_tool_turn_events(
     let mcp_config = mcp_config.to_str().ok_or("the config path is UTF-8")?;
     let context = common::create_test_context_with_mcp_config(config, mcp_config).await;
     let router = RouterFactory::create_router(&context).await?;
+    let mut tools = vec![json!({
+        "type": "mcp", "server_label": "mock", "server_url": mcp.url(),
+        "require_approval": "never",
+    })];
+    if let Some(name) = own_function {
+        tools.push(json!({
+            "type": "function", "name": name,
+            "parameters": {"type": "object", "properties": {}},
+        }));
+    }
     let request: ResponsesRequest = serde_json::from_value(json!({
         "model": "mock-model",
         "input": "search for two things",
@@ -748,10 +728,7 @@ async fn openai_mode_tool_turn_events(
         "stream": true,
         "store": false,
         "max_tool_calls": max_tool_calls,
-        "tools": [{
-            "type": "mcp", "server_label": "mock", "server_url": mcp.url(),
-            "require_approval": "never",
-        }],
+        "tools": tools,
     }))?;
     let meta = RouteRequestMeta::new(TenantKey::from("test-tenant"));
     let response = router
@@ -885,6 +862,188 @@ async fn a_call_closed_with_no_argument_delta_runs_with_its_closing_items_argume
     );
 }
 
+/// The `mcp_call` items a stream closed, in the order it closed them: the
+/// arguments of each, and whether its output is the mock search's answer to
+/// the query those arguments name.
+fn closed_calls(events: &[Value]) -> Vec<(&str, bool)> {
+    events
+        .iter()
+        .filter(|event| {
+            event["type"] == "response.output_item.done" && event["item"]["type"] == "mcp_call"
+        })
+        .map(|event| {
+            let item = &event["item"];
+            let arguments = item["arguments"].as_str().unwrap_or_default();
+            let answered = serde_json::from_str::<Value>(arguments)
+                .ok()
+                .and_then(|arguments| {
+                    let query = arguments["query"].as_str()?;
+                    let answer = item["output"].as_str()?;
+                    Some(answer.contains(&format!("Mock search results for: {query}")))
+                })
+                .unwrap_or(false);
+            (arguments, answered)
+        })
+        .collect()
+}
+
+/// An upstream may interleave the events of two calls: the second call's
+/// item opens and its arguments begin before the first call closes. On the
+/// OpenAI-mode route each call then runs once, at its own closing event and
+/// with its own whole arguments: the first call's closing event does not
+/// run the second with the part of its arguments read so far.
+#[tokio::test]
+async fn two_interleaved_calls_each_run_with_their_own_whole_arguments() {
+    let events = openai_mode_tool_turn_events("interleave two calls in one turn", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        closed_calls(&events),
+        [
+            ("{\"query\":\"SGLang router MCP integration\"}", true),
+            ("{\"query\":\"a second search\"}", true),
+        ],
+        "{events:?}"
+    );
+}
+
+/// The `mcp_call` items a response lists, each as its status and its
+/// arguments.
+fn listed_calls(response: &Value) -> Vec<(&str, &str)> {
+    response["output"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "mcp_call")
+        .map(|item| {
+            (
+                item["status"].as_str().unwrap_or_default(),
+                item["arguments"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+/// A turn the upstream ends in order while its second call never read a
+/// closing event. That call does not run: the first call's closing event
+/// does not run it with the part of its arguments read so far. Behind the
+/// call that ran it is closed as not executed, the way a cut turn closes
+/// such a call: no item the stream announced stays open, and the final
+/// response lists it so at its place.
+#[tokio::test]
+async fn a_call_the_upstream_never_closes_is_closed_as_not_executed() {
+    // The call opens before the first call closes, or behind its hand-over.
+    for turn in [
+        "never close the second call",
+        "open a second call late and leave it open",
+    ] {
+        let events = openai_mode_tool_turn_events(turn, None).await.unwrap();
+        unclosed_call_is_closed_as_not_executed(&events);
+    }
+}
+
+fn unclosed_call_is_closed_as_not_executed(events: &[Value]) {
+    let closed: Vec<&Value> = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "response.output_item.done" && event["item"]["type"] == "mcp_call"
+        })
+        .map(|event| &event["item"])
+        .collect();
+    assert_eq!(closed.len(), 2, "both calls are closed: {events:?}");
+    assert_eq!(closed[0]["status"], "completed", "{events:?}");
+    assert_eq!(closed[1]["status"], "failed", "{events:?}");
+    assert!(
+        closed[1]
+            .to_string()
+            .contains("Not executed - the upstream stream ended before this call was complete"),
+        "{}",
+        closed[1]
+    );
+    assert_eq!(
+        events
+            .last()
+            .map(|terminal| listed_calls(&terminal["response"])),
+        Some(vec![
+            ("completed", "{\"query\":\"SGLang router MCP integration\"}"),
+            ("failed", "{\"query\":\"a s"),
+        ]),
+        "{events:?}"
+    );
+}
+
+/// An upstream may close its calls in another order than it opened them.
+/// Each runs at its own closing event, and the final response lists them
+/// by the output index the stream gave each, not in the order they ran.
+#[tokio::test]
+async fn calls_closed_in_reverse_order_are_listed_by_their_output_index() {
+    let events = openai_mode_tool_turn_events("close the second call first", None)
+        .await
+        .unwrap();
+    let first = "{\"query\":\"SGLang router MCP integration\"}";
+    let second = "{\"query\":\"a second search\"}";
+    assert_eq!(
+        closed_calls(&events),
+        [(second, true), (first, true)],
+        "the stream closes the second call first: {events:?}"
+    );
+    let terminal = events.last().unwrap();
+    assert_eq!(
+        listed_calls(&terminal["response"]),
+        [("completed", first), ("completed", second)],
+        "{terminal}"
+    );
+}
+
+/// A streamed turn that calls a function the request declares itself, on a
+/// request that also holds an MCP tool: the call is the client's to run. It
+/// reaches the client as the upstream wrote it, a `function_call` item with
+/// its argument deltas, no `mcp_call` item is written for it, and the one
+/// terminal response lists the call once.
+#[tokio::test]
+async fn a_call_for_a_request_function_is_streamed_to_the_client_as_its_own() {
+    let events = openai_mode_turn_events(
+        "call the function the request declares",
+        None,
+        Some("lookup_order"),
+    )
+    .await
+    .unwrap();
+    let arguments = "{\"query\":\"SGLang router MCP integration\"}";
+    let is_call = |item: &Value| {
+        item["type"]
+            .as_str()
+            .is_some_and(|kind| kind.ends_with("_call"))
+    };
+    let opened: Vec<&str> = events
+        .iter()
+        .filter(|event| event["type"] == "response.output_item.added" && is_call(&event["item"]))
+        .filter_map(|event| event["item"]["type"].as_str())
+        .collect();
+    assert_eq!(opened, ["function_call"], "{events:?}");
+    let streamed: String = events
+        .iter()
+        .filter(|event| event["type"] == "response.function_call_arguments.delta")
+        .filter_map(|event| event["delta"].as_str())
+        .collect();
+    assert_eq!(streamed, arguments, "{events:?}");
+    let terminals: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "response.completed")
+        .collect();
+    assert_eq!(terminals.len(), 1, "{events:?}");
+    let listed: Vec<&Value> = terminals[0]["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| is_call(item))
+        .collect();
+    assert_eq!(listed.len(), 1, "{}", terminals[0]);
+    assert_eq!(listed[0]["type"], "function_call");
+    assert_eq!(listed[0]["name"], "lookup_order");
+    assert_eq!(listed[0]["arguments"], arguments);
+}
+
 #[tokio::test]
 async fn mcp_cap_applies_remaining_budget_to_later_batches() {
     for stream in [false, true] {
@@ -1012,43 +1171,6 @@ fn message_text_holds_call_markup(response: &Value) -> bool {
         })
 }
 
-/// The same under the legacy reader, whose streaming parsers read a call only
-/// to a tool of the list the response is read against: the final turn is read
-/// against the server tools as every turn is, so the repeated call is a call
-/// there too, in both forms.
-#[tokio::test]
-async fn mcp_final_turn_hides_a_repeated_server_call_under_the_legacy_reader() {
-    for stream in [false, true] {
-        let mut mcp = common::mock_mcp_server::MockMCPServer::start()
-            .await
-            .unwrap();
-        let (response, events) = responses_result_with_finishes(
-            json!([{"type":"mcp","server_label":"test-tools","server_url":mcp.url(),"require_approval":"never"}]),
-            Some("<tool_call>\n{\"name\":\"brave_web_search\",\"arguments\":{\"query\":\"query-0\"}}\n</tool_call>\n"),
-            Some(1),
-            "completed",
-            stream,
-            None,
-            vec!["stop"],
-            true,
-        )
-        .await;
-        mcp.stop().await;
-        assert!(response["error"].is_null(), "stream={stream}: {response}");
-        assert_executed_mcp_queries(&response, &["query-0"]);
-        assert!(
-            !events
-                .iter()
-                .any(|event| event["item"]["type"] == "function_call"),
-            "no server call reaches the client as a function: {events:?}"
-        );
-        assert!(
-            !message_text_holds_call_markup(&response),
-            "the final turn's repeated call is hidden, not text, stream={stream}: {response}"
-        );
-    }
-}
-
 #[tokio::test]
 async fn mcp_unfinished_generation_never_dispatches_tools() {
     for finish in ["length", "failed"] {
@@ -1060,7 +1182,7 @@ async fn mcp_unfinished_generation_never_dispatches_tools() {
                 json!([{"type":"mcp","server_label":"test-tools","server_url":mcp.url(),"require_approval":"never"}]),
                 Some("<tool_call>\n{\"name\":\"brave_web_search\",\"arguments\":{\"query\":\"test\"}}\n</tool_call>"),
                 Some(1), if finish == "length" { "incomplete" } else { "failed" },
-                stream, None, vec![finish], false,
+                stream, None, vec![finish],
             ).await;
             mcp.stop().await;
             assert_eq!(
@@ -1196,7 +1318,6 @@ async fn bare_generation_failure_includes_error_details() {
                 stream,
                 None,
                 vec!["failed"],
-                false,
             )
             .await;
             mcp.stop().await;
@@ -1223,7 +1344,7 @@ async fn mcp_unfinished_later_generation_preserves_executed_results() {
                 Some(r#"<tool_call>
 {"name":"brave_web_search","arguments":{"query":"first"}}
 </tool_call>"#),
-                Some(2), if finish == "length" { "incomplete" } else { "failed" }, stream, None, vec!["stop", finish], false,
+                Some(2), if finish == "length" { "incomplete" } else { "failed" }, stream, None, vec!["stop", finish],
             ).await;
             mcp.stop().await;
             assert_eq!(mcp.call_count(), 1, "{response}");
@@ -1249,7 +1370,7 @@ async fn mcp_client_handoff_preserves_previous_server_results() {
             None, "completed", stream,
             Some((1, r#"<tool_call>
 {"name":"user_tool","arguments":{}}
-</tool_call>"#)), vec!["stop"], false,
+</tool_call>"#)), vec!["stop"],
         ).await;
         mcp.stop().await;
         assert_eq!(mcp.call_count(), 1);
@@ -1280,7 +1401,7 @@ async fn mcp_filter_preserves_namespaced_client_function_with_same_member_name()
                     ]}
                 ]),
                 Some("<tool_call>\n{\"name\":\"brave_web_search\",\"arguments\":{\"query\":\"first\"}}\n</tool_call>\n<tool_call>\n{\"name\":\"client.brave_web_search\",\"arguments\":{}}\n</tool_call>"),
-                None, if finish == "length" { "incomplete" } else { "completed" }, stream, None, vec![finish], false,
+                None, if finish == "length" { "incomplete" } else { "completed" }, stream, None, vec![finish],
             ).await;
             mcp.stop().await;
             assert_executed_mcp_queries(
@@ -1309,7 +1430,7 @@ async fn engine_error_never_dispatches_mcp_calls() {
         responses_result_with_finishes(
             json!([{"type":"mcp","server_label":"test-tools","server_url":mcp.url(),"require_approval":"never"}]),
             Some("<tool_call>\n{\"name\":\"brave_web_search\",\"arguments\":{}}\n</tool_call>"),
-            Some(1), if stream { "failed" } else { "http_error" }, stream, None, vec!["error"], false,
+            Some(1), if stream { "failed" } else { "http_error" }, stream, None, vec!["error"],
         ).await;
         mcp.stop().await;
         assert_eq!(mcp.call_count(), 0);
@@ -1344,7 +1465,6 @@ async fn a_call_that_waits_for_approval_does_not_run() {
             stream,
             Some((1, "Final answer after tools")),
             vec!["stop"],
-            false,
         )
         .await;
         mcp.stop().await;
@@ -1388,7 +1508,6 @@ async fn a_call_an_always_filter_names_does_not_run() {
             stream,
             Some((1, "Final answer after tools")),
             vec!["stop"],
-            false,
         )
         .await;
         mcp.stop().await;

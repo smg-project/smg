@@ -21,6 +21,35 @@ fn text_is_wanted_only_without_token_ids() {
     assert!(!policy.needs_request_text_with_tokens());
 }
 
+#[test]
+fn prefill_prefix_is_scoped_to_prefill_token_keys() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        ..Default::default()
+    });
+    let tokens = [1, 2, 3, 4, 5, 6, 7];
+    let info = SelectWorkerInfo {
+        tokens: Some(&tokens),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    let marker = [1 << 30, (1 << 30) + 1, (1 << 30) + 2, (1 << 30) + 3];
+    let prefix = vec![(2, marker)].into();
+    with_prefill_image_prefix(Some(&prefix), || {
+        let (key, _) = policy.keyed_tokens(&info, &tokens);
+        assert_eq!(&key[..2], &tokens[..2]);
+        assert_eq!(&key[2..6], &marker);
+        assert_eq!(&key[6..], &tokens[6..]);
+        let decode = SelectWorkerInfo {
+            role: WorkerRole::Decode,
+            ..info.clone()
+        };
+        let (key, _) = policy.keyed_tokens(&decode, &tokens);
+        assert_eq!(key.as_ref(), &tokens);
+    });
+    assert_eq!(policy.keyed_tokens(&info, &tokens).0.as_ref(), &tokens);
+}
+
 /// Neutral tuning: decay and temperature off, no load snapshot — the
 /// historical selection behavior.
 fn default_tuning() -> OverlapTuning<'static> {
@@ -1541,6 +1570,67 @@ fn the_string_tree_prices_a_held_prefix_at_four_characters_a_token() {
             "{chars} chars"
         );
     }
+}
+
+#[test]
+fn the_string_tree_prices_multibyte_utf8_prefixes_in_bytes() {
+    // 87,382 CJK chars = 262,146 UTF-8 bytes (~65,536 tokens at 4 bytes/token).
+    // With price=4,096 at 25/7 (mean=16, swing=8, excess=9), a 65,536-token
+    // prefix earns margin=16 > 9 and stays pinned on w1; char-counting would
+    // underprice it at 21,845 tokens (margin=6 < 9) and prematurely spill.
+    // Meanwhile 10,923 CJK chars = 32,769 bytes (~8,192 tokens, margin=2 <= 8)
+    // still spills, matching its 32,768-byte ASCII counterpart.
+    let cfg = CacheAwareConfig {
+        balance_prefix_margin_tokens: 4_096,
+        ..priced_defaults()
+    };
+    for (cjk_chars, expected) in [(87_382usize, 0usize), (10_923, 1)] {
+        let policy = CacheAwarePolicy::with_config(cfg.clone());
+        let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+        let text = "語".repeat(cjk_chars);
+        seed_string_tenants(&policy, &workers, &text, &["http://w1:8000"]);
+        for _ in 0..25 {
+            workers[0].increment_load();
+        }
+        for _ in 0..7 {
+            workers[1].increment_load();
+        }
+        assert_eq!(
+            route_text(&policy, &workers, &text),
+            Some(expected),
+            "{cjk_chars} CJK chars"
+        );
+    }
+
+    // Mixed-script match ratio: 2,000 cached CJK chars (6,000 UTF-8 bytes)
+    // followed by 2,500 uncached ASCII chars (2,500 bytes) is 70.6% cached
+    // in UTF-8 bytes (> 0.5 threshold), whereas char counting sees 44.4% (< 0.5).
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        cache_threshold: 0.5,
+        ..launcher_defaults()
+    });
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let prefix = "語".repeat(2_000);
+    seed_string_tenants(&policy, &workers, &prefix, &["http://w1:8000"]);
+    workers[0].increment_load();
+    let mixed = format!("{prefix}{}", "a".repeat(2_500));
+    assert_eq!(route_text(&policy, &workers, &mixed), Some(0));
+
+    // Unpartitioned text with leading marker delimiters (`\u{1}`): the tree
+    // matches the stripped key, so byte sizing must measure the stripped body.
+    // Prefix = 20 ASCII + 2 CJK = 22 chars / 26 UTF-8 bytes; suffix = 24 ASCII
+    // bytes -> 26 / 50 = 52% > 0.50 keeps w1. Sizing the unstripped text (with
+    // 4 leading `\u{1}` bytes) would scan 22 / 54 = 40.7% (< 0.50) and miss w1.
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        cache_threshold: 0.5,
+        ..launcher_defaults()
+    });
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let stripped_prefix = format!("{}語語", "a".repeat(20));
+    seed_string_tenants(&policy, &workers, &stripped_prefix, &["http://w1:8000"]);
+    workers[0].increment_load();
+    let delimited = format!("\u{1}\u{1}\u{1}\u{1}{stripped_prefix}{}", "b".repeat(24));
+    assert_eq!(route_text(&policy, &workers, &delimited), Some(0));
 }
 
 #[test]

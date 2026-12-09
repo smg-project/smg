@@ -270,7 +270,10 @@ async fn a_client_that_left_before_the_first_poll_reads_nothing() {
 /// each layer a reader's stream has: the tracked layer, the watch for
 /// its client and a decode side's stamp, in a reader's order and in
 /// another, and an item pulled ahead of its reader. Grand Central
-/// hears the worker's 200 each time.
+/// hears the worker's 200 each time, behind the two counts its reader
+/// hands. A stream of each shape that holds no layer asks its reader no
+/// count: a request the classic policies placed pays nothing of the
+/// hand-off.
 #[test]
 fn a_readers_stop_tells_the_end_under_each_layer_of_its_stream() {
     use super::{AheadStream, FanoutStream};
@@ -320,12 +323,13 @@ fn a_readers_stop_tells_the_end_under_each_layer_of_its_stream() {
         }),
     ];
     for (shape, stream) in shapes {
+        stream(RequestEnd::default()).abort_past_stop(|| panic!("{shape}: no layer tells"));
         let (heard, guard, end) = heard_request();
-        stream(end).abort_past_stop();
+        stream(end).abort_past_stop(|| (7, 3, 0));
         drop(guard);
         assert_eq!(
             *heard.lock().expect("the stage heard"),
-            ["issued", "dispatched Single", "completed Ok 200"],
+            ["issued", "dispatched Single", "completed Ok 200 in 7 out 3"],
             "{shape}"
         );
     }
@@ -357,7 +361,9 @@ async fn the_layer_goes_under_the_tracked_layer() {
 /// A pair's decode stream comes to the stage stamped where its prefill
 /// reported a prefix-cache hit, and with no stamp where the readers
 /// stamp it behind the stage. The layer lies in one place for both:
-/// under the stamp, and under the tracked layer.
+/// under the stamp, and under the tracked layer. The stamp holds a cached
+/// part here, and the stream ends with no prompt stated: its end states no
+/// cached part beside nothing.
 #[tokio::test]
 async fn the_layer_goes_under_a_decode_sides_stamp_too() {
     use super::FanoutStream;

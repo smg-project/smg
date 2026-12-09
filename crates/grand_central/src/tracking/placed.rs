@@ -12,10 +12,11 @@
 
 use std::{ops::Deref, sync::Arc};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 
 use super::{Outcome, Placement, PlacementSide, SideEnd, TransportClass};
+use crate::{document::spec::routing_key::ISSUED_BYTES, engine::IssuedSession};
 
 /// What a route states of its request for the engine alone: the
 /// facts no classic policy reads, which the host's own inputs do not hold.
@@ -33,8 +34,9 @@ use super::{Outcome, Placement, PlacementSide, SideEnd, TransportClass};
 /// where it asks the decode again and where it retries the request.
 ///
 /// Further facts add their fields: a host makes the record by
-/// [`Self::of_limit`] or [`Self::nothing`], since no literal of it builds
-/// outside this crate.
+/// [`Self::of_limit`] or [`Self::nothing`], and adds the request's caller
+/// by [`Self::of_caller`] and its body's own size by [`Self::sized`],
+/// since no literal of it builds outside this crate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stated {
@@ -42,6 +44,15 @@ pub struct Stated {
     /// the limit: one answer's, whatever the request's count of samples or
     /// prompts. Zero states none.
     pub max_output_tokens: u32,
+    /// The request's priority band. A request of no class is in band zero.
+    pub priority: i32,
+    /// The fingerprint of the request's tenant, as the host's own check of
+    /// the caller resolved it: [`fingerprint`](crate::engine::fingerprint)
+    /// of the tenant's id. Zero states none.
+    pub tenant: u64,
+    /// The size in tokens of the request's body, every prompt of it, as
+    /// its host counts it ([`Self::sized`]). Zero states none.
+    pub body_tokens: u32,
 }
 
 impl Stated {
@@ -57,7 +68,53 @@ impl Stated {
     pub fn of_limit(limit: Option<u32>) -> Self {
         Self {
             max_output_tokens: limit.unwrap_or(0),
+            ..Self::default()
         }
+    }
+
+    /// The same record for a request of the tenant whose fingerprint is
+    /// `tenant` (zero: of none), in the priority band `priority`. A host
+    /// whose catalog says it states the two facts
+    /// ([`StageRegistry::stating_tenants`](crate::stages::StageRegistry::stating_tenants),
+    /// [`StageRegistry::stating_priorities`](crate::stages::StageRegistry::stating_priorities))
+    /// hands them on with its request
+    /// ([`PlaceRequest::tenant_hash`](crate::engine::PlaceRequest::tenant_hash),
+    /// [`PlaceRequest::priority`](crate::engine::PlaceRequest::priority)).
+    #[inline]
+    #[must_use]
+    pub fn of_caller(mut self, tenant: u64, priority: i32) -> Self {
+        self.tenant = tenant;
+        self.priority = priority;
+        self
+    }
+
+    /// The same record under the limit `limit`, where it is one: a route
+    /// that reads a request's limit apart from its caller states the two
+    /// together. `None` keeps the record's own limit.
+    #[inline]
+    #[must_use]
+    pub fn limited(mut self, limit: Option<u32>) -> Self {
+        if let Some(limit) = limit {
+            self.max_output_tokens = limit;
+        }
+        self
+    }
+
+    /// The same record for a request whose body its host sizes at `tokens`
+    /// tokens, over every prompt of it. The count is the host's own: the
+    /// ids its body states, or the host's estimate of its text. Zero
+    /// states none.
+    ///
+    /// A host states the size apart from the prompt it hands on, where
+    /// that prompt is less than the body: the first sequence of a batch,
+    /// the token ids of a header. The prompt stays what the stages place
+    /// by, and the host hands this size on with its request
+    /// ([`PlaceRequest::body_tokens`](crate::engine::PlaceRequest::body_tokens)).
+    #[inline]
+    #[must_use]
+    pub fn sized(mut self, tokens: u32) -> Self {
+        self.body_tokens = tokens;
+        self
     }
 }
 
@@ -130,8 +187,9 @@ impl PlacedPair {
         let runtime = prefill.metadata().spec.runtime_type;
         // Each side goes into its box out of the pair as the engine hands
         // it. Bound by itself first, or asked through `?`, a side is
-        // copied whole once more on the way.
-        let sides = placement.kept().sides();
+        // copied whole once more on the way. The placement names a decode
+        // worker here, so its sides are asked where a pair's are made.
+        let sides = placement.kept().pair_sides();
         let prefill_side = Box::new(sides.0);
         #[expect(
             clippy::question_mark,
@@ -162,9 +220,11 @@ impl PlacedPair {
 /// [`Unsent::sent`]. A guard made of another keeps none
 /// ([`WorkerLoadGuard::replicate`]). A replica of a pair's prefill load is
 /// the exception: it keeps the first load's handle
-/// ([`Self::kept_by_replica_of`]). The handle is empty too where no stage
-/// of the engine's document takes an outcome. An empty handle holds
-/// nothing, and a report through it says nothing.
+/// ([`Self::kept_by_replica_of`]). The handle is empty too where the
+/// engine's document takes no end: none of its stages takes an outcome,
+/// none of its admissions states a rate limit of tokens, and none states a
+/// load limit beside a count of sends. An empty handle holds nothing, and a
+/// report through it says nothing.
 ///
 /// Where the handle is not empty, the engine hears the request's end once
 /// the guard and every handle are gone. It hears the status last reported,
@@ -220,6 +280,39 @@ impl RequestEnd {
         }
     }
 
+    /// The answer this handle's holder read took `tokens_in` tokens of its
+    /// request and gave `tokens_out`: the two counts of the outcome the
+    /// engine hears ([`Outcome::tokens_in`], [`Outcome::tokens_out`]). The
+    /// reader of an answer states them once, ahead of its end's report.
+    /// Each call adds, saturating, so the readers of a request's several
+    /// answers each state their own. An end with no outcome reported
+    /// states none: a client that left.
+    ///
+    /// A pair states its counts on its decode's end alone. A prompt counted
+    /// on both ends would be taken twice by whoever sums a request's use.
+    ///
+    /// An empty handle pays its one test, and nothing is added for it.
+    #[inline]
+    pub fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
+        self.0.add_tokens(tokens_in, tokens_out);
+    }
+
+    /// `tokens_cached` of the request's tokens came from a cache: the third
+    /// count of the outcome the engine hears ([`Outcome::tokens_cached`]).
+    /// It is a part of the tokens [`Self::add_tokens`] states as the
+    /// request's, never a number beside them. The reader of an answer
+    /// states it once, ahead of its end's report, where the answer states
+    /// one. Each call adds, saturating. A reader whose answer states none
+    /// makes no call: the request's tokens then count as uncached, whole.
+    ///
+    /// A pair states it on its decode's end alone, as it states the two.
+    ///
+    /// An empty handle pays its one test, and nothing is added for it.
+    #[inline]
+    pub fn add_cached_tokens(&self, tokens_cached: u32) {
+        self.0.add_cached_tokens(tokens_cached);
+    }
+
     /// Whether the handle is empty. A reader that would hold something for
     /// its report alone asks first, and holds nothing for an empty handle.
     #[inline]
@@ -266,6 +359,22 @@ impl SharedEnd {
     pub fn reader(self: &Arc<Self>) -> Arc<Self> {
         self.0.lock().1 += 1;
         Arc::clone(self)
+    }
+
+    /// One reader's part of the request's tokens, stated ahead of its own
+    /// end ([`RequestEnd::add_tokens`]): added through the handle the
+    /// readers still share. A part stated behind the handle's taking is
+    /// dropped: a reader's failure took the request's end with it.
+    pub fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
+        self.0.lock().0.add_tokens(tokens_in, tokens_out);
+    }
+
+    /// One reader's part of the request's cached tokens, stated ahead of
+    /// its own end ([`RequestEnd::add_cached_tokens`]) as its part of the
+    /// two counts is ([`Self::add_tokens`]). A part stated behind the
+    /// handle's taking is dropped.
+    pub fn add_cached_tokens(&self, tokens_cached: u32) {
+        self.0.lock().0.add_cached_tokens(tokens_cached);
     }
 
     /// The handle for a reader that met its end, `failed` or good: the
@@ -383,10 +492,12 @@ struct ByEngine {
     /// that reports nothing through its answer.
     end: Mutex<SideEnd>,
     /// The routing value the engine names for the request, which the guard
-    /// counts it under. `None` where the engine names none: a value it
-    /// keeps as a fingerprint alone, a document that reads no value. The
-    /// guard then counts under its route's key.
-    routing_key: Option<Box<str>>,
+    /// counts it under ([`Named::key`]). None where the engine names none:
+    /// a value it keeps as a fingerprint alone, a document that reads no
+    /// value. The guard then counts under its route's key. The session id
+    /// the request was issued stands here too, where its host said one
+    /// ([`Placed::issuing`]).
+    named: Named,
     /// What the request stated for the engine alone at the decision that
     /// made this answer, kept by the answer of a pair's decode. Asked again
     /// behind its prefill, that decode states it again from here: its
@@ -394,6 +505,83 @@ struct ByEngine {
     /// reads it too ([`Placed::stated`]), so the decode a request moved to
     /// keeps what the first one kept.
     stated: Stated,
+}
+
+/// The session id an answer's request was issued, and the header the id
+/// goes back under ([`Placed::issuing`]).
+#[derive(Clone, Debug)]
+struct IssuedId {
+    id: [u8; ISSUED_BYTES],
+    under: Box<str>,
+}
+
+/// The routing value the engine names for a request, as its answer keeps
+/// it, and the session id the request was issued where its host said one.
+///
+/// Two forms, in the room the value's text alone took: an answer that was
+/// issued no id is as large as it was. The text stands in place, empty
+/// where the engine names no value. A rare answer keeps its own in a box:
+/// one that was issued an id, and one whose value is the empty text,
+/// which no engine names.
+#[derive(Debug)]
+enum Named {
+    /// The value's text, empty where the engine names none.
+    Key(Box<str>),
+    /// An answer that was issued an id, or whose value is the empty text.
+    Rare(Box<Rare>),
+}
+
+/// What a rare answer keeps ([`Named::Rare`]): its routing value, and the
+/// id its request was issued.
+#[derive(Debug)]
+struct Rare {
+    key: Option<Box<str>>,
+    issued: Option<IssuedId>,
+}
+
+impl Named {
+    /// The form of `key`, the routing value the engine names.
+    fn of(key: Option<&str>) -> Self {
+        match key {
+            None => Self::Key(Box::default()),
+            Some("") => Self::Rare(Box::new(Rare {
+                key: Some(Box::default()),
+                issued: None,
+            })),
+            Some(key) => Self::Key(key.into()),
+        }
+    }
+
+    /// The routing value the engine names: `None` where it names none.
+    #[inline]
+    fn key(&self) -> Option<&str> {
+        match self {
+            Self::Key(key) => (!key.is_empty()).then_some(&**key),
+            Self::Rare(rare) => rare.key.as_deref(),
+        }
+    }
+
+    /// The id the answer's request was issued, where its host said one.
+    fn issued(&self) -> Option<&IssuedId> {
+        match self {
+            Self::Key(_) => None,
+            Self::Rare(rare) => rare.issued.as_ref(),
+        }
+    }
+
+    /// Keeps `issued` beside the routing value, which stands as it stood.
+    fn issue(&mut self, issued: IssuedId) {
+        match self {
+            Self::Rare(rare) => rare.issued = Some(issued),
+            Self::Key(key) => {
+                let key = std::mem::take(key);
+                *self = Self::Rare(Box::new(Rare {
+                    key: (!key.is_empty()).then_some(key),
+                    issued: Some(issued),
+                }));
+            }
+        }
+    }
 }
 
 impl From<Arc<dyn Worker>> for Placed {
@@ -436,7 +624,6 @@ impl Placed {
         side: Option<Box<PlacementSide>>,
         routing_key: Option<&str>,
     ) -> Self {
-        let routing_key = routing_key.map(Box::from);
         if side.is_none() && routing_key.is_none() {
             return Self::from(worker);
         }
@@ -445,7 +632,7 @@ impl Placed {
             engine: Some(Box::new(ByEngine {
                 side: Mutex::new(side),
                 end: Mutex::default(),
-                routing_key,
+                named: Named::of(routing_key),
                 // A single worker's answer is asked nothing again.
                 stated: Stated::nothing(),
             })),
@@ -466,7 +653,7 @@ impl Placed {
             engine: Some(Box::new(ByEngine {
                 side: Mutex::new(None),
                 end: Mutex::default(),
-                routing_key: routing_key.map(Box::from),
+                named: Named::of(routing_key),
                 stated,
             })),
         }
@@ -489,7 +676,7 @@ impl Placed {
             engine: Some(Box::new(ByEngine {
                 side: Mutex::new(Some(side)),
                 end: Mutex::default(),
-                routing_key: routing_key.map(Box::from),
+                named: Named::of(routing_key),
                 stated,
             })),
         }
@@ -514,6 +701,64 @@ impl Placed {
         self.engine
             .as_ref()
             .map_or_else(Stated::nothing, |engine| engine.stated)
+    }
+
+    /// This answer, with the session id its request was issued: for a
+    /// host that lent the request `issued` at the call that made the
+    /// answer
+    /// ([`PlaceRequest::issued_session`](crate::engine::PlaceRequest::issued_session)).
+    /// The answer keeps the id that call was answered and the header the
+    /// id goes back under, which the call's own ask named
+    /// ([`IssuedSession`]). The host reads both where it writes its
+    /// response ([`Self::issued_session`],
+    /// [`Self::issued_session_header`]). A value that was asked no id
+    /// leaves the answer as it stands: the request brought a key, its
+    /// binding issues none, or it bears no own id.
+    ///
+    /// For a pair a host says it on the decode's answer, the one it keeps
+    /// to its response. An answer that a decode moved to
+    /// ([`Self::decode_again`]) says the id of the answer it moved from.
+    #[must_use]
+    pub fn issuing(mut self, issued: &IssuedSession<'_>) -> Self {
+        let Some((id, under)) = issued.issued() else {
+            return self;
+        };
+        let issued = IssuedId {
+            id: *id,
+            under: under.into(),
+        };
+        match self.engine.as_mut() {
+            Some(engine) => engine.named.issue(issued),
+            None => {
+                let mut named = Named::of(None);
+                named.issue(issued);
+                self.engine = Some(Box::new(ByEngine {
+                    side: Mutex::new(None),
+                    end: Mutex::default(),
+                    named,
+                    stated: Stated::nothing(),
+                }));
+            }
+        }
+        self
+    }
+
+    /// The session id this answer's request was issued, as its host said
+    /// it ([`Self::issuing`]): thirty-two lowercase hex digits. `None` for
+    /// an answer whose host said none.
+    #[must_use]
+    pub fn issued_session(&self) -> Option<&str> {
+        let issued = self.engine.as_ref()?.named.issued()?;
+        std::str::from_utf8(&issued.id).ok()
+    }
+
+    /// The header the issued id goes back under: the one the request's
+    /// binding reads the id from, as the call that issued it named the
+    /// header. `None` where [`Self::issued_session`] is.
+    #[must_use]
+    pub fn issued_session_header(&self) -> Option<&str> {
+        let issued = self.engine.as_ref()?.named.issued()?;
+        Some(&issued.under)
     }
 
     /// The request's load guard on the placed worker: it raises the worker's
@@ -568,11 +813,15 @@ impl Placed {
 
     /// This answer's load guard, made ahead of its send: the worker is
     /// counted from now, under the key [`Self::guard`] counts under, and
-    /// the engine hears nothing yet. For a pair's decode, whose guard a
-    /// route makes at the selection and whose request goes out behind its
-    /// prefill. [`Self::sent`] says the send. A guard dropped unsent says
-    /// nothing: the answer's own drop lets its side go, which the engine
-    /// hears as a release.
+    /// the engine hears nothing of the guard. For a pair's decode, whose
+    /// guard a route makes at the selection and whose request goes out
+    /// behind its prefill. [`Self::sent`] says the send.
+    ///
+    /// The engine's counts of sends hold a decode issued with its prefill
+    /// from that issue. A guard dropped unsent says nothing: the answer's
+    /// own drop lets its side go, which the engine hears as a release. Its
+    /// counts of sends keep such a decode until its worker's next report
+    /// or the count's time limit.
     #[inline]
     pub fn ahead(&self, key: Option<&str>) -> WorkerLoadGuard {
         let worker = Arc::clone(&self.worker);
@@ -711,7 +960,7 @@ impl Unsent {
     /// of line: a classic answer leaves nothing unsent.
     #[inline(never)]
     pub fn sent(self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
-        let guard = match self.0.routing_key.as_deref() {
+        let guard = match self.0.named.key() {
             Some(key) => guard.under_key(key),
             None => guard,
         };
@@ -723,7 +972,7 @@ impl ByEngine {
     /// The key a guard of this answer counts under: the routing value the
     /// engine names, and the route's own `key` where it names none.
     fn key<'a>(&'a self, key: Option<&'a str>) -> Option<&'a str> {
-        self.routing_key.as_deref().or(key)
+        self.named.key().or(key)
     }
 
     /// The load guard of a request the engine placed, out of line:
@@ -804,8 +1053,50 @@ impl ByEngine {
         if !side.decode_chosen() {
             return (None, ahead);
         }
+        // The call's decision reads its first decode without the request
+        // under the key `ahead` counts it under: the engine's where the
+        // first decision named one, and the route's own where it named
+        // none ([`Self::key`]).
+        side.counted_under(ahead.routing_key());
         let asked = ask(side, self.stated, &ahead);
-        let Some(worker) = asked.filter(|worker| !ahead.counts(worker)) else {
+        let (ahead, key) = Self::keyed(side, asked.as_ref(), ahead);
+        self.moved(held, asked, ahead, key)
+    }
+
+    /// `ahead` behind a decode call of `side` that took `taken`, counted
+    /// under the routing key that call read where the pair's first
+    /// decision read another ([`PlacementSide::decode_key`]), and that
+    /// key. The request is one of that key's from here, where its decode
+    /// stands and where it moves: the guard counts it under that key
+    /// before the count of the key it held is lowered. A call that took no
+    /// decode, or read the first decision's key, leaves `ahead` as it came.
+    fn keyed(
+        side: &PlacementSide,
+        taken: Option<&Arc<dyn Worker>>,
+        ahead: WorkerLoadGuard,
+    ) -> (WorkerLoadGuard, Option<Box<str>>) {
+        match taken.and_then(|_| side.decode_key()) {
+            Some(key) => (ahead.under_key(&key), Some(key)),
+            None => (ahead, None),
+        }
+    }
+
+    /// Where a decode call took `taken`: the answer the request moves to,
+    /// which takes this answer's side, and `ahead` moved onto that worker.
+    /// The first decode stands, with `ahead` as it came, where the call
+    /// took no worker and where it took the one `ahead` counts. `key` is
+    /// the routing key the call read where the pair's first decision read
+    /// another, which `ahead` counts under by now: the answer the request
+    /// moves to names it, in the place of this answer's.
+    #[inline(always)]
+    fn moved(
+        &self,
+        mut held: MutexGuard<'_, Option<Box<PlacementSide>>>,
+        taken: Option<Arc<dyn Worker>>,
+        ahead: WorkerLoadGuard,
+        key: Option<Box<str>>,
+    ) -> (Option<Placed>, WorkerLoadGuard) {
+        let Some(worker) = taken.filter(|worker| !ahead.counts(worker)) else {
             return (None, ahead);
         };
         let Some(side) = held.take() else {
@@ -817,9 +1108,49 @@ impl ByEngine {
         // engine decides a pair's decode again once. Its answer keeps what
         // the request stated all the same, for a retry that states it
         // again off the answer of the attempt before ([`Placed::stated`]).
-        let routing_key = self.routing_key.as_deref();
-        let moved = Placed::by_side(worker, side, routing_key, self.stated);
+        let routing_key = key.as_deref().or_else(|| self.named.key());
+        let mut moved = Placed::by_side(worker, side, routing_key, self.stated);
+        // The id the request was issued moves with it: its host hands the
+        // id on from the answer it holds at its response.
+        if let (Some(issued), Some(engine)) = (self.named.issued(), moved.engine.as_mut()) {
+            engine.named.issue(issued.clone());
+        }
         (Some(moved), guard)
+    }
+
+    /// The first half of a decode asked of a controller, out of line as
+    /// [`Self::decode_again`] is. The side is held while `ask` makes the
+    /// call's frame, and what `ask` answers leaves with the lock let go.
+    /// A side that a guard took already was sent, and a decode that does
+    /// not stand chosen is owed no call: `ask` is handed neither.
+    #[cfg(feature = "follower")]
+    #[inline(never)]
+    fn decode_asked<F>(&self, ask: impl FnOnce(&PlacementSide, Stated) -> F) -> Option<F> {
+        let held = self.side.lock();
+        let side = held.as_deref().filter(|side| side.decode_chosen())?;
+        Some(ask(side, self.stated))
+    }
+
+    /// The second half, out of line: [`Self::decode_again`] with no test
+    /// of whether the decode stands chosen. Behind a first half it stands
+    /// chosen for nobody, and the side's own second half reads the call's
+    /// turn.
+    #[cfg(feature = "follower")]
+    #[inline(never)]
+    fn decode_placed(
+        &self,
+        ahead: WorkerLoadGuard,
+        place: impl FnOnce(&mut PlacementSide, Stated, &WorkerLoadGuard) -> Option<Arc<dyn Worker>>,
+    ) -> (Option<Placed>, WorkerLoadGuard) {
+        let mut held = self.side.lock();
+        let Some(side) = held.as_mut() else {
+            return (None, ahead);
+        };
+        // As the engine's own call is told ([`Self::decode_again`]).
+        side.counted_under(ahead.routing_key());
+        let taken = place(side, self.stated, &ahead);
+        let (ahead, key) = Self::keyed(side, taken.as_ref(), ahead);
+        self.moved(held, taken, ahead, key)
     }
 }
 
@@ -836,8 +1167,26 @@ impl Placed {
     /// `ahead` as it came: an answer of the host's own pick pays the test
     /// of its one empty word.
     ///
+    /// The call's decision reads its first decode's count of the key it
+    /// reads without the request, where `ahead` counts the request under
+    /// that very key ([`WorkerLoadGuard::routing_key`]). The engine's key
+    /// is one such, and so is the route's own, which `ahead` counts under
+    /// where the first decision named none ([`Self::ahead`]). Under any
+    /// other key of `ahead`, or none, the count is read whole.
+    ///
+    /// A call that took a decode under another routing key than the pair's
+    /// first decision read hands the guard back counted under that key,
+    /// where the decode stands and where it moved: its request takes
+    /// another binding, or a spec came in force between the two calls
+    /// ([`Placement::decode_again_keyed`]). The key's count is raised
+    /// before the count of the key the guard held is lowered
+    /// ([`WorkerLoadGuard::under_key`]), and the answer the request moved
+    /// to names that key. A call that names no key in the clear leaves the
+    /// guard under the key it holds.
+    ///
     /// The answer's side stays locked while `ask` runs: `ask` must not call
     /// back into this answer.
+    #[must_use = "the moved answer keeps the decode's side, and the guard counts the request"]
     #[inline]
     pub fn decode_again(
         &self,
@@ -847,6 +1196,75 @@ impl Placed {
         match &self.engine {
             None => (None, ahead),
             Some(first) => first.decode_again(ahead, ask),
+        }
+    }
+
+    /// The first half of [`Self::decode_again`] for a host that runs under
+    /// a controller, where this answer is the pair's decode:
+    /// [`Self::decode_placed`] is the second, and the host waits between
+    /// the two. `ask` is handed the answer's side of the pair and what the
+    /// request stated at the first decision. It states the request again
+    /// and answers the future of the side's first half
+    /// ([`PlacementSide::decode_asked`]), which holds no lock and borrows
+    /// nothing of the side.
+    ///
+    /// Answers what `ask` answered. `None`, with `ask` not called, where no
+    /// call is owed: an answer of the host's own pick, which pays the test
+    /// of its one empty word; a side a guard took, which was sent; and a
+    /// decode that does not stand chosen, which the engine booked with its
+    /// prefill. The first decode then stands, and no second half is made.
+    ///
+    /// The answer's side is locked for the time of `ask` alone: no lock of
+    /// the answer crosses the host's wait. `ask` must not call back into
+    /// this answer.
+    ///
+    /// A future dropped unawaited leaves the call's turn taken: the decode
+    /// stands chosen for nobody, and its send then says nothing of it.
+    #[cfg(feature = "follower")]
+    #[must_use = "the first half's future is awaited, and the second half takes its answer"]
+    #[inline]
+    pub fn decode_asked<F>(&self, ask: impl FnOnce(&PlacementSide, Stated) -> F) -> Option<F> {
+        self.engine.as_ref()?.decode_asked(ask)
+    }
+
+    /// The second half of [`Self::decode_again`] for a host that runs
+    /// under a controller: called once, behind the future of the first
+    /// ([`Self::decode_asked`]). `place` is handed the answer's side, what
+    /// the request stated at the first decision and `ahead`. It states the
+    /// request again, over its lists as they stand now, places the decode
+    /// by the answer the host waited for
+    /// ([`PlacementSide::decode_placed`]), and answers the worker that
+    /// half took, or `None` where it took none.
+    ///
+    /// Answers as [`Self::decode_again`] does: the decode the request
+    /// moved to, with `ahead` moved onto that worker; or none and `ahead`
+    /// as it came where the first decode stands, which is where the half
+    /// took no worker and where it took the one `ahead` counts. Where the
+    /// host's own engine took the decode under another routing key than
+    /// the pair's first decision read, the guard counts under that key, as
+    /// behind that call. A controller's answer names no key. Whether
+    /// the decode stands chosen is not asked here: behind a first half it
+    /// stands chosen for nobody, and the side's own second half reads the
+    /// call's turn.
+    ///
+    /// `place` is not called for a side a guard took across the wait,
+    /// whose send ended the call, nor for an answer of the host's own
+    /// pick. The asked answer then falls with `place`, and what it issued
+    /// is released by name.
+    ///
+    /// The answer's side is locked for the time of `place` alone. `place`
+    /// must not call back into this answer.
+    #[cfg(feature = "follower")]
+    #[must_use = "the moved answer keeps the decode's side, and the guard counts the request"]
+    #[inline]
+    pub fn decode_placed(
+        &self,
+        ahead: WorkerLoadGuard,
+        place: impl FnOnce(&mut PlacementSide, Stated, &WorkerLoadGuard) -> Option<Arc<dyn Worker>>,
+    ) -> (Option<Self>, WorkerLoadGuard) {
+        match &self.engine {
+            None => (None, ahead),
+            Some(first) => first.decode_placed(ahead, place),
         }
     }
 

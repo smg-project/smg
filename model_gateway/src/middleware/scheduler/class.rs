@@ -62,6 +62,25 @@ impl Class {
             .find(|class| trimmed.eq_ignore_ascii_case(class.as_str()))
     }
 
+    /// The class a request is admitted under: the one its priority header
+    /// names, [`Class::Default`] where it carries none, under its tenant's
+    /// `max_class`. Admission resolves a request's class by these two
+    /// steps, and a reader that stands behind admission and holds the
+    /// request's header asks them here: a case holds the two answers equal.
+    pub fn admitted(header: Option<&str>, max_class: Class) -> Class {
+        header
+            .map_or(Self::Default, Self::parse_header)
+            .min(max_class)
+    }
+
+    /// The class as a policy spec's `match.priority` reads it, by the
+    /// numbers the plugin contract names for a request's priority: a
+    /// hundred for each class above [`Class::Default`], so a request of no
+    /// class is in band 0. Bulk is -100, interactive 100 and system 200.
+    pub const fn band(self) -> i32 {
+        100 * (self as i32 - Self::Default as i32)
+    }
+
     /// Lowercase variant name. Used as a metrics label and structured-log field
     /// only; never serialized back over the wire.
     pub fn as_str(self) -> &'static str {

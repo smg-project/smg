@@ -10,7 +10,7 @@ Two arms expose an identical OpenAI `/v1` endpoint. The same `tau2` CLI is point
 |---|---|---|
 | arm | **pure vLLM** | **SMG → vLLM (gRPC)** |
 | who renders the chat template + tokenizes | vLLM | SMG |
-| who parses tool calls / reasoning | vLLM (`--tool-call-parser qwen3_xml`) | SMG (`--tool-call-parser qwen_xml`) |
+| who parses tool calls / reasoning | vLLM (`--tool-call-parser qwen3_xml`) | SMG (`--tool-call-parser qwen3_tagged`) |
 | user-simulator | **gpt-5.2 (fixed, identical)** | **gpt-5.2 (fixed, identical)** |
 | model · engine · checkpoint · sampling | **identical** | **identical** |
 
@@ -36,7 +36,7 @@ export TAU2_MODEL=Qwen/Qwen3.8-27B VLLM_BIN=~/vllm-env/bin/vllm \
        VLLM_PYTHON=~/vllm-env/bin/python SMG_LAUNCH="$HOME/smg/target/ci/smg launch" \
        TAU2_TP=2 TAU2_MAX_MODEL_LEN=16384 PATH=~/vllm-env/bin:$PATH
 A_URL=$(TAU2_GPU=0,1 TAU2_VLLM_TOOL_PARSER=qwen3_xml TAU2_VLLM_REASONING_PARSER=qwen3 bash launch_arms.sh a)
-B_URL=$(TAU2_GPU=2,3 TAU2_SMG_TOOL_PARSER=qwen_xml   TAU2_SMG_REASONING_PARSER=qwen3  bash launch_arms.sh b)
+B_URL=$(TAU2_GPU=2,3 TAU2_SMG_TOOL_PARSER=qwen3_tagged bash launch_arms.sh b)
 
 # 2) set your OpenAI key so the user-sim (gpt-5.2) can reach the API
 export OPENAI_API_KEY=sk-...
@@ -85,6 +85,8 @@ where `<DATA_DIR>` is the path you pass to the **required** `--data-dir` flag (t
 
 ## Per-model parser flags (the weekly matrix)
 
+The manual workflow accepts `reasoning_parser` for both servers. Set `smg_reasoning_parser` as well when the Symphony table name differs from vLLM’s parser name.
+
 Mirrors `nightly-bfcl.yml`'s 5-leg matrix and runs weekly (Thursdays 07:17 UTC). The 2
 H100 legs run full task sets; the 3 Blackwell legs are capped at `num_tasks=30`/domain
 (tau2 is multi-turn + spends gpt-5.2 per turn) and are skipped on the schedule while
@@ -96,11 +98,11 @@ dominated by model-load time, serialized by a host lock, so a PR run is not fast
 
 | leg | model | runner (TP) | vLLM tool/reason | SMG tool/reason |
 |---|---|---|---|---|
-| qwen3.8 | Qwen/Qwen3.8-27B | 4-gpu-h100 (2) | `qwen3_xml` / `qwen3` | `qwen_xml` / `qwen3` |
+| qwen3.8 | Qwen/Qwen3.8-27B | 4-gpu-h100 (2) | `qwen3_xml` / `qwen3` | `qwen3_tagged` / — |
 | gpt-oss | openai/gpt-oss-120b | 4-gpu-h100 (2) | `openai` / — | — / — (harmony auto) |
-| deepseek-v4.1 | deepseek-ai/DeepSeek-V4.1-Flash-1017 | blackwell (8, seq) | `deepseek_v41` / `deepseek_v41` | `deepseek_v41` / `deepseek_v41` |
+| deepseek-v4.1 | deepseek-ai/DeepSeek-V4.1-Flash-1017 | blackwell (8, seq) | `deepseek_v41` / `deepseek_v41` | `deepseek_v4.1` / — |
 | minimax-m3 | MiniMaxAI/MiniMax-M3-MXFP8 | blackwell (4) | `minimax_m3` / `minimax_m3` | `minimax_m3` / `minimax_m3` |
-| glm-5.3-flash | zai-org/GLM-5.3-Flash | blackwell (4) | `glm47` / `glm45` | `glm47_moe` / `glm45` |
+| glm-5.3-flash | zai-org/GLM-5.3-Flash | blackwell (4) | `glm47` / `glm45` | `glm` / — |
 
 > Dispatch `only=<leg>` runs a single leg; `model=` overrides its weights. SKU ids and
 > vLLM parser names may shift; confirm against the installed vLLM build:
@@ -110,7 +112,7 @@ dominated by model-load time, serialized by a host lock, so a PR run is not fast
 
 - **Install `ninja` in the vLLM env (do NOT reach for `--enforce-eager`).** vLLM's torch.compile / CUDA-graph path shells out to `ninja` to build kernels; if it's missing the engine dies with `No such file or directory: 'ninja'`. `--enforce-eager` only *hides* this by skipping compilation (slower). Real fix: `pip install ninja` in the vLLM env **and put its bin on `PATH`** (vLLM execs `ninja` by name).
 - **Cap the context.** Qwen3 models default to a very large `max_model_len` → OOM on init. Pass `--max-model-len 16384` (the launch helper defaults to this); use the **same** value on both arms to keep conditions identical.
-- **SMG auto model→parser mapping lags new SKUs.** SMG's factory doesn't yet map `Qwen3.6*` (it falls back to the JSON `qwen` parser, wrong for the XML format), so pass `--tool-call-parser qwen_xml` explicitly via `TAU2_SMG_TOOL_PARSER=qwen_xml`. Adding a `Qwen3.6*`→`qwen_xml` mapping to `crates/tool_parser` is a good follow-up.
+- **Qwen tagged calls.** Registered Qwen3.6 checkpoints use the tagged-call table. Use `TAU2_SMG_TOOL_PARSER=qwen3_tagged` for a checkpoint served under a custom name.
 - **`tau2-bench` install: use `uv sync`.** Clone the repo and run `uv sync` inside it — this resolves all deps (including any optional extras) into `.venv`. The executable is `tau2-bench/.venv/bin/tau2`; pass its full path to `--tau2`.
 - **Results path.** Results land at `<DATA_DIR>/simulations/<save-to>/results.json`. `run_ab.py` sets `save-to` to `ab_<arm>_<domain>` automatically and pins tau2's `TAU2_DATA_DIR` to `--data-dir` so writes land where it reads. If a tau2 run dies before writing results (API error, engine death), `run_ab.py` warns and skips that domain — it renders as `—` in the report rather than aborting the whole A/B.
 - **Exclude `banking_knowledge`.** The `banking_knowledge` domain requires OPENAI_API_KEY-authenticated embeddings to set up its retrieval fixture — it will fail without dedicated infra. Omit it from `--domains`; the default (`retail,airline,telecom`) already excludes it.

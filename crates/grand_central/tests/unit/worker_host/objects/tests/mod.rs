@@ -16,7 +16,10 @@ use tokio::sync::broadcast::Receiver;
 #[cfg(feature = "controller")]
 pub(crate) use super::write::tests::{on_let_go, Replica as JournaledReplica};
 use super::*;
-pub(crate) use super::{status::tests::stand, write::tests::lay_standing};
+pub(crate) use super::{
+    status::tests::stand,
+    write::tests::{keep_rows, lay_standing},
+};
 use crate::{
     store::{
         GatewayId, MembershipChange, MemoryStore, Overload, Registrant, WorkerFacts, WorkerPatch,
@@ -113,6 +116,12 @@ impl Replica {
         lay_standing(&self.objects, &self.store);
     }
 
+    /// Have the store keep the rows its holder wrote: a case's writes
+    /// around the holder are decided over them from here.
+    fn keep_rows(&self) {
+        keep_rows(&self.objects, &self.store);
+    }
+
     /// What the registry told since the last call, in its order.
     fn told(&mut self) -> Vec<(&'static str, ObjectId)> {
         told(&mut self.events)
@@ -134,8 +143,12 @@ impl Replica {
         self.objects.registry().get_id_by_url(url).expect("an id")
     }
 
+    /// The row under `url`: the one the store kept, where a writer
+    /// around the holder laid it, and else the one the holder states.
     fn row(&self, url: &str) -> WorkerRow {
-        self.store.by_key(url).expect("a row")
+        let kept = self.store.by_key(url);
+        let row = kept.or_else(|| self.objects.told_row_under(&self.store, url));
+        row.expect("a row")
     }
 
     /// A patch through the holder.
@@ -152,18 +165,30 @@ impl Replica {
         assert!(removed.is_some());
     }
 
-    /// Another writer's patch: the store's own entry, around the holder.
+    /// Another writer's patch, around the holder: the store's own entry
+    /// over a row the store kept, and over a member the holder wrote the
+    /// entry that is handed the row the holder states.
     fn patch_around(&self, url: &str, patch: WorkerPatch) {
-        let row = self.row(url);
-        let change = self.store.patch(row.id, patch, row.revision);
-        assert_eq!(change, Some(MembershipChange::Relabelled { id: row.id }));
+        let (row, kept) = (self.row(url), self.store.by_key(url).is_some());
+        let id = row.id;
+        let change = if kept {
+            self.store.patch(id, patch, row.revision)
+        } else {
+            self.store.patch_handed(row, patch)
+        };
+        assert_eq!(change, Some(MembershipChange::Relabelled { id }));
     }
 
-    /// Another writer's removal: the store's own entry, around the
-    /// holder.
+    /// Another writer's removal, around the holder, as
+    /// [`Self::patch_around`] writes a patch.
     fn remove_around(&self, url: &str) {
-        let row = self.row(url);
-        assert!(self.store.remove(row.id, row.revision).is_some());
+        let (row, kept) = (self.row(url), self.store.by_key(url).is_some());
+        let removed = if kept {
+            self.store.remove(row.id, row.revision)
+        } else {
+            self.store.remove_handed(row)
+        };
+        assert!(removed.is_some());
     }
 
     fn tier(&self, url: &str) -> Option<String> {
@@ -180,13 +205,28 @@ fn retry_demanding(
     id: &'static [u8],
     runtime: u32,
 ) -> crate::engine::Decision {
+    let demands = crate::engine::Demands {
+        runtime,
+        ..crate::engine::Demands::default()
+    };
+    demanding(engine, lent, id, demands)
+}
+
+/// The decision of a request that states `demands`, made by `engine` over
+/// the list a holder lends.
+#[cfg(feature = "in-process")]
+fn demanding(
+    engine: &crate::engine::InProcess,
+    lent: LentList<'_>,
+    id: &'static [u8],
+    demands: crate::engine::Demands,
+) -> crate::engine::Decision {
     use std::time::Instant;
 
     use crate::{
         document::spec::AppliedSpec,
         engine::{
-            Constraints, Decided, Demands, LendsLists, Request, RequestFacts, RequestMaker,
-            WorkerLists,
+            Constraints, Decided, LendsLists, Request, RequestFacts, RequestMaker, WorkerLists,
         },
     };
 
@@ -217,10 +257,7 @@ fn retry_demanding(
             ..RequestFacts::default()
         },
         constraints: Constraints {
-            demands: Demands {
-                runtime,
-                ..Demands::default()
-            },
+            demands,
             ..Constraints::default()
         },
     };
@@ -257,7 +294,7 @@ fn a_stored_workers_demand_facts_are_lent_and_hold_a_retry_to_its_runtime() {
             ..facts(key, 1)
         };
         let id = replica.write(stated);
-        let row = replica.store.row(id).expect("the registered row");
+        let row = replica.objects.read_row(id).expect("the registered row");
         replica
             .objects
             .connect_row(&replica.store, id, row.revision);
@@ -312,12 +349,100 @@ fn a_stored_workers_demand_facts_are_lent_and_hold_a_retry_to_its_runtime() {
     }
 }
 
+/// Whether a stored worker takes a realtime session is no fact its row
+/// states: the holder asks the worker's object, by the worker crate's own
+/// test of its labels, and lends the answer beside the row's statement.
+/// A label of another value states nothing, as that test reads it. A
+/// set-up that demands a realtime session lands on the worker that takes
+/// one, and over a list no worker of which takes one it is shed under the
+/// stage `realtime`.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_stored_workers_object_says_whether_it_takes_a_realtime_session() {
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::{Decision, Demands, InProcess, Role, ShedReason},
+    };
+
+    let replica = Replica::new();
+    // A stored worker of `model` with the label `realtime` at `value`,
+    // ready by its connect signal.
+    let ready = |key: &str, model: &str, value: &str| {
+        let stated = WorkerFacts {
+            models: vec![model.to_string()],
+            labels: BTreeMap::from([("realtime".to_string(), value.to_string())]),
+            ..facts(key, 1)
+        };
+        let id = replica.write(stated);
+        let row = replica.objects.read_row(id).expect("the registered row");
+        assert!(!row.facts.demand_facts.realtime, "no row states the fact");
+        replica
+            .objects
+            .connect_row(&replica.store, id, row.revision);
+        id
+    };
+    let (taking, other) = (ready(A, "m", "true"), ready(B, "m", "1"));
+    ready(C, "plain", "false");
+
+    let registry = replica.objects.registry();
+    let generation_of = |model: &str| {
+        registry
+            .model_generation(model)
+            .expect("the model's generation")
+    };
+    let (labelled, plain) = (generation_of("m"), generation_of("plain"));
+    let lent = replica.objects.lent(&labelled, Role::Single);
+    let mut stated: Vec<(Option<WorkerId>, bool)> = lent
+        .facts
+        .expect("the holder lends facts")
+        .iter()
+        .map(|facts| (facts.id, facts.demands.realtime))
+        .collect();
+    stated.sort_by_key(|(_, realtime)| *realtime);
+    assert_eq!(
+        stated,
+        [(Some(other), false), (Some(taking), true)],
+        "the object's answer, under its row's id"
+    );
+
+    let mut document = PolicySpec::preset("random").expect("a preset of this build");
+    document.generation = 1;
+    let applied = AppliedSpec::validate(&document).expect("the document validates");
+    let engine = InProcess::new(applied);
+    let set_up = |lent, id: &'static [u8]| {
+        let demands = Demands {
+            realtime: true,
+            ..Demands::default()
+        };
+        demanding(&engine, lent, id, demands)
+    };
+    for id in [&b"first"[..], b"second", b"third", b"fourth"] {
+        match set_up(lent, id) {
+            Decision::Pick(pick) => {
+                let named: Vec<WorkerId> = pick.targets.iter().map(|target| target.id).collect();
+                assert_eq!(named, [taking], "the one worker that takes a session");
+            }
+            other => panic!("a worker takes a realtime session: {other:?}"),
+        }
+    }
+    match set_up(replica.objects.lent(&plain, Role::Single), b"none") {
+        Decision::Shed(shed) => {
+            assert_eq!(
+                (shed.reason, shed.emptied_by),
+                (ShedReason::NoEndpoints, "realtime")
+            );
+        }
+        other => panic!("no worker of the model takes a realtime session: {other:?}"),
+    }
+}
+
 /// A registration that changes the runtime a stored worker states is
-/// read by the decisions behind it. The door starts another life for
-/// the worker, and the holder lends the new life's
-/// statement under its id: a retry that demands the new runtime lands
-/// on the new life, and one that demands the old runtime is shed under
-/// the stage `wires`, as no worker states it any more.
+/// read by the decisions behind it. The door writes the row in place,
+/// and the holder lends the new statement under the worker's id, in the
+/// registry's next generation and with no publication by the store. A retry
+/// that demands the new runtime lands on the worker, and one that demands
+/// the old runtime is shed under the stage `wires`, as no worker states
+/// it any more. A list cut ahead of the write keeps the old statement.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
@@ -380,25 +505,33 @@ fn a_registration_that_changes_a_runtime_moves_the_retries_that_demand_it() {
     let Ok(MembershipWriteOutcome::Registered(first)) = wrote else {
         panic!("the first registration is a join: {wrote:?}");
     };
-    // Its checks are on: its connect signal makes the first life ready.
-    let row = replica.store.row(first).expect("the registered row");
+    // Its checks are on: its connect signal makes the row ready.
+    let row = replica.objects.read_row(first).expect("the registered row");
     replica
         .objects
         .connect_row(&replica.store, first, row.revision);
-    assert_eq!(lends(&replica).1, [(Some(first), 7)]);
+    let (ahead, stated) = lends(&replica);
+    assert_eq!(stated, [(Some(first), 7)]);
     assert_eq!(retry(&replica, 7), Ok(Some(first)));
     assert_eq!(retry(&replica, 9), unstated);
 
     // The same worker registers again and states another runtime: the
-    // rule hands the first life's status on to the next.
+    // row is written in place, under the worker's id.
+    let world = replica.store.snapshot();
     let wrote = registers(9);
-    let Ok(MembershipWriteOutcome::Another { old, new }) = wrote else {
-        panic!("a changed runtime is another life: {wrote:?}");
-    };
-    assert_eq!(old, first);
-    assert_eq!(lends(&replica).1, [(Some(new), 9)], "under the new id");
-    assert_eq!(retry(&replica, 9), Ok(Some(new)));
+    assert_eq!(wrote, Ok(MembershipWriteOutcome::InPlace(first)));
+    assert_eq!(lends(&replica).1, [(Some(first), 9)], "under the same id");
+    assert_eq!(retry(&replica, 9), Ok(Some(first)));
     assert_eq!(retry(&replica, 7), unstated);
+    // No publication of the store carried the statement to those
+    // decisions.
+    assert!(Arc::ptr_eq(&replica.store.snapshot(), &world));
+    // A list cut ahead of the write keeps what its generation read: a
+    // decision that took it there decides over the old statement.
+    let kept = replica.objects.lent(&ahead, Role::Single);
+    let kept = kept.facts.expect("the holder lends facts");
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].demands.runtime, 7);
 }
 
 /// One side alone is no pair: the holder makes no member and does not run
@@ -453,6 +586,65 @@ fn one_side_alone_makes_no_member_and_every_worker_lent_pairs_with_nobody() {
     }
 }
 
+/// A lent worker says the revision of the row its object was built from,
+/// while that object stands for the row. A status its worker takes lays
+/// no object and moves no revision. A patch lays another object: the list
+/// cut ahead of it says the row moved, and the next generation's list says
+/// the patched row's revision. A row nobody wrote says what it said. A
+/// list that lends no worker under the id says so, whatever the holder
+/// holds for the row.
+///
+/// The asker states where it holds the worker to stand in the list, and
+/// every answer is one whatever it states: no place, the worker's own,
+/// another worker's, or one past the list.
+#[cfg(feature = "controller")]
+#[test]
+fn a_lent_worker_says_its_rows_revision_while_its_object_stands_for_the_row() {
+    let replica = Replica::new();
+    for url in [A, B] {
+        let prefill = WorkerFacts {
+            role: Role::Prefill,
+            ..facts(url, 1)
+        };
+        replica.write(prefill);
+    }
+    let (a, b) = (replica.row(A), replica.row(B));
+    let generation = || {
+        let registry = replica.objects.registry();
+        let generation = registry.model_generation("m");
+        generation.expect("the model's generation")
+    };
+    // The prefill list holds the two workers, at its places 0 and 1.
+    let says = |generation: &Members, role: Role, id: WorkerId| {
+        let list = replica.objects.lent(generation, role);
+        let at = |place| replica.objects.row_lent(list, id, place);
+        let [said, others @ ..] = [None, Some(0), Some(1), Some(2)].map(at);
+        assert_eq!(others, [said; 3], "one answer whatever place is stated");
+        said
+    };
+    let ahead = generation();
+    assert_eq!(says(&ahead, Role::Prefill, a.id), RowLent::At(a.revision));
+    assert_eq!(says(&ahead, Role::Decode, a.id), RowLent::Absent);
+
+    stand(&replica.objects, &replica.store, a.id, WorkerStatus::Ready);
+    let stood = says(&generation(), Role::Prefill, a.id);
+    assert_eq!(stood, RowLent::At(a.revision), "a status writes no row");
+
+    replica.patch(A, labels("gold"));
+    let patched = replica.row(A);
+    assert!(patched.revision > a.revision, "the patch moved the row");
+    assert_eq!(says(&ahead, Role::Prefill, a.id), RowLent::Moved);
+    let behind = generation();
+    assert_eq!(
+        says(&behind, Role::Prefill, a.id),
+        RowLent::At(patched.revision)
+    );
+    for generation in [&ahead, &behind] {
+        let other = says(generation, Role::Prefill, b.id);
+        assert_eq!(other, RowLent::At(b.revision), "nobody wrote it");
+    }
+}
+
 /// One batch of `sequence` that stores a chain of blocks from the root,
 /// one for each of `contents`, written through `row`'s lane at rank 0
 /// as the body of an admitted batch writes it. A block is named by its
@@ -479,5 +671,39 @@ pub(crate) fn stored_chain(
         let placed = lane.stored(&blocks, None, &mut map);
         *lane.map() = map;
         placed.expect("stored");
+    })
+}
+
+/// One batch of `sequence` that writes `row`'s view of a second cache
+/// group, through its lane at rank 0: a state group, number 1, whose
+/// blocks are `width` tokens wide. The view names the main blocks that
+/// the batch `chain` stored for `contents` ([`stored_chain`]), and the
+/// group retains the block that ends on each main block of `ends`. Its one
+/// caller is a case of the stock controller, so it is built with that
+/// feature alone.
+#[cfg(feature = "controller")]
+pub(crate) fn stored_state_group(
+    tables: &KvTables,
+    row: WorkerId,
+    sequence: u64,
+    (chain, contents): (u64, &[u64]),
+    width: u32,
+    ends: &[u64],
+) -> BatchOutcome {
+    let named = |content: &u64| kv_tables::SequenceHash(1_000 * chain + content);
+    let main = contents.iter();
+    let main: Vec<_> = main
+        .map(|content| (named(content), kv_index::ContentHash(*content)))
+        .collect();
+    let ends: Vec<_> = ends.iter().map(named).collect();
+    let facts = BatchFacts {
+        sequence,
+        ..BatchFacts::default()
+    };
+    tables.admit_through(row, 0, facts, &mut |lane| {
+        let view = lane.groups();
+        view.learn(1, Some(kv_index::GroupKind::State), width);
+        view.main_stored(None, &main);
+        view.group_stored(1, &ends);
     })
 }

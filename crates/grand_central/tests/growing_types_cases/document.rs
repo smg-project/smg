@@ -121,11 +121,12 @@ fn the_temperature_pickers_parameters_are_read_from_a_documents_text() {
 /// ends open.
 #[test]
 fn a_has_room_rule_is_read_from_a_documents_text() {
-    let profile =
-        profiled("{filter: [{has-room: {used: {load.running: 1}, capacity: 10}}], pick: random}");
+    let profile = profiled(
+        "{filter: [{has-room: {used: {load.running: 1}, capacity_per_worker: 10}}], pick: random}",
+    );
     let [FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
         used,
-        capacity,
+        capacity_per_worker,
         headroom,
         ..
     }))] = profile.filter.as_slice()
@@ -133,10 +134,10 @@ fn a_has_room_rule_is_read_from_a_documents_text() {
         panic!("one filter with its rule");
     };
     assert_eq!(
-        (used, capacity, headroom.to_bits()),
+        (used, capacity_per_worker, headroom.to_bits()),
         (
             &BTreeMap::from([("load.running".to_owned(), 1.0)]),
-            &Capacity::Fixed(10.0),
+            &Some(Capacity::Fixed(10.0)),
             0.0_f64.to_bits()
         )
     );

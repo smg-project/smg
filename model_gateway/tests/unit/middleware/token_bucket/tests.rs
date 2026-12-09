@@ -1,3 +1,5 @@
+use std::sync::atomic;
+
 use super::*;
 
 /// With refill, admission spends rate budget and a completion frees a
@@ -238,6 +240,180 @@ async fn test_cancelled_waiter_leaves_queue_and_returns_grant() {
     survivor.await.expect("survivor").expect("grant");
 }
 
+/// Waiters that leave from the middle and from the back of the queue take
+/// no other waiter's place: those that stay are served in arrival order.
+#[tokio::test(start_paused = true)]
+async fn waiters_that_leave_keep_the_order_of_those_that_stay() {
+    let bucket = Arc::new(TokenBucket::new(1, 0));
+    assert!(bucket.try_acquire(1.0).is_ok());
+
+    let first = registered_waiter(&bucket, 1).await;
+    let second = registered_waiter(&bucket, 2).await;
+    let third = registered_waiter(&bucket, 3).await;
+    let fourth = registered_waiter(&bucket, 4).await;
+    let fifth = registered_waiter(&bucket, 5).await;
+
+    second.abort();
+    let _ = second.await;
+    fifth.abort();
+    let _ = fifth.await;
+    assert_eq!(bucket.waiter_count(), 3);
+
+    bucket.return_tokens(1.0);
+    first.await.expect("first waiter").expect("first grant");
+    assert!(!third.is_finished());
+    assert!(!fourth.is_finished());
+
+    bucket.return_tokens(1.0);
+    third.await.expect("third waiter").expect("third grant");
+    assert!(!fourth.is_finished());
+
+    bucket.return_tokens(1.0);
+    fourth.await.expect("fourth waiter").expect("fourth grant");
+    assert_eq!(bucket.waiter_count(), 0);
+}
+
+/// A waiter that leaves a long queue reads a bounded count of ids: of 4,000
+/// queued waiters the last and the middle one each read the walked places
+/// and a handful of ids more on their way out, not one id for every waiter
+/// ahead of them, and the front one reads its own alone.
+#[tokio::test(start_paused = true)]
+async fn a_waiter_that_leaves_a_long_queue_reads_a_bounded_count_of_ids() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+
+    const QUEUED: usize = 4_000;
+    // The walked places, then the halvings of 4,000 entries with room to
+    // spare.
+    const BOUND: usize = WALKED_PLACES + 16;
+
+    let bucket = TokenBucket::new(1, 0);
+    assert!(bucket.try_acquire(1.0).is_ok());
+    let mut context = Context::from_waker(Waker::noop());
+    let mut queued = Vec::with_capacity(QUEUED);
+    for _ in 0..QUEUED {
+        let mut waiter = Box::pin(bucket.acquire(1.0));
+        assert!(waiter.as_mut().poll(&mut context).is_pending());
+        queued.push(waiter);
+    }
+    assert_eq!(bucket.waiter_count(), QUEUED);
+
+    let mut ids_read_as_it_leaves = |place: usize| {
+        let before = WAITER_ID_READS.get();
+        drop(queued.remove(place));
+        WAITER_ID_READS.get() - before
+    };
+    let back = ids_read_as_it_leaves(QUEUED - 1);
+    let middle = ids_read_as_it_leaves(QUEUED / 2);
+    let front = ids_read_as_it_leaves(0);
+
+    assert_eq!(bucket.waiter_count(), QUEUED - 3);
+    assert!(back <= BOUND, "the last waiter read {back} ids");
+    assert!(middle <= BOUND, "the middle waiter read {middle} ids");
+    assert_eq!(front, 1, "the front waiter read {front} ids");
+}
+
+/// Waiters that leave a long queue from its middle empty their places where
+/// they stand: the places the queue passes over to drop the empty ones grow
+/// with the waiters, not with their square.
+#[tokio::test(start_paused = true)]
+async fn waiters_that_leave_from_the_middle_move_a_bounded_count_of_places() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+
+    use crate::middleware::fifo::SETTLED_PLACES;
+
+    let mut context = Context::from_waker(Waker::noop());
+    for queued in [512_usize, 4_096, 32_768] {
+        let bucket = TokenBucket::new(1, 0);
+        assert!(bucket.try_acquire(1.0).is_ok());
+        let mut waiters = Vec::with_capacity(queued);
+        for _ in 0..queued {
+            let mut waiter = Box::pin(bucket.acquire(1.0));
+            assert!(waiter.as_mut().poll(&mut context).is_pending());
+            waiters.push(Some(waiter));
+        }
+        assert_eq!(bucket.waiter_count(), queued);
+
+        // Every waiter leaves from the middle of those that still wait: the
+        // places beside the middle, one above, one below, outward.
+        let before = SETTLED_PLACES.get();
+        let (mut below, mut above) = (queued / 2, queued / 2);
+        while below > 0 || above < queued {
+            if above < queued {
+                waiters[above] = None;
+                above += 1;
+            }
+            if below > 0 {
+                below -= 1;
+                waiters[below] = None;
+            }
+        }
+        let settled = SETTLED_PLACES.get() - before;
+
+        assert_eq!(bucket.waiter_count(), 0);
+        assert!(
+            settled <= 2 * queued,
+            "{queued} waiters left from the middle: {settled} places passed over"
+        );
+    }
+}
+
+/// The place found is the place a walk of the whole queue finds: within the
+/// walked places and past them, behind waiters that left and in a queue
+/// that wraps around the end of its buffer; and no place for an id the
+/// queue does not hold.
+#[test]
+fn the_place_of_a_waiter_is_the_one_a_walk_finds() {
+    let mut queue = VecDeque::with_capacity(4 * WALKED_PLACES);
+    let mut next_id = 0;
+    let mut join = |queue: &mut VecDeque<(u64, Option<Waiter>)>| {
+        queue.push_back((
+            next_id,
+            Some(Waiter {
+                tokens: 1.0,
+                notify: Arc::new(Notify::new()),
+            }),
+        ));
+        next_id += 1;
+    };
+    // Fill the buffer, serve half of it and fill it again: the queue now
+    // wraps around the end of its buffer.
+    while queue.len() < queue.capacity() {
+        join(&mut queue);
+    }
+    for _ in 0..queue.len() / 2 {
+        queue.pop_front();
+    }
+    while queue.len() < queue.capacity() {
+        join(&mut queue);
+    }
+    assert!(!queue.as_slices().1.is_empty(), "the queue does not wrap");
+    // Waiters leave from past the walked places and from within them.
+    for place in [
+        3 * WALKED_PLACES,
+        2 * WALKED_PLACES + 1,
+        WALKED_PLACES,
+        5,
+        2,
+    ] {
+        queue.remove(place);
+    }
+
+    for id in 0..=next_id {
+        assert_eq!(
+            waiter_position(&queue, id),
+            queue.iter().position(|(place, _)| *place == id),
+            "waiter {id}"
+        );
+    }
+    assert_eq!(waiter_position(&VecDeque::new(), 0), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn test_timed_out_waiter_does_not_leak_tokens() {
     let bucket = Arc::new(TokenBucket::new(1, 0));
@@ -331,4 +507,194 @@ async fn test_no_lost_wakeup_under_tight_release_acquire_loop() {
         bucket.return_tokens(1.0);
     }
     assert_eq!(bucket.available_tokens(), 1.0);
+}
+
+/// An admission and a release write their log lines with the bucket
+/// unlocked, each line carrying the values read under the lock: a
+/// subscriber that tries the lock at every event finds it free.
+#[tokio::test(start_paused = true)]
+async fn the_log_lines_of_an_admission_and_a_release_are_written_unlocked() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::observability::logging::test_support::test_subscriber;
+
+    struct Message<'a>(&'a mut String);
+    impl tracing::field::Visit for Message<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                *self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    // Keeps the text of every event and counts those that found the
+    // bucket locked.
+    struct LockProbe {
+        bucket: Arc<TokenBucket>,
+        lines: Arc<Mutex<Vec<String>>>,
+        locked: Arc<AtomicUsize>,
+    }
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LockProbe {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if self.bucket.inner.try_lock().is_none() {
+                self.locked.fetch_add(1, Ordering::Relaxed);
+            }
+            let mut text = String::new();
+            event.record(&mut Message(&mut text));
+            self.lines.lock().push(text);
+        }
+    }
+
+    let bucket = Arc::new(TokenBucket::new(1, 0));
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let locked = Arc::new(AtomicUsize::new(0));
+    let probe = LockProbe {
+        bucket: Arc::clone(&bucket),
+        lines: Arc::clone(&lines),
+        locked: Arc::clone(&locked),
+    };
+    let _subscriber = test_subscriber(probe);
+
+    assert!(bucket.try_acquire(1.0).is_ok());
+    bucket.return_tokens_sync(1.0);
+
+    assert_eq!(
+        *lines.lock(),
+        [
+            "Token bucket: 1 tokens available, requesting 1",
+            "Token bucket: acquired 1 tokens, 0 remaining",
+            "Token bucket: returned 1 tokens, 1 available",
+        ]
+    );
+    assert_eq!(
+        locked.load(Ordering::Relaxed),
+        0,
+        "log lines written with the bucket locked"
+    );
+}
+
+/// A waker that counts its wakes and those that found the bucket locked.
+struct LockProbe {
+    bucket: Arc<TokenBucket>,
+    wakes: atomic::AtomicUsize,
+    locked: atomic::AtomicUsize,
+}
+
+impl LockProbe {
+    fn new(bucket: &Arc<TokenBucket>) -> Arc<Self> {
+        Arc::new(Self {
+            bucket: Arc::clone(bucket),
+            wakes: Default::default(),
+            locked: Default::default(),
+        })
+    }
+
+    /// The wakes so far, and how many of them found the bucket locked.
+    fn counts(&self) -> (usize, usize) {
+        let relaxed = atomic::Ordering::Relaxed;
+        (self.wakes.load(relaxed), self.locked.load(relaxed))
+    }
+}
+
+impl std::task::Wake for LockProbe {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if self.bucket.inner.try_lock().is_none() {
+            self.locked.fetch_add(1, atomic::Ordering::Relaxed);
+        }
+        self.wakes.fetch_add(1, atomic::Ordering::Relaxed);
+    }
+}
+
+/// A grant wakes its waiter with the bucket unlocked, on the path of a
+/// return and on the path of a granted waiter that leaves: a waker that
+/// tries the lock at every wake finds it free.
+#[tokio::test(start_paused = true)]
+async fn a_granted_waiter_is_woken_with_the_bucket_unlocked() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+
+    let bucket = Arc::new(TokenBucket::new(1, 0));
+    let probe = LockProbe::new(&bucket);
+    let waker = Waker::from(Arc::clone(&probe));
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(bucket.try_acquire(1.0).is_ok());
+    let mut first = Box::pin(bucket.acquire(1.0));
+    let mut second = Box::pin(bucket.acquire(1.0));
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+
+    // The return grants the first waiter; the first leaves with its grant
+    // uncollected, which grants the second.
+    bucket.return_tokens_sync(1.0);
+    drop(first);
+
+    let (wakes, locked) = probe.counts();
+    assert_eq!(wakes, 2);
+    assert_eq!(locked, 0, "a waiter woken with the bucket locked");
+    assert!(second.as_mut().poll(&mut cx).is_ready());
+}
+
+/// With refill, the return that grants the first waiter also wakes the
+/// second, now the front, so it arms its refill timer. The grant pass and
+/// the return both ask for that wake: the front is woken once, with the
+/// bucket unlocked.
+#[tokio::test(start_paused = true)]
+async fn with_refill_the_front_behind_a_grant_is_woken_once_unlocked() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    let bucket = Arc::new(TokenBucket::new(1, 1));
+    let first_probe = LockProbe::new(&bucket);
+    let front_probe = LockProbe::new(&bucket);
+    let first_waker = Waker::from(Arc::clone(&first_probe));
+    let front_waker = Waker::from(Arc::clone(&front_probe));
+    let mut first_cx = Context::from_waker(&first_waker);
+    let mut front_cx = Context::from_waker(&front_waker);
+
+    assert!(bucket.try_acquire(1.0).is_ok());
+    let mut first = Box::pin(bucket.acquire(1.0));
+    let mut front = Box::pin(bucket.acquire(1.0));
+    assert!(first.as_mut().poll(&mut first_cx).is_pending());
+    assert!(front.as_mut().poll(&mut front_cx).is_pending());
+
+    // A second refills the budget; the slot stays taken until the return.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(bucket.available_tokens(), 1.0);
+    bucket.return_tokens_sync(1.0);
+
+    assert_eq!(first_probe.counts().0, 1);
+    let (wakes, locked) = front_probe.counts();
+    assert_eq!(wakes, 1);
+    assert_eq!(locked, 0, "the front was woken with the bucket locked");
+    // No second wake is left stored for the front to spin on.
+    let front_notify = bucket
+        .inner
+        .lock()
+        .waiters
+        .front()
+        .map(|(_, waiter)| Arc::clone(&waiter.notify))
+        .expect("the second waiter is the front");
+    assert!(
+        pin!(front_notify.notified())
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending(),
+        "the front was woken twice"
+    );
+
+    assert!(first.as_mut().poll(&mut first_cx).is_ready());
+    assert!(front.as_mut().poll(&mut front_cx).is_pending());
 }

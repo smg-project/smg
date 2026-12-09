@@ -180,7 +180,8 @@ pub struct WebRtcBridge {
 
 impl WebRtcBridge {
     /// Create both peer connections, perform SDP exchange with upstream, and
-    /// return `(bridge, client_sdp_answer)`.
+    /// return `(bridge, client_sdp_answer)`. A client offer that names no
+    /// `sha-256` fingerprint fails ahead of all of it.
     ///
     /// The caller should then register the call, spawn `bridge.run()`, and
     /// return the SDP answer to the client.
@@ -199,6 +200,13 @@ impl WebRtcBridge {
         stun_server: Option<SocketAddr>,
         model: &str,
     ) -> Result<(Self, String), BridgeSetupError> {
+        // The client's certificate is checked by a sha-256 digest alone, as
+        // the upstream's is: an offer that names none fails ahead of any
+        // socket or upstream request.
+        let Some(client_sdp_offer) = sha256_fingerprints_only(client_sdp_offer_str) else {
+            return Err(anyhow::anyhow!("client SDP offer names no sha-256 fingerprint").into());
+        };
+
         // -- 1. Bind two UDP sockets (ephemeral ports) -----------------------
         // In production, `bind_addr` is typically `0.0.0.0` and both sockets
         // share the same bind/candidate IP (the server's routable address).
@@ -292,7 +300,7 @@ impl WebRtcBridge {
             .build(Instant::now());
         client_rtc.add_local_candidate(Candidate::host(client_candidate, Protocol::Udp)?);
 
-        let client_offer = SdpOffer::from_sdp_string(client_sdp_offer_str)?;
+        let client_offer = SdpOffer::from_sdp_string(&client_sdp_offer)?;
         let client_answer = client_rtc.sdp_api().accept_offer(client_offer)?;
         let client_audio_mid = find_audio_mid(&client_rtc);
 
@@ -521,8 +529,9 @@ impl WebRtcBridge {
 impl WebRtcBridge {
     /// Feed a received datagram into the peer's `Rtc`. Returns `true` only when a
     /// valid datagram was accepted by str0m, so the caller counts it as liveness
-    /// activity — a recv error or a rejected/garbage datagram must not refresh
-    /// the idle timeout (otherwise a peer could be kept "alive" by junk traffic).
+    /// activity — a recv error, a datagram `Rtc::accepts` turns down, or a
+    /// rejected/garbage datagram must not refresh the idle timeout (otherwise a
+    /// peer could be kept "alive" by junk traffic).
     fn handle_udp_recv(
         &mut self,
         result: std::io::Result<(usize, SocketAddr)>,
@@ -541,16 +550,20 @@ impl WebRtcBridge {
         trace!(call_id = self.call_id, %source, n, "{label} UDP packet");
         let dest = self.candidate_addr(side);
         match Receive::new(Protocol::Udp, source, dest, &buf[..n]) {
-            Ok(recv) => match self
-                .rtc(side)
-                .handle_input(Input::Receive(Instant::now(), recv))
-            {
-                Ok(()) => true,
-                Err(e) => {
-                    warn!(call_id = self.call_id, error = %e, %source, "{label}_rtc rejected input");
-                    false
+            Ok(recv) => {
+                let input = Input::Receive(Instant::now(), recv);
+                if !self.rtc(side).accepts(&input) {
+                    debug!(call_id = self.call_id, %source, n, "{label}_rtc does not accept the datagram");
+                    return false;
                 }
-            },
+                match self.rtc(side).handle_input(input) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!(call_id = self.call_id, error = %e, %source, "{label}_rtc rejected input");
+                        false
+                    }
+                }
+            }
             Err(e) => {
                 debug!(call_id = self.call_id, error = %e, %source, n, "{label} Receive::new failed");
                 false
@@ -900,7 +913,35 @@ async fn send_sdp_to_upstream(
     }
 
     let answer_text = resp.text().await?;
+    let Some(answer_text) = sha256_fingerprints_only(&answer_text) else {
+        return Err(anyhow::anyhow!("upstream SDP answer names no sha-256 fingerprint").into());
+    };
     Ok(SdpAnswer::from_sdp_string(&answer_text)?)
+}
+
+/// `sdp` with every DTLS fingerprint line of another hash than `sha-256`
+/// (the name in any case) left out, or `None` where no `sha-256` line
+/// stands. The certificate of a remote peer is then checked by a `sha-256`
+/// digest alone, whichever level of the text the parser reads it from.
+///
+/// Both legs of the bridge pass through it: [`WebRtcBridge::setup`] runs
+/// the client offer through it ahead of any socket or upstream request,
+/// and `send_sdp_to_upstream` the upstream answer ahead of its parse.
+pub(crate) fn sha256_fingerprints_only(sdp: &str) -> Option<String> {
+    let mut kept = String::with_capacity(sdp.len());
+    let mut named = false;
+    for line in sdp.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("a=fingerprint:") {
+            // The hash name runs to the first space, as the parser reads it.
+            let hash = rest.split_once(' ').map_or(rest, |(hash, _)| hash);
+            if !hash.eq_ignore_ascii_case("sha-256") {
+                continue;
+            }
+            named = true;
+        }
+        kept.push_str(line);
+    }
+    named.then_some(kept)
 }
 
 // ---------------------------------------------------------------------------

@@ -10,6 +10,7 @@ fn test_config() -> EncoderConfig {
         max_images: 4,
         max_control_bytes: 1024,
         max_queued_control_bytes: 0,
+        max_cpu_work_bytes: None,
         control_listen: String::new(),
         native_commands: String::new(),
         native_events: String::new(),
@@ -49,7 +50,7 @@ fn encode_request(id: &str) -> EncodeRequest {
 
 /// A processor that counts its calls and answers one compact batch for the items it is handed.
 fn counting_compact_processor(calls: Arc<AtomicUsize>) -> EncoderProcessor {
-    Arc::new(move |_modality, items| {
+    Arc::new(move |_modality, items, _| {
         calls.fetch_add(1, Ordering::SeqCst);
         let count = items.len();
         Box::pin(async move {
@@ -117,7 +118,7 @@ impl EncoderHarness {
         let mut push = PushSocket::new();
         push.connect(&events).await.unwrap();
         let processor = processor.unwrap_or_else(|| {
-            Arc::new(|_, _| {
+            Arc::new(|_, _, _| {
                 Box::pin(async { Ok(EncoderArtifact::legacy(Bytes::from_static(b"pixels"), 4)) })
             })
         });
@@ -219,6 +220,59 @@ async fn cancel_releases_queued_immediately_and_inflight_only_after_receipt() {
     assert_eq!(h.runtime.loads().0, 1);
 }
 
+/// A cancelled encode holds its CPU budget through native release and leaves room for smaller work.
+#[tokio::test]
+async fn cpu_memory_is_shared_and_returns_on_native_release() {
+    let config = EncoderConfig {
+        max_cpu_work_bytes: Some(100),
+        ..test_config()
+    };
+    let processor: EncoderProcessor = Arc::new(|_, _, memory| {
+        Box::pin(async move {
+            memory.reserve(60)?;
+            Ok(EncoderArtifact::legacy(Bytes::from_static(b"pixels"), 4))
+        })
+    });
+    let mut h =
+        EncoderHarness::start_with_config(config, true, CANCEL_RECEIPT_GRACE, Some(processor))
+            .await;
+    h.mark_ready().await;
+    let task = tokio::spawn({
+        let runtime = h.runtime.clone();
+        async move {
+            runtime
+                .encode(encode_request("cpu"), Duration::from_secs(5))
+                .await
+        }
+    });
+    let execute = recv_cmd(h.pull.as_mut().unwrap()).await;
+    task.abort();
+    let cancel = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(cancel["operation"], "cancel");
+
+    let other = h.runtime.cpu_memory();
+    assert_eq!(
+        other.reserve(41).unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+    other.reserve(40).unwrap();
+    other.reserve_handoff(10).unwrap();
+    assert_eq!(
+        other.reserve_handoff(41).unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+    other.reserve_handoff(40).unwrap();
+    other.reserve_handoff(10).unwrap();
+    let concurrent = h.runtime.cpu_memory();
+    concurrent.reserve(30).unwrap();
+    drop(concurrent);
+    drop(other);
+    h.send_reply(json!({"sequence": execute["sequence"], "result": {"released": true}}))
+        .await;
+    h.wait_for(|| h.runtime.loads() == (0, 0)).await;
+    h.runtime.cpu_memory().reserve(100).unwrap();
+}
+
 #[tokio::test]
 async fn unsent_command_releases_slot_without_quarantine() {
     let mut h = EncoderHarness::start(false, CANCEL_RECEIPT_GRACE, None).await;
@@ -281,9 +335,22 @@ async fn cancel_receipt_timeout_quarantines_and_recovers_on_late_release() {
     assert_eq!(h.runtime.loads(), (0, 0));
 }
 
+/// An unsafe receipt quarantines both the native slot and the CPU bytes it may still own.
 #[tokio::test]
 async fn unconfirmed_release_receipt_marks_fatal_and_retains_slot() {
-    let mut h = EncoderHarness::start(true, Duration::from_millis(80), None).await;
+    let config = EncoderConfig {
+        max_cpu_work_bytes: Some(100),
+        ..test_config()
+    };
+    let processor: EncoderProcessor = Arc::new(|_, _, memory| {
+        Box::pin(async move {
+            memory.reserve(60)?;
+            Ok(EncoderArtifact::legacy(Bytes::from_static(b"pixels"), 4))
+        })
+    });
+    let mut h =
+        EncoderHarness::start_with_config(config, true, Duration::from_millis(80), Some(processor))
+            .await;
     h.mark_ready().await;
 
     let handle = tokio::spawn({
@@ -312,6 +379,12 @@ async fn unconfirmed_release_receipt_marks_fatal_and_retains_slot() {
     assert!(!h.runtime.ready());
     assert!(h.runtime.fatal_error().is_some());
     assert_eq!(h.runtime.loads().0, 1);
+    let remaining = h.runtime.cpu_memory();
+    assert_eq!(
+        remaining.reserve(41).unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+    remaining.reserve(40).unwrap();
 }
 
 #[tokio::test]
@@ -364,11 +437,13 @@ async fn forget_unowned_protects_live_owner_and_notifies_while_draining() {
     assert!(saw_forget, "expected forget notification while draining");
 }
 
+/// Managed encoder accepts valid positional `item_options` (`low`/`high`/`auto`/`default`)
+/// for both images and videos, and rejects length, modality, or detail mismatches.
 #[tokio::test]
 async fn item_options_forward_to_processor_and_reject_mismatches() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_proc = seen.clone();
-    let processor: EncoderProcessor = Arc::new(move |modality, items| {
+    let processor: EncoderProcessor = Arc::new(move |modality, items, _| {
         seen_proc.lock().unwrap().push((modality, items));
         Box::pin(async { Ok(EncoderArtifact::legacy(Bytes::from_static(b"pixels"), 4)) })
     });
@@ -395,10 +470,12 @@ async fn item_options_forward_to_processor_and_reject_mismatches() {
             Box::new(|r: &mut EncodeRequest| r.modality = "audio".into()),
         ),
         (
-            "video-with-opts",
+            "video-bad-detail",
             Box::new(|r: &mut EncodeRequest| {
                 r.modality = "video".into();
-                r.item_options.push(ep::ImageOption::default());
+                r.item_options.push(ep::ImageOption {
+                    detail: "bogus".into(),
+                });
             }),
         ),
     ] {
@@ -434,7 +511,7 @@ async fn item_options_forward_to_processor_and_reject_mismatches() {
                 detail: "high".into(),
             },
             ep::ImageOption {
-                detail: "auto".into(),
+                detail: "default".into(),
             },
         ],
         modality: "image".into(),
@@ -464,7 +541,9 @@ async fn item_options_forward_to_processor_and_reject_mismatches() {
         part_idx: 1,
         prefill_host: "127.0.0.1".into(),
         embedding_port: vec![],
-        item_options: vec![],
+        item_options: vec![ep::ImageOption {
+            detail: "low".into(),
+        }],
         modality: "video".into(),
     };
     let video_task = tokio::spawn({
@@ -504,7 +583,7 @@ async fn item_options_forward_to_processor_and_reject_mismatches() {
                     },
                     EncoderMediaItem {
                         url: "https://example.test/b.png".into(),
-                        detail: Some("auto".into()),
+                        detail: Some("default".into()),
                     },
                 ],
             ),
@@ -512,7 +591,7 @@ async fn item_options_forward_to_processor_and_reject_mismatches() {
                 EncoderModality::Video,
                 vec![EncoderMediaItem {
                     url: "https://example.test/clip.mp4".into(),
-                    detail: None,
+                    detail: Some("low".into()),
                 }],
             ),
         ]
@@ -670,7 +749,7 @@ fn item_cache_bytes_reads_a_whole_number_or_null_and_refuses_the_rest() {
 async fn pre_decode_cache_eviction_and_race_miss_fallback_to_full_decode() {
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_proc = calls.clone();
-    let processor: EncoderProcessor = Arc::new(move |_, _| {
+    let processor: EncoderProcessor = Arc::new(move |_, _, _| {
         calls_proc.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {
             Ok(EncoderArtifact {
@@ -783,7 +862,7 @@ async fn shm_guard_unlinks_after_release_and_on_unsent_error() {
     let path1 = dir.path().join("smg-epd-test-1");
     std::fs::write(&path1, b"pixel-bytes").unwrap();
     let path1_proc = path1.clone();
-    let processor: EncoderProcessor = Arc::new(move |_, _| {
+    let processor: EncoderProcessor = Arc::new(move |_, _, _| {
         let p = path1_proc.clone();
         Box::pin(async move {
             Ok(EncoderArtifact {
@@ -1128,8 +1207,9 @@ async fn utf8_multibyte_url_does_not_panic_or_leak_admission_slot() {
     };
     assert_eq!(compute_source_key(EncoderModality::Image, &item), None);
 
-    let processor: EncoderProcessor =
-        Arc::new(|_, _| Box::pin(async { Err(Status::invalid_argument("malformed media url")) }));
+    let processor: EncoderProcessor = Arc::new(|_, _, _| {
+        Box::pin(async { Err(Status::invalid_argument("malformed media url")) })
+    });
     let mut h = EncoderHarness::start(true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
     h.mark_ready().await;
 
@@ -1234,4 +1314,48 @@ async fn admit_takes_a_part_of_two_under_an_image_bound_of_one() {
             .code(),
         tonic::Code::InvalidArgument
     );
+}
+
+/// A preprocessing failure publishes the typed gRPC status (including media
+/// fault/code trailers) to the caller and still sends `forget` to wake early
+/// prefill waiters, leaving admission state clean.
+#[tokio::test]
+async fn preprocessing_media_fault_preserves_trailers_and_notifies_forget() {
+    let processor: EncoderProcessor = Arc::new(|_, _, _| {
+        Box::pin(async {
+            let status = smg_grpc_client::stamp_media_code(
+                smg_grpc_client::WorkerMediaFault::Client.stamp(Status::invalid_argument(
+                    "Video preprocessing failed: expected aspect ratio < 200:1",
+                )),
+                "invalid_multimodal_request",
+            );
+            Err(status)
+        })
+    });
+    let mut h = EncoderHarness::start(true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+    h.mark_ready().await;
+
+    let err = h
+        .runtime
+        .encode(encode_request("mm-fault-1"), Duration::from_secs(5))
+        .await
+        .expect_err("preprocessing media fault must fail encode");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(
+        err.message().contains("expected aspect ratio < 200:1"),
+        "{err:?}"
+    );
+    assert_eq!(
+        smg_grpc_client::WorkerMediaFault::from_status(&err),
+        Some(smg_grpc_client::WorkerMediaFault::Client)
+    );
+    assert_eq!(
+        smg_grpc_client::media_code(&err),
+        Some("invalid_multimodal_request")
+    );
+
+    let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(cmd["operation"], "forget");
+    assert_eq!(cmd["rid"], "mm-fault-1");
+    assert_eq!(h.runtime.loads(), (0, 0));
 }

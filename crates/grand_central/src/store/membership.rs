@@ -12,8 +12,9 @@ use std::{collections::hash_map::RandomState, fmt, hash::BuildHasher};
 #[cfg(any(test, feature = "worker-host"))]
 use std::{sync::Arc, time::Instant};
 
+pub use super::workers::WorkerFactsChange;
 #[cfg(any(test, feature = "worker-host"))]
-use super::workers::{identity, MembershipChange, WorkerPatch};
+use super::workers::{identity, same_worker, MembershipChange, WorkerPatch};
 use super::workers::{Registrant, WorkerFacts, WorkerRow, WorkerStatus};
 
 /// A write of a row by a caller that did not register it.
@@ -79,58 +80,6 @@ impl WorkerRow {
             },
         })
     }
-}
-
-/// What a registration's facts make of the row that stands under their key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorkerFactsChange {
-    /// The facts are equal.
-    Unmoved,
-    /// The facts change within the same life.
-    InPlace,
-    /// The facts start another life.
-    Another,
-}
-
-impl WorkerFacts {
-    /// How these facts change a standing registration under the same key.
-    ///
-    /// The facts carry the standing row's incarnation, as a registration
-    /// laid over the row does: the one write that asks this copies it first.
-    /// The facts are compared whole, so facts that state another number are
-    /// never `Unmoved`.
-    ///
-    /// Another life starts where the facts change which requests the worker
-    /// can take at all: its role, its wires, its models, whether it takes
-    /// images, or what it states beside that for a request's hard demands.
-    /// The store pays a publication at the write of another life, so a
-    /// decision that starts once the write is answered reads none of the old
-    /// life's facts. A decision that loaded its publication before the write
-    /// still decides over the old life.
-    ///
-    /// A life its vision or its demand facts alone start is handed the
-    /// standing life's status: the store hands a status on where role,
-    /// models and wires match, and it is the same reachable worker.
-    pub fn compare_to_standing(&self, standing: &Self) -> WorkerFactsChange {
-        if self == standing {
-            WorkerFactsChange::Unmoved
-        } else if self.role != standing.role
-            || self.wire_modes != standing.wire_modes
-            || self.vision != standing.vision
-            || self.demand_facts != standing.demand_facts
-            || !self.same_models(standing)
-        {
-            WorkerFactsChange::Another
-        } else {
-            WorkerFactsChange::InPlace
-        }
-    }
-}
-
-/// Whether `new` registers the worker `old` was: its role, its models and
-/// its wires. A registration that differs in one is another worker.
-pub(super) fn same_worker(old: &WorkerFacts, new: &WorkerFacts) -> bool {
-    old.role == new.role && old.same_models(new) && old.wire_modes == new.wire_modes
 }
 
 // The rule's three items are built where a holder of worker objects is:
@@ -219,8 +168,8 @@ impl WorkerRow {
     /// named and ends with it: a draining incarnation hands no status on,
     /// and neither does another worker's. The next life is pending then.
     /// Whether a worker takes images and what it states for a request's
-    /// hard demands are not asked, though a change of either starts another
-    /// life: it is the same reachable worker.
+    /// hard demands are not asked: a replacement that moves either is of
+    /// the same reachable worker.
     pub(super) fn hands_on(&self, facts: &WorkerFacts) -> WorkerStatus {
         if self.status != WorkerStatus::Draining && same_worker(&self.facts, facts) {
             self.status
@@ -234,7 +183,10 @@ impl WorkerRow {
 impl WorkerPatch {
     /// Writes the patch over `facts`: each fact it names, and no other.
     /// Every field is named: one more stops the build here until it says
-    /// which fact it moves. A patch moves no part of a worker's offer.
+    /// which fact it moves. A patch moves no part of the offer a row
+    /// states. Its labels are another matter: a host that keeps worker
+    /// objects reads pairing facts of them, a prepared-input contract
+    /// among those, so a patch of labels can move whom a worker pairs with.
     pub(crate) fn laid_on(self, facts: &mut WorkerFacts) {
         let Self {
             labels,
@@ -262,7 +214,7 @@ pub struct FactPastBound {
 
 impl WorkerFacts {
     /// What a row's numbers are charged in [`Self::weight`].
-    pub const NUMBERS: usize = 160;
+    pub const NUMBERS: usize = 166;
     /// What a row is charged beside its numbers where its worker states a
     /// fact for a request's hard demands: the wire's block at its widest.
     pub const DEMAND_FACTS: usize = 22;
@@ -279,6 +231,9 @@ impl WorkerFacts {
     /// What a row is charged beside its numbers where its worker states a
     /// drain window: the wire's number at its widest.
     pub const DRAIN_WINDOW: usize = 7;
+    /// What a row is charged beside its numbers where it states the HTTP
+    /// version its worker answered: the wire's number.
+    pub const HTTP_VERSION: usize = 3;
     /// What a text is charged beside its own bytes.
     pub const FRAME: usize = 5;
     /// The most a row weighs.
@@ -313,6 +268,9 @@ impl WorkerFacts {
         }
         if self.drain_settle_secs.is_some() {
             bytes += Self::DRAIN_WINDOW;
+        }
+        if self.http_version != super::HttpVersion::Unknown {
+            bytes += Self::HTTP_VERSION;
         }
         if let Some(zone) = &self.zone {
             bytes += text(zone);
@@ -408,7 +366,7 @@ pub(crate) fn blank(name: &str) -> bool {
 
 /// The low bits of a life's number hold the store's epoch, counted from the
 /// door's base; the leader's term stands above them.
-pub const EPOCH_BITS: u32 = 40;
+pub(crate) const EPOCH_BITS: u32 = 40;
 
 /// The bound of a base and of an epoch, each: their sum and one stay inside
 /// the low bits.
@@ -436,10 +394,12 @@ pub fn life(term: u64, base: u64, epoch: u64) -> u64 {
     (term << EPOCH_BITS) | (base.wrapping_add(epoch).wrapping_add(1) & ((1 << EPOCH_BITS) - 1))
 }
 
-/// A draw of where one run's count of lives starts, below [`HALF`]: 39 bits
-/// of a hash under the keys the standard library draws for a process's maps,
-/// so the crate gains no generator for one number. Each call draws anew: a
-/// run calls it once and hands the value to every door it builds.
+/// A draw of where a run's count starts, below [`HALF`]: 39 bits of a hash
+/// under the keys the standard library draws for a process's maps, so the
+/// crate gains no generator for one number. Each call draws anew. A run
+/// calls it once for its count of lives, and hands that value to every
+/// door it builds. Its engine's file of tickets calls it once more, for
+/// where a term's count of tickets starts: a draw of its own.
 pub fn base() -> u64 {
     RandomState::new().hash_one(0u8) % HALF
 }

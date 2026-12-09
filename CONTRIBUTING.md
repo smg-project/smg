@@ -18,9 +18,15 @@ document is the front door. The detailed guides live in the
 
 ## Quick start
 
+If you have write access, clone `git@github.com:smg-project/smg.git` and open PRs
+from a branch in that repository so Claude and Codex can review them. If you
+open a PR from a fork, the bot posts a warning and closes the PR seven days
+later if you still have write access. Other contributors can open PRs from forks.
+
 ```bash
-# 1. Fork on GitHub, then clone your fork
-git clone git@github.com:<your-user>/smg.git
+# 1. Clone the upstream repository if you have write access.
+# If you are contributing from a fork, replace smg-project with your fork owner.
+git clone git@github.com:smg-project/smg.git
 cd smg
 
 # 2. Install toolchain
@@ -99,7 +105,11 @@ The gateway's prefill-decode code uses one word per thing, so a reader never has
 
 ## Where a module's tests live
 
-Unit tests sit in `#[cfg(test)] mod tests` at the bottom of the file they test. When they outgrow the file, the whole module moves out of line under one name: `x.rs` declares `#[cfg(test)] mod tests;` once, and the tests live in `x/tests.rs`. Past about 1,500 lines, and once the tests fall into named topics, `x/tests.rs` becomes a directory: `x/tests/mod.rs` declares one file per topic (`x/tests/eof.rs`, `x/tests/usage.rs`; the directory already says they are tests, so the files carry no `_tests` suffix; a topic keeps a distinct name when the bare word would shadow a crate or a sibling module, so the Symphony cases are `symphony_chat.rs`, not `symphony.rs`), and the recorded fixtures the tests read sit in `x/tests/fixtures/`. A directory `x/` whose only child is production code is a submodule tree with one leaf: fold the leaf back into `x.rs`, or give the tree the children its name promises. A move is `git mv` plus the `mod` and `use` lines, never a test body change, so the diff reads as renames and the test list before and after is the same.
+A package that holds a `tests/unit` folder keeps no unit test under `src`, as `crates/grand_central` does. A module's tests live in `tests/unit/<the source file's path under src, without .rs>/tests.rs`, or in `tests/mod.rs` there with one file per topic. For a `mod.rs` or a `lib.rs`, that path is the folder's: the tests of `src/plugins/wit/mod.rs` live in `tests/unit/plugins/wit/tests.rs`. The source file keeps three lines that name that file: `#[cfg(test)]`, `#[path = "..."]` with the path from the source file's own folder, and `mod tests;`. The pre-commit hook `unit-test-layout` (`scripts/check_unit_test_layout.py`) checks this rule.
+
+A package in mid-move says so by a file `tests/unit/MOVING.md`. In such a package a unit test that has not moved yet may still stand under `src`, and a test that has moved follows the rule above. The last change of the move deletes the file: once nothing under `src` waits to move, the hook reports the file itself as a fault.
+
+In a package without that folder, unit tests sit in `#[cfg(test)] mod tests` at the bottom of the file they test. When they outgrow the file, the whole module moves out of line under one name: `x.rs` declares `#[cfg(test)] mod tests;` once, and the tests live in `x/tests.rs`. Past about 1,500 lines, and once the tests fall into named topics, `x/tests.rs` becomes a directory: `x/tests/mod.rs` declares one file per topic (`x/tests/eof.rs`, `x/tests/usage.rs`; the directory already says they are tests, so the files carry no `_tests` suffix; a topic keeps a distinct name when the bare word would shadow a crate or a sibling module, so the Symphony cases are `symphony_chat.rs`, not `symphony.rs`), and the recorded fixtures the tests read sit in `x/tests/fixtures/`. A directory `x/` whose only child is production code is a submodule tree with one leaf: fold the leaf back into `x.rs`, or give the tree the children its name promises. A move is `git mv` plus the `mod` and `use` lines, never a test body change, so the diff reads as renames and the test list before and after is the same.
 
 ## Pull requests
 
@@ -157,7 +167,8 @@ edits, so upstream syncs stay conflict-free.
 | Variable | Upstream fallback | Used for |
 | --- | --- | --- |
 | `SMG_RUNNER_CPU` | `k8s-runner-cpu` | lint, build, unit tests, summaries |
-| `SMG_RUNNER_DOCKER` | `cpu-e5` | docker / engine image build and push |
+| `SMG_RUNNER_DOCKER` | `ubuntu-24.04` | optional builder for CI infrastructure images |
+| `SMG_RUNNER_DOCKER_ENGINE` | `ubuntu-latest` | optional larger GitHub-hosted runner for engine images and TensorRT-LLM source builds |
 | `SMG_RUNNER_GPU` | `k8s-runner-gpu` | GPU jobs with no fixed GPU count |
 | `SMG_RUNNER_GPU_1` | `1-gpu-h100` | 1-GPU e2e jobs |
 | `SMG_RUNNER_AMD_GPU_1` | `1-gpu-mi300x` | AMD row of the 1-GPU chat e2e job (off unless `SMG_RUN_AMD_LEGS` is `true`) |
@@ -171,19 +182,30 @@ edits, so upstream syncs stay conflict-free.
 GitHub-hosted labels (`ubuntu-latest`, `macos-latest`) are left as-is — every
 fork already has those.
 
+Nightly and release gateway images use GitHub-hosted `ubuntu-latest` runners.
+Engine builds default to the same runner. Set `SMG_RUNNER_DOCKER_ENGINE` to
+a larger hosted runner label when a source build needs more disk, memory or CPU.
+
 ### Container-mode GPU runners
 
-The GPU jobs declare their container image through a variable:
+The GPU jobs declare their container image through a variable (passing Docker
+`--ulimit memlock=-1:-1` by default when set, unless `container_options` already
+specifies a `memlock=` ulimit, so RDMA / IB verbs and CUDA memory registration
+are not capped at Docker's 64 KiB default):
 
 ```yaml
-container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE }}
+container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE != '' && fromJSON(format('{{"image":{0},"options":"--ulimit memlock=-1:-1"}}', toJSON(vars.SMG_CI_GPU_CONTAINER_IMAGE))) || '' }}
 ```
 
 Unset, the expression is the empty string and the job runs directly on the runner
-— what upstream does today. Forks whose GPU runners are container-only (an
-Actions Runner Controller scale set with `containerMode: kubernetes` refuses jobs
-without a `container:`) set it to a CUDA-capable image and the same jobs run
-unchanged.
+— what upstream does today. For Docker-based container runners, setting the
+variable runs jobs in that image with unlimited `RLIMIT_MEMLOCK` by default
+(an explicit `--ulimit memlock=...` in `e2e-gpu-job.yml`'s `container_options`
+overrides the default). For container-only ARC Kubernetes runners
+(`containerMode: kubernetes`), standard Kubernetes container hooks do not apply
+Docker `options` / `--ulimit` flags, so operators on RDMA lanes must raise
+`RLIMIT_MEMLOCK` in their runner / container runtime configuration (for example,
+containerd `LimitMEMLOCK=infinity`) and verify it inside the job pod.
 
 Only the GPU jobs carry it: they are the ones that need a CUDA toolchain, and
 keeping the seam narrow keeps the blast radius small. It can be extended to the

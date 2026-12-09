@@ -1,6 +1,5 @@
 //! Collecting a request's `Complete` frames from its worker stream(s), for
-//! the answers that are not streamed to the client. The regular and the
-//! Harmony processors both collect here.
+//! the answers that are not streamed to the client.
 
 use std::sync::Arc;
 
@@ -237,27 +236,41 @@ async fn collect_prefill_decode(
     decode_stream.mark_completed();
 
     if merge_logprobs {
-        merge_prefill_logprobs(&prefill_responses, &mut decode_responses);
+        merge_prefill_logprobs(prefill_responses, &mut decode_responses);
     }
     Ok(decode_responses)
 }
 
-/// Copy the prompt logprobs of the first prefill response onto every decode
-/// response. Only the `Complete` variant that carries `input_logprobs` (the
-/// one a disaggregated engine family sends) has them to give.
+/// Give the prompt logprobs of the first prefill response to every decode
+/// response: the last one takes them as they are, each other one a copy, so
+/// the only answer of a request costs no copy. Only the `Complete` variant
+/// that carries `input_logprobs` (the one a disaggregated engine family
+/// sends) has them to give.
 fn merge_prefill_logprobs(
-    prefill_responses: &[ProtoGenerateComplete],
+    prefill_responses: Vec<ProtoGenerateComplete>,
     decode_responses: &mut [ProtoGenerateComplete],
 ) {
-    if let Some(ProtoGenerateComplete::Sglang(prefill_first)) = prefill_responses.first() {
-        if let Some(prefill_input_logprobs) = &prefill_first.input_logprobs {
-            for response in decode_responses.iter_mut() {
-                if let ProtoGenerateComplete::Sglang(decode_resp) = response {
-                    decode_resp.input_logprobs = Some(prefill_input_logprobs.clone());
-                }
-            }
+    let Some(ProtoGenerateComplete::Sglang(prefill_first)) = prefill_responses.into_iter().next()
+    else {
+        return;
+    };
+    let Some(prefill_input_logprobs) = prefill_first.input_logprobs else {
+        return;
+    };
+    let mut takers = decode_responses.iter_mut().filter_map(|response| {
+        if let ProtoGenerateComplete::Sglang(decode_resp) = response {
+            Some(decode_resp)
+        } else {
+            None
         }
+    });
+    let Some(last) = takers.next_back() else {
+        return;
+    };
+    for decode_resp in takers {
+        decode_resp.input_logprobs = Some(prefill_input_logprobs.clone());
     }
+    last.input_logprobs = Some(prefill_input_logprobs);
 }
 
 /// The client's answer when `worker_name`'s stream ended with `status`

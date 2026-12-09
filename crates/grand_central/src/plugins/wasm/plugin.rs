@@ -39,6 +39,9 @@ use super::{
     config::{Abi, EventKind, EventSet, Exposure, Failure, FrameBudget, PluginSpec},
     view::{self as marshal, Packed, Records},
 };
+// The digest is an operator's to read, through the controller's snapshot.
+#[cfg(feature = "controller")]
+use crate::document::spec::Digest;
 // The open decisions are named only by a doc link of this module.
 #[cfg(doc)]
 use crate::plugins::shared::OpenDecisions;
@@ -159,6 +162,30 @@ struct Instance {
     /// The instance's number on its plugin: a resource is live on the store
     /// that made it and on no other.
     generation: u64,
+    /// Its place in its plugin's count of the instances that stand.
+    #[cfg(feature = "controller")]
+    _stands: Stands,
+}
+
+/// One instance that stands, in its plugin's count ([`Plugin::shown`]):
+/// counted where the instance is made, and no more once it is dropped,
+/// wherever that is.
+#[cfg(feature = "controller")]
+struct Stands(Arc<AtomicU64>);
+
+#[cfg(feature = "controller")]
+impl Stands {
+    fn among(standing: &Arc<AtomicU64>) -> Self {
+        standing.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(standing))
+    }
+}
+
+#[cfg(feature = "controller")]
+impl Drop for Stands {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// What one guest call runs under: the fuel cap of its frame and the
@@ -552,6 +579,14 @@ pub struct Plugin {
     /// does so once, at the plugin's first open of it that reaches the
     /// instance. Zero: none yet, and no decision's number.
     heard_in: ThreadLocal<Cell<u64>>,
+    /// The digest of the component's bytes as the host handed them, hashed
+    /// once at the load: what an operator reads of them
+    /// ([`Self::shown`]).
+    #[cfg(feature = "controller")]
+    digest: Digest,
+    /// The instances that stand ([`Stands`]).
+    #[cfg(feature = "controller")]
+    standing: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for Plugin {
@@ -673,6 +708,10 @@ impl Plugin {
             latency: ThreadLocal::new(),
             decision_opens: ThreadLocal::new(),
             heard_in: ThreadLocal::new(),
+            #[cfg(feature = "controller")]
+            digest: Digest::of(&spec.component),
+            #[cfg(feature = "controller")]
+            standing: Arc::default(),
         });
         // The apply's own instance: `init` runs here, and its failure is the
         // apply's. It waits apart for the first decider that needs one.
@@ -1116,6 +1155,8 @@ impl Plugin {
             members: Vec::new(),
             changes: Vec::new(),
             generation: self.generations.fetch_add(1, Ordering::Relaxed) + 1,
+            #[cfg(feature = "controller")]
+            _stands: Stands::among(&self.standing),
         });
         (instance, used)
     }

@@ -114,47 +114,35 @@ fn the_parser_override_warning_skips_the_worker_replaced_at_a_slashed_address() 
     assert!(logs.contain("conflicting parser"));
 }
 
-/// Under `--parser symphony`, a gRPC worker's registration resolves the table whose failure
+/// A gRPC worker's registration resolves the table whose failure
 /// classes are published at zero: the registry's table for an unlabeled worker of a model it
-/// knows, and another table for a worker whose labels name one. The legacy parser choice and
-/// an HTTP worker (the pipeline that reads with Symphony never serves it) resolve none.
+/// knows, and another table for a worker whose labels name one. An HTTP worker (the pipeline that reads with Symphony never serves it) resolve none.
 #[test]
 fn a_workers_registration_resolves_the_table_whose_failure_classes_are_published() {
     let known = ModelCard::new("Qwen/Qwen3-8B");
-    let table = |card: &ModelCard, parser, connection_mode| {
-        symphony_table_of(card, parser, connection_mode, &Names::default(), &[])
+    let table = |card: &ModelCard, connection_mode| {
+        symphony_table_of(card, connection_mode, &Names::default(), &[])
     };
     assert_eq!(
-        table(&known, ParserChoice::Legacy, ConnectionMode::Grpc),
-        None,
-        "the legacy parsers publish no table"
-    );
-    assert_eq!(
-        table(&known, ParserChoice::Symphony, ConnectionMode::Http),
+        table(&known, ConnectionMode::Http),
         None,
         "an HTTP worker publishes no table"
     );
-    assert_eq!(
-        table(&known, ParserChoice::Symphony, ConnectionMode::Grpc),
-        Some("qwen3")
-    );
+    assert_eq!(table(&known, ConnectionMode::Grpc), Some("qwen3"));
     // A later worker of the model whose labels name another table brings
     // that table's series: requests count under it from then on.
     let mut labeled = known.clone();
     labeled.tool_parser = Some("kimi_k2".to_string());
-    assert_eq!(
-        table(&labeled, ParserChoice::Symphony, ConnectionMode::Zmq),
-        Some("kimi_k2")
-    );
+    assert_eq!(table(&labeled, ConnectionMode::Zmq), Some("kimi_k2"));
 }
 
 /// A card that marks a table (`symphony::formats::table_for_card`) resolves that table at the
 /// registration of a gRPC or ZMQ worker, by each of its facts alone and whatever parser its
-/// labels name; an HTTP worker and the legacy parser choice resolve none, as for every model.
+/// labels name; an HTTP worker resolves none, as for every model.
 #[test]
 fn the_table_the_cards_mark_is_resolved_at_the_registration_of_a_grpc_or_zmq_worker_alone() {
-    let table = |card: &ModelCard, parser, connection_mode| {
-        symphony_table_of(card, parser, connection_mode, &Names::default(), &[])
+    let table = |card: &ModelCard, connection_mode| {
+        symphony_table_of(card, connection_mode, &Names::default(), &[])
     };
     let mut labeled = ModelCard::new("openai/gpt-oss-20b");
     labeled.tool_parser = Some("kimi_k2".to_string());
@@ -166,24 +154,13 @@ fn the_table_the_cards_mark_is_resolved_at_the_registration_of_a_grpc_or_zmq_wor
     ] {
         for connection_mode in [ConnectionMode::Grpc, ConnectionMode::Zmq] {
             assert_eq!(
-                table(&card, ParserChoice::Symphony, connection_mode),
+                table(&card, connection_mode),
                 Some("gpt_oss"),
                 "{}",
                 card.id
             );
         }
-        assert_eq!(
-            table(&card, ParserChoice::Symphony, ConnectionMode::Http),
-            None,
-            "{}",
-            card.id
-        );
-        assert_eq!(
-            table(&card, ParserChoice::Legacy, ConnectionMode::Grpc),
-            None,
-            "{}",
-            card.id
-        );
+        assert_eq!(table(&card, ConnectionMode::Http), None, "{}", card.id);
     }
 }
 
@@ -199,23 +176,10 @@ fn the_table_the_cards_mark_leaves_nothing_to_say_of_the_registrys_table_over_th
     };
     let registry = WorkerRegistry::new();
     let known = ModelCard::new("stepfun-ai/Step-3.5-Flash");
-    assert!(registry_reads_over_the_flags(
-        &known,
-        "grpc://a:1",
-        ParserChoice::Symphony,
-        &flags,
-        &registry
-    )
-    .is_some());
+    assert!(registry_reads_over_the_flags(&known, "grpc://a:1", &flags, &registry).is_some());
     let marked = known.with_hf_model_type("gpt_oss");
     assert_eq!(
-        registry_reads_over_the_flags(
-            &marked,
-            "grpc://a:1",
-            ParserChoice::Symphony,
-            &flags,
-            &registry
-        ),
+        registry_reads_over_the_flags(&marked, "grpc://a:1", &flags, &registry),
         None
     );
 }
@@ -223,36 +187,32 @@ fn the_table_the_cards_mark_leaves_nothing_to_say_of_the_registrys_table_over_th
 /// A card that marks a table is read by that table ahead of every parser name, so the
 /// registration of a gRPC or ZMQ worker says which names are not asked for the model: the
 /// worker's own at every worker that carries them, the gateway's flags once per model. Names that
-/// select the marked table, a card that marks none, an HTTP worker and the legacy parser choice
+/// select the marked table, a card that marks none, an HTTP worker
 /// say nothing.
 #[test]
 fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
-    let said =
-        |card: &ModelCard, parser, connection_mode, flags: &Names, registry: &WorkerRegistry| {
-            mark_reads_over_the_names(
-                card,
-                "grpc://user:secret@a:1",
-                parser,
-                connection_mode,
-                flags,
-                registry,
-            )
-        };
-    let symphony = ParserChoice::Symphony;
+    let said = |card: &ModelCard, connection_mode, flags: &Names, registry: &WorkerRegistry| {
+        mark_reads_over_the_names(
+            card,
+            "grpc://user:secret@a:1",
+            connection_mode,
+            flags,
+            registry,
+        )
+    };
     let grpc = ConnectionMode::Grpc;
     let none = Names::default();
     let registry = WorkerRegistry::new();
     let marked = ModelCard::new("openai/gpt-oss-20b");
-    assert_eq!(said(&marked, symphony, grpc, &none, &registry), None);
+    assert_eq!(said(&marked, grpc, &none, &registry), None);
 
-    // A name of the card that keeps the legacy parsers, names the response template, names
-    // another table or selects nothing is not asked: each is said, at a gRPC and a ZMQ worker.
+    // The marked table takes precedence over both labels on gRPC and ZMQ workers.
     for (tool, reasoning) in [
-        (Some("passthrough"), None),
-        (Some("pythonic"), None),
+        (Some("plain"), None),
+        (Some("steptml"), None),
         (Some(crate::config::TEMPLATE_PARSER), None),
         (Some("kimi_k2"), None),
-        (None, Some("deepseek_r1")),
+        (None, Some("olmo3")),
     ] {
         let mut labeled = marked.clone();
         labeled.tool_parser = tool.map(str::to_string);
@@ -265,7 +225,7 @@ fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
             ),
         };
         for connection_mode in [ConnectionMode::Grpc, ConnectionMode::Zmq] {
-            let message = said(&labeled, symphony, connection_mode, &none, &registry)
+            let message = said(&labeled, connection_mode, &none, &registry)
                 .expect("a name the mark reads over is said");
             assert!(
                 message.contains("the table 'gpt_oss'")
@@ -278,12 +238,7 @@ fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
             );
         }
         assert_eq!(
-            said(&labeled, symphony, ConnectionMode::Http, &none, &registry),
-            None,
-            "{name}"
-        );
-        assert_eq!(
-            said(&labeled, ParserChoice::Legacy, grpc, &none, &registry),
+            said(&labeled, ConnectionMode::Http, &none, &registry),
             None,
             "{name}"
         );
@@ -293,13 +248,12 @@ fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
     // registered, both names of them.
     let flags = Names {
         table: None,
-        tool: Some("hermes".to_string()),
+        tool: Some("json".to_string()),
         reasoning: Some("qwen3".to_string()),
     };
-    let message =
-        said(&marked, symphony, grpc, &flags, &registry).expect("the flags read over are said");
+    let message = said(&marked, grpc, &flags, &registry).expect("the flags read over are said");
     assert!(
-        message.contains("the gateway's --tool-call-parser 'hermes'")
+        message.contains("the gateway's --tool-call-parser 'json'")
             && message.contains("the gateway's --reasoning-parser 'qwen3'")
             && !message.contains("the worker's"),
         "{message}"
@@ -311,15 +265,15 @@ fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
         tool: Some("gpt_oss".to_string()),
         reasoning: None,
     };
-    assert_eq!(said(&marked, symphony, grpc, &own, &registry), None);
+    assert_eq!(said(&marked, grpc, &own, &registry), None);
     let mut own_label = marked.clone();
     own_label.tool_parser = Some("gpt_oss".to_string());
-    assert_eq!(said(&own_label, symphony, grpc, &none, &registry), None);
+    assert_eq!(said(&own_label, grpc, &none, &registry), None);
 
     // A card that marks no table says nothing, whatever names stand.
     let mut unmarked = ModelCard::new("stepfun-ai/Step-3.5-Flash");
-    unmarked.tool_parser = Some("passthrough".to_string());
-    assert_eq!(said(&unmarked, symphony, grpc, &flags, &registry), None);
+    unmarked.tool_parser = Some("plain".to_string());
+    assert_eq!(said(&unmarked, grpc, &flags, &registry), None);
 
     // The model's later workers: the flags are not said again, a worker's own names are.
     registry
@@ -330,23 +284,76 @@ fn the_table_the_cards_mark_says_the_names_it_reads_over_at_registration() {
         ))
         .expect("register");
     assert_eq!(
-        said(&marked, symphony, grpc, &flags, &registry),
+        said(&marked, grpc, &flags, &registry),
         None,
         "the model's second worker"
     );
     let mut labeled = marked.clone();
-    labeled.tool_parser = Some("passthrough".to_string());
-    let later = said(&labeled, symphony, grpc, &flags, &registry)
-        .expect("a later worker's own names are said");
+    labeled.tool_parser = Some("plain".to_string());
+    let later =
+        said(&labeled, grpc, &flags, &registry).expect("a later worker's own names are said");
     assert!(
-        later.contains("the worker's tool_parser 'passthrough'")
-            && !later.contains("the gateway's"),
+        later.contains("the worker's tool_parser 'plain'") && !later.contains("the gateway's"),
+        "{later}"
+    );
+}
+
+/// The model's mark is the walk's: the card in hand or the card of a registered worker of the
+/// model. A worker whose own card marks nothing is read by the table a registered worker's card
+/// marks, and the registration that brings the model's first mark says the flags and the names
+/// the registered workers carry.
+#[test]
+fn the_table_the_cards_mark_is_the_models_at_registration() {
+    let said = |card: &ModelCard, flags: &Names, registry: &WorkerRegistry| {
+        mark_reads_over_the_names(card, "grpc://b:1", ConnectionMode::Grpc, flags, registry)
+    };
+    let flags = Names {
+        table: None,
+        tool: Some("json".to_string()),
+        reasoning: None,
+    };
+    let mut unmarked = ModelCard::new("served");
+    unmarked.tool_parser = Some("plain".to_string());
+    let marked = ModelCard::new("served").with_hf_model_type("gpt_oss");
+
+    // An unmarked worker with a label registers first: nothing reads over its names yet.
+    let registry = WorkerRegistry::new();
+    assert_eq!(said(&unmarked, &flags, &registry), None);
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://a:1")
+                .model(unmarked.clone())
+                .build(),
+        ))
+        .expect("register");
+    // The worker whose card brings the model's first mark says the flags and the label of the
+    // worker already registered.
+    let first_mark = said(&marked, &flags, &registry).expect("the first mark is said");
+    assert!(
+        first_mark.contains("the gateway's --tool-call-parser 'json'")
+            && first_mark.contains("a registered worker's tool_parser 'plain'"),
+        "{first_mark}"
+    );
+
+    // A marked worker registers first and an unmarked worker with a label joins: its own names
+    // are said, the flags are not said again.
+    let registry = WorkerRegistry::new();
+    registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://a:1")
+                .model(marked.clone())
+                .build(),
+        ))
+        .expect("register");
+    let later = said(&unmarked, &flags, &registry).expect("the later worker's names are said");
+    assert!(
+        later.contains("the worker's tool_parser 'plain'") && !later.contains("the gateway's"),
         "{later}"
     );
 }
 
 /// The table a worker's registration resolves is published by the registration step, once the
-/// worker is in the registry: under `--parser symphony` a gRPC worker of a model the registry
+/// worker is in the registry: a gRPC worker of a model the registry
 /// knows resolves the registry's table in the check step, a registration the registration
 /// step refuses leaves no series behind, and an accepted one leaves the table's failure classes
 /// at zero.
@@ -361,7 +368,6 @@ async fn a_refused_registration_publishes_no_table_and_an_accepted_one_its_failu
         app_context_with(
             RouterConfig::builder()
                 .worker_startup_timeout_secs(1)
-                .parser(ParserChoice::Symphony)
                 .build_unchecked(),
         )
     };
@@ -435,12 +441,12 @@ fn grpc_worker_context(
     WorkflowContext::new(WorkflowInstanceId::new(), data)
 }
 
-/// Under `--parser symphony`, the registration of a model's first worker whose labels select
+/// The registration of a model's first worker whose labels select
 /// no reader (none, or a reasoning name no table answers to) says that the registry's table
 /// reads the model, not the table a `--reasoning-parser` set alone names, naming both; the
 /// model's next worker, a worker whose labels select a reader, a model the registry does not
 /// know, flags that read first (a tool-call name), flags that name the registry's own table or
-/// nothing, and the legacy parser choice, say nothing.
+/// nothing, say nothing.
 #[test]
 fn the_registrys_table_over_the_flags_is_said_once_per_model_at_registration() {
     let flags = Names {
@@ -450,20 +456,14 @@ fn the_registrys_table_over_the_flags_is_said_once_per_model_at_registration() {
     };
     let known = ModelCard::new("stepfun-ai/Step-3.5-Flash");
     let registry = WorkerRegistry::new();
-    let said = |card: &ModelCard, url: &str, parser, flags: &Names, registry: &WorkerRegistry| {
-        registry_reads_over_the_flags(card, url, parser, flags, registry)
+    let said = |card: &ModelCard, url: &str, flags: &Names, registry: &WorkerRegistry| {
+        registry_reads_over_the_flags(card, url, flags, registry)
     };
 
     // The worker is named through the mask: a credential in its address
     // is in no message (the helper masks, so no caller can forget).
-    let first = said(
-        &known,
-        "grpc://user:secret@a:1",
-        ParserChoice::Symphony,
-        &flags,
-        &registry,
-    )
-    .expect("the model's first worker says so");
+    let first = said(&known, "grpc://user:secret@a:1", &flags, &registry)
+        .expect("the model's first worker says so");
     assert!(
         first.contains("'stepfun-ai/Step-3.5-Flash'")
             && first.contains("'qwen3_tagged'")
@@ -481,13 +481,7 @@ fn the_registrys_table_over_the_flags_is_said_once_per_model_at_registration() {
         ))
         .expect("register");
     assert_eq!(
-        said(
-            &known,
-            "grpc://b:1",
-            ParserChoice::Symphony,
-            &flags,
-            &registry
-        ),
+        said(&known, "grpc://b:1", &flags, &registry),
         None,
         "the model's second worker"
     );
@@ -496,13 +490,7 @@ fn the_registrys_table_over_the_flags_is_said_once_per_model_at_registration() {
     let mut labeled = known.clone();
     labeled.reasoning_parser = Some("qwen3".to_string());
     assert_eq!(
-        said(
-            &labeled,
-            "grpc://a:1",
-            ParserChoice::Symphony,
-            &flags,
-            &fresh
-        ),
+        said(&labeled, "grpc://a:1", &flags, &fresh),
         None,
         "a worker whose labels select a reader"
     );
@@ -510,7 +498,6 @@ fn the_registrys_table_over_the_flags_is_said_once_per_model_at_registration() {
         said(
             &ModelCard::new("acme/ministral-3-14b-instruct-w4a16"),
             "grpc://a:1",
-            ParserChoice::Symphony,
             &flags,
             &fresh
         ),
@@ -521,7 +508,6 @@ fn the_registrys_table_over_the_flags_is_said_once_per_model_at_registration() {
         said(
             &ModelCard::new("Qwen/Qwen3-8B"),
             "grpc://a:1",
-            ParserChoice::Symphony,
             &flags,
             &fresh
         ),
@@ -535,103 +521,56 @@ fn the_registrys_table_over_the_flags_is_said_once_per_model_at_registration() {
         reasoning: None,
     };
     assert_eq!(
-        said(
-            &known,
-            "grpc://a:1",
-            ParserChoice::Symphony,
-            &tool_named,
-            &fresh
-        ),
+        said(&known, "grpc://a:1", &tool_named, &fresh),
         None,
         "flags that read first"
     );
     // ... and the table the registration publishes is the flags', not the registry's; for a
     // reasoning name alone, the registry's.
     assert_eq!(
-        symphony_table_of(
-            &known,
-            ParserChoice::Symphony,
-            ConnectionMode::Grpc,
-            &tool_named,
-            &[]
-        ),
+        symphony_table_of(&known, ConnectionMode::Grpc, &tool_named, &[]),
         Some("mistral_v13")
     );
     assert_eq!(
-        symphony_table_of(
-            &known,
-            ParserChoice::Symphony,
-            ConnectionMode::Grpc,
-            &flags,
-            &[]
-        ),
+        symphony_table_of(&known, ConnectionMode::Grpc, &flags, &[]),
         Some("qwen3")
     );
-    // A label that selects nothing (a reasoning name no table answers to) falls through to
-    // the flags and the registry as no label does, so the worker says it too.
-    let mut idle_label = known.clone();
-    idle_label.reasoning_parser = Some("deepseek_r1".to_string());
-    assert!(
-        said(
-            &idle_label,
-            "grpc://a:1",
-            ParserChoice::Symphony,
-            &flags,
-            &fresh
-        )
-        .is_some_and(|message| {
-            message.contains("'qwen3_tagged'") && message.contains("whose labels select no reader")
-        }),
-        "a label that selects nothing"
-    );
+    // A worker reasoning selector takes precedence over the fleet setting.
+    let mut labeled = known.clone();
+    labeled.reasoning_parser = Some("olmo3".to_string());
+    assert!(said(&labeled, "grpc://a:1", &flags, &fresh).is_none());
     assert_eq!(
-        said(
-            &known,
-            "grpc://a:1",
-            ParserChoice::Symphony,
-            &Names::default(),
-            &fresh
-        ),
+        said(&known, "grpc://a:1", &Names::default(), &fresh),
         None,
         "no flags"
     );
-    assert_eq!(
-        said(&known, "grpc://a:1", ParserChoice::Legacy, &flags, &fresh),
-        None,
-        "the legacy parsers"
-    );
 }
 
-/// Under `--parser symphony`, the registration of the first gRPC worker of a model that only a
+/// The registration of the first gRPC worker of a model that only a
 /// `--model-alias` gives a table says which alias gives which table, and a second message
 /// names every other alias of the model that names another table. The model's next worker, a
 /// parser flag, a parser label, an HTTP worker, a model none of whose aliases the registry
-/// knows and the legacy parser choice say nothing.
+/// knows say nothing.
 #[test]
 fn the_alias_that_gives_a_models_table_is_said_once_per_model_at_registration() {
     use crate::routers::grpc::regular::symphony::read_by_alias;
 
-    let by_alias = read_by_alias(
-        [
-            ("said-alias/Qwen3-8B", "house-said-01"),
-            ("said-alias/Llama-4-Scout-17B-16E-Instruct", "house-said-01"),
-            ("said-alias/a-house-name", "house-said-01"),
-            ("said-only/Qwen3-8B", "house-said-02"),
-            ("said-alias/another-house-name", "house-said-03"),
-        ],
-        None,
-        None,
-    );
+    let by_alias = read_by_alias([
+        ("said-alias/Qwen3-8B", "house-said-01"),
+        ("said-alias/Llama-4-Scout-17B-16E-Instruct", "house-said-01"),
+        ("said-alias/a-house-name", "house-said-01"),
+        ("said-only/Qwen3-8B", "house-said-02"),
+        ("said-alias/another-house-name", "house-said-03"),
+    ]);
     let two = ModelCard::new("house-said-01");
     let none = Names::default();
     let registry = WorkerRegistry::new();
     let grpc = ConnectionMode::Grpc;
-    let said = |card: &ModelCard, parser, mode, flags: &Names| {
-        read_by_an_alias(card, parser, mode, flags, &by_alias, &registry)
+    let said = |card: &ModelCard, mode, flags: &Names| {
+        read_by_an_alias(card, mode, flags, &by_alias, &registry)
     };
 
-    let (read, set_aside) =
-        said(&two, ParserChoice::Symphony, grpc, &none).expect("the model's first worker says so");
+    let (read, set_aside) = said(&two, grpc, &none).expect("the model's first worker says so");
     assert!(
         read.contains("table 'llama4' reads model 'house-said-01'")
             && read.contains("--model-alias 'said-alias/Llama-4-Scout-17B-16E-Instruct'"),
@@ -646,7 +585,7 @@ fn the_alias_that_gives_a_models_table_is_said_once_per_model_at_registration() 
         "{set_aside}"
     );
     let one = ModelCard::new("house-said-02");
-    let (read, set_aside) = said(&one, ParserChoice::Symphony, grpc, &none).expect("one alias");
+    let (read, set_aside) = said(&one, grpc, &none).expect("one alias");
     assert!(
         read.contains("table 'qwen3' reads model 'house-said-02'"),
         "{read}"
@@ -662,11 +601,10 @@ fn the_alias_that_gives_a_models_table_is_said_once_per_model_at_registration() 
     labeled.tool_parser = Some("mistral_v13".to_string());
     let unlisted = ModelCard::new("house-said-03");
     let http = ConnectionMode::Http;
-    assert_eq!(said(&two, ParserChoice::Symphony, grpc, &flag), None);
-    assert_eq!(said(&labeled, ParserChoice::Symphony, grpc, &none), None);
-    assert_eq!(said(&two, ParserChoice::Symphony, http, &none), None);
-    assert_eq!(said(&unlisted, ParserChoice::Symphony, grpc, &none), None);
-    assert_eq!(said(&two, ParserChoice::Legacy, grpc, &none), None);
+    assert_eq!(said(&two, grpc, &flag), None);
+    assert_eq!(said(&labeled, grpc, &none), None);
+    assert_eq!(said(&two, http, &none), None);
+    assert_eq!(said(&unlisted, grpc, &none), None);
 
     registry
         .register(Arc::new(
@@ -675,11 +613,7 @@ fn the_alias_that_gives_a_models_table_is_said_once_per_model_at_registration() 
                 .build(),
         ))
         .expect("register");
-    assert_eq!(
-        said(&two, ParserChoice::Symphony, grpc, &none),
-        None,
-        "the model's second worker"
-    );
+    assert_eq!(said(&two, grpc, &none), None, "the model's second worker");
 }
 
 fn make_app_context() -> Arc<AppContext> {
@@ -691,7 +625,7 @@ fn make_app_context() -> Arc<AppContext> {
 }
 
 fn app_context_with(router_config: RouterConfig) -> Arc<AppContext> {
-    app_context_for_tests(router_config, Arc::new(WorkerRegistry::new()), None)
+    app_context_for_tests(router_config, Arc::new(WorkerRegistry::new()))
 }
 
 /// A registration context for a disaggregated worker at a loopback URL.
@@ -1171,13 +1105,13 @@ fn parser_override_labels_flow_into_card() {
     let spec = WorkerSpec::new("http://worker:8080");
     let labels = HashMap::from([
         ("tool_parser".to_string(), "json".to_string()),
-        ("reasoning_parser".to_string(), "basic".to_string()),
+        ("reasoning_parser".to_string(), "mistral".to_string()),
         ("model_type".to_string(), "llama".to_string()),
     ]);
 
     let card = build_model_card("m", &spec, &labels, &HashMap::new());
     assert_eq!(card.tool_parser.as_deref(), Some("json"));
-    assert_eq!(card.reasoning_parser.as_deref(), Some("basic"));
+    assert_eq!(card.reasoning_parser.as_deref(), Some("mistral"));
 
     // Empty label values are treated as unset.
     let labels = HashMap::from([("tool_parser".to_string(), String::new())]);
@@ -1191,17 +1125,17 @@ fn explicit_card_parser_wins_over_labels() {
     // only fill gaps (same precedence as tokenizer_path).
     let mut spec = WorkerSpec::new("http://worker:8080");
     spec.models = openai_protocol::worker::WorkerModels::Single(Box::new(
-        ModelCard::new("m").with_tool_parser("pythonic"),
+        ModelCard::new("m").with_tool_parser("steptml"),
     ));
     let labels = HashMap::from([
         ("tool_parser".to_string(), "json".to_string()),
-        ("reasoning_parser".to_string(), "basic".to_string()),
+        ("reasoning_parser".to_string(), "mistral".to_string()),
     ]);
 
     let card = build_model_card("m", &spec, &labels, &HashMap::new());
-    assert_eq!(card.tool_parser.as_deref(), Some("pythonic"));
+    assert_eq!(card.tool_parser.as_deref(), Some("steptml"));
     // The explicit card left reasoning unset — the label fills it.
-    assert_eq!(card.reasoning_parser.as_deref(), Some("basic"));
+    assert_eq!(card.reasoning_parser.as_deref(), Some("mistral"));
 }
 
 /// An engine's own reasoning parser rides in its own label
@@ -1216,8 +1150,6 @@ fn an_engines_advertised_reasoning_parser_is_not_a_parser_override() {
     use openai_protocol::worker::GrammarStart;
     use smg_grpc_client::engine_labels::ServerInfo;
 
-    let tool_factory = tool_parser::ParserFactory::default();
-    let reasoning_factory = reasoning_parser::ParserFactory::default();
     let spec = WorkerSpec::new("grpc://engine:50051");
     for name in ["openai_gptoss", "kimi_k2", "qwen3", "glm45"] {
         let info = ServerInfo::Vllm(Box::new(
@@ -1238,14 +1170,8 @@ fn an_engines_advertised_reasoning_parser_is_not_a_parser_override() {
             "{name}: no override from the engine's fact"
         );
         assert_eq!(card.tool_parser, None);
-        validate_parser_overrides(
-            &card,
-            "grpc://engine:50051",
-            ParserChoice::Legacy,
-            Some(&tool_factory),
-            Some(&reasoning_factory),
-        )
-        .unwrap_or_else(|e| panic!("{name}: the worker must register: {e}"));
+        validate_parser_overrides(&card, "grpc://engine:50051")
+            .unwrap_or_else(|e| panic!("{name}: the worker must register: {e}"));
         assert_eq!(
             GrammarStart::from_label(labels.get(GrammarStart::LABEL).map(String::as_str)),
             GrammarStart::AfterReasoning,
@@ -1255,88 +1181,42 @@ fn an_engines_advertised_reasoning_parser_is_not_a_parser_override() {
 }
 
 #[test]
-fn a_symphony_table_is_a_parser_override_under_parser_symphony_alone() {
-    let tool_factory = tool_parser::ParserFactory::default();
-    let reasoning_factory = reasoning_parser::ParserFactory::default();
-    let mut card = ModelCard::new("m");
+fn worker_overrides_accept_a_symphony_table_for_both_channels() {
+    let mut card = ModelCard::new("served-name");
     card.tool_parser = Some("ling".to_string());
     card.reasoning_parser = Some("ling".to_string());
-    let check = |card: &ModelCard, parser| {
-        validate_parser_overrides(
-            card,
-            "http://w:1",
-            parser,
-            Some(&tool_factory),
-            Some(&reasoning_factory),
-        )
-    };
-    assert!(check(&card, ParserChoice::Symphony).is_ok());
-    let err = check(&card, ParserChoice::Legacy).expect_err("a table is no legacy parser");
-    assert!(
-        err.contains("'ling'") && err.contains("--parser symphony"),
-        "{err}"
-    );
-    // A table no legacy parser shares binds the other override to the same table.
-    card.reasoning_parser = Some("qwen3".to_string());
-    let err = check(&card, ParserChoice::Symphony).expect_err("bound to the table");
-    assert!(
-        err.contains("is no legacy tool-call parser's name") && err.contains("same table"),
-        "{err}"
-    );
-    // A name both registries have passes under either parser.
+    assert!(validate_parser_overrides(&card, "grpc://w:1").is_ok());
+
     card.tool_parser = Some("kimi_k3".to_string());
     card.reasoning_parser = Some("kimi_k3".to_string());
-    assert!(check(&card, ParserChoice::Symphony).is_ok());
-    assert!(check(&card, ParserChoice::Legacy).is_ok());
-    // A legacy parser's name of the other kind that no table answers to is unknown, and
-    // the refusal names the kind whose registry lacks it.
-    card.tool_parser = None;
-    card.reasoning_parser = Some("pythonic".to_string());
-    let err = check(&card, ParserChoice::Symphony).expect_err("unknown");
-    assert!(
-        err.contains("neither a legacy reasoning parser nor a Symphony table"),
-        "{err}"
-    );
+    assert!(validate_parser_overrides(&card, "grpc://w:1").is_ok());
 }
 
 #[test]
 fn unknown_parser_override_fails_validation() {
-    let tool_factory = tool_parser::ParserFactory::default();
-    let reasoning_factory = reasoning_parser::ParserFactory::default();
-
     // No overrides → nothing to validate.
     let card = ModelCard::new("m");
-    assert!(validate_parser_overrides(
-        &card,
-        "http://w:1",
-        ParserChoice::Legacy,
-        Some(&tool_factory),
-        Some(&reasoning_factory)
-    )
-    .is_ok());
+    assert!(validate_parser_overrides(&card, "http://w:1").is_ok());
 
     // Known tool parser passes; unknown names fail loudly.
     let card = ModelCard::new("m").with_tool_parser("json");
-    assert!(validate_parser_overrides(
-        &card,
-        "http://w:1",
-        ParserChoice::Legacy,
-        Some(&tool_factory),
-        None
-    )
-    .is_ok());
+    assert!(validate_parser_overrides(&card, "http://w:1").is_ok());
+
+    for name in ["passthrough", "qwen_xml", "glm45"] {
+        for card in [
+            ModelCard::new("m").with_tool_parser(name),
+            ModelCard::new("m").with_reasoning_parser(name),
+        ] {
+            let refusal = validate_parser_overrides(&card, "grpc://w:1").unwrap_err();
+            assert!(refusal.contains(name), "{refusal}");
+        }
+    }
 
     // The refusal names the worker through the mask: a credential in its
     // address is in no refusal (the helper masks, so no caller can forget).
     let card = ModelCard::new("m").with_tool_parser("definitely-not-a-parser");
-    let err = validate_parser_overrides(
-        &card,
-        "http://user:secret@w:1",
-        ParserChoice::Legacy,
-        Some(&tool_factory),
-        None,
-    )
-    .expect_err("unknown tool parser must fail registration");
+    let err = validate_parser_overrides(&card, "http://user:secret@w:1")
+        .expect_err("unknown tool parser must fail registration");
     assert!(err.contains("definitely-not-a-parser"), "{err}");
     assert!(
         err.contains("http://***@w:1") && !err.contains("secret"),
@@ -1344,24 +1224,12 @@ fn unknown_parser_override_fails_validation() {
     );
 
     let card = ModelCard::new("m").with_reasoning_parser("definitely-not-a-parser");
-    let err = validate_parser_overrides(
-        &card,
-        "http://user:secret@w:1",
-        ParserChoice::Legacy,
-        None,
-        Some(&reasoning_factory),
-    )
-    .expect_err("unknown reasoning parser must fail registration");
+    let err = validate_parser_overrides(&card, "http://user:secret@w:1")
+        .expect_err("unknown reasoning parser must fail registration");
     assert!(err.contains("definitely-not-a-parser"), "{err}");
     assert!(
         err.contains("http://***@w:1") && !err.contains("secret"),
         "{err}"
-    );
-
-    // Absent factories skip validation (parsers unused in that config).
-    let card = ModelCard::new("m").with_tool_parser("definitely-not-a-parser");
-    assert!(
-        validate_parser_overrides(&card, "http://w:1", ParserChoice::Legacy, None, None).is_ok()
     );
 }
 

@@ -1,5 +1,6 @@
 //! A pair plan over the fleet: a request at either phase is answered its
-//! prefill for both sides.
+//! prefill for both sides. A handle asked over a link asks its decode again
+//! of the served controller.
 
 use std::time::Instant;
 
@@ -19,6 +20,12 @@ use crate::{
 
 /// The model the pair's engines serve.
 const PAIRED: &str = "fleet-paired-model";
+
+/// The requests the case holds on the decode side's engine: more than it
+/// asks pairs. A pair's decode stands in the controller's counts of sends
+/// from its issue until its worker's next report, though the pair is given
+/// up unsent. The case asks its pairs faster than an engine reports.
+const HELD_DECODES: u32 = HELD + ASKS as u32;
 
 /// The pair's fleet: two engines prefill and two decode, each of one rank
 /// on the first wire.
@@ -123,6 +130,10 @@ async fn paired(harness: &mut Harness, ask: DecideRequest) -> Result<(Picked, Pi
 /// sides, over a fleet of its own: two engines that prefill and two that
 /// decode. Each side's worker is the one whose engine reports no requests,
 /// and the answer's two leases are one id's.
+///
+/// Each pair is given up unsent, and its decode stays in the count of sends
+/// until its engine's next report. The decode that reports no requests is
+/// still the lighter one at every ask ([`HELD_DECODES`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engines_told() {
     let case = async {
@@ -133,13 +144,16 @@ async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engin
             .expect("the pair's fleet registers");
         let (held_prefill, idle_prefill) = (engines[0], engines[1]);
         let (idle_decode, held_decode) = (engines[2], engines[3]);
-        let sides = [(Role::Prefill, held_prefill), (Role::Decode, held_decode)];
+        let sides = [
+            (Role::Prefill, held_prefill, HELD),
+            (Role::Decode, held_decode, HELD_DECODES),
+        ];
         harness.feed();
         within(
             "each side's rows are healthy and hold a load report",
             PROBE_INTERVAL + POLL_INTERVAL + ROOM,
             || {
-                sides.iter().all(|&(side, _)| {
+                sides.iter().all(|&(side, ..)| {
                     harness.pool(PAIRED, side).is_ok_and(|pool| {
                         pool.len() == 2 && pool.iter().all(|row| row.healthy && row.load.is_some())
                     })
@@ -151,9 +165,9 @@ async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engin
 
         // One engine of each side holds requests: its own report says so,
         // and no other row of its side reads them.
-        for (_, held) in sides {
+        for (_, held, count) in sides {
             harness
-                .hold(held, HELD as usize)
+                .hold(held, count as usize)
                 .await
                 .expect("the held requests");
         }
@@ -161,11 +175,11 @@ async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engin
             "each side's held engine reads its requests, and no other",
             POLL_INTERVAL + POLL_INTERVAL + ROOM,
             || {
-                sides.iter().all(|&(side, held)| {
+                sides.iter().all(|&(side, held, count)| {
                     harness.pool(PAIRED, side).is_ok_and(|pool| {
                         pool.iter().all(|row| {
                             row.load
-                                .is_some_and(|load| (load.running == HELD) == (row.engine == held))
+                                .is_some_and(|load| (load.running == count) == (row.engine == held))
                         })
                     })
                 })
@@ -204,6 +218,117 @@ async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engin
                 "a pair's decode side leaves the engine that holds requests: {decode:?}"
             );
         }
+        harness.stop().await.expect("a clean stop");
+    };
+    tokio::time::timeout(CASE, Box::pin(case))
+        .await
+        .expect("the case ends inside its outer bound");
+}
+
+/// A handle its host asked over a link asks its decode again of a served
+/// controller. The request states its later decode, so the pair plan's
+/// answer comes under the prefill's lease alone and the decode stands
+/// chosen. Behind the prefill's dispatch the handle's own call is answered
+/// a decode of the fleet behind the prefill the handle holds, and that
+/// decode's dispatch books it. The two sides' ends leave no lease of the
+/// gateway on the store's file.
+///
+/// The handle asks until a call takes the decode. The dispatch rides the
+/// session's stream and the call its own, so a call can reach the
+/// controller first: it is then refused, and the decode stands chosen
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handle_over_a_link_asks_its_decode_again_of_a_served_controller() {
+    use smg_grand_central::{
+        engine::{InProcess, Phase, Request, RequestFacts},
+        service::client::Link,
+        tracking::{DecisionGuard, Outcome, Side as Ended, TransportClass},
+    };
+    use tonic::transport::Endpoint;
+
+    const ASKER: &str = "fleet-pair-handle";
+    let case = async {
+        let mut harness = Harness::start().await.expect("the harness starts");
+        let engines = harness
+            .register(&PAIR_FLEET)
+            .await
+            .expect("the pair's fleet registers");
+        harness.feed();
+        within(
+            "each side's rows are healthy",
+            PROBE_INTERVAL + POLL_INTERVAL + ROOM,
+            || {
+                [Role::Prefill, Role::Decode].into_iter().all(|side| {
+                    harness
+                        .pool(PAIRED, side)
+                        .is_ok_and(|pool| pool.len() == 2 && pool.iter().all(|row| row.healthy))
+                })
+            },
+        )
+        .await
+        .expect("the pair's fleet turns ready");
+        let document = serde_json::from_str(PAIR_PLAN).expect("a well-formed document");
+        harness
+            .apply_document(document)
+            .expect("the pair plan's document applies");
+        let endpoint = Endpoint::from_shared(format!("http://{}", harness.gateway()));
+        let endpoint = endpoint.expect("the gateway scope's address");
+        let link = Box::pin(Link::connect(endpoint, ASKER)).await;
+        let link = link.expect("the link's session");
+
+        let mut asked = Request::of(b"pair-held", {
+            let mut facts = RequestFacts::default();
+            facts.model = PAIRED;
+            facts.phase = Phase::Prefill;
+            facts.budget_micros = 5_000_000;
+            facts
+        });
+        asked.constraints.decode_later = true;
+        let started = Instant::now();
+        let held = Box::pin(DecisionGuard::<&InProcess>::asked(
+            &link, &asked, started, ROOM,
+        ))
+        .await;
+        let mut handle = held.expect("the controller's decision");
+        assert!(handle.decode_chosen(), "the prefill's lease alone");
+        let first = handle.take(0).expect("a pair's first target");
+        handle.dispatched(Instant::now());
+
+        let until = Instant::now() + ROOM;
+        let taken = loop {
+            let again = Box::pin(handle.asked_decode(&asked, Instant::now(), ROOM)).await;
+            if let Some(taken) = again.expect("the call is in turn") {
+                break taken;
+            }
+            assert!(
+                handle.decode_chosen(),
+                "a call the controller refuses leaves the decode chosen"
+            );
+            assert!(Instant::now() < until, "the controller picks a decode");
+        };
+        assert_eq!(taken.id, first.id, "behind the prefill the handle holds");
+        let decode = taken.pair.expect("a decode").decode_id;
+        let (engine, _) = harness.named(decode.0).expect("a row of the fleet");
+        assert!(engines[2..].contains(&engine), "an engine that decodes");
+        assert!(!handle.decode_chosen());
+        let filed = harness.leases(ASKER);
+        assert_eq!(
+            filed, 1,
+            "the pick is issued under the lease the call named"
+        );
+        handle.dispatched_decode(Instant::now());
+        let decoded = Outcome::reported(0, TransportClass::Ok).with_served(Ended::Decode, decode);
+        handle.completed(&decoded, Instant::now());
+        let prefilled =
+            Outcome::reported(0, TransportClass::Ok).with_served(Ended::Prefill, first.id);
+        handle.completed(&prefilled, Instant::now());
+        within("both ends leave the store's file", ROOM, || {
+            harness.leases(ASKER) == 0
+        })
+        .await
+        .expect("the two sides' ends end the pair's lease");
+        assert!(link.stands());
+        drop(link);
         harness.stop().await.expect("a clean stop");
     };
     tokio::time::timeout(CASE, Box::pin(case))

@@ -6,13 +6,9 @@ use smg_worker::identity::basic::WorkerType;
 use super::*;
 use crate::routers::grpc::{
     backend_client::BasicWorkerBuilder,
-    testing::{forced_call_on_a_thinking_prompt, worker},
+    testing::worker,
     utils::{chat_utils, message_utils},
 };
-
-/// A parser that registers a reasoning prefix, so a forced call on a
-/// thinking prompt takes the shape the worker's engine needs.
-const PARSER: &str = "glm47_moe";
 
 /// The worker's constrained-decoding policy comes off its spec first, then
 /// its `constrained_decoding` label; the decode worker's under PD; a
@@ -162,107 +158,30 @@ fn the_structural_tag_vocabulary_follows_the_label_of_the_decode_worker() {
 /// starts the grammar; no selection, no label or another value is unknown.
 #[test]
 fn grammar_start_comes_from_the_workers_label() {
-    assert_eq!(grammar_start_for(None), GrammarStart::Unknown);
-    assert_eq!(grammar_start_for(Some(&worker(&[]))), GrammarStart::Unknown);
+    assert_eq!(WorkerDecoding::of(None).start, GrammarStart::Unknown);
     assert_eq!(
-        grammar_start_for(Some(&worker(&[(
+        WorkerDecoding::of(Some(&worker(&[]))).start,
+        GrammarStart::Unknown
+    );
+    assert_eq!(
+        WorkerDecoding::of(Some(&worker(&[(
             "constrained_decoding_start",
             "after_reasoning"
-        )]))),
+        )])))
+        .start,
         GrammarStart::AfterReasoning
     );
     assert_eq!(
-        grammar_start_for(Some(&worker(&[(
+        WorkerDecoding::of(Some(&worker(&[(
             "constrained_decoding_start",
             "first_token"
-        )]))),
+        )])))
+        .start,
         GrammarStart::FirstToken
     );
     assert_eq!(
-        grammar_start_for(Some(&worker(&[("constrained_decoding_start", "later")]))),
+        WorkerDecoding::of(Some(&worker(&[("constrained_decoding_start", "later")]))).start,
         GrammarStart::Unknown
-    );
-}
-
-/// A forced call's tag on a thinking prompt takes the shape the selected
-/// worker's engine needs: the bare calls behind a reasoning parser's gate,
-/// the thought block then the calls from the first token, and the
-/// free-text prefix it was built with where the worker does not say.
-#[test]
-fn tool_constraints_take_the_shape_the_workers_engine_needs() {
-    let factory = ToolParserFactory::new();
-    let parser = Some(PARSER);
-    let built = forced_call_on_a_thinking_prompt(&factory, PARSER);
-    let built_tag: Value = serde_json::from_str(&built.1).unwrap();
-    assert_eq!(built_tag["format"]["type"], "sequence");
-
-    let shape = |labels: &[(&str, &str)]| -> (Value, bool) {
-        let (shaped, first_token) = tool_constraints_for_worker(
-            &factory,
-            parser,
-            Some(built.clone()),
-            Some(&worker(labels)),
-        )
-        .unwrap();
-        let (kind, value) = shaped.expect("the constraint stays");
-        assert_eq!(kind, "structural_tag");
-        (serde_json::from_str(&value).unwrap(), first_token)
-    };
-    let (deferred, led) = shape(&[("constrained_decoding_start", "after_reasoning")]);
-    assert!(!led, "nothing led the bare calls");
-    assert_eq!(
-        deferred["format"]["type"], "triggered_tags",
-        "nothing precedes the calls: {deferred}"
-    );
-    assert_eq!(deferred["format"]["at_least_one"], true);
-    let (first_token, led) = shape(&[("constrained_decoding_start", "first_token")]);
-    assert!(led, "the thought block led the calls for the first token");
-    assert_eq!(first_token["format"]["type"], "sequence");
-    assert_eq!(first_token["format"]["elements"][0]["type"], "tag");
-    assert_eq!(first_token["format"]["elements"][0]["end"], "</think>");
-    assert_eq!(
-        first_token["format"]["elements"][1],
-        built_tag["format"]["elements"][1]
-    );
-    assert_eq!(
-        shape(&[]),
-        (built_tag, false),
-        "a worker that does not say keeps the shape that fits both"
-    );
-
-    // A parser without a reasoning prefix leaves the tag as built, on any
-    // start: nothing led it, so it starts where the engine does.
-    assert_eq!(
-        tool_constraints_for_worker(
-            &factory,
-            Some("mistral"),
-            Some(built.clone()),
-            Some(&worker(&[("constrained_decoding_start", "first_token")]))
-        )
-        .unwrap(),
-        (Some(built.clone()), false),
-        "a parser without a prefix leads nothing"
-    );
-    // Nothing else is touched: no selection, a JSON-schema constraint, no constraint.
-    assert_eq!(
-        tool_constraints_for_worker(&factory, parser, Some(built.clone()), None).unwrap(),
-        (Some(built.clone()), false)
-    );
-    let schema = ("json_schema".to_string(), "{}".to_string());
-    assert_eq!(
-        tool_constraints_for_worker(
-            &factory,
-            parser,
-            Some(schema.clone()),
-            Some(&worker(&[("constrained_decoding_start", "first_token")]))
-        )
-        .unwrap(),
-        (Some(schema), false),
-        "a schema is not led: it starts where the engine does"
-    );
-    assert_eq!(
-        tool_constraints_for_worker(&factory, parser, None, Some(&worker(&[]))).unwrap(),
-        (None, false)
     );
 }
 
@@ -703,15 +622,59 @@ fn thinking_prompt_tokenizer() -> llm_tokenizer::TiktokenTokenizer {
 /// The reasoning and the answer a fresh qwen3 parser, armed or not, finds
 /// in a completion that closes its reasoning and then answers.
 fn reasoning_and_answer(armed: bool) -> (String, String) {
-    let factory = ReasoningParserFactory::new();
-    let mut parser = create_reasoning_parser(&factory, Some("qwen3"), "m").expect("qwen3 parser");
-    if armed {
-        parser.mark_reasoning_started();
-    }
-    let parsed = parser
-        .detect_and_parse_reasoning(" check.</think>Done")
-        .expect("parsed");
-    (parsed.reasoning_text, parsed.normal_text)
+    use symphony::{
+        adapt::chat, CallSyntax, Declared, Engine, EngineFinish, Events, Input, Parser as _,
+        TokenSpan,
+    };
+    let mut engine = Engine::new(
+        symphony::formats::qwen3(CallSyntax::Json),
+        Declared::default(),
+    );
+    let mut events = Events::new();
+    let prompt = if armed {
+        "<|im_start|>assistant\n<think>\n"
+    } else {
+        "<|im_start|>assistant\n"
+    };
+    engine
+        .feed(
+            Input::Prompt {
+                token_ids: &[],
+                text: prompt,
+            },
+            &mut events,
+        )
+        .unwrap();
+    let text = " check.</think>Done";
+    let span = [TokenSpan {
+        token_id: 1,
+        start: 0,
+        end: text.len(),
+        continued: false,
+    }];
+    engine
+        .feed(
+            Input::Delta {
+                token_ids: &[1],
+                text,
+                spans: &span,
+            },
+            &mut events,
+        )
+        .unwrap();
+    engine
+        .feed(
+            Input::End {
+                finish: EngineFinish::Stop,
+            },
+            &mut events,
+        )
+        .unwrap();
+    let message = chat::message(0, &events).message;
+    (
+        message.reasoning_content.unwrap_or_default(),
+        message.content.unwrap_or_default(),
+    )
 }
 
 /// Where the template cannot continue a Messages prefill, the prompt ends
@@ -1178,106 +1141,4 @@ fn thinking_mode_kwargs_map_to_tristate_pref() {
         None
     );
     assert_eq!(extract_thinking_from_kwargs(None, None, &tok), None);
-}
-
-#[test]
-fn create_reasoning_parser_returns_independent_instances() {
-    let factory = ReasoningParserFactory::new();
-
-    // qwen3 starts with in_reasoning=false (explicit <think> required).
-    let mut a =
-        create_reasoning_parser(&factory, None, "qwen3").expect("qwen3 has a reasoning parser");
-    let mut b =
-        create_reasoning_parser(&factory, None, "qwen3").expect("qwen3 has a reasoning parser");
-
-    // Each call returns an independent instance: state mutated on one parser
-    // must not leak into the other (the shared pooled parser the non-streaming
-    // path used to take would have violated this).
-    a.mark_reasoning_started();
-    assert!(a.is_in_reasoning());
-    assert!(!b.is_in_reasoning());
-
-    // The untouched instance still parses a full document correctly.
-    let rb = b
-        .detect_and_parse_reasoning("<think>reasoning</think>answer")
-        .unwrap();
-    assert_eq!(rb.normal_text, "answer");
-    assert_eq!(rb.reasoning_text, "reasoning");
-}
-
-#[test]
-fn create_reasoning_parser_honors_configured_parser() {
-    let factory = ReasoningParserFactory::new();
-
-    let parser = create_reasoning_parser(&factory, Some("qwen3"), "unknown-model")
-        .expect("configured qwen3 parser exists");
-    assert_eq!(parser.model_type(), "qwen3");
-    assert!(check_reasoning_parser_availability(
-        &factory,
-        Some("qwen3"),
-        "unknown-model",
-    ));
-    for configured in [None, Some("unknown-parser")] {
-        assert!(!check_reasoning_parser_availability(
-            &factory,
-            configured,
-            "unknown-model",
-        ));
-    }
-}
-
-#[test]
-fn gemma4_rendered_prompt_state_follows_actual_parser_selection() {
-    let factory = ReasoningParserFactory::new();
-    for configured in [Some("gemma4"), None, Some("unknown-parser")] {
-        assert!(check_reasoning_parser_availability(
-            &factory,
-            configured,
-            "google/gemma-4-serve",
-        ));
-        for (prompt, expected) in [
-            ("<|im_start|>model\n", false),
-            ("<|im_start|>model<|channel>thought\n", true),
-            ("<|im_start|>model<|channel>thought\nplan<channel|>", false),
-        ] {
-            assert_eq!(
-                rendered_prompt_reasoning_in_prefill(
-                    &factory,
-                    configured,
-                    "google/gemma-4-serve",
-                    prompt,
-                ),
-                Some(expected),
-                "configured={configured:?}, prompt={prompt:?}"
-            );
-        }
-    }
-    // A valid override wins over the model; other models keep their defaults.
-    for (configured, model) in [(Some("qwen3"), "gemma-4"), (None, "qwen3")] {
-        assert_eq!(
-            rendered_prompt_reasoning_in_prefill(
-                &factory,
-                configured,
-                model,
-                "<|channel>thought\n",
-            ),
-            None
-        );
-    }
-}
-
-#[test]
-fn inkling_parser_requires_special_tokens() {
-    let factory = ReasoningParserFactory::new();
-
-    assert!(reasoning_parser_requires_special_tokens(
-        &factory,
-        Some("inkling"),
-        "served-model"
-    ));
-    assert!(!reasoning_parser_requires_special_tokens(
-        &factory,
-        Some("qwen3"),
-        "served-model"
-    ));
 }
