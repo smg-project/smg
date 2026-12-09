@@ -424,7 +424,7 @@ impl Gateway {
     ///
     /// A request under a watch ([`placement::watched`]) is drawn its family
     /// here. Put back, it keeps that family: another family's pools do not
-    /// fit the place it holds at the front of its queue.
+    /// fit the place that its ticket holds in its queue.
     fn by_labelled_workers(
         &self,
         model: Option<&str>,

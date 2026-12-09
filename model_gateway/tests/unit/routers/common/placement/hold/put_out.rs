@@ -6,15 +6,15 @@
 //! the route a second time where the request is put back.
 //!
 //! Put out while its client has received nothing, a request is put back:
-//! its first run ends, it waits at the front of its own queue, and its
-//! second run answers it. Six cases hold that: ahead of the answer's
-//! head, for a pair, at a ticket's turn, ahead of a tool loop's first
-//! tool, and for a stream ahead of its first frame, whose head the watch
-//! holds until then. A request is put back once: nobody puts its second
-//! run out. Two cases are of a whole answer that stands ready beside the
-//! put-out: it goes, with its tenant's one charge, and nothing runs again.
-//! One is of a tool loop whose first model call settled beside the put-out:
-//! it goes on to its tool.
+//! its first run ends, it waits first among the waiting requests of its own
+//! priority in its queue, and its second run answers it. Six cases hold
+//! that: ahead of the answer's head, for a pair, at a ticket's turn, ahead
+//! of a tool loop's first tool, and for a stream ahead of its first frame,
+//! whose head the watch holds until then. A request is put back once:
+//! nobody puts its second run out. Two cases are of a whole answer that
+//! stands ready beside the put-out: it goes, with its tenant's one charge,
+//! and nothing runs again. One is of a tool loop whose first model call
+//! settled beside the put-out: it goes on to its tool.
 //!
 //! Four cases are of what a put-back carries: the tenant's reservation of
 //! a request and of a stream whose head is held, the charge of a stream

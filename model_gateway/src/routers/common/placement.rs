@@ -2261,9 +2261,9 @@ struct Watch {
     /// The wait of the call that placed, where the engine listed the
     /// request as one that a queue with `can_preempt` may put out.
     wait: std::cell::Cell<Option<Preemptible>>,
-    /// The engine's word for the request that was put back, a ticket that
-    /// stands first in its own queue, until the first placing call of its
-    /// second run answers by it.
+    /// The engine's word for the request that was put back: a ticket, first
+    /// among the waiting requests of its own priority in its queue. It stays
+    /// until the first placing call of its second run answers by it.
     back: std::cell::Cell<Option<Unplaced>>,
     /// The request was put back: its second run is under way ([`again`]).
     again: std::cell::Cell<bool>,
@@ -2316,9 +2316,9 @@ fn watch<R>(ask: impl FnOnce(&Watch) -> R) -> Option<R> {
 ///
 /// The first placing call of a request that was put back asks the engine
 /// nothing. Its answer is the engine's word for the put-back, a ticket
-/// that stands first in the request's own queue: the route's hold keeps it
-/// and waits for its turn, as for any ticket ([`RequestHold`]). No call of
-/// that second run is listed: a request is put back once.
+/// first among the waiting requests of its own priority in its queue: the
+/// route's hold keeps it and waits for its turn ([`RequestHold`]). No call
+/// of that second run is listed: a request is put back once.
 ///
 /// Outside a watch the call is `placing` alone: nobody would hear the
 /// request being put out, so it is never listed. Under a spec whose queues
@@ -2364,14 +2364,14 @@ fn taken_back() -> Option<Unplaced> {
 /// A request whose client has received nothing is put back. The watch ends
 /// the route's work there: the call to its worker ends, and the placement
 /// with it, whose end hands the request's room on. The engine filed the
-/// request a ticket, first in its own queue, and the watch runs `route`
-/// again on the copy of `body` it kept. That run's first placing call is
-/// answered the ticket ([`consenting`]), so its route waits for the turn
-/// and asks again, as for any held request: the client waits on and is
-/// answered by that run. The wait lives until then: dropped ahead of the
-/// turn's taking, it gives the ticket up. The copy goes where a placing
-/// call placed the request and the engine listed it nowhere, and where the
-/// answer leaves.
+/// request a ticket, first among the waiting requests of its own priority
+/// in its queue, and the watch runs `route` again on the copy of `body` it
+/// kept. That run's first placing call is answered the ticket
+/// ([`consenting`]), so its route waits for the turn and asks again, as for
+/// any held request: the client waits on and is answered by that run. The
+/// wait lives until then: dropped ahead of the turn's taking, it gives the
+/// ticket up. The copy goes where a placing call placed the request and the
+/// engine listed it nowhere, and where the answer leaves.
 ///
 /// The second run is the route's whole work again, so each act of a route
 /// ahead of its commit point is one of two kinds. It is safe to repeat: it

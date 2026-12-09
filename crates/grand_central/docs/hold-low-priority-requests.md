@@ -603,7 +603,7 @@ So as many held requests as the scheduler's cap allows are placed together, and 
 |---|---|
 | The hold is full, or the request's queue is at its `size`. | 429, code `policy_hold_full`, with `Retry-After`. |
 | The request waited past its queue's `timeout_ms`. | 429, code `policy_hold_timeout`, with `Retry-After`. |
-| A request of a queue with `can_preempt` put this placed request out while its client had received nothing: ahead of a whole answer, or ahead of a stream's first chunk. | No refusal. The gateway stops the request at its worker, and it waits again at the front of its queue. A stream's head waits for its first chunk. |
+| A request of a queue with `can_preempt` put this placed request out while its client had received nothing: ahead of a whole answer, or ahead of a stream's first chunk. | No refusal. It is stopped at its worker and waits again, first among the waiting requests of its own priority in its queue. A stream's head waits for that chunk. |
 | The same, behind a stream's first chunk, where the request's queue says `preemptible: always`. | An event on its way goes whole, then the stream ends with its API's error event under the code `policy_preempted`. A stream that is no event stream is cut. |
 | The same, for a request that cannot be put back: the gateway is under a controller, or the engine could file the request no ticket. | 503, code `policy_preempted`, with `X-SMG-Preempted: true` and a `Retry-After` of 1 second. Under a controller no stream is put out behind its head. |
 | The gateway shuts down. | 503, code `server_shutting_down`, with `Retry-After`. |
@@ -616,6 +616,9 @@ A stream that a queue may put out sends its 200 head with its first chunk, not a
 Until then its client reads nothing, and no keep-alive comment either.
 A client or a proxy that times out on a silent connection now counts the wait for the first chunk.
 That holds on a gateway with no controller, for a request whose queue says `before_first_byte` or `always` under a queue with `can_preempt`.
+
+Under `always` an event stream that is put out inside an event sends the rest of that event first, up to 1 MiB.
+It waits for that rest with no bound in time: until its worker sends on, ends or fails.
 
 Some requests differ where the gateway reaches its workers over gRPC.
 For example, a `/v1/responses` request sent with `background: true` and without `stream: true` is answered `queued` before it can be held, unless `--max-background-responses` is 0.

@@ -476,7 +476,7 @@ const SINGLE_AND_PAIR: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
 
 /// A request that a queue of the policy spec put back is drawn the family
 /// of its first run at every draw of its second run: another family's
-/// pools do not fit the place it holds at the front of its queue. A first
+/// pools do not fit the place that its ticket holds in its queue. A first
 /// run is drawn by the weights, so requests differ in their families.
 /// Where its family lost its workers, the second run is drawn by the
 /// weights of the others.

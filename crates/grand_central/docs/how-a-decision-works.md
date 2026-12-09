@@ -134,7 +134,7 @@ The gateway's answers:
 - A full hold answers 429 `policy_hold_full`, as does a queue at its own `size`, and a wait that ran out answers 429 `policy_hold_timeout`.
   Both carry `Retry-After`.
 - A placed request that a queue with `can_preempt` puts out while its client has received nothing reads no refusal.
-  The gateway stops it at its worker, and it waits again at the front of its own queue.
+  The gateway stops it at its worker, and it waits again, first among the waiting requests of its own priority in its queue.
 - Where it cannot be put back it answers 503 `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
   That is under a controller, or where the engine could file no ticket.
   Under `preemptible: always` a stream that sent a chunk ends with its API's error event, under the same code.
