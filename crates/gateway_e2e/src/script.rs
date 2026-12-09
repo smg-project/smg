@@ -118,8 +118,13 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                 let requests = requests(send, bed, client).with_context(at)?;
                 // What the workers this send's requests go to have counted
                 // so far: the worker a send names, or all of them together.
+                // A read send to the gateway is held against no count, and
+                // reads none.
                 let to = send.to.as_deref();
-                let before = counted(bed, client, to).await?;
+                let before = match (to, send.open) {
+                    (None, false) => 0,
+                    _ => counted(bed, client, to).await.with_context(at)?,
+                };
                 let sent = u64::from(send.count);
                 if send.open {
                     for (number, request) in requests.into_iter().enumerate() {
@@ -153,7 +158,7 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                     // generation route, as a body over its size limit, is
                     // none of them, and its answer is still read against
                     // the cell.
-                    let now = counted(bed, client, to).await?;
+                    let now = counted(bed, client, to).await.with_context(at)?;
                     let rise = own_rise(worker, before, now, sent).with_context(at)?;
                     *own.entry(worker).or_default() += rise;
                 }
@@ -233,6 +238,13 @@ async fn counted(bed: &Bed, client: &Client, to: Option<&str>) -> Result<u64> {
 /// the step at once: one that was refused reaches no worker. A request that
 /// the gateway holds back reaches none either, and fails the step when the
 /// time is up.
+///
+/// For a send to the gateway the sum counts on each request reaching one
+/// worker, once. A request that the gateway tried again at a second worker
+/// would be counted twice, and the wait could end with another request of
+/// the step still on its way: so the cell file's check refuses an open
+/// send to a gateway that retries. A request to a pair would be counted
+/// twice as well, and no cell has a pair yet.
 async fn until_counted(
     bed: &mut Bed,
     client: &Client,

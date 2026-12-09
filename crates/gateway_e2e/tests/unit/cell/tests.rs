@@ -415,9 +415,9 @@ fn a_send_to_a_worker_and_a_count_stand_behind_an_open_send_to_the_gateway() {
     // of the gateway is on its way behind it: a worker's count tells the
     // script's own requests, and what the script's end reads has settled.
     // So the cell file asks for no step between them.
-    let cell = parse(
-        "
+    let text = "
 shows: A cell.
+gateway: { args: [--disable-retries] }
 workers: [{ name: only }]
 script:
   - send: { as: held, count: 2, open: true }
@@ -426,10 +426,24 @@ expect:
   - answers: { of: direct, status: 200 }
   - received: { only: 2 }
   - metric: { name: smg_worker_requests_total, min: 2 }
-",
-    )
-    .unwrap();
+";
+    let cell = parse(text).unwrap();
     assert_eq!((cell.script.len(), cell.expect.len()), (2, 3));
+
+    // The arrival of such requests is read off the workers' counts, and a
+    // request that the gateway tried again at a second worker would be
+    // counted twice: a gateway that retries is refused. A worker itself
+    // counts each request once, whatever the gateway does.
+    let retrying = text.replace("gateway: { args: [--disable-retries] }\n", "");
+    let refused = refusal(&retrying);
+    assert!(
+        refused.contains(
+            "step 1 of the script: an open send to the gateway needs `--disable-retries` among \
+             the gateway's arguments"
+        ),
+        "{refused}"
+    );
+    parse(&retrying.replace("count: 2, open: true", "to: only, count: 2, open: true")).unwrap();
 }
 
 #[test]

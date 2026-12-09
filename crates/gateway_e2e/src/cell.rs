@@ -34,6 +34,11 @@ pub const CELL_FILE: &str = "cell.yaml";
 pub const SPEC_FILE: &str = "spec.yaml";
 /// The placeholder that stands for a request's number in its send, from 0.
 pub const REQUEST_NUMBER: &str = "n";
+/// The gateway's flag that turns its retries off. A cell that leaves
+/// requests to the gateway open passes it: the wait for such requests adds
+/// up the workers' counts, and a request that the gateway tried again at a
+/// second worker would be counted twice.
+const NO_RETRIES: &str = "--disable-retries";
 
 /// One cell, as its file states it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -527,11 +532,17 @@ impl Cell {
         // The sends whose answers are read, and the ones that stay open.
         let mut read = BTreeSet::new();
         let mut open = BTreeSet::new();
+        let retries = !self.gateway.args.iter().any(|arg| arg == NO_RETRIES);
         for (index, step) in self.script.iter().enumerate() {
             let at = || format!("step {} of the script", index + 1);
             match step {
                 Step::Send(send) => {
                     send.check(&known, &filled).with_context(at)?;
+                    ensure!(
+                        !(send.open && send.to.is_none() && retries),
+                        "{}: an open send to the gateway needs `{NO_RETRIES}` among the gateway's arguments",
+                        at()
+                    );
                     let name = send.name.as_str();
                     ensure!(
                         !read.contains(name) && !open.contains(name),
