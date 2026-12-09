@@ -62,6 +62,7 @@
 //! stage's credit of dispatches is released by a report sampled after them
 //! and by no other.
 
+mod held_places;
 mod kinds;
 mod pair_drawn;
 mod single;
@@ -95,9 +96,12 @@ use smg_worker::{
 
 use self::kinds::Kinds;
 pub use self::single::decide;
-pub(crate) use self::single::{
-    decide_by_canary, decide_by_request, decide_or_again, decide_retried, pick_drawn,
-    pick_drawn_ruled,
+pub(crate) use self::{
+    held_places::HeldPlaces,
+    single::{
+        decide_by_canary, decide_by_request, decide_or_again, decide_retried, pick_drawn,
+        pick_drawn_ruled,
+    },
 };
 use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
@@ -1593,6 +1597,34 @@ impl PoolRecords {
             "a list's kinds keep the places its rows keep, and answer as they do"
         );
         unmet
+    }
+
+    /// [`Self::meeting`] of every place for a caller that holds the places
+    /// it is handed, as a call held to the workers that meet its request's
+    /// demand does: the places and the answer are that judgement's. Where
+    /// one kind of worker alone meets the demands, its places are lent as
+    /// the list keeps them, for as long as the records are borrowed
+    /// ([`HeldPlaces::Lent`]): the hold allocates nothing, copies no place
+    /// and writes nothing, and a pick among them finds their key by where
+    /// they stand ([`Self::key_at`]). Any other places are written into a
+    /// list of the caller's own. No places where no worker meets the
+    /// demands.
+    pub(crate) fn held_to(
+        &self,
+        demands: Demands,
+    ) -> (Option<UnmetDemand>, Option<HeldPlaces<'_>>) {
+        let Some(kinds) = &self.kinds else {
+            let mut kept = Vec::with_capacity(self.fixed.len());
+            let unmet = self.judged_by_row(demands, None, &mut kept);
+            let places = (!kept.is_empty()).then_some(HeldPlaces::Own(kept));
+            return (unmet, places);
+        };
+        let (unmet, places) = kinds.held_to(demands);
+        debug_assert!(
+            self.rows_keep(demands, None, places.as_deref().unwrap_or_default(), unmet),
+            "a list's kinds lend the places its rows keep, and answer as they do"
+        );
+        (unmet, places)
     }
 
     /// The rotation key the list keeps of the set of its rows at `places`,
