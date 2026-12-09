@@ -58,9 +58,24 @@ struct Line {
 }
 
 impl Line {
+    /// The line of `tenant` that waits since the count `since`, with the
+    /// one ticket `first`.
+    const fn of(tenant: u64, since: u64, first: u64) -> Self {
+        Self {
+            tenant,
+            since,
+            first,
+            rest: VecDeque::new(),
+        }
+    }
+
     /// Files ticket `id` where its number stands. A new ticket's number is
     /// the highest, so it goes to the back. A number that an older leader
     /// minted stands ahead of this leader's own, as in the band's order.
+    // In line at the filing of a ticket whose tenant waits: the rings'
+    // own filing calls it from two places, and out of line it ran 40
+    // instructions a filing, counted with Callgrind.
+    #[inline(always)]
     fn file(&mut self, id: u64) {
         if id < self.first {
             self.rest.push_front(std::mem::replace(&mut self.first, id));
@@ -173,12 +188,13 @@ impl Rings {
     }
 
     /// Files ticket `id` of `tenant` in its tenant's line of `band`. A
-    /// tenant that held no ticket of the band joins the ring's back.
+    /// tenant that held no ticket of the band joins the ring's back, in a
+    /// line of its own: its new count is no line's place yet.
     ///
     /// `waits` says whether a ticket of the band waits still. The front
     /// ticket of the tenant's line may wait no more: its turn came by
     /// arrival, which tells the rings nothing. The line then drops such
-    /// tickets first ([`Self::drop_gone`]). A tenant with none left
+    /// tickets first ([`Self::file_behind_gone`]). A tenant with none left
     /// joins the ring's back, as one that left the ring does: it keeps
     /// no place by a ticket that had its turn.
     pub(super) fn file(&mut self, band: i32, id: u64, tenant: u64, waits: impl Fn(u64) -> bool) {
@@ -190,20 +206,46 @@ impl Rings {
             hash_map::Entry::Vacant(free) => {
                 self.joined += 1;
                 let place = *free.insert(self.joined);
-                self.stand(band, place, id, tenant, place);
+                self.lines
+                    .insert((band, place), Line::of(tenant, place, id));
+                self.lined(band);
             }
             hash_map::Entry::Occupied(held) => {
                 let line = self.lines.get_mut(&(band, *held.get()));
                 if let Some(line) = line.filter(|line| waits(line.first)) {
                     return line.file(id);
                 }
-                self.drop_gone(band, tenant, &waits);
-                let place = *self.places.entry((band, tenant)).or_insert_with(|| {
-                    self.joined += 1;
-                    self.joined
-                });
-                self.stand(band, place, id, tenant, place);
+                self.file_behind_gone(band, id, tenant, &waits);
             }
+        }
+    }
+
+    /// [`Self::file`] where the front ticket of the tenant's line waits no
+    /// more: the line drops such tickets ([`Self::drop_gone`]), and the
+    /// ticket stands in what is left of it, or in a new line at the ring's
+    /// back.
+    ///
+    /// Out of line: a filing comes here only where the front ticket of
+    /// its tenant's line had its turn by arrival. In line, these rows
+    /// gave the rings' two filings a shared callee, and each filing ran
+    /// it out of line.
+    #[cold]
+    #[inline(never)]
+    fn file_behind_gone(&mut self, band: i32, id: u64, tenant: u64, waits: &dyn Fn(u64) -> bool) {
+        self.drop_gone(band, tenant, waits);
+        let place = *self.places.entry((band, tenant)).or_insert_with(|| {
+            self.joined += 1;
+            self.joined
+        });
+        self.stand(band, place, id, tenant, place);
+    }
+
+    /// A line stands in the ring of `band`: the rings keep whether lines
+    /// stood in two bands since their first ([`Self::spread`]).
+    fn lined(&mut self, band: i32) {
+        match self.only {
+            None => self.only = Some(band),
+            Some(only) => self.spread |= only != band,
         }
     }
 
@@ -211,11 +253,6 @@ impl Rings {
     /// that wait no more, as `waits` says: each leaves it as a ticket
     /// that leaves the order does ([`Self::leave`]). A line with no
     /// ticket left goes, and its tenant leaves the ring.
-    ///
-    /// Out of line: a filing comes here only where the front ticket of
-    /// its tenant's line had its turn by arrival.
-    #[cold]
-    #[inline(never)]
     fn drop_gone(&mut self, band: i32, tenant: u64, waits: &dyn Fn(u64) -> bool) {
         // Each round takes the line's front ticket out, so no front
         // ticket is met twice.
@@ -240,16 +277,8 @@ impl Rings {
         match self.lines.entry((band, place)) {
             btree_map::Entry::Occupied(line) => line.into_mut().file(id),
             btree_map::Entry::Vacant(free) => {
-                free.insert(Line {
-                    tenant,
-                    since,
-                    first: id,
-                    rest: VecDeque::new(),
-                });
-                match self.only {
-                    None => self.only = Some(band),
-                    Some(only) => self.spread |= only != band,
-                }
+                free.insert(Line::of(tenant, since, id));
+                self.lined(band);
             }
         }
     }
