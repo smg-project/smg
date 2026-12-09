@@ -509,8 +509,19 @@ It holds each model's tree to that model's `index` entry: `max_size`, in tokens 
 A page counts there as one block of the spec's size: the tree is held to `max_size` divided by that size, in pages, and to one page at least.
 The hash table is held by the same rule under a tree index, over the block size its model's workers registered where they registered one.
 Between two passes a tree grows past it, and at the longest `sweep_s`, 4294967295, no pass starts ([`index`](policy-spec.md#index)): that tree is held to no size, as a gateway's is.
-It takes a worker that left out of every tree, by the worker's address.
+It takes a removed worker out of every tree, by the worker's address.
 Both run on the tick of its presence sweep, on a thread that may block: no decision runs either.
+A worker's next life at its address is no removal where it is its old life's worker with models added: its entries stay.
+It serves every model of its old life, and its row states every other fact as before.
+A standby's restore is the exception: it ends the worker that stands at such an address first, and that address's entries leave at the next pass.
+A next life that left a model or changed its role is taken out of every tree, as a removed worker is.
+Entries of a worker that left a tree's list would hide another worker's shorter match there.
+The old life's models are the ones its row stated: a refresh of a worker's cards moves no list.
+A worker that stated no model left no list by stating its first: its entries stay.
+A next life whose row moves any other fact is taken out too: a wire, who dials it, what it states for a hard demand, a label.
+A request that took the old life could find its entries there and no place.
+An engine id with a value, which a health loop writes among the labels, is not compared: a worker's object holds it as no label.
+An engine id with no value is a label like any other, and is compared.
 A spec that changes a model's `index` entry changes what the tree that stands is held to from its next pass on, and nothing leaves at the apply.
 A replica that stops leading keeps its trees, and one that leads again reads what it wrote before.
 
@@ -523,7 +534,8 @@ A served text request's match is whole windows in bytes, where a gateway's strin
 A frame that names its worker writes no entry.
 An entry is written at the decision, for the answer's first target: an answer that does not leave has written it, and a gateway that sends to a later target leaves the tree naming the first.
 A replica's trees are its own: one that takes the lead holds nothing of what the leader before it sent.
-A worker's entries leave at the pass behind its leave, so a next life that took its address ahead of that pass loses what it was sent by then.
+A worker's entries leave at the pass behind its removal, so a worker registered at that address ahead of the pass loses what it was sent by then.
+An engine that restarted into its next life is read as warm until each prefix is sent again: one cold run a prefix.
 A frame that holds no whole block names no entry: it carries one hash and states fewer tokens than one block, as the hash table keys nothing of it under a tree index.
 The tree's limit is the hash table's on a pair's side: an entry holds the blocks its gateway hashed, at the size its workers registered, where classic's tree reads the configured page.
 So the two answers part where those sizes differ.

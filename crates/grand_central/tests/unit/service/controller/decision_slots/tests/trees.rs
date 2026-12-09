@@ -4,6 +4,8 @@
 //! replica keeps and lends its engine, in which its frame names its entry
 //! by its block hashes.
 
+use smg_worker::model_card::ModelCard;
+
 use super::*;
 use crate::worker_host::{EventIndexes, SentTrees};
 
@@ -214,6 +216,287 @@ async fn a_worker_that_left_is_named_by_the_tree_no_more() {
     let next = picked(&bed.ask(hashed(2, 101)).await);
     assert_ne!(next, sent);
     assert!(bed.workers.contains(&next));
+}
+
+/// A worker's next life that its leader writes is no removal, and the holder
+/// tells the trees nothing. A worker is registered again with a second model
+/// beside its first: by the store's rule another worker, under a new id,
+/// though its engine never restarted. The tick finds no work, the tree
+/// holds the address's entry on, and the next request of its prefix lands
+/// on the next life, as it does under the trees a gateway lends its
+/// engine.
+///
+/// The old life's row holds its engine's id among its labels, as a health
+/// loop's read writes it. The next life takes its own labels whole and
+/// states none: that label is no fact the two lives are compared by.
+#[tokio::test]
+async fn a_next_life_at_its_address_keeps_what_the_address_was_sent() {
+    let (mut bed, trees) = tree_bed();
+    let sent = picked(&bed.ask(hashed(1, 100)).await);
+    let tree = trees.token_tree(MODEL);
+    assert_eq!(tree.total_token_size(), ENTRY);
+    let (store, objects) = (&bed.store, &bed.reads.objects);
+    let mut facts = objects.read_row(sent).expect("the row").facts;
+    let told = ("kv_engine_id".to_owned(), "engine-1".to_owned());
+    facts.labels.extend([told]);
+    let in_place = written_ready(store, objects, facts.clone());
+    assert_eq!(in_place, sent, "a label moves no life");
+    facts.labels.remove("kv_engine_id");
+    facts.incarnation += 1;
+    facts.models.push("model-b".to_owned());
+    let next = written_ready(store, objects, facts);
+    assert_ne!(next, sent, "another worker's next life takes a new id");
+    // The pass, as the presence sweep's tick asks it: no address left.
+    let due = store.deciding(|world| trees.due(world.spec(), Instant::now()));
+    assert!(due.is_none(), "a next life tells the trees nothing");
+    assert_eq!(tree.total_token_size(), ENTRY);
+    assert_eq!(picked(&bed.ask(hashed(2, 101)).await), next);
+}
+
+/// A next life that left a model's list is told to the trees as a worker
+/// that left is. Its entries there would name nobody and hide another
+/// worker's shorter match: a match answers the tenants of its deepest node
+/// alone. One worker holds the first seven blocks of a prompt and another
+/// all eight. The second is registered again serving another model alone.
+/// The next pass takes its entries out, and the next request of the prompt
+/// lands on the worker that holds seven blocks: a lease books that worker,
+/// so load alone would send the request to another.
+#[tokio::test]
+async fn a_next_life_that_left_the_model_hides_no_other_workers_match() {
+    let (mut bed, trees) = tree_bed();
+    let (shorter, deeper) = seven_and_eight(&mut bed).await;
+    leaves_the_model(&mut bed, &trees, deeper, shorter).await;
+}
+
+/// Two workers of `bed` that were sent one prompt: the first holds its
+/// first seven blocks, and the second all eight.
+async fn seven_and_eight(bed: &mut Bed) -> (WorkerId, WorkerId) {
+    let seven = hashed_as(1, 100, |facts| {
+        facts.block_hashes.truncate(7);
+        facts.prompt_tokens = 7 * 16;
+    });
+    let shorter = picked(&bed.ask(seven).await);
+    // The whole prompt, held away from that worker as a retry is.
+    let whole = hashed_as(2, 101, |facts| facts.tried.push(shorter.0));
+    let deeper = picked(&bed.ask(whole).await);
+    assert_ne!(deeper, shorter);
+    (shorter, deeper)
+}
+
+/// `deeper`, which holds all eight blocks of the case's prompt, is
+/// registered again serving another model alone: another worker's next
+/// life, which left the list of [`MODEL`] ([`told_as_left`]).
+async fn leaves_the_model(bed: &mut Bed, trees: &SentTrees, deeper: WorkerId, shorter: WorkerId) {
+    let another = |facts: &mut WorkerFacts| facts.models = vec!["model-b".to_owned()];
+    told_as_left(bed, trees, deeper, shorter, another).await;
+}
+
+/// `deeper`, which holds all eight blocks of the case's prompt, is
+/// registered again with its row as `moved` leaves it: another worker's
+/// next life, which the holder tells the trees. Their next pass takes its
+/// entries out, so the tree holds what `shorter` holds, the first seven
+/// blocks, and the next request of the prompt lands on `shorter`.
+async fn told_as_left(
+    bed: &mut Bed,
+    trees: &SentTrees,
+    deeper: WorkerId,
+    shorter: WorkerId,
+    moved: impl FnOnce(&mut WorkerFacts),
+) {
+    let tree = trees.token_tree(MODEL);
+    let (store, objects) = (&bed.store, &bed.reads.objects);
+    let mut facts = objects.read_row(deeper).expect("the row").facts;
+    facts.incarnation += 1;
+    moved(&mut facts);
+    let next = written_ready(store, objects, facts);
+    assert_ne!(next, deeper, "another worker's next life takes a new id");
+    // The pass, as the presence sweep's tick asks it.
+    let due = store.deciding(|world| trees.due(world.spec(), Instant::now()));
+    due.expect("the next life is told to the trees").run();
+    assert_eq!(tree.total_token_size(), ENTRY - SentTrees::PAGE);
+    assert_eq!(picked(&bed.ask(hashed(3, 102)).await), shorter);
+}
+
+/// The registry writes a worker's lists from its registration, and a
+/// refresh of its cards moves none. So a next life is held to the models
+/// its old life's row stated, not to the cards its object serves at that
+/// minute. One worker holds the first seven blocks of a prompt and another
+/// all eight. The second's cards are refreshed to another model alone, and
+/// the registry lists it under [`MODEL`] on. It is then registered again
+/// serving that other model alone: it left the list of [`MODEL`]
+/// ([`leaves_the_model`]).
+#[tokio::test]
+async fn a_next_life_behind_a_card_refresh_is_held_to_the_models_its_row_stated() {
+    let (mut bed, trees) = tree_bed();
+    let (shorter, deeper) = seven_and_eight(&mut bed).await;
+    let objects = &bed.reads.objects;
+    let key = objects.read_row(deeper).expect("the row").facts.key;
+    let object = objects.registry().get_by_url(&key).expect("the object");
+    let other = vec![ModelCard::new("model-b")];
+    assert!(objects.registry().refresh_models(&object, other));
+    leaves_the_model(&mut bed, &trees, deeper, shorter).await;
+}
+
+/// An engine id that states no value is a label of its worker's object,
+/// where a binding's selector can name its key. So two lives are compared
+/// by it as by every label. One worker holds the first seven blocks of a
+/// prompt and another all eight. The second's row holds the key with no
+/// value, written in place. Its next life serves a second model and
+/// states the key no more: the next pass takes its entries out, and the
+/// next request of the prompt lands on the worker that holds seven
+/// blocks.
+#[tokio::test]
+async fn a_next_life_that_dropped_an_engine_id_of_no_value_hides_no_other_workers_match() {
+    let (mut bed, trees) = tree_bed();
+    let (shorter, deeper) = seven_and_eight(&mut bed).await;
+    let (store, objects) = (&bed.store, &bed.reads.objects);
+    let mut facts = objects.read_row(deeper).expect("the row").facts;
+    facts
+        .labels
+        .insert("kv_engine_id".to_owned(), String::new());
+    let in_place = written_ready(store, objects, facts);
+    assert_eq!(in_place, deeper, "a label moves no life");
+    let dropped = |facts: &mut WorkerFacts| {
+        let stated = facts.labels.remove("kv_engine_id");
+        assert_eq!(stated.as_deref(), Some(""), "the row kept the key");
+        facts.models.push("model-b".to_owned());
+    };
+    told_as_left(&mut bed, &trees, deeper, shorter, dropped).await;
+}
+
+/// A worker that lists no card stands in the list of the model that its
+/// `model_id` label states: the registry lists it there. Its next life
+/// under a card of another model left that list, and is told to the trees
+/// as the next life above is. One worker holds the first seven blocks of
+/// a prompt, and the worker with no card all eight: the whole prompt is
+/// held away from every other worker, as a retry holds it.
+#[tokio::test]
+async fn a_next_life_of_a_worker_with_no_card_hides_no_other_workers_match() {
+    let (mut bed, trees) = tree_bed();
+    let key = String::from("http://bare:8000");
+    let bare = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        role: Role::Single,
+        dp_size: 1,
+        max_running: Some(4),
+        labels: [("model_id".to_owned(), MODEL.to_owned())].into(),
+        ..WorkerFacts::default()
+    };
+    let bare = written_ready(&bed.store, &bed.reads.objects, bare);
+    let seven = hashed_as(1, 100, |facts| {
+        facts.block_hashes.truncate(7);
+        facts.prompt_tokens = 7 * 16;
+        facts.tried.push(bare.0);
+    });
+    let shorter = picked(&bed.ask(seven).await);
+    assert_ne!(shorter, bare);
+    // The whole prompt, held away from every worker that lists a card.
+    let carded: Vec<_> = bed.workers.iter().map(|worker| worker.0).collect();
+    let whole = hashed_as(2, 101, |facts| facts.tried.extend(carded));
+    assert_eq!(picked(&bed.ask(whole).await), bare);
+    leaves_the_model(&mut bed, &trees, bare, shorter).await;
+}
+
+/// A worker that lists no card and states no model stands under the
+/// wildcard, which is no model's list: a request that names the wildcard
+/// is decided over every worker. Its next life that states its first
+/// model left no list, so the holder tells the trees nothing. The tick
+/// finds no work, and what the address was sent under that model ahead of
+/// the tick stands: the next request of the prefix lands on it.
+#[tokio::test]
+async fn a_next_life_that_states_its_first_model_left_no_list() {
+    let (mut bed, trees) = tree_bed();
+    let key = String::from("http://bare:8000");
+    let life = |incarnation, models: Vec<String>| WorkerFacts {
+        key: key.clone(),
+        engine: key.clone(),
+        incarnation,
+        role: Role::Single,
+        dp_size: 1,
+        max_running: Some(4),
+        models,
+        ..WorkerFacts::default()
+    };
+    let unnamed = written_ready(&bed.store, &bed.reads.objects, life(1, Vec::new()));
+    let named = life(2, vec![MODEL.to_owned()]);
+    let named = written_ready(&bed.store, &bed.reads.objects, named);
+    assert_ne!(named, unnamed, "another worker's next life takes a new id");
+    // The whole prompt, held away from every worker of the bed's own.
+    let carded: Vec<_> = bed.workers.iter().map(|worker| worker.0).collect();
+    let whole = hashed_as(1, 100, |facts| facts.tried.extend(carded));
+    assert_eq!(picked(&bed.ask(whole).await), named);
+    let tree = trees.token_tree(MODEL);
+    assert_eq!(tree.total_token_size(), ENTRY);
+    // The pass, as the presence sweep's tick asks it: no address left.
+    let due = bed
+        .store
+        .deciding(|world| trees.due(world.spec(), Instant::now()));
+    assert!(due.is_none(), "the wildcard's list is no model's");
+    assert_eq!(tree.total_token_size(), ENTRY);
+    assert_eq!(picked(&bed.ask(hashed(2, 101)).await), named);
+}
+
+/// A next life that moves another fact of its row than its models is told
+/// to the trees as one that left a list is. A request's places are read by
+/// such a fact, so a request that took the old life can find the next no
+/// place: its entries would hide another worker's shorter match from that
+/// request. Three workers speak HTTP, and each frame of the case states
+/// that wire. One worker holds the first seven blocks of a prompt and
+/// another all eight. The second is registered again with one fact moved:
+/// on gRPC alone, on gRPC beside HTTP, which moves the wire its object
+/// speaks, and as a worker that takes images, with a second model. Each
+/// time the next pass takes its entries out, and the next request of the
+/// prompt lands on the worker that holds seven blocks: a lease books that
+/// worker, so load alone would send the request to another.
+#[tokio::test]
+async fn a_next_life_that_moved_a_fact_of_its_row_hides_no_other_workers_match() {
+    let both = WireModes::HTTP.union(WireModes::GRPC);
+    let moves: [&dyn Fn(&mut WorkerFacts); 3] = [
+        &|facts| facts.wire_modes = WireModes::GRPC,
+        &|facts| facts.wire_modes = both,
+        &|facts| {
+            facts.vision = true;
+            facts.models.push("model-b".to_owned());
+        },
+    ];
+    for (at, moved) in moves.into_iter().enumerate() {
+        let (mut bed, trees) = tree_bed();
+        let store = Arc::clone(&bed.store);
+        let speaking = |name: &str| {
+            let objects = &bed.reads.objects;
+            ready(&store, objects, name, MODEL, Role::Single, WireModes::HTTP)
+        };
+        let spoken = ["h0", "h1", "h2"].map(speaking);
+        let http = |frame| constrained(frame, u32::from(WireModes::HTTP.bits()), None);
+        let seven = hashed_as(1, 100, |facts| {
+            facts.block_hashes.truncate(7);
+            facts.prompt_tokens = 7 * 16;
+        });
+        let shorter = picked(&bed.ask(http(seven)).await);
+        assert!(spoken.contains(&shorter), "a worker that speaks HTTP");
+        // The whole prompt, held away from that worker as a retry is.
+        let whole = hashed_as(2, 101, |facts| facts.tried.push(shorter.0));
+        let deeper = picked(&bed.ask(http(whole)).await);
+        assert_ne!(deeper, shorter);
+        let tree = trees.token_tree(MODEL);
+        let objects = &bed.reads.objects;
+        let mut facts = objects.read_row(deeper).expect("the row").facts;
+        facts.incarnation += 1;
+        moved(&mut facts);
+        let next = written_ready(&store, objects, facts);
+        assert_ne!(next, deeper, "move {at}: a next life takes a new id");
+        // The pass, as the presence sweep's tick asks it.
+        let due = store.deciding(|world| trees.due(world.spec(), Instant::now()));
+        let Some(due) = due else {
+            panic!("move {at}: a fact of the row moved, and the pass is due");
+        };
+        due.run();
+        assert_eq!(tree.total_token_size(), ENTRY - SentTrees::PAGE, "{at}");
+        let landed = picked(&bed.ask(http(hashed(3, 102))).await);
+        assert_eq!(landed, shorter, "move {at}");
+    }
 }
 
 /// Nothing empties the trees where a replica stops leading. One that led,

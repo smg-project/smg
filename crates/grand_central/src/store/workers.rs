@@ -257,6 +257,70 @@ impl WorkerFacts {
         }
         self.models == other.models || named(&self.models) == named(&other.models)
     }
+
+    /// Whether these facts and `other` state one worker but for its
+    /// models and its incarnation: every other fact of the two is equal,
+    /// and their labels are alike by `labels`. Each fact is named here, so
+    /// a fact that a row gains is decided here before the crate builds.
+    #[cfg(feature = "controller")]
+    pub(crate) fn alike_but_models(
+        &self,
+        other: &Self,
+        labels: impl FnOnce(&BTreeMap<String, String>, &BTreeMap<String, String>) -> bool,
+    ) -> bool {
+        let Self {
+            key,
+            engine,
+            incarnation: _,
+            role,
+            wire_modes,
+            engine_kind,
+            models: _,
+            dp_rank,
+            dp_size,
+            labels: own,
+            zone,
+            pairing,
+            encode,
+            vision,
+            max_running,
+            kv_block_size,
+            bootstrap_port,
+            priority,
+            reachable_from,
+            signals,
+            health,
+            overload,
+            drain_settle_secs,
+            demand_facts,
+            http_version,
+            wire_number,
+        } = self;
+        *key == other.key
+            && *engine == other.engine
+            && *role == other.role
+            && *wire_modes == other.wire_modes
+            && *engine_kind == other.engine_kind
+            && *dp_rank == other.dp_rank
+            && *dp_size == other.dp_size
+            && *zone == other.zone
+            && *pairing == other.pairing
+            && *encode == other.encode
+            && *vision == other.vision
+            && *max_running == other.max_running
+            && *kv_block_size == other.kv_block_size
+            && *bootstrap_port == other.bootstrap_port
+            && *priority == other.priority
+            && *reachable_from == other.reachable_from
+            && *signals == other.signals
+            && *health == other.health
+            && *overload == other.overload
+            && *drain_settle_secs == other.drain_settle_secs
+            && *demand_facts == other.demand_facts
+            && *http_version == other.http_version
+            && *wire_number == other.wire_number
+            && labels(own, &other.labels)
+    }
 }
 
 /// What a registration's facts make of the row that stands under their key.
