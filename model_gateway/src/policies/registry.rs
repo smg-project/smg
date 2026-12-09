@@ -168,8 +168,8 @@ impl LoadBalancingPolicy for NoClassicPolicy {
 ///
 /// Where Grand Central places every request the bits are its
 /// document's answers ([`Self::of_spec`]), written where the engine is
-/// set, and no policy is asked. A fifth bit then says whether a binding of
-/// the document keys by the request's own id ([`Self::REQUEST_ID`]). A
+/// set, and no policy is asked. A fifth bit then says whether the
+/// document keys by the request's own id ([`Self::REQUEST_ID`]). A
 /// second value there holds what a pair's two decisions read
 /// ([`Self::of_pairs`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
