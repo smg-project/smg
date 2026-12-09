@@ -1116,5 +1116,5 @@ The interfaces that a gateway or a plugin builds on stay.
 | The metric that load limits must name | A `sent.` name, once for the admission. | A `sent.` name or `candidate.in_flight`, once for each role that writes limits. |
 | A binding | It has settings: `overload`, `match.phase` and `match.labels`. It names its profile by two keys. | Who and what: `match`, and the names of things defined elsewhere. One key names the profile. |
 | A single request, where the first binding that matches is of `pd-pair` or `epd` | It is refused with 501. | It passes over that binding, and the next that matches decides. A spec writes those bindings first, and the spec check says so where it does not. |
-| A sticky rule's key | The rule's own `sticky_header` and `headers`, beside the routing key. | The spec's `view.routing_key` alone: a rule names no key. |
+| A sticky rule's key | The rule's own `sticky_header` and `headers`, where the spec writes no `view.routing_key`. Beside that block, a rule that names either is refused. | The spec's `view.routing_key` alone: a rule names no key. A rule's header moves to `view.routing_key.sources`. |
 | A tenant that a binding or a canary names | It needs no entry. | It is listed under `tenants`, as a tenant that a rate limit names is. |
