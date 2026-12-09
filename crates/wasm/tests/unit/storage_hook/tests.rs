@@ -116,6 +116,7 @@ fn operation_conversion_round_trips() {
         StorageOperation::UpdateConversation,
         StorageOperation::DeleteConversation,
         StorageOperation::CreateItem,
+        StorageOperation::CreateItems,
         StorageOperation::LinkItem,
         StorageOperation::LinkItems,
         StorageOperation::ListItems,
@@ -210,10 +211,10 @@ const QUIET_GUEST: &[u8] = br#"
             (export "context-entry" (type $context_entry))
             (type $operation (enum
                 "create-conversation" "get-conversation" "update-conversation"
-                "delete-conversation" "create-item" "link-item" "link-items" "list-items"
-                "get-item" "is-item-linked" "delete-item" "store-response" "get-response"
-                "delete-response" "get-response-chain" "list-identifier-responses"
-                "delete-identifier-responses"))
+                "delete-conversation" "create-item" "create-items" "link-item" "link-items"
+                "list-items" "get-item" "is-item-linked" "delete-item" "store-response"
+                "get-response" "delete-response" "get-response-chain"
+                "list-identifier-responses" "delete-identifier-responses"))
             (export "operation" (type $operation))
             (type $extra_column (record (field "name" string) (field "value" string)))
             (export $extra_column_named "extra-column" (type $extra_column))

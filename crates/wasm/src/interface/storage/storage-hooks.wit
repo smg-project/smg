@@ -15,6 +15,7 @@ interface storage-hook-types {
         update-conversation,
         delete-conversation,
         create-item,
+        create-items,
         link-item,
         link-items,
         list-items,

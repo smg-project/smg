@@ -377,6 +377,22 @@ pub trait ConversationItemStorage: Send + Sync + 'static {
         item: NewConversationItem,
     ) -> ConversationItemResult<ConversationItem>;
 
+    /// Store each of `items` as [`Self::create_item`] stores it, in order, and
+    /// answer them as stored, in the same order: an item the store already
+    /// holds under its id answers the stored item. Default implementation
+    /// loops over `create_item`; backends may override with a batched
+    /// approach.
+    async fn create_items(
+        &self,
+        items: Vec<NewConversationItem>,
+    ) -> ConversationItemResult<Vec<ConversationItem>> {
+        let mut created = Vec::with_capacity(items.len());
+        for item in items {
+            created.push(self.create_item(item).await?);
+        }
+        Ok(created)
+    }
+
     /// Link `item_id` into the conversation at `added_at`. An item the
     /// conversation already has is moved, neither duplicated nor refused: its
     /// one link takes the new stamp, so the item lists once, at its new

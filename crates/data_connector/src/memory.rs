@@ -544,6 +544,55 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
         Ok(Arc::unwrap_or_clone(stored))
     }
 
+    /// Each item as [`Self::create_item`] stores it, under one write lock and
+    /// with one eviction pass of the bounds behind the inserts.
+    async fn create_items(
+        &self,
+        new_items: Vec<NewConversationItem>,
+    ) -> ConversationItemResult<Vec<ConversationItem>> {
+        let items: Vec<Arc<ConversationItem>> = new_items
+            .into_iter()
+            .map(|new_item| {
+                let id = new_item
+                    .id
+                    .unwrap_or_else(|| make_item_id(&new_item.item_type));
+                Arc::new(ConversationItem {
+                    id,
+                    response_id: new_item.response_id,
+                    item_type: new_item.item_type,
+                    role: new_item.role,
+                    content: new_item.content,
+                    status: new_item.status,
+                    created_at: Utc::now(),
+                    tenant: new_item.tenant,
+                })
+            })
+            .collect();
+        let Some(last_created_at) = items.last().map(|item| item.created_at) else {
+            return Ok(Vec::new());
+        };
+        let stored: Vec<Arc<ConversationItem>> = {
+            let mut store = self.inner.write();
+            let stored = items
+                .into_iter()
+                .map(|item| {
+                    // An id already stored answers its item, untouched, as in
+                    // `create_item`; so does an id an earlier item of the batch took.
+                    if let Some(stored) = store.items.get(&item.id) {
+                        Arc::clone(stored)
+                    } else {
+                        store.items.insert(item.id.clone(), Arc::clone(&item));
+                        store.order.push(item.created_at, item.id.clone());
+                        item
+                    }
+                })
+                .collect();
+            store.evict(&self.bounds, last_created_at);
+            stored
+        };
+        Ok(stored.into_iter().map(Arc::unwrap_or_clone).collect())
+    }
+
     async fn link_item(
         &self,
         conversation_id: &ConversationId,

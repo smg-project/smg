@@ -240,6 +240,7 @@ fn to_wit_operation(op: StorageOperation) -> WitOperation {
         StorageOperation::UpdateConversation => WitOperation::UpdateConversation,
         StorageOperation::DeleteConversation => WitOperation::DeleteConversation,
         StorageOperation::CreateItem => WitOperation::CreateItem,
+        StorageOperation::CreateItems => WitOperation::CreateItems,
         StorageOperation::LinkItem => WitOperation::LinkItem,
         StorageOperation::LinkItems => WitOperation::LinkItems,
         StorageOperation::ListItems => WitOperation::ListItems,

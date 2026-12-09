@@ -330,6 +330,21 @@ impl ConversationItemStorage for BoundedConversationItemStorage {
             .await
     }
 
+    /// Forwarded as one bounded call: a backend may store the batch in one
+    /// round trip.
+    async fn create_items(
+        &self,
+        items: Vec<NewConversationItem>,
+    ) -> ConversationItemResult<Vec<ConversationItem>> {
+        self.bound
+            .run(
+                "create_items",
+                self.inner.create_items(items),
+                ConversationItemStorageError::Timeout,
+            )
+            .await
+    }
+
     async fn link_item(
         &self,
         conversation_id: &ConversationId,

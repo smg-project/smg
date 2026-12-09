@@ -15,13 +15,22 @@
 // A test binary: a step that fails is the test's failure, said where it failed.
 #![allow(clippy::expect_used, clippy::panic)]
 
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use data_connector::{
     create_storage, ConditionalStore, ConversationItem, ConversationItemId, HistoryBackend,
     ListParams, MemoryConfig, NewConversation, NewConversationItem, OracleConfig, PostgresConfig,
     RedisConfig, SchemaConfig, SortOrder, StorageBundle, StorageFactoryConfig, StoredResponse,
 };
 use serde_json::{json, Value};
+
+/// How a scenario writes a turn's items: one call each to create and to link,
+/// as the Conversations API does, or the turn in one call of each, as the
+/// response persist does.
+#[derive(Clone, Copy)]
+enum TurnWrite {
+    ItemByItem,
+    InOneCall,
+}
 
 /// A turn whose input echoes an item of an earlier response under the id it
 /// came with, created and linked item by item as the response persist does:
@@ -34,6 +43,7 @@ use serde_json::{json, Value};
 async fn an_echoed_item_is_the_stored_item_and_its_turn_links_whole(
     bundle: StorageBundle,
     nonce: &str,
+    write: TurnWrite,
 ) {
     let items = bundle.conversation_item_storage;
     let conversation = bundle
@@ -133,20 +143,47 @@ async fn an_echoed_item_is_the_stored_item_and_its_turn_links_whole(
         ),
     ];
     let mut created: Vec<ConversationItem> = Vec::new();
-    for (item_id, item) in turn {
-        let answered = items.create_item(item).await.unwrap_or_else(|e| {
-            panic!(
-                "create item {} of the turn ({} linked before it): {e}",
-                created.len() + 1,
-                created.len()
-            )
-        });
-        assert_eq!(answered.id, item_id);
-        items
-            .link_item(&conversation_id, &item_id, at(1 + created.len() as i64))
-            .await
-            .expect("link the turn's item");
-        created.push(answered);
+    match write {
+        TurnWrite::ItemByItem => {
+            for (item_id, item) in turn {
+                let answered = items.create_item(item).await.unwrap_or_else(|e| {
+                    panic!(
+                        "create item {} of the turn ({} linked before it): {e}",
+                        created.len() + 1,
+                        created.len()
+                    )
+                });
+                assert_eq!(answered.id, item_id);
+                items
+                    .link_item(&conversation_id, &item_id, at(1 + created.len() as i64))
+                    .await
+                    .expect("link the turn's item");
+                created.push(answered);
+            }
+        }
+        TurnWrite::InOneCall => {
+            let (item_ids, new_items): (Vec<ConversationItemId>, Vec<NewConversationItem>) =
+                turn.into_iter().unzip();
+            created = items
+                .create_items(new_items)
+                .await
+                .expect("create the turn's items in one call");
+            let answered: Vec<&ConversationItemId> = created.iter().map(|item| &item.id).collect();
+            assert_eq!(
+                answered,
+                item_ids.iter().collect::<Vec<_>>(),
+                "answered in order"
+            );
+            let links: Vec<(ConversationItemId, DateTime<Utc>)> = item_ids
+                .into_iter()
+                .zip(1..)
+                .map(|(item_id, seconds)| (item_id, at(seconds)))
+                .collect();
+            items
+                .link_items(&conversation_id, &links)
+                .await
+                .expect("link the turn's items in one call");
+        }
     }
 
     // The echoed id answered the stored item: the content and the response
@@ -766,8 +803,22 @@ async fn oracle_store() -> Option<StorageBundle> {
 
 #[tokio::test]
 async fn the_memory_store_keeps_the_item_contract() {
-    an_echoed_item_is_the_stored_item_and_its_turn_links_whole(memory_store().await, "memory")
-        .await;
+    an_echoed_item_is_the_stored_item_and_its_turn_links_whole(
+        memory_store().await,
+        "memory",
+        TurnWrite::ItemByItem,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_memory_store_keeps_the_item_contract_for_a_turn_written_in_one_call() {
+    an_echoed_item_is_the_stored_item_and_its_turn_links_whole(
+        memory_store().await,
+        "memory",
+        TurnWrite::InOneCall,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -807,7 +858,26 @@ async fn the_redis_store_keeps_the_item_contract() {
     let Some(bundle) = redis_store().await else {
         return;
     };
-    an_echoed_item_is_the_stored_item_and_its_turn_links_whole(bundle, &nonce()).await;
+    an_echoed_item_is_the_stored_item_and_its_turn_links_whole(
+        bundle,
+        &nonce(),
+        TurnWrite::ItemByItem,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn the_redis_store_keeps_the_item_contract_for_a_turn_written_in_one_call() {
+    let Some(bundle) = redis_store().await else {
+        return;
+    };
+    an_echoed_item_is_the_stored_item_and_its_turn_links_whole(
+        bundle,
+        &nonce(),
+        TurnWrite::InOneCall,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -862,7 +932,26 @@ async fn the_postgres_store_keeps_the_item_contract() {
     let Some(bundle) = postgres_store().await else {
         return;
     };
-    an_echoed_item_is_the_stored_item_and_its_turn_links_whole(bundle, &nonce()).await;
+    an_echoed_item_is_the_stored_item_and_its_turn_links_whole(
+        bundle,
+        &nonce(),
+        TurnWrite::ItemByItem,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
+async fn the_postgres_store_keeps_the_item_contract_for_a_turn_written_in_one_call() {
+    let Some(bundle) = postgres_store().await else {
+        return;
+    };
+    an_echoed_item_is_the_stored_item_and_its_turn_links_whole(
+        bundle,
+        &nonce(),
+        TurnWrite::InOneCall,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -917,7 +1006,26 @@ async fn the_oracle_store_keeps_the_item_contract() {
     let Some(bundle) = oracle_store().await else {
         return;
     };
-    an_echoed_item_is_the_stored_item_and_its_turn_links_whole(bundle, &nonce()).await;
+    an_echoed_item_is_the_stored_item_and_its_turn_links_whole(
+        bundle,
+        &nonce(),
+        TurnWrite::ItemByItem,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Oracle database; set DATA_CONNECTOR_TEST_ORACLE_URL and run with -- --ignored"]
+async fn the_oracle_store_keeps_the_item_contract_for_a_turn_written_in_one_call() {
+    let Some(bundle) = oracle_store().await else {
+        return;
+    };
+    an_echoed_item_is_the_stored_item_and_its_turn_links_whole(
+        bundle,
+        &nonce(),
+        TurnWrite::InOneCall,
+    )
+    .await;
 }
 
 #[tokio::test]

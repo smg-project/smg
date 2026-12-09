@@ -162,12 +162,14 @@ async fn the_sweep_and_the_expiry_reach_the_inner_store() {
     );
 }
 
-/// A batch link is forwarded as one call, so a backend that links the
-/// batch in one round trip keeps doing so behind the bound.
+/// A batch create and a batch link are each forwarded as one call, so a
+/// backend that writes the batch in one round trip keeps doing so behind the
+/// bound.
 #[tokio::test]
-async fn a_batch_link_is_forwarded_as_one_call() {
+async fn a_batch_create_and_a_batch_link_are_each_forwarded_as_one_call() {
     struct CountingLinks {
         inner: MemoryConversationItemStorage,
+        batch_creates: AtomicUsize,
         batch_calls: AtomicUsize,
     }
 
@@ -178,6 +180,14 @@ async fn a_batch_link_is_forwarded_as_one_call() {
             item: NewConversationItem,
         ) -> ConversationItemResult<ConversationItem> {
             self.inner.create_item(item).await
+        }
+
+        async fn create_items(
+            &self,
+            items: Vec<NewConversationItem>,
+        ) -> ConversationItemResult<Vec<ConversationItem>> {
+            self.batch_creates.fetch_add(1, Ordering::SeqCst);
+            self.inner.create_items(items).await
         }
 
         async fn link_item(
@@ -234,6 +244,7 @@ async fn a_batch_link_is_forwarded_as_one_call() {
 
     let counting = Arc::new(CountingLinks {
         inner: MemoryConversationItemStorage::new(),
+        batch_creates: AtomicUsize::new(0),
         batch_calls: AtomicUsize::new(0),
     });
     let bounded = BoundedConversationItemStorage::new(
@@ -241,22 +252,24 @@ async fn a_batch_link_is_forwarded_as_one_call() {
         CallBound::new("test", Duration::from_secs(1)),
     );
     let conversation_id = ConversationId::from("conv_1");
-    let mut links = Vec::new();
-    for n in 0..3 {
-        let item = bounded
-            .create_item(NewConversationItem {
-                id: None,
-                response_id: None,
-                item_type: "message".to_string(),
-                role: Some("user".to_string()),
-                content: json!([]),
-                status: Some("completed".to_string()),
-                tenant: None,
-            })
-            .await
-            .unwrap();
-        links.push((item.id, Utc::now() + chrono::TimeDelta::seconds(n)));
-    }
+    let new_items = (0..3)
+        .map(|_| NewConversationItem {
+            id: None,
+            response_id: None,
+            item_type: "message".to_string(),
+            role: Some("user".to_string()),
+            content: json!([]),
+            status: Some("completed".to_string()),
+            tenant: None,
+        })
+        .collect();
+    let created = bounded.create_items(new_items).await.unwrap();
+    assert_eq!(counting.batch_creates.load(Ordering::SeqCst), 1);
+    let links: Vec<_> = created
+        .into_iter()
+        .zip(0..)
+        .map(|(item, n)| (item.id, Utc::now() + chrono::TimeDelta::seconds(n)))
+        .collect();
     bounded.link_items(&conversation_id, &links).await.unwrap();
     assert_eq!(counting.batch_calls.load(Ordering::SeqCst), 1);
     assert!(bounded

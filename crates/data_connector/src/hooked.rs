@@ -243,6 +243,36 @@ impl ConversationItemStorage for HookedConversationItemStorage {
         Ok(result)
     }
 
+    /// One operation for the batch: the payload is the new items, the result
+    /// the stored ones.
+    async fn create_items(
+        &self,
+        items: Vec<NewConversationItem>,
+    ) -> ConversationItemResult<Vec<ConversationItem>> {
+        let payload = serde_json::to_value(&items).unwrap_or_default();
+        let extra = run_before(
+            &*self.hook,
+            StorageOperation::CreateItems,
+            &payload,
+            ConversationItemStorageError::Rejected,
+        )
+        .await?;
+
+        let result = with_extra_columns(extra.clone(), self.inner.create_items(items)).await?;
+
+        let result_json = serde_json::to_value(&result).unwrap_or_default();
+        run_after(
+            &*self.hook,
+            StorageOperation::CreateItems,
+            &payload,
+            &result_json,
+            &extra,
+        )
+        .await;
+
+        Ok(result)
+    }
+
     async fn link_item(
         &self,
         conversation_id: &ConversationId,

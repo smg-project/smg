@@ -41,6 +41,9 @@ pub enum StorageOperation {
 
     // ── ConversationItemStorage ──────────────────────────────────────────
     CreateItem,
+    /// Items created in one call (`ConversationItemStorage::create_items`):
+    /// the payload is the new items, the after-hook's `result` the stored ones.
+    CreateItems,
     LinkItem,
     LinkItems,
     ListItems,
