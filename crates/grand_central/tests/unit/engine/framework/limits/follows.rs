@@ -115,9 +115,10 @@ fn until_a_first_count_a_limit_keeps_each_request_out_for_one_second() {
 
 /// A turn states each amount over the count itself, to the bit: each
 /// amount, each bucket under the limit's seconds of burst, and a kind's
-/// budget too. A bucket is the stated amount times the seconds, over
-/// sixty times the count. At one host that is the budget of a limit
-/// built at the whole share.
+/// budget too. A bucket holds the stated amount times the seconds, over
+/// sixty times the count, and its slack over that. At one host that is
+/// the budget of a limit built at the whole share, with each bucket's
+/// slack.
 #[test]
 fn a_turn_states_each_amount_over_the_count_itself() {
     let built = || {
@@ -136,7 +137,7 @@ fn a_turn_states_each_amount_over_the_count_itself() {
                 (amount.whole.get(), whole),
                 (
                     amount.bucket.get(),
-                    amount.stated * 7.0 / (MINUTE_SECS * f64::from(hosts)),
+                    amount.stated * 7.0 / (MINUTE_SECS * f64::from(hosts)) * SLACK,
                 ),
                 (amount.a_micro.get(), whole / MINUTE_MICROS),
             ];
@@ -145,15 +146,19 @@ fn a_turn_states_each_amount_over_the_count_itself() {
             }
         }
         if hosts == 1 {
-            assert_eq!(bits(&limit.budget), bits(&built().budget));
+            let slacked = |[whole, bucket, a_micro, stated]: [u64; 4]| {
+                let bucket = f64::from_bits(bucket) * SLACK;
+                [whole, bucket.to_bits(), a_micro, stated]
+            };
+            let alone = bits(&built().budget).into_iter().map(slacked);
+            assert_eq!(bits(&limit.budget), alone.collect::<Vec<_>>());
         }
     }
 }
 
 /// An amount that the count divides whole is that whole number. 98
 /// requests a minute among 49 hosts are two a host: a full counter takes
-/// two requests in one instant, and no third. Times 1 over 49 the amount
-/// read just under two, and the second request found no room.
+/// two requests in one instant, and no third.
 #[test]
 fn an_amount_that_the_count_divides_whole_is_that_whole_number() {
     let limit = Limit::new(RateLimitBy::Admission, Some(98), None, 1.0);
@@ -165,23 +170,109 @@ fn an_amount_that_the_count_divides_whole_is_that_whole_number() {
     assert!(hint(&limit, 10, MINUTE).is_some(), "and no third");
 }
 
-/// A bucket of a whole count is that count under a short burst too. 24
-/// requests a minute under 55 seconds of burst are 22 a bucket, and two a
-/// host among 11: a full counter takes two requests in one instant, and
-/// no third. The amount over the count, times the seconds, read just
-/// under two, and the second request found no room. So did 120 a minute
-/// under 11 seconds among 11 hosts.
+/// A bucket of a whole count holds that count under a short burst too.
+/// 24 requests a minute under 55 seconds of burst are 22 a bucket, and
+/// two a host among 11: a full counter takes two requests in one instant,
+/// and no third. So does one of 120 a minute under 11 seconds among 11
+/// hosts.
 #[test]
-fn a_bucket_that_the_count_divides_whole_is_that_whole_number() {
+fn a_bucket_that_the_count_divides_whole_holds_that_whole_number() {
     for (requests, seconds, hosts) in [(24_u32, 55_u32, 11_u32), (120, 11, 11)] {
         let limit = Limit::new(RateLimitBy::Admission, Some(requests), None, 1.0);
         let limit = limit.bursting(seconds).enforcing(true).following();
         limit.turn(hosts, 0);
         let bucket = limit.budget.0[0].bucket.get();
-        assert_eq!(bucket.to_bits(), 2.0_f64.to_bits(), "{requests} a minute");
+        assert_eq!(
+            bucket.to_bits(),
+            (2.0 * SLACK).to_bits(),
+            "{requests} a minute"
+        );
         assert_eq!(hint(&limit, 10, MINUTE), None);
         assert_eq!(hint(&limit, 10, MINUTE), None, "the second of two");
         assert!(hint(&limit, 10, MINUTE).is_some(), "and no third");
+    }
+}
+
+/// A request has room at the exact instant its refill ends, and a refusal
+/// says the exact seconds. 120 requests a minute among 7 hosts are 2 over
+/// 7 a second, and 12 over 7 a bucket under 6 seconds of burst: no float
+/// holds either. The second request has room one second behind the first,
+/// and each one behind it three and a half seconds on: not a microsecond
+/// sooner, and at that instant. Without the bucket's slack the second
+/// request is told two seconds, and is refused at its instant.
+///
+/// A bucket of the whole minute holds 17 requests of the 120 over 7. The
+/// next one is told three seconds, and has room at that instant.
+#[test]
+fn a_request_has_room_at_the_exact_instant_its_refill_ends() {
+    let among_seven = |seconds: u32| {
+        let limit = Limit::new(RateLimitBy::Admission, Some(120), None, 1.0);
+        let limit = limit.bursting(seconds).enforcing(true).following();
+        limit.turn(7, 0);
+        limit
+    };
+    // The instants at which a full bucket has room for one request more,
+    // from `first` on: one request is seven halves of a second's refill.
+    let instants = |first: u64| (0..40).map(move |turn| first + turn * 7 * SECOND / 2);
+
+    let short = among_seven(6);
+    assert_eq!(hint(&short, 10, MINUTE), None);
+    assert_eq!(hint(&short, 10, MINUTE), Some(1), "one second, exactly");
+    for instant in instants(MINUTE + SECOND) {
+        assert_eq!(
+            hint(&short, 10, instant - 1),
+            Some(1),
+            "a microsecond ahead"
+        );
+        assert_eq!(hint(&short, 10, instant), None, "at {instant}");
+        assert_eq!(hint(&short, 10, instant), Some(4), "three and a half");
+    }
+
+    let minute = among_seven(60);
+    for request in 1..=17 {
+        assert_eq!(hint(&minute, 10, MINUTE), None, "request {request}");
+    }
+    assert_eq!(hint(&minute, 10, MINUTE), Some(3), "three seconds, exactly");
+    for instant in instants(MINUTE + 3 * SECOND) {
+        assert_eq!(
+            hint(&minute, 10, instant - 1),
+            Some(1),
+            "a microsecond ahead"
+        );
+        assert_eq!(hint(&minute, 10, instant), None, "at {instant}");
+        assert_eq!(hint(&minute, 10, instant), Some(4), "three and a half");
+    }
+}
+
+/// The slack of a bucket among hosts holds no whole request more: the
+/// bucket's whole part is the one that whole numbers give, for the least
+/// and the most that a limit states, among one host and among very many,
+/// under every count of seconds.
+#[test]
+fn a_bucket_among_hosts_holds_no_whole_request_over_its_part() {
+    let stated = [1_u32, 6, 98, 120, 1_000, 65_537, u32::MAX];
+    let counts = [1_u32, 2, 3, 7, 11, 49, 64, 1_000, 65_537, u32::MAX];
+    for (requests, hosts) in stated.into_iter().flat_map(|a| counts.map(|b| (a, b))) {
+        let mut amounts = [None; AMOUNTS.len()];
+        amounts[0] = Some(requests);
+        let built = Budget::of(amounts, 1.0);
+        for seconds in 1..=60_u32 {
+            let bucket = built.among(hosts, seconds).0[0].bucket.get();
+            let (sixtieths, over) = if seconds < 60 {
+                (
+                    u64::from(requests) * u64::from(seconds),
+                    60 * u64::from(hosts),
+                )
+            } else {
+                (u64::from(requests), u64::from(hosts))
+            };
+            // Each whole number here is under 2^53: a float holds it.
+            let (whole, sixtieths, over) =
+                ((sixtieths / over) as f64, sixtieths as f64, over as f64);
+            let case = (requests, hosts, seconds);
+            assert_eq!(bucket.floor(), whole, "its whole part: {case:?}");
+            assert!(bucket * over > sixtieths, "its slack: {case:?}");
+        }
     }
 }
 

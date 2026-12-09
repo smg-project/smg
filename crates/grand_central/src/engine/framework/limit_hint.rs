@@ -45,7 +45,9 @@ pub(crate) struct Lack {
     /// states no such amount.
     pub(crate) budget: f64,
     /// What the budget's bucket holds at the most: the whole budget, or
-    /// the part of it that the limit's seconds of burst fill.
+    /// the part of it that the limit's seconds of burst fill. Where the
+    /// share follows a count of hosts it holds one part in 2^40 over
+    /// that, which is no whole ask more.
     pub(crate) bucket: f64,
     /// The most a request may ask of the budget: the amount a minute as
     /// the limit states it, at a share of one. It is the budget itself
@@ -73,9 +75,10 @@ impl Lack {
     /// Whether the request fits the bucket as it stands: the one compare a
     /// limit made before a bucket could be short, against the bucket where
     /// the whole budget stood. Such a request has room. Nothing spent is
-    /// under zero and no bucket holds more than its budget, so it asks no
-    /// more than either. That is the common request, and the one test it
-    /// pays. Under a bucket of the whole budget no other request has room.
+    /// under zero and no bucket holds a whole ask more than its budget, so
+    /// it asks no more than either. That is the common request, and the
+    /// one test it pays. Under a bucket of the whole budget no other
+    /// request has room.
     #[inline(always)]
     fn fits(self) -> bool {
         self.spent + self.asked <= self.bucket

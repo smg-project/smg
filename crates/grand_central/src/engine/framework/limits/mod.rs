@@ -115,6 +115,28 @@ const SHARDS: usize = 16;
 /// whole budget fills again.
 const MINUTE_MICROS: f64 = 60_000_000.0;
 
+/// What a bucket among hosts holds, as a multiple of its part of the
+/// amount: one part in 2^40 over it, 4,096 of a float's last steps.
+///
+/// A count of hosts leaves parts that no float holds: 120 a minute among
+/// 7 hosts under 6 seconds of burst are 12 over 7 a bucket, filled by 2
+/// over 7 a second. Whole asks alone never fill such a bucket to its
+/// brim: a refill does, and the refill's own rounding may read the
+/// counter a last step over the brim at the exact instant it ends.
+/// Without the slack, the request that comes one second behind the first
+/// is refused there, and the request ahead of it is told to wait two
+/// seconds. With it, a request has room at the exact instant its refill
+/// ends, and a refusal says the exact seconds.
+///
+/// The slack is wide beside a refill's rounding, a step or two, and
+/// narrow beside all that a limit counts. It holds no whole ask more: a
+/// part is a whole count of sixtieths over the hosts, so the next whole
+/// number stands more than one part in 2^38 of it away, for every amount
+/// that a limit states. And it passes a request no sooner than 2^-40 of
+/// the bucket's seconds ahead of its exact instant: under a
+/// ten-thousandth of the clock's microsecond.
+const SLACK: f64 = 1.0 + 4096.0 * f64::EPSILON;
+
 /// The results a limit counts, as its series names them, in the order of
 /// the counts a limit reads out ([`Limit::read`]). A limit that does not
 /// enforce refuses no request, so its `refused` stands at zero.
@@ -275,7 +297,8 @@ struct Amount {
     whole: Moved,
     /// The most a counter holds spent of the amount with room left: the
     /// whole amount, or the part of it that the limit's seconds of burst
-    /// fill ([`Budget::bursting`]).
+    /// fill ([`Budget::bursting`]). Among hosts it holds that part and
+    /// its slack ([`Budget::among`]).
     bucket: Moved,
     a_micro: Moved,
     /// The amount as the limit states it, at a share of one: the most a
@@ -334,27 +357,27 @@ impl Budget {
     /// The budget of the same stated amounts in a host that is one of
     /// `hosts` that decide alone, each bucket at `seconds` of its
     /// amount's rate: each amount over the count itself. So an amount
-    /// that the count divides whole is that whole number. Times a rounded
-    /// part of one it may fall just under it, as 98 times 1 over 49 does,
-    /// and a full counter would then refuse its last request.
+    /// that the count divides whole is that whole number, where times a
+    /// rounded part of one it may fall just under it, as 98 times 1 over
+    /// 49 does.
     ///
-    /// A bucket of under sixty seconds is the stated amount times the
-    /// seconds, over sixty times the count: two whole products and one
-    /// division, so a bucket of a whole count is that count too. 24 a
-    /// minute under 55 seconds among 11 hosts are two a bucket, where the
-    /// amount over the count, times the seconds, reads just under two. At
-    /// sixty a bucket is its whole amount, to the bit. An amount that the
-    /// limit does not state stays infinite.
+    /// A bucket's part of under sixty seconds is the stated amount times
+    /// the seconds, over sixty times the count: two whole products and
+    /// one division. At sixty it is the whole amount. The bucket holds
+    /// its part and the slack of a bucket among hosts ([`SLACK`]): a
+    /// request has room at the exact instant its refill ends, and a
+    /// bucket of a whole count holds that count of requests, and no
+    /// other. An amount that the limit does not state stays infinite.
     fn among(&self, hosts: u32, seconds: u32) -> Self {
         let (hosts, seconds) = (f64::from(hosts), f64::from(seconds));
         Self(self.0.each_ref().map(|amount| {
             let whole = amount.stated / hosts;
-            let bucket = if seconds >= MINUTE_SECS {
+            let part = if seconds >= MINUTE_SECS {
                 whole
             } else {
                 amount.stated * seconds / (MINUTE_SECS * hosts)
             };
-            Amount::at(amount.stated, [whole, bucket, whole / MINUTE_MICROS])
+            Amount::at(amount.stated, [whole, part * SLACK, whole / MINUTE_MICROS])
         }))
     }
 
