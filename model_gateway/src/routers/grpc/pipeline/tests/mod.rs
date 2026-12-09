@@ -77,7 +77,7 @@ use crate::{
             },
             test_engine::serve_on_loopback,
             testing::unreadable_model_dir,
-            tokenizer_cache,
+            tokenizer_cache, utils,
             utils::tonic_ext::TonicStatusExt,
         },
     },
@@ -165,6 +165,10 @@ struct GatedScheduler {
     started: Arc<AtomicUsize>,
     fail_constraint: bool,
     fail_engine_report: bool,
+    /// Every call is refused as a gRPC server refuses a request above its
+    /// receive limit (`grpc.max_receive_message_length`), in gRPC core's
+    /// words: `RESOURCE_EXHAUSTED` before the handler runs.
+    fail_receive_limit: bool,
     /// Send the first frame, then hold the stream open with nothing on
     /// it: an engine whose generation wedged after its first token.
     hold_after_first: bool,
@@ -173,6 +177,9 @@ struct GatedScheduler {
     gate_after_first: Option<Arc<AtomicBool>>,
     answer_after: Option<Duration>,
     frame_gap: Option<Duration>,
+    /// Each call's frames state that this many of its prompt's tokens came
+    /// from the engine's cache.
+    cached: u32,
     calls: Arc<AtomicUsize>,
     seen_input_ids: Arc<Mutex<Vec<Vec<u32>>>>,
     seen_original_texts: Arc<Mutex<Vec<String>>>,
@@ -194,10 +201,12 @@ impl GatedScheduler {
 }
 
 /// The stub's two frames for `request_id`: one token, then the finish, both counting
-/// `prompt_tokens` as the prompt the request carried, as an engine reports it.
+/// `prompt_tokens` as the prompt the request carried, as an engine reports it, and
+/// `cached_tokens` of them as served from its cache.
 fn generate_frames(
     request_id: &str,
     prompt_tokens: u32,
+    cached_tokens: u32,
 ) -> Vec<Result<ts::GenerateResponse, Status>> {
     use ts::generate_response::Response as GenResp;
     vec![
@@ -207,7 +216,7 @@ fn generate_frames(
                 token_ids: vec![100],
                 prompt_tokens,
                 completion_tokens: 1,
-                cached_tokens: 0,
+                cached_tokens,
                 output_logprobs: None,
                 index: 0,
                 weight_version: None,
@@ -220,7 +229,7 @@ fn generate_frames(
                 finish_reason: "stop".to_string(),
                 prompt_tokens,
                 completion_tokens: 1,
-                cached_tokens: 0,
+                cached_tokens,
                 output_logprobs: None,
                 matched_stop: None,
                 index: 0,
@@ -334,6 +343,11 @@ impl TokenSpeedScheduler for GatedScheduler {
         if self.fail_internal {
             return Err(Status::internal("release-test induced engine failure"));
         }
+        if self.fail_receive_limit {
+            return Err(Status::resource_exhausted(
+                "SERVER: Received message larger than max (268435516 vs. 268435456)",
+            ));
+        }
         if self.fail_constraint {
             // The engine admitted the request and could not continue it
             // under its constraint: the call succeeds and the stream ends
@@ -368,11 +382,12 @@ impl TokenSpeedScheduler for GatedScheduler {
         let fail_mid_stream = self.fail_mid_stream || fail_late;
         let hold_after_first = self.hold_after_first;
         let gate_after_first = self.gate_after_first.clone();
+        let cached = self.cached;
         tokio::spawn(async move {
             if let Some(probe) = probe {
                 Self::await_probe(&probe, &released).await;
             }
-            for (index, frame) in generate_frames(&request_id, prompt_tokens)
+            for (index, frame) in generate_frames(&request_id, prompt_tokens, cached)
                 .into_iter()
                 .enumerate()
             {
@@ -608,8 +623,8 @@ async fn components(worker_registry: Arc<WorkerRegistry>) -> Arc<SharedComponent
     components_with_multimodal(worker_registry, None).await
 }
 
-/// Components over `tokenizer_registry` and `worker_registry` with the
-/// legacy parser choice; `with_multimodal` adds the multimodal bundle
+/// Components over `tokenizer_registry` and `worker_registry`.
+/// `with_multimodal` adds the multimodal bundle
 /// (default settings) so media reaches the multimodal path instead of the
 /// "not available" refusal. The bundle's model config is read from the
 /// tokenizer's source, so the caller's tokenizer decides whether there is
@@ -634,13 +649,10 @@ fn shared_components(
         templates: Arc::new(Templates::new(tokenizer_registry.clone())),
         tokenizer_registry,
         worker_registry,
-        tool_parser_factory: ToolParserFactory::default(),
-        reasoning_parser_factory: ReasoningParserFactory::default(),
         parser_resolver: utils::ParserResolver::disabled(),
         multimodal,
         tokenizer_autoload: true,
         tokenizer_load_failures: Arc::default(),
-        parser: ParserChoice::Legacy,
     })
 }
 
@@ -820,7 +832,7 @@ async fn chat_pipeline_over(
     .await;
     let worker_registry = Arc::new(WorkerRegistry::new());
     register_worker_of_runtime(&worker_registry, port, WorkerType::Regular, runtime, labels);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,
@@ -986,7 +998,7 @@ async fn messages_image_to_a_pool_whose_engine_takes_no_image_is_refused_before_
         .await;
         let worker_registry = Arc::new(WorkerRegistry::new());
         register_worker_of_runtime(&worker_registry, port, WorkerType::Regular, runtime, &[]);
-        let deps = PipelineDeps::pair(
+        let deps = PipelineDeps::new(
             worker_registry.clone(),
             Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
             None,
@@ -1070,7 +1082,7 @@ fn completion_pipeline_with_admission(
     mode: Mode,
     prefill_admission: Option<Arc<PrefillAdmission>>,
 ) -> RequestPipeline {
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         prefill_admission,
@@ -1084,7 +1096,7 @@ fn completion_pipeline_with_policy(
     worker_registry: &Arc<WorkerRegistry>,
     policy: PolicyConfig,
 ) -> RequestPipeline {
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(policy)),
         None,
@@ -1195,7 +1207,7 @@ async fn a_pinned_pd_retry_moves_to_another_prefill_after_an_unavailable_start()
     register_worker(&worker_registry, refusing_port, WorkerType::Prefill);
     register_worker(&worker_registry, serving_port, WorkerType::Prefill);
     register_worker(&worker_registry, decode_port, WorkerType::Decode);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::ConsistentHashing)),
         None,
@@ -2038,6 +2050,42 @@ async fn an_internal_engine_error_is_not_replayed_on_its_worker() {
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
 }
 
+/// A worker whose gRPC server refuses the request as larger than the
+/// messages it receives answers for the request's own size: a 400
+/// `media_too_large` in the worker's words, one call and no replay (every
+/// worker of the kind caps its messages alike, and each replay sends the
+/// whole request again), terminal for the retry layer, no breaker sample.
+#[tokio::test]
+async fn a_request_above_the_workers_receive_limit_is_answered_once_and_never_replayed() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let port = spawn_stub(GatedScheduler {
+        fail_receive_limit: true,
+        seen_request_ids: Arc::clone(&seen),
+        ..Default::default()
+    })
+    .await;
+
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let worker = register_worker_with_breaker(&worker_registry, port, 1);
+    let pipeline = completion_pipeline(&worker_registry, Mode::Regular);
+    let components = components(worker_registry).await;
+
+    let response = run_completion(pipeline, components, &fast_retry_config(5)).await;
+
+    assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "media_too_large"
+    );
+    assert_eq!(calls_seen(&seen), 1, "the answer is final for this request");
+    assert!(!is_retryable_response(&response));
+    assert_eq!(
+        worker.circuit_breaker_state(),
+        CircuitState::Closed,
+        "a healthy worker takes no sample"
+    );
+}
+
 /// A worker's report that the engine could not continue the request under
 /// its constraint is the request's answer, a 422 `constraint_failed`: one
 /// call on the worker and none elsewhere (the same tokens fail the same
@@ -2600,7 +2648,7 @@ async fn responses_context_over(
     worker_registry: &Arc<WorkerRegistry>,
     background_slots: usize,
 ) -> ResponsesContext {
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,
@@ -3010,7 +3058,7 @@ async fn v41_run_chat_on(
     .await;
     let worker_registry = Arc::new(WorkerRegistry::new());
     register_worker_with_labels(&worker_registry, port, WorkerType::Regular, worker_labels);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,
@@ -3535,13 +3583,10 @@ async fn a_404_from_the_preparation_stage_is_reported_once_and_marked() {
         templates: Arc::new(Templates::new(Arc::new(TokenizerRegistry::new()))),
         tokenizer_registry: Arc::new(TokenizerRegistry::new()),
         worker_registry,
-        tool_parser_factory: ToolParserFactory::default(),
-        reasoning_parser_factory: ReasoningParserFactory::default(),
         parser_resolver: utils::ParserResolver::disabled(),
         multimodal: None,
         tokenizer_autoload: true,
         tokenizer_load_failures: Arc::default(),
-        parser: ParserChoice::Legacy,
     });
 
     let response = pipeline
@@ -3693,7 +3738,7 @@ async fn a_non_streamed_request_cut_at_the_request_timeout_counts_against_the_wo
     let registry = Arc::new(WorkerRegistry::new());
     register_worker(&registry, prefill_port, WorkerType::Prefill);
     let decode = register_worker(&registry, decode_port, WorkerType::Decode);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,
@@ -3806,7 +3851,7 @@ async fn a_request_that_completes_before_the_request_timeout_is_unchanged() {
     let port = spawn_stub(scheduler).await;
     let worker_registry = Arc::new(WorkerRegistry::new());
     let worker = register_worker(&worker_registry, port, WorkerType::Regular);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,
@@ -3860,7 +3905,7 @@ async fn a_responses_stream_to_a_silent_worker_names_the_request_timeout() {
     .await;
     let worker_registry = Arc::new(WorkerRegistry::new());
     register_worker(&worker_registry, port, WorkerType::Regular);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,
@@ -3912,7 +3957,7 @@ async fn a_refused_dial_is_answered_without_the_workers_address() {
     let server = serve_until(router, address.listen_shared(), stopped);
     let worker_registry = Arc::new(WorkerRegistry::new());
     register_worker(&worker_registry, address.port(), WorkerType::Regular);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,
@@ -4056,7 +4101,7 @@ async fn silent_worker_pipeline(
     let port = spawn_stub(scheduler.clone()).await;
     let worker_registry = Arc::new(WorkerRegistry::new());
     let worker = register_worker(&worker_registry, port, WorkerType::Regular);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,

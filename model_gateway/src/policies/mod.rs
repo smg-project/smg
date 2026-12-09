@@ -58,6 +58,7 @@ mod worker_load_tests;
 // Re-export PrefixMatchResult from kv_index for production use
 pub use ::kv_index::PrefixMatchResult;
 pub use bucket::BucketPolicy;
+pub(crate) use cache_aware::{with_prefill_image_prefix, PrefillImagePrefix};
 pub use cache_aware::{CacheAwarePolicy, TreeHandle, TreeKind};
 pub use cache_namespace::{CacheNamespace, TEXT_MARKER_LEN, TOKEN_MARKER_LEN};
 pub use consistent_hashing::ConsistentHashingPolicy;
@@ -71,7 +72,6 @@ pub use passthrough::PassthroughPolicy;
 pub use power_of_two::PowerOfTwoPolicy;
 pub use prefix_hash::{PrefixHashConfig, PrefixHashPolicy};
 pub use random::RandomPolicy;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use registry::UnderController;
 pub use registry::{PolicyRegistry, Side};
 pub use round_robin::RoundRobinPolicy;

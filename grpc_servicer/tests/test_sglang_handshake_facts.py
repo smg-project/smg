@@ -266,3 +266,27 @@ def test_handshake_publishes_resolved_encoder_dtype(dtype):
     ready = wire.ready_response_for_scheduler(scheduler)
     decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(ready))
     assert decoded["multimodal_encoder_dtype"] == dtype
+
+
+def test_handshake_sglang_managed_defaults_none_and_survives_epd_advertise(monkeypatch):
+    """Non-EPD leaves sglang_managed None; EPD advertise() preserves the struct for callers."""
+    from smg_grpc_servicer.sglang import epd_plugin
+
+    scheduler = _scheduler(dp_size=4)
+    ready = wire.ready_response_for_scheduler(scheduler)
+    assert ready.sglang_managed is None
+    assert msgspec.msgpack.decode(wire.encode(ready))["sglang_managed"] is None
+
+    monkeypatch.setattr(epd_plugin.native, "verify_contract", lambda _sched: None)
+    monkeypatch.setenv(epd_plugin.ROLE_ENV, "prefill")
+    advertised = epd_plugin.advertise(ready, scheduler)
+    assert isinstance(advertised, wire.WireEngineCoreReadyResponse)
+    assert advertised.data_parallel_size == 4
+    assert advertised.sglang_managed == {
+        "version": 1,
+        "role": "prefill",
+        "layout": epd_plugin.native.LAYOUT,
+    }
+    decoded = msgspec.msgpack.decode(wire.encode(advertised))
+    assert decoded["sglang_managed"] == advertised.sglang_managed
+    assert decoded["data_parallel_size"] == 4

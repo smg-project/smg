@@ -101,7 +101,6 @@ fn a_messages_output_format_is_the_answers_schema_as_a_chat_response_format_is()
     .expect("a Messages request");
     let answer_of = |asks| {
         let prepared = super::constraint(
-            ParserChoice::Symphony,
             &deepseek,
             asks,
             &[],
@@ -151,7 +150,6 @@ fn the_workers_grammar_start_shapes_what_precedes_a_tables_answer_and_calls() {
     // The pool names either kind (a first-token worker beside another): the answer's tag is
     // not built for it, but for the worker each attempt selects.
     let prepared = super::constraint(
-        ParserChoice::Symphony,
         &deepseek,
         Asks::Chat(&asked),
         &[],
@@ -202,7 +200,6 @@ fn the_workers_grammar_start_shapes_what_precedes_a_tables_answer_and_calls() {
             first_token,
             ..
         }) = super::constraint(
-            ParserChoice::Symphony,
             &deepseek,
             Asks::Chat(&forced),
             &tools(),
@@ -230,7 +227,6 @@ fn the_workers_grammar_start_shapes_what_precedes_a_tables_answer_and_calls() {
             constraint: ToolConstraint::StructuralTag(tag),
             first_token,
         }) = super::constraint(
-            ParserChoice::Symphony,
             &deepseek,
             Asks::Chat(&forced),
             &tools(),
@@ -462,6 +458,62 @@ fn a_schema_keeps_a_reference_whose_target_it_carries() {
     );
 }
 
+/// A target that many references reach is compared once, whichever spelling of it each pointer
+/// takes, so the check compares each target once as the references grow, and it answers as a
+/// check of every reference does.
+#[test]
+fn a_target_many_references_reach_is_compared_once() {
+    // `count` properties that each refer to one definition, half by `~0` for the `~` of its
+    // name and half by the `~` itself, which a pointer reads alike, and one property that
+    // refers to another definition.
+    let referring = |count: usize| {
+        let mut properties: serde_json::Map<String, Value> = (0..count)
+            .map(|index| {
+                let reference = if index % 2 == 0 {
+                    "#/$defs/a~0b"
+                } else {
+                    "#/$defs/a~b"
+                };
+                (format!("p{index}"), json!({"$ref": reference}))
+            })
+            .collect();
+        properties.insert("other".to_string(), json!({"$ref": "#/$defs/b"}));
+        json!({
+            "type": "object",
+            "properties": properties,
+            "$defs": {"a~b": {"type": "string"}, "b": {"type": "boolean"}},
+        })
+    };
+    let tool = |parameters: &Value| -> Tool {
+        serde_json::from_value(json!({
+            "type": "function",
+            "function": {"name": "lookup", "parameters": parameters},
+        }))
+        .expect("a tool")
+    };
+    for count in [10, 1_000] {
+        let parameters = referring(count);
+        assert_eq!(
+            references_in(&parameters).len(),
+            2,
+            "{count} references to one target and one to another"
+        );
+        let tools = [tool(&parameters)];
+        assert!(
+            keeps_references(&ToolConstraint::JsonSchema(parameters.to_string()), &tools),
+            "{count} references: the schema carries both targets"
+        );
+        for name in ["a~b", "b"] {
+            let mut other = parameters.clone();
+            other["$defs"][name] = json!({"type": "integer"});
+            assert!(
+                !keeps_references(&ToolConstraint::JsonSchema(other.to_string()), &tools),
+                "{count} references: another value under {name}"
+            );
+        }
+    }
+}
+
 /// A forced or required call on a table whose calls are given as data with JSON arguments
 /// takes the table's tag and the table reads the answer: the request is not handed to the
 /// older path. Under the older registry's JSON-schema constraint the table reads the answer
@@ -484,7 +536,6 @@ fn a_forced_call_on_the_kimi_k2_table_takes_its_tag_and_the_table_reads_the_answ
             first_token,
             ..
         }) = super::constraint(
-            ParserChoice::Symphony,
             &kimi,
             Asks::Chat(asked),
             &tools(),
@@ -547,21 +598,13 @@ fn a_forced_call_on_the_kimi_k2_table_takes_its_tag_and_the_table_reads_the_answ
         assert_eq!(format["tags"][0]["end"], "<|tool_calls_section_end|>");
         // The constraint is a structural tag, so the table is assigned to the response.
         let structural = ("structural_tag".to_string(), tag);
-        let assigned = assign(
-            ParserChoice::Symphony,
-            &kimi,
-            asked,
-            Some(&structural),
-            prompt,
-        )
-        .expect("assigned");
+        let assigned = assign(&kimi, asked, Some(&structural), prompt);
         assert_eq!(assigned.format.name(), "kimi_k2");
     }
     // The older registry's forced call (a JSON schema) is the table's to read too, with its
     // forced call: the thought as the table reads one, then the arguments alone.
     let schema = ("json_schema".to_string(), "{}".to_string());
-    let forced = assign(ParserChoice::Symphony, &kimi, &named, Some(&schema), prompt)
-        .expect("the table reads the forced call");
+    let forced = assign(&kimi, &named, Some(&schema), prompt);
     assert_eq!(forced.format.name(), "kimi_k2");
     assert_eq!(forced.forcing.as_deref(), Some("lookup"));
 }
@@ -572,7 +615,7 @@ fn a_forced_call_on_the_kimi_k2_table_takes_its_tag_and_the_table_reads_the_answ
 /// with its forced call.
 #[test]
 fn a_forced_call_on_the_deepseek_v3_1_table_takes_its_tag_and_the_table_reads_the_answer() {
-    let deepseek = names(Some("deepseek31"), Some("deepseek_v31"));
+    let deepseek = names(Some("deepseek_v3.1"), Some("deepseek_v3.1"));
     let prompt = "<｜User｜>hi<｜Assistant｜></think>";
     let named = request(json!({
         "model": "deepseek-ai/DeepSeek-V3.1",
@@ -588,7 +631,6 @@ fn a_forced_call_on_the_deepseek_v3_1_table_takes_its_tag_and_the_table_reads_th
             first_token,
             ..
         }) = super::constraint(
-            ParserChoice::Symphony,
             &deepseek,
             Asks::Chat(asked),
             &tools(),
@@ -647,29 +689,56 @@ fn a_forced_call_on_the_deepseek_v3_1_table_takes_its_tag_and_the_table_reads_th
         assert_eq!(format["tags"][0]["end"], "<｜tool▁calls▁end｜>");
         // The constraint is a structural tag, so the table is assigned to the response.
         let structural = ("structural_tag".to_string(), tag);
-        let assigned = assign(
-            ParserChoice::Symphony,
-            &deepseek,
-            asked,
-            Some(&structural),
-            prompt,
-        )
-        .expect("assigned");
+        let assigned = assign(&deepseek, asked, Some(&structural), prompt);
         assert_eq!(assigned.format.name(), "deepseek_v3.1");
     }
     // The older registry's forced call (a JSON schema) is the table's to read too, with its
     // forced call: the thought as the table reads one, then the arguments alone.
     let schema = ("json_schema".to_string(), "{}".to_string());
-    let forced = assign(
-        ParserChoice::Symphony,
-        &deepseek,
-        &named,
-        Some(&schema),
-        prompt,
-    )
-    .expect("the table reads the forced call");
+    let forced = assign(&deepseek, &named, Some(&schema), prompt);
     assert_eq!(forced.format.name(), "deepseek_v3.1");
     assert_eq!(forced.forcing.as_deref(), Some("lookup"));
+}
+
+/// A call the request owes on the DeepSeek V3.1 table, on a prompt that left the thought open,
+/// for a worker that runs the grammar from the first token: the tag's lead takes the thought and
+/// its close, and what stands behind the lead names the close nowhere, so the block opens from
+/// its opener alone and the close stands once.
+#[test]
+fn an_owed_call_behind_the_open_thought_takes_the_close_once_from_the_first_token() {
+    let deepseek = names(Some("deepseek_v3.1"), Some("deepseek_v3.1"));
+    for tool_choice in [
+        json!({"type": "function", "function": {"name": "lookup"}}),
+        json!("required"),
+    ] {
+        let asked = request(json!({
+            "model": "deepseek-ai/DeepSeek-V3.1",
+            "tool_choice": tool_choice,
+        }));
+        let Ok(Prepared::Constraint {
+            constraint: ToolConstraint::StructuralTag(tag),
+            ..
+        }) = super::constraint(
+            &deepseek,
+            Asks::Chat(&asked),
+            &tools(),
+            true,
+            false,
+            symphony::GrammarStart::FirstToken,
+            TagVocabulary::Current,
+            &templates(),
+        )
+        else {
+            panic!("the table's tag, not the older registry's schema");
+        };
+        let format = serde_json::from_str::<Value>(&tag).expect("JSON");
+        let elements = format["format"]["elements"]
+            .as_array()
+            .expect("the lead, then the calls");
+        assert_eq!(elements[0]["end"], "</think>", "{format}");
+        let behind = Value::Array(elements[1..].to_vec()).to_string();
+        assert!(!behind.contains("</think>"), "{behind}");
+    }
 }
 
 /// Several required calls on the DeepSeek V3 table, whose layout says what its template writes
@@ -682,7 +751,6 @@ fn several_required_calls_on_the_deepseek_v3_table_take_its_blocks_and_no_free_t
         constraint: ToolConstraint::StructuralTag(tag),
         ..
     }) = super::constraint(
-        ParserChoice::Symphony,
         &names(Some("deepseek_v3"), Some("deepseek_v3")),
         Asks::Chat(&request(json!({
             "model": "deepseek-ai/DeepSeek-V3-0324",
@@ -729,7 +797,6 @@ fn several_required_calls_on_the_keyed_block_tables_take_their_blocks_and_no_fre
             constraint: ToolConstraint::StructuralTag(tag),
             ..
         }) = super::constraint(
-            ParserChoice::Symphony,
             &names(Some(table), Some(table)),
             Asks::Chat(&request(json!({"tool_choice": "required"}))),
             &tools(),
@@ -878,13 +945,11 @@ fn a_turn_the_prompt_leaves_unopened_is_inside_the_thought_for_the_grammar_too()
     );
     let thinking = "<\u{ff5c}User\u{ff5c}>q<\u{ff5c}Assistant\u{ff5c}><think>";
     let closed = "<\u{ff5c}User\u{ff5c}>q<\u{ff5c}Assistant\u{ff5c}></think>";
-    let open =
-        |parser, prompt| reasoning_open(parser, &names(None, None), model, &templates(), prompt);
-    let is_open = |parser, prompt| open(parser, prompt).map(|thought| thought.open);
-    assert_eq!(is_open(ParserChoice::Symphony, unopened), Some(true));
-    assert_eq!(is_open(ParserChoice::Symphony, thinking), Some(true));
-    assert_eq!(is_open(ParserChoice::Symphony, closed), Some(false));
-    assert_eq!(is_open(ParserChoice::Legacy, unopened), None);
+    let open = |prompt| reasoning_open(&names(None, None), model, &templates(), prompt);
+    let is_open = |prompt| open(prompt).map(|thought| thought.open);
+    assert_eq!(is_open(unopened), Some(true));
+    assert_eq!(is_open(thinking), Some(true));
+    assert_eq!(is_open(closed), Some(false));
     // The JSON answer's tag on the unopened prompt is the thinking prompt's: the closed
     // thought first where the engine starts at the first token, and otherwise the schema
     // alone, the engine's own constraint and no tag; with the thought closed the schema alone
@@ -894,11 +959,10 @@ fn a_turn_the_prompt_leaves_unopened_is_inside_the_thought_for_the_grammar_too()
     }));
     let answer = |prompt, start| {
         super::constraint(
-            ParserChoice::Symphony,
             &names(None, None),
             Asks::Chat(&request),
             &[],
-            is_open(ParserChoice::Symphony, prompt) == Some(true),
+            is_open(prompt) == Some(true),
             false,
             symphony::GrammarStart::Unknown,
             TagVocabulary::Current,
@@ -966,14 +1030,8 @@ fn found_where_the_thought_is_the_models(
         chat = request(body);
         Asks::Chat(&chat)
     };
-    let thought = reasoning_open(
-        ParserChoice::Symphony,
-        &names(None, None),
-        model,
-        &templates(),
-        prompt,
-    )
-    .expect("a table reads");
+    let thought =
+        reasoning_open(&names(None, None), model, &templates(), prompt).expect("a table reads");
     let (open, closed) = (thought.or_switch(|| switch), thought.closed);
     let tools = if ask["response_format"].is_null() && !of_messages {
         tools()
@@ -982,7 +1040,6 @@ fn found_where_the_thought_is_the_models(
     };
     if ask["tool_choice"] == "auto" {
         auto_constraint(
-            ParserChoice::Symphony,
             &names(None, None),
             asks,
             &tools,
@@ -994,7 +1051,6 @@ fn found_where_the_thought_is_the_models(
         )
     } else {
         super::constraint(
-            ParserChoice::Symphony,
             &names(None, None),
             asks,
             &tools,
@@ -1047,7 +1103,6 @@ fn asks_that_take_a_tag() -> [Value; 5] {
 #[test]
 fn a_forced_call_takes_the_block_alone_on_a_prompt_that_closed_the_thought() {
     let thought = reasoning_open(
-        ParserChoice::Symphony,
         &names(None, None),
         "MiniMaxAI/MiniMax-M3",
         &templates(),
@@ -1092,7 +1147,6 @@ fn a_forced_call_takes_the_block_alone_on_a_prompt_that_closed_the_thought() {
 #[test]
 fn the_auto_tag_keeps_its_thought_on_a_prompt_that_closed_it() {
     let unmarked = reasoning_open(
-        ParserChoice::Symphony,
         &names(None, None),
         "MiniMaxAI/MiniMax-M3",
         &templates(),
@@ -1322,7 +1376,7 @@ fn a_closed_prompt_turns_the_json_answer_of_the_table_that_leaves_the_thought_to
             continue;
         }
         closed.push(name);
-        let read = Reading::Table(Arc::clone(&format), false);
+        let read = Reading(Arc::clone(&format), false);
         for start in STARTS {
             for ask in asks_that_take_a_tag()
                 .iter()
@@ -1362,58 +1416,19 @@ fn a_closed_prompt_turns_the_json_answer_of_the_table_that_leaves_the_thought_to
 }
 
 #[test]
-fn the_legacy_choice_assigns_nothing_and_asks_for_no_constraint() {
-    assert!(assign(
-        ParserChoice::Legacy,
-        &ModelNames::default(),
-        &request(json!({})),
-        None,
-        PROMPT
-    )
-    .is_none());
-    let required = request(json!({"tool_choice": "required"}));
-    assert!(constraint(
-        ParserChoice::Legacy,
-        &ModelNames::default(),
-        &required,
-        &tools(),
-        false
-    )
-    .is_none());
-}
-
-#[test]
 fn a_forced_call_takes_the_tables_structural_tag_and_auto_takes_none() {
     let required = request(json!({"tool_choice": "required"}));
-    let Some(ToolConstraint::StructuralTag(tag)) = constraint(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        &required,
-        &tools(),
-        false,
-    ) else {
+    let Some(ToolConstraint::StructuralTag(tag)) =
+        constraint(&ModelNames::default(), &required, &tools(), false)
+    else {
         panic!("a structural tag");
     };
     let tag: Value = serde_json::from_str(&tag).expect("JSON");
     assert!(tag["format"].is_object(), "{tag}");
     let auto = request(json!({"tool_choice": "auto"}));
-    assert!(constraint(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        &auto,
-        &tools(),
-        false
-    )
-    .is_none());
+    assert!(constraint(&ModelNames::default(), &auto, &tools(), false).is_none());
     let unknown = request(json!({"model": "unknown", "tool_choice": "required"}));
-    assert!(constraint(
-        ParserChoice::Symphony,
-        &ModelNames::default(),
-        &unknown,
-        &tools(),
-        false
-    )
-    .is_none());
+    assert!(constraint(&ModelNames::default(), &unknown, &tools(), false).is_none());
 }
 
 /// A JSON `response_format` takes the table's answer tag whatever names select the table,
@@ -1443,7 +1458,6 @@ fn a_json_response_format_takes_the_tables_answer_tag_unless_it_is_the_schema_al
     let any_object = json!({"model": "muse-spark", "response_format": {"type": "json_object"}});
     let answer = |names: &ModelNames<'_>, extra: Value, reasoning_open: bool| {
         super::constraint(
-            ParserChoice::Symphony,
             names,
             Asks::Chat(&request(extra)),
             &[],
@@ -1609,7 +1623,6 @@ fn a_json_response_format_takes_the_tables_answer_tag_unless_it_is_the_schema_al
 fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
     let auto = request(json!({"tool_choice": "auto"}));
     let tag = auto_constraint(
-        ParserChoice::Symphony,
         &ModelNames::default(),
         Asks::Chat(&auto),
         &tools(),
@@ -1626,7 +1639,6 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
     let tag: Value = serde_json::from_str(&tag).expect("JSON");
     assert!(tag["format"].is_object(), "{tag}");
     let Some(ToolConstraint::StructuralTag(forced)) = constraint(
-        ParserChoice::Symphony,
         &ModelNames::default(),
         &request(json!({"tool_choice": "required"})),
         &tools(),
@@ -1637,7 +1649,6 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
     let forced: Value = serde_json::from_str(&forced).expect("JSON");
     assert_ne!(tag, forced, "the auto tag requires no call");
     assert!(auto_constraint(
-        ParserChoice::Symphony,
         &ModelNames::default(),
         Asks::Chat(&auto),
         &[],
@@ -1650,20 +1661,6 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
     .expect("no hf")
     .is_none());
     assert!(auto_constraint(
-        ParserChoice::Legacy,
-        &ModelNames::default(),
-        Asks::Chat(&auto),
-        &tools(),
-        false,
-        false,
-        symphony::GrammarStart::Unknown,
-        TagVocabulary::Current,
-        &templates()
-    )
-    .expect("legacy")
-    .is_none());
-    assert!(auto_constraint(
-        ParserChoice::Symphony,
         &ModelNames::default(),
         Asks::Chat(&request(json!({"tool_choice": "none"}))),
         &tools(),
@@ -1689,7 +1686,6 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
     ] {
         assert!(
             auto_constraint(
-                ParserChoice::Symphony,
                 &ModelNames::default(),
                 Asks::Chat(&request(own.clone())),
                 &tools(),
@@ -1714,7 +1710,6 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
     .unwrap();
     assert!(matches!(
         auto_constraint(
-            ParserChoice::Symphony,
             &ModelNames::default(),
             Asks::for_messages(&messages_auto, false),
             &tools,
@@ -1728,7 +1723,6 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         Some(ToolConstraint::StructuralTag(_))
     ));
     assert!(auto_constraint(
-        ParserChoice::Symphony,
         &ModelNames::default(),
         Asks::for_messages(&messages_auto, true),
         &tools,
@@ -1745,7 +1739,6 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         "tool_choice": {"type": "any"}
     }));
     assert!(auto_constraint(
-        ParserChoice::Symphony,
         &ModelNames::default(),
         Asks::for_messages(&messages_any, false),
         &tools,
@@ -1769,7 +1762,6 @@ async fn the_templates_table_gives_a_forced_call_and_a_json_answer_their_tags_or
     let hf = names(Some("hf"), Some("hf"));
     let constrain = |templates: &Templates, extra: Value| {
         super::constraint(
-            ParserChoice::Symphony,
             &hf,
             Asks::Chat(&request(extra)),
             &tools(),
@@ -1820,7 +1812,6 @@ async fn the_templates_table_gives_a_forced_call_and_a_json_answer_their_tags_or
     let plain = names(None, None);
     assert!(
         super::constraint(
-            ParserChoice::Symphony,
             &plain,
             Asks::Chat(&request(
                 json!({"response_format": {"type": "json_object"}})
@@ -1873,21 +1864,14 @@ async fn the_templates_table_gives_a_forced_call_and_a_json_answer_their_tags_or
 
 #[tokio::test]
 async fn messages_are_read_by_the_same_tables_and_their_tool_choice_forces_calls() {
-    let symphony = ParserChoice::Symphony;
     let plain = ModelNames::default();
-    let read = reads(symphony, &plain, "Qwen/Qwen3-8B", &templates())
+    let read = reads(&plain, "Qwen/Qwen3-8B", &templates())
         .expect("read")
         .expect("the registry's table");
     assert_eq!(read.name(), "qwen3");
-    assert!(
-        reads(ParserChoice::Legacy, &plain, "Qwen/Qwen3-8B", &templates())
-            .expect("read")
-            .is_none()
-    );
     // A tool_choice of none over no tools takes the table without its calls, as every
     // request without tools does; over declared tools it keeps them, for the reader to drop.
     let no_calls = super::super::assign(
-        symphony,
         &plain,
         Asks::for_messages(
             &message_request(json!({"tool_choice": {"type": "none"}})),
@@ -1897,13 +1881,11 @@ async fn messages_are_read_by_the_same_tables_and_their_tool_choice_forces_calls
         PROMPT,
         &templates(),
     )
-    .expect("read")
-    .expect("assigned");
+    .expect("read");
     assert_eq!(no_calls.format.name(), "qwen3");
     assert_eq!(no_calls.format.call_syntax(), None);
     assert_eq!(no_calls.forbids_calls, Forbids::Nothing);
     let forbidden = super::super::assign(
-        symphony,
         &plain,
         Asks::for_messages(
             &message_request(json!({
@@ -1916,8 +1898,7 @@ async fn messages_are_read_by_the_same_tables_and_their_tool_choice_forces_calls
         PROMPT,
         &templates(),
     )
-    .expect("read")
-    .expect("assigned");
+    .expect("read");
     assert_eq!(forbidden.format.name(), "qwen3");
     assert!(
         forbidden.format.call_syntax().is_some(),
@@ -1927,7 +1908,6 @@ async fn messages_are_read_by_the_same_tables_and_their_tool_choice_forces_calls
     // Past the route the request's own `tools` reads `None` (the route took them out while it
     // owned the request): the declaration the spec recorded is what the table reads.
     let taken = super::super::assign(
-        symphony,
         &plain,
         Asks::Messages {
             request: &message_request(json!({"tool_choice": {"type": "none"}})),
@@ -1938,8 +1918,7 @@ async fn messages_are_read_by_the_same_tables_and_their_tool_choice_forces_calls
         PROMPT,
         &templates(),
     )
-    .expect("read")
-    .expect("assigned");
+    .expect("read");
     assert!(
         taken.format.call_syntax().is_some(),
         "the declaration is read from the ask, not from the request's emptied field"
@@ -1947,7 +1926,6 @@ async fn messages_are_read_by_the_same_tables_and_their_tool_choice_forces_calls
     assert_eq!(taken.forbids_calls, Forbids::Every);
     let constrain = |extra: Value| {
         super::constraint(
-            symphony,
             &plain,
             Asks::for_messages(&message_request(extra), false),
             &tools(),
@@ -1975,15 +1953,13 @@ async fn messages_are_read_by_the_same_tables_and_their_tool_choice_forces_calls
         .is_none());
     assert!(constrain(json!({})).expect("read").is_none());
     let assigned = super::super::assign(
-        symphony,
         &plain,
         Asks::for_messages(&message_request(json!({})), false),
         None,
         PROMPT,
         &templates(),
     )
-    .expect("read")
-    .expect("assigned");
+    .expect("read");
     assert_eq!(assigned.format.name(), "qwen3");
     assert_eq!(assigned.prompt, "<|im_start|>assistant\n<think>\n");
     // The template's table reads messages too, and refuses what it cannot tag.
@@ -1994,7 +1970,6 @@ async fn messages_are_read_by_the_same_tables_and_their_tool_choice_forces_calls
     )
     .await;
     let why = super::constraint(
-        symphony,
         &hf,
         Asks::for_messages(
             &message_request(json!({"tool_choice": {"type": "any"}})),
@@ -2024,7 +1999,6 @@ fn the_decision_says_when_its_constraint_starts_at_the_first_token() {
 
     let templates = Arc::new(templates());
     let auto_tag = || AutoTag {
-        parser: ParserChoice::Symphony,
         labels: pair(Some("deepseek_v4"), Some("deepseek_v4")),
         flags: Names::default(),
         by_alias: None,
@@ -2106,7 +2080,6 @@ fn the_selected_workers_policy_decides_once() {
     // the tag takes a shape for each start.
     let templates = Arc::new(templates());
     let auto_tag = || AutoTag {
-        parser: ParserChoice::Symphony,
         labels: pair(Some("deepseek_v4"), Some("deepseek_v4")),
         flags: Names::default(),
         by_alias: None,
@@ -2277,7 +2250,6 @@ fn the_selected_workers_policy_decides_once() {
         Ok(Prepared::None),
         || Ok(None),
         || AutoTag {
-            parser: ParserChoice::Symphony,
             labels: pair(Some("deepseek_v4"), Some("deepseek_v4")),
             flags: Names::default(),
             by_alias: None,
@@ -2321,7 +2293,6 @@ fn a_json_answers_tag_derives_for_the_selected_worker_and_the_worker_a_retry_tak
         "type": "json_schema", "json_schema": {"name": "city", "schema": schema},
     }}));
     let prepared = super::constraint(
-        ParserChoice::Symphony,
         &deepseek,
         Asks::Chat(&asked),
         &[],
@@ -2411,7 +2382,6 @@ fn a_json_answers_tag_derives_for_the_selected_worker_and_the_worker_a_retry_tak
         constraint: ToolConstraint::StructuralTag(call),
         first_token,
     }) = super::constraint(
-        ParserChoice::Symphony,
         &deepseek,
         Asks::Chat(&forced),
         &tools(),
@@ -2448,7 +2418,6 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
     }));
     let tags = [
         AutoTag {
-            parser: ParserChoice::Symphony,
             labels: names.labels.clone(),
             flags: Names::default(),
             by_alias: None,
@@ -2458,7 +2427,6 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
             templates: Arc::clone(&templates),
         },
         AutoTag {
-            parser: ParserChoice::Symphony,
             labels: names.labels.clone(),
             flags: Names::default(),
             by_alias: None,
@@ -2477,7 +2445,6 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
         let built = |start| {
             let constraint = match &auto_tag.request {
                 AutoRequest::Chat(_) => auto_constraint(
-                    ParserChoice::Symphony,
                     &names,
                     Asks::Chat(&chat),
                     &chat.callable_tools(),
@@ -2488,7 +2455,6 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
                     &templates,
                 ),
                 AutoRequest::Messages { .. } => auto_constraint(
-                    ParserChoice::Symphony,
                     &names,
                     Asks::for_messages(&messages, false),
                     &tools(),
@@ -2524,7 +2490,6 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
     }
     // A tag the table gives no engine (no tool to call) derives as none for every start.
     let none = AutoTag {
-        parser: ParserChoice::Symphony,
         labels: names.labels,
         flags: Names::default(),
         by_alias: None,
@@ -2735,14 +2700,9 @@ fn only_the_response_templates_table_spells_a_whole_turn() {
     // Any other name, and the legacy parsers, leave the turn to the table's tags without
     // looking for a template.
     let request = request(json!({"tools": weather(), "tool_choice": "required"}));
-    for (parser, names) in [
-        (ParserChoice::Symphony, names(Some("qwen"), None)),
-        (ParserChoice::Symphony, names(None, None)),
-        (ParserChoice::Legacy, names(Some("hf"), None)),
-    ] {
+    for names in [(names(Some("qwen3"), None)), names(None, None)] {
         assert!(matches!(
             turn_constraint(
-                parser,
                 &names,
                 Asks::Chat(&request),
                 &request.effective_tool_list(),
@@ -2756,7 +2716,6 @@ fn only_the_response_templates_table_spells_a_whole_turn() {
     // The template's names ask for the model's own template, and a model without one is
     // refused, as the table's tags refuse it.
     let why = turn_constraint(
-        ParserChoice::Symphony,
         &names(Some("hf"), None),
         Asks::Chat(&request),
         &request.effective_tool_list(),
@@ -2855,7 +2814,6 @@ fn a_worker_of_the_older_vocabulary_gets_its_tags_without_the_newer_nodes() {
                         ("first token", symphony::GrammarStart::FirstToken),
                     ] {
                         let calls = super::constraint(
-                            ParserChoice::Symphony,
                             names,
                             Asks::Chat(request),
                             &tools(),
@@ -2874,7 +2832,6 @@ fn a_worker_of_the_older_vocabulary_gets_its_tags_without_the_newer_nodes() {
                 }
             }
             let allowed = auto_constraint(
-                ParserChoice::Symphony,
                 names,
                 Asks::Chat(&auto),
                 &tools(),
@@ -3043,7 +3000,6 @@ fn forced_asked(
     templates: &Templates,
 ) -> PreparedConstraint {
     super::constraint(
-        ParserChoice::Symphony,
         names,
         asks,
         tools,
@@ -3063,9 +3019,7 @@ fn forced_anew(
     one_call: bool,
     templates: &Templates,
 ) -> PreparedConstraint {
-    let Ok(Reading::Table(format, compiled)) =
-        reading(ParserChoice::Symphony, names, model, templates)
-    else {
+    let Ok(Reading(format, compiled)) = reading(names, model, templates) else {
         panic!("a table reads {model}");
     };
     calls_tag(
@@ -3112,7 +3066,6 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
         }));
         told(
             &super::constraint(
-                ParserChoice::Symphony,
                 &names(parts.table, parts.table),
                 Asks::Chat(&request),
                 tools,
@@ -3127,12 +3080,9 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
     };
     // The same built anew, past the kept set, and the key it is kept under.
     let anew = |parts: Parts, tools: &[Tool]| -> (Told, ForcedCallKey) {
-        let Ok(Reading::Table(format, compiled)) = reading(
-            ParserChoice::Symphony,
-            &names(parts.table, parts.table),
-            parts.model,
-            &templates(),
-        ) else {
+        let Ok(Reading(format, compiled)) =
+            reading(&names(parts.table, parts.table), parts.model, &templates())
+        else {
             panic!("a table reads {}", parts.model);
         };
         let built = calls_tag(
@@ -3157,6 +3107,7 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
             start: parts.start,
             vocabulary: parts.vocabulary,
             continues: false,
+            answer_opened: false,
         };
         (told(&built), key)
     };
@@ -3291,6 +3242,61 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
     );
 }
 
+/// A forced call's tag from inside the answer a prompt opened is kept apart from the tag of the
+/// turn: over one kept set and the same other parts, each request reads its own tag, the one
+/// built anew for it past the set, owed from the first token for the answer's alone, and the
+/// set keeps both.
+#[test]
+fn a_kept_forced_call_from_inside_the_answer_is_kept_apart_from_the_turns() {
+    use crate::routers::grpc::utils::{forced_calls, prepare_tools, PREPARED_TOOLS_SERIAL};
+
+    const MODEL: &str = "acme/thinker-1";
+    let _serial = PREPARED_TOOLS_SERIAL
+        .lock()
+        .expect("the table's tests run one at a time");
+    let tools: Vec<Tool> = serde_json::from_value(json!([
+        {"type": "function", "function": {
+            "name": "kept_opened_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        }},
+    ]))
+    .expect("tools");
+    prepare_tools(&tools).expect("prepared");
+    let chat = request(json!({"model": MODEL, "tool_choice": "required"}));
+    let read = reading(
+        &names(Some("kimi_k3"), Some("kimi_k3")),
+        MODEL,
+        &templates(),
+    )
+    .expect("a table reads");
+    let asked = |answer_opened: bool, through_the_set: bool| -> Told {
+        let calls = forced_calls(&tools).expect("the template's preparation kept the set");
+        told(
+            &constraint_for(
+                &read,
+                Asks::Chat(&chat),
+                &tools,
+                through_the_set.then_some(&*calls),
+                false,
+                false,
+                answer_opened,
+                symphony::GrammarStart::Unknown,
+                TagVocabulary::Current,
+            )
+            .expect("a tag"),
+        )
+    };
+    let (inside, turn) = (asked(true, false), asked(false, false));
+    assert_ne!(inside, turn);
+    // Through the set twice: the first request keeps its tag, the second reads it.
+    for _ in 0..2 {
+        assert_eq!(asked(true, true), inside);
+        assert_eq!(asked(false, true), turn);
+    }
+    let calls = forced_calls(&tools).expect("the template's preparation kept the set");
+    assert_eq!(calls.kept().len(), 2);
+}
+
 /// What a kept set gives back is what `calls_tag` built, in each shape its type can take: a
 /// tag that stands and one that opens with free text, wherever the model's workers start the
 /// grammar. No table opens a tag with free text from the first token today (the sweep of
@@ -3408,7 +3414,7 @@ async fn a_forced_call_reads_a_kept_constraint_only_where_a_template_prepared_it
      -> [usize; 2] {
         let fresh =
             told(&forced_anew(&registry, MODEL, callable, one_call, &plain).expect("a tag"));
-        let Ok(table) = reading(ParserChoice::Symphony, &registry, MODEL, &plain) else {
+        let Ok(table) = reading(&registry, MODEL, &plain) else {
             panic!("a table reads {MODEL}");
         };
         [0, 1].map(|_| {

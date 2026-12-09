@@ -20,10 +20,8 @@ use openai_protocol::{
     profile::ProviderProfile,
     transcription::{AudioFile, TranscriptionRequest},
 };
-use reasoning_parser::ParserFactory as ReasoningParserFactory;
-use smg_grpc_client::RequestDeadline;
+use smg_grpc_client::{vllm_proto as vllm, RequestDeadline};
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
-use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, error};
 
 use super::{
@@ -55,7 +53,6 @@ use super::{
     utils::{Names, ParserResolver, WorkerDecoding},
 };
 use crate::{
-    config::ParserChoice,
     middleware::{RequestStarted, TenantRequestMeta},
     observability::{cache_trace, metrics::Metrics},
     policies::CacheNamespace,
@@ -232,8 +229,6 @@ impl std::fmt::Display for FinalResponse {
 pub(crate) struct SharedComponents {
     pub tokenizer_registry: Arc<TokenizerRegistry>,
     pub worker_registry: Arc<WorkerRegistry>,
-    pub tool_parser_factory: ToolParserFactory,
-    pub reasoning_parser_factory: ReasoningParserFactory,
     /// Per-request parser-name resolution (model-card override → configured
     /// CLI `--tool-call-parser`/`--reasoning-parser` names).
     pub parser_resolver: ParserResolver,
@@ -249,9 +244,6 @@ pub(crate) struct SharedComponents {
     /// is answered 503 `tokenizer_load_failed` without a retry hint, instead
     /// of the not-ready 503 of a load in flight.
     pub tokenizer_load_failures: Arc<TokenizerLoadFailures>,
-    /// Which parser reads a chat completion's or a message's output unless the request's
-    /// `X-SMG-Parser` header says otherwise (see `regular::symphony`).
-    pub parser: ParserChoice,
     /// The tables the registered tokenizers' response templates compile into, which the parser
     /// name `hf` selects (see `regular::symphony::template`).
     pub templates: Arc<Templates>,
@@ -263,13 +255,6 @@ pub(crate) struct SharedComponents {
 pub(crate) struct ProcessingState {
     // Stage 1: Preparation outputs
     pub preparation: Option<PreparationOutput>,
-
-    /// The parser for this chat completion or message. Preparation sets the request's choice,
-    /// from its `X-SMG-Parser` header or the configured default; request building then sets the
-    /// parser that reads the response, Symphony when a table takes the request and legacy
-    /// otherwise, which the response reports as `x-smg-parser`. `None` on the other endpoints,
-    /// which keep the legacy parsers.
-    pub parser: Option<ParserChoice>,
 
     /// The parser names the request's model's cards set (its workers' labels), resolved once
     /// in preparation (`reading::prepare`: one resolution, a walk over the model's workers per
@@ -291,16 +276,7 @@ pub(crate) struct ProcessingState {
     /// second replay of the same prompt (`reading::reasoning_decision`). `None` where the
     /// endpoint's preparation reads no prompt; a decision then replays itself.
     pub prompt_thought: Option<PromptReplay>,
-    /// The table decision for the request's model under its parser (`regular::symphony::reading`:
-    /// the table that reads the response, or why the legacy parsers do), as the chat and Messages
-    /// preparations made it once for the replay, the constraint and the decoder's special tokens
-    /// (`reading::prepare`): request building's assignment reads it in its place
-    /// (`reading::decide`), so those four share one decision. The whole turn's grammar and the
-    /// `auto` tag still decide over the same inputs, shaped for the selected worker's start
-    /// (`regular::symphony::turn_constraint`, `AutoTag`). Transcription shares the chat
-    /// preparation and keeps the legacy decision it makes, which nothing reads. `None` on the
-    /// endpoints whose preparation decides nothing, and when the names refused (the constraint
-    /// carries the refusal); the assignment then decides itself.
+    /// The output format selected during preparation, retained for request building.
     pub reading: Option<Reading>,
 
     /// A Messages request's tools, taken out of the request by the route
@@ -318,6 +294,12 @@ pub(crate) struct ProcessingState {
     /// Media references kept for a worker that processes them itself; never
     /// `Some` together with `multimodal_intermediate`. Request building takes it.
     pub multimodal_refs: Option<MediaPlan>,
+
+    /// `multimodal_refs` as worker selection assembled it to key an
+    /// encode-prefill-decode request's encoders: request building sets this
+    /// list on the wire in place of assembling the plan again. `None` where
+    /// selection assembled none.
+    pub assembled_media_refs: Option<vllm::MediaRefs>,
 
     /// Resolved image anchor for vLLM's image-only encoder fan-out.
     pub image_anchor: Option<u32>,
@@ -344,6 +326,12 @@ pub(crate) struct ProcessingState {
     /// worker that applies them may take the plan. Set in preparation with
     /// `multimodal_refs`; worker selection and the retry pin read it.
     pub media_refs_hints: bool,
+
+    /// With forwarded references: they carry non-`auto` per-item `detail`, so
+    /// only a worker that applies `detail` (`mm_item_detail`, or a
+    /// prepared-input encoder) may take the plan. Set in preparation with
+    /// `multimodal_refs`; worker selection and the retry pin read it.
+    pub media_refs_detail: bool,
 
     /// `Some` iff the request is multimodal EPD and worker selection produced
     /// encode assignments: the encode stage's plan, by handoff. Request building
@@ -395,9 +383,14 @@ pub(crate) struct RoutingSnapshot {
     /// Captured when the prompt has no token ids, or when a configured policy
     /// reads request text next to them.
     pub routing_text: Option<String>,
+    /// Image markers for the classic Prefill token tree, retained on retry.
+    pub prefill_image_prefix: Option<crate::policies::PrefillImagePrefix>,
     /// The body's `rid`, kept at first selection where a retry reads it: the
     /// sticky key derives from it again. It stands in the derived key's
-    /// place, so the dispatch context keeps its size class.
+    /// place, so the dispatch context keeps its size class. A pair's stage
+    /// of a gateway that runs an engine keeps it too where no key derives
+    /// from it, for the call of a decode asked again behind its prefill: a
+    /// pair's retry drops that one, and neither of its calls states it.
     pub rid: Option<String>,
     /// The request's cache namespace, derived once at first selection.
     pub cache_namespace: Option<CacheNamespace>,
@@ -433,11 +426,14 @@ pub(crate) struct RoutingSnapshot {
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
 
 impl WireConstraint {
+    /// Capture the wire-compatibility constraints implied by `workers` and the
+    /// request's media-reference flags so retries keep compatible candidates.
     fn of(
         workers: &WorkerSelection,
         requires_media_refs: bool,
         pipeline: PipelinePin,
         hints: bool,
+        detail: bool,
     ) -> Self {
         match workers {
             WorkerSelection::Single { worker } => Self {
@@ -446,6 +442,7 @@ impl WireConstraint {
                 requires_media_refs,
                 pipeline,
                 hints,
+                detail,
             },
             // The prefill side builds the request, so its transport is the
             // plan's (a gRPC servicer, or a TokenSpeed engine's ZMQ wire).
@@ -459,6 +456,7 @@ impl WireConstraint {
                 requires_media_refs,
                 pipeline,
                 hints,
+                detail,
             },
         }
     }
@@ -478,8 +476,6 @@ pub(crate) struct DispatchContext {
     /// unlike `root_request_id`, which cache tracing alone fills.
     pub request_id: Option<String>,
     pub cache_trace: Option<String>,
-    /// The parser that read a chat completion, for the response's `x-smg-parser` header.
-    pub parser: Option<ParserChoice>,
     pub attempt: u32,
     /// The request's bookkeeping across attempts: circuit-breaker charges
     /// and the workers whose answer was definitive.
@@ -499,6 +495,10 @@ pub(crate) struct DispatchContext {
     /// at the edge (see `helpers::request_wall_clock`).
     pub created: u64,
     pub headers: Option<HeaderMap>,
+    /// The request's caller, as its route's meta names it, moved here at
+    /// the build: a retry's selection states it to Grand Central again,
+    /// under the spec in force at that attempt.
+    pub caller: Option<TenantRequestMeta>,
     pub rate_limit_cell: Option<Arc<RateLimitCell>>,
     pub routing: RoutingSnapshot,
     pub wire: WireConstraint,
@@ -1440,7 +1440,6 @@ impl RequestContext {
             RequestType::Transcription { request, .. } => request.model.clone(),
         };
         drop(request_type);
-        let parser = self.state.parser;
         drop(self.components);
         let routing = self.state.routing_snapshot.ok_or_else(|| {
             error!(
@@ -1461,6 +1460,7 @@ impl RequestContext {
                 PipelinePin::Any
             },
             self.state.media_refs_forwarded && self.state.media_refs_hints,
+            self.state.media_refs_forwarded && self.state.media_refs_detail,
         );
         let request_id =
             super::common::stages::helpers::middleware_request_id(tenant_request_meta.as_ref())
@@ -1475,7 +1475,6 @@ impl RequestContext {
             },
             request_id,
             cache_trace: None,
-            parser,
             attempt: 0,
             ledger: AttemptLedger::default(),
             tried: Vec::new(),
@@ -1484,6 +1483,7 @@ impl RequestContext {
             streaming,
             created,
             headers,
+            caller: tenant_request_meta,
             rate_limit_cell,
             routing,
             wire,
@@ -2016,7 +2016,7 @@ pub(crate) enum ExecutionResult {
         /// `Some` only for sequential PD, where the execution stage drains the
         /// prefill stream before the streaming layer runs; parallel/fan-out PD
         /// leaves this `None` and the streaming layer drains the stream itself.
-        prefill_input_logprobs: Option<ProtoInputLogProbs>,
+        prefill_input_logprobs: Option<ProtoInputLogProbs<'static>>,
     },
     /// An embedding request's answers, one per input in the request's
     /// order: each a response in hand, not a stream.
@@ -2092,19 +2092,27 @@ impl ExecutionResult {
     /// ([`ProtoStream::report_through`]). A pair's decode stream tells the
     /// decode's end the same way: the handle is the decode's
     /// ([`WorkerSelection::decode_end`]). The pair's prefill tells its own end
-    /// through its load. The streams of a batch share
+    /// through its load, and its stream notes the pair's cached part for
+    /// the decode's end ([`ProtoStream::report_pair_through`]). The
+    /// streams of a batch share
     /// its one placement's end ([`SharedEnd`]): the first failure one of them
     /// meets stands, and the worker's 200 is told once every stream ended well.
     /// A batch of pairs shares it among its decode streams. An embedding is its
     /// answers, in hand and all good. The worker's 200 is told here, the status
-    /// the circuit breaker sampled for them. An embedding of no answer tells
-    /// nothing: the breaker took no sample of it.
+    /// the circuit breaker sampled for them, behind their prompt counts summed:
+    /// an embedding has no output, and a classification's answers are the same
+    /// message. An embedding of no answer tells nothing: the breaker took no
+    /// sample of it.
     pub(crate) fn report_through(&mut self, end: RequestEnd) {
         match self {
             Self::Single { stream, .. } => stream.report_through(end),
-            Self::PrefillDecode { decode, .. } => decode.report_through(end),
+            Self::PrefillDecode {
+                prefill, decode, ..
+            } => ProtoStream::report_pair_through(prefill, decode, end),
             Self::Embedding { responses } => {
                 if !responses.is_empty() {
+                    let prompts = responses.iter().map(ProtoEmbedComplete::prompt_tokens);
+                    end.add_tokens(prompts.fold(0, u32::saturating_add), 0);
                     end.report(200, || true);
                 }
             }
@@ -2122,8 +2130,11 @@ impl ExecutionResult {
                         Self::Single { stream, .. } => {
                             stream.put_report_layer(RequestEnd::default(), shares.pop());
                         }
-                        Self::PrefillDecode { decode, .. } => {
-                            decode.put_report_layer(RequestEnd::default(), shares.pop());
+                        Self::PrefillDecode {
+                            prefill, decode, ..
+                        } => {
+                            let (end, share) = (RequestEnd::default(), shares.pop());
+                            ProtoStream::put_pair_layers(prefill, decode, end, share);
                         }
                         // A batch holds the streams of its sub-requests
                         // alone. A result of another kind takes no share

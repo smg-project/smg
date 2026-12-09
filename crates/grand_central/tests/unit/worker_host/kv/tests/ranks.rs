@@ -130,7 +130,7 @@ impl Ranked {
     /// A cut names the engine's rank 0 row under `address`: its object at
     /// the first address ends, and one is laid at `address`.
     fn cut_to(&self, address: &str) {
-        let mut cut = self.store.checkpoint();
+        let mut cut = self.host.objects.checkpoint(&self.store);
         let moved = cut.rows.iter_mut().find(|row| row.id == self.lower);
         moved.expect("the row").facts = rank_facts(address, address, 0);
         assert!(self.host.objects.watch_from(&self.store, cut));
@@ -745,7 +745,7 @@ fn a_removal_that_leaves_a_feed_open_takes_nothing() {
     let f = Ranked::new();
     let store = |hash| Data::Stored(wide_store(hash, 16));
     // A cut names the row's id under another address.
-    let mut cut = f.store.checkpoint();
+    let mut cut = f.host.objects.checkpoint(&f.store);
     let moved = cut.rows.iter_mut().find(|row| row.id == f.lower);
     moved.expect("the row").facts = rank_facts(OTHER, OTHER, 0);
     assert!(f.host.objects.watch_from(&f.store, cut));

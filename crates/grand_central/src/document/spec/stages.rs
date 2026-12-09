@@ -92,8 +92,9 @@ pub enum AffinitySource {
     Index,
     /// The record of the prefixes sent alone.
     Predictor,
-    /// Each worker by what it has: its cache events where it publishes
-    /// them, and the prefixes sent to it where it does not. That is for a
+    /// Each worker by what is held of it: its cache events where the
+    /// model's index holds a block for it, and the prefixes sent to it
+    /// where the index holds none. That is for a
     /// request no placement map names: under a hash index a single request
     /// whose host lends its map can be named by that map alone. Of the
     /// others, a request hashed by its text can read the prefixes sent to every
@@ -106,7 +107,11 @@ pub enum AffinitySource {
     /// request's profile is handed a whole column. Where it names any
     /// other single request its rows, it names sent prefixes only from a
     /// tree its host lends, by the entry the host names for the request:
-    /// with no tree lent, or no entry named, it names none.
+    /// with no tree lent, or no entry named, it names none. A side of a
+    /// pair is read worker by worker, as the first sentence says, unless
+    /// it is decided inside a token tree its host lends for the side's
+    /// phase: that tree then names the side's holders, and the record of
+    /// sent prefixes is neither read nor written for the side.
     #[default]
     Merged,
 }
@@ -127,7 +132,13 @@ pub struct SpillParams {
     /// The gate's floor from the held prefix, in tokens (default 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_margin_tokens: Option<u32>,
-    /// Credit a hit with its uncached remainder only (default false).
+    /// Count a send to a worker that holds the request's head at the
+    /// prompt it has left to prefill (default false). The profile's tally
+    /// of sends counts the send's tokens less the tokens its decision says
+    /// the worker holds, never under the mean prefill of the profile's
+    /// `least-load` and never over the whole prompt. A decode's send, a
+    /// send that states no size and a send whose decision states no
+    /// holding count whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncached_credit: Option<bool>,
 }
@@ -736,7 +747,7 @@ impl From<FilterStage> for FilterSpec {
 }
 
 /// A built-in filter with its parameters, keyed by the filter's name:
-/// `{ has-room: { used, capacity } }`. One key per entry.
+/// `{ has-room: { used, capacity_per_worker } }`. One key per entry.
 #[derive(Clone, Debug, PartialEq, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -754,14 +765,15 @@ impl FilterStage {
 }
 
 /// `has-room` by a rule: a worker has room where what it holds is at most
-/// its capacity less the headroom, `used <= (1 - headroom) * capacity`.
+/// its capacity less the headroom,
+/// `used <= (1 - headroom) * capacity_per_worker`.
 /// The filter stays soft: where no worker has room, every worker stands.
 /// Written bare, `has-room` reads the bit its host sets. A null under the
 /// name, the slip of a bare name written with a colon, is refused with
 /// both forms named, whichever reader takes the document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[serde(expecting = "a rule with `used` and `capacity`, or the bare name `has-room`")]
+#[serde(expecting = "a rule with `used` and `capacity_per_worker`, or the bare name `has-room`")]
 #[non_exhaustive]
 pub struct HasRoomParams {
     /// What a worker holds: field names and their coefficients, summed. At
@@ -791,14 +803,23 @@ pub struct HasRoomParams {
         }
     ))]
     pub used: BTreeMap<String, f64>,
-    /// What a worker can hold, in the units of `used`: a number, or a
-    /// signal the document declares. A worker whose capacity reads zero or
-    /// less has no room.
-    pub capacity: Capacity,
+    /// What one worker can hold, in the units of `used`: a number above
+    /// zero, or a signal the document declares, written `signal.<name>`. A
+    /// worker whose capacity reads zero or less has no room. A rule that
+    /// leaves the word out is refused. An admission's load limit states
+    /// its capacity by the same word.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Capacity")]
+    pub capacity_per_worker: Option<Capacity>,
     /// The share of the capacity kept free: from 0 to under 1.
     #[serde(default)]
     #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
     pub headroom: f64,
+    /// The word left the rule: it is written `capacity_per_worker`. A rule
+    /// that still writes it is refused by this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "()")]
+    pub(crate) capacity: Option<super::Written>,
 }
 
 /// The schema's pattern of a signal's name as a sum writes it: the
@@ -1123,6 +1144,33 @@ impl<'de> Deserialize<'de> for Written {
     }
 }
 
+/// The parts of a rule written as a list, in their order: `used`,
+/// `capacity_per_worker`, `headroom`.
+const LISTED_PARTS: usize = 3;
+
+/// A list read up to its first `left` entries. What stands behind them is
+/// left to the reader that hands the list over: it refuses a longer list
+/// in its own words.
+struct Listed<A> {
+    list: A,
+    left: usize,
+}
+
+impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Listed<A> {
+    type Error = A::Error;
+
+    fn next_element_seed<T: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>, A::Error> {
+        let Some(left) = self.left.checked_sub(1) else {
+            return Ok(None);
+        };
+        self.left = left;
+        self.list.next_element_seed(seed)
+    }
+}
+
 /// What a document wrote under `has-room`: the rule. A null there is the
 /// slip of a bare name written with a colon, and it is refused here with
 /// both forms named, ahead of the rule's own read: a reader that takes a
@@ -1139,7 +1187,9 @@ impl<'de> Deserialize<'de> for RoomRule {
             type Value = RoomRule;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a rule with `used` and `capacity`, or the bare name `has-room`")
+                f.write_str(
+                    "a rule with `used` and `capacity_per_worker`, or the bare name `has-room`",
+                )
             }
 
             // A null, in the words of a reader that hands the rule one.
@@ -1155,9 +1205,15 @@ impl<'de> Deserialize<'de> for RoomRule {
                     .map(RoomRule)
             }
 
-            // The rule's own read takes its parts as a list too.
+            // The rule's own read takes its parts as a list too, and no
+            // entry behind them: the record's last field is the word that
+            // left the rule, and a list never wrote it.
             fn visit_seq<A: SeqAccess<'de>>(self, rule: A) -> Result<RoomRule, A::Error> {
-                HasRoomParams::deserialize(de::value::SeqAccessDeserializer::new(rule))
+                let parts = Listed {
+                    list: rule,
+                    left: LISTED_PARTS,
+                };
+                HasRoomParams::deserialize(de::value::SeqAccessDeserializer::new(parts))
                     .map(RoomRule)
             }
         }

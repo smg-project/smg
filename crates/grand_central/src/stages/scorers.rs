@@ -170,6 +170,10 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
         self.stage.front_wise()
     }
 
+    fn orders_by_its_rows(&self) -> bool {
+        self.stage.orders_by_its_rows()
+    }
+
     fn owns(&self) -> bool {
         self.stage.owns()
     }
@@ -362,6 +366,13 @@ impl Scorer for FewestSessions {
     // Scores by the sessions a row holds: a late count moves the pick.
     fn refuses_by_reports(&self) -> bool {
         false
+    }
+
+    /// The rows a picker drew are scored among themselves: each row's
+    /// count of session keys is read off that row alone, and the scores
+    /// are normalized over the rows handed.
+    fn row_wise(&self) -> bool {
+        true
     }
 
     fn score(
@@ -623,6 +634,13 @@ impl Scorer for ResidentWork {
         true
     }
 
+    /// Yes: a row with no report, or whose report counts no resident
+    /// tokens, costs the best row that counts them, and its own requests
+    /// in flight on top.
+    fn orders_by_its_rows(&self) -> bool {
+        true
+    }
+
     fn score(
         &self,
         facts: &RequestFacts<'_>,
@@ -669,6 +687,11 @@ impl ReadsLoad for ResidentWork {
 
 /// The sum of a row's named fields times their coefficients. Rows within
 /// the cost margin of the least cost share the top score.
+///
+/// It stands on the engine's list of the scorers that only score
+/// (`ONLY_SCORES`): its score writes nothing that is read later, it hears
+/// no lease, refuses no row by a report, states no scope and owns no
+/// request.
 #[derive(Debug)]
 pub struct LeastCost {
     terms: Coefficients,
@@ -862,6 +885,14 @@ impl Scorer for LeastCost {
         true
     }
 
+    /// Yes where the stage prices a row left open over the least kept sum,
+    /// or ties the rows within a margin of the least cost: either sets a
+    /// row against the least cost of the rows handed. With no margin and
+    /// no such price each row's sum is its own, spread between the ends.
+    fn orders_by_its_rows(&self) -> bool {
+        self.request_cost.is_some() || self.margin.absolute > 0.0 || self.margin.relative > 0.0
+    }
+
     fn needs(&self) -> Needs {
         Needs {
             loads: self.loads,
@@ -924,6 +955,10 @@ impl Scorer for LeastCostWithDispatches {
 
     fn row_wise(&self) -> bool {
         self.cost.row_wise()
+    }
+
+    fn orders_by_its_rows(&self) -> bool {
+        self.cost.orders_by_its_rows()
     }
 
     // A report ends the sends before it, so the sends need the reports
@@ -1023,6 +1058,10 @@ impl Scorer for LeastCostSignals {
 
     fn row_wise(&self) -> bool {
         self.cost.row_wise()
+    }
+
+    fn orders_by_its_rows(&self) -> bool {
+        self.cost.orders_by_its_rows()
     }
 
     // A report ends the sends before it, so the sends need the reports

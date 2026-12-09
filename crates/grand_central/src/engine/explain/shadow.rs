@@ -33,6 +33,55 @@ impl ShadowCounts {
     }
 }
 
+/// The description of the counter family a host publishes an engine's
+/// shadow counts under, `smg_policy_shadow_decisions_total`: a series a
+/// binding's row, a side and a kind ([`ShadowCount`]). A gateway's metrics
+/// endpoint and a controller's publish this one family. Its labels' texts
+/// are the engine's ([`ShadowSide::as_str`], [`ShadowKind::as_str`]), and
+/// so is this text, which names them. A controller's build alone reads it
+/// here yet: a gateway's endpoint still writes the text itself.
+#[cfg(feature = "controller")]
+pub(crate) const POLICY_SHADOW_DECISIONS_HELP: &str = "Shadow decisions of Grand Central beside \
+    live ones, by the binding's place in the policy document from 0 (15 stands for every binding \
+    from the sixteenth on), by the side the shadow is asked beside (single, prefill, decode, \
+    decode-again) and by kind (agreed, other-target, other-outcome, skipped); a shadow that \
+    panicked is not counted";
+
+/// An engine's shadow counts as a host last read them
+/// (`Loaded::shadow_growth`): the number of the document they were read
+/// under, and each count as it stood then, by side, row and kind. A host
+/// that shows the counts as series that only rise keeps one of these for
+/// the engine's life, under the lock of its scrape. It starts with no
+/// count read.
+#[derive(Debug, Default)]
+pub(crate) struct ShadowsRead {
+    document: u64,
+    counts: [[[u64; ShadowKind::COUNT]; SHADOW_ROWS]; ShadowSide::COUNT],
+}
+
+impl ShadowsRead {
+    /// Starts the record again where `document` is not the number it was
+    /// last read under. A document put in force later starts its counts at
+    /// zero, so each of its counts is growth whole.
+    pub(crate) fn under(&mut self, document: u64) {
+        if self.document != document {
+            self.document = document;
+            self.counts = Default::default();
+        }
+    }
+
+    /// What `count` grew by since the read before, of the document named
+    /// last ([`Self::under`]). The record keeps the count as read now. A
+    /// count that reads under its last read grew by nothing.
+    pub(crate) fn grew(&mut self, count: ShadowCount) -> u64 {
+        let row = (count.binding as usize).min(SHADOW_ROWS - 1);
+        let last = &mut self.counts[count.side.index()][row][count.kind.index()];
+        let grew = count.count.saturating_sub(*last);
+        *last = count.count;
+        grew
+    }
+}
+
 /// Where a shadow is asked: the table it is counted in, and the side a
 /// host shows its counts by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

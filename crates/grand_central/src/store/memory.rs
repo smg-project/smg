@@ -18,10 +18,16 @@ use std::{
 
 use arc_swap::ArcSwap;
 use parking_lot::{Mutex, MutexGuard};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
+#[cfg(feature = "worker-host")]
+use crate::engine::view::fingerprint;
 #[cfg(feature = "controller")]
-use crate::engine::{sticky_sessions::SessionVerdict, CacheIndexes};
+use crate::engine::{
+    explain::shadow::{ShadowCount, ShadowsRead},
+    sticky_sessions::SessionVerdict,
+    CacheIndexes,
+};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -33,9 +39,8 @@ use crate::{
         health::VetoWrite,
         journal::{Journal, Position},
         leases::{DecodeMark, DecodeSide, LeaseRecord, LeaseRefused, LeaseState, Sides},
-        membership::same_worker,
         snapshot::{left_models, micros, StoreSnapshot, Writer},
-        workers::{MembershipChange, WorkerFacts, WorkerRow, WorkerStatus},
+        workers::{same_worker, MembershipChange, WorkerFacts, WorkerRow, WorkerStatus},
         GatewayId, StaleGeneration,
     },
     tracking::{
@@ -46,12 +51,16 @@ use crate::{
 
 mod blocks;
 #[cfg(feature = "controller")]
+mod list_proof;
+#[cfg(feature = "controller")]
 mod on_file;
+mod remembered;
 mod turn;
 
 use blocks::{Blocks, Minted};
 #[cfg(feature = "controller")]
 pub(crate) use on_file::SideOnFile;
+use remembered::Remembered;
 pub use turn::{AtWork, Hand, LookOutcome};
 
 /// The store's counts one scrape reports.
@@ -97,6 +106,10 @@ pub struct MemoryStore {
     /// for a store nobody follows. The membership writes tell through
     /// their table's own handle.
     journal: Option<Arc<dyn Journal>>,
+    /// Where the list that this store's replica leads stands
+    /// ([`list_proof`]): no take yet, unproven, holding or proven.
+    #[cfg(feature = "controller")]
+    list_word: AtomicU64,
 }
 
 /// The replicated rows at one place of the log's history, cut from a
@@ -171,6 +184,8 @@ impl MemoryStore {
             counted: OnceLock::new(),
             origin,
             journal: None,
+            #[cfg(feature = "controller")]
+            list_word: AtomicU64::new(0),
         }
     }
 
@@ -240,17 +255,30 @@ impl MemoryStore {
     /// on file: the leases it ends are those, and none of a term taken
     /// behind it. Ahead of the restore, the journal weighs the cut
     /// against the take.
+    ///
+    /// The store keeps the rows this call lays, as [`Self::follow`] keeps
+    /// its own, and files a member the cut drops as gone by the row it
+    /// kept. Of a member that a holder of worker objects or
+    /// [`Self::follow_handed`] wrote it kept no row: where the cut drops
+    /// one, nothing is filed of it and its session pins leave at once.
     pub fn restore_from(&self, cut: StoreCheckpoint) -> bool {
-        self.restore_handed(cut, Vec::new())
+        self.restored(cut, Vec::new(), Door::Bare)
     }
 
-    /// [`Self::restore_from`] with the rows the cut drops, as a holder of
-    /// worker objects states them of its objects: `dropped`. Each is held
-    /// to its member's key and revision, and a dropped key is filed as
-    /// gone under the facts handed ([`Workers::lay_gone`]). A member the
-    /// cut drops that comes with no such row is filed by the table's own
-    /// row, while the table keeps one.
+    /// [`Self::restore_from`] by a holder of worker objects, with the rows
+    /// the cut drops as the holder states them of its objects: `dropped`.
+    /// Each is held to its member's key and revision, and a dropped key is
+    /// filed as gone under the facts handed ([`Workers::lay_gone`]). The
+    /// store keeps no row this door lays: the holder holds each
+    /// ([`Door::Handed`]).
+    #[cfg(feature = "worker-host")]
     pub(crate) fn restore_handed(&self, cut: StoreCheckpoint, dropped: Vec<WorkerRow>) -> bool {
+        self.restored(cut, dropped, Door::Handed)
+    }
+
+    /// One body for a restore, by the door it came through
+    /// ([`Self::lay_snapshot`]).
+    fn restored(&self, cut: StoreCheckpoint, dropped: Vec<WorkerRow>, door: Door) -> bool {
         // Taken before the first lock, so dropped after the last: the journal
         // restarts inside the locks, and its listener is told behind them.
         let _released = self.releasing();
@@ -259,7 +287,7 @@ impl MemoryStore {
         // take lands whole ahead of the restore or whole behind it.
         let mut turns = self.every_turn();
         let term = cut.at.term;
-        let Some(ended) = self.lay_snapshot(cut, false, dropped) else {
+        let Some(ended) = self.lay_snapshot(cut, false, dropped, door) else {
             return false;
         };
         // The term rises and the leases on file are read under the turns.
@@ -288,16 +316,27 @@ impl MemoryStore {
     /// takes the cut's place: it follows the cut's term and leads no
     /// longer, as at a restore, and the lease files keep their own term.
     /// The two terms are in step after a restore and not after this door.
+    ///
+    /// The store keeps the rows this call lays, and a member the cut
+    /// drops is filed by the row the store kept, as at a restore
+    /// ([`Self::restore_from`]).
     pub fn watch_from(&self, cut: StoreCheckpoint) -> bool {
-        self.watch_handed(cut, Vec::new())
+        self.watched(cut, Vec::new(), Door::Bare)
     }
 
-    /// [`Self::watch_from`] with the rows the cut drops, as a holder of
-    /// worker objects states them of its objects
+    /// [`Self::watch_from`] by a holder of worker objects, with the rows
+    /// the cut drops as the holder states them of its objects
     /// ([`Self::restore_handed`]).
+    #[cfg(feature = "worker-host")]
     pub(crate) fn watch_handed(&self, cut: StoreCheckpoint, dropped: Vec<WorkerRow>) -> bool {
+        self.watched(cut, dropped, Door::Handed)
+    }
+
+    /// One body for a watch's snapshot, by the door it came through
+    /// ([`Self::lay_snapshot`]).
+    fn watched(&self, cut: StoreCheckpoint, dropped: Vec<WorkerRow>, door: Door) -> bool {
         let _released = self.releasing();
-        let Some(ended) = self.lay_snapshot(cut, true, dropped) else {
+        let Some(ended) = self.lay_snapshot(cut, true, dropped, door) else {
             return false;
         };
         self.forget_gone(&ended);
@@ -306,23 +345,33 @@ impl MemoryStore {
 
     /// Lays the rows and publishes their world. A watch carries the
     /// gateway vetoes on the ids it sees again. The session pins take the steps
-    /// of the writes the cut stands for ([`Workers::lay_gone`]), read off
-    /// the cut's own rows and off `dropped`, the rows the cut drops as
-    /// its writer handed them. A member the cut drops that came with no
-    /// row is read off the table's own, while the table keeps one. The ids
+    /// of the writes the cut stands for ([`Workers::lay_gone`]), behind
+    /// the lay: a member the cut drops is read off `dropped`, the rows the
+    /// cut drops as its writer handed them. One that came with no row is
+    /// read off the row the store kept ([`Row::kept`]). Where the store
+    /// kept none, nothing is filed of it and its pins leave now. The ids
     /// whose pins leave are returned, for the caller to forget behind its
     /// locks ([`Self::forget_gone`]). `None`, with the store as it was,
     /// where the journal refuses the cut's place.
+    ///
+    /// `door` is the door the cut came through: the store keeps the rows
+    /// it lays, or the two words of each ([`Row::laid`]).
     fn lay_snapshot(
         &self,
         cut: StoreCheckpoint,
         keep_local: bool,
-        dropped: Vec<WorkerRow>,
+        mut dropped: Vec<WorkerRow>,
+        door: Door,
     ) -> Option<Vec<WorkerId>> {
-        use std::collections::hash_map::Entry;
-
         let mut workers = self.workers.lock();
-        let (follows, ended);
+        // The previous membership. Either door reads the members the cut
+        // drops: their session pins take a leave's steps.
+        let mut previous;
+        // The cut's rows by id, where their door keeps none in the store:
+        // the pins' steps read a laid row's facts off them.
+        let mut handed: FxHashMap<WorkerId, &WorkerRow> = FxHashMap::default();
+        // Whether the cut names an id twice: it stands under its last row.
+        let mut twice = false;
         {
             let mut health = self.health.lock();
             let mut loads = self.loads.lock();
@@ -331,43 +380,11 @@ impl MemoryStore {
                     return None;
                 }
             }
-            // The previous membership, less the members the cut keeps:
-            // the members it drops. Their session pins take a leave's
-            // steps, by the rows handed.
-            let stays: FxHashSet<WorkerId> = cut.rows.iter().map(|row| row.id).collect();
-            let mut previous = mem::take(&mut workers.rows);
-            previous.retain(|id, _| !stays.contains(id));
-            let mut left = Vec::with_capacity(dropped.len());
-            for row in dropped {
-                let Entry::Occupied(held) = previous.entry(row.id) else {
-                    continue;
-                };
-                let member = &held.get().row;
-                if member.facts.key != row.facts.key || member.revision != row.revision {
-                    continue;
-                }
-                // While the table stands, a debug build holds the facts
-                // of a handed row to the ones the table's row states, but
-                // for the labels ([`stated_alike`]).
-                debug_assert!(
-                    stated_alike(&row.facts, &member.facts),
-                    "a row its holder states of a dropped member is the row the table held"
-                );
-                held.remove();
-                left.push((row.id, row.facts));
-            }
-            // A member the cut drops that came with no row: the table's
-            // own row states its facts, while the table keeps one.
-            left.extend(previous.into_iter().map(|(id, held)| (id, held.row.facts)));
-            // The session pins take the steps of the writes the cut stands
-            // for, ahead of the world that lists its members: no decision
-            // reads a new row before its pins stand under its id. Until
-            // that world stands, a pin renamed here names a worker the
-            // standing world does not list: a request of its key is placed
-            // by the rule, as inside a replacement ([`Self::pins_follow`]).
-            let now = Instant::now();
-            (follows, ended) =
-                workers.lay_gone(&cut.rows, left.into_iter(), now, self.pins_absence());
+            // A row handed of a member the cut drops is that member's by
+            // its key and its revision ([`Workers::stands_as`]), read
+            // ahead of the lay: the lay replaces the index it is held to.
+            dropped.retain(|row| workers.stands_as(row.id, row));
+            previous = mem::take(&mut workers.rows);
             if !keep_local {
                 health.vetoes.clear();
                 // A world over no row, never shown, drops the restore's
@@ -377,16 +394,79 @@ impl MemoryStore {
             workers.by_key.clear();
             workers.epoch = cut.epoch;
             workers.rows.reserve(cut.rows.len());
-            for row in cut.rows {
-                let id = row.id;
-                workers.by_key.insert(row.facts.key.clone(), id);
-                workers.rows.insert(id, Row { row });
+            // An entry a row, as the door keeps it: the row whole, or two
+            // words of it beside the cut's own row. A row the store kept
+            // and the cut lays again keeps its box.
+            match door {
+                Door::Bare => {
+                    for row in cut.rows {
+                        let id = row.id;
+                        workers.by_key.insert(row.facts.key.clone(), id);
+                        let entry = match previous.remove(&id) {
+                            Some(mut stood) => {
+                                stood.lay(row, door);
+                                stood
+                            }
+                            None => Row::laid(row, door),
+                        };
+                        twice |= workers.rows.insert(id, entry).is_some();
+                    }
+                }
+                Door::Handed => {
+                    handed.reserve(cut.rows.len());
+                    for row in &cut.rows {
+                        workers.by_key.insert(row.facts.key.clone(), row.id);
+                        twice |= workers.rows.insert(row.id, Row::handed(row)).is_some();
+                        handed.insert(row.id, row);
+                    }
+                }
             }
             if keep_local {
                 // Prune each table once for the whole membership.
                 let stays = |id: &WorkerId| workers.rows.contains_key(id);
                 health.vetoes.retain(|(_, id), _| stays(id));
             }
+        }
+        // The members the cut drops, each by the id it had: under the row
+        // its holder handed, or under the row the store kept. Where the
+        // store kept none and none is handed, nothing is filed of the
+        // member and its pins leave now.
+        previous.retain(|id, _| !workers.rows.contains_key(id));
+        let mut left = Vec::with_capacity(previous.len());
+        for row in dropped {
+            if previous.remove(&row.id).is_some() {
+                left.push((row.id, row.facts));
+            }
+        }
+        let mut unfiled = Vec::new();
+        for (id, held) in previous {
+            match held.into_kept() {
+                Some(row) => left.push((id, row.facts)),
+                None => unfiled.push(id),
+            }
+        }
+        // The session pins take the steps of the writes the cut stands
+        // for, ahead of the world that lists its members: no decision reads
+        // a new row before its pins stand under its id. Until that world
+        // stands, a pin renamed here names a worker the standing world does
+        // not list: a request of its key is placed by the rule, as inside a
+        // replacement ([`Self::pins_follow`]).
+        let (follows, mut ended) = workers.lay_gone(
+            &handed,
+            left.into_iter(),
+            Instant::now(),
+            self.pins_absence(),
+        );
+        ended.extend(unfiled);
+        if twice {
+            // The pins have stepped by the row that stands under each id,
+            // whatever key named it. Now the key an earlier row of a twice
+            // named id held leaves the index: a key the index holds names
+            // the member whose row holds that key.
+            let Workers { rows, by_key, .. } = &mut *workers;
+            by_key.retain(|key, id| {
+                laid_row(rows, &handed, *id).is_some_and(|laid| laid.facts.key == *key)
+            });
         }
         for (old, new) in follows {
             self.pins_follow(old, new);
@@ -438,9 +518,15 @@ impl MemoryStore {
     /// the new id, where a new incarnation replaced the row. A standby's
     /// stages hold what its leader's hold, with no step at a take.
     ///
-    /// The row before the change is read off the store's own table: this
-    /// call hands none. A host that keeps its rows hands that row with the
-    /// change ([`Self::follow_handed`]).
+    /// This call hands no row before the change. So the store keeps each
+    /// row the call lays, and reads it back at the next change. A host
+    /// that keeps its rows hands that row with the change
+    /// ([`Self::follow_handed`]), and the store keeps none of them.
+    ///
+    /// A change here over a member that a holder of worker objects or
+    /// [`Self::follow_handed`] wrote does not fit: the store kept no row
+    /// of it. A status of such a member is written at a store that tells
+    /// no journal, and not at one that tells one.
     ///
     /// A status change that comes with no row has a door of its own, and
     /// this call hands it on (`MemoryStore::status_followed`). One that
@@ -455,7 +541,7 @@ impl MemoryStore {
         if let (MembershipChange::StatusChanged { id, from, to }, None) = (change, &row) {
             self.status_followed(at, epoch, id, from, to, None);
         } else {
-            self.follow_landed(at, epoch, change, row, None);
+            self.landed(at, epoch, change, row, None, Door::Bare);
         }
     }
 
@@ -465,7 +551,7 @@ impl MemoryStore {
     /// key's next life replaces, and the row a status is about. A
     /// registration comes with none.
     ///
-    /// The store reads no row of its own table here. It holds the handed
+    /// The store reads no row of its own here. It holds the handed
     /// row to the member's key and revision, and tells its journal the
     /// rest as handed. A change over a
     /// member that comes with no row before, or with a row that is not the
@@ -473,15 +559,14 @@ impl MemoryStore {
     /// nothing, as a change that names a row and comes with none.
     ///
     /// A host that writes a row by this call writes every later change of
-    /// that row by it. The store may keep of such a row no more than what
-    /// it holds a later write to: the member's key, its revision and its
-    /// status.
-    ///
-    /// While the store keeps a copy of its own, a debug build holds the
-    /// handed row to it: the row as the store last took it, with the
-    /// models that row stated. A row that leaves is held in every fact but
-    /// its labels. The row a change in place is laid over is held by its
-    /// width, its admission instant and its models.
+    /// that row by it. The store keeps no row this call lays: of each it
+    /// holds what a later write is held to, the member's key, its revision
+    /// and its status. A later change of that row by [`Self::follow`] does
+    /// not fit. A snapshot that drops such a member
+    /// ([`Self::restore_from`], [`Self::watch_from`]) files nothing of it:
+    /// the store kept no row to file its key as gone under, and the key's
+    /// session pins leave at once. The rows a snapshot lays are kept, until
+    /// this call writes over them.
     ///
     /// The handed row is the write's to use. The store lays the status
     /// it holds over it. Where the write lands it takes out of it what it
@@ -528,8 +613,9 @@ impl MemoryStore {
     /// removal's row, a replacement's old life. The journal is told a row
     /// the change takes out, as at a leader's write
     /// (`MemoryStore::follow_objects`). A holder with no object under the
-    /// row's id hands none, and the table's own row stands in
-    /// ([`Self::decided`]). A status change fits no table
+    /// row's id hands none: the row is one a door that hands none laid,
+    /// and the row the store kept stands in ([`Self::decided`]). The store
+    /// keeps no row this door lays. A status change fits no table
     /// here: it has its own door ([`Self::status_followed`]).
     pub(crate) fn follow_landed(
         &self,
@@ -539,8 +625,23 @@ impl MemoryStore {
         row: Option<WorkerRow>,
         before: Option<&mut WorkerRow>,
     ) -> bool {
+        self.landed(at, epoch, change, row, before, Door::Handed)
+    }
+
+    /// One body for a followed membership change, by the door it came
+    /// through: whether the change landed ([`Self::decided`]).
+    fn landed(
+        &self,
+        at: Position,
+        epoch: u64,
+        change: MembershipChange,
+        row: Option<WorkerRow>,
+        before: Option<&mut WorkerRow>,
+        door: Door,
+    ) -> bool {
         let workers = self.writing_at(Some(at));
-        epoch == workers.epoch + 1 && self.decided(workers, Instant::now(), change, row, before)
+        epoch == workers.epoch + 1
+            && self.decided(workers, Instant::now(), change, row, before, door)
     }
 
     /// One of the leader's status writes, applied as the replication
@@ -561,8 +662,9 @@ impl MemoryStore {
     /// hands a list only where the store tells a journal
     /// (`MemoryStore::journals`), so a host that tells none builds none. A
     /// status that comes with none to a store that tells one names the
-    /// table's row's: the public [`Self::follow`] hands none, and so does
-    /// a holder with no object under the row's id.
+    /// models of the row the store kept: the public [`Self::follow`] hands
+    /// none, and so does a holder with no object under the row's id. Where
+    /// the store kept no row, such a status is not written.
     pub(crate) fn status_followed(
         &self,
         at: Position,
@@ -596,9 +698,10 @@ impl MemoryStore {
     /// refuses.
     ///
     /// The journal is told the row its writer handed, with the admission
-    /// instant of the row it is laid over, and the table takes that row
-    /// behind the telling: the event of such a write tells no row read
-    /// from the table.
+    /// instant of the row it is laid over, and the table takes its entry
+    /// behind the telling: the event of such a write tells no row the
+    /// store kept. `door` is the door the write came through: the entry is
+    /// the row whole, or two words of it ([`Row::laid`]).
     ///
     /// `before` is the row before the change, as its writer holds it: the
     /// row a change in place is laid over, a removal's row and the old
@@ -610,14 +713,15 @@ impl MemoryStore {
     /// the whole row a write takes out, which the journal is told as
     /// handed. A row that is not the member's does not fit.
     ///
-    /// Where a change over a member comes with no row before, the table's
-    /// own row stands in, while the table keeps one: the public
-    /// [`Self::follow`] hands none, and neither does a holder with no
-    /// object under the row's id. The body reads that row where it
-    /// stands, so no row is copied on either road.
+    /// Where a change over a member comes with no row before, the row the
+    /// store kept stands in: the public [`Self::follow`] hands none, and
+    /// neither does a holder with no object under the row's id. The body
+    /// reads that row where it stands, so no row is copied on either
+    /// road. A member whose row the store did not keep takes no change
+    /// that comes with none.
     ///
-    /// The status the table held is laid over a handed row: the status
-    /// the log last told of a row is the log's own word, which the table
+    /// The status the entry held is laid over a handed row: the status
+    /// the log last told of a row is the log's own word, which the entry
     /// holds for it. It stays on the handed row where the journal refuses
     /// the write: its holder reads that row no more, and the objects stand
     /// as they stood. Behind a yes the write takes out of the row before
@@ -625,11 +729,16 @@ impl MemoryStore {
     /// the models a change takes its worker off.
     /// A row changed in place is laid no status here: a standby's told
     /// row comes in its leader's status, and a leader's holder lays the
-    /// table's in its own entry (`MemoryStore::follow_objects`). A status
+    /// entry's in its own door (`MemoryStore::follow_objects`). A status
     /// is no change of this body: it comes with no row, its event holds
     /// none, and it is written by a door of its own on a standby
     /// ([`Self::status_followed`]) and on a leader
     /// (`MemoryStore::status_told`).
+    ///
+    /// The body stands out of line, by measurement: built into
+    /// [`Self::follow`], it slowed the status write that shares that
+    /// function (the store's journal bench, `status_write/plain`).
+    #[inline(never)]
     fn decided(
         &self,
         mut workers: Writing<'_>,
@@ -637,6 +746,7 @@ impl MemoryStore {
         change: MembershipChange,
         row: Option<WorkerRow>,
         before: Option<&mut WorkerRow>,
+        door: Door,
     ) -> bool {
         use std::collections::hash_map::Entry;
 
@@ -675,28 +785,30 @@ impl MemoryStore {
         };
         // The row before a change over a member: its writer's where one
         // is handed, and that row is the member's by its key and its
-        // revision ([`Workers::stands_as`]). Where none is
-        // handed, the table's own row stands in. A row handed where the
+        // revision ([`Workers::stands_as`]). Where none is handed, the row
+        // the store kept stands in: a door that hands none laid it
+        // ([`Row::kept`]). A change over a member whose row the store did
+        // not keep fits only with its row handed. A row handed where the
         // change is over no member does not fit, and neither does a change
         // over a member that does not stand.
+        let told = over.and_then(|id| workers.rows.get(&id));
         let mut handed = match (over, before) {
             (None, None) => None,
             (Some(id), Some(before)) if workers.stands_as(id, before) => Some(before),
-            (Some(id), None) if workers.rows.contains_key(&id) => None,
+            (Some(_), None) if told.is_some_and(|told| told.kept().is_some()) => None,
             _ => return false,
         };
-        // The status the table holds is laid over a handed row: the
+        // The status the entry holds is laid over a handed row: the
         // status the log last told of a row is the log's own word, which
-        // the table holds for it.
-        let told = over.and_then(|id| workers.rows.get(&id));
+        // the entry holds for it.
         if let (Some(handed), Some(told)) = (handed.as_deref_mut(), told) {
-            handed.status = told.row.status;
+            handed.status = told.status();
         }
         // The reads ahead of the journal's word, off the row before as it
-        // stands: the handed one, or the table's.
+        // stands: the handed one, or the kept one.
         let before = match &handed {
             Some(handed) => Some(&**handed),
-            None => told.map(|told| &told.row),
+            None => told.and_then(Row::kept),
         };
         // A row that stays keeps its key, and a key's next life too.
         let keeps_key =
@@ -714,17 +826,6 @@ impl MemoryStore {
             Some(before),
         ) = (change, laid.as_mut(), before)
         {
-            // While the table stands, a debug build holds what a change in
-            // place reads of the row before to what the table's row
-            // states: its width, its instant and its models.
-            debug_assert!(
-                told.is_some_and(|told| {
-                    told.row.facts.dp_size == before.facts.dp_size
-                        && told.row.admitted_at == before.admitted_at
-                        && told.row.facts.models == before.facts.models
-                }),
-                "what a change in place reads of the row before is what the table's row states"
-            );
             row.admitted_at = before.admitted_at;
             change = if before.facts.dp_size == row.facts.dp_size {
                 MembershipChange::Relabelled { id }
@@ -733,7 +834,7 @@ impl MemoryStore {
             };
         }
         // The row a write takes out is told as its writer handed it, in
-        // the status the table holds, and as the table holds it where the
+        // the status the entry holds, and as the store kept it where the
         // writer handed none. A row changed in place is no row taken out:
         // its event holds the row laid alone.
         let out = matches!(
@@ -741,13 +842,6 @@ impl MemoryStore {
             MembershipChange::Replaced { .. } | MembershipChange::Removed { .. }
         );
         let left = before.filter(|_| out);
-        // While the table stands, a debug build holds a row a write takes
-        // out to the one the table held, whatever its host: the two are
-        // one row in every fact but the labels ([`held_alike`]).
-        debug_assert!(
-            left.is_none_or(|left| told.is_some_and(|told| held_alike(left, &told.row))),
-            "a row its holder read back is the row the table held"
-        );
         // A journal that refuses the write's term took no event, and
         // nothing has moved: the write ends here.
         if !workers.tell(change, laid.as_ref(), left) {
@@ -764,7 +858,7 @@ impl MemoryStore {
             Some(handed) => Some(handed),
             None => {
                 let held = over.and_then(|id| workers.rows.get_mut(&id));
-                held.map(|held| &mut held.row)
+                held.and_then(Row::kept_mut)
             }
         };
         let same = match (&old, &laid) {
@@ -807,11 +901,12 @@ impl MemoryStore {
             }
             _ => {}
         }
-        // The table follows the row told: over the row that stood under
-        // its id, or under a new id.
+        // The table follows the row told: over the entry that stood under
+        // its id, or under a new id. The entry is the door's: the row
+        // whole, or two words of it ([`Row::laid`], [`Row::lay`]).
         if let Some(row) = laid {
             match workers.rows.entry(row.id) {
-                Entry::Occupied(mut held) => {
+                Entry::Occupied(mut stood) => {
                     debug_assert!(
                         matches!(
                             change,
@@ -819,10 +914,10 @@ impl MemoryStore {
                         ),
                         "a row laid over the one that stands under its id is a change in place"
                     );
-                    held.get_mut().row = row;
+                    stood.get_mut().lay(row, door);
                 }
                 Entry::Vacant(free) => {
-                    free.insert(Row { row });
+                    free.insert(Row::laid(row, door));
                 }
             }
         }
@@ -906,33 +1001,48 @@ impl MemoryStore {
     /// the load lock, as a membership write does: a writer's wait, never a
     /// decision's.
     ///
-    /// In a build with the `in-process` feature the store keeps one
-    /// engine for its life and the generation is put in force on it, by
-    /// the call a host that decides in its own process makes
-    /// (`InProcess::apply`). The session table and its pins, the records
-    /// of sent prefixes and the stage objects of each profile that did not
-    /// change stand across the apply, as that call rules. A build without
-    /// that feature keeps nothing: every stage is built new. That call
-    /// runs under both locks, behind the last word that may refuse the
-    /// generation: a generation the store does not publish is never in
-    /// force on the engine. A number that does not rise is refused behind
-    /// that word too, by the number alone, and keeps nothing. The stages
-    /// it built new are then told every member once, by id
-    /// ([`Membership::Snapshot`]), under the workers lock and with the load
-    /// lock let go: they start empty, and a stage kept heard each member as
-    /// it came. Each membership write after it is told behind the same
-    /// lock, in its order. A count of sends stands where a profile that
-    /// reads it is kept. One thing built new does not start empty: a count
-    /// of sends none of whose readers is kept. It takes over the standing
-    /// generation's count under the same two settings, or else a copy of
-    /// the sends that generation's counts hold, before the publication
-    /// ([`Engine::succeed`](crate::engine::Engine::succeed)). The
-    /// take-over is a step of the call that puts the generation in place
-    /// of the standing one, under the workers lock and the load lock. A
-    /// copy takes as long as the sends it copies, and a taker of the load
-    /// lock alone waits for it too. A send told behind a copy and ahead of
-    /// the publication enters the standing generation's counts: it is in
-    /// no copy.
+    /// In a build with the `in-process` feature the store keeps one engine
+    /// for its life and the generation is put in force on it, by the call a
+    /// host that decides in its own process makes (`InProcess::apply`). The
+    /// session table and its pins, the records of sent prefixes and the
+    /// stage objects of each profile that did not change stand across the
+    /// apply, as that call rules. A build without that feature keeps
+    /// nothing: every stage is built new. That call runs under both locks,
+    /// behind the last word that may refuse the generation: a generation
+    /// the store does not publish is never in force on the engine. A number
+    /// that does not rise is refused behind that word too, by the number
+    /// alone, and keeps nothing. The stages it built new are then told
+    /// every member once, by id ([`Membership::Snapshot`]), under the
+    /// workers lock and with the load lock let go: they start empty, and a
+    /// stage kept heard each member as it came. Each membership write after
+    /// it is told behind the same lock, in its order. A count of sends
+    /// stands where the standing generation holds one under the same
+    /// settings, whether a profile that reads it is kept or not: a profile
+    /// built new reads that count. One thing built new does not start
+    /// empty: a count of sends under settings that no standing count has.
+    /// It takes a copy of the sends that generation's counts hold, before
+    /// the publication
+    /// ([`Engine::succeed`](crate::engine::Engine::succeed)). One such
+    /// count takes no copy, where both generations state an admission's
+    /// load limit: a load limit's count under another report delay and no
+    /// time limit. It goes on with a standing count under no time limit
+    /// that counts each send whole, and reads that count's entries by its
+    /// own delay: the one its load limit read, where the generation leaves
+    /// that one behind or a count that no load limit reads keeps its
+    /// settings, else one that the generation leaves behind. In the second
+    /// place the count that keeps those settings does not stand: it is
+    /// built new and takes such a copy, and each profile that reads it is
+    /// built new. Where a second load limit's count holds the count its
+    /// load limit read, the load limit's count takes a copy of that one,
+    /// and is told each word that the standing generation's engine is told
+    /// from the copy's read on. A build without the `in-process` feature
+    /// keeps no count: one built new takes over the standing generation's
+    /// count under the same settings, or else such a copy. The take-over is
+    /// a step of the call that puts the generation in place of the standing
+    /// one, under the workers lock and the load lock. A copy takes as long
+    /// as the sends it copies, and a taker of the load lock alone waits for
+    /// it too. A send told behind a copy and ahead of the publication
+    /// enters the standing generation's counts: it is in no copy.
     ///
     /// A decision that read its world ahead of the apply ends under that
     /// world's generation: its list's value, its lease and the stages told
@@ -1036,10 +1146,11 @@ impl MemoryStore {
                     offered: generation,
                 });
             }
-            // The generation is put in place inside this call, and there a
-            // count of sends built new takes over what the standing counts
-            // hold. A copy of them is so made under both locks: a taker of
-            // the load lock alone waits for it.
+            // The generation is put in place inside this call. There a
+            // count of sends goes on where its settings stand, and one
+            // built new takes over what the standing counts hold. A copy
+            // of them is so made under both locks: a taker of the load
+            // lock alone waits for it.
             let writer = &mut loads.writer;
             let (world, before) = writer.apply(spec)?;
             // A case's hook runs here, under both locks, between the engine's
@@ -1220,6 +1331,17 @@ impl MemoryStore {
         }
     }
 
+    /// The shadow counts of the store's engine, each with what it grew by
+    /// since `last` read it (`Loaded::shadow_growth`): the counts of the
+    /// document the store's newest world holds, the one in force on its
+    /// engine. A controller's scrape reads them, under the lock it holds
+    /// `last` by. The read takes no lock of the store and none of a
+    /// decision.
+    #[cfg(feature = "controller")]
+    pub(crate) fn shadow_growth(&self, last: &mut ShadowsRead, each: impl FnMut(ShadowCount, u64)) {
+        self.world.load().front().shadow_growth(last, each);
+    }
+
     /// A worker's row is gone (removed, or replaced by a new incarnation):
     /// the store's tables that live exactly as long as the row leave with
     /// it: the health tables. The vetoes a world
@@ -1236,6 +1358,12 @@ impl MemoryStore {
     /// the workers lock: the health writers take it first, so a write racing
     /// the removal finds the row gone or lands before the tables are
     /// cleared.
+    ///
+    /// The walk stands out of line, by measurement: built into the
+    /// write's body ([`Self::decided`]), it ran slower where a change of
+    /// that body moved its loop (the store's view bench,
+    /// `member_write/512` and `member_write_spread/512`).
+    #[inline(never)]
     fn forget_worker(&self, id: WorkerId) {
         let mut health = self.health.lock();
         health.forget(id);
@@ -1340,28 +1468,132 @@ struct Workers {
     journal: Option<Arc<dyn Journal>>,
 }
 
-/// A member of the store. Of its row a write that comes with the row
-/// before reads three words here, beside the id it stands under: the key
-/// it is registered under, the revision its facts stand at and the
-/// status the log last told. Every other fact comes with the row its
-/// writer hands. A write that comes with none reads this record in that
-/// row's place: the public [`MemoryStore::follow`], the two bare cuts,
-/// and a holder with no object under the row. The record stands for
-/// them, for the cases' road and for the debug holds of a handed row.
-struct Row {
-    row: WorkerRow,
+/// A member of the store, as the door that wrote it left it. Of its row
+/// every entry states two words, beside the id it stands under: the
+/// revision its facts stand at and the status the log last told. The
+/// member's key stands in the index alone ([`Workers::by_key`]), under
+/// one rule: a key the index holds names the member whose row holds that
+/// key. Every write keeps it, and a snapshot's lay too, where it names an
+/// id twice (`MemoryStore::lay_snapshot`). The row itself is its writer's
+/// to hold. The store keeps it only for a door that hands no row before a
+/// later change ([`Door::Bare`]), which reads it back here.
+enum Row {
+    /// Laid by a door that hands no row before a change: the row, whole.
+    Kept(Box<WorkerRow>),
+    /// Laid by a door whose writer holds the row: the two words alone.
+    Handed {
+        /// The revision the row's facts stand at.
+        revision: u64,
+        /// The status the log last told of the row.
+        status: WorkerStatus,
+    },
+}
+
+/// The door a membership write came through: what the store keeps of the
+/// row the write lays ([`Row::laid`]).
+#[derive(Clone, Copy)]
+enum Door {
+    /// A door that hands no row before a change: the public
+    /// [`MemoryStore::follow`], [`MemoryStore::restore_from`] and
+    /// [`MemoryStore::watch_from`]. The store keeps the row it lays, and
+    /// the door's next change over the member reads it back.
+    Bare,
+    /// A door whose writer holds the row and hands it before each later
+    /// change: the doors of a holder of worker objects, and the public
+    /// [`MemoryStore::follow_handed`]. The store keeps no row.
+    Handed,
+}
+
+impl Row {
+    /// The entry `door` leaves for the `row` its write laid.
+    fn laid(row: WorkerRow, door: Door) -> Self {
+        match door {
+            Door::Bare => Self::Kept(Box::new(row)),
+            Door::Handed => Self::handed(&row),
+        }
+    }
+
+    /// Lay `row` over this entry, as `door` keeps it. A door that keeps
+    /// its rows writes into the box a kept row stands in: its change in
+    /// place allocates none.
+    fn lay(&mut self, row: WorkerRow, door: Door) {
+        match (self, door) {
+            (Self::Kept(kept), Door::Bare) => **kept = row,
+            (entry, _) => *entry = Self::laid(row, door),
+        }
+    }
+
+    /// The two words of `row`, for a door whose writer holds the row.
+    fn handed(row: &WorkerRow) -> Self {
+        Self::Handed {
+            revision: row.revision,
+            status: row.status,
+        }
+    }
+
+    /// The revision the member's facts stand at.
+    fn revision(&self) -> u64 {
+        match self {
+            Self::Kept(row) => row.revision,
+            Self::Handed { revision, .. } => *revision,
+        }
+    }
+
+    /// The status the log last told of the member.
+    fn status(&self) -> WorkerStatus {
+        match self {
+            Self::Kept(row) => row.status,
+            Self::Handed { status, .. } => *status,
+        }
+    }
+
+    /// The told status moves to `to`.
+    fn set_status(&mut self, to: WorkerStatus) {
+        match self {
+            Self::Kept(row) => row.status = to,
+            Self::Handed { status, .. } => *status = to,
+        }
+    }
+
+    /// The member's row, where the store kept it.
+    fn kept(&self) -> Option<&WorkerRow> {
+        match self {
+            Self::Kept(row) => Some(row),
+            Self::Handed { .. } => None,
+        }
+    }
+
+    /// [`Self::kept`], for the write that takes out of the row what it
+    /// keeps.
+    fn kept_mut(&mut self) -> Option<&mut WorkerRow> {
+        match self {
+            Self::Kept(row) => Some(row),
+            Self::Handed { .. } => None,
+        }
+    }
+
+    /// [`Self::kept`], for a cut that drops the member.
+    fn into_kept(self) -> Option<WorkerRow> {
+        match self {
+            Self::Kept(row) => Some(*row),
+            Self::Handed { .. } => None,
+        }
+    }
 }
 
 impl Workers {
     /// Whether `before` is the member that stands under `id`, by its key
     /// and its revision. A handed row before a write is held to nothing
-    /// else.
+    /// else. The revision is read off the member's entry and the key off
+    /// the index: a key the index holds names the member whose row holds
+    /// that key ([`Row`]), so a row whose key the index holds under `id`
+    /// states the member's key. A row whose key names another member, or
+    /// none, is not the member's.
     fn stands_as(&self, id: WorkerId, before: &WorkerRow) -> bool {
         let held = self.rows.get(&id);
         before.id == id
-            && held.is_some_and(|held| {
-                held.row.facts.key == before.facts.key && held.row.revision == before.revision
-            })
+            && self.by_key.get(&before.facts.key) == Some(&id)
+            && held.is_some_and(|held| held.revision() == before.revision)
     }
 
     /// The ids of the keys gone longer than `bound` at `now`: they leave
@@ -1433,50 +1665,46 @@ impl Workers {
     }
 
     /// A snapshot's rows are laid: the session pins take the steps of the
-    /// writes the snapshot stands for. `cut` holds its rows, read here
-    /// ahead of their lay, and `left` the rows it did not keep, each by
-    /// the id it had, as their writer handed them. A key the cut holds
-    /// again, of `left` or of the list, was registered again: its pins
-    /// follow to its new id where it is the worker it was, the pairs
-    /// returned first. Another worker's pins leave, with those of the
-    /// keys gone longer than `bound`: the ids returned second. A row of
-    /// `left` whose key the cut does not hold left: it is filed as gone
-    /// at `now`, as a followed removal files it, and where the list is
-    /// full its pins leave now.
+    /// writes the snapshot stands for. `left` holds the rows it did not
+    /// keep, each by the id it had, as their writer handed them. A key
+    /// the index holds again, of `left` or of the list, was registered
+    /// again: its pins follow to its new id where it is the worker it
+    /// was, the pairs returned first. Another worker's pins leave, with
+    /// those of the keys gone longer than `bound`: the ids returned
+    /// second. A row of `left` whose key the index does not hold left: it
+    /// is filed as gone at `now`, as a followed removal files it, and
+    /// where the list is full its pins leave now.
     ///
-    /// The cut is read as its lay leaves it. An id the cut names twice
-    /// stands under its last row, and each of its keys names that id: a
-    /// key is the worker it was by the row that stands under its id.
+    /// The worker a key was registered again as is read off the row laid
+    /// under its id ([`laid_row`]): `handed` holds the snapshot's rows by
+    /// id where their door keeps none in the store.
     fn lay_gone(
         &mut self,
-        cut: &[WorkerRow],
+        handed: &FxHashMap<WorkerId, &WorkerRow>,
         left: impl Iterator<Item = (WorkerId, WorkerFacts)>,
         now: Instant,
         bound: Duration,
     ) -> (Vec<(WorkerId, WorkerId)>, Vec<WorkerId>) {
         let mut follows = Vec::new();
         let mut ended = self.ended_gone(now, bound);
-        let mut by_key: HashMap<&str, WorkerId> = HashMap::with_capacity(cut.len());
-        let mut rows: FxHashMap<WorkerId, &WorkerRow> = FxHashMap::default();
-        for row in cut {
-            by_key.insert(row.facts.key.as_str(), row.id);
-            rows.insert(row.id, row);
-        }
-        let laid = |key: &str| by_key.get(key).and_then(|id| rows.get(id)).copied();
+        let (rows, by_key) = (&self.rows, &self.by_key);
+        let same = |facts: &WorkerFacts, new: WorkerId| {
+            laid_row(rows, handed, new).is_some_and(|laid| same_worker(facts, &laid.facts))
+        };
         self.gone.retain(|key, gone| {
-            let Some(new) = laid(key) else {
+            let Some(&new) = by_key.get(key) else {
                 return true;
             };
-            if same_worker(&gone.facts, &new.facts) {
-                follows.push((gone.id, new.id));
+            if same(&gone.facts, new) {
+                follows.push((gone.id, new));
             } else {
                 ended.push(gone.id);
             }
             false
         });
         for (old, facts) in left {
-            match laid(&facts.key) {
-                Some(new) if same_worker(&facts, &new.facts) => follows.push((old, new.id)),
+            match by_key.get(&facts.key) {
+                Some(&new) if same(&facts, new) => follows.push((old, new)),
                 Some(_) => ended.push(old),
                 None if self.gone.len() < GONE_KEYS => {
                     let gone = Gone {
@@ -1498,7 +1726,7 @@ impl Workers {
     fn guarded(&mut self, id: WorkerId, revision: u64) -> Option<&mut Row> {
         self.rows
             .get_mut(&id)
-            .filter(|row| row.row.revision == revision)
+            .filter(|row| row.revision() == revision)
     }
 }
 
@@ -1544,44 +1772,22 @@ impl DerefMut for Writing<'_> {
     }
 }
 
-/// Whether the facts a holder handed of a row are the ones the table's
-/// row states, for a debug build's hold: every fact but the labels. The
-/// labels a holder reads back hold the worker's KV engine id in force. A
-/// health loop moves that id on the object ahead of the row's write
-/// (`Objects::tell_engine_id`), so inside that window the two rows
-/// differ in that label. No write decides by a label of the row before.
-/// It leaves with the table's copy.
-fn stated_alike(handed: &WorkerFacts, table: &WorkerFacts) -> bool {
-    let mut handed = handed.clone();
-    handed.labels.clone_from(&table.labels);
-    handed == *table
+/// The row a snapshot laid under `id`: the row the store kept, or the
+/// snapshot's own where its door keeps none in the store (`handed`, the
+/// snapshot's rows by id).
+fn laid_row<'a>(
+    rows: &'a FxHashMap<WorkerId, Row>,
+    handed: &FxHashMap<WorkerId, &'a WorkerRow>,
+    id: WorkerId,
+) -> Option<&'a WorkerRow> {
+    let kept = rows.get(&id).and_then(Row::kept);
+    kept.or_else(|| handed.get(&id).copied())
 }
 
-/// [`stated_alike`] for a row a write takes out: its facts but the
-/// labels, and every other word of the row. The row is taken apart with
-/// no rest pattern, so a word added to it does not build until this hold
-/// names it.
-fn held_alike(handed: &WorkerRow, table: &WorkerRow) -> bool {
-    let WorkerRow {
-        id,
-        facts,
-        status,
-        revision,
-        admitted_at,
-        maker,
-    } = handed;
-    *id == table.id
-        && *status == table.status
-        && *revision == table.revision
-        && *admitted_at == table.admitted_at
-        && *maker == table.maker
-        && stated_alike(facts, &table.facts)
-}
-
-/// The models the table's `row` serves, as the one shared list a status
-/// entry holds: what a status tells where its writer handed no list. Each
-/// id is copied, under the membership lock. It is the one copy of the
-/// table's models for a status entry, and it leaves with the table.
+/// The models a kept `row` serves, as the one shared list a status entry
+/// holds: what a status tells where its writer handed no list. Each id is
+/// copied, under the membership lock. A door that hands none asks it, of
+/// a row such a door laid ([`Row::kept`]).
 fn table_models(row: &WorkerRow) -> Arc<[String]> {
     row.facts.models.as_slice().into()
 }
@@ -1617,8 +1823,9 @@ impl Writing<'_> {
     /// nothing and tells nothing. The journal is told first
     /// ([`Journal::status`]): the change, the models the row serves and
     /// the epoch the step gives, and no row. `models` is the list its
-    /// writer handed. A writer that hands none tells the table's row's,
-    /// copied here where a journal stands ([`table_models`]). Its writer
+    /// writer handed. A writer that hands none tells the kept row's,
+    /// copied here where a journal stands ([`table_models`]), and writes
+    /// nothing where the store kept no row. Its writer
     /// names no term, so the journal takes it. Behind the
     /// telling stand the field's write and the epoch's step. The row is
     /// looked up once, and no row is copied: the twin of
@@ -1633,27 +1840,23 @@ impl Writing<'_> {
         let (at, term) = (self.at, self.term);
         let workers = &mut *self.workers;
         let held = workers.rows.get_mut(&id);
-        let Some(held) = held.filter(|held| held.row.status == from) else {
+        let Some(held) = held.filter(|held| held.status() == from) else {
             return false;
         };
-        // While the table stands, a debug build holds the handed models to
-        // the ones the table's row serves, as a leader's status write does:
-        // the object was laid from that row.
-        debug_assert!(
-            models
-                .as_deref()
-                .is_none_or(|models| held.row.facts.models[..] == *models),
-            "the models a holder read off its object are the ones the table's row serves"
-        );
         if let Some(journal) = &workers.journal {
-            let models = models.unwrap_or_else(|| table_models(&held.row));
+            // A status entry names its row's models. A writer that hands
+            // none tells the kept row's. Where the store kept no row, the
+            // status has no entry to tell and is not written.
+            let Some(models) = models.or_else(|| held.kept().map(table_models)) else {
+                return false;
+            };
             let epoch = workers.epoch + 1;
             let goes_on = journal.status(at, term, epoch, id, from, to, models);
             debug_assert!(goes_on, "a write that names no term goes on");
         }
         // The revision counts a row's stated facts: a status change leaves
         // it, here as in the leader's own write.
-        held.row.status = to;
+        held.set_status(to);
         workers.epoch += 1;
         true
     }
@@ -1662,8 +1865,9 @@ impl Writing<'_> {
     /// journal is told first ([`Journal::status`]): the change, the models
     /// the row serves and the epoch the step gives, and no row. `models`
     /// is the list its writer handed. A writer that hands none tells the
-    /// table's row's, copied here where a journal stands
-    /// ([`table_models`]). Where the
+    /// kept row's, copied here where a journal stands
+    /// ([`table_models`]), and writes nothing where the store kept no
+    /// row. Where the
     /// journal refuses the hold's term, nothing has moved. Behind a yes
     /// stand two moves alone, and neither refuses: the field's write and
     /// the epoch's step. The row is looked up once, and no row is copied.
@@ -1680,12 +1884,16 @@ impl Writing<'_> {
         let Some(held) = workers.rows.get_mut(&id) else {
             return StatusSet::Stood;
         };
-        let from = held.row.status;
+        let from = held.status();
         if from == status {
             return StatusSet::Stood;
         }
         if let Some(journal) = &workers.journal {
-            let models = models.unwrap_or_else(|| table_models(&held.row));
+            // As a followed status: a writer that hands no models tells
+            // the kept row's, and writes nothing where the store kept none.
+            let Some(models) = models.or_else(|| held.kept().map(table_models)) else {
+                return StatusSet::Refused;
+            };
             let epoch = workers.epoch + 1;
             if !journal.status(at, term, epoch, id, from, status, models) {
                 return StatusSet::Refused;
@@ -1694,7 +1902,7 @@ impl Writing<'_> {
         // The revision counts the row's stated facts: a status change
         // leaves it, so the holder of a row's revision stays current while
         // the worker's health moves.
-        held.row.status = status;
+        held.set_status(status);
         workers.epoch += 1;
         StatusSet::Moved
     }
@@ -1709,7 +1917,9 @@ enum StatusSet {
     /// Nothing to write: the row holds the status already, or no row
     /// stands.
     Stood,
-    /// The journal refused the hold's term: nothing moved.
+    /// Nothing moved: the journal refused the hold's term, or the write
+    /// handed no models for an entry of a member whose row the store did
+    /// not keep.
     Refused,
 }
 
@@ -1794,8 +2004,10 @@ impl MemoryStore {
     ///
     /// The told status is the log's own word, kept beside the epoch:
     /// no copy of what a decision reads. A decision reads a
-    /// worker's status on its object. The told status has seven readers:
+    /// worker's status on its object. The told status has eight readers:
     ///
+    /// - the proof of a leader's unproven list, which asks whether a row
+    ///   is told pending (`MemoryStore::list_proof`, a controller's);
     /// - the next status event, which says the status its row moved from
     ///   ([`Self::status_told`]);
     /// - the event of a row changed in place, which carries it: a status
@@ -1816,8 +2028,8 @@ impl MemoryStore {
     /// A first copy reads it by this read. A tell the store refused and a
     /// holder that follows its leader's log read one row's
     /// ([`Self::told_status`]). The others read it inside a write's body,
-    /// off the row the write is about, whether the write lands or is
-    /// refused: those reads go with the table.
+    /// off the entry the write is about, whether the write lands or is
+    /// refused.
     pub(crate) fn told(&self) -> Told {
         let workers = self.workers.lock();
         let at = self
@@ -1827,7 +2039,7 @@ impl MemoryStore {
         let statuses = workers
             .rows
             .iter()
-            .map(|(id, held)| (*id, held.row.status))
+            .map(|(id, held)| (*id, held.status()))
             .collect();
         Told {
             at,
@@ -1845,16 +2057,39 @@ impl MemoryStore {
     /// A holder of worker objects reads it under an object's mutation
     /// lock, for the status the object takes from the log's word
     /// (`Objects::table_status`). `revision` is the row's revision the
-    /// object was built from. The test rests on the table's row, which
-    /// holds the revision today. It keeps the status of a row the holder
+    /// object was built from. The test rests on the member's entry, which
+    /// holds the revision. It keeps the status of a row the holder
     /// has not laid again off the object of the row before. A row of
-    /// another history under the same id and revision passes it. A step
-    /// that takes the table away must keep that by a test of its own: a
-    /// read by the id alone does not.
+    /// another history under the same id and revision passes it.
     pub(crate) fn told_status(&self, id: WorkerId, revision: u64) -> Option<WorkerStatus> {
         let workers = self.workers.lock();
         let held = workers.rows.get(&id)?;
-        (held.row.revision == revision).then_some(held.row.status)
+        (held.revision() == revision).then_some(held.status())
+    }
+
+    /// The instant the row under `id` was admitted at, where the store
+    /// kept the row ([`Row::kept`]). `None` where no member stands under
+    /// the id, and for a member whose row the store did not keep. One hold
+    /// of the membership lock copies one instant, and no row.
+    ///
+    /// A holder of worker objects reads it where an event told through it
+    /// changes in place a row that has no object: a row a door that hands
+    /// none laid, around the holder (`Objects::follow_at`). The wire tells
+    /// a row's age and not this instant, and the store lays such a change
+    /// over the row it kept, whose instant stays. The object the event
+    /// lays takes that instant, so the row the holder hands at the next
+    /// change states it.
+    #[cfg_attr(
+        not(any(test, feature = "follower", feature = "controller")),
+        expect(
+            dead_code,
+            reason = "a standby and a gateway's watcher lay a row told through the holder"
+        )
+    )]
+    pub(crate) fn admitted_at(&self, id: WorkerId) -> Option<Instant> {
+        let workers = self.workers.lock();
+        let kept = workers.rows.get(&id).and_then(Row::kept);
+        kept.map(|row| row.admitted_at)
     }
 
     /// Whether a row stands under `id`. One hold of the membership lock,
@@ -1863,6 +2098,26 @@ impl MemoryStore {
     /// row left (`Objects::remove`).
     pub(crate) fn holds(&self, id: WorkerId) -> bool {
         self.workers.lock().rows.contains_key(&id)
+    }
+
+    /// Every member with the fingerprint of its registration key
+    /// ([`fingerprint`] over the key's bytes), in no order: the index of
+    /// keys, walked once in one hold of the membership lock. Two keys that
+    /// share a fingerprint both stand in the list. A link's keeper asks it
+    /// behind a snapshot its watch laid, for the keys its link states. A
+    /// controller asks it where a gateway's page names by its key a worker
+    /// it does not list. No request's road asks it.
+    #[cfg_attr(
+        not(any(feature = "follower", feature = "controller")),
+        expect(
+            dead_code,
+            reason = "a link's keeper and a controller's session read the keys"
+        )
+    )]
+    pub(crate) fn keyed(&self) -> Vec<(WorkerId, u64)> {
+        let workers = self.workers.lock();
+        let keyed = |(key, id): (&String, &WorkerId)| (*id, fingerprint(key.as_bytes()));
+        workers.by_key.iter().map(keyed).collect()
     }
 
     /// How many gateways hold a standing veto on each worker at `now`: one
@@ -1890,7 +2145,7 @@ impl MemoryStore {
     /// is that row, and none for a removal.
     ///
     /// `seen` is the revision of the row the holder decided over, and none
-    /// where it read no row under the key. The table's row must stand at
+    /// where it read no row under the key. The member must stand at
     /// that revision still, under this hold of the membership lock.
     /// A writer outside the
     /// holder's turn can move the row between the holder's read and this
@@ -1908,10 +2163,10 @@ impl MemoryStore {
     /// A worker object's status leads its row's. The holder read `row`'s
     /// off the object, and the rule every writer decides by handed it on
     /// to a key's next life ([`WorkerRow::hands_on`]): the store takes
-    /// that. A row changed in place keeps the status the table holds: a
+    /// that. A row changed in place keeps the status the entry holds: a
     /// status moves by its own event alone, and the holder tells the
     /// object's behind the write ([`Self::status_told`]). A row the write
-    /// takes out is told in the status the table held too, which the one
+    /// takes out is told in the status the entry held too, which the one
     /// body lays over it for a leader and a standby alike
     /// ([`Self::decided`]).
     ///
@@ -1936,8 +2191,8 @@ impl MemoryStore {
         term: Option<u64>,
     ) -> bool {
         let workers = self.writing_under(term);
-        let table = |id: WorkerId| workers.rows.get(&id).map(|held| &held.row);
-        // The row the change was decided over, as the table holds it now.
+        let table = |id: WorkerId| workers.rows.get(&id);
+        // The member the change was decided over, as its entry stands now.
         let over = match change {
             MembershipChange::Registered { .. } => None,
             MembershipChange::Replaced { old, .. } => table(old),
@@ -1947,15 +2202,15 @@ impl MemoryStore {
             // A status is told by its own entry.
             MembershipChange::StatusChanged { .. } => return false,
         };
-        if over.map(|over| over.revision) != seen {
+        if over.map(Row::revision) != seen {
             return false;
         }
         if let (Some(row), Some(over)) = (&mut row, over) {
             if !matches!(change, MembershipChange::Replaced { .. }) {
-                row.status = over.status;
+                row.status = over.status();
             }
         }
-        self.decided(workers, Instant::now(), change, row, before)
+        self.decided(workers, Instant::now(), change, row, before, Door::Handed)
     }
 
     /// The status this replica's worker object states for the row `id`,
@@ -1965,7 +2220,7 @@ impl MemoryStore {
     /// store steps its own epoch and journals the write as its own.
     ///
     /// `revision` is the row's revision the object was built from. The
-    /// table's row must stand at it still, under this hold of the
+    /// member must stand at it still, under this hold of the
     /// membership lock: a stale status is dropped, never written onto a
     /// successor.
     ///
@@ -1985,12 +2240,13 @@ impl MemoryStore {
     ///
     /// `models` are the models the object serves, read by its holder under
     /// the hold that read the status and handed ahead of this lock. The
-    /// journal is told them with the status, and no row: of the table's
-    /// row a leader's status entry holds the status it left alone. A
+    /// journal is told them with the status, and no row: of the member's
+    /// entry a leader's status entry holds the status it left alone. A
     /// holder hands a list only where the store tells a journal
     /// ([`Self::journals`]), so a host that tells none builds none. A
     /// status that comes with none to a store that tells one names the
-    /// table's row's.
+    /// models of the row the store kept. It is stale where the store kept
+    /// none: of a member its holder wrote it keeps no row.
     ///
     /// What the write found: the status moved; it stood, because the row
     /// holds it already; the row left `revision`; or no row stands.
@@ -2015,18 +2271,7 @@ impl MemoryStore {
         if !(word.leads)() {
             return HealthWrite::Stale;
         }
-        let from = row.row.status;
-        // While the table stands, a debug build holds the handed models to
-        // the ones the table's row serves: the object was laid from that
-        // row. A host with no journal is handed none and held to nothing
-        // here: a gateway's refresh of a worker's models sets them on its
-        // object behind the write.
-        debug_assert!(
-            models
-                .as_deref()
-                .is_none_or(|models| row.row.facts.models[..] == *models),
-            "the models a holder read off its object are the ones the table's row serves"
-        );
+        let from = row.status();
         match workers.set_status(id, status, models) {
             StatusSet::Moved => HealthWrite::Moved { from, to: status },
             StatusSet::Stood => HealthWrite::Stood(from),
@@ -2259,11 +2504,7 @@ struct Loads {
 /// order their dispatch deadlines fall due in.
 struct Leases {
     term: u64,
-    #[cfg(not(test))]
     records: FxHashMap<Key, Held>,
-    // A case counts a lease's lookups through this hasher.
-    #[cfg(test)]
-    records: HashMap<Key, Held, super::tests::LeaseHashes>,
     /// The decode side of each pair's lease on file: a place for each
     /// record that carries the mark of a pair's lease
     /// ([`LeaseRecord::decode`]) and for no other, named by the record's
@@ -2286,7 +2527,28 @@ struct Leases {
     /// When a sweep next asks the file, shared with the file so a sweep
     /// can pass it without taking its turn ([`NextDue`]).
     next_due: Arc<NextDue>,
+    /// The leases the dispatch deadline's end took off the file, each as
+    /// that end found it: a dispatch said late files one again
+    /// ([`Leases::filed_again`]). The file keeps them inside two bounds,
+    /// and holds no table while it remembers none ([`Remembered`]).
+    remembered: Remembered,
+    /// Each gateway's leases on this file with a side in flight
+    /// ([`Leases::is_live`]), kept at the writes that turn that word
+    /// ([`Leases::flown`]). A gateway's entry is laid at its first such
+    /// lease on the file and leaves at its last. The table so holds the
+    /// gateways with a lease in flight here and nothing else. An
+    /// operator's snapshot reads it
+    /// ([`MemoryStore::in_flight_by_gateway`]).
+    #[cfg(feature = "controller")]
+    in_flight: FxHashMap<GatewayId, u32>,
 }
+
+/// How many gateways a file's table of leases in flight holds at least
+/// from the file's making ([`Leases::in_flight`]). Past what the table
+/// holds, a gateway's first lease in flight on the file grows it, under
+/// the turn of the write that lays its entry.
+#[cfg(feature = "controller")]
+const GATEWAYS_LAID: usize = 64;
 
 /// When a sweep next asks a file, as microseconds from the store's origin
 /// plus one. Zero while the sweep found its queue empty. One where the
@@ -2386,6 +2648,40 @@ struct FiledDecode {
     /// was issued with ([`Leases::waits_on`]). The door's next pass ends a
     /// side that still waits.
     own_deadline: bool,
+    /// Whether the request's encode was said to be out while the prefill
+    /// waited for its dispatch ([`Leases::dispatched_side`]). The
+    /// deadline's door keeps the lease while the prefill waits under that
+    /// word ([`Leases::waits_on`]).
+    encode_out: bool,
+    /// Whether the deadline's pass ended a side of the lease while its
+    /// other side was in flight, and no word has named that side since
+    /// ([`Leases::abandon_due`]). The side stands released as abandoned on
+    /// file, and its late dispatch takes it up again
+    /// ([`Leases::taken_up`]). The pair's last end reads the word once, for
+    /// what the file remembers of the lease ([`Leases::left_due`]).
+    due_ended: bool,
+    /// Whether the binding's canary decided the pair, as its first
+    /// decision said it
+    /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+    /// The door of a pair's decision writes it once
+    /// (`MemoryStore::issue_decided_pair`), and a decode call reads it
+    /// with the pair it holds (`MemoryStore::held_pair`). An issue of
+    /// the side and its undo leave it. The end its dispatch deadline
+    /// gives a pair keeps it with what the file remembers of the pair: a
+    /// pair a dispatch said late files again is filed under it
+    /// ([`Leases::filed_again`]). A pair that any other door files says
+    /// none: its record is filed whole, and no decision is in hand.
+    canary: bool,
+    /// The first decision's word of the row of the pair's prefill: what a
+    /// decode call holds that prefill's row to, read with the pair it
+    /// holds (`MemoryStore::held_pair`). The door of a pair's decision
+    /// writes it once (`MemoryStore::issue_decided_pair`), and it stands
+    /// wherever [`Self::canary`] stands: an issue of the side and its undo
+    /// leave it, and a pair a dispatch said late files again is filed
+    /// under it. `0` says none, as a pair that any other door files does:
+    /// its decode call takes no worker. The file reads no meaning in the
+    /// word: the decider that wrote it compares it.
+    prefill_row: u64,
 }
 
 /// One issue of a chosen decode side, for a caller that may undo it
@@ -2399,6 +2695,32 @@ struct FiledDecode {
 )]
 pub(crate) struct DecodeIssue(u8);
 
+/// What the store did with a lease a gateway's `Hello` pages list
+/// ([`MemoryStore::remember`]).
+#[cfg(feature = "controller")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Listed {
+    /// Laid among the leases its file remembers while it waits: its own
+    /// dispatch files it.
+    Laid,
+    /// On file under its key already: nothing was written, whatever
+    /// worker its page names. It stands as held, and is counted.
+    OnFile,
+    /// A dispatch is owed, at this place of the pick its file knows: the
+    /// lease is held for that dispatch, or waits for it on file. The
+    /// record's own side comes first, a single's lease or a pair's
+    /// prefill, then a pair's decode side: each where its page says it
+    /// was sent.
+    Sent([Option<u8>; 2]),
+    /// Of a term above the store's, or under an id that names no file. So
+    /// too where its file remembers a single's lease under the key and the
+    /// pages list a pair's, or a pair's where they list a single's, or a
+    /// pick that does not hold a target the pages name. So too where the
+    /// pages list alone the decode of a pair its file remembers with that
+    /// side ended.
+    Refused,
+}
+
 /// What an issue of a chosen decode side replaced: the side and the
 /// lease's dispatch deadline as they stood.
 #[cfg(feature = "controller")]
@@ -2409,10 +2731,14 @@ type Replaced = (DecodeSide, Instant);
 /// then the worker and the rank of the decode its first decision chose,
 /// then the claim that decision made for the decode side: its key, and the
 /// worker it claimed, `WorkerId(0)` where it claimed none. Then comes the
-/// instant the lease was issued at. Last comes the side's own word of
+/// instant the lease was issued at. Then comes the side's own word of
 /// whether it is kept from its profile ([`DecodeSide::untold`]), as its
 /// first decision filed it: a decode decided again keeps that word where
-/// it names the same decode.
+/// it names the same decode. Then comes whether the binding's canary
+/// decided the pair, as that first decision said it: a decode decided
+/// again follows it. Last comes that decision's word of the row of the
+/// held prefill ([`FiledDecode::prefill_row`]), `0` where it said none:
+/// the call tests the prefill's row against it.
 #[cfg(feature = "controller")]
 pub(crate) type HeldPair = (
     WorkerId,
@@ -2420,14 +2746,31 @@ pub(crate) type HeldPair = (
     (Session, WorkerId),
     u64,
     bool,
+    bool,
+    u64,
 );
+
+/// A pair's two words of its first decision, as the door of that decision
+/// hands them to the file ([`MemoryStore::issue_decided_pair`]): whether
+/// the binding's canary decided the pair ([`FiledDecode::canary`]), then
+/// the decision's word of the row of the pair's prefill
+/// ([`FiledDecode::prefill_row`]). The file keeps both beside the decode
+/// side, and what it remembers of a pair keeps both.
+pub(crate) type FirstSaid = (bool, u64);
+
+/// What a pair says of a first decision where none is in hand: no canary,
+/// and no word of its prefill's row.
+pub(crate) const UNSAID: FirstSaid = (false, 0);
 
 impl FiledDecode {
     /// `side` as a door files it with `booked`, the handle of its worker's
-    /// count. Only a live side books a count at filing.
-    fn laid(side: DecodeSide, booked: Option<Count>) -> Self {
+    /// count, under `said`, its pair's two words of its first decision:
+    /// the canary's ([`Self::canary`]), then the one of its prefill's row
+    /// ([`Self::prefill_row`]). Only a live side books a count at filing.
+    fn laid(side: DecodeSide, booked: Option<Count>, said: FirstSaid) -> Self {
         let booked = booked.filter(|_| side.state.is_live());
         let filed_chosen = side.state.is_chosen();
+        let (canary, prefill_row) = said;
         Self {
             side,
             booked,
@@ -2435,6 +2778,10 @@ impl FiledDecode {
             issues: 0,
             taken: 0,
             own_deadline: false,
+            encode_out: false,
+            due_ended: false,
+            canary,
+            prefill_row,
         }
     }
 
@@ -2479,8 +2826,18 @@ struct Decodes {
 
 impl Decodes {
     /// Lays `decode` for the lease under `key` in a free place and names
-    /// the place.
+    /// the place: the door of an issue, and of an issue alone. With that
+    /// one caller, the door that issues a pair has the lay built in. A
+    /// door that files a record whole lays by [`Self::put`] itself.
     fn lay(&mut self, key: Key, decode: FiledDecode) -> u32 {
+        self.put(key, decode)
+    }
+
+    /// The lay itself, built into each caller: the issue's door
+    /// ([`Self::lay`]), and the door that files a record whole
+    /// ([`Leases::file_as`]).
+    #[inline(always)]
+    fn put(&mut self, key: Key, decode: FiledDecode) -> u32 {
         let laid = Some((key, decode));
         if let Some(at) = self.free.pop() {
             if let Some(place) = self.places.get_mut(at as usize) {
@@ -2604,6 +2961,43 @@ fn waits(found: &Sides, side: Side) -> bool {
 fn takes_dispatch(found: &Sides, side: Side) -> bool {
     waits(found, side)
         || (side == Side::Decode && found.decode.is_some_and(|decode| decode.state.is_chosen()))
+}
+
+/// The place each listed side's target holds in the pick of `found`, the
+/// lease as its file knows it ([`Sides::place_of`]): the record's own side
+/// first, a single's lease or a pair's prefill, then a pair's decode side.
+/// `page` is the lease as a gateway's pages state it. A pair whose prefill
+/// ended at its gateway lists no prefill, and that side has no place.
+/// `None` where the pick holds no target a listed side names, and where
+/// one of the two is a single's lease and the other a pair's.
+#[cfg(feature = "controller")]
+fn listed_places(found: &Sides, page: &Sides) -> Option<[Option<u8>; 2]> {
+    match (found.decode, page.decode) {
+        (None, None) => Some([Some(found.place_of(page, Side::Single)?), None]),
+        (Some(_), Some(_)) => {
+            let decode = found.place_of(page, Side::Decode)?;
+            let prefill = if page.record.state.is_issued() {
+                Some(found.place_of(page, Side::Prefill)?)
+            } else {
+                None
+            };
+            Some([prefill, Some(decode)])
+        }
+        _ => None,
+    }
+}
+
+/// The lease `found`, both its parts, as the dispatch deadline's end left
+/// them: each side that waited released as abandoned, and every other side
+/// as it stood.
+fn left_whole(found: Sides) -> Sides {
+    Sides {
+        record: left(found.record),
+        decode: found.decode.map(|decode| DecodeSide {
+            state: state_after_deadline(decode.state),
+            ..decode
+        }),
+    }
 }
 
 /// `record`, of a lease the dispatch deadline's end took, as that end
@@ -2737,6 +3131,64 @@ impl Leases {
             minted: Minted::default(),
             due: VecDeque::new(),
             next_due: Arc::new(NextDue::new(origin)),
+            remembered: Remembered::default(),
+            #[cfg(feature = "controller")]
+            in_flight: FxHashMap::with_capacity_and_hasher(GATEWAYS_LAID, Default::default()),
+        }
+    }
+
+    /// Turns `gateway`'s count of leases in flight on this file
+    /// ([`Self::in_flight`]) where a write turned that word of one lease
+    /// ([`Self::is_live`]): `was` before the write, `is` behind it. A
+    /// write that leaves the word as it was turns nothing.
+    ///
+    /// Six doors call it, each under the file's turn. Three put a lease in
+    /// flight: a record laid whole ([`Self::file`]), a decision's issue and
+    /// a pair's dispatch ([`Self::dispatched`]). Three land one: a pair's
+    /// side ended ([`Self::end_side`]), a decode issue undone and a record
+    /// that leaves ([`Self::gone`]). No other write turns the word.
+    #[cfg(feature = "controller")]
+    #[inline(always)]
+    fn flown(&mut self, gateway: GatewayId, was: bool, is: bool) {
+        if was != is {
+            self.turned(gateway, is);
+        }
+    }
+
+    /// [`Self::flown`] in a build with no controller: no count is kept
+    /// there, and every door calls the one name.
+    #[cfg(not(feature = "controller"))]
+    #[inline(always)]
+    #[expect(
+        clippy::unused_self,
+        reason = "the twin of the controller's body: every door calls one name"
+    )]
+    fn flown(&mut self, _gateway: GatewayId, _was: bool, _is: bool) {}
+
+    /// One lease of `gateway` on this file takes flight (`is`) or lands.
+    /// The gateway's entry is laid at its first lease in flight and leaves
+    /// at its last, so a lease that lands finds its entry at one or more.
+    #[cfg(feature = "controller")]
+    fn turned(&mut self, gateway: GatewayId, is: bool) {
+        use std::collections::hash_map::Entry;
+
+        let entry = self.in_flight.entry(gateway);
+        if is {
+            let count = entry.or_insert(0);
+            *count = count.saturating_add(1);
+            return;
+        }
+        debug_assert!(
+            matches!(entry, Entry::Occupied(_)),
+            "a lease lands on a file that counts one in flight of its gateway"
+        );
+        if let Entry::Occupied(mut entry) = entry {
+            let left = entry.get().saturating_sub(1);
+            if left == 0 {
+                entry.remove();
+            } else {
+                *entry.get_mut() = left;
+            }
         }
     }
 
@@ -2759,23 +3211,54 @@ impl Leases {
     /// Files `record` under `key` with `booked`, the handle of the count it
     /// books: a single's lease, or with `pair` the prefill part of a
     /// pair's beside its decode side. A record on file under that key
-    /// gives its counts back first.
-    fn file(&mut self, key: Key, mut record: LeaseRecord, booked: Option<Count>, pair: Paired) {
+    /// gives its counts back first, and a lease the file remembers under
+    /// it leaves: the key names the record filed here. An id the store
+    /// mints repeats none it minted, and its issue asks nothing: a lease a
+    /// host filed by hand under that id can stand remembered beside the
+    /// minted one ([`Self::filed_again`]).
+    fn file(&mut self, key: Key, record: LeaseRecord, booked: Option<Count>, pair: Paired) {
+        self.remembered.forget(&key);
+        // A record filed whole says nothing of its decision: it counts
+        // for its key wherever it has one, and a pair says no canary and
+        // no word of its prefill's row.
+        self.file_as(key, record, booked, pair, true, UNSAID);
+    }
+
+    /// [`Self::file`] under words of its own for `keyed` and `said`:
+    /// whether the lease's sides book their key's requests in flight
+    /// ([`Held::keyed`]), and a pair's two words of its first decision
+    /// ([`FirstSaid`]). A lease filed again counts as its first filing
+    /// said, and a pair filed again says what its first decision said
+    /// ([`Self::filed_again`]).
+    fn file_as(
+        &mut self,
+        key: Key,
+        mut record: LeaseRecord,
+        booked: Option<Count>,
+        pair: Paired,
+        keyed: bool,
+        said: FirstSaid,
+    ) {
         self.end(&key);
         let booked = marked(&mut record, booked, &pair);
-        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked));
-        // A record filed whole says nothing of its decision: it counts
-        // for its key wherever it has one.
-        book_laid(&record, booked.as_deref(), side.as_ref(), true);
+        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked, said));
+        book_laid(&record, booked.as_deref(), side.as_ref(), keyed);
         self.queue_laid(key, &record, side.as_ref().map(|side| &side.side));
-        let decode = side.map_or(0, |side| self.decodes.lay(key, side));
+        // A record is laid in the states it is handed: it takes flight
+        // here where a side of it is issued or dispatched.
+        let decoding = side.as_ref().is_some_and(|side| side.side.state.is_live());
+        let flies = record.state.is_live() || decoding;
+        // The lay itself, built in here: the issue's door keeps its one
+        // caller ([`Decodes::lay`]).
+        let decode = side.map_or(0, |side| self.decodes.put(key, side));
         let held = Held {
             record,
             booked,
             decode,
-            keyed: true,
+            keyed,
         };
         self.records.insert(key, held);
+        self.flown(key.0, false, flies);
     }
 
     /// Queues the dispatch deadline of the lease laid under `key` where a
@@ -2845,16 +3328,20 @@ impl Leases {
             decode: Some(decode.side),
         };
         let side_key = keyed_decode(held.keyed, &decode.side);
+        let was = held.record.state.is_live() || decode.side.state.is_live();
         decode.side = before;
         held.record.dispatch_deadline = deadline;
-        let ended = !held.record.state.is_live() && !decode.side.state.is_live();
+        let flies = held.record.state.is_live() || decode.side.state.is_live();
         if let Some(booked) = decode.booked.take() {
             free(booked.as_ref(), side_key);
         }
-        if ended {
+        if !flies {
             let held = entry.remove();
             self.gone(held, key, |_, _| ());
         }
+        // The side the undo puts back is chosen: where the prefill is not
+        // held either, the lease's flight ends at this write.
+        self.flown(key.0, was, flies);
         Some(found)
     }
 
@@ -2954,6 +3441,11 @@ impl Leases {
         } else {
             None
         };
+        // A record that leaves with a side still in flight lands here: a
+        // single's end, an end by key, a gateway that goes. A pair whose
+        // last side ended landed at that write.
+        let decoding = decode.as_ref().is_some_and(|side| side.state.is_live());
+        self.flown(key.0, held.record.state.is_live() || decoding, false);
         shape(held, decode)
     }
 
@@ -3002,7 +3494,9 @@ impl Leases {
     }
 
     /// Returns the sides before dispatch so the teller sees the original
-    /// target and state even when this report moves the booking.
+    /// target and state even when this report moves the booking. `None`
+    /// for a key the file holds no lease under, and for no other: its
+    /// caller then asks what the file remembers ([`Self::filed_again`]).
     #[inline(always)]
     fn dispatched(
         &mut self,
@@ -3017,10 +3511,20 @@ impl Leases {
             decode: None,
         };
         if held.record.decode.is_some() {
+            // A dispatch that names a target of a chosen decode side puts
+            // that side in flight and asks nothing of the prefill: a pair
+            // filed with its prefill ended takes flight at this write.
+            let mut flight = (false, false);
             if let Some(decode) = self.decodes.get_mut(held.decode, key) {
                 found.decode = Some(decode.side);
+                let was = held.record.state.is_live() || decode.side.state.is_live();
                 Self::dispatched_side(counts, held, decode, dispatch, at);
+                flight = (
+                    was,
+                    held.record.state.is_live() || decode.side.state.is_live(),
+                );
             }
+            self.flown(key.0, flight.0, flight.1);
             return Some(found);
         }
         if !held.record.state.is_issued() {
@@ -3033,6 +3537,11 @@ impl Leases {
         // new count added before the first is taken; another rank of the
         // lease's own worker moves no count.
         let Some((target, _)) = held.record.target_at(dispatch.target_index) else {
+            // No target of the pick: the file's teller is lent nothing of
+            // this dispatch, and the record says that no count took the
+            // send.
+            #[cfg(feature = "controller")]
+            held.record.untaken_at(dispatch.target_index);
             return Some(found);
         };
         if target != held.record.target {
@@ -3048,11 +3557,234 @@ impl Leases {
         Some(found)
     }
 
+    /// Files again the lease a dispatch names where the file holds none
+    /// under `key` and remembers one: a lease its dispatch deadline's end
+    /// took off the file ([`Remembered`]). The lease is filed as that end
+    /// found it: each side that waited is issued again and books its
+    /// worker's count, under a deadline counted from `at`. A decode that
+    /// stood chosen stands chosen, and a side that had ended stands ended
+    /// and books nothing. A pair is filed under its first decision's word
+    /// of the canary ([`Kept::canary`](remembered::Kept::canary)). The
+    /// dispatch is then applied by the door of a lease on file
+    /// ([`Self::dispatched`]), and from there the lease lives by the rules
+    /// of any lease on file.
+    ///
+    /// The dispatch names the first side that waited. That is the record's
+    /// own side where it waited: a single's lease, which reads no side, or
+    /// a pair's prefill. A host sends a pair's prefill first, so a decode
+    /// said first of such a pair meets no lease. Where a pair's prefill had
+    /// ended, the side is its decode: the one side that waited.
+    ///
+    /// The answer is the lease as it stood before the frame: as the
+    /// deadline's end left it ([`left_whole`]). No lease on file answers a
+    /// dispatch so, on a side released as abandoned, and is told: its
+    /// teller reads there that the dispatch filed the lease again, and
+    /// tells the issue of each side that end took again ahead of the
+    /// dispatch.
+    ///
+    /// `None`, and nothing written, where the file remembers no lease
+    /// under `key`, where the lease is at its age, on another side, and at
+    /// an index the pick holds no target at: but for the aged one, the
+    /// lease stays remembered.
+    ///
+    /// **A lease on file under `key`.** Where the deadline's pass ended a
+    /// side of it beside one in flight, the dispatch takes that side up
+    /// again on file ([`Self::taken_up`]). Any other lease on file took
+    /// nothing of the dispatch, and nothing is filed over it. The file can
+    /// hold such a lease beside one it remembers, once the store mints an
+    /// id another door filed before. That lease's end finds a side to end
+    /// and asks the file nothing, so a dispatch said behind it under the
+    /// key files the remembered lease again, inside its age.
+    ///
+    /// **A remembered lease a side of which reads dispatched**, with no
+    /// lease on file: the pass kept it beside a side in flight, and it
+    /// left the file whole since, by a release, a record filed over it or
+    /// its gateway's end. No send of it is owed: it files nothing, and the
+    /// file remembers it no more. The end of that side by its own word
+    /// would have been written ([`Self::left_due`]).
+    ///
+    /// Cold and out of line: a dispatch that moved no lease on file alone
+    /// comes here.
+    #[cold]
+    #[inline(never)]
+    fn filed_again(
+        &mut self,
+        counts: Counts<'_>,
+        key: &Key,
+        dispatch: Dispatch,
+        at: Instant,
+    ) -> Option<Sides> {
+        let found = self.remembered.get(key, at)?.sides;
+        if self.records.contains_key(key) {
+            return self.taken_up(counts, key, found, dispatch, at);
+        }
+        // A side that reads dispatched was in flight on file when the
+        // pass kept the lease, and no end of it was written since: the
+        // lease left the file whole. No send of it is owed.
+        let sent = |state: LeaseState| matches!(state, LeaseState::Dispatched { .. });
+        if sent(found.record.state) || found.decode.is_some_and(|side| sent(side.state)) {
+            self.remembered.forget(key);
+            return None;
+        }
+        // The first side that waited: a pair's prefill, or its decode
+        // where that prefill had ended. A single's lease reads no side.
+        let side = match found.decode {
+            Some(_) if found.record.state.is_issued() => Side::Prefill,
+            Some(_) => Side::Decode,
+            None => dispatch.side,
+        };
+        if dispatch.side != side {
+            return None;
+        }
+        found.target_of(side, dispatch.target_index)?;
+        let kept = self.remembered.take(key)?;
+        let mut record = found.record;
+        record.dispatch_deadline = at + DISPATCH_TTL;
+        let pair = found.decode.map(|side| (side, counts.of_side(&side)));
+        let booked = counts.of(record.target);
+        let said = (kept.canary, kept.prefill_row);
+        self.file_as(*key, record, booked, pair, kept.keyed, said);
+        self.dispatched(counts, key, dispatch, at)?;
+        Some(left_whole(found))
+    }
+
+    /// Takes up again the side the deadline's pass ended on the pair's
+    /// lease on file under `key`, while its other side is in flight
+    /// ([`FiledDecode::due_ended`]). The dispatch names that side, at a
+    /// target of its own pick, inside the age of what the file remembers
+    /// of the lease: `found`, in which that side still reads issued. The
+    /// side stands issued again and books its worker's count, the mark and
+    /// the remembered lease leave, and the dispatch is applied by the door
+    /// of a lease on file ([`Self::dispatched`]). The side's place stands
+    /// as it stood: a decode a call issued keeps its count of issues, and
+    /// the chosen side that call replaced.
+    ///
+    /// The answer is the lease as it stood on file before the frame: the
+    /// side released as abandoned, the other in flight. Its teller reads
+    /// there that the dispatch filed the side again, and tells that side's
+    /// issue again ahead of the dispatch: the other side reads dispatched,
+    /// and is told nothing.
+    ///
+    /// `None`, and nothing written, for a lease on file that bears no
+    /// mark, whatever the file remembers under its key: the dispatch moved
+    /// no side of it, as before. So too on the other side, and at an index
+    /// the side's pick holds no target at: the mark stands.
+    #[cold]
+    #[inline(never)]
+    fn taken_up(
+        &mut self,
+        counts: Counts<'_>,
+        key: &Key,
+        found: Sides,
+        dispatch: Dispatch,
+        at: Instant,
+    ) -> Option<Sides> {
+        let held = self.records.get_mut(key)?;
+        let decode = self.decodes.get_mut(held.decode, key)?;
+        if !decode.due_ended {
+            return None;
+        }
+        let side = if found.record.state.is_issued() {
+            Side::Prefill
+        } else {
+            Side::Decode
+        };
+        if dispatch.side != side {
+            return None;
+        }
+        found.target_of(side, dispatch.target_index)?;
+        let stood = Sides {
+            record: held.record,
+            decode: Some(decode.side),
+        };
+        decode.due_ended = false;
+        if side == Side::Prefill {
+            held.record.state = LeaseState::ISSUED;
+            held.booked = counts.of(held.record.target);
+            if let Some(booked) = &held.booked {
+                book(booked.as_ref(), keyed(held.keyed, &held.record));
+            }
+        } else {
+            decode.side.state = LeaseState::ISSUED;
+            decode.booked = counts.of(decode.side.target);
+            book_decode(decode, held.keyed);
+        }
+        self.remembered.forget(key);
+        self.dispatched(counts, key, dispatch, at)?;
+        Some(stood)
+    }
+
+    /// The side a dispatch read at `now` takes up again on the pair's
+    /// lease on file under `key` ([`Self::taken_up`]): the one the
+    /// deadline's pass ended beside its other side in flight. The lease
+    /// bears that pass's mark, and the file remembers it inside its age,
+    /// with that side read as issued. `None` for any other lease.
+    #[cfg(feature = "controller")]
+    fn due_side(&mut self, key: &Key, now: Instant) -> Option<Side> {
+        let place = self.records.get(key)?.decode;
+        if !self.decodes.get(place, key)?.due_ended {
+            return None;
+        }
+        let kept = self.remembered.get(key, now)?.sides;
+        Some(if kept.record.state.is_issued() {
+            Side::Prefill
+        } else {
+            Side::Decode
+        })
+    }
+
+    /// The pair's lease under `key` left the file at the end of `side`,
+    /// its last side in flight, which ended as `ended`, and the lease bore
+    /// the deadline's mark ([`FiledDecode::due_ended`]). The file remembers
+    /// it since the pass that ended its other side, with `side` read as
+    /// dispatched ([`Self::abandon_due`]). That end is written there
+    /// ([`Remembered::settle`]): the lease is remembered as it left the
+    /// file, and the late dispatch of the side the deadline ended files it
+    /// again ([`Self::filed_again`]).
+    ///
+    /// An end its gateway said as a release for abandonment is not
+    /// written: the file keeps no pair with such a side
+    /// ([`Self::abandon_due`]), and remembers this one no more.
+    ///
+    /// Cold and out of line: the last end of a pair the deadline ended no
+    /// side of never comes here.
+    #[cold]
+    #[inline(never)]
+    fn left_due(&mut self, key: &Key, side: Side, ended: LeaseState) {
+        if ended == LeaseState::Released(ReleaseReason::Abandoned) {
+            self.remembered.forget(key);
+        } else {
+            self.remembered.settle(key, side, ended);
+        }
+    }
+
+    /// A release or an end found no side to end under `key`. Where the
+    /// file remembers a lease under it, no send of that lease will come,
+    /// and it leaves ([`Remembered::forget`]). The word ended nothing, as
+    /// before the file remembered any.
+    ///
+    /// Its caller is the door of such a word, behind its miss: a frame's
+    /// ([`MemoryStore::missed`]) and a host's own
+    /// ([`MemoryStore::completed`], [`MemoryStore::released`]). One door of
+    /// the file itself calls it too: [`Self::end_side`], for a word on the
+    /// side the deadline's pass ended beside one in flight, which that
+    /// side's mark tells ([`FiledDecode::due_ended`]). No other door of the
+    /// file reads what the file remembers. Cold and out of line: a word
+    /// that ended a side never comes here.
+    #[cold]
+    #[inline(never)]
+    fn forgotten(&mut self, key: &Key) {
+        self.remembered.forget(key);
+    }
+
     /// Dispatches the named side if it is issued or chosen. Every target
     /// of a pair's pick names the same prefill, so only the decode's
     /// booking can move. A chosen decode books its target at a dispatch
     /// that names one, and stays chosen at an index its pick holds no
-    /// target at.
+    /// target at. A dispatch that names the encode side dispatches
+    /// neither: met while the prefill waits, it says that the request's
+    /// encode is out, and the deadline's door keeps the lease from there
+    /// ([`Self::waits_on`]).
     fn dispatched_side(
         counts: Counts<'_>,
         held: &mut Held,
@@ -3068,6 +3800,13 @@ impl Leases {
                 // the pick holds no target at moves nothing.
                 if decode.side.target_at(dispatch.target_index).is_some() {
                     decode.taken = dispatch.target_index;
+                } else {
+                    // Where the index names no target of the prefill's
+                    // either, the file's teller is lent nothing of this
+                    // dispatch: the record says that no count took the
+                    // send.
+                    #[cfg(feature = "controller")]
+                    held.record.untaken_at(dispatch.target_index);
                 }
             }
             Side::Decode if decode.side.state.is_issued() => {
@@ -3085,6 +3824,12 @@ impl Leases {
                         side.target = target;
                     }
                     side.target_index = dispatch.target_index;
+                } else {
+                    // No target of the side's pick: the file's teller is
+                    // lent nothing of this dispatch, and the side's own
+                    // record says that no count took the send.
+                    #[cfg(feature = "controller")]
+                    side.untaken_at(dispatch.target_index);
                 }
             }
             Side::Decode if decode.side.state.is_chosen() => {
@@ -3103,6 +3848,10 @@ impl Leases {
                     book(booked.as_ref(), keyed_decode(held.keyed, side));
                 }
             }
+            // The request's encode is out ahead of its pair: no side
+            // moves and no count, and the deadline's door keeps the lease
+            // while its prefill waits ([`Self::waits_on`]).
+            Side::Encode if held.record.state.is_issued() => decode.encode_out = true,
             _ => {}
         }
     }
@@ -3123,6 +3872,15 @@ impl Leases {
 
     /// Returns the prior sides. Any side ends a single. A pair ignores absent or ended sides.
     /// Each side frees its bookings (none for a chosen decode). The last live side removes the pair.
+    ///
+    /// A pair the deadline's pass ended a side of beside one in flight
+    /// bears that pass's mark ([`FiledDecode::due_ended`]), and two words
+    /// read it. A word on the side the pass ended says no send of it will
+    /// come: the mark and what the file remembers of the lease leave
+    /// ([`Self::forgotten`]). The end of the side in flight takes the
+    /// lease off the file, and is written into what the file remembers
+    /// ([`Self::left_due`]). Each read is one byte of the side's place, on
+    /// a word that names an ended side and on a pair's last end.
     #[inline(always)]
     fn end_side(&mut self, key: &Key, side: Side, ended: LeaseState) -> Option<Sides> {
         use std::collections::hash_map::Entry;
@@ -3144,6 +3902,7 @@ impl Leases {
             return Some(found);
         };
         found.decode = Some(decode.side);
+        let was = held.record.state.is_live() || decode.side.state.is_live();
         // The session the side books for on its worker's count, read while
         // it lives.
         let side_key = match side {
@@ -3157,16 +3916,33 @@ impl Leases {
             Side::Single | Side::Encode => return Some(found),
         };
         if !(state.is_live() || state.is_chosen()) {
+            // A word on the side the deadline's pass ended beside one in
+            // flight: no send of that side will come. The mark leaves, and
+            // what the file remembers of the lease with it.
+            if decode.due_ended {
+                decode.due_ended = false;
+                self.forgotten(key);
+            }
             return Some(found);
         }
         *state = ended;
         if let Some(booked) = booked.take() {
             free(booked.as_ref(), side_key);
         }
-        if !held.record.state.is_live() && !decode.side.state.is_live() {
+        let flies = held.record.state.is_live() || decode.side.state.is_live();
+        if !flies {
+            // The pass's mark, read before the side's place leaves: what
+            // the file remembers of the lease takes this end.
+            let due = decode.due_ended;
             let held = entry.remove();
             self.gone(held, key, |_, _| ());
+            if due {
+                self.left_due(key, side, ended);
+            }
         }
+        // The lease lands where its last side in flight ends. A chosen
+        // side that ends beside an ended prefill was in no flight.
+        self.flown(key.0, was, flies);
         Some(found)
     }
 
@@ -3192,14 +3968,25 @@ impl Leases {
     /// Shows the sweep the deadline of the queue's first place, or that
     /// the queue is empty: the file is asked again once that instant is
     /// reached. The sweep's, at its take and behind its ends, under the
-    /// file's turn.
+    /// file's turn. The first lease the file remembers asks the sweep too,
+    /// at its age ([`Remembered::first_leaves`]): the earlier of the two
+    /// instants is shown.
     fn show_due(&self) {
-        self.next_due.set(self.due.front().map(|&(due, _)| due));
+        let due = self.due.front().map(|&(due, _)| due);
+        let aged = self.remembered.first_leaves();
+        let next = match (due, aged) {
+            (Some(due), Some(aged)) => Some(due.min(aged)),
+            (due, aged) => due.or(aged),
+        };
+        self.next_due.set(next);
     }
 
-    /// Clears the deadline queue and its hint under the file's turn.
+    /// Clears the deadline queue and its hint under the file's turn, and
+    /// what the file remembers with them: a file emptied remembers
+    /// nothing.
     fn clear_due(&mut self) {
         self.due.clear();
+        self.remembered.clear();
         self.next_due.set(None);
     }
 
@@ -3215,8 +4002,9 @@ impl Leases {
     /// whose lease waits inside its deadline, at an empty queue and once
     /// the steps are spent. A lease waits while a side of it does
     /// ([`Leases::abandon`]). A pair's decode side that waits behind its
-    /// prefill is not ended: its lease is queued again, a step as any
-    /// place stepped over ([`Leases::waits_on`]).
+    /// prefill is not ended, nor a pair whose request's encode is out: the
+    /// lease is queued again, a step as any place stepped over
+    /// ([`Leases::waits_on`]).
     fn end_due(&mut self, now: Instant, steps: &mut usize) -> Option<Sides> {
         while *steps > 0 {
             let &(due, key) = self.due.front()?;
@@ -3230,18 +4018,72 @@ impl Leases {
             self.due.pop_front();
             *steps -= 1;
             if waits && !self.waits_on(&key, now) {
-                return self.abandon(&key);
+                return self.abandon_due(&key, now);
             }
         }
         None
     }
 
-    /// Whether the pair's lease under `key`, whose deadline the door found
-    /// due at `now`, waits on for its decode side alone: the lease's
-    /// deadline is then written one span behind `now` and queued again,
-    /// and nothing ends.
+    /// [`Self::abandon`] for the deadline's own pass at `now`, which
+    /// remembers the lease it ends a side of, as the pass found it, a pair
+    /// with its first decision's word of the canary
+    /// ([`Remembered::keep`]): a dispatch said late files it again
+    /// ([`Self::filed_again`]).
     ///
-    /// A decode side issued with its prefill is sent when that prefill has
+    /// - **A lease the pass takes off the file**: a single's lease, and a
+    ///   pair's each side of which waited, stood chosen or had ended. The
+    ///   pass ends the last side that held such a pair on file.
+    /// - **A pair with a side in flight** stays on file by that side. The
+    ///   side the pass ends there is marked on file
+    ///   ([`FiledDecode::due_ended`]): its late dispatch takes it up again
+    ///   ([`Self::taken_up`]). What the file remembers reads the other side
+    ///   as dispatched until the pair's last end writes the end that side
+    ///   took ([`Self::left_due`]).
+    ///
+    /// One pair is not kept: a pair with a side an earlier word released as
+    /// abandoned, which leaves the file here. The teller of a lease filed
+    /// again reads that state as this pass's end
+    /// (`Sides::filed_again_by`), and would tell that side's issue again.
+    ///
+    /// The first lease a file remembers asks the sweep for the file, as a
+    /// new first place of the deadline queue does: the sweep lets the aged
+    /// ones go. Cold, as the end it wraps.
+    #[cold]
+    fn abandon_due(&mut self, key: &Key, now: Instant) -> Option<Sides> {
+        let held = self.records.get(key);
+        let keyed = held.is_some_and(|held| held.keyed);
+        // A pair's two words of its first decision stand beside its decode
+        // side, and the end hands the sides alone: they are read ahead of
+        // the end.
+        let said = held
+            .and_then(|held| self.decodes.get(held.decode, key))
+            .map_or(UNSAID, |decode| (decode.canary, decode.prefill_row));
+        let found = self.abandon(key)?;
+        let abandoned = |state: LeaseState| state == LeaseState::Released(ReleaseReason::Abandoned);
+        if abandoned(found.record.state) || found.decode.is_some_and(|side| abandoned(side.state)) {
+            return Some(found);
+        }
+        // A pair still on file stands by a side in flight: the side this
+        // pass ended bears the mark from here.
+        if let Some(at) = self.records.get(key).map(|held| held.decode) {
+            let Some(decode) = self.decodes.get_mut(at, key) else {
+                return Some(found);
+            };
+            decode.due_ended = true;
+        }
+        if self.remembered.keep(*key, found, keyed, said, now) {
+            self.next_due.ask();
+        }
+        Some(found)
+    }
+
+    /// Whether the pair's lease under `key`, whose deadline the door found
+    /// due at `now`, waits on: the lease's deadline is then written one
+    /// span behind `now` and queued again, and nothing ends. A pair waits
+    /// on in two cases.
+    ///
+    /// The first is for its decode side alone. A decode side issued with
+    /// its prefill is sent when that prefill has
     /// answered, so the time to name its dispatch starts at the prefill's
     /// end. The side stands while its prefill is dispatched, as it stands
     /// in a gateway's own process, where no deadline runs. At the door's
@@ -3250,29 +4092,47 @@ impl Leases {
     /// ends a side that still waits. An end hands the file no instant: the
     /// door's own pass dates the side's deadline, and no clock is read.
     ///
+    /// The second is a pair whose prefill waits while its request's encode
+    /// is out ([`FiledDecode::encode_out`]): its host sends the pair when
+    /// the encode has ended, however long that takes. The prefill stands
+    /// with its count, and with it a decode issued beside it and one that
+    /// stands chosen. The hold ends at the prefill's dispatch, from where
+    /// the first case holds a decode issued with it, at a release, and
+    /// with the lease's gateway. It has no bound of its own, as a
+    /// dispatched side has none.
+    ///
     /// `false` for every other lease, which the deadline ends as it did: a
-    /// single's, a pair whose prefill waits too, and a side a decode call
-    /// issued, whose deadline the call wrote ([`Leases::issue_decode`]).
+    /// single's, a pair whose prefill waits too with no encode said to be
+    /// out, and a side a decode call issued, whose deadline the call wrote
+    /// ([`Leases::issue_decode`]).
     /// Cold, as [`Leases::abandon`] is: a due deadline alone reaches it.
     #[cold]
     fn waits_on(&mut self, key: &Key, now: Instant) -> bool {
         let Some(held) = self.records.get_mut(key) else {
             return false;
         };
-        if held.record.decode.is_none() || held.record.state.is_issued() {
+        if held.record.decode.is_none() {
             return false;
         }
         let Some(decode) = self.decodes.get_mut(held.decode, key) else {
             return false;
         };
-        if decode.filed_chosen || !decode.side.state.is_issued() {
-            return false;
-        }
-        if !matches!(held.record.state, LeaseState::Dispatched { .. }) {
-            if decode.own_deadline {
+        if held.record.state.is_issued() {
+            // The prefill waits: it stands behind an encode that is out,
+            // whatever its decode's state, and for nothing else.
+            if !decode.encode_out {
                 return false;
             }
-            decode.own_deadline = true;
+        } else {
+            if decode.filed_chosen || !decode.side.state.is_issued() {
+                return false;
+            }
+            if !matches!(held.record.state, LeaseState::Dispatched { .. }) {
+                if decode.own_deadline {
+                    return false;
+                }
+                decode.own_deadline = true;
+            }
         }
         let deadline = now + DISPATCH_TTL;
         held.record.dispatch_deadline = deadline;
@@ -3387,6 +4247,15 @@ impl MemoryStore {
     /// or its dispatch, and a decode call's side books the session its own
     /// frame states, whatever the pair's first frame stated.
     ///
+    /// `said` holds the decision's two words of the pair ([`FirstSaid`]).
+    /// The first is whether the binding's canary decided the pair
+    /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+    /// The second is the decision's word of the row of the pair's prefill,
+    /// `0` where it says none. The file keeps both beside the decode side,
+    /// and a decode call reads them with the pair it holds
+    /// ([`Self::held_pair`]): the call's decode follows the pair, and the
+    /// call tests its prefill's row against the word.
+    ///
     /// # Errors
     ///
     /// Those of [`Self::issue_decided`].
@@ -3395,9 +4264,10 @@ impl MemoryStore {
         &self,
         record: LeaseRecord,
         side: DecodeSide,
+        said: FirstSaid,
         issued: impl Fn(&crate::tracking::Lease),
     ) -> Result<crate::tracking::Lease, LeaseRefused> {
-        self.issue_minted(record, Some(side), true, issued)
+        self.issue_minted(record, Some((side, said)), true, issued)
     }
 
     /// [`MemoryStore::issue_decode`] for a caller that tells the issue:
@@ -3565,9 +4435,13 @@ impl MemoryStore {
     /// Then comes the claim that first decision made for the decode side's
     /// key, by the side's own verdict.
     ///
-    /// Last comes the instant the lease was issued at, as the record's own
+    /// Then comes the instant the lease was issued at, as the record's own
     /// lease states it (`Lease::issued_micros`). Every word of the lease is
     /// told under that date, and a claim the call makes is dated by it.
+    ///
+    /// Last come three words the pair's first decision filed: whether the
+    /// decode side is kept from its profile, whether the binding's canary
+    /// decided the pair, and its word of the row of the held prefill.
     ///
     /// # Errors
     ///
@@ -3589,6 +4463,8 @@ impl MemoryStore {
                     decode.claimed(),
                     issued_micros,
                     decode.side.untold,
+                    decode.canary,
+                    decode.prefill_row,
                 )
             })
     }
@@ -3615,14 +4491,16 @@ impl MemoryStore {
 
     /// The one issue behind the doors: a single's lease with no `pair`,
     /// which then reads no decode part and takes no branch of one, and
-    /// with `keyed` a lease that books its key's requests in flight.
+    /// with `keyed` a lease that books its key's requests in flight. A
+    /// pair's decode side comes with its decision's two words of the pair
+    /// ([`FirstSaid`]), which the file keeps beside the side.
     /// Inline in each door, so the single's door is the issue it was and
     /// tests no key.
     #[inline(always)]
     fn issue_minted(
         &self,
         mut record: LeaseRecord,
-        pair: Option<DecodeSide>,
+        pair: Option<(DecodeSide, FirstSaid)>,
         keyed: bool,
         issued: impl Fn(&crate::tracking::Lease),
     ) -> Result<crate::tracking::Lease, LeaseRefused> {
@@ -3632,6 +4510,8 @@ impl MemoryStore {
         // before the turn is taken. A side filed chosen asks none.
         let counts = self.counts();
         let booked = counts.of(record.target);
+        let said = pair.map_or(UNSAID, |(_, said)| said);
+        let pair = pair.map(|(side, _)| side);
         let told = pair;
         let pair: Paired = pair.map(|side| (side, counts.of_side(&side)));
         // The file of the decider that issues, under its turn: what is
@@ -3650,7 +4530,7 @@ impl MemoryStore {
             return Err(unminted);
         }
         let booked = marked(&mut record, booked, &pair);
-        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked));
+        let side = pair.map(|(side, booked)| FiledDecode::laid(side, booked, said));
         let on_file = &mut *leases;
         let key = loop {
             record.lease.id = on_file.mint(&self.blocks, file).ok_or(unminted)?;
@@ -3672,6 +4552,10 @@ impl MemoryStore {
             }
         };
         leases.queue_laid(key, &record, told.as_ref());
+        // The lease takes flight at its issue, where a side of it is
+        // issued or dispatched.
+        let decoding = told.as_ref().is_some_and(|side| side.state.is_live());
+        leases.flown(key.0, false, record.state.is_live() || decoding);
         // The file's write and its tell under one hold of the turn: the
         // lease is told issued before any holder can end it. The decode
         // is told after the prefill when both are issued together.
@@ -3814,8 +4698,12 @@ impl MemoryStore {
             leases.term = term;
         }
         // The blocks start again under the new term, and the table the
-        // rise leaves is kept while a lease of its term is on some file.
-        let on_file = turns.iter().flat_map(|leases| leases.records.keys());
+        // rise leaves is kept while a lease of its term is on some file,
+        // or remembered by one: a dispatch can file that one again, and
+        // finds its file by the same table.
+        let on_file = turns
+            .iter()
+            .flat_map(|leases| leases.records.keys().chain(leases.remembered.keys()));
         self.blocks.rise(term, on_file.map(|&(_, lease)| lease));
         true
     }
@@ -3933,15 +4821,11 @@ impl MemoryStore {
             let (mut steps, mut one) = (usize::MAX, turn::OneLoad::default());
             while let Some(found) = leases.end_due(now, &mut steps) {
                 self.tell_abandoned(at, one.world(self), &found);
-                let decode = found.decode.map(|decode| DecodeSide {
-                    state: state_after_deadline(decode.state),
-                    ..decode
-                });
-                ended.push(Sides {
-                    record: left(found.record),
-                    decode,
-                });
+                ended.push(left_whole(found));
             }
+            // The leases the file remembers past their age leave at this
+            // pass, from the front, ahead of the instant it shows.
+            leases.remembered.forget_aged(now);
             leases.show_due();
         }
         ended
@@ -3997,11 +4881,11 @@ impl MemoryStore {
 ///
 /// A lease carries the term of the leader that issued it; a record whose term
 /// is above the store's own is refused, one below is kept (a lease the old
-/// leader issued keeps its lifetime on the new one, learned from the gateway's
-/// `Hello` pages, which restore exactly what they list and release what they
-/// omit). A gateway gone past its grace period releases every lease of its
-/// own. Reservations and pins are replicated; credits are rebuilt from
-/// `Hello`.
+/// leader issued is learned from the gateway's `Hello` pages: a served
+/// controller lays it among the leases its file remembers,
+/// `MemoryStore::remember`). A gateway gone past its grace period releases
+/// every lease of its own. A lease of the `reservation` kind and a pin are
+/// replicated; one of the `credit` kind is rebuilt from `Hello`.
 impl MemoryStore {
     /// The store's term: the leader's, from the elector; `0` before any.
     pub fn term(&self) -> u64 {
@@ -4075,10 +4959,38 @@ impl MemoryStore {
     /// index, and where that target is another worker the record's target
     /// and the count the lease books. On a pair's lease the dispatch moves
     /// the side it names and no other: a decode's on another target moves
-    /// the decode's booking alone, and a side the lease does not hold
-    /// changes nothing. A dispatch on a chosen decode side books the
-    /// target it names. At an index the pick holds no target at, that
-    /// side stays chosen and books none.
+    /// the decode's booking alone. A dispatch on a chosen decode side
+    /// books the target it names. At an index the pick holds no target at,
+    /// that side stays chosen and books none.
+    ///
+    /// A dispatch that names the encode side of a pair's lease moves no
+    /// side and no count. It says that the request's encode is out ahead
+    /// of its pair. Met while the prefill waits for its dispatch, it keeps
+    /// the lease past its dispatch deadline ([`Self::expire`]) until the
+    /// prefill's own dispatch, a release, or the end of the lease's
+    /// gateway. Behind the prefill's dispatch it changes nothing.
+    ///
+    /// A lease the dispatch deadline's end took off its file is known a
+    /// while longer: a single's, and a pair's no side of which was in
+    /// flight at that end. Its file remembers it inside two bounds, a time
+    /// from that end (`REMEMBERED_FOR`) and a count of such ends
+    /// (`REMEMBERED`). A dispatch said inside both on the first side that
+    /// waited files the lease again: a single's lease, a pair's prefill,
+    /// or its decode where that prefill had ended. Each side that waited
+    /// is issued again and books its worker's count, and the dispatch
+    /// moves the lease as it moves one on file. A release or a completion
+    /// that names a remembered lease finds none, and the file remembers it
+    /// no more.
+    ///
+    /// A pair with a side in flight at that end stays on file by that
+    /// side, and is remembered inside the same two bounds. A dispatch on
+    /// the side the deadline ended takes that side up again on file: it is
+    /// issued again, books its worker's count and is dispatched. Where the
+    /// side in flight ends first, the lease leaves the file and is
+    /// remembered as it left: the dispatch then files it again, as above.
+    /// A release or a completion that names the side the deadline ended
+    /// says no send of it will come. A pair a side of which was released
+    /// as abandoned by another word is not remembered.
     pub fn dispatched(
         &self,
         gateway: GatewayId,
@@ -4086,19 +4998,44 @@ impl MemoryStore {
         dispatch: Dispatch,
         at: Instant,
     ) -> bool {
-        self.turn_of(self.file_of(lease))
-            .dispatched(self.counts(), &(gateway, lease), dispatch, at)
-            // A pair needs its decode place even to dispatch its prefill.
-            .is_some_and(|found| found.record.decode.is_none() || found.decode.is_some())
+        let mut leases = self.turn_of(self.file_of(lease));
+        let (counts, key) = (self.counts(), (gateway, lease));
+        // A pair needs its decode place even to dispatch its prefill.
+        let placed = |found: Sides| found.record.decode.is_none() || found.decode.is_some();
+        match leases.dispatched(counts, &key, dispatch, at) {
+            Some(found) => {
+                // A dispatch that names a side released as abandoned moved
+                // nothing. Where the deadline's pass ended that side
+                // beside one in flight, it is taken up again here.
+                let named = match found.decode {
+                    Some(decode) if dispatch.side == Side::Decode => decode.state,
+                    _ => found.record.state,
+                };
+                if named == LeaseState::Released(ReleaseReason::Abandoned) {
+                    leases.filed_again(counts, &key, dispatch, at);
+                }
+                placed(found)
+            }
+            // No lease on file: one the file remembers is filed again.
+            None => leases
+                .filed_again(counts, &key, dispatch, at)
+                .is_some_and(placed),
+        }
     }
 
     /// A side completed. Returns `false` when the lease is unknown. A
     /// pair's live side ends alone and gives its count back. The lease
     /// and any chosen side leave the file at the last live side's end.
     pub fn completed(&self, gateway: GatewayId, lease: LeaseId, outcome: &Outcome) -> bool {
-        self.turn_of(self.file_of(lease))
-            .end_side(&(gateway, lease), outcome.side, LeaseState::Completed)
-            .is_some()
+        let mut leases = self.turn_of(self.file_of(lease));
+        let key = (gateway, lease);
+        let ended = leases.end_side(&key, outcome.side, LeaseState::Completed);
+        if ended.is_none() {
+            // No side ended. A lease the file remembers under the key
+            // leaves: no send of it will come.
+            leases.forgotten(&key);
+        }
+        ended.is_some()
     }
 
     /// The gateway gave the lease up, on `side` or, with `None`, on every
@@ -4111,10 +5048,15 @@ impl MemoryStore {
         side: Option<Side>,
         reason: ReleaseReason,
     ) -> bool {
-        let found = self
-            .turn_of(self.file_of(lease))
-            .released(&(gateway, lease), side, reason);
-        found.is_some()
+        let mut leases = self.turn_of(self.file_of(lease));
+        let key = (gateway, lease);
+        let released = leases.released(&key, side, reason).is_some();
+        if !released {
+            // Nothing given up. A lease the file remembers under the key
+            // leaves: no send of it will come.
+            leases.forgotten(&key);
+        }
+        released
     }
 
     /// The record of the lease: a single's whole, or the prefill part of
@@ -4141,9 +5083,11 @@ impl MemoryStore {
     /// them. A pair's decode side that was issued with its prefill is not
     /// released while that prefill is dispatched, nor at the first
     /// deadline behind the prefill's end: it has a whole deadline from
-    /// there. A file whose decider is at work is left to its decider, who
-    /// ends due leases at its issues. The store tells the lifecycle of
-    /// each end itself.
+    /// there. No side of a pair is released while its prefill waits behind
+    /// an encode its host said to be out ([`Self::dispatched`]). A file
+    /// whose decider is at work is left to its decider, who ends due
+    /// leases at its issues. The store tells the lifecycle of each end
+    /// itself.
     ///
     /// The store's pass over its files, none held back by a host.
     pub fn expire(&self, now: Instant) -> Vec<Sides> {
@@ -4156,6 +5100,11 @@ impl MemoryStore {
     /// Returns how many stand after it. A record alone is a single's: a
     /// page lists no decode side, and the mark of a pair's lease is
     /// cleared on what it lists.
+    ///
+    /// A host's own door: it ends every lease the gateway holds, a pair's
+    /// among them, and tells no engine. A served controller restores a
+    /// gateway's pages by another road, which does neither
+    /// (`MemoryStore::remember`).
     pub fn restore(&self, gateway: GatewayId, records: &[LeaseRecord]) -> usize {
         // Each lease the pages list books the count its host keeps of its
         // worker, asked under the file's turn.
@@ -4172,6 +5121,9 @@ impl MemoryStore {
             for key in leases.of(gateway) {
                 leases.end(&key);
             }
+            // What the file remembers of the gateway goes with what its
+            // pages omit: the pages are the whole of what it holds.
+            leases.remembered.forget_gateways(&[gateway]);
             for record in records {
                 let id = record.lease.id;
                 let here = self.blocks.settled(id, files) == Some(at);
@@ -4184,6 +5136,211 @@ impl MemoryStore {
             held += leases.of(gateway).len();
         }
         held
+    }
+
+    /// Lays `page`, a lease that a gateway's `Hello` pages list, among the
+    /// leases its file remembers, as one the end of its dispatch deadline
+    /// took at `now` ([`Remembered::keep`]): a served controller's
+    /// restore. A dispatch handed for it then files it by the road of a
+    /// dispatch said late ([`Leases::filed_again`]): the file holds it
+    /// again, booked, and the engine hears its issue ahead of that
+    /// dispatch. A lease listed while it waits for its dispatch stays
+    /// remembered until its own `Dispatched` comes, inside the file's two
+    /// bounds. No engine is told here, and no lease on file is ended.
+    ///
+    /// The lease is a single's, or a pair's with its decode side. A pair's
+    /// sides are laid in the states the page hands: a decode side chosen
+    /// stands chosen, and a prefill that ended at its gateway stands
+    /// ended, so the decode's dispatch files the pair. A page states no
+    /// canary, so a pair laid from one says none.
+    ///
+    /// A lease on file under the record's key stays as its file holds it,
+    /// and so does one the file remembers under it: each knows more of the
+    /// lease than a page says. One word of a page stands over a remembered
+    /// pair: where the page lists the decode alone, a remembered prefill
+    /// that still waits reads ended, and the decode's dispatch files the
+    /// pair. Where the decode the file remembers had ended, the page
+    /// restores nothing ([`Listed::Refused`]).
+    ///
+    /// Among several files, an id of the store's own term from a block
+    /// none of them claimed is another run's: a controller that runs
+    /// alone leads its term again. The blocks up to the id's own are
+    /// claimed first, below the term's mark ([`Blocks::claim_to`]): the id
+    /// then names its block's file, and this run mints no id of those
+    /// blocks. A record of a term above the store's, or whose id names no
+    /// file even so, is laid nowhere.
+    ///
+    /// `sent` is the pages' word that the gateway sent the request: the
+    /// record's own side first, then a pair's decode side. Each dispatch
+    /// is then owed at the place the page's target holds in the pick the
+    /// file knows ([`Listed::Sent`]): the page's own pick of one target,
+    /// or the pick of the lease the file remembers or holds. A remembered
+    /// pick that holds no such target restores nothing
+    /// ([`Listed::Refused`]). On file, a side is owed its dispatch where
+    /// one still moves it: a side that waits, a decode that stands chosen,
+    /// or a side the deadline's pass ended beside one in flight, which its
+    /// dispatch takes up again ([`Leases::taken_up`]). A lease on file
+    /// that is owed none stays as held, and is counted
+    /// ([`Listed::OnFile`]): it stands, whatever its page names.
+    /// Until a dispatch is applied the lease is held outside the bound of
+    /// the file's places ([`Remembered::hold`]), so no later lay lets it
+    /// go: one laid here, and what the file remembers of one on file a
+    /// side of which that dispatch takes up again. One a side of which
+    /// waits on file takes a whole new dispatch deadline from `now`,
+    /// written and queued as a waiting lease's is: no pass ends it into a
+    /// place ahead of its dispatch.
+    ///
+    /// A lease laid while it waits holds the page's one target, as the
+    /// first of its pick. A `Dispatched` at another index finds no target
+    /// there, and files nothing.
+    #[cfg(feature = "controller")]
+    pub(crate) fn remember(&self, page: Sides, sent: [bool; 2], now: Instant) -> Listed {
+        let (record, [sent_own, sent_decode]) = (page.record, sent);
+        // The file the id names for good, asked under a file's turn, as an
+        // issue asks it ([`Self::issue_filed`]).
+        let (id, files) = (record.lease.id, self.files.len());
+        let mut at = self.file_of(id);
+        let (mut leases, settled) = loop {
+            let leases = self.turn_of(at);
+            // An id of the store's own term from a block no file claimed
+            // is another run's: the blocks up to its own are claimed.
+            let settled = self.blocks.settled(id, files);
+            let settled = settled.or_else(|| self.blocks.claim_to(leases.term, id, files));
+            match settled {
+                Some(named) if named != at => at = named,
+                settled => break (leases, settled),
+            }
+        };
+        if record.term > leases.term || settled.is_none() {
+            return Listed::Refused;
+        }
+        let key = (record.gateway, id);
+        let on_file = leases.records.get(&key);
+        if let Some(found) = on_file.map(|held| leases.sides(&key, held)) {
+            let own_side = if found.decode.is_some() {
+                Side::Prefill
+            } else {
+                Side::Single
+            };
+            // A side the deadline's pass ended beside one in flight reads
+            // released on file: its dispatch takes it up again.
+            let due = leases.due_side(&key, now);
+            let moves = |side| takes_dispatch(&found, side) || due == Some(side);
+            let [own, decode] = listed_places(&found, &page).unwrap_or_default();
+            let own = own.filter(|_| sent_own && moves(own_side));
+            let decode = decode.filter(|_| sent_decode && moves(Side::Decode));
+            if own.is_none() && decode.is_none() {
+                return Listed::OnFile;
+            }
+            // A dispatch is owed and handed in this step. A side that
+            // waits has one whole deadline for it from here, so no pass
+            // ends it into a place ahead of that word. A decode that
+            // stands chosen waits under none.
+            let waiting = waits(&found, own_side) || waits(&found, Side::Decode);
+            if let Some(held) = leases.records.get_mut(&key).filter(|_| waiting) {
+                let deadline = now + DISPATCH_TTL;
+                held.record.dispatch_deadline = deadline;
+                leases.queue(deadline, key);
+            }
+            // The dispatch that takes a side up again reads what the file
+            // remembers of the lease: that is held outside the bound of
+            // the file's places until the word is applied.
+            if due.is_some() {
+                if let Some(kept) = leases.remembered.get(&key, now) {
+                    let said = (kept.canary, kept.prefill_row);
+                    let (sides, keyed) = (kept.sides, kept.keyed);
+                    leases.remembered.hold(key, sides, keyed, said, now);
+                }
+            }
+            return Listed::Sent([own, decode]);
+        }
+        let known = leases.remembered.get(&key, now);
+        let known = known.map(|kept| (kept.sides, kept.keyed, (kept.canary, kept.prefill_row)));
+        // A page says no canary, and no word of a prefill's row.
+        let (mut found, keyed, said) = known.unwrap_or((page, true, UNSAID));
+        let Some([own, decode]) = listed_places(&found, &page) else {
+            return Listed::Refused;
+        };
+        // A page that lists a pair's decode alone says its prefill ended
+        // at the gateway. A remembered prefill that still waits takes that
+        // end, so the decode's dispatch files the pair. Where the decode
+        // the file remembers had ended, no dispatch moves the lease: the
+        // page restores nothing.
+        let ended = page.decode.is_some() && !page.record.state.is_issued();
+        if ended && found.record.state.is_issued() {
+            if !takes_dispatch(&found, Side::Decode) {
+                return Listed::Refused;
+            }
+            found.record.state = page.record.state;
+            leases
+                .remembered
+                .settle(&key, Side::Prefill, page.record.state);
+        }
+        if sent_own || sent_decode {
+            leases.remembered.hold(key, found, keyed, said, now);
+            let owed = [own.filter(|_| sent_own), decode.filter(|_| sent_decode)];
+            return Listed::Sent(owed);
+        }
+        if known.is_none() && leases.remembered.keep(key, found, true, UNSAID, now) {
+            leases.next_due.ask();
+        }
+        Listed::Laid
+    }
+
+    /// The sides of `gateway`'s leases on file that stand dispatched: what
+    /// a served controller's restore asks ahead of its pages' inverse
+    /// rule. A single's lease is named with no side. With `pairs`, each
+    /// dispatched side of a pair's lease is named too: the caller read
+    /// that its gateway's build lists each pair it holds. Without it a
+    /// pair's lease is none of them, since such a gateway's pages can
+    /// leave out a pair it holds. A side that waits for its dispatch is
+    /// none either: its deadline ends it. A file that holds no lease in
+    /// flight of the gateway is not walked.
+    ///
+    /// **This read takes the turn a decision takes**, a file at a time.
+    /// One hold reads [`on_file::SIDES_A_TURN`] records at most, and the
+    /// turn is let go between two holds. A hold first steps over the
+    /// records behind its place, under the turn and without reading one:
+    /// the file's table is a hash table, and no read goes on where another
+    /// stopped but by that step. So a hold's time grows with its place in
+    /// the file, and the whole read of a file of n records takes n squared
+    /// over 8,192 such steps: 524,288 for a file of 65,536. A file whose
+    /// table moves between two holds can be read twice in part or passed
+    /// over in part. A lease read twice is told once more, and its
+    /// caller's second release finds nothing. A lease passed over stays on
+    /// file, as before this read was made.
+    #[cfg(feature = "controller")]
+    pub(crate) fn dispatched_sides(
+        &self,
+        gateway: GatewayId,
+        pairs: bool,
+    ) -> Vec<(LeaseId, Option<Side>)> {
+        let sent = |state: LeaseState| matches!(state, LeaseState::Dispatched { .. });
+        let mut sides = Vec::new();
+        for at in 0..self.files.len() {
+            for from in (0..).step_by(on_file::SIDES_A_TURN) {
+                let leases = self.turn_of(at);
+                if !leases.in_flight.contains_key(&gateway) || from >= leases.records.len() {
+                    break;
+                }
+                let part = leases.records.iter().skip(from);
+                let part = part.take(on_file::SIDES_A_TURN);
+                for (key, held) in part.filter(|(key, _)| key.0 == gateway) {
+                    let found = leases.sides(key, held);
+                    let Some(decode) = found.decode else {
+                        sides.extend(sent(found.record.state).then_some((key.1, None)));
+                        continue;
+                    };
+                    let live = [
+                        (Side::Prefill, found.record.state),
+                        (Side::Decode, decode.state),
+                    ];
+                    let live = live.into_iter().filter(|(_, state)| pairs && sent(*state));
+                    sides.extend(live.map(|(side, _)| (key.1, Some(side))));
+                }
+            }
+        }
+        sides
     }
 
     /// The gateways are gone past their grace: every lease of each released
@@ -4212,6 +5369,9 @@ impl MemoryStore {
         for file in 0..self.files.len() {
             let mut leases = self.files[file].take();
             let acts = self.applied(file, &mut leases);
+            // What the file remembers of a gateway that goes leaves with
+            // it, told to nobody: its end was told at its deadline.
+            leases.remembered.forget_gateways(&sorted);
             // One pass names the leases of every gateway that goes.
             let ended: Vec<(usize, Key)> = leases
                 .records

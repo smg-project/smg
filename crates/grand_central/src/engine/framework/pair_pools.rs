@@ -58,10 +58,12 @@ pub struct PairPools<'a> {
     /// default, no partner goes first.
     pub first: FirstPartners<'a>,
     /// Whether the pools are a part of the lists the request's caller
-    /// lent. One thing makes a part: a hard demand its door judged left
-    /// each side the workers that meet it. Two writers say so, each from
-    /// the test it already makes: the pair's door and the encode door,
-    /// where the request states a demand.
+    /// lent. One thing makes a part: a hard demand that the encode door
+    /// judged left each side the workers that meet it. One writer says
+    /// so, from the test it already makes: the encode door, where the
+    /// request states a demand. The pair's own door says no part behind a
+    /// demand: its decision asks its question among the workers that meet
+    /// it.
     ///
     /// Nothing else makes a part. The places a host states for a side are
     /// its own word of its list. The workers a route's rule takes are the

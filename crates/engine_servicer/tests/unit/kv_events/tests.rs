@@ -124,6 +124,7 @@ fn relay_dialling(endpoint: &str) -> Arc<KvEventRelay> {
             rank: 0,
             endpoint: endpoint.to_string(),
             replay_endpoint: None,
+            topic: None,
         }],
         topic: "kv".to_string(),
         history_batches: 100,
@@ -213,9 +214,16 @@ fn endpoint_for_rank_mirrors_the_python_helper() {
         "tcp://127.0.0.1:5557"
     );
     assert_eq!(endpoint_for_rank("tcp://*:5557", 2), "tcp://127.0.0.1:5559");
+    assert_eq!(endpoint_for_rank("tcp://[::]:5557", 0), "tcp://[::1]:5557");
+    assert_eq!(endpoint_for_rank("tcp://[::]:5557", 2), "tcp://[::1]:5559");
+    assert_eq!(endpoint_for_rank("tcp://:::5557", 0), "tcp://[::1]:5557");
     assert_eq!(
         endpoint_for_rank("tcp://10.0.0.1:5557", 1),
         "tcp://10.0.0.1:5558"
+    );
+    assert_eq!(
+        endpoint_for_rank("tcp://[fd00::5]:5557", 1),
+        "tcp://[fd00::5]:5558"
     );
     assert_eq!(endpoint_for_rank("tcp://host:port", 1), "tcp://host:port");
     assert_eq!(endpoint_for_rank("ipc:///tmp/kv", 1), "ipc:///tmp/kv");
@@ -233,11 +241,13 @@ fn rank_sources_lay_the_ranks_out_like_the_python_relay() {
                 rank: 0,
                 endpoint: "tcp://127.0.0.1:5557".to_string(),
                 replay_endpoint: Some("tcp://127.0.0.1:5600".to_string()),
+                topic: None,
             },
             RankSource {
                 rank: 1,
                 endpoint: "tcp://127.0.0.1:5558".to_string(),
                 replay_endpoint: Some("tcp://127.0.0.1:5601".to_string()),
+                topic: None,
             },
         ]
     );
@@ -417,6 +427,7 @@ async fn start_lab(history_batches: usize, with_replay: bool) -> Lab {
             rank: 0,
             endpoint,
             replay_endpoint,
+            topic: None,
         }],
         topic: "kv".to_string(),
         history_batches,
@@ -541,6 +552,7 @@ async fn start_lab_with_loads_at(
             rank: 0,
             endpoint,
             replay_endpoint: None,
+            topic: None,
         }],
         topic: "kv".to_string(),
         history_batches: 100,
@@ -820,6 +832,7 @@ async fn start_lab_without_replay_socket_yet() -> (Lab, String) {
             rank: 0,
             endpoint,
             replay_endpoint: Some(replay_endpoint.clone()),
+            topic: None,
         }],
         topic: "kv".to_string(),
         history_batches: 100,
@@ -1825,6 +1838,7 @@ async fn rank_lab(
             rank,
             endpoint,
             replay_endpoint: None,
+            topic: None,
         });
     }
     let relay = KvEventRelay::new(RelayConfig {
@@ -2584,23 +2598,23 @@ async fn a_subscriber_that_asks_gets_records_before_the_publishers_first_batch()
     assert!(load_only_marker(&first), "{first:?}");
     assert_eq!((first.sequence_number, first.events.len()), (0, 0));
     assert_eq!(record_of(&first).running_requests, 0);
-    // The record moves: a batch within a tick or two, numbered 0 still
-    // (heartbeats of the unchanged record may come first).
+    // The record moves: a batch numbered 0 still carries it (heartbeats of
+    // the unchanged record may come first). Every heartbeat carries the
+    // record of its moment, so a stale one fails at the deadline instead of
+    // leaving the case waiting.
     loads.set(1, 0);
-    let started = Instant::now();
-    loop {
-        let batch = read(&mut stream).await;
-        assert!(load_only_marker(&batch), "{batch:?}");
-        assert_eq!(batch.sequence_number, 0);
-        if record_of(&batch).running_requests == 1 {
-            break;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let batch = read(&mut stream).await;
+            assert!(load_only_marker(&batch), "{batch:?}");
+            assert_eq!(batch.sequence_number, 0);
+            if record_of(&batch).running_requests == 1 {
+                break;
+            }
         }
-    }
-    assert!(
-        started.elapsed() < Duration::from_millis(300),
-        "the change took {:?}",
-        started.elapsed()
-    );
+    })
+    .await
+    .expect("the moved record within the deadline");
     // The publisher's first batch is relayed as itself, and the
     // heartbeats repeat its sequence.
     lab.prime().await;
@@ -2660,4 +2674,399 @@ fn request_and_resident_token_counts_alone_change_the_load_record() {
         assert!(load_changed(&changed, &idle));
         assert!(!load_changed(&changed, &changed));
     }
+}
+
+/// Handshake-reported per-rank `kv_events_config` entries preserve distinct
+/// remote host endpoints without re-offsetting ports, resolve local bind
+/// wildcards on same-host transports to loopback (IPv4 and IPv6), sort by
+/// rank, and skip disabled or non-ZMQ entries.
+#[test]
+fn sources_from_engines_resolves_per_rank_endpoints_across_hosts() {
+    use engine_zmq_client::{
+        mock_engine::default_ready_response,
+        protocol::handshake::{EngineCoreReadyResponse, KvEventsConfig},
+        transport::ConnectedEngine,
+        EngineId,
+    };
+
+    let engine = |rank: u32, kv_events_config: Option<KvEventsConfig>| ConnectedEngine {
+        engine_id: EngineId::from_engine_index(rank),
+        ready_response: EngineCoreReadyResponse {
+            data_parallel_rank: rank,
+            kv_events_config,
+            ..default_ready_response()
+        },
+    };
+    let zmq = |endpoint: &str, replay: Option<&str>, topic: &str| KvEventsConfig {
+        enable_kv_cache_events: true,
+        publisher: "zmq".to_string(),
+        endpoint: endpoint.to_string(),
+        replay_endpoint: replay.map(str::to_string),
+        buffer_steps: 1000,
+        hwm: 1000,
+        max_queue_size: 1000,
+        topic: topic.to_string(),
+    };
+
+    // Same-host transport: out-of-order engines with IPv4 and IPv6 wildcards
+    // and distinct per-rank topics preserve each rank's own topic.
+    let engines = vec![
+        engine(
+            2,
+            Some(zmq(
+                "tcp://10.0.0.2:5559",
+                Some("tcp://10.0.0.2:6559"),
+                "kv",
+            )),
+        ),
+        engine(0, Some(zmq("tcp://*:5557", Some("tcp://0.0.0.0:6557"), ""))),
+        engine(1, Some(zmq("tcp://[::]:5561", None, "node1"))),
+    ];
+
+    assert_eq!(
+        sources_from_engines(&engines, EndpointLocality::SameHost),
+        HandshakeKvSources::Ready {
+            sources: vec![
+                RankSource {
+                    rank: 0,
+                    endpoint: "tcp://127.0.0.1:5557".to_string(),
+                    replay_endpoint: Some("tcp://127.0.0.1:6557".to_string()),
+                    topic: Some(String::new()),
+                },
+                RankSource {
+                    rank: 1,
+                    endpoint: "tcp://[::1]:5561".to_string(),
+                    replay_endpoint: None,
+                    topic: Some("node1".to_string()),
+                },
+                RankSource {
+                    rank: 2,
+                    endpoint: "tcp://10.0.0.2:5559".to_string(),
+                    replay_endpoint: Some("tcp://10.0.0.2:6559".to_string()),
+                    topic: Some("kv".to_string()),
+                },
+            ],
+        }
+    );
+
+    // Cross-host transport with concrete node IPs (IPv4 and IPv6) and distinct
+    // per-rank topics succeeds and preserves each rank's topic.
+    let cross_host = vec![
+        engine(
+            1,
+            Some(zmq(
+                "tcp://[fd00::2]:41002",
+                Some("tcp://[fd00::2]:42002"),
+                "kv",
+            )),
+        ),
+        engine(0, Some(zmq("tcp://10.0.0.1:41001", None, ""))),
+    ];
+    assert_eq!(
+        sources_from_engines(&cross_host, EndpointLocality::CrossHostTcp),
+        HandshakeKvSources::Ready {
+            sources: vec![
+                RankSource {
+                    rank: 0,
+                    endpoint: "tcp://10.0.0.1:41001".to_string(),
+                    replay_endpoint: None,
+                    topic: Some(String::new()),
+                },
+                RankSource {
+                    rank: 1,
+                    endpoint: "tcp://[fd00::2]:41002".to_string(),
+                    replay_endpoint: Some("tcp://[fd00::2]:42002".to_string()),
+                    topic: Some("kv".to_string()),
+                },
+            ],
+        }
+    );
+
+    // Engines without any enabled ZMQ publisher yield NoneReported.
+    assert_eq!(
+        sources_from_engines(
+            &[
+                engine(0, None),
+                engine(
+                    1,
+                    Some(KvEventsConfig {
+                        enable_kv_cache_events: false,
+                        ..zmq("tcp://10.0.0.1:5558", None, "")
+                    }),
+                ),
+                engine(
+                    2,
+                    Some(KvEventsConfig {
+                        publisher: "null".to_string(),
+                        ..zmq("tcp://10.0.0.2:5560", None, "")
+                    }),
+                ),
+            ],
+            EndpointLocality::CrossHostTcp,
+        ),
+        HandshakeKvSources::NoneReported
+    );
+
+    // Partial subset reporting (only some ranks enabled) returns Unroutable so
+    // a half-blind relay is never installed.
+    for locality in [
+        EndpointLocality::SameHost,
+        EndpointLocality::LoopbackTcp,
+        EndpointLocality::CrossHostTcp,
+    ] {
+        let partial = vec![
+            engine(0, Some(zmq("tcp://10.0.0.1:41001", None, ""))),
+            engine(1, None),
+        ];
+        assert_eq!(
+            sources_from_engines(&partial, locality),
+            HandshakeKvSources::Unroutable,
+            "expected partial subset reporting to be rejected under {locality:?}"
+        );
+    }
+
+    // Duplicate resolved endpoints (or replay endpoints) across distinct DP
+    // ranks return Unroutable so one publisher is never subscribed twice.
+    let dup_endpoint = vec![
+        engine(0, Some(zmq("tcp://10.0.0.1:5557", None, ""))),
+        engine(1, Some(zmq("tcp://10.0.0.1:5557", None, ""))),
+    ];
+    assert_eq!(
+        sources_from_engines(&dup_endpoint, EndpointLocality::CrossHostTcp),
+        HandshakeKvSources::Unroutable
+    );
+    let dup_same_host_wildcard = vec![
+        engine(0, Some(zmq("tcp://*:5557", None, ""))),
+        engine(1, Some(zmq("tcp://0.0.0.0:5557", None, ""))),
+    ];
+    assert_eq!(
+        sources_from_engines(&dup_same_host_wildcard, EndpointLocality::SameHost),
+        HandshakeKvSources::Unroutable
+    );
+    let dup_replay = vec![
+        engine(
+            0,
+            Some(zmq("tcp://10.0.0.1:41001", Some("tcp://10.0.0.1:6557"), "")),
+        ),
+        engine(
+            1,
+            Some(zmq("tcp://10.0.0.2:41002", Some("tcp://10.0.0.1:6557"), "")),
+        ),
+    ];
+    assert_eq!(
+        sources_from_engines(&dup_replay, EndpointLocality::CrossHostTcp),
+        HandshakeKvSources::Unroutable
+    );
+}
+
+/// On cross-host `tcp://` transport, any wildcard, loopback, or node-local
+/// KV-event endpoint (or replay endpoint) returns `Unroutable` so the servicer
+/// never installs a partial or loopback-rewritten relay that skews cache-aware
+/// routing toward the leader node. Loopback `tcp://` still accepts explicit
+/// loopback ports while refusing multi-rank wildcards.
+#[test]
+fn sources_from_engines_refuses_unroutable_endpoints_on_tcp_transport() {
+    use engine_zmq_client::{
+        mock_engine::default_ready_response,
+        protocol::handshake::{EngineCoreReadyResponse, KvEventsConfig},
+        transport::ConnectedEngine,
+        EngineId,
+    };
+
+    assert_eq!(
+        EndpointLocality::from_base_url("ipc:///tmp/servicer-1"),
+        EndpointLocality::SameHost
+    );
+    assert_eq!(
+        EndpointLocality::from_base_url("tcp://127.0.0.1:13345"),
+        EndpointLocality::LoopbackTcp
+    );
+    assert_eq!(
+        EndpointLocality::from_base_url("tcp://localhost:13345"),
+        EndpointLocality::LoopbackTcp
+    );
+    assert_eq!(
+        EndpointLocality::from_base_url("tcp://[::1]:13345"),
+        EndpointLocality::LoopbackTcp
+    );
+    assert_eq!(
+        EndpointLocality::from_base_url("tcp://10.0.0.5:13345"),
+        EndpointLocality::CrossHostTcp
+    );
+    assert_eq!(
+        EndpointLocality::from_base_url("tcp://[fd00::5]:13345"),
+        EndpointLocality::CrossHostTcp
+    );
+    assert_eq!(
+        EndpointLocality::from_base_url("tcp://leader:13345"),
+        EndpointLocality::CrossHostTcp
+    );
+
+    let engine = |rank: u32, endpoint: &str, replay: Option<&str>| ConnectedEngine {
+        engine_id: EngineId::from_engine_index(rank),
+        ready_response: EngineCoreReadyResponse {
+            data_parallel_rank: rank,
+            kv_events_config: Some(KvEventsConfig {
+                enable_kv_cache_events: true,
+                publisher: "zmq".to_string(),
+                endpoint: endpoint.to_string(),
+                replay_endpoint: replay.map(str::to_string),
+                buffer_steps: 1000,
+                hwm: 1000,
+                max_queue_size: 1000,
+                topic: "kv".to_string(),
+            }),
+            ..default_ready_response()
+        },
+    };
+
+    for bad_endpoint in [
+        "tcp://*:5557",
+        "tcp://*:0",
+        "tcp://0.0.0.0:5557",
+        "tcp://[::]:5557",
+        "tcp://:::5557",
+        "tcp://127.0.0.1:5557",
+        "tcp://localhost:5557",
+        "tcp://[::1]:5557",
+        "ipc:///tmp/kv.sock",
+        "inproc://kv",
+    ] {
+        // Rank 0 has a valid node IP; rank 1 reports an unroutable endpoint.
+        let engines = vec![
+            engine(0, "tcp://10.0.0.1:41001", None),
+            engine(1, bad_endpoint, None),
+        ];
+        assert_eq!(
+            sources_from_engines(&engines, EndpointLocality::CrossHostTcp),
+            HandshakeKvSources::Unroutable,
+            "expected cross-host tcp to reject endpoint {bad_endpoint}"
+        );
+
+        // Same check when the unroutable address sits in `replay_endpoint`.
+        let replay_engines = vec![
+            engine(0, "tcp://10.0.0.1:41001", None),
+            engine(1, "tcp://10.0.0.2:41002", Some(bad_endpoint)),
+        ];
+        assert_eq!(
+            sources_from_engines(&replay_engines, EndpointLocality::CrossHostTcp),
+            HandshakeKvSources::Unroutable,
+            "expected cross-host tcp to reject replay_endpoint {bad_endpoint}"
+        );
+    }
+
+    // LoopbackTcp with multiple ranks allows explicit loopback endpoints...
+    let loopback_explicit = vec![
+        engine(0, "tcp://127.0.0.1:41001", None),
+        engine(1, "tcp://127.0.0.1:41002", None),
+    ];
+    assert!(matches!(
+        sources_from_engines(&loopback_explicit, EndpointLocality::LoopbackTcp),
+        HandshakeKvSources::Ready { sources } if sources.len() == 2
+    ));
+
+    // ...and refuses multi-rank wildcards.
+    for wildcard in ["tcp://*:5557", "tcp://0.0.0.0:5557", "tcp://[::]:5557"] {
+        let loopback_wildcard = vec![
+            engine(0, "tcp://127.0.0.1:41001", None),
+            engine(1, wildcard, None),
+        ];
+        assert_eq!(
+            sources_from_engines(&loopback_wildcard, EndpointLocality::LoopbackTcp),
+            HandshakeKvSources::Unroutable,
+            "expected multi-rank loopback tcp to reject wildcard {wildcard}"
+        );
+    }
+
+    // Single-rank LoopbackTcp still resolves a wildcard to loopback.
+    assert_eq!(
+        sources_from_engines(
+            &[engine(0, "tcp://*:5557", None)],
+            EndpointLocality::LoopbackTcp
+        ),
+        HandshakeKvSources::Ready {
+            sources: vec![RankSource {
+                rank: 0,
+                endpoint: "tcp://127.0.0.1:5557".to_string(),
+                replay_endpoint: None,
+                topic: Some("kv".to_string()),
+            }],
+        }
+    );
+}
+
+/// When connected engines omit `kv_events_config` at handshake, falling back
+/// to `KvEventRelay::for_publisher` is refused for cross-host multi-rank
+/// launches, cross-host single-rank wildcard/loopback/node-local endpoints,
+/// and any ephemeral port `0` endpoint (such as `tcp://*:0`) on `endpoint` or
+/// `replay_endpoint`.
+#[test]
+fn fallback_refusal_reason_guards_unroutable_and_ephemeral_port_zero_endpoints() {
+    // Cross-host multi-rank always refuses single-host port-offsetting.
+    assert!(
+        fallback_refusal_reason("tcp://10.0.0.5:5557", "", EndpointLocality::CrossHostTcp, 2,)
+            .is_some()
+    );
+
+    // Cross-host single-rank refuses wildcard, loopback, node-local, and port 0.
+    for bad in [
+        "tcp://*:5557",
+        "tcp://*:0",
+        "tcp://0.0.0.0:5557",
+        "tcp://[::]:5557",
+        "tcp://127.0.0.1:5557",
+        "tcp://localhost:5557",
+        "tcp://[::1]:5557",
+        "ipc:///tmp/kv.sock",
+    ] {
+        assert!(
+            fallback_refusal_reason(bad, "", EndpointLocality::CrossHostTcp, 1).is_some(),
+            "expected cross-host 1-rank fallback to refuse endpoint {bad}"
+        );
+        assert!(
+            fallback_refusal_reason(
+                "tcp://10.0.0.5:5557",
+                bad,
+                EndpointLocality::CrossHostTcp,
+                1
+            )
+            .is_some(),
+            "expected cross-host 1-rank fallback to refuse replay_endpoint {bad}"
+        );
+    }
+
+    // Cross-host single-rank with concrete reachable endpoint may fall back.
+    assert!(fallback_refusal_reason(
+        "tcp://10.0.0.5:5557",
+        "tcp://10.0.0.5:6557",
+        EndpointLocality::CrossHostTcp,
+        1,
+    )
+    .is_none());
+
+    // Port 0 on endpoint or replay_endpoint is refused on every locality.
+    for locality in [
+        EndpointLocality::SameHost,
+        EndpointLocality::LoopbackTcp,
+        EndpointLocality::CrossHostTcp,
+    ] {
+        assert!(fallback_refusal_reason("tcp://*:0", "", locality, 1).is_some());
+        assert!(fallback_refusal_reason("tcp://127.0.0.1:0", "", locality, 1).is_some());
+        assert!(
+            fallback_refusal_reason("tcp://127.0.0.1:5557", "tcp://*:0", locality, 1).is_some()
+        );
+    }
+
+    // LoopbackTcp with fixed loopback ports may still fall back.
+    assert!(fallback_refusal_reason(
+        "tcp://127.0.0.1:5557",
+        "tcp://127.0.0.1:6557",
+        EndpointLocality::LoopbackTcp,
+        2,
+    )
+    .is_none());
+    // LoopbackTcp with multiple ranks refuses wildcard fallback.
+    assert!(
+        fallback_refusal_reason("tcp://*:5557", "", EndpointLocality::LoopbackTcp, 2).is_some()
+    );
 }

@@ -10,9 +10,9 @@
 //! run of characters; a finished word is matched greedily, longest piece
 //! first, in the model's own vocabulary. An added token is cut in the same
 //! pass: a byte that starts one is a class of the table, and the tokens are
-//! tried where it stands. The encoder holds no table of the pieces and
-//! builds no matcher, so a tokenizer loads as fast and as small as before,
-//! and no input leaves it for `tokenizers`.
+//! tried where it stands. The encoder builds no matcher; at load it copies
+//! the pieces of up to 15 bytes into a packed table it asks before the
+//! model's map (see `ShortVocab`), and no input leaves it for `tokenizers`.
 //!
 //! It takes the configuration it reproduces (a `BertNormalizer` with any
 //! flags, a `BertPreTokenizer`, a `WordPiece` model, a template
@@ -38,6 +38,7 @@ use unicode_normalization_alignments::UnicodeNormalization;
 
 use crate::{
     encode_path::Declined,
+    native::ShortVocab,
     word_cache::{ModelView, TokenizerOf},
 };
 
@@ -216,6 +217,9 @@ pub(crate) struct WordPieceEncoder {
     /// The ids the post-processor puts before and after one sequence.
     prefix: Vec<u32>,
     suffix: Vec<u32>,
+    /// The pieces of up to 15 bytes with their ids, asked before the
+    /// model's map.
+    short: ShortVocab,
 }
 
 impl WordPieceEncoder {
@@ -260,6 +264,12 @@ impl WordPieceEncoder {
             added,
             prefix,
             suffix,
+            short: ShortVocab::of(
+                model
+                    .get_vocab()
+                    .iter()
+                    .map(|(piece, &id)| (piece.as_str(), id)),
+            ),
         })
     }
 
@@ -573,7 +583,7 @@ impl WordPieceEncoder {
     /// The model on the word in hand: the longest piece that starts the
     /// word, then the longest piece that continues it (looked up behind the
     /// continuation prefix), to the word's end; a rest no piece starts makes
-    /// the whole word the unknown token. Every lookup is the library's own.
+    /// the whole word the unknown token. Each lookup goes through `short`.
     fn pieces(&self, run: &mut Run<'_>) {
         let Run {
             model,
@@ -595,7 +605,10 @@ impl WordPieceEncoder {
             };
             let mut len = rest.len();
             let found = loop {
-                if let Some(id) = model.token_to_id(&text[..lead + len]) {
+                if let Some(id) = self
+                    .short
+                    .id(&text[..lead + len], |text| model.token_to_id(text))
+                {
                     break Some(id);
                 }
                 len -= 1;

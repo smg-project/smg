@@ -199,9 +199,10 @@ pub enum CallSyntax {
     /// is the call's opener, which also opens the next call, the object's close is the call's end,
     /// and the region ends at the next call's opener or the end of the turn, since the template
     /// writes no closing marker; or DeepSeek V3.1's and V3's calls in a block, each with a close
-    /// of its own. `between_calls` is what the template writes between two calls of a block (V3's
-    /// newline; nothing for V3.1 and Mistral), wrapping the table drops and the structural tag
-    /// writes.
+    /// of its own. A terminal spelled inside one of the object's strings is that string's text, as
+    /// the object has not closed. `between_calls` is what the template writes between two calls of
+    /// a block (V3's newline; nothing for V3.1 and Mistral), wrapping the table drops and the
+    /// structural tag writes.
     NamedArguments {
         marker: &'static str,
         between_calls: &'static str,
@@ -406,10 +407,16 @@ pub struct Format {
     /// Parser-only recovery rows, followed after text as well, for a terminal the model writes
     /// where the canonical rows have none; grammars retain the canonical transitions.
     recovery_transitions: Vec<Transition>,
+    /// The ignored terminal that closers are dropped behind, and those closers, a bit per
+    /// terminal ([`Self::drops_closers_behind`]); parser-only, as the recovery rows.
+    closer_guard: Option<usize>,
+    dropped_behind_guard: u64,
     calls: Option<CallSyntax>,
     /// Where a call's id comes from.
     call_id: CallId,
     turn_opener: Option<TurnOpener>,
+    /// A turn opener the model can write itself as the first piece of an unprompted output.
+    pub(crate) generated_opener: Option<usize>,
     /// The turn anchors, in the order a match at one place prefers them.
     anchors: Vec<Anchor>,
     /// The state a turn starts in when it does not start with a terminal.
@@ -557,10 +564,13 @@ impl Format {
             states: Vec::new(),
             transitions: Vec::new(),
             leading_transitions: Vec::new(),
+            closer_guard: None,
+            dropped_behind_guard: 0,
             recovery_transitions: Vec::new(),
             calls: None,
             call_id: CallId::Minted,
             turn_opener: None,
+            generated_opener: None,
             anchors: Vec::new(),
             start: None,
             unopened: None,
@@ -685,6 +695,34 @@ impl Format {
         assert_eq!(self.emits(row.from), Emits::Content);
         assert_eq!(self.emits(row.to), Emits::Content);
         self.leading_transitions.push(row);
+        self
+    }
+
+    /// The terminals named `closers` are the template's own markup where its ignored terminal
+    /// `separator` stands right before them in a content state that no row leads out of on
+    /// them: dropped in their place with the separator, as wrapping, where they would otherwise
+    /// be kept as the state's text under `Malformed { MarkerOutOfPlace }`. Without the separator
+    /// right before it a closer stays text, and a closer a row reads is read as before. For
+    /// MiniMax M3, whose template writes its separator before every tag of its own and never
+    /// inside the model's text, so a closer behind it outside a call block is a tag the model
+    /// left there and no text it meant. The parser alone reads this; a grammar derived from the
+    /// table never asks for such a closer.
+    pub(crate) fn drops_closers_behind(mut self, separator: &str, closers: &[&str]) -> Self {
+        let guard = self
+            .terminals
+            .iter()
+            .position(|terminal| terminal.name == separator && terminal.ignored)
+            .unwrap_or_else(|| unknown("ignored terminal", separator, &self.name));
+        self.closer_guard = Some(guard);
+        for closer in closers {
+            let closer = self.terminal_named(closer);
+            assert!(
+                closer < 64,
+                "{}: a closer past the 64th terminal",
+                self.name
+            );
+            self.dropped_behind_guard |= 1 << closer;
+        }
         self
     }
 
@@ -860,6 +898,12 @@ impl Format {
     #[must_use]
     pub fn opens_turn(mut self, text: &str) -> Self {
         self.turn_opener = Some(TurnOpener::new(text));
+        self
+    }
+
+    /// The template's turn opener may also be the first terminal of an output read without a prompt.
+    pub(crate) fn accepts_written_opener(mut self, terminal: &str) -> Self {
+        self.generated_opener = Some(self.terminal_named(terminal));
         self
     }
 
@@ -1061,10 +1105,13 @@ impl Format {
     /// How the model's chat template writes a turn of this table where the response template's
     /// patterns leave the text open ([`Layout`]), as whoever compiled the table learned it from a
     /// rendering. Parsing does not read it. The structural tags of a shaped call are written from
-    /// it, and every table's tags write a thought and an answer as it does
-    /// ([`Format::grammar_for`], [`Format::answer_grammar`]). [`Layout::check`] says whether it
-    /// fits the table; a shaped call whose layout does not fit has no tag. Given again, it
-    /// replaces the one before.
+    /// it, a call under the JSON syntax takes its header and its trailer from it where the call
+    /// it writes fits (the family's spelling otherwise), and every table's tags write a thought
+    /// and an answer as it does ([`Format::grammar_for`], [`Format::answer_grammar`]).
+    /// [`Layout::check`] says whether it fits the table; a shaped call whose layout does not fit
+    /// has no tag, and a call under the JSON syntax is not shaped by one whose call does not
+    /// fit. The text of that call's header is the giver's to get right: nothing reads it back.
+    /// Given again, it replaces the one before.
     #[must_use]
     pub fn with_layout(mut self, layout: Layout) -> Self {
         self.layout = Some(Box::new(layout));
@@ -1615,11 +1662,11 @@ impl Format {
     /// where they start with different bytes, by each anchor's first byte in the prompt's tail
     /// alone, where a generation prompt holds its anchor. No match crosses a place that no
     /// anchor the scan would take crosses, so the scan starts at such a place at or before the
-    /// one found and its matches are the whole scan's. A prompt dense in the anchors' one byte
-    /// near its end is scanned from its start, as is one whose tail holds none of the anchors
-    /// that start with different bytes: each anchor's next occurrence is searched for again only
-    /// once the matches have passed it, so the prompt costs one pass per anchor. An anchor with
-    /// no text never matches.
+    /// one found and its matches are the whole scan's. A prompt whose last anchor stands behind
+    /// more places of the anchors' one byte than the passes from its start would cost is scanned
+    /// from its start, as is one whose tail holds none of the anchors that start with different
+    /// bytes: each anchor's next occurrence is searched for again only once the matches have
+    /// passed it, so the prompt costs one pass per anchor. An anchor with no text never matches.
     fn last_anchor(&self, prompt: &str) -> Option<(usize, &Anchor)> {
         let bytes = prompt.as_bytes();
         let anchors = || self.anchors.iter().filter(|anchor| !anchor.text.is_empty());
@@ -1648,14 +1695,16 @@ impl Format {
                 break 'last in_tail;
             }
             // A place that starts no anchor costs about as much as 384 bytes of one anchor's
-            // pass from the start: once the places read so far stand denser than one in 384
-            // bytes an anchor, past an anchor's length from the end, the passes cost less.
+            // pass from the start, and the passes read the whole prompt wherever its last
+            // anchor stands: the walk yields to them once the places read so far cost what
+            // they would. It then costs at most twice the passes, and a prompt that ends some
+            // places behind its last anchor (a message the prompt left open) pays those places.
+            let yields = bytes.len() * self.anchors.len() / 384;
             for (passed, at) in memchr::memrchr_iter(first, bytes).enumerate() {
                 if taken(at).is_some() {
                     break 'last Some(at);
                 }
-                let back = bytes.len() - at;
-                if back > longest && passed > back * self.anchors.len() / 384 {
+                if passed > yields {
                     break 'last None;
                 }
             }
@@ -1896,6 +1945,12 @@ impl Format {
     /// is lost there as it is with no prompt at all. A caller that has the prompt replays the
     /// prompt.
     pub fn unprompted(&self, text: &str) -> String {
+        if self
+            .generated_opener
+            .is_some_and(|on| text.starts_with(self.terminal_text(on)))
+        {
+            return String::new();
+        }
         let opener = self.turn_opener().unwrap_or_default();
         if let Some(unopened) = &self.unopened {
             let read = |row: &Transition| {
@@ -2112,6 +2167,17 @@ impl Format {
         self.terminals[index].ignored
     }
 
+    /// The ignored terminal that closers are dropped behind ([`Self::drops_closers_behind`]).
+    pub(crate) fn closer_guard(&self) -> Option<usize> {
+        self.closer_guard
+    }
+
+    /// Whether terminal `index` is a closer dropped behind the guard where no row reads it in a
+    /// content state ([`Self::drops_closers_behind`]).
+    pub(crate) fn dropped_behind_guard(&self, index: usize) -> bool {
+        index < 64 && self.dropped_behind_guard & (1 << index) != 0
+    }
+
     /// Whether terminal `index` is read as content text where it moves the engine.
     pub(crate) fn shown(&self, index: usize) -> bool {
         self.terminals[index].shown
@@ -2319,6 +2385,13 @@ impl Format {
             if self.turn_opener.is_some() {
                 return Err(format!(
                     "format {}: a start row needs the turn's start, which a turn opener replays",
+                    self.name
+                ));
+            }
+            if self.closer_guard.is_some() {
+                return Err(format!(
+                    "format {}: a start row enters its first state afresh, which would lose a \
+                     separator held for the closers dropped behind it",
                     self.name
                 ));
             }
@@ -3379,7 +3452,10 @@ mod tests {
             &["aab", "aba", "a"],
         ];
         // Frames that hold no anchor, some of characters of several bytes, and one dense in the
-        // letter most anchors start with.
+        // letter most anchors start with. Behind the long head the walk from the prompt's end
+        // reads several places of that letter before it yields: it passes the three of the one
+        // tail and finds the anchor in the text, and yields among the fourteen of the other.
+        let long = "-".repeat(1536);
         let frames = [
             ("", ""),
             ("", "-----"),
@@ -3387,6 +3463,8 @@ mod tests {
             ("｜", "｜｜｜｜"),
             ("", "｜｜｜｜｜｜｜｜｜｜｜"),
             ("a-", "-a-a-a-a-a-a-a-a-"),
+            (long.as_str(), "-a-a-a-"),
+            (long.as_str(), "-a-a-a-a-a-a-a-a-a-a-a-a-a-a-"),
         ];
         for anchors in tables {
             let format = anchors.iter().fold(
@@ -4085,6 +4163,30 @@ mod tests {
         let _ = two_states()
             .ignores("sep", "|")
             .transition("content", "sep", "inside");
+    }
+
+    #[test]
+    #[should_panic(expected = "format t: no ignored terminal named \"close\"")]
+    fn closers_dropped_behind_a_terminal_the_table_does_not_ignore_is_a_programming_error() {
+        let _ = two_states().drops_closers_behind("close", &["close"]);
+    }
+
+    /// A start row enters the turn's first state afresh, which would lose the separator held
+    /// before it: a table drops closers behind a separator or starts the turn in a state.
+    #[test]
+    fn closers_dropped_behind_a_separator_need_a_table_without_a_start_row() {
+        let format = two_states()
+            .ignores("sep", "|")
+            .drops_closers_behind("sep", &["close"]);
+        assert!(format.validate().is_ok());
+        assert_eq!(
+            format.starts_in("inside").validate(),
+            Err(
+                "format t: a start row enters its first state afresh, which would lose a \
+                 separator held for the closers dropped behind it"
+                    .to_string()
+            )
+        );
     }
 
     #[test]

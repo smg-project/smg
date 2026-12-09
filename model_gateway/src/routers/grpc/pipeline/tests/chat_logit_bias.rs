@@ -1,5 +1,6 @@
 //! A chat request's `logit_bias` through the chat pipeline: the keys are
 //! judged before the engine sees the map, and the map reaches the engine.
+//! Its `stop_token_ids` are judged by the same bound.
 
 use super::*;
 use crate::routers::grpc::mode::Mode;
@@ -13,7 +14,7 @@ async fn pipeline_over(
     let port = spawn_stub(scheduler.clone()).await;
     let worker_registry = Arc::new(WorkerRegistry::new());
     register_worker(&worker_registry, port, WorkerType::Regular);
-    let deps = PipelineDeps::pair(
+    let deps = PipelineDeps::new(
         worker_registry.clone(),
         Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
         None,
@@ -113,6 +114,37 @@ async fn a_chat_request_s_logit_bias_key_past_the_model_is_refused_before_the_en
     .await;
     assert_eq!(status, http::StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["code"], "logit_bias_invalid_key", "{body}");
+    let message = body["error"]["message"].as_str().expect("message");
+    assert!(
+        message.contains(&format!("'{unknown}' is not a token of this model")),
+        "{message}"
+    );
+    assert!(
+        bias_seen(&scheduler).is_empty(),
+        "the engine saw no request"
+    );
+}
+
+/// A stop token id the model's tokenizer does not know, with no worker
+/// reporting an embedding table, is refused before the engine as a bias key
+/// is, naming the id and the bound.
+#[tokio::test]
+async fn a_chat_request_s_stop_token_id_past_the_model_is_refused_before_the_engine() {
+    let unknown = MockTokenizer::new().vocab_size() as u32 + 7;
+    let (pipeline, components, scheduler) = pipeline_over(mock_tokenizer_registry().await).await;
+    let (status, body) = chat_error_body(
+        &pipeline,
+        components,
+        serde_json::json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 8,
+            "stop_token_ids": [unknown],
+        }),
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "stop_token_ids_invalid_id", "{body}");
     let message = body["error"]["message"].as_str().expect("message");
     assert!(
         message.contains(&format!("'{unknown}' is not a token of this model")),

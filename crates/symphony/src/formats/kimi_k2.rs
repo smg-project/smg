@@ -940,14 +940,6 @@ mod tests {
         assert_eq!(first["format"]["elements"][0]["type"], "tag");
         assert_eq!(first["format"]["elements"][0]["begin"], "");
         assert_eq!(first["format"]["elements"][0]["end"], "</think>");
-        assert_eq!(first["format"]["elements"][1], gated["format"]);
-        let unknown =
-            payload(&[forecast()], forced(true, true, GrammarStart::Unknown)).expect("a tag");
-        assert_eq!(unknown["format"]["elements"][0]["type"], "any_text");
-        assert_eq!(
-            unknown["format"]["elements"][1],
-            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
-        );
         // The lead writes the close, so the block behind it opens from its opener alone: the way
         // in that writes the close first gives it up there.
         let mut block = gated["format"].clone();
@@ -956,6 +948,15 @@ mod tests {
             .as_array_mut()
             .expect("the ways in")
             .truncate(1);
+        assert_eq!(first["format"]["elements"][1], block);
+        let unknown =
+            payload(&[forecast()], forced(true, true, GrammarStart::Unknown)).expect("a tag");
+        assert_eq!(unknown["format"]["elements"][0]["type"], "any_text");
+        assert_eq!(
+            unknown["format"]["elements"][1],
+            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
+        );
+        // The same block behind the close this lead may write.
         assert_eq!(unknown["format"]["elements"][2], block);
         // A tool with no name has no call; no tool, no tag.
         assert!(payload(&[], forced(false, true, GrammarStart::Unknown)).is_none());
@@ -964,6 +965,53 @@ mod tests {
             forced(false, true, GrammarStart::Unknown)
         )
         .is_none());
+    }
+
+    #[test]
+    fn the_kimi_tables_first_token_tag_takes_the_close_once_only_where_a_call_is_owed() {
+        // The Kimi table on a prompt that left the thought open, for an engine that runs the
+        // grammar from the first token: the lead takes the thought and its close.
+        for one_call in [false, true] {
+            let tag = |at_least_one: bool, start: GrammarStart| {
+                kimi()
+                    .grammar_for(
+                        &[forecast()],
+                        Options {
+                            at_least_one,
+                            ..forced(true, one_call, start)
+                        },
+                    )
+                    .map(|grammar| grammar.payload())
+                    .expect("a tag")
+            };
+            // A call the request owes: the lead wrote the close, so the block opens from its
+            // opener alone, the block of an engine that does not say where it starts.
+            let first = tag(true, GrammarStart::FirstToken);
+            let unknown = tag(true, GrammarStart::Unknown);
+            let block = &first["format"]["elements"][1];
+            assert_eq!(first["format"]["elements"][0]["end"], "</think>");
+            assert!(block.is_object(), "one call: {one_call}: {first}");
+            assert_eq!(
+                block, &unknown["format"]["elements"][2],
+                "one call: {one_call}"
+            );
+            // A turn that owes no call takes the same lead, the thought and its close, and the
+            // free text behind it still keeps the close among its triggers: that text is the
+            // tag of such a turn behind the engine's gate.
+            let free = tag(false, GrammarStart::FirstToken);
+            let gated = tag(false, GrammarStart::AfterReasoning);
+            assert_eq!(free["format"]["elements"][0]["end"], "</think>");
+            assert!(
+                gated["format"]["triggers"]
+                    .as_array()
+                    .is_some_and(|ways| ways.iter().any(|way| way == "</think>")),
+                "one call: {one_call}: {gated}"
+            );
+            assert_eq!(
+                free["format"]["elements"][1], gated["format"],
+                "one call: {one_call}"
+            );
+        }
     }
 
     /// The thought of the recorded named case (a live Kimi K2 Thinking cell: `tool_choice`

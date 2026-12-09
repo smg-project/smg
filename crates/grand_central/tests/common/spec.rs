@@ -56,7 +56,11 @@ pub fn as_operator<T>(message: T) -> Request<T> {
 /// One `GetPolicySpec` call on the control listener, as `operator-a`.
 pub async fn read(replica: &Replica, generation: u64) -> Result<PolicySpecDocument, Status> {
     let mut client = control(replica).await?;
-    let call = client.get_policy_spec(as_operator(GetPolicySpecRequest { generation }));
+    let call = client.get_policy_spec(as_operator({
+        let mut get_policy_spec_request = GetPolicySpecRequest::default();
+        get_policy_spec_request.generation = generation;
+        get_policy_spec_request
+    }));
     inside("the read call's answer", call)
         .await
         .map(Response::into_inner)
@@ -80,12 +84,11 @@ pub async fn apply_over(
     document: &str,
     expected: &str,
 ) -> Result<ApplyResult, Status> {
-    let request = ApplyRequest {
-        document: document.as_bytes().to_vec(),
-        format: "yaml".to_owned(),
-        mode: mode.into(),
-        expected_digest: expected.to_owned(),
-    };
+    let mut request = ApplyRequest::default();
+    request.document = document.as_bytes().to_vec();
+    "yaml".clone_into(&mut request.format);
+    request.mode = mode.into();
+    request.expected_digest = expected.to_owned();
     let mut client = control(replica).await?;
     let call = client.apply_policy_spec(as_operator(request));
     inside("the apply call's answer", call)

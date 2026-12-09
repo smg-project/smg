@@ -176,21 +176,29 @@ async fn every_default_answer_is_the_json_error_object_under_its_code() {
         ),
         (
             router
-                .route_realtime_session(None, &body(json!({"type": "realtime"})))
+                .route_realtime_session(None, None, &body(json!({"type": "realtime"})))
                 .await,
             "realtime_sessions_not_implemented",
             "Realtime sessions not implemented",
         ),
         (
             router
-                .route_realtime_client_secret(None, &body(json!({"session": {"type": "realtime"}})))
+                .route_realtime_client_secret(
+                    None,
+                    None,
+                    &body(json!({"session": {"type": "realtime"}})),
+                )
                 .await,
             "realtime_client_secrets_not_implemented",
             "Realtime client secrets not implemented",
         ),
         (
             router
-                .route_realtime_transcription_session(None, &body(json!({"type": "transcription"})))
+                .route_realtime_transcription_session(
+                    None,
+                    None,
+                    &body(json!({"type": "transcription"})),
+                )
                 .await,
             "realtime_transcription_sessions_not_implemented",
             "Realtime transcription sessions not implemented",

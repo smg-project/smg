@@ -212,7 +212,7 @@ fn reads(signal: &str, pick: &str) -> String {
 /// capacity.
 const ROOM: &str = r#"{"has-room":{
     "used":{"signal.kv_tokens_used":1,"request.prompt_tokens":1},
-    "capacity":"signal.kv_tokens_capacity"}}"#;
+    "capacity_per_worker":"signal.kv_tokens_capacity"}}"#;
 
 fn url(at: usize) -> String {
     format!("http://worker-{at}:8000")
@@ -475,6 +475,7 @@ fn served(worker: WorkerId) -> Outcome {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     }
 }
 
@@ -1271,6 +1272,41 @@ fn a_labelled_bindings_request_reads_its_signal_of_the_workers_that_carry_the_la
         "signals":{"held":{"unit":"tokens"}},
         "profiles":{"p":{"score":["reads-held"],"pick":"best"}},
         "bindings":[{"match":{"model":"*","labels":["tier=gold"]},"profile":"p"}]}"#;
+    let built = built(document);
+    let gold = |at: usize| -> Arc<dyn Worker> {
+        let worker = <BasicWorkerBuilder>::new(url(at))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new(MODEL))
+            .label("tier", "gold")
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+    let plain = |at: usize| ready_worker(&url(at), MODEL);
+    let list: Arc<[Arc<dyn Worker>]> = [plain(0), gold(1), plain(2), gold(3)].into();
+    let members = PublishedList::new(Arc::clone(&list));
+    let loads = stepped(4, 10.0);
+    let read = read_at(&built, &asks(7, &members, Some(&loads)), Instant::now());
+    assert_eq!(read, [(1, Some(11.0)), (3, Some(13.0))]);
+}
+
+/// Such a request beside a request field is decided under its own binding.
+/// The labels' road finds it, and the copy the signals' road decides over
+/// is lent it on. The first binding asks a prompt of eight tokens or more,
+/// so the request is the next one's, which holds its workers to
+/// `tier=gold`.
+#[test]
+fn a_labelled_request_that_reads_a_signal_beside_a_request_field_takes_its_own_binding() {
+    let document = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=gold"]},
+        "signals":{"held":{"unit":"tokens"}},
+        "profiles":{"p":{"score":["reads-held"],"pick":"best"},
+                    "long":{"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long"},
+          {"match":{"model":"*","labels":["tier=gold"]},"profile":"p"}]}"#;
     let built = built(document);
     let gold = |at: usize| -> Arc<dyn Worker> {
         let worker = <BasicWorkerBuilder>::new(url(at))

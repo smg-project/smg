@@ -745,3 +745,62 @@ async fn a_chunk_of_no_tokens_ahead_of_the_output_replays_as_the_engine_sent_it(
     assert_eq!(read, [(true, vec![]), (false, vec![7, 8, 9])]);
     Ok(())
 }
+
+/// A call of two choices that the engine failed behind the completion of the
+/// first, where that completion states the reason `error` itself, with ids
+/// or with none: the replay sends that completion ahead of the status, to a
+/// call that streams and to one that does not, and none for the choice the
+/// engine left open.
+#[tokio::test]
+async fn a_completion_that_states_error_replays_ahead_of_the_status() -> anyhow::Result<()> {
+    use ts::generate_response::Response as Piece;
+    let failed = json!({"code": 14, "message": "the engine went away"});
+    let open = json!({"output_text": "", "finish_reason": "error", "status": failed});
+    for (ids, completed) in [
+        (
+            vec![40, 41],
+            json!({"output_ids": [40, 41], "finish_reason": "error"}),
+        ),
+        (vec![], json!({"output_text": "", "finish_reason": "error"})),
+    ] {
+        let dir = tempfile::tempdir().context("temp dir")?;
+        let (_, engine) = start(config(ReplayConfig::default()))
+            .await
+            .context("the engine starts")?;
+        let told = round(
+            dir.path().join("stated.jsonl"),
+            engine,
+            vec![completed.clone(), open.clone(), completed, open.clone()],
+            &[
+                request("stated-whole", &[12, 14], false, false, 2),
+                request("stated-streamed", &[12, 14], true, false, 2),
+            ],
+            4,
+            &[0, 1],
+        )
+        .await?;
+        for (frames, ended) in &told {
+            let completions: Vec<(u32, &str, &[u32])> = frames
+                .iter()
+                .filter_map(|frame| match &frame.response {
+                    Some(Piece::Complete(complete)) => Some((
+                        complete.index,
+                        complete.finish_reason.as_str(),
+                        complete.output_ids.as_slice(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                completions,
+                [(0, "error", ids.as_slice())],
+                "the first choice alone"
+            );
+            assert_eq!(
+                ended,
+                &Some((tonic::Code::Unavailable, "the engine went away".to_string()))
+            );
+        }
+    }
+    Ok(())
+}

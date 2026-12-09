@@ -7,7 +7,7 @@ use std::{
 use smg_worker::{
     health::port::{HealthSink, ProbeAnswer},
     identity::builder::BasicWorkerBuilder,
-    registry::WorkerRegistry,
+    registry::{event::WorkerEvent, WorkerRegistry},
 };
 
 use super::{
@@ -18,6 +18,7 @@ use super::{
     *,
 };
 use crate::{
+    engine::view::Role,
     service::replication::{Event, Log},
     store::{
         identity, HealthPolicy, Journal, LeadWord, MembershipChange, Registrant, WorkerFacts,
@@ -88,7 +89,10 @@ impl Leader {
     /// The tell behind a probe that moved the object: the table still
     /// holds the status the object left.
     fn tell(&self, leads: bool) -> HealthWrite {
-        let table = self.store.by_key(A).expect("the row stands");
+        let table = self
+            .objects
+            .told_row_under(&self.store, A)
+            .expect("the row stands");
         let object = self.objects.registry().get(&self.id).expect("it stands");
         let moved = (status(table.status), object.status());
         self.objects
@@ -97,7 +101,10 @@ impl Leader {
 
     /// The status the table holds under the key, then its object's.
     fn statuses(&self) -> (Option<WorkerStatus>, Option<ObjectStatus>) {
-        let table = self.store.by_key(A).map(|row| row.status);
+        let table = self
+            .objects
+            .told_row_under(&self.store, A)
+            .map(|row| row.status);
         let object = self.objects.registry().get_by_url(A);
         (table, object.map(|object| object.status()))
     }
@@ -257,8 +264,9 @@ fn a_refused_tell_behind_a_second_move_takes_nothing_back() {
     assert!(matches!(leader.probe(true), ProbeAnswer::Moved { .. }));
     let first = (ObjectStatus::Pending, ObjectStatus::Ready);
     assert!(matches!(leader.probe(false), ProbeAnswer::Moved { .. }));
-    // The store's own removal: the holder's object stands a while yet.
-    leader.store.remove(leader.row, 1).expect("removed");
+    // A removal around the holder: its object stands a while yet.
+    let before = leader.objects.read_row(leader.row).expect("the row");
+    leader.store.remove_handed(before).expect("removed");
     let (store, objects) = (&leader.store, &leader.objects);
     let told = objects.tell_status(store, &leader.id, leader.revision, first, &|| true);
     assert_eq!(told, HealthWrite::NoRow);
@@ -332,6 +340,216 @@ fn a_keys_next_life_starts_in_the_status_its_object_stood_in() {
     };
     assert_eq!(change, Some(replaced));
     assert_eq!(leader.statuses(), both(WorkerStatus::Ready));
+}
+
+/// A next life of the same worker keeps the status its object stood in,
+/// with no step between. Its object takes the standing one's place and
+/// running state, the status with it, and the rule hands that same status
+/// on. So the registry tells one replacement and no status: the worker is
+/// never pending between its two lives.
+#[test]
+fn a_next_life_of_the_same_worker_keeps_its_status_and_no_status_is_told() {
+    let leader = Leader::new();
+    assert!(matches!(leader.probe(true), ProbeAnswer::Moved { .. }));
+    let mut events = leader.objects.registry().subscribe_events();
+    let next = stated(2, "gold", 1, 1);
+    let change = leader
+        .objects
+        .upsert(&leader.store, next, Registrant::Control);
+    assert!(matches!(change, Some(MembershipChange::Replaced { .. })));
+    assert_eq!(leader.statuses(), both(WorkerStatus::Ready));
+    let mut told = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        told.push(match event {
+            WorkerEvent::Registered { .. } => "registered",
+            WorkerEvent::Replaced { .. } => "replaced",
+            WorkerEvent::Removed { .. } => "removed",
+            WorkerEvent::StatusChanged { .. } => "status",
+        });
+    }
+    assert_eq!(told, ["replaced"]);
+}
+
+/// [`Leader`]'s key registered again as another worker: the role moved.
+/// The store's rule starts that next life pending.
+fn another_worker(leader: &Leader, failure: u32, success: u32) {
+    let another = WorkerFacts {
+        role: Role::Decode,
+        ..stated(2, "gold", failure, success)
+    };
+    let change = leader
+        .objects
+        .upsert(&leader.store, another, Registrant::Control);
+    assert!(matches!(change, Some(MembershipChange::Replaced { .. })));
+    assert_eq!(leader.statuses(), both(WorkerStatus::Pending));
+}
+
+/// One probe of the object that stands under [`Leader`]'s address now,
+/// launched at that object's own revision and status.
+fn probe_now(leader: &Leader, passed: bool) -> ProbeAnswer {
+    let registry = leader.objects.registry().as_ref();
+    let laid = registry.get(&leader.id).expect("the address's object");
+    let (revision, launched) = (laid.revision(), laid.status());
+    HealthSink::probe_outcome(registry, &leader.id, passed, revision, launched)
+}
+
+/// Another worker's next life starts its admission anew. A worker turns
+/// ready at its second passing probe, and two more are counted while it
+/// stands ready. Its key's next life is another worker, which starts
+/// pending. A probe launched at the old life is judged stale: the
+/// replacement moved the revision. The next life's first passing probe
+/// leaves it pending, and its second readies it: the passes counted for
+/// the life before it are not its own.
+#[test]
+fn another_workers_next_life_counts_its_probes_anew() {
+    let leader = Leader::with(3, 2);
+    for _ in 0..4 {
+        leader.probe(true);
+    }
+    assert_eq!(leader.statuses().1, Some(ObjectStatus::Ready));
+    another_worker(&leader, 3, 2);
+    assert_eq!(leader.probe(true), ProbeAnswer::Stale, "of the old life");
+    let pending = ObjectStatus::Pending;
+    assert_eq!(probe_now(&leader, true), ProbeAnswer::Stood(pending));
+    let readied = ProbeAnswer::Moved {
+        old: pending,
+        new: ObjectStatus::Ready,
+    };
+    assert_eq!(probe_now(&leader, true), readied);
+}
+
+/// A next life behind a life that spent its pending probes starts that
+/// budget anew. Under a failure threshold of one a pending worker fails at
+/// its tenth probe. Its key's next life is another worker, which starts
+/// pending: its first failed probe leaves it pending, where the spent
+/// budget of the life before it would fail it at once.
+#[test]
+fn a_next_life_behind_a_spent_budget_of_pending_probes_starts_it_anew() {
+    let leader = Leader::with(1, 2);
+    for _ in 0..10 {
+        leader.probe(false);
+    }
+    assert_eq!(leader.statuses().1, Some(ObjectStatus::Failed));
+    another_worker(&leader, 1, 2);
+    let stood = ProbeAnswer::Stood(ObjectStatus::Pending);
+    assert_eq!(probe_now(&leader, false), stood);
+}
+
+/// Run `inside` between the two writes of the lay of [`Leader`]'s key as
+/// another worker ([`another_worker`]): behind the store's write of the
+/// next life's row, ahead of the registry's replacement. The put's first
+/// write of the holder's entries waits on a read of them, so the case
+/// holds one and the lay stands ahead of the registry's write. `inside`
+/// runs once the store's epoch has moved. The lay has ended when this
+/// returns.
+fn inside_another_workers_lay<T>(
+    leader: &Leader,
+    (failure, success): (u32, u32),
+    inside: impl FnOnce() -> T,
+) -> T {
+    let another = WorkerFacts {
+        role: Role::Decode,
+        ..stated(2, "gold", failure, success)
+    };
+    let written = leader.store.epoch();
+    thread::scope(|scope| {
+        let entries = leader.objects.held.read();
+        let lay = scope.spawn(move || {
+            leader
+                .objects
+                .upsert(&leader.store, another, Registrant::Control)
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while leader.store.epoch() == written {
+            assert!(Instant::now() < deadline, "the store took no row");
+            thread::yield_now();
+        }
+        let answer = inside();
+        drop(entries);
+        let change = lay.join().expect("the lay ended");
+        assert!(matches!(change, Some(MembershipChange::Replaced { .. })));
+        answer
+    })
+}
+
+/// The probe counts of the object under [`Leader`]'s address: its
+/// failures in a row, its passes in a row and its pending probes. The
+/// running state tells its passes by a step alone: the case steps them
+/// once, and counts them anew where that step was the first.
+fn counts(leader: &Leader) -> (usize, usize, usize) {
+    let registry = leader.objects.registry();
+    let laid = registry.get(&leader.id).expect("the address's object");
+    let state = laid.runtime_state().expect("its running state");
+    let passes = state.consecutive_successes_increment() - 1;
+    if passes == 0 {
+        state.consecutive_successes_reset();
+    }
+    let (failures, probes) = (state.consecutive_failures(), state.total_pending_probes());
+    (failures, passes, probes)
+}
+
+/// A probe of the old life that passes between a next life's two writes,
+/// the store's and the registry's, is not counted for the next life.
+/// Under a success threshold of two the standing object is ready, and it
+/// counts the pass where it stands. The registry's write hands that count
+/// on with the running state and, in the same hold of the object's lock,
+/// counts the next life's probes anew and lays pending. So the next
+/// life's first passing probe leaves it pending, and its second readies
+/// it.
+#[test]
+fn a_pass_of_the_old_life_between_a_next_lifes_two_writes_is_not_counted_for_it() {
+    let leader = Leader::with(3, 2);
+    for _ in 0..4 {
+        leader.probe(true);
+    }
+    let (pending, ready) = (ObjectStatus::Pending, ObjectStatus::Ready);
+    let passed = inside_another_workers_lay(&leader, (3, 2), || leader.probe(true));
+    assert_eq!(passed, ProbeAnswer::Stood(ready), "counted where it stood");
+    assert_eq!(leader.statuses(), both(WorkerStatus::Pending));
+    assert_eq!(counts(&leader), (0, 0, 0), "behind the replacement");
+    assert_eq!(probe_now(&leader, true), ProbeAnswer::Stood(pending));
+    let readied = ProbeAnswer::Moved {
+        old: pending,
+        new: ready,
+    };
+    assert_eq!(probe_now(&leader, true), readied);
+}
+
+/// A next life that starts pending is never told ready ahead of a probe
+/// of its own. Under a success threshold of one a probe of the old life
+/// passes between the two writes: the standing object is ready and stays
+/// so. The registry then tells one replacement and no status: the next
+/// life reads pending in it, with every count at nothing. A probe of its
+/// own readies it.
+#[test]
+fn a_next_life_that_starts_pending_is_told_by_one_replacement_and_no_status() {
+    let leader = Leader::new();
+    assert!(matches!(leader.probe(true), ProbeAnswer::Moved { .. }));
+    let mut events = leader.objects.registry().subscribe_events();
+    let (pending, ready) = (ObjectStatus::Pending, ObjectStatus::Ready);
+    let readied = ProbeAnswer::Moved {
+        old: pending,
+        new: ready,
+    };
+    let passed = inside_another_workers_lay(&leader, (1, 1), || leader.probe(true));
+    assert_eq!(passed, ProbeAnswer::Stood(ready), "where it stood");
+    assert_eq!(leader.statuses(), both(WorkerStatus::Pending));
+    assert_eq!(counts(&leader), (0, 0, 0), "behind the replacement");
+    let mut told = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        told.push(match event {
+            WorkerEvent::Registered { .. } => ("registered", None),
+            WorkerEvent::Removed { .. } => ("removed", None),
+            WorkerEvent::Replaced { .. } => ("replaced", None),
+            WorkerEvent::StatusChanged {
+                old_status,
+                new_status,
+                ..
+            } => ("status", Some((old_status, new_status))),
+        });
+    }
+    assert_eq!(told, [("replaced", None)]);
+    assert_eq!(probe_now(&leader, true), readied, "by a probe of its own");
 }
 
 /// Since when the status of [`Leader`]'s object has stood, as a

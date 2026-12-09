@@ -9,10 +9,7 @@ use std::{
     time::Duration,
 };
 
-use axum::{
-    body::to_bytes,
-    http::{HeaderMap, HeaderValue, StatusCode},
-};
+use axum::{body::to_bytes, http::StatusCode};
 use futures::stream;
 use llm_tokenizer::{traits::Tokenizer, TokenizerRegistry};
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
@@ -227,8 +224,6 @@ pub(super) struct Setup<'a> {
     pub(super) template: Option<&'a str>,
     /// The tools the request declares beside the tool server.
     pub(super) tools: &'a [Value],
-    /// The parser the request's `X-SMG-Parser` header names; no header where `None`.
-    pub(super) parser: Option<&'a str>,
 }
 
 impl Default for Setup<'_> {
@@ -237,7 +232,6 @@ impl Default for Setup<'_> {
             model: MODEL,
             template: None,
             tools: &[],
-            parser: None,
         }
     }
 }
@@ -275,10 +269,9 @@ pub(super) async fn serve_request(
         "tools": tools,
     });
     let request = serde_json::from_value(request).unwrap();
-    let headers = headers_of(setup);
     let (status, bytes) = timeout(Duration::from_secs(30), async {
         let response = router
-            .route_responses(headers.as_ref(), &tenant, request, setup.model)
+            .route_responses(None, &tenant, request, setup.model)
             .await;
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
@@ -425,16 +418,6 @@ async fn bed(turns: &[Turn], setup: &Setup<'_>) -> Bed {
     }
 }
 
-/// The headers of a request under `setup`: its parser choice, where it names one.
-#[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
-fn headers_of(setup: &Setup<'_>) -> Option<HeaderMap> {
-    setup.parser.map(|parser| {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-smg-parser", HeaderValue::from_str(parser).unwrap());
-        headers
-    })
-}
-
 /// What one chat request left behind.
 pub(super) struct Chat {
     /// The status of the answer.
@@ -455,13 +438,45 @@ pub(super) struct Chat {
 pub(super) async fn serve_chat(turns: &[Turn], body: Value, setup: &Setup<'_>) -> Chat {
     let bed = bed(turns, setup).await;
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-    let headers = headers_of(setup);
     let request = Arc::new(serde_json::from_value(body).unwrap());
+    let response = bed.router.route_chat(None, &tenant, request, setup.model);
+    answered(&bed, response).await
+}
+
+/// One plain Messages request, `body`, through the router [`serve_request`] builds under
+/// `setup`, as [`serve_chat`] serves a chat request.
+#[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
+pub(super) async fn serve_messages(turns: &[Turn], body: Value, setup: &Setup<'_>) -> Chat {
+    let bed = bed(turns, setup).await;
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let request = Arc::new(serde_json::from_value(body).unwrap());
+    let response = bed
+        .router
+        .route_messages(None, &tenant, request, setup.model);
+    answered(&bed, response).await
+}
+
+/// One count request of the Messages route, `body`, through the router [`serve_request`]
+/// builds under `setup`: the prompt it counts is the one the Messages route renders.
+#[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
+pub(super) async fn count_messages(body: Value, setup: &Setup<'_>) -> Chat {
+    let bed = bed(&[], setup).await;
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let request = serde_json::from_value(body).unwrap();
+    let response = bed
+        .router
+        .route_messages_count_tokens(None, &tenant, request, setup.model);
+    answered(&bed, response).await
+}
+
+/// The answer of `response`, a request to `bed`'s router, whatever its status.
+#[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
+async fn answered(
+    bed: &Bed,
+    response: impl std::future::Future<Output = axum::response::Response>,
+) -> Chat {
     let (status, bytes) = timeout(Duration::from_secs(30), async {
-        let response = bed
-            .router
-            .route_chat(headers.as_ref(), &tenant, request, setup.model)
-            .await;
+        let response = response.await;
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         (status, bytes)

@@ -27,61 +27,16 @@ use smg_worker::{
     },
 };
 
-use super::{validation::ConfigValidator, ConfigResult};
+use super::{validation::ConfigValidator, ConfigError, ConfigResult};
 use crate::{
     routers::common::pd_admission::DEFAULT_PD_ADMISSION_WAIT_SECS,
     tenant::DEFAULT_TENANT_HEADER_NAME,
 };
 
 /// The parser name that reads a model with the table its tokenizer's `response_template`
-/// compiles into, under `--parser symphony` (see `routers::grpc::regular::symphony`): the same
+/// compiles into (see `routers::grpc::regular::symphony`): the same
 /// name for `--tool-call-parser` and `--reasoning-parser`, as vLLM names it.
 pub const TEMPLATE_PARSER: &str = "hf";
-
-/// The parser that reads a chat completion's output: Symphony unless `--parser legacy` (the
-/// config key `parser: legacy`), or a request's `X-SMG-Parser: legacy` header, asks for the
-/// older parsers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ParserChoice {
-    /// The tool-call and reasoning parser crates, one parser per model family: the way back
-    /// from the default, for the whole gateway or for one request. A model whose cards mark a
-    /// table is read by that table under either choice.
-    Legacy,
-    /// Symphony's tables, the default, by one precedence per model
-    /// (`routers::grpc::regular::symphony::names::reads`):
-    /// the table its worker labels select, when they select anything; else the one the
-    /// `--tool-call-parser` and `--reasoning-parser` flags select, when they select anything; else
-    /// the registry's table for a model it knows. A reasoning name alone in the flags that a table
-    /// answers to comes after the registry: its table reads only the models the registry does not
-    /// know. Names select a table when it answers to
-    /// them: its own name, a legacy parser's that reads its format (`qwen` for `qwen3`, `qwen_xml`
-    /// for `qwen3_tagged`), or a launcher's for a family whose table has no older parser (`muse`
-    /// for `muse_spark`); `hf` selects the model's response template's table; a reasoning name
-    /// alone that no table answers to selects nothing, `passthrough` excepted; any other legacy
-    /// tool-call parser's name, `passthrough`, and a model no table reads, keep the legacy parsers.
-    #[default]
-    Symphony,
-}
-
-impl ParserChoice {
-    /// The choice `name` spells, `legacy` or `symphony` in any case; `None` for any other text.
-    pub fn parse(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "legacy" => Some(Self::Legacy),
-            "symphony" => Some(Self::Symphony),
-            _ => None,
-        }
-    }
-
-    /// The name the flag and the header spell this choice as.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Legacy => "legacy",
-            Self::Symphony => "symphony",
-        }
-    }
-}
 
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,14 +51,29 @@ pub struct RouterConfig {
     /// to select its control protocol; other HTTP/gRPC workers auto-detect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_worker_runtime_type: Option<RuntimeType>,
-    /// DP engines per startup ZMQ worker: each `--worker-urls` ZMQ worker
-    /// given a count above one registers as one worker per engine, which
-    /// share one socket set whose handshake awaits that many engines
-    /// (`dp_size` on the worker spec). `None`/1 keeps one worker per URL: a
-    /// one-engine worker, or a grouped worker where its engines declare
-    /// several at the handshake. HTTP/gRPC workers ignore this field.
+    /// DP engines per registered endpoint unless its worker spec sets `dp_size`.
+    /// A reported HTTP or gRPC width takes precedence.
+    /// For ZMQ this is the number of engines to await on the shared sockets.
+    /// With no count, the handshake awaits the declared group size (one when
+    /// omitted). A DP-aware role exposes the group's individually routable ranks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_count: Option<usize>,
+    /// DP engines per registered prefill endpoint, overriding the shared count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_engine_count: Option<usize>,
+    /// DP engines per registered decode endpoint, overriding the shared count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_engine_count: Option<usize>,
+    /// DP engines per registered encode endpoint, overriding the shared count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_engine_count: Option<usize>,
+    // Legacy counts apply only to ZMQ endpoints in a mixed fleet.
+    #[doc(hidden)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zmq_engine_count: Option<usize>,
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_zmq_engine_count: Option<usize>,
     pub policy: PolicyConfig,
     /// Token positions at which serving engines retain reusable prefix state;
     /// cache-affinity policies hash request heads at the deepest applicable
@@ -212,6 +182,9 @@ pub struct RouterConfig {
     /// bound.
     #[serde(default)]
     pub max_connections: usize,
+    /// Enable authenticated, ephemeral Responses WebSocket sessions.
+    #[serde(default)]
+    pub enable_responses_websocket: bool,
     /// Seconds a request may take: the read of its body overall (`408` past
     /// it), and each attempt at an HTTP worker from its dispatch to its last
     /// message (`504` `call_upstream_timeout` past it; on a stream, the error
@@ -340,6 +313,9 @@ pub struct RouterConfig {
     /// that report no running window.
     #[serde(default = "default_pd_admission_wait_secs")]
     pub pd_admission_wait_secs: u64,
+    /// Leave PD admission to the decode engine even when it reports a running window.
+    #[serde(default)]
+    pub disable_pd_admission: bool,
     /// Restore the conditional load-monitor poll gate: only poll worker groups
     /// when a load-aware routing policy, `engine_metrics`, or overload
     /// protection needs the data. Default `false` — the monitor polls every
@@ -452,6 +428,20 @@ pub struct RouterConfig {
     /// `SMG_MM_FETCH_TIMEOUT_MS`, then 10000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mm_fetch_timeout_ms: Option<u64>,
+    /// Maximum retries for transient media URL fetch failures (`0` disables
+    /// retries). Falls back to `SMG_MM_FETCH_MAX_RETRIES`, then 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mm_fetch_max_retries: Option<u32>,
+    /// Initial exponential backoff delay before the first media URL fetch
+    /// retry, in milliseconds; positive. Falls back to
+    /// `SMG_MM_FETCH_INITIAL_BACKOFF_MS`, then 50.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mm_fetch_initial_backoff_ms: Option<u64>,
+    /// Maximum exponential backoff delay between media URL fetch retries, in
+    /// milliseconds; positive and >= initial backoff. Falls back to
+    /// `SMG_MM_FETCH_MAX_BACKOFF_MS`, then 5000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mm_fetch_max_backoff_ms: Option<u64>,
     /// Listener IP for the RDMA metadata exchange, a plain IPv4 or IPv6 address
     /// (the workers connect to it as written, so `ConfigValidator` refuses
     /// anything else); when unset, falls back to `SMG_RDMA_LISTEN_IP`, and
@@ -466,11 +456,18 @@ pub struct RouterConfig {
     /// `SMG_LOG_MM_TIMING`.
     #[serde(default)]
     pub log_mm_timing: bool,
-    /// Deprecated, accepted and ignored: every registration reads an
-    /// engine's data-parallel size and registers one worker per rank, with
-    /// this set or not. Start-up warns when it is set.
+    /// Deprecated global switch, accepted and ignored. Start-up warns when it is set.
     #[serde(default)]
     pub dp_aware: bool,
+    /// Register one worker per routable data-parallel rank for the prefill pool.
+    #[serde(default = "default_role_dp_aware")]
+    pub prefill_dp_aware: bool,
+    /// Register one worker per routable data-parallel rank for the decode pool.
+    #[serde(default = "default_role_dp_aware")]
+    pub decode_dp_aware: bool,
+    /// Register one worker per routable data-parallel rank for the encode pool.
+    #[serde(default = "default_role_dp_aware")]
+    pub encode_dp_aware: bool,
     #[serde(default)]
     pub dp_minimum_tokens_scheduler: bool,
     pub api_key: Option<String>,
@@ -496,12 +493,8 @@ pub struct RouterConfig {
     /// have always been, so nothing that reads the log changes.
     #[serde(default)]
     pub access_log_fields: Vec<AccessLogField>,
-    /// Send the response headers that describe how the gateway served a
-    /// request: the worker it went to (`x-smg-routed-worker-id`, the worker's
-    /// address) and the parser that read the answer (`x-smg-parser`). Off
-    /// (the default), the edge removes them before the response leaves. The
-    /// access log records the worker either way under its `worker` field
-    /// (`access_log_fields`).
+    /// Include the worker address in the x-smg-routed-worker-id response header.
+    /// The access log can record the worker independently with `access_log_fields`.
     #[serde(default)]
     pub debug_headers: bool,
     /// Directory for the heap profiles `POST /heap_profile` writes, on a
@@ -609,6 +602,9 @@ pub struct RouterConfig {
     /// Path of the chat template file: must exist, be readable and not be
     /// empty at configuration validation.
     pub chat_template: Option<String>,
+    /// Allow Python chat rendering from tokenizer_path or, if unset, model_path.
+    #[serde(default)]
+    pub trust_remote_code: bool,
     /// Alias → canonical model ID map. At worker creation, every alias whose
     /// canonical ID equals the worker's model ID is added to that model's
     /// `ModelCard.aliases`. This is the configuration entry for deployments
@@ -620,11 +616,6 @@ pub struct RouterConfig {
     /// Disable automatic tokenizer loading at startup and worker registration
     #[serde(default)]
     pub disable_tokenizer_autoload: bool,
-    /// Which parser reads a chat completion's reasoning and tool calls: Symphony
-    /// (`symphony`, the default) for the models its registry knows, or the per-model
-    /// parsers (`legacy`). A request's `X-SMG-Parser` header overrides it for that request.
-    #[serde(default)]
-    pub parser: ParserChoice,
     #[serde(default = "default_history_backend")]
     pub history_backend: HistoryBackend,
     /// Required when history_backend = "oracle"
@@ -653,20 +644,32 @@ pub struct RouterConfig {
     /// Server TLS certificate (PEM)
     #[serde(skip)]
     pub server_cert: Option<Vec<u8>>,
+    /// Path the server TLS certificate was read from, used by
+    /// `--secrets-auto-reload` to watch and reload the certificate in place
+    #[serde(skip)]
+    pub server_cert_path: Option<Box<str>>,
     /// Server TLS private key (PEM)
     #[serde(skip)]
     pub server_key: Option<Vec<u8>>,
     /// Path the server TLS private key was read from: the start-up check of
-    /// who else can read that file names it (the key itself is `server_key`)
+    /// who else can read that file names it (the key itself is `server_key`),
+    /// and `--secrets-auto-reload` watches it for rotation
     #[serde(skip)]
     pub server_key_path: Option<String>,
-    /// Path the mTLS client private key was read from, for the same check
-    /// (the key itself is in `client_identity`)
-    #[serde(skip)]
-    pub client_key_path: Option<String>,
+    /// Inbound client certificate authentication (mTLS) configuration for the
+    /// server HTTPS listener, boxed to keep `RouterConfig` compact inside
+    /// startup futures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_client_tls: Option<Box<ServerClientTlsConfig>>,
     /// Combined certificate + key in PEM format, loaded from client_cert_path and client_key_path during config creation
     #[serde(skip)]
     pub client_identity: Option<Vec<u8>>,
+    /// Source paths for outbound worker TLS files (`--client-cert-path`,
+    /// `--client-key-path`, `--ca-cert-paths`) used for file-permission checks
+    /// and hot reload under `--secrets-auto-reload`. Boxed to keep
+    /// `RouterConfig` compact when worker TLS files are unset.
+    #[serde(skip)]
+    pub worker_tls_source_paths: Option<Box<WorkerTlsSourcePaths>>,
     /// PEM format, loaded from ca_cert_paths during config creation
     #[serde(default)]
     pub ca_certificates: Vec<Vec<u8>>,
@@ -707,6 +710,57 @@ pub struct RouterConfig {
     /// Requires Grand Central.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grand_central_address: Option<String>,
+    /// The PEM file of the root that proves that controller's certificate.
+    /// With it the gateway dials its controller under TLS and trusts that
+    /// root alone. With none the dial is plain. Requires
+    /// `grand_central_address`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grand_central_ca_cert_path: Option<String>,
+    /// Native Kubernetes Gateway API & GAIE InferencePool gateway mode
+    /// configuration (opt-in behind the `gateway-api` Cargo feature).
+    #[cfg(feature = "gateway-api")]
+    #[serde(default)]
+    pub gateway_api: crate::gateway_api::GatewayApiConfig,
+}
+
+/// A file-backed CA bundle tracked for hot reload together with the BLAKE3
+/// digest of the PEM bytes loaded from it at config construction time.
+///
+/// Requiring the load-time digest on every file-backed CA source preserves
+/// provenance across path renames, symlink aliases, `ca_certificates`
+/// reordering, post-build registrations, and startup-time file rotations
+/// without parallel-vector drift or filesystem re-reads during reloader setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerTlsCaSource {
+    /// Filesystem path watched and re-read on `--secrets-auto-reload`.
+    pub path: String,
+    /// BLAKE3 digest of the PEM bytes loaded from `path` into
+    /// `RouterConfig::ca_certificates`.
+    pub loaded_digest: [u8; 32],
+}
+
+impl WorkerTlsCaSource {
+    /// Record a file-backed CA source together with the PEM bytes loaded from
+    /// it.
+    pub fn new(path: impl Into<String>, loaded_pem: &[u8]) -> Self {
+        Self {
+            path: path.into(),
+            loaded_digest: *blake3::hash(loaded_pem).as_bytes(),
+        }
+    }
+}
+
+/// Source paths for outbound worker TLS files (`--client-cert-path`,
+/// `--client-key-path`, `--ca-cert-paths`) loaded by
+/// [`crate::config::RouterConfigBuilder`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerTlsSourcePaths {
+    /// Path the mTLS client certificate was read from.
+    pub client_cert_path: Option<String>,
+    /// Path the mTLS client private key was read from.
+    pub client_key_path: Option<String>,
+    /// File-backed CA certificate sources (`path` + required load-time digest).
+    pub ca_certs: Vec<WorkerTlsCaSource>,
 }
 
 /// Capacity threshold for one PD role.
@@ -913,6 +967,10 @@ pub struct TokenizerCacheConfig {
 
 fn default_load_monitor_interval_secs() -> u64 {
     10
+}
+
+fn default_role_dp_aware() -> bool {
+    true
 }
 
 fn default_worker_overload_protection() -> bool {
@@ -1349,11 +1407,8 @@ impl Default for RoutingKeyOverrideConfig {
 }
 
 /// How a request with a sticky key is placed on the engines (data-parallel
-/// ranks) of a grouped worker: one worker URL whose socket set several
-/// engines dial, as many as they declare at the handshake. A group given a
-/// count (`--zmq-engine-count` above one, or `dp_size` on its spec) is
-/// registered as one worker per engine and is not a grouped worker: there
-/// the routing policy's pick is the rank, and this setting does nothing.
+/// ranks) of a grouped worker. An endpoint exposed as rank workers is already
+/// pinned by the routing policy's choice.
 /// Routing policies see the group as one worker, and its
 /// connection otherwise sends each request to its least-loaded engine,
 /// which scatters one conversation's turns over the engines' separate
@@ -2024,6 +2079,7 @@ impl Default for RouterConfig {
             header_read_timeout_secs: default_header_read_timeout_secs(),
             idle_connection_timeout_secs: default_idle_connection_timeout_secs(),
             max_connections: 0,
+            enable_responses_websocket: false,
             admin_max_connections: 0,
             request_timeout_secs: 1800, // 30 minutes
             grpc_request_timeout_secs: 0,
@@ -2046,6 +2102,7 @@ impl Default for RouterConfig {
             worker_warmup_thin_ratio: default_worker_warmup_thin_ratio(),
             worker_warmup_divert_every: default_worker_warmup_divert_every(),
             pd_admission_wait_secs: default_pd_admission_wait_secs(),
+            disable_pd_admission: false,
             disable_load_monitoring: false,
             worker_overload_protection: default_worker_overload_protection(),
             worker_overload_waiting_requests: default_worker_overload_waiting_requests(),
@@ -2064,10 +2121,16 @@ impl Default for RouterConfig {
             mm_turbojpeg: None,
             mm_video_fetch_timeout_ms: None,
             mm_fetch_timeout_ms: None,
+            mm_fetch_max_retries: None,
+            mm_fetch_initial_backoff_ms: None,
+            mm_fetch_max_backoff_ms: None,
             rdma_listen_ip: None,
             rdma_slot_ttl_s: None,
             log_mm_timing: false,
             dp_aware: false,
+            prefill_dp_aware: default_role_dp_aware(),
+            decode_dp_aware: default_role_dp_aware(),
+            encode_dp_aware: default_role_dp_aware(),
             dp_minimum_tokens_scheduler: false,
             api_key: None,
             tenant_api_keys: Vec::new(),
@@ -2109,11 +2172,16 @@ impl Default for RouterConfig {
             connection_mode: ConnectionMode::Http,
             startup_worker_runtime_type: None,
             zmq_engine_count: None,
+            decode_zmq_engine_count: None,
+            engine_count: None,
+            prefill_engine_count: None,
+            decode_engine_count: None,
+            encode_engine_count: None,
             model_path: None,
             tokenizer_path: None,
             chat_template: None,
+            trust_remote_code: false,
             disable_tokenizer_autoload: false,
-            parser: ParserChoice::default(),
             model_aliases: HashMap::new(),
             history_backend: default_history_backend(),
             oracle: None,
@@ -2133,15 +2201,89 @@ impl Default for RouterConfig {
             policy_spec_path: None,
             policy_spec: None,
             grand_central_address: None,
+            grand_central_ca_cert_path: None,
+            #[cfg(feature = "gateway-api")]
+            gateway_api: crate::gateway_api::GatewayApiConfig::default(),
             server_cert: None,
+            server_cert_path: None,
             server_key: None,
             server_key_path: None,
-            client_key_path: None,
+            server_client_tls: None,
+            worker_tls_source_paths: None,
+        }
+    }
+}
+
+/// Inbound client certificate authentication (mTLS) configuration for the
+/// server HTTPS listener.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerClientTlsConfig {
+    /// Paths to CA certificate bundles (PEM) for verifying inbound client TLS
+    /// certificates, watched under `--secrets-auto-reload`.
+    #[serde(skip)]
+    pub ca_paths: Vec<String>,
+    /// Inbound client CA certificates (PEM), loaded from `--tls-client-ca-paths`.
+    #[serde(default)]
+    pub ca_certs: Vec<Vec<u8>>,
+    /// Inbound client certificate verification mode when `ca_certs` is
+    /// non-empty (`required` by default when client CAs are configured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<TlsClientAuthMode>,
+}
+
+/// Client certificate verification mode for inbound HTTPS listeners (mTLS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsClientAuthMode {
+    /// Require every client to present a certificate chain verified against
+    /// the configured client CA bundle (`--tls-client-ca-paths`).
+    Required,
+    /// Verify a client certificate if presented, and allow connections
+    /// without a client certificate. A certificate that fails verification
+    /// is still rejected.
+    Optional,
+}
+
+impl TlsClientAuthMode {
+    /// Canonical lowercase CLI/config spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Optional => "optional",
+        }
+    }
+}
+
+impl std::fmt::Display for TlsClientAuthMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TlsClientAuthMode {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "required" => Ok(Self::Required),
+            "optional" => Ok(Self::Optional),
+            other => Err(ConfigError::invalid_value(
+                "tls_client_auth",
+                other,
+                "expected 'required' or 'optional'",
+            )),
         }
     }
 }
 
 impl RouterConfig {
+    /// Path the outbound mTLS client private key was read from, if configured.
+    pub fn client_key_path(&self) -> Option<&str> {
+        self.worker_tls_source_paths
+            .as_deref()
+            .and_then(|s| s.client_key_path.as_deref())
+    }
+
     /// SGLang's explicit EPD routing mode selects the managed protocol, without a second switch.
     pub fn is_sglang_epd(&self) -> bool {
         matches!(self.mode, RoutingMode::EncodePrefillDecode { .. })
@@ -2160,6 +2302,33 @@ impl RouterConfig {
     /// Validate the configuration
     pub fn validate(&self) -> ConfigResult<()> {
         ConfigValidator::validate(self)
+    }
+
+    /// Effective inbound client certificate verification mode: `None` when no
+    /// client CAs are configured, otherwise the explicit mode or
+    /// [`TlsClientAuthMode::Required`] by default.
+    pub fn effective_server_client_auth(&self) -> Option<TlsClientAuthMode> {
+        let client_tls = self.server_client_tls.as_deref()?;
+        if client_tls.ca_certs.is_empty() {
+            None
+        } else {
+            Some(client_tls.auth_mode.unwrap_or(TlsClientAuthMode::Required))
+        }
+    }
+
+    /// Configured inbound client CA PEM bundles (empty when mTLS is off).
+    pub fn server_client_ca_certs(&self) -> &[Vec<u8>] {
+        self.server_client_tls
+            .as_deref()
+            .map_or(&[], |tls| tls.ca_certs.as_slice())
+    }
+
+    /// Configured inbound client CA file paths (empty when mTLS is off or
+    /// configured in-memory).
+    pub fn server_client_ca_paths(&self) -> &[String] {
+        self.server_client_tls
+            .as_deref()
+            .map_or(&[], |tls| tls.ca_paths.as_slice())
     }
 
     /// The load monitor's interval: `load_monitor_interval_ms` where it is
@@ -2480,6 +2649,17 @@ mod tests {
     }
 
     #[test]
+    fn role_dp_awareness_defaults_to_true_in_existing_configs() {
+        let mut old = serde_json::to_value(RouterConfig::default()).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        for role in ["prefill_dp_aware", "decode_dp_aware", "encode_dp_aware"] {
+            assert_eq!(fields.remove(role), Some(serde_json::Value::Bool(true)));
+        }
+        let restored: RouterConfig = serde_json::from_value(old).unwrap();
+        assert!(restored.prefill_dp_aware && restored.decode_dp_aware && restored.encode_dp_aware);
+    }
+
+    #[test]
     fn test_health_check_port_serde_roundtrip_and_backward_compat() {
         // Default: dedicated probe listener off, and `skip_serializing_if`
         // keeps the key out of serialized output entirely.
@@ -2583,6 +2763,9 @@ mod tests {
             "mm_turbojpeg",
             "mm_fetch_timeout_ms",
             "mm_video_fetch_timeout_ms",
+            "mm_fetch_max_retries",
+            "mm_fetch_initial_backoff_ms",
+            "mm_fetch_max_backoff_ms",
             "rdma_listen_ip",
             "rdma_slot_ttl_s",
         ] {
@@ -2604,6 +2787,9 @@ mod tests {
         assert_eq!(without.mm_turbojpeg, None);
         assert_eq!(without.mm_fetch_timeout_ms, None);
         assert_eq!(without.mm_video_fetch_timeout_ms, None);
+        assert_eq!(without.mm_fetch_max_retries, None);
+        assert_eq!(without.mm_fetch_initial_backoff_ms, None);
+        assert_eq!(without.mm_fetch_max_backoff_ms, None);
         assert_eq!(without.rdma_listen_ip, None);
         assert_eq!(without.rdma_slot_ttl_s, None);
         assert!(!without.log_mm_timing);
@@ -2619,6 +2805,9 @@ mod tests {
             .mm_turbojpeg(Some(TurboJpegPolicy::Require))
             .mm_fetch_timeout_ms(Some(60000))
             .mm_video_fetch_timeout_ms(Some(120000))
+            .mm_fetch_max_retries(Some(3))
+            .mm_fetch_initial_backoff_ms(Some(100))
+            .mm_fetch_max_backoff_ms(Some(2000))
             .rdma_listen_ip(Some("10.0.0.7"))
             .rdma_slot_ttl_s(Some(600))
             .log_mm_timing(true)
@@ -2638,6 +2827,9 @@ mod tests {
         assert_eq!(with.mm_turbojpeg, Some(TurboJpegPolicy::Require));
         assert_eq!(with.mm_fetch_timeout_ms, Some(60000));
         assert_eq!(with.mm_video_fetch_timeout_ms, Some(120000));
+        assert_eq!(with.mm_fetch_max_retries, Some(3));
+        assert_eq!(with.mm_fetch_initial_backoff_ms, Some(100));
+        assert_eq!(with.mm_fetch_max_backoff_ms, Some(2000));
         assert_eq!(with.rdma_listen_ip.as_deref(), Some("10.0.0.7"));
         assert_eq!(with.rdma_slot_ttl_s, Some(600));
         assert!(with.log_mm_timing);
@@ -4117,28 +4309,5 @@ discovery:
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn symphony_is_the_default_parser_and_legacy_spells_the_way_back() {
-        assert_eq!(ParserChoice::default(), ParserChoice::Symphony);
-        assert_eq!(RouterConfig::default().parser, ParserChoice::Symphony);
-        assert_eq!(ParserChoice::parse("legacy"), Some(ParserChoice::Legacy));
-        assert_eq!(
-            ParserChoice::parse(" Symphony "),
-            Some(ParserChoice::Symphony)
-        );
-        assert_eq!(ParserChoice::parse("fast"), None);
-
-        // A config document that names no parser reads with Symphony; `parser: legacy` is
-        // the way back; the choice survives a round trip under its own name.
-        let mut value = serde_json::to_value(RouterConfig::default()).unwrap();
-        assert_eq!(value["parser"], serde_json::json!("symphony"));
-        value.as_object_mut().unwrap().remove("parser");
-        let defaulted: RouterConfig = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(defaulted.parser, ParserChoice::Symphony);
-        value["parser"] = serde_json::json!("legacy");
-        let legacy: RouterConfig = serde_json::from_value(value).unwrap();
-        assert_eq!(legacy.parser, ParserChoice::Legacy);
     }
 }

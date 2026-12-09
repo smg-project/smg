@@ -12,9 +12,9 @@
 //! it through a reload of its file.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsString,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -93,20 +93,6 @@ impl SecretFiles {
                 CONTROL_PLANE_API_KEYS_FILE.field,
             ),
         ]
-    }
-
-    /// The files by directory: what the watch of `--secrets-auto-reload`
-    /// watches, and for which names.
-    fn by_directory(&self) -> BTreeMap<PathBuf, Vec<OsString>> {
-        let mut dirs: BTreeMap<PathBuf, Vec<OsString>> = BTreeMap::new();
-        for path in self.paths() {
-            if let Some(name) = path.file_name() {
-                dirs.entry(directory_of(path).to_path_buf())
-                    .or_default()
-                    .push(name.to_os_string());
-            }
-        }
-        dirs
     }
 }
 
@@ -438,33 +424,404 @@ pub async fn reload_logged(
 /// watch raises no event, and would stay out of force until its next
 /// rotation. A directory that cannot be watched refuses the start. A
 /// directory removed or moved away is said so once and watched again once it
-/// exists, with one reload then. The task runs for the lifetime of the
-/// server.
+/// exists, with one reload then. The task runs until aborted or the server
+/// exits.
 pub fn start_auto_reload(reloader: Arc<SecretReloader>) -> notify::Result<task::JoinHandle<()>> {
-    let (wake, woken) = mpsc::channel(1);
-    let mut watches = Vec::new();
-    for (dir, names) in reloader.files.by_directory() {
-        let watch = DirectoryWatch::start(&dir, names.clone(), wake.clone())
-            .map_err(|error| watch_refused(&dir, error))?;
-        watches.push(Watched {
-            dir,
-            names,
-            watch: Some(watch),
-        });
+    let paths: Vec<PathBuf> = reloader.files.paths().cloned().collect();
+    spawn_file_watch_loop(paths, "key files", move || {
+        let reloader = Arc::clone(&reloader);
+        async move {
+            let _ = reload_logged(reloader, "watch").await;
+        }
+    })
+}
+
+/// Maximum symlink hops followed while resolving watch targets (matches Linux
+/// `MAXSYMLINKS` so symlink loops cannot stall the watcher).
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+enum PathStep {
+    Prefix(OsString),
+    Root,
+    Parent,
+    Normal(OsString),
+}
+
+fn push_components_front(queue: &mut VecDeque<PathStep>, path: &Path) {
+    let steps: Vec<PathStep> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Prefix(prefix) => Some(PathStep::Prefix(prefix.as_os_str().to_os_string())),
+            Component::RootDir => Some(PathStep::Root),
+            Component::CurDir => None,
+            Component::ParentDir => Some(PathStep::Parent),
+            Component::Normal(segment) => Some(PathStep::Normal(segment.to_os_string())),
+        })
+        .collect();
+    for step in steps.into_iter().rev() {
+        queue.push_front(step);
     }
+}
+
+/// Walk `path` component-by-component, collecting every intermediate and leaf
+/// symlink encountered plus the final resolved target (or a missing target or
+/// segment whose parent directory already exists).
+///
+/// Returns `(chain_paths, fully_resolved)`. Every parent directory in
+/// `chain_paths` is already canonicalized along its walked prefix, so watching
+/// `(parent, file_name)` for each entry catches in-place writes, atomic
+/// renames, Kubernetes `..data` swaps, and intermediate directory symlink
+/// retargets without duplicate inode watches.
+fn walk_symlink_chain(path: &Path) -> (Vec<PathBuf>, bool) {
+    let start = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut remaining = VecDeque::new();
+    push_components_front(&mut remaining, &start);
+
+    let mut cur = PathBuf::new();
+    let mut chain = Vec::new();
+    let mut symlinks_followed = 0usize;
+
+    while let Some(step) = remaining.pop_front() {
+        match step {
+            PathStep::Prefix(prefix) => cur.push(prefix),
+            PathStep::Root => cur.push(Component::RootDir.as_os_str()),
+            PathStep::Parent => {
+                cur.pop();
+            }
+            PathStep::Normal(segment) => {
+                cur.push(segment);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        chain.push(cur.clone());
+                        if symlinks_followed >= MAX_SYMLINK_DEPTH {
+                            return (chain, false);
+                        }
+                        symlinks_followed += 1;
+                        match std::fs::read_link(&cur) {
+                            Ok(target) => {
+                                if target.is_absolute() {
+                                    cur.clear();
+                                } else {
+                                    cur.pop();
+                                }
+                                push_components_front(&mut remaining, &target);
+                            }
+                            Err(_) => return (chain, false),
+                        }
+                    }
+                    Ok(_) => {
+                        if remaining.is_empty() {
+                            chain.push(cur.clone());
+                        }
+                    }
+                    Err(_) => {
+                        if cur.parent().is_some_and(Path::exists) {
+                            chain.push(cur.clone());
+                        }
+                        return (chain, false);
+                    }
+                }
+            }
+        }
+    }
+
+    let resolved = !chain.is_empty();
+    (chain, resolved)
+}
+
+/// Maximum number of re-resolution attempts during watch startup when a
+/// symlink-resolved target directory vanishes mid-rotation (such as kubelet
+/// removing an older `..2026_...` Secret revision while watches attach).
+const STARTUP_WATCH_ATTEMPTS: usize = 4;
+
+/// Normalize a directory path so relative and absolute forms of the same
+/// existing directory share a single watch key without lexically collapsing
+/// `..` across symlinks: canonicalizes existing directories (resolving
+/// symlinks before `..`), and falls back to `std::path::absolute` (which
+/// preserves `..` semantics) when the directory does not exist yet.
+fn normalize_dir_key(dir: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        return canon;
+    }
+    std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+fn configured_parent_dirs(paths: &[PathBuf]) -> BTreeSet<PathBuf> {
+    paths
+        .iter()
+        .filter_map(|path| {
+            let parent = directory_of(path);
+            // If the configured parent directory itself is a symlink (for
+            // example `/etc/tls -> /srv/tls-v1`), its target is a transient
+            // symlink target rather than a fixed mount directory and should
+            // retry if it rotates during startup.
+            if std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return None;
+            }
+            Some(normalize_dir_key(parent))
+        })
+        .collect()
+}
+
+/// Collect `(directory, filenames)` for all watched `paths`, walking each
+/// configured path's symlink chain so every intermediate symlink, leaf
+/// symlink, and final canonical target has its parent directory and entry name
+/// watched.
+///
+/// Preserves each path's last successfully resolved watch chain across
+/// transient resolution failures (for example, when a symlink target is
+/// unlinked before being recreated) so active target directory watches are not
+/// dropped prematurely.
+fn watch_targets_for_paths_with_history(
+    paths: &[PathBuf],
+    last_resolved: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
+    update_history: bool,
+) -> BTreeMap<PathBuf, Vec<OsString>> {
+    let mut dirs: BTreeMap<PathBuf, Vec<OsString>> = BTreeMap::new();
+    let mut add = |path: &Path| {
+        if let Some(name) = path.file_name() {
+            let entry = dirs
+                .entry(normalize_dir_key(directory_of(path)))
+                .or_default();
+            let os_name = name.to_os_string();
+            if !entry.contains(&os_name) {
+                entry.push(os_name);
+            }
+        }
+    };
+    for path in paths {
+        let (chain, fully_resolved) = walk_symlink_chain(path);
+        if !fully_resolved {
+            // Keep the configured path's own directory in the watch set when
+            // resolution fails (missing directory refuses startup cleanly;
+            // dangling symlinks keep watching their link directory).
+            add(path);
+            if let Some(prev_chain) = last_resolved.get(path) {
+                for prev in prev_chain {
+                    add(prev);
+                }
+            }
+        }
+        for entry in &chain {
+            add(entry);
+        }
+        if fully_resolved && update_history {
+            last_resolved.insert(path.clone(), chain);
+        }
+    }
+    dirs
+}
+
+fn start_initial_watches_with(
+    paths: &[PathBuf],
+    wake: &mpsc::Sender<()>,
+    last_resolved: &mut BTreeMap<PathBuf, Vec<PathBuf>>,
+    mut start_watch: impl FnMut(
+        &Path,
+        Vec<OsString>,
+        mpsc::Sender<()>,
+    ) -> notify::Result<DirectoryWatch>,
+) -> notify::Result<BTreeMap<PathBuf, Watched>> {
+    let mut watches: BTreeMap<PathBuf, Watched> = BTreeMap::new();
+
+    for attempt in 0..STARTUP_WATCH_ATTEMPTS {
+        let primary_dirs = configured_parent_dirs(paths);
+        let targets = watch_targets_for_paths_with_history(paths, last_resolved, true);
+        watches.retain(|dir, _| targets.contains_key(dir));
+
+        // Attach stable configured parent directories first so missing or
+        // unwatchable configured directories fail fast before touching
+        // transient symlink targets, and so an already-attached mount watch is
+        // kept across symlink target re-resolution.
+        let ordered: Vec<(PathBuf, Vec<OsString>)> = targets
+            .iter()
+            .filter(|(dir, _)| primary_dirs.contains(*dir))
+            .chain(
+                targets
+                    .iter()
+                    .filter(|(dir, _)| !primary_dirs.contains(*dir)),
+            )
+            .map(|(dir, names)| (dir.clone(), names.clone()))
+            .collect();
+
+        let mut retry_needed = false;
+        for (dir, names) in ordered {
+            let already_current = watches
+                .get(&dir)
+                .is_some_and(|existing| existing.watch.is_some() && existing.names == names);
+            if already_current {
+                continue;
+            }
+            match start_watch(&dir, names.clone(), wake.clone()) {
+                Ok(watch) => {
+                    watches.insert(
+                        dir.clone(),
+                        Watched {
+                            dir,
+                            names,
+                            watch: Some(watch),
+                        },
+                    );
+                }
+                Err(error) => {
+                    // Surface non-transient errors (inotify limits,
+                    // permissions, not-a-directory, etc.) immediately on any
+                    // directory.
+                    let vanished = matches!(
+                        &error.kind,
+                        notify::ErrorKind::Io(io_err)
+                            if io_err.kind() == std::io::ErrorKind::NotFound
+                    ) || matches!(&error.kind, notify::ErrorKind::PathNotFound)
+                        || !dir.exists();
+                    if !vanished {
+                        return Err(watch_refused(&dir, error));
+                    }
+
+                    // Re-resolve configured paths from scratch (without stale
+                    // history) before deciding whether `dir` is a genuinely
+                    // missing configured parent or an old revision directory
+                    // that vanished mid-rotation (including when a symlink
+                    // appears above the immediate parent, e.g.
+                    // `/mount/current/tls/ca.pem` with `current -> rev1 -> rev2`).
+                    let fresh_targets =
+                        watch_targets_for_paths_with_history(paths, &mut BTreeMap::new(), false);
+                    let rotated_away = !fresh_targets.contains_key(&dir);
+                    if primary_dirs.contains(&dir) && !rotated_away {
+                        return Err(watch_refused(&dir, error));
+                    }
+
+                    if attempt + 1 < STARTUP_WATCH_ATTEMPTS {
+                        retry_needed = true;
+                        break;
+                    }
+                    if primary_dirs.contains(&dir) {
+                        return Err(watch_refused(&dir, error));
+                    }
+                    warn!(
+                        directory = %dir.display(),
+                        %error,
+                        "resolved symlink target directory vanished during watch startup; keeping stable mount watch and retrying in background"
+                    );
+                    watches.insert(
+                        dir.clone(),
+                        Watched {
+                            dir,
+                            names,
+                            watch: None,
+                        },
+                    );
+                }
+            }
+        }
+        if !retry_needed {
+            return Ok(watches);
+        }
+    }
+    Ok(watches)
+}
+
+/// Shared directory-watching auto-reload loop used by [`SecretReloader`],
+/// [`crate::server::tls::TlsReloader`], and
+/// [`crate::worker_tls_reload::WorkerTlsReloader`].
+///
+/// Refuses startup if any initial watched directory cannot be watched, runs an
+/// immediate catch-up reload on startup, settles event bursts, recovers lost
+/// directories, and re-resolves symlink target directories after each reload.
+pub(crate) fn spawn_file_watch_loop<F, Fut>(
+    paths: Vec<PathBuf>,
+    label: &'static str,
+    mut on_wake: F,
+) -> notify::Result<task::JoinHandle<()>>
+where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (wake, mut woken) = mpsc::channel(1);
+    let mut last_resolved: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    let mut watches =
+        start_initial_watches_with(&paths, &wake, &mut last_resolved, |dir, names, wake| {
+            DirectoryWatch::start(dir, names, wake)
+        })?;
     info!(
-        files = reloader.files.count(),
+        files = paths.len(),
         directories = watches.len(),
-        "watching the key files; a change reloads the keys"
+        "watching {label}; a change triggers reload"
     );
     // What changed between the start's read of the files and the watch is
     // read now, as after a lost directory returns: no event reports it.
     let _ = wake.try_send(());
     #[expect(
         clippy::disallowed_methods,
-        reason = "the key-file watch runs for the lifetime of the server"
+        reason = "the file-watch auto-reload task runs until aborted by its owner or server shutdown"
     )]
-    let handle = task::spawn(watch_loop(reloader, wake, woken, watches));
+    let handle = task::spawn(async move {
+        let mut rewatch = time::interval(REWATCH);
+        rewatch.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                Some(()) = woken.recv() => {
+                    settle(&mut woken).await;
+                    let fresh_targets = watch_targets_for_paths_with_history(
+                        &paths,
+                        &mut last_resolved,
+                        false,
+                    );
+                    for watched in watches.values_mut() {
+                        if watched.watch.as_ref().is_some_and(DirectoryWatch::is_lost) {
+                            // Only warn if this directory is still an active target (avoid
+                            // noisy warnings when a Kubernetes `..2026_...` old symlink
+                            // target directory is cleaned up after a `..data` swap).
+                            if fresh_targets.contains_key(&watched.dir) {
+                                warn!(
+                                    directory = %watched.dir.display(),
+                                    "watched directory for {label} was removed or moved; watching it again once it exists"
+                                );
+                            }
+                            watched.watch = None;
+                        }
+                    }
+                    on_wake().await;
+                    // Re-resolve symlink targets after reload so retargeted symlinks
+                    // watch their new target directory without restart, while keeping
+                    // the last resolved target watch across transient target removals.
+                    let post_targets = watch_targets_for_paths_with_history(
+                        &paths,
+                        &mut last_resolved,
+                        true,
+                    );
+                    watches.retain(|dir, _| post_targets.contains_key(dir));
+                    for (dir, names) in post_targets {
+                        let needs_start = match watches.get(&dir) {
+                            Some(existing) => existing.names != names,
+                            None => true,
+                        };
+                        if needs_start {
+                            let watch = DirectoryWatch::start(&dir, names.clone(), wake.clone()).ok();
+                            if watch.is_some() {
+                                // Catch up on any change that landed between `on_wake()`
+                                // and this new or updated directory watch starting.
+                                let _ = wake.try_send(());
+                            }
+                            watches.insert(dir.clone(), Watched { dir, names, watch });
+                        }
+                    }
+                }
+                _ = rewatch.tick(), if watches.values().any(|watched| watched.watch.is_none()) => {
+                    for watched in watches.values_mut() {
+                        if watched.watch.is_some() {
+                            continue;
+                        }
+                        if let Ok(watch) = DirectoryWatch::start(&watched.dir, watched.names.clone(), wake.clone()) {
+                            info!(directory = %watched.dir.display(), "watching directory for {label} again");
+                            watched.watch = Some(watch);
+                            // What changed while the directory was gone is read now.
+                            let _ = wake.try_send(());
+                        }
+                    }
+                }
+            }
+        }
+    });
     Ok(handle)
 }
 
@@ -474,7 +831,7 @@ pub fn start_auto_reload(reloader: Arc<SecretReloader>) -> notify::Result<task::
 /// its own kind (its reading of `ENOSPC` from `add_watch`, the directory
 /// attached) and the instance limit as the `EMFILE` that refused the inotify
 /// handle (nothing attached); neither names the flag or the limit to raise.
-fn watch_refused(dir: &Path, error: notify::Error) -> notify::Error {
+pub(crate) fn watch_refused(dir: &Path, error: notify::Error) -> notify::Error {
     let limit = inotify_limit(&error.kind);
     // The kind alone: a path the error carries is the directory itself.
     let cause = notify::Error::new(error.kind);
@@ -509,52 +866,12 @@ fn inotify_limit(kind: &notify::ErrorKind) -> &'static str {
     }
 }
 
-/// One watched directory of key files; `watch` is `None` while the directory
+/// One watched directory of files; `watch` is `None` while the directory
 /// is gone and the watch waits to be started again.
 struct Watched {
     dir: PathBuf,
     names: Vec<OsString>,
     watch: Option<DirectoryWatch>,
-}
-
-async fn watch_loop(
-    reloader: Arc<SecretReloader>,
-    wake: mpsc::Sender<()>,
-    mut woken: mpsc::Receiver<()>,
-    mut watches: Vec<Watched>,
-) {
-    let mut rewatch = time::interval(REWATCH);
-    rewatch.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            Some(()) = woken.recv() => {
-                settle(&mut woken).await;
-                for watched in &mut watches {
-                    if watched.watch.as_ref().is_some_and(DirectoryWatch::is_lost) {
-                        warn!(
-                            directory = %watched.dir.display(),
-                            "the key files' directory was removed or moved; watching it again once it exists"
-                        );
-                        watched.watch = None;
-                    }
-                }
-                let _ = reload_logged(Arc::clone(&reloader), "watch").await;
-            }
-            _ = rewatch.tick(), if watches.iter().any(|watched| watched.watch.is_none()) => {
-                for watched in &mut watches {
-                    if watched.watch.is_some() {
-                        continue;
-                    }
-                    if let Ok(watch) = DirectoryWatch::start(&watched.dir, watched.names.clone(), wake.clone()) {
-                        info!(directory = %watched.dir.display(), "watching the key files' directory again");
-                        watched.watch = Some(watch);
-                        // What changed while the directory was gone is read now.
-                        let _ = wake.try_send(());
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

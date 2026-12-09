@@ -40,6 +40,10 @@ use crate::routers::common::{
 /// relay (the decode side ends at the `[DONE]` sentinel).
 pub(crate) struct ChunkStep {
     pub(crate) bytes: Bytes,
+    /// What follows `bytes`, in order, each sent as it is: a hook hands a
+    /// buffer it shares between its steps here instead of copying it into
+    /// `bytes`. Empty for a hook that shares none.
+    pub(crate) rest: Vec<Bytes>,
     pub(crate) last: bool,
 }
 
@@ -125,7 +129,13 @@ pub(crate) struct Relay {
     pub(crate) headers: HeaderMap,
     /// How each chunk is read before it is sent.
     pub(crate) mode: ChunkMode,
-    /// Optional per-tenant usage observer for successful SSE responses.
+    /// Optional usage observer for successful SSE responses, for whoever
+    /// reads the stream's usage: the tenant's metrics, the request's end,
+    /// or both ([`StreamUsageObserver::for_readers`]). One scan reads the
+    /// stream, and a good end states the tokens it reported ahead of its
+    /// report. Where the gateway asked the worker for the stream's usage
+    /// frame, the client reads each chunk as the observer answers it: less
+    /// that frame ([`StreamUsageObserver::read`]).
     pub(crate) usage: Option<StreamUsageObserver>,
 }
 
@@ -243,27 +253,44 @@ where
                             Some(Ok(bytes)) if bytes.is_empty() => {
                                 mode.arm(&mut flush, timer.as_mut());
                             }
-                            Some(Ok(bytes)) => {
+                            Some(Ok(mut bytes)) => {
                                 if upstream_sse {
                                     if let Some(observer) = usage.as_mut() {
-                                        observer.feed(&bytes);
+                                        // Nothing of the chunk is the client's
+                                        // yet: a usage frame the observer
+                                        // keeps, or an event still open.
+                                        let Some(read) = observer.read(bytes) else {
+                                            mode.arm(&mut flush, timer.as_mut());
+                                            continue;
+                                        };
+                                        bytes = read;
                                     }
                                 }
-                                let (bytes, last) = match &mut mode {
-                                    ChunkMode::Plain => (bytes, false),
-                                    ChunkMode::Rechunk(rechunker) => (rechunker.feed(bytes), false),
+                                let (bytes, rest, last) = match &mut mode {
+                                    ChunkMode::Plain => (bytes, Vec::new(), false),
+                                    ChunkMode::Rechunk(rechunker) => {
+                                        (rechunker.feed(bytes), Vec::new(), false)
+                                    }
                                     ChunkMode::Hook(hook) => {
                                         let step = hook.step(bytes);
-                                        (step.bytes, step.last)
+                                        (step.bytes, step.rest, step.last)
                                     }
                                 };
                                 mode.arm(&mut flush, timer.as_mut());
-                                if !bytes.is_empty() {
+                                let mut client_left = false;
+                                for bytes in std::iter::once(bytes).chain(rest) {
+                                    if bytes.is_empty() {
+                                        continue;
+                                    }
                                     relayed += bytes.len() as u64;
                                     note_sent(&mut sent_tail, &bytes);
                                     if tx.send(Ok(bytes)).await.is_err() {
+                                        client_left = true;
                                         break;
                                     }
+                                }
+                                if client_left {
+                                    break;
                                 }
                                 // The hook ended the stream (the decode side's
                                 // sentinel), or the observer did: its error
@@ -271,6 +298,11 @@ where
                                 // the upstream cancels the engine's work.
                                 if last || mode.stopped() {
                                     if last {
+                                        // The answer's tokens, ahead of
+                                        // its good end's report.
+                                        if let Some(observer) = &usage {
+                                            observer.state(&end);
+                                        }
                                         end.report(status.as_u16(), || true);
                                     }
                                     ended_cleanly = last && !mode.stopped();
@@ -278,7 +310,10 @@ where
                                 }
                             }
                             Some(Err(e)) => {
-                                let tail = mode.finish();
+                                let mut tail = mode.finish();
+                                if let Some(observer) = usage.as_mut() {
+                                    tail = observer.behind(tail);
+                                }
                                 if !tail.is_empty() {
                                     note_sent(&mut sent_tail, &tail);
                                     let _ = tx.send(Ok(tail)).await;
@@ -319,7 +354,14 @@ where
                                 break;
                             }
                             None => {
-                                let tail = mode.finish();
+                                let mut tail = mode.finish();
+                                // The answer's tokens, ahead of its good
+                                // end's report, and what the observer holds
+                                // of an event the worker left open.
+                                if let Some(observer) = usage.as_mut() {
+                                    observer.state(&end);
+                                    tail = observer.behind(tail);
+                                }
                                 let tail_sent =
                                     tail.is_empty() || tx.send(Ok(tail)).await.is_ok();
                                 end.report(status.as_u16(), || true);

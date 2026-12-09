@@ -326,6 +326,12 @@ impl Held {
     }
 }
 
+/// The models one worker named under an id and names no more
+/// ([`Follow::lost`]): the id, the models, and the registry's id of the
+/// worker where a replacement took them. That worker's record is the one
+/// asked where the id holds no other ([`Follow::left`]).
+type Lost = (WorkerId, Option<ObjectId>, Vec<String>);
+
 /// The engine's follow of its host's registry: the registry, the
 /// subscription, and what it told of each worker, by the registry's own id
 /// of the worker. Of a worker it keeps weak pointers alone: the registry
@@ -375,6 +381,12 @@ pub(super) struct Follow {
     /// Emptied at each word of membership and at a whole read, which may
     /// take the worker out of the registry.
     listing: Vec<(Box<str>, Weak<dyn Worker>)>,
+    /// The models workers lost under their ids, by a replacement, a
+    /// removal or another id, until the leaves and joins of the word or
+    /// the whole read at hand are told ([`Self::left`]). The follow keeps
+    /// them, not the call: what a read found ahead of a panic of the
+    /// host's code is answered behind the next word or read.
+    lost: Vec<Lost>,
 }
 
 impl Follow {
@@ -396,6 +408,63 @@ impl Follow {
         let alone = |held: &&Held| self.under.get(&held.id) == Some(&1);
         let held = self.told.values().filter(alone);
         held.filter_map(|held| Some((held.id, held.joined.as_ref()?)))
+    }
+
+    /// The models each id left, of those its workers lost
+    /// ([`Self::lost`]): one answer an id, in the ids' order, and the list
+    /// is emptied. An id serves a model while a worker held under it names
+    /// the model. So it left the models lost that no worker held under it
+    /// names, as the records stand at the call: its caller asks once the
+    /// leaves and joins of a word or of a whole read are told. The worker
+    /// that lost them is asked like any other, by its record as it stands:
+    /// a loss kept from a read that did not end is told no more once a
+    /// later object of that worker names the model again. An id the follow
+    /// holds no worker under is answered nothing: its leave told the
+    /// stages all.
+    ///
+    /// A worker is judged by the model ids it named where the follow took
+    /// it ([`Held::models`]): the ids of its cards, or the model it states
+    /// where it lists none. One that answers to a model by an alias alone
+    /// is not seen to name it. One the follow keeps no models of, its code
+    /// having panicked at the ask, names none. A worker of every role is
+    /// asked.
+    ///
+    /// The workers held are walked for an id that holds a worker beside
+    /// the one that lost the models, and for no other. An id of one worker
+    /// asks that worker's record alone, so a whole read over ids of one
+    /// worker each walks none.
+    fn left(&mut self) -> Vec<(WorkerId, Vec<String>)> {
+        let mut rows = mem::take(&mut self.lost);
+        // The losses of an id's workers stand together, in the order kept.
+        rows.sort_by_key(|&(id, ..)| id);
+        let mut left: Vec<(WorkerId, Vec<String>)> = Vec::new();
+        for (id, own, mut lost) in rows {
+            let Some(&held) = self.under.get(&id) else {
+                continue;
+            };
+            let mut ask = |worker: &Held| {
+                if let Some(named) = &worker.models {
+                    lost.retain(|model| !named.contains(model));
+                }
+            };
+            let own = own.and_then(|own| self.told.get(&own));
+            match own.filter(|own| held == 1 && own.id == id) {
+                Some(alone) => ask(alone),
+                None => {
+                    let under = self.told.values().filter(|worker| worker.id == id);
+                    under.for_each(ask);
+                }
+            }
+            match left.last_mut().filter(|(told, _)| *told == id) {
+                Some((_, models)) => {
+                    lost.retain(|model| !models.contains(model));
+                    models.append(&mut lost);
+                }
+                None => left.push((id, lost)),
+            }
+        }
+        left.retain(|(_, models)| !models.is_empty());
+        left
     }
 
     /// One worker more that the follow holds states `model` as its own
@@ -457,36 +526,52 @@ impl InProcess {
     /// | The registry's event | The stages are told |
     /// |---|---|
     /// | `Registered` | a join |
-    /// | `Removed` | a leave, under the id told at the worker's join |
-    /// | `Replaced` | nothing where the host states the id told of the new object and that object serves every model of the old one: the worker stands, with what the stages keep for it. Where the new object serves one of those models no more, the models it left ([`Membership::Left`]). Where the host states another id, a leave of the id told and a join of the new one. Nothing of an object the follow does not hold |
+    /// | `Removed` | a leave, under the id told at the worker's join. Where another worker is held under that id, no leave: the models the id left with this one |
+    /// | `Replaced` | nothing where the host states the id told of the new object and that object serves every model of the old one: the worker stands, with what the stages keep for it. Where the new object serves one of those models no more, the models its id left ([`Membership::Left`]): those no other worker held under the id names. Where the host states another id, a leave of the id told and a join of the new one; where another worker is held under the id told, no leave of it: the models it left with this one. Nothing of an object the follow does not hold |
     /// | `StatusChanged` | nothing: a decision reads a worker's status on its object |
     ///
     /// A worker removed and another registered at its address come as a
     /// `Removed` and a `Registered`: a leave, then a join. The records of
     /// sent prefixes forget the worker's id at a leave, at a join no leave
     /// came ahead of, at a replacement that takes a model from the worker,
-    /// and behind a whole read where it stands no more. A record under a
-    /// model that no worker that stands states as its own
-    /// ([`Worker::model_id`]) or lists by the id of a card leaves with its
-    /// places at the task's upkeep, once no list's table holds it. The
-    /// session table is told nothing, as at the two calls.
+    /// at each word of a model its id left, and behind a whole read where
+    /// it stands no more. A record under a model that no worker that
+    /// stands states as its own ([`Worker::model_id`]) or lists by the id
+    /// of a card leaves with its places at the task's upkeep, once no
+    /// list's table holds it. The session table is told nothing, as at
+    /// the two calls.
     ///
     /// An id names one worker. A worker registered under an id that
     /// another worker is held under is read as the id's next life: a leave
     /// and a join of the id, and the earlier worker's removal then tells
-    /// nothing. So is another worker registered under the registry's own
+    /// no leave. So is another worker registered under the registry's own
     /// id of a worker that is held. A registry can say a registration
     /// ahead of the removal it follows, and a removal tells a leave only
     /// of the worker the follow holds. A worker is the one held where it
     /// is the object held or keeps its state, which a replacement inherits
     /// and a registration builds anew ([`Worker::runtime_state`]).
     ///
+    /// While the follow holds two workers under one id, the id serves the
+    /// models either named when the follow took it ([`worker_model_ids`]:
+    /// the ids of its cards, so one that answers to a model by an alias
+    /// alone names none). The stages are told a model left once neither
+    /// names it, behind the leaves and joins of the registry's word: at a
+    /// replacement that takes it from one where the other names no such
+    /// model, and at the removal of the one that alone named it, or at
+    /// another id its host gives that one. The records of sent prefixes
+    /// forget the id at each such replacement all the same: what the id
+    /// was sent may be that worker's. They forget it at the word of such
+    /// a removal or of another id too, in every model's record: the
+    /// engine forgets an id at each word of a model that left.
+    ///
     /// The events are a broadcast, and a reader that falls behind loses
     /// the oldest: the task then reads the registry whole and tells what
     /// changed, and last the ids that stand ([`Membership::Snapshot`]),
     /// so a stage keeps nothing of a worker whose whole life the channel
     /// dropped. A worker that keeps no state and was replaced inside the
-    /// dropped events is told there as its next life. It reads whole
+    /// dropped events is told there as its next life. Of one that keeps
+    /// its state the read tells the models the id left, judged by the
+    /// models the worker named where the follow took it. It reads whole
     /// at its next upkeep behind every registration, replacement and
     /// removal of a host that states ids too: such a host may have stated
     /// an id of a worker and taken it back ahead of the word, and the read
@@ -544,6 +629,7 @@ impl InProcess {
                     owed: Vec::new(),
                     filling: false,
                     listing: Vec::new(),
+                    lost: Vec::new(),
                 })
             }
         };
@@ -775,25 +861,20 @@ impl InProcess {
                 if takes {
                     let was = held.map(|held| held.id);
                     let id = follow.id_of(&new);
-                    self.stands(follow, worker_id, &new, id, true);
+                    self.stands(follow, worker_id.clone(), &new, id, true);
                     // A worker that stands under its id and serves one of
-                    // its models no more keeps no place in that model's
-                    // record: the records forget it, and the stages are
-                    // told the models it left. A changed id was told as a
-                    // leave and a join, which forget it already. The
-                    // objects are asked under a catch, and a panic of their
-                    // code is read as a model lost that no word can name:
-                    // the records forget the worker and the stages hear
-                    // nothing.
+                    // its models no more: the records forget the id, and
+                    // the models wait for the stages' word (`Self::took`).
+                    // A changed id was told above: the old id's leave and
+                    // the new id's join, and where another worker stands
+                    // under the old id, the models this one named wait in
+                    // the leave's place. The objects are asked under a
+                    // catch, and a panic of their code is read as a model
+                    // lost that no word can name.
                     let lost = || lost_models(&worker_model_ids(&old), new.as_ref());
                     if was == Some(id) {
                         let lost = self.held(lost);
-                        if lost.as_ref().is_none_or(|lost| !lost.is_empty()) {
-                            self.affinity.forget(id);
-                        }
-                        if let Some(models) = lost.as_deref().filter(|lost| !lost.is_empty()) {
-                            self.tell(&Membership::Left { id, models });
-                        }
+                        self.took(follow, id, worker_id, lost);
                     }
                 }
                 // The lists of both objects' models were published again,
@@ -816,6 +897,7 @@ impl InProcess {
             }
             Err(RecvError::Closed) => return false,
         }
+        self.names_left(follow);
         // A host that states ids may have stated one of the word's worker
         // and taken it back ahead of the ask: the read owed here ends with
         // the ids that stand.
@@ -832,7 +914,10 @@ impl InProcess {
     /// worker's next life, heard ahead of the earlier one's removal or
     /// found by a whole read. Where another worker is held under `id`,
     /// this one is the id's next life too: a leave of `id` comes ahead of
-    /// its join, so the stages keep nothing of the earlier life.
+    /// its join, so the stages keep nothing of the earlier life. Where
+    /// the host names the worker another id and another worker stands
+    /// under the one it held, that id is told no leave: the models this
+    /// worker named wait for the stages' word ([`Self::unnamed`]).
     ///
     /// A join no leave comes ahead of starts with no sent prefixes all the
     /// same: the records forget the id first, so the worker inherits
@@ -879,7 +964,7 @@ impl InProcess {
             if was.id == id && (replaced || was.is(worker)) {
                 return;
             }
-            self.unnamed(follow, was.id);
+            self.unnamed(follow, was.id, was.models);
         }
         let held = follow.under.entry(id).or_insert(0);
         *held += 1;
@@ -896,7 +981,9 @@ impl InProcess {
     /// removal names the object it removed (`removed`): where the follow
     /// holds a worker of another life under `object`, the removal is of an
     /// earlier life, and tells nothing. A whole read names none: what the
-    /// follow holds and the read found no more is gone.
+    /// follow holds and the read found no more is gone. Where another
+    /// worker stands under the id, no leave of it: the models this worker
+    /// named wait for the stages' word ([`Self::unnamed`]).
     fn gone(&self, follow: &mut Follow, object: &ObjectId, removed: Option<&Arc<dyn Worker>>) {
         let earlier = |held: &Held| removed.is_some_and(|removed| !held.is(removed));
         if follow.told.get(object).is_some_and(earlier) {
@@ -904,19 +991,59 @@ impl InProcess {
         }
         if let Some(was) = follow.told.remove(object) {
             follow.states(was.first.as_deref(), false);
-            self.unnamed(follow, was.id);
+            self.unnamed(follow, was.id, was.models);
         }
     }
 
-    /// One worker fewer is held under `was`: a leave of it, once the
-    /// follow holds no worker under it.
-    fn unnamed(&self, follow: &mut Follow, was: WorkerId) {
+    /// One worker fewer is held under `was`, one that named `named` where
+    /// the follow took it: a leave of the id, once the follow holds no
+    /// worker under it. While another stands under it, the id is told no
+    /// leave, and the models wait for the stages' word: the id left those
+    /// that no worker still held under it names ([`Self::names_left`]).
+    /// Nothing waits where the follow kept no models of the worker.
+    fn unnamed(&self, follow: &mut Follow, was: WorkerId, named: Option<Vec<String>>) {
         match follow.under.get_mut(&was) {
-            Some(held) if *held > 1 => *held -= 1,
+            Some(held) if *held > 1 => {
+                *held -= 1;
+                follow.lost.extend(named.map(|named| (was, None, named)));
+            }
             _ => {
                 follow.under.remove(&was);
                 self.left(was);
             }
+        }
+    }
+
+    /// A worker that stands under `id`, which the registry knows as `own`,
+    /// serves `lost` no more, by a replacement told or found. The records
+    /// of sent prefixes are kept by id, and what the id was sent may be
+    /// this worker's: they forget the id here, whatever another worker
+    /// under it names. The models wait for the stages' word
+    /// ([`Self::names_left`]). `lost` is none where the objects' code
+    /// panicked at the ask, or the follow kept no models of the worker: a
+    /// model lost that no word can name, so the records forget the id and
+    /// the stages hear nothing.
+    fn took(&self, follow: &mut Follow, id: WorkerId, own: ObjectId, lost: Option<Vec<String>>) {
+        if lost.as_ref().is_none_or(|lost| !lost.is_empty()) {
+            self.affinity.forget(id);
+        }
+        let lost = lost.filter(|lost| !lost.is_empty());
+        follow.lost.extend(lost.map(|lost| (id, Some(own), lost)));
+    }
+
+    /// Tells the stages the models each id left, one word an id
+    /// ([`Membership::Left`]), by the follow's answer ([`Follow::left`]).
+    /// A word of the registry asks it once its leaves and joins are told,
+    /// and a whole read ahead of the ids that stand. So a worker is judged
+    /// against the records as the word or the read leaves them, in
+    /// whatever order a read visits the workers. A change of id tells the
+    /// models the old id left behind the new id's join.
+    fn names_left(&self, follow: &mut Follow) {
+        for (id, models) in follow.left() {
+            self.tell(&Membership::Left {
+                id,
+                models: &models,
+            });
         }
     }
 
@@ -931,12 +1058,16 @@ impl InProcess {
     /// registry id the follow holds is the worker held where it is the
     /// object held or keeps its state, and the worker's next life
     /// otherwise: a worker that keeps no state and was replaced inside the
-    /// dropped events is told as a next life. One that keeps its state and
-    /// was replaced there is told to no stage, and the records of sent
-    /// prefixes forget it where the object found serves a model of the
-    /// object held no more: one of the models that object named where the
-    /// follow took it, so a model its cards gained in place since is not
-    /// judged. The host is asked of every worker ahead of the first word.
+    /// dropped events is told as a next life. Where one that keeps its
+    /// state was replaced there by an object that serves a model of the
+    /// object held no more, the records of sent prefixes forget its id,
+    /// and the stages are told the models the id left
+    /// ([`Self::names_left`]), ahead of the ids that stand. The models
+    /// judged are those the object held named where the follow took it: a
+    /// model its cards gained in place since is not judged, and one they
+    /// dropped in place since is told here, where the replacement's own
+    /// word would not tell it. The host is asked of every worker ahead of
+    /// the first word.
     fn read_whole(&self, follow: &mut Follow) {
         follow.listing.clear();
         let standing = follow.registry.standing().into_iter();
@@ -955,18 +1086,18 @@ impl InProcess {
             // Another object of the life held, with no word of its
             // replacement: the read found it ahead of the word, or the word
             // was dropped. It is asked for the models the worker was held
-            // with, as the word's arm asks: a panic is read as a model lost.
-            let lost = |was: &Held| {
-                let held = was.models.as_ref();
-                let asked = || held.is_none_or(|ids| !lost_models(ids, worker.as_ref()).is_empty());
-                let found = was.id == id && !was.holds(&worker) && was.is(&worker);
-                found && self.held(asked).unwrap_or(true)
-            };
-            if follow.told.get(&object).is_some_and(lost) {
-                self.affinity.forget(id);
+            // with, and they go the way of the word's arm (`Self::took`):
+            // a panic is read as a model lost that no word can name, and
+            // so is a worker the follow kept no models of.
+            let found = |was: &&Held| was.id == id && !was.holds(&worker) && was.is(&worker);
+            if let Some(was) = follow.told.get(&object).filter(found) {
+                let asked = || Some(lost_models(was.models.as_ref()?, worker.as_ref()));
+                let lost = self.held(asked).flatten();
+                self.took(follow, id, object.clone(), lost);
             }
             self.stands(follow, object, &worker, id, false);
         }
+        self.names_left(follow);
         let standing: Vec<WorkerId> = follow.under.keys().copied().collect();
         self.tell(&Membership::Snapshot(&standing));
     }

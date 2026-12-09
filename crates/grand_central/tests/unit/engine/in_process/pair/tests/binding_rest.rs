@@ -31,7 +31,7 @@ pub(super) fn beside(mine: &str, other: &str) -> PolicySpec {
 
 /// The requests in flight that the calling thread's last pair decision
 /// wrote into its rows, a side: none where no worker object was read.
-fn counts_read() -> [u32; 2] {
+pub(super) fn counts_read() -> [u32; 2] {
     BUFFERS.with_borrow(|buffers| {
         let read = |rows: &[Candidate]| rows.iter().map(|row| row.in_flight).sum();
         [read(buffers.rows[0].rows()), read(buffers.rows[1].rows())]

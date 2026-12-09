@@ -13,6 +13,7 @@ use crate::{
     engine::{Candidate, Constraints, Filter, RequestFacts},
 };
 
+mod audited;
 mod on_file;
 #[cfg(target_os = "linux")]
 mod search;
@@ -93,7 +94,7 @@ fn generations() -> (Arc<MemoryStore>, DocumentManager) {
 #[test]
 fn a_document_applied_through_the_door_stands_with_its_lists() {
     let (store, generations) = generations();
-    let document = format!("{RANDOM}view:\n  engines: [alpha]\n");
+    let document = format!("{RANDOM}view:\n  runtimes: [alpha]\n");
     yaml(&generations, document).expect("a valid document");
     let outside =
         |family: &str| store.deciding(|world| world.spec().lists().outside(family, Some("west")));
@@ -1176,6 +1177,7 @@ fn a_followed_generations_entry_tells_its_number_under_both_locks() {
         document: RANDOM.into(),
         format: Format::Yaml,
         applied: SystemTime::now(),
+        audit: None,
     };
     let told = RefCell::new(Vec::new());
     let entered = turn.enter(None, next.expect("above none"), kept, |number, stands| {

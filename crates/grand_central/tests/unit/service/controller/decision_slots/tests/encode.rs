@@ -60,20 +60,23 @@ pub(crate) fn encode_plan() -> AppliedSpec {
 }
 
 /// What a member of the cases states beside its role: the wires it is
-/// dialed on, the one gateway that dials it where one alone does, and
-/// whether it states its end of the encode handoff.
+/// dialed on, the one gateway that dials it where one alone does, whether
+/// it states its end of the encode handoff, and whether it takes images.
 #[derive(Clone, Copy)]
 pub(crate) struct Stated {
     pub(crate) wires: WireModes,
     pub(crate) only: Option<GatewayId>,
     pub(crate) pushes: bool,
+    pub(crate) vision: bool,
 }
 
-/// A member every gateway dials on the HTTP wire, with its end stated.
+/// A member every gateway dials on the HTTP wire, with its end stated,
+/// that takes no images.
 pub(crate) const PUSHING: Stated = Stated {
     wires: WireModes::HTTP,
     only: None,
     pushes: true,
+    vision: false,
 };
 
 /// A ready member `name` of `model` in `role` that states `stated`,
@@ -104,10 +107,22 @@ pub(crate) fn member_stating(
     store: &MemoryStore,
     objects: &Objects<Members>,
     model: &str,
-    (name, role): (&str, Role),
+    member: (&str, Role),
     stated: Stated,
     demands: DemandFacts,
 ) -> WorkerId {
+    written_ready(store, objects, member_facts(model, member, stated, demands))
+}
+
+/// The facts [`member_stating`] writes of its member. A case that states
+/// more of a member, as an encoder that processes references, changes
+/// them and writes them itself ([`written_ready`]).
+pub(crate) fn member_facts(
+    model: &str,
+    (name, role): (&str, Role),
+    stated: Stated,
+    demands: DemandFacts,
+) -> WorkerFacts {
     let key = format!("http://{name}:8000");
     let encode = match role {
         Role::Encode | Role::Prefill if stated.pushes => EncodeOffer {
@@ -120,7 +135,7 @@ pub(crate) fn member_stating(
         },
         _ => EncodeOffer::default(),
     };
-    let facts = WorkerFacts {
+    WorkerFacts {
         key: key.clone(),
         engine: key,
         engine_kind: "one".to_owned(),
@@ -132,10 +147,10 @@ pub(crate) fn member_stating(
         max_running: Some(4),
         reachable_from: stated.only.map_or(Reachability::Any, Reachability::Gateway),
         encode,
+        vision: stated.vision,
         demand_facts: demands,
         ..WorkerFacts::default()
-    };
-    written_ready(store, objects, facts)
+    }
 }
 
 /// The `n`th encode request's frame for `model`: a frame of the encode
@@ -266,6 +281,157 @@ async fn a_served_frame_with_items_is_not_decided_alone_under_a_plan_that_pairs_
     }
     assert_eq!(bed.store.live(GATEWAY), 1, "nothing more is filed");
     assert_eq!(bed.counts.pair_sides.load(Ordering::Relaxed), 0);
+}
+
+/// An encode request whose gateway awaits its item's encode ahead of the
+/// pair's send says the pair's dispatch behind the time its lease has for
+/// one. The deadline's sweep ends both sides and gives their counts back.
+/// The late dispatch files the pair's lease again: the controller counts
+/// the request on both of its workers while it runs, and each side's end
+/// is a lease's end.
+#[tokio::test]
+async fn an_encode_requests_pair_sent_behind_its_dispatch_deadline_is_counted_while_it_runs() {
+    use std::time::Duration;
+
+    use super::{settled, Hand};
+    use crate::{
+        service::controller::lifecycle::{
+            self,
+            tests::{a_completed, a_dispatched, completed},
+        },
+        tracking::lease::DISPATCH_TTL,
+    };
+    let mut bed = bed(Some(encode_plan()), true, (2, 8), []);
+    let member =
+        |name: &str, role| member_of(&bed.store, &bed.reads.objects, ENCODED, name, role, PUSHING);
+    let p = member("ep0", Role::Prefill);
+    let d = member("ed0", Role::Decode);
+    member("ee0", Role::Encode);
+    let answer = bed
+        .ask(frame_of(ENCODED, 1, 1, WireModes::NONE, None))
+        .await;
+    let (_, sides) = pair_of(&answer);
+    let id = sides.first().expect("a lease a side").0;
+    assert_eq!(booked(&bed, [p, d]), [1, 1]);
+
+    // No dispatch is said inside the lease's time: the sweep ends the
+    // pair, where the pair's decider rests.
+    let end = bed.script.taken + DISPATCH_TTL + Duration::from_secs(1);
+    settled(|| {
+        drop(bed.store.expire(end));
+        bed.store.live(GATEWAY) == 0
+    })
+    .await;
+    assert_eq!(
+        booked(&bed, [p, d]),
+        [0, 0],
+        "the end gave both counts back"
+    );
+
+    // The pair is sent at last, the prefill's first.
+    let (hand, late) = (Hand::new(GATEWAY), end + Duration::from_secs(30));
+    for side in [proto::Side::Prefill, proto::Side::Decode] {
+        let frame = proto::Dispatched {
+            side: side.into(),
+            ..a_dispatched(id)
+        };
+        lifecycle::dispatched(&bed.store, &hand, &frame, late).expect("the frame reads");
+    }
+    settled(|| booked(&bed, [p, d]) == [1, 1]).await;
+    assert_eq!(bed.store.live(GATEWAY), 1, "the pair is on file again");
+
+    for (side, served) in [(proto::Side::Prefill, p), (proto::Side::Decode, d)] {
+        let frame = proto::Completed {
+            side: side.into(),
+            ..a_completed(id, served)
+        };
+        completed(&bed.store, &hand, &frame).expect("the frame reads");
+    }
+    settled(|| booked(&bed, [p, d]) == [0, 0]).await;
+    assert_eq!(bed.store.live(GATEWAY), 0, "each side's end is a lease's");
+}
+
+/// An encode request whose gateway says its encode out, as the crate's
+/// client says it where it places the request by the controller's answer,
+/// keeps its pair's lease while the encode runs. The deadline's sweep
+/// passes the lease a second past its time and ten minutes behind its
+/// issue and ends neither side: the controller counts the request on both
+/// of its workers all the while. The pair is sent at last, and each
+/// side's end is a lease's end.
+#[tokio::test]
+async fn an_encode_request_whose_encode_is_out_is_counted_through_its_encode() {
+    use std::time::Duration;
+
+    use super::{settled, Hand};
+    use crate::{
+        service::controller::lifecycle::{
+            self,
+            tests::{a_completed, a_dispatched, completed},
+        },
+        tracking::lease::{LeaseId, DISPATCH_TTL},
+    };
+    let mut bed = bed(Some(encode_plan()), true, (2, 8), []);
+    let member =
+        |name: &str, role| member_of(&bed.store, &bed.reads.objects, ENCODED, name, role, PUSHING);
+    let p = member("ep0", Role::Prefill);
+    let d = member("ed0", Role::Decode);
+    member("ee0", Role::Encode);
+    let answer = bed
+        .ask(frame_of(ENCODED, 1, 1, WireModes::NONE, None))
+        .await;
+    let (_, sides) = pair_of(&answer);
+    let id = sides.first().expect("a lease a side").0;
+    assert_eq!(booked(&bed, [p, d]), [1, 1]);
+
+    // The gateway takes the answer inside the lease's time, and says the
+    // encode side's dispatch there.
+    let hand = Hand::new(GATEWAY);
+    let out = proto::Dispatched {
+        side: proto::Side::Encode.into(),
+        ..a_dispatched(id)
+    };
+    let taken = bed.script.taken + Duration::from_secs(1);
+    lifecycle::dispatched(&bed.store, &hand, &out, taken).expect("the frame reads");
+
+    // The encode outlasts the lease's time, and runs ten minutes: each
+    // sweep passes the lease, writes its deadline a span on and ends
+    // nothing, where the pair's decider rests.
+    let deadline = || {
+        let filed = bed.store.get(GATEWAY, LeaseId(id));
+        filed.map(|filed| filed.dispatch_deadline)
+    };
+    for behind in [
+        DISPATCH_TTL + Duration::from_secs(1),
+        Duration::from_secs(600),
+    ] {
+        let at = bed.script.taken + behind;
+        settled(|| {
+            drop(bed.store.expire(at));
+            deadline() == Some(at + DISPATCH_TTL)
+        })
+        .await;
+        assert_eq!(bed.store.live(GATEWAY), 1, "the pair stands on file");
+        assert_eq!(booked(&bed, [p, d]), [1, 1], "with both its counts");
+    }
+
+    // The pair is sent at last, the prefill's first, and ends.
+    let late = bed.script.taken + Duration::from_secs(601);
+    for side in [proto::Side::Prefill, proto::Side::Decode] {
+        let frame = proto::Dispatched {
+            side: side.into(),
+            ..a_dispatched(id)
+        };
+        lifecycle::dispatched(&bed.store, &hand, &frame, late).expect("the frame reads");
+    }
+    for (side, served) in [(proto::Side::Prefill, p), (proto::Side::Decode, d)] {
+        let frame = proto::Completed {
+            side: side.into(),
+            ..a_completed(id, served)
+        };
+        completed(&bed.store, &hand, &frame).expect("the frame reads");
+    }
+    settled(|| booked(&bed, [p, d]) == [0, 0]).await;
+    assert_eq!(bed.store.live(GATEWAY), 0, "each side's end is a lease's");
 }
 
 /// An encode request's pair is filed as a pair's is, each side under its

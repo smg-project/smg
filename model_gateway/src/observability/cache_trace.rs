@@ -13,7 +13,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use http::HeaderMap;
+use http::{HeaderMap, HeaderName};
 use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::{json, Value};
 use smg_worker::identity::basic::Worker;
@@ -155,7 +155,7 @@ pub(crate) fn configured() -> bool {
 
 /// The request header that asks for this one request's decision record in
 /// the response, whatever the process switches say and with no log line.
-pub(crate) const REQUEST_HEADER: &str = "x-smg-cache-trace";
+pub(crate) const REQUEST_HEADER: HeaderName = HeaderName::from_static("x-smg-cache-trace");
 
 /// Whether the request asked for its decision record (`x-smg-cache-trace: 1`).
 pub(crate) fn requested(headers: Option<&HeaderMap>) -> bool {

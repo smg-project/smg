@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use rustls::crypto::ring;
 use serde_json::json;
 use smg_data_connector::{
     AddedAtSequence, ConversationItemId, ConversationStorage, MemoryConversationItemStorage,
@@ -9,18 +8,7 @@ use smg_data_connector::{
 use smg_mcp::{McpConfig, McpOrchestrator};
 
 use super::*;
-use crate::openai::context::{ResponsesComponents, SharedComponents};
-
-/// The tests' HTTP client, the process-level TLS crypto provider
-/// installed first; the loader under test sends nothing with it.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a test binary's client factory; the process TLS crypto provider is installed first"
-)]
-fn client() -> reqwest::Client {
-    let _ = ring::default_provider().install_default();
-    reqwest::Client::new()
-}
+use crate::openai::context::ResponsesComponents;
 
 /// The components of one router over in-memory stores, with the
 /// conversation `conv_1`.
@@ -35,7 +23,6 @@ async fn components() -> ResponsesComponents {
         .await
         .expect("the conversation is created");
     ResponsesComponents {
-        shared: Arc::new(SharedComponents { client: client() }),
         mcp_orchestrator: Arc::new(
             McpOrchestrator::new(McpConfig::default())
                 .await

@@ -10,8 +10,23 @@
 //! A frame is read whole before its first write. One that reads wrong is
 //! refused by its field's name and writes nothing. A lease the store does
 //! not hold is no error: its dispatch deadline may have ended it. Nor is a
-//! ticket: this build issues none, so the one a `Released` names is one it
-//! does not hold.
+//! ticket the engine's file holds no more. A ticket a `Released` names is
+//! given up there, where its gateway still holds it ([`released`]).
+//!
+//! A `Dispatched` said behind that deadline's end is not lost while the
+//! lease's file remembers the lease: for 120 seconds from that end, and
+//! the last 4,096 such leases of the file at most. The file holds the
+//! lease again, each side that waited booked, and the engine hears each
+//! side's issue again ahead of the dispatch ([`lease_words`]). A
+//! `Completed` or a `Released` that names a remembered lease finds none.
+//!
+//! A `Dispatched` that names the encode side of a pair's lease dispatches
+//! no side: it says that the request's encode is out ahead of its pair.
+//! Met while the pair's prefill waits, it keeps the lease past its
+//! dispatch deadline until the prefill's own `Dispatched`, a `Released`,
+//! or the end of its gateway. It books nothing more, and no stage hears
+//! it. A gateway built on this crate's client says it where it places an
+//! encode request by its controller's answer.
 //!
 //! What a frame says of a lease is handed to the leases' file, never
 //! written by its session ([`MemoryStore::hand`]): the file's decider
@@ -85,7 +100,7 @@ use crate::{
         completed::Class,
         released::{Reason, What},
     },
-    store::{Hand, MemoryStore, Sides, StoreSnapshot},
+    store::{GatewayId, Hand, MemoryStore, Sides, StoreSnapshot},
     tracking::lease::{Dispatch, LeaseId, Outcome, ReleaseReason, Said, Side, TransportClass},
     worker_host::{Members, Objects},
 };
@@ -137,9 +152,13 @@ pub(crate) fn completed(
 }
 
 /// A `Released` frame: the gateway gives its lease up, on one side or on
-/// every side. A ticket is no error and writes nothing: a ticket this
-/// build never issued is a ticket not on file. Under a gateway's own id
-/// the frame is handed to no file ([`own`]).
+/// every side. Under a gateway's own id the frame is handed to no file
+/// ([`own`]).
+///
+/// A ticket holds no lease, so no file is handed it: the engine's file of
+/// tickets ends it here, at the word of the hand's gateway. A turn it held
+/// frees what it booked, and the tickets behind it move up. A ticket that
+/// another gateway holds stands. One on file no more is no error.
 ///
 /// # Errors
 ///
@@ -151,10 +170,26 @@ pub(crate) fn released(
     frame: &proto::Released,
 ) -> Result<(), Status> {
     let (lease, side, reason) = release(frame)?;
-    if let Some(lease) = lease.filter(|&lease| !own(lease)) {
-        store.hand(hand, lease, Said::Released(side, reason));
+    match lease {
+        Some(lease) if own(lease) => {}
+        Some(lease) => store.hand(hand, lease, Said::Released(side, reason)),
+        // No lease: the frame names a ticket.
+        None => {
+            if let Some(What::Ticket(ticket)) = frame.what {
+                ticket_given_up(store, hand.gateway(), ticket);
+            }
+        }
     }
     Ok(())
+}
+
+/// Gives up `ticket` in the engine's file at the word of `gateway`: its
+/// `Released` names the ticket, or the answer that minted it did not
+/// leave. Such an answer tells its gateway no number, so nobody holds the
+/// ticket. It would keep its place to its turn, and that turn's booking
+/// to the dispatch deadline.
+pub(crate) fn ticket_given_up(store: &MemoryStore, gateway: GatewayId, ticket: u64) {
+    store.with_snapshot(|world| world.front().given_up_by(gateway, ticket));
 }
 
 /// Whether `lease` is a gateway's own id ([`LeaseId::OWN`]): one the
@@ -163,7 +198,7 @@ pub(crate) fn released(
 /// such an id. A frame under one is handed to no file: none could find a
 /// lease, and each would take a slot of a file's ring, where a full ring
 /// holds its hand.
-const fn own(lease: LeaseId) -> bool {
+pub(super) const fn own(lease: LeaseId) -> bool {
     lease.0 & LeaseId::OWN != 0
 }
 
@@ -250,7 +285,8 @@ fn ended(objects: &Objects<Members>, found: &Sides, outcome: &Outcome) {
 /// The session's count stands in the place of the lease's (`said`): what
 /// such an end records is bounded there ([`OwnFailed::record`]), and the
 /// answer is that call's. An end that added a row to the count holds the
-/// count to the holder's rows behind it ([`OwnFailed::held_to`]).
+/// count to the holder's rows behind it ([`OwnFailed::held_to`]). The
+/// count does both in one call ([`OwnFailed::record_held`]).
 ///
 /// Its caller is the session that read the frame, and holds no file's
 /// turn. The holder's table is read for the lookup alone and is let go
@@ -274,12 +310,7 @@ fn ended_own(
         );
         return None;
     };
-    let rows = said.in_a_row.len();
-    let named = said.record(&*worker, outcome.served, status);
-    if said.in_a_row.len() > rows {
-        said.held_to(objects);
-    }
-    named
+    said.record_held(objects, &*worker, outcome.served, status)
 }
 
 /// What one session recorded of its gateway's failed ends under own ids
@@ -329,6 +360,24 @@ impl Row {
 }
 
 impl OwnFailed {
+    /// Records an end under an own id ([`Self::record`]), and holds the
+    /// count to the rows of `objects` behind an end that added a row
+    /// ([`Self::held_to`]). The answer is the record's.
+    fn record_held(
+        &mut self,
+        objects: &Objects<Members>,
+        worker: &dyn Worker,
+        id: WorkerId,
+        status: u16,
+    ) -> Option<WorkerId> {
+        let rows = self.in_a_row.len();
+        let named = self.record(worker, id, status);
+        if self.in_a_row.len() > rows {
+            self.held_to(objects);
+        }
+        named
+    }
+
     /// Records an end under an own id on the breaker of `worker`, the
     /// object of the row `id`, under the status `status`, inside the
     /// session's bound.
@@ -585,6 +634,9 @@ fn outcome(frame: &proto::Completed) -> Result<(LeaseId, Outcome), Status> {
             tokens_in: frame.tokens_in,
             tokens_out: frame.tokens_out,
             duration_micros: frame.duration_micros,
+            // A gateway built before the field states none: zero, and the
+            // input counts as uncached, whole.
+            tokens_cached: frame.tokens_cached,
         },
     ))
 }
@@ -645,6 +697,7 @@ fn reason(number: i32) -> Result<ReleaseReason, Status> {
         Ok(Reason::CommitFailed) => Ok(ReleaseReason::CommitFailed),
         Ok(Reason::Expired) => Ok(ReleaseReason::Expired),
         Ok(Reason::WorkerRemoved) => Ok(ReleaseReason::WorkerRemoved),
+        Ok(Reason::Preempted) => Ok(ReleaseReason::Preempted),
         Ok(Reason::Unspecified) | Err(_) => Err(none("Released.reason", number)),
     }
 }

@@ -94,14 +94,19 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::RoutingState};
 
-use super::{keys, overlap, place::Made, Loaded, PoolMembers};
+use super::{
+    keys,
+    made::Made,
+    overlap::{self, Keeps, Lending, Room},
+    Loaded, PoolMembers,
+};
 use crate::{
     document::AppliedSpec,
     engine::{
         decision::{Decision, Shed, ShedReason, Trace, NO_STAGE, SUBSET_HINT, WIRES},
         decision_engine::{AlonePick, DecideOutcome, Leased, Plain, Request, RequestMaker},
         demands::UnmetDemand,
-        framework::{AloneAsks, Engine, RowTest},
+        framework::{undecided, AloneAsks, Engine, RowTest},
         lease_events,
         records::{self, PoolRecords},
         sticky_sessions::SessionVerdict,
@@ -172,6 +177,14 @@ pub(super) enum Ahead {
     /// over them and makes no request
     /// ([`Loaded::decide_bare`](super::Loaded::decide_bare)).
     Bare,
+    /// The request's place is a charged one: one pick's but for the charge
+    /// of its binding's admission ([`AloneAsks::Charged`]). Nothing was
+    /// picked. The call that places a request charges a request it states
+    /// itself and then picks ([`charged`]). Any other request is made, as
+    /// under [`Self::Made`]. It names no profile: a variant that carried
+    /// one cost every caller of the short path four or five instructions,
+    /// counted with Callgrind, so the charged road reads the word again.
+    Charged,
     /// The request is made and takes the whole pass ([`decide`]).
     Made,
 }
@@ -183,7 +196,10 @@ pub(super) enum Ahead {
 /// decided by one pick, a worker of the list is not dialed on a wire it
 /// states, or the pick's rule finds no eligible worker. That pass reads a
 /// request made ([`Ahead::Made`]), but at a place whose decision reads of
-/// a request its seed and the instant alone ([`Ahead::Bare`]). Its caller
+/// a request its seed and the instant alone ([`Ahead::Bare`]). At a
+/// charged place it picks nothing and says so ([`Ahead::Charged`]): the
+/// list's one word names such a place, and a request of any other place
+/// reads no word for it. Its caller
 /// asks no list's value for a request of another phase.
 ///
 /// The pick is the profile's picker's, for every plain request of a place
@@ -215,17 +231,17 @@ pub(super) enum Ahead {
 /// pick is built here.
 /// Under a document that takes no word on a lease the place is the whole
 /// answer. Under one whose session table alone takes a word it is the whole
-/// answer where its worker reads ready a second time ([`still_ready`]): the
-/// table has no word for a pick made under a binding that states no rule,
-/// or for a request that states no key of its rule, as a whole pass's
-/// lease has it ([`issued`]). Any other pick is noted ([`noted`]).
+/// answer too, on the pick's one read of its worker: the table has no word
+/// for a pick made under a binding that states no rule, or for a request
+/// that states no key of its rule, as a whole pass's lease has it
+/// ([`issued`]). Any other pick is noted ([`noted`]).
 pub(super) fn alone(
     own: Loaded<'_, '_>,
     maker: &(impl RequestMaker + ?Sized),
     plain: Plain,
     members: &PoolMembers,
 ) -> Ahead {
-    alone_by(own, maker.model(), plain, members, |spec, by_client| {
+    alone_by(own, maker.model(), plain, members, |spec, _, by_client| {
         maker.states_session_key(spec) || (by_client && maker.states_client_key(spec))
     })
 }
@@ -233,19 +249,23 @@ pub(super) fn alone(
 /// [`alone`] by what a request states, for a caller that holds no maker of
 /// it: its `model`, and `states_key`, whether it states a key of its
 /// place's. The word is asked at the three kinds of place that ask a key and
-/// nowhere else, with the document and with whether a client's value
-/// counts behind a session's key (a ring's place). [`alone`] answers it by
-/// its maker. The call that picks a place ahead of its own maker
-/// ([`super::place`]) answers yes, so a request of such a place is handed
-/// to its decision: that call picks under a document none of whose places
-/// asks a key.
+/// nowhere else, with the document, the place of the request's binding in
+/// it where the list keeps one ([`PoolMembers::alone_at`]) and whether a
+/// client's value counts behind a session's key (a ring's place). [`alone`]
+/// answers it by its maker. The call that picks a place ahead of its own
+/// maker ([`super::place`]) answers yes under a document none of whose
+/// places asks a key, so a request of such a place is handed to its
+/// decision. Under a document that has a key asked first it answers by the
+/// sources of the binding at that place, with no second lookup of the
+/// model's binding, and by the model where it is handed no place. It keeps
+/// what it derived for the request's making.
 #[inline]
 pub(super) fn alone_by(
     own: Loaded<'_, '_>,
     model: &str,
     plain: Plain,
     members: &PoolMembers,
-    states_key: impl FnOnce(&AppliedSpec, bool) -> bool,
+    states_key: impl FnOnce(&AppliedSpec, Option<u32>, bool) -> bool,
 ) -> Ahead {
     debug_assert_eq!(plain.phase, Phase::Single, "a single request's");
     // The whole pass declines such a list by name.
@@ -253,7 +273,8 @@ pub(super) fn alone_by(
         return Ahead::Made;
     }
     let spec = &own.document.spec;
-    let Some((profile, asks)) = members.alone(spec, model) else {
+    let (word, at) = members.alone_at(spec, model);
+    let Some((profile, asks)) = word else {
         return Ahead::Made;
     };
     let eligible = |state: RoutingState| state.eligible();
@@ -265,7 +286,7 @@ pub(super) fn alone_by(
         // key is the rule's: the maker says which this is. Both places end
         // in one call of the pick.
         AloneAsks::Nothing | AloneAsks::SessionKeyByPicker => {
-            if asks == AloneAsks::SessionKeyByPicker && states_key(spec, false) {
+            if asks == AloneAsks::SessionKeyByPicker && states_key(spec, at, false) {
                 return Ahead::Made;
             }
             let Some(position) = own.pick_ahead(profile, members, eligible) else {
@@ -276,6 +297,8 @@ pub(super) fn alone_by(
         // No pick decides the place: its whole decision does, over the
         // request's bare facts where the caller holds them.
         AloneAsks::Bare => return Ahead::Bare,
+        // The charge comes ahead of the pick, and it is the caller's.
+        AloneAsks::Charged => return Ahead::Charged,
         // The rule's assignment decides a request with no key, and the
         // rule itself one that states a key: the maker says which this is.
         // The ring ranks no row for a request that states no key it
@@ -285,7 +308,7 @@ pub(super) fn alone_by(
         // Both places end in one call of the draws. Two calls of them
         // stand out of line, 19 instructions a pick.
         AloneAsks::SessionKey | AloneAsks::RingKey => {
-            if states_key(spec, asks == AloneAsks::RingKey) {
+            if states_key(spec, at, asks == AloneAsks::RingKey) {
                 return Ahead::Made;
             }
             let Some(position) = own.pick_assigned(members, eligible) else {
@@ -304,9 +327,208 @@ pub(super) fn alone_by(
     })
 }
 
+/// The pick of a plain single request of a place whose binding asks
+/// nothing but its labels, under one of the crate's own pickers that pick
+/// among a part of a list ([`PoolMembers::labelled`], [`super::OwnPicker`]): the
+/// place in `members` of a worker of the list's cut for the binding's mask
+/// ([`PoolRecords::cut_at`]), and the profile whose pick it is. `None`
+/// where the place of `model` is no such place, and where the request is
+/// made for another cause, named below.
+///
+/// It picks a place whose request is charged nothing: a place under a
+/// limit answers `None`, since the list keeps that place's word apart
+/// ([`PoolMembers::labelled_charged`]). That place is picked by the same
+/// body ([`labelled_by`]), for a caller that read its word and charged
+/// the request ahead of the pick ([`labelled_charged`]). The body stands
+/// in line in both: the pick that is charged nothing tests nothing of the
+/// other's, and the charged one reads its word once.
+///
+/// The decision's pass asks it behind the short path ([`alone`]), where
+/// that path answered that the request is made ([`Ahead::Made`]), under a
+/// document that names such a place
+/// ([`InForce::picks_labelled`](super::document::InForce::picks_labelled)),
+/// for a request the engine's own call states
+/// ([`Loaded::placed_or`](super::Loaded::placed_or)). So the
+/// short path is the one it was, word and body: a request of a place one
+/// pick decides runs what it ran. A host's own maker makes its request of
+/// a labelled place, as before, and the entry of such a host holds none of
+/// this. The call that picks a place ahead of its own maker
+/// ([`super::place`]) asks none of it either: it picks under a document
+/// whose every single place one pick decides, for every request or for
+/// one that states no key, and a labelled place is none
+/// ([`Engine::singles_alone`](crate::engine::Engine::singles_alone)).
+///
+/// The rotation takes the cut's turn ([`Loaded::pick_cut`]): one step of the
+/// rotation of the set of the cut's every row, and one read of the worker
+/// the turn lands on. A whole decision held to the cut turns that rotation
+/// where it keeps every row of it. So while every labelled worker is
+/// eligible, a pick and a request made take the turns of one rotation. A
+/// turn that lands on a worker that is not eligible is left to the pass
+/// over the cut: the workers that pass take turns by the rotation of
+/// their own set, the one a whole decision turns among them.
+///
+/// Under the picker that picks in a list's order, and under one that
+/// draws, the pick is the picker's own over the cut
+/// ([`Loaded::pick_cut_alone`]). The first names the cut's first worker
+/// that is eligible, as a whole decision held to the cut names it. The
+/// second draws among the cut's workers and reads the ones its draws land
+/// on: a uniform draw over the eligible ones, as a whole decision held to
+/// the cut draws among the rows it keeps. That decision draws by the
+/// request's seed, and the pick by the calling thread's own sequence, as
+/// the pick of a place that lists no label does. A pick names no
+/// alternate.
+///
+/// A pick leaves no record, so under a document that keeps a sample or
+/// takes a word on a lease the request is made, as before: the document's
+/// word is no, and this is not asked. So is one whose cut holds no
+/// eligible worker: its shed is the made road's to name. So is one whose
+/// draws all land on workers that are not eligible. So is one that
+/// states a wire a worker of the list is not dialed on: the whole pass
+/// declines such a list by name, as the short path leaves it.
+///
+/// A request made for another cause is asked one read of its list here
+/// and nothing more, behind the list's first request that asks
+/// ([`PoolMembers::skips_labelled`]). That first request reads the word
+/// below, and the list keeps it, as before. Where its model is the
+/// list's first, its single place is no labelled one, and no request of
+/// another model came over the list, every later answer is `None` ahead
+/// of the word: no word of this pick is read, and no name is compared.
+///
+/// The rotation's place is told by one test of the list's word, where the
+/// word was tested for a place, and its turn runs as it ran. Every other
+/// answer of the word is read behind that test, out of line
+/// ([`labelled_alone`]).
+///
+/// Out of line, and marked cold for its place in its caller's code alone:
+/// the paths of a pick and of a request made are laid as they were, and a
+/// request of a place that lists no label runs none of this.
+#[cold]
+#[inline(never)]
+pub(super) fn labelled(
+    own: Loaded<'_, '_>,
+    model: &str,
+    plain: Plain,
+    members: &PoolMembers,
+) -> Option<AlonePick> {
+    debug_assert!(
+        own.document.picks_labelled && !own.document.leases_or_samples,
+        "asked under a document one pick decides a labelled place of"
+    );
+    // The list's first request asked, and its requests are all of a model
+    // whose place is no labelled one: no word is read, no name compared.
+    if members.skips_labelled() {
+        return None;
+    }
+    if !plain.wires.is_empty() && !plain.wires.contains(members.wires()) {
+        return None;
+    }
+    let word = members.labelled(&own.document.spec, model);
+    labelled_by(own, members, word, |state| state.eligible())
+}
+
+/// [`labelled`] at a labelled place under a limit, by `word`, the list's
+/// word of that place ([`PoolMembers::labelled_charged`]). Its caller
+/// read the word, tested the request's wires and charged the request
+/// ahead of this pick ([`labelled_made`](super::place::labelled_made)):
+/// the word is read once a request, and nothing is tested twice.
+pub(super) fn labelled_charged(
+    own: Loaded<'_, '_>,
+    word: super::LabelledWord,
+    members: &PoolMembers,
+) -> Option<AlonePick> {
+    debug_assert!(
+        own.document.first_ask.charges_labelled && !own.document.leases_or_samples,
+        "asked under a document that charges a labelled place ahead of its pick"
+    );
+    labelled_by(own, members, Some(word), |state| state.eligible())
+}
+
+/// The one body of [`labelled`] and [`labelled_charged`]: the pick by the
+/// list's word of a labelled place, and `None` under no word. `admits` is
+/// each caller's own test of a worker's state, so each holds its own copy
+/// of the rotation's turn ([`Loaded::pick_cut`]). In line in both.
+#[inline(always)]
+fn labelled_by(
+    own: Loaded<'_, '_>,
+    members: &PoolMembers,
+    word: Option<super::LabelledWord>,
+    admits: impl Fn(RoutingState) -> bool + Copy,
+) -> Option<AlonePick> {
+    let spec = &own.document.spec;
+    let Some((profile, at, super::OwnPicker::Turns)) = word else {
+        let (profile, at, _) = word?;
+        return labelled_alone(own, members, profile, at);
+    };
+    let (cut, key) = members.records(spec, &own.clock).cut_at(at)?;
+    let position = own.pick_cut(profile, members, cut, key, admits)?;
+    Some(AlonePick {
+        place: u32::try_from(position).ok()?,
+        profile: profile.0,
+        generation: spec.generation(),
+    })
+}
+
+/// [`labelled`] under the crate's own picker that picks in a list's order,
+/// and under one that draws: the picker's own pick over the list's cut at
+/// `at` ([`Loaded::pick_cut_alone`]), answered as the rotation's turn is.
+/// `None` where no pick keeps a worker: the request is made.
+///
+/// Out of line: the rotation's turn runs none of it.
+#[inline(never)]
+fn labelled_alone(
+    own: Loaded<'_, '_>,
+    members: &PoolMembers,
+    profile: super::AloneProfile,
+    at: u8,
+) -> Option<AlonePick> {
+    let spec = &own.document.spec;
+    let (cut, _) = members.records(spec, &own.clock).cut_at(at)?;
+    let position = own.pick_cut_alone(profile, members, cut, |state| state.eligible())?;
+    Some(AlonePick {
+        place: u32::try_from(position).ok()?,
+        profile: profile.0,
+        generation: spec.generation(),
+    })
+}
+
+/// The pick of a plain single request of a place whose binding asks
+/// nothing but the charge of its admission, which states a rate limit and no
+/// load limit ([`Ahead::Charged`]): the place in `members` of the
+/// worker that the picker of `profile` picks, as the short path picks a
+/// place nothing stands in the way of ([`alone_by`]). No request is made:
+/// the pick reads no fact of one. Its caller charged the request ahead of
+/// it, as a whole decision is charged ahead.
+///
+/// `None` where the pick keeps nobody: the request is made, and its whole
+/// decision names its shed. The turn a rotation took of the list is then
+/// handed back, as the short path hands it back ([`Loaded::pick_ahead`]).
+///
+/// A pick leaves no record. Under a document that takes a word on a lease
+/// and keeps no sample its caller's pass answers it as it answers a pick
+/// of no limit there, noted where a stage takes that word ([`noted`]).
+/// Under a document that keeps a sample the request is made, as before:
+/// both of the document's words are no, and this is not asked.
+pub(super) fn charged(
+    own: Loaded<'_, '_>,
+    profile: super::AloneProfile,
+    members: &PoolMembers,
+) -> Option<AlonePick> {
+    debug_assert!(
+        own.document.first_ask.picks_charged || own.document.first_ask.notes_charged,
+        "asked under a document one pick decides a charged place of"
+    );
+    let position = own.pick_ahead(profile, members, |state| state.eligible())?;
+    Some(AlonePick {
+        place: u32::try_from(position).ok()?,
+        profile: profile.0,
+        generation: own.document.spec.generation(),
+    })
+}
+
 /// The short path of a call's request that was held, ahead of its first
-/// ask, to the workers its route's rule takes, and is plain but for their
-/// places ([`Made::held`]): the place in `members` of the worker picked
+/// ask, to the workers its route's rule takes or to the ones that meet
+/// its hard demand, and is plain but for their places ([`Made::held`]).
+/// It answers the place in `members` of the worker picked
 /// among those at `places`, and the profile whose pick it is. `None` where
 /// the request takes the whole pass ([`decide`]), held to the places: one
 /// pick does not decide every request of the place of `model`, a worker of
@@ -327,6 +549,12 @@ pub(super) fn alone_by(
 /// same workers and turns among them too. The place picked is answered as
 /// a plain request's is ([`alone`]).
 ///
+/// Over a list that rests, where the places are a third of it or more,
+/// no worker is read for the pick ([`Loaded::pick_eligible`]): the pass
+/// would keep every place there, so the key of their set is folded from
+/// the list's rows and its turn is taken. Over a list that does not
+/// rest, and for fewer places, the pass picks.
+///
 /// At a place where a request's key decides ([`AloneAsks::SessionKey`],
 /// [`AloneAsks::RingKey`]) the whole pass decides: the hold is a picker's
 /// that takes turns, and such a place's one pick is a draw. So it does at
@@ -334,7 +562,7 @@ pub(super) fn alone_by(
 /// ([`AloneAsks::SessionKeyByPicker`]): no maker is asked here, so a held
 /// request cannot say whether it states a key.
 ///
-/// Out of line: a request that states no rule runs none of it.
+/// Out of line: a request its call holds to no places runs none of it.
 #[inline(never)]
 pub(super) fn alone_among(
     own: Loaded<'_, '_>,
@@ -352,30 +580,12 @@ pub(super) fn alone_among(
     let (profile, AloneAsks::Nothing) = members.alone(spec, model)? else {
         return None;
     };
-    let position = own.pick_held(profile, members, places, |state| state.eligible())?;
+    let position = own.pick_eligible(profile, members, places)?;
     Some(AlonePick {
         place: u32::try_from(position).ok()?,
         profile: profile.0,
         generation: spec.generation(),
     })
-}
-
-/// Whether the worker at the place `pick` names reads ready now
-/// ([`super::place::ready`]): the second read of it, behind the one that
-/// found it eligible, as a noted pick's target has at its walk. Under a
-/// document whose session table alone takes a word on a lease a place is
-/// the whole answer where this holds. A pick whose worker turned not
-/// ready between the two reads is noted ([`noted`]) and takes its lease,
-/// and the walk of its target reads that worker once more.
-///
-/// Out of line: no decision of a document that takes no word runs it.
-#[cold]
-#[inline(never)]
-pub(super) fn still_ready(pick: AlonePick, members: &PoolMembers) -> bool {
-    members
-        .workers()
-        .get(pick.place as usize)
-        .is_some_and(|worker| super::place::ready(worker.as_ref()))
 }
 
 /// The short path's pick under a document that takes a word on a lease,
@@ -384,8 +594,13 @@ pub(super) fn still_ready(pick: AlonePick, members: &PoolMembers) -> bool {
 /// whole pass's is ([`issued`]). The lease states the size `plain` states,
 /// the two lengths of its `text`, characters and bytes, and no session, and
 /// is dated at `now` on the engine's clock. The issue is told where a
-/// stage takes it, under a catch of its own as a whole pass's is. `None`
-/// where the list holds no worker at the place.
+/// stage takes it, under a catch of its own as a whole pass's is.
+///
+/// The decision is written into `whole`, the room its caller keeps, with
+/// no later decode, and the answer is whether it was: no, with `whole`
+/// left as it stood, where the list holds no worker at the place. Handed
+/// back as a value it was written twice, into its answer and into that
+/// room.
 pub(super) fn noted(
     own: Loaded<'_, '_>,
     pick: AlonePick,
@@ -393,14 +608,19 @@ pub(super) fn noted(
     plain: Plain,
     text: (u32, u32),
     now: Instant,
-) -> Option<DecideOutcome> {
+    whole: &mut Option<(DecideOutcome, bool)>,
+) -> bool {
     let position = pick.place as usize;
-    let worker = members.workers().get(position)?;
+    let Some(worker) = members.workers().get(position) else {
+        return false;
+    };
     // The list's records name each worker once a list: a pick reads the id
     // there and hashes no address.
     let document = own.document;
     let records = members.records(&document.spec, &own.clock);
-    let id = *records.ids().get(position)?;
+    let Some(&id) = records.ids().get(position) else {
+        return false;
+    };
     let dp_rank = records::worker_rank(worker.as_ref());
     let lease = Lease {
         id: lease_id(own),
@@ -424,11 +644,12 @@ pub(super) fn noted(
         }),
         decode_session: Session::NONE,
     };
+    let (decided, _) = whole.insert((decided, false));
     if document.takes(EventKind::Issued) {
         let stages = document.spec.engine();
         own.word_caught(|| stages.on_decision_issued(&lease, &decided.decision));
     }
-    Some(decided)
+    true
 }
 
 /// How a made request's whole decision runs over its pool's records. The
@@ -442,7 +663,10 @@ pub(super) fn noted(
 /// request ([`ByRequest`]). A fifth asks the canary of the request's
 /// binding where the engine finds that binding ([`SecondByRequest`]). A
 /// sixth is the first again, over the bare facts of a request that was
-/// not made ([`Unmade`]).
+/// not made ([`Unmade`]). A seventh is the fifth with the shadow of the
+/// binding found behind it (`ShadowByRequest`, in [`super::with_shadow`]).
+/// Any of them runs behind a step where its road states one
+/// ([`BehindStep`]).
 pub(super) trait WholeDecision {
     /// Whether a keyed request is answered by the rows its key names
     /// where they answer, ahead of this decision ([`keys::decide`]). Those
@@ -451,14 +675,57 @@ pub(super) trait WholeDecision {
     /// tests it.
     const KEYED: bool = true;
 
-    /// Whether the request is named who holds its prompt, where a binding
-    /// of its phase reads them. Every form says so of its type but two,
-    /// which say their request's own word ([`ByRequest`],
-    /// [`SecondByRequest`]): a form that names every request holds no test
-    /// of this.
+    /// Whether the form asks those rows itself, behind a step of its own
+    /// ([`Self::decide_keyed`]): the word of a form behind a step that
+    /// wraps a keyed form ([`BehindStep`]). [`by_facts`] keeps the
+    /// request's facts as they stand ahead of the naming for such a form
+    /// alone. A constant of the form: under any other, no decision holds a
+    /// test of it or a copy for it.
+    const KEYED_BEHIND: bool = false;
+
+    /// Whether a retry under this form is decided by the records' decision
+    /// of one ([`records::decide_retried`]) where [`decide`] runs it out of
+    /// line ([`retried`]). The decision is the same: a retry the crate's
+    /// own rotation's draw leaves is asked no draw, and over a list at rest
+    /// it takes its set's turn with no record written. A form says so
+    /// where its own decision is the records' plain one
+    /// ([`records::decide`]) and its request may name a worker it tried. A
+    /// constant of the form: under a form that says nothing, [`decide`]
+    /// holds the one test of a retry it held and no code of that road.
+    const TURNS_RETRIES: bool = false;
+
+    /// Whether the form's requests are named their holders by the request
+    /// ([`Self::rows`]). The lookup says it to the holders' test of a lent
+    /// placement map ([`Engine::keeps_for`]), which then asks the request's
+    /// own profile where the document's profiles read rows of their own. A
+    /// constant of the form: under a form that says nothing the test is
+    /// the model's, with no word of the document read.
+    const BY_REQUEST: bool = false;
+
+    /// Whether the lookup that names a request's holders may ask the
+    /// form's decision again ([`overlap::Again`]). Of a naming that says
+    /// its cap it then asks the records' decision that may answer so
+    /// ([`records::decide_or_again`]) in the place of [`Self::decide`],
+    /// and a naming whose holder the pass keeps costs no test of its own.
+    /// A form says so where its own decision is the records' plain one
+    /// ([`records::decide`]) and nothing runs with it: no step, no canary
+    /// and no second profile. A constant of the form: under a form that
+    /// says nothing, a full naming is held to the pass's test ahead of the
+    /// decision, as it was.
+    const ASKS_AGAIN: bool = false;
+
+    /// The rows the request is named who holds its prompt from, where a
+    /// binding of its phase reads them ([`Engine::names_holders`]): zero
+    /// for a request that is named none, one for the list's own table,
+    /// and above it a later set of rows
+    /// ([`overlap::PoolAffinity::of_rows`]). Every form says the list's
+    /// own table of its type but three, which say their request's own word
+    /// ([`ByRequest`], [`SecondByRequest`] and the shadow's form beside a
+    /// request match): a form that names every request holds no test of
+    /// this.
     #[inline(always)]
-    fn names_holders(&self) -> bool {
-        true
+    fn rows(&self) -> u16 {
+        1
     }
 
     /// The engine's whole decision over `records`, the records of
@@ -474,6 +741,31 @@ pub(super) trait WholeDecision {
         facts: &mut RequestFacts<'_>,
         cx: &Constraints<'_>,
     ) -> Decision;
+
+    /// [`Self::decide`] for a caller that hands the keyed entry
+    /// ([`keys::decide`]) as a function, which is asked with the facts the
+    /// decision is made over. A form asks nothing of it, but one that asks
+    /// a key's rows behind its step ([`Self::KEYED_BEHIND`]): that form
+    /// asks it between its step and the decision of the form it wraps.
+    /// Every answer of the entry is then the form's own, a pin followed
+    /// and a ring's walk alike.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what `decide` takes, and the keyed entry"
+    )]
+    fn decide_keyed(
+        &mut self,
+        engine: &Engine,
+        records: &PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        live: &records::Live<'_>,
+        facts: &mut RequestFacts<'_>,
+        cx: &Constraints<'_>,
+        _: impl FnOnce(&mut RequestFacts<'_>) -> Option<Decision>,
+    ) -> Decision {
+        self.decide(engine, records, workers, live, facts, cx)
+    }
 }
 
 /// [`WholeDecision::KEYED`] of `whole`'s form. Its caller's test of it is
@@ -482,10 +774,20 @@ const fn keyed_first<W: WholeDecision>(_: &W) -> bool {
     W::KEYED
 }
 
+/// [`WholeDecision::TURNS_RETRIES`] of `whole`'s form. Each test of it is
+/// of a constant, and what stands behind it compiles to nothing under a
+/// form that says nothing of a retry.
+const fn turns_retries<W: WholeDecision>(_: &W) -> bool {
+    W::TURNS_RETRIES
+}
+
 /// The whole decision by the live profile alone.
 pub(super) struct WithoutShadow;
 
 impl WholeDecision for WithoutShadow {
+    const TURNS_RETRIES: bool = true;
+    const ASKS_AGAIN: bool = true;
+
     #[inline(always)]
     fn decide(
         &mut self,
@@ -505,14 +807,20 @@ impl WholeDecision for WithoutShadow {
 /// ([`Engine::names_by_request`]): under a document a binding of which
 /// matches by a fact of the request, the model's bindings name more
 /// profiles than one, and one of them reads who holds a prompt. The value
-/// says whether the profile that decides this request is that one
-/// ([`Engine::names_holders`]). A request another profile decides takes
-/// the whole pass, and nothing is kept of where its prompt went.
-pub(super) struct ByRequest(pub(super) bool);
+/// is the word of the profile that decides this request
+/// ([`Engine::names_holders`]): the rows it is named its holders from,
+/// the list's own table or a later set where two such profiles read rows
+/// of their own. A request whose profile reads none takes the whole pass,
+/// and nothing is kept of where its prompt went.
+pub(super) struct ByRequest(pub(super) u16);
 
 impl WholeDecision for ByRequest {
+    const TURNS_RETRIES: bool = true;
+    const BY_REQUEST: bool = true;
+    const ASKS_AGAIN: bool = true;
+
     #[inline(always)]
-    fn names_holders(&self) -> bool {
+    fn rows(&self) -> u16 {
         self.0
     }
 
@@ -537,17 +845,18 @@ impl WholeDecision for ByRequest {
 /// the binding its own lookup finds, and that canary takes the request or
 /// leaves it ([`records::decide_by_request`]). No key's rows answer ahead:
 /// they would say the binding's own profile's word of a request its canary
-/// may take. The value is [`ByRequest`]'s: whether the binding's own
-/// profile reads who holds a prompt. It names the request its holders
-/// whichever profile decides, as under the canary of a binding that asks
-/// nothing.
-pub(super) struct SecondByRequest(pub(super) bool);
+/// may take. The value is [`ByRequest`]'s: the word of the binding's own
+/// profile, the rows it reads who holds a prompt from. It names the
+/// request its holders whichever profile decides, as under the canary of
+/// a binding that asks nothing.
+pub(super) struct SecondByRequest(pub(super) u16);
 
 impl WholeDecision for SecondByRequest {
     const KEYED: bool = false;
+    const BY_REQUEST: bool = true;
 
     #[inline(always)]
-    fn names_holders(&self) -> bool {
+    fn rows(&self) -> u16 {
         self.0
     }
 
@@ -571,10 +880,13 @@ impl WholeDecision for SecondByRequest {
 /// compiled once for a request that was not made and once for a made one,
 /// each with its one caller. With one instance for both, a made request's
 /// decision was called where it stood in line, 30 instructions a decision
-/// more.
+/// more. Bare facts name no worker tried ([`Made::bare`]), so the form
+/// says nothing of a retry ([`WholeDecision::TURNS_RETRIES`]).
 pub(super) struct Unmade;
 
 impl WholeDecision for Unmade {
+    const ASKS_AGAIN: bool = true;
+
     #[inline(always)]
     fn decide(
         &mut self,
@@ -586,6 +898,124 @@ impl WholeDecision for Unmade {
         cx: &Constraints<'_>,
     ) -> Decision {
         records::decide(engine, records, workers, live, facts, cx)
+    }
+}
+
+/// What the road of a made single request states beside it of a step
+/// taken inside its whole decision: nothing ([`Unstepped`]), or the
+/// admission step of a request that its load limits size by its estimate
+/// ([`SteppedBy`]). Each function of that road hands the word on, and the
+/// one that states the form wraps it ([`Self::whole`]). The word is a type
+/// of the road: under [`Unstepped`] each of those functions is the code
+/// it was, and holds no test of a step.
+pub(super) trait Stepped {
+    /// The form `W` as this word leaves it.
+    type Whole<W: WholeDecision>: WholeDecision;
+
+    /// The form the road's last function states, with the step in front.
+    fn whole<W: WholeDecision>(self, whole: W) -> Self::Whole<W>;
+}
+
+/// No step: the form stands as its road states it.
+pub(super) struct Unstepped;
+
+impl Stepped for Unstepped {
+    type Whole<W: WholeDecision> = W;
+
+    #[inline(always)]
+    fn whole<W: WholeDecision>(self, whole: W) -> W {
+        whole
+    }
+}
+
+/// A step taken where the whole decision is handed its rows: the function
+/// is asked with the facts the decision is made over and its constraints,
+/// and answers a decision in the whole decision's place, or none.
+pub(super) struct SteppedBy<F>(pub(super) F);
+
+impl<F> Stepped for SteppedBy<F>
+where
+    F: FnMut(&RequestFacts<'_>, &Constraints<'_>) -> Option<Decision>,
+{
+    type Whole<W: WholeDecision> = BehindStep<F, W>;
+
+    fn whole<W: WholeDecision>(self, whole: W) -> BehindStep<F, W> {
+        BehindStep {
+            step: self.0,
+            whole,
+        }
+    }
+}
+
+/// The form `W` behind a step ([`SteppedBy`]): the step is asked first,
+/// with the rows the request was named in its facts, and the form decides
+/// where the step answers nothing. So a request the step answers has no
+/// stage asked, and the naming around it stores nothing for it, as behind
+/// any decision with no pick.
+///
+/// No key's rows answer ahead ([`WholeDecision::KEYED`]): the keyed entry
+/// renews a pin it follows, and a request the step answers is to leave
+/// nothing but that answer. Behind a step that passes, the form asks
+/// those rows itself where the form it wraps is keyed
+/// ([`WholeDecision::KEYED_BEHIND`]), and the wrapped form decides where
+/// they answer nothing. A form that is not keyed follows its key's pin
+/// itself behind the step, as a canary's does. A retry takes no step, so
+/// the form says nothing of one.
+pub(super) struct BehindStep<F, W> {
+    step: F,
+    whole: W,
+}
+
+impl<F, W: WholeDecision> WholeDecision for BehindStep<F, W>
+where
+    F: FnMut(&RequestFacts<'_>, &Constraints<'_>) -> Option<Decision>,
+{
+    const KEYED: bool = false;
+    const KEYED_BEHIND: bool = W::KEYED;
+    const BY_REQUEST: bool = W::BY_REQUEST;
+
+    #[inline(always)]
+    fn rows(&self) -> u16 {
+        self.whole.rows()
+    }
+
+    /// The form asked with no keyed entry: its step, and then the form it
+    /// wraps.
+    fn decide(
+        &mut self,
+        engine: &Engine,
+        records: &PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        live: &records::Live<'_>,
+        facts: &mut RequestFacts<'_>,
+        cx: &Constraints<'_>,
+    ) -> Decision {
+        self.decide_keyed(engine, records, workers, live, facts, cx, |_| None)
+    }
+
+    /// The step, then the keyed entry where the wrapped form is keyed, and
+    /// then that form. The entry is asked behind the naming, so the count
+    /// of leaves that guards a pin made ahead ([`overlap::decide_behind`])
+    /// has no window to cover.
+    fn decide_keyed(
+        &mut self,
+        engine: &Engine,
+        records: &PoolRecords,
+        workers: &[Arc<dyn Worker>],
+        live: &records::Live<'_>,
+        facts: &mut RequestFacts<'_>,
+        cx: &Constraints<'_>,
+        keyed: impl FnOnce(&mut RequestFacts<'_>) -> Option<Decision>,
+    ) -> Decision {
+        if let Some(answer) = (self.step)(&*facts, cx) {
+            return answer;
+        }
+        if Self::KEYED_BEHIND {
+            if let Some(keyed) = keyed(facts) {
+                return keyed;
+            }
+        }
+        self.whole.decide(engine, records, workers, live, facts, cx)
     }
 }
 
@@ -616,8 +1046,14 @@ impl WholeDecision for Unmade {
 ///
 /// A retry over a list where an engine holds several workers is decided
 /// with every worker of the engines it tried named as tried ([`retried`]).
-/// A first attempt pays one test for it, and a retry over any other list
-/// one more.
+/// A retry under a document whose every profile turns the crate's own
+/// rotation is decided there too, by the records' decision of a retry
+/// ([`records::decide_retried`]), under a form that says so
+/// ([`WholeDecision::TURNS_RETRIES`]): from the draw's floor up, and
+/// under it over a list at rest ([`PoolRecords::turns_a_retry`]). A first
+/// attempt pays one test for both, and a retry that takes neither road
+/// runs the code it ran behind two tests more. Under a form that says
+/// nothing of a retry the second road is not compiled.
 ///
 /// `late` is the request as the engine's own call made it, where that call
 /// asks ([`Loaded::decide_into`]): the lookup asks it for the prompt's
@@ -628,6 +1064,7 @@ impl WholeDecision for Unmade {
 /// document takes the issue too and the document keeps no sample, nothing
 /// reads the best rows of its trace, and the run reads none
 /// ([`records::Live::unread`]).
+#[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "a made request, its list, its maker and the request its call made, the loads, the instant and the whole decision"
@@ -641,6 +1078,52 @@ pub(super) fn decide(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     whole: impl WholeDecision,
+) -> Decision {
+    decide_lent(own, request, members, maker, late, loads, now, whole, None)
+}
+
+/// What the pass that places a made single request lends its plain road
+/// ([`decide_lent`]): the room its caller keeps for the answer, and the
+/// place of the pass's word that the decision stands in that room.
+///
+/// The room goes on to the lookup that names a request's holders, beside
+/// the pass's test of a row ([`Lending`]), and a lent tree's walk writes
+/// its decision there. The word is written behind that lookup, in line in
+/// the pass, from what the lookup's caller reads of its own frame
+/// ([`looked_up`]). So the place of the word is handed to no call, and the
+/// pass tests it as a value it holds.
+pub(super) struct Lent<'a> {
+    /// The room of the request's answer.
+    pub(super) room: &'a mut Room,
+    /// Whether the decision stands in the room, written `true` where a
+    /// lent tree's walk wrote it there.
+    pub(super) kept: &'a mut bool,
+}
+
+/// [`decide`] for the pass that places a made single request, which lends
+/// the plain road its caller's room (`lent`, [`Lent`]). The room goes on
+/// to the lookup that names a request's holders where that lookup is
+/// handed a decision still to make ([`looked_up`]), and to nothing else.
+/// A decision made inside a lent tree's walk is written into that room,
+/// the pass's word says so, and the value answered here then states none
+/// ([`overlap::decide_hashed_lent`]). Every other decision is answered as
+/// its value: a decline, a shed, a pin's answer, a retry's and the whole
+/// pass's pick. A caller that lends nothing is [`decide`], which is this
+/// function behind no call.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a made request, its list, its maker and the request its call made, the loads, the instant, the whole decision and what the pass lends"
+)]
+pub(super) fn decide_lent(
+    own: Loaded<'_, '_>,
+    request: &mut Request<'_>,
+    members: &PoolMembers,
+    maker: &(impl RequestMaker + ?Sized),
+    late: Option<&Made<'_, '_>>,
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+    whole: impl WholeDecision,
+    lent: Option<Lent<'_>>,
 ) -> Decision {
     let spec = &own.document.spec;
     let cx = request.constraints;
@@ -667,10 +1150,7 @@ pub(super) fn decide(
                 narrowed = held;
                 &narrowed
             }
-            Err(unmet) => {
-                MEETING.set(meeting.unwrap_or_default());
-                return shed(own, request, ShedReason::NoEndpoints, unmet.stage());
-            }
+            Err(unmet) => return left_nobody(own, request, meeting, unmet),
         }
     };
     let facts = &mut request.facts;
@@ -704,15 +1184,29 @@ pub(super) fn decide(
     // other document the word costs this one test.
     let first_alone =
         document.fronts_first_asks && late.is_some_and(Made::names_first_target_alone);
-    let live = records::Live::at(spec.engine(), &own.clock, now, loads, key)
+    let live = records::Live::of_front(spec.engine(), &own.clock, now, loads, key)
         .turning(&members.rotation.0)
         .unread(unread)
         .first_alone(first_alone);
     // A retry leaves every worker of the engines it tried: over a list
-    // where an engine holds several, its facts name them all.
-    let decision = if facts.tried.is_empty() || !records.has_ranks() {
-        by_facts::<false>(
-            own, members, records, &live, facts, cx, maker, late, now, whole,
+    // where an engine holds several, its facts name them all. And under a
+    // document whose every profile turns the crate's own rotation, a retry
+    // is decided by the records' own form for one, where the list says so
+    // ([`PoolRecords::turns_a_retry`]). Both stand out of line. The
+    // document's word is read in line and the list is asked by a cold
+    // call behind it: a retry under any other document comes to a first
+    // attempt's code behind no call, as it did. The form's word stands
+    // ahead of both and is a constant: a form that says nothing of a
+    // retry holds the first road's test alone.
+    let turned = || {
+        let engine = spec.engine();
+        engine.every_retry_turns() && records.turns_a_retry(engine, members.workers(), cx)
+    };
+    let decision = if facts.tried.is_empty()
+        || !(records.has_ranks() || (turns_retries(&whole) && turned()))
+    {
+        by_facts::<false, _>(
+            own, members, records, &live, facts, cx, maker, late, now, whole, lent,
         )
     } else {
         retried(
@@ -734,27 +1228,43 @@ pub(super) fn decide(
 /// as it stands. Where it is the profile's own it is handed through the
 /// lookup that names a request's holders ([`handed_on`]), so its prompt is
 /// handed on as behind any pick, and by the rule's word a followed pin is
-/// recorded the same on both its paths.
+/// recorded the same on both its paths. A request that is named no holder
+/// ([`WholeDecision::rows`]) has no such lookup: an answer made ahead for
+/// it is returned as it stands, as its whole pass's pick is.
+///
+/// A form behind a step is asked no key's rows ahead. Where the form it
+/// wraps is keyed it asks them itself, behind its step
+/// ([`WholeDecision::KEYED_BEHIND`]), and is handed the keyed entry on
+/// both roads that ask it. Inside the lookup the entry reads the request's
+/// facts as they stood ahead of the naming, and the lookup hands its
+/// answer on as it hands the whole pass's pick. On the road that asks no
+/// lookup its answer is returned as it stands, as the whole pass's pick is
+/// there. A followed pin so leaves what the whole pass's pin left on each
+/// road.
 ///
 /// In line at both its callers: a first attempt calls nothing for it.
 /// `RETRY` says which caller's instance this is, [`retried`]'s or
 /// [`decide`]'s. Each instance so has one caller, and the compiler keeps
 /// what a first attempt runs in line there. With one instance for both
 /// callers a first attempt's whole decision was called, 30 instructions a
-/// decision more.
+/// decision more. A retry's instance asks the records' decision of a
+/// retry under a form that says so ([`WholeDecision::TURNS_RETRIES`]),
+/// and no other instance holds it.
 ///
 /// `maker` is the request's own, a retry's too: the lookup that names a
 /// request's holders asks it for the request's entry in a lent tree or
 /// placement map, and which target of its pick the request's caller sends
 /// to. `now` is the decision's instant, the one its records are of: the
 /// lookup reads and writes a lent placement map by it, and no clock is
-/// read again.
+/// read again. `lent` goes on to that lookup on the two roads that hand it
+/// a decision still to make ([`looked_up`], [`decide_lent`]): a pin handed
+/// through it is lent nothing.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "a decision's inputs, the request's maker, the request its call made, the decision's instant and the whole decision"
+    reason = "a decision's inputs, the request's maker, the request its call made, the decision's instant, the whole decision and what the pass lends"
 )]
-fn by_facts<const RETRY: bool>(
+fn by_facts<const RETRY: bool, W: WholeDecision>(
     own: Loaded<'_, '_>,
     members: &PoolMembers,
     records: &PoolRecords,
@@ -764,10 +1274,14 @@ fn by_facts<const RETRY: bool>(
     maker: &(impl RequestMaker + ?Sized),
     late: Option<&Made<'_, '_>>,
     now: Instant,
-    mut whole: impl WholeDecision,
+    mut whole: W,
+    lent: Option<Lent<'_>>,
 ) -> Decision {
     let spec = &own.document.spec;
     let (engine, workers) = (spec.engine(), members.workers());
+    // The rows the request is named its holders from: a constant under
+    // every form but the three that say their request's own word.
+    let rows = whole.rows();
     // A keyed request is decided by the rows its key names, where they say
     // what the whole pass would: its key's pin, or its ring's walk.
     // Read ahead of the keyed entry: a leave told behind a pin's choice is
@@ -787,10 +1301,30 @@ fn by_facts<const RETRY: bool>(
     };
     match keyed {
         // A pin its rule keeps from the profile: no holder is named for it
-        // and nothing is kept of where its prompt went.
-        Some(keyed) if !lease_events::stages_hear(&keyed, Side::Single) => keyed,
+        // and nothing is kept of where its prompt went. Nor is anything
+        // kept behind an answer made ahead for a request that is named no
+        // holder, a pin or a ring's walk: its whole pass keeps nothing
+        // either. The form says that word, a constant under every form but
+        // the three that say their request's own.
+        Some(keyed) if rows == 0 || !lease_events::stages_hear(&keyed, Side::Single) => keyed,
         // A pin that is the profile's own goes through the same lookup with
-        // its answer made.
+        // its answer made: through the table of a later set of rows here,
+        // for a request that is named its holders from one.
+        Some(keyed) if rows > 1 => overlap::decide_behind(
+            &own.affinity,
+            members.affinity().of_rows(rows, spec),
+            spec,
+            workers,
+            records.ids(),
+            facts,
+            |page| maker.token_key(page),
+            || maker.text_key(),
+            |target| maker.sends_to(target),
+            || late?.hashed_whole(spec),
+            || now,
+            leaves,
+            keyed,
+        ),
         Some(keyed) => handed_on(
             own, members, records, facts, maker, late, keyed, leaves, now,
         ),
@@ -802,53 +1336,239 @@ fn by_facts<const RETRY: bool>(
         // request that is named no holder takes the whole pass too: its
         // form says so, and a form that names every request holds no
         // test of it.
-        None if !whole.names_holders() || !engine.needs_for_phase(facts.phase).affinity => {
+        None if rows == 0 || !engine.needs_for_phase(facts.phase).affinity => {
             debug_assert!(
-                !whole.names_holders() || !engine.needs_for(facts.model, facts.phase).affinity,
+                rows == 0 || !engine.needs_for(facts.model, facts.phase).affinity,
                 "a phase's needs hold the needs of each of its decisions"
             );
-            whole.decide(engine, records, workers, live, facts, cx)
+            // A retry's instance asks the records' decision of a retry,
+            // under a form that says so. Both words are constants.
+            if RETRY && turns_retries(&whole) {
+                records::decide_retried(engine, records, workers, live, facts, cx)
+            } else if W::KEYED_BEHIND {
+                // A form that asks a key's rows behind its step is handed
+                // the entry over the facts it decides by: no naming turned
+                // them. The entry is asked where it can answer the request
+                // at all ([`Engine::may_key`]), so a request with no key
+                // pays that word's tests behind its step and nothing else.
+                // What the entry answers is returned as it stands, as the
+                // whole pass's pick is on this road: nothing is kept of
+                // where the prompt went.
+                let entry = |facts: &mut RequestFacts<'_>| {
+                    if !engine.may_key(facts) {
+                        return None;
+                    }
+                    keys::decide(engine, records, workers, live, facts, cx, late)
+                };
+                whole.decide_keyed(engine, records, workers, live, facts, cx, entry)
+            } else {
+                // Any other form decides as it stands. The word above is a
+                // constant of the form, so no other form holds a test of
+                // it or a call for it here.
+                whole.decide(engine, records, workers, live, facts, cx)
+            }
         }
         // A profile whose stages read who holds the prompt is named its
         // rows from the gateway's own data, at the decision's instant
         // written above, and its pick can be recorded behind it. Under
         // a tree index the prefix of a pick that is named its rows by no
         // tree is recorded nowhere.
-        None => overlap::decide_hashed(
-            &own.affinity,
-            members.affinity(),
-            spec,
-            workers,
-            records.ids(),
-            facts,
-            cx.places,
-            |page| maker.token_key(page),
-            || maker.text_key(),
-            |target| maker.sends_to(target),
-            || late?.hashed_whole(spec),
-            // The test the whole pass asks of a row, for the holders a lent
-            // placement map names: asked of a holder's record as a read of
-            // one worker writes it. A head stands by a holder every filter
-            // keeps. Where none of its named holders is one, the head's
-            // word is said out of line (`refused`). The test is made anew
-            // for each head asked: one more lookup of the request's binding.
-            &|facts, holders| {
-                let test = engine.keeps_for(facts.model, facts.phase, facts, cx)?;
-                let read = |place: u32| records.read(workers, live, place);
-                let keeps = |at: u32| read(at).is_some_and(|row| test.keeps(&row));
-                if holders.iter().any(|holder| keeps(holder.row)) {
-                    return Some(true);
-                }
-                refused(&test, holders, cx.places, records, workers, live)
-            },
-            || now,
-            |facts| whole.decide(engine, records, workers, live, facts, cx),
-        ),
+        //
+        // A form that asks a key's rows behind its step asks them inside
+        // the lookup, over the request's facts as they stand here, ahead
+        // of the naming: the lookup hands the decision its rows in the
+        // facts, and the entry answers nothing for a request that carries
+        // a column. A column that the request's host handed itself stands
+        // in the facts here too, so that request stays the whole pass's,
+        // as ahead of a step. The arm is taken where the entry can answer the
+        // request at all ([`Engine::may_key`]): a request with no key
+        // pays that word's tests and takes the arm below, as each request
+        // of any other form does behind a constant. What the entry
+        // answers in there is the form's own answer: the lookup states it
+        // and hands its prompt on as it does behind a pin the whole pass
+        // follows.
+        None if W::KEYED_BEHIND && engine.may_key(facts) => {
+            let mut ahead = *facts;
+            let named = (rows, W::BY_REQUEST);
+            // A step and the keyed entry run inside this decision: it is
+            // asked once.
+            looked_up::<overlap::Never>(
+                own,
+                members,
+                records,
+                live,
+                facts,
+                cx,
+                maker,
+                late,
+                now,
+                named,
+                |facts, _| {
+                    if RETRY && turns_retries(&whole) {
+                        records::decide_retried(engine, records, workers, live, facts, cx)
+                    } else {
+                        let entry = |_: &mut RequestFacts<'_>| {
+                            keys::decide(engine, records, workers, live, &mut ahead, cx, late)
+                        };
+                        whole.decide_keyed(engine, records, workers, live, facts, cx, entry)
+                    }
+                },
+                lent,
+            )
+        }
+        None => {
+            let named = (rows, W::BY_REQUEST);
+            // The lookup may ask this decision again where the road says
+            // so ([`Road`]), a constant. It then says beside the facts
+            // whether their naming says its cap (`capped`), and such a
+            // naming is the records' decision that may answer so. Every
+            // other naming is the form's plain decision, as under any
+            // other word of the road: the code it was.
+            //
+            // The lookup says that word as a constant at each ask it makes
+            // ahead of its table, so the decision is one call there. It
+            // holds the decision in line at each ask, two of them in the
+            // guarded pass of a host's own entry, and that pass is built
+            // into its caller only while the compiler counts it small
+            // enough: a test of the naming here, with a second call behind
+            // it, put it out of line and cost every decision 89 to 121
+            // instructions by that entry, counted with Callgrind.
+            looked_up::<(W, Road<RETRY>)>(
+                own,
+                members,
+                records,
+                live,
+                facts,
+                cx,
+                maker,
+                late,
+                now,
+                named,
+                |facts, capped| {
+                    if RETRY && turns_retries(&whole) {
+                        records::decide_retried(engine, records, workers, live, facts, cx)
+                    } else if <(W, Road<RETRY>) as overlap::Again>::ASKS && capped {
+                        records::decide_or_again(engine, records, workers, live, facts, cx)
+                    } else {
+                        whole.decide(engine, records, workers, live, facts, cx)
+                    }
+                },
+                lent,
+            )
+        }
     }
 }
 
+/// The road of [`by_facts`] that a form's plain decision is asked on, for
+/// the word of that decision ([`overlap::Again`]): a first attempt's
+/// instance, or a retry's (`RETRY`). No value of it is made.
+enum Road<const RETRY: bool> {}
+
+/// A form's plain decision may be asked again where the form says so
+/// ([`WholeDecision::ASKS_AGAIN`]), but on a retry's road under a form
+/// that asks the records' decision of a retry
+/// ([`WholeDecision::TURNS_RETRIES`]): that decision answers a full naming
+/// as it stands.
+impl<W: WholeDecision, const RETRY: bool> overlap::Again for (W, Road<RETRY>) {
+    const ASKS: bool = W::ASKS_AGAIN && !(RETRY && W::TURNS_RETRIES);
+}
+
+/// [`by_facts`]'s decision through the lookup that names a request's holders
+/// ([`overlap::decide_hashed_lent`]): `decide` makes the decision over the facts
+/// that the lookup hands it. `named` is the form's two words of the naming:
+/// the rows a request is named its holders from ([`WholeDecision::rows`]),
+/// and whether the request's own profile is asked where profiles read rows
+/// of their own ([`WholeDecision::BY_REQUEST`]). `A` says whether the
+/// lookup may ask `decide` again ([`overlap::Again`]), and the lookup
+/// tells `decide` beside the facts whether their naming says its cap.
+///
+/// In line at both arms of [`by_facts`] that ask it, which differ by the
+/// decision they hand, by that word of it and by nothing else: each arm
+/// runs what the one call ran there.
+///
+/// `lent` is what the request's pass lends ([`Lent`]). Its room rides to
+/// the lookup beside the test, in the one value the lookup takes by
+/// reference ([`Lending`]): no call below takes it as an argument. Behind
+/// the lookup that value says whether a walk took the room
+/// ([`Keeps::took`]), and the pass's word is written from it here, in
+/// line: the place of that word goes into no call.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what `by_facts` takes, the form's two words of the naming, and the decision"
+)]
+fn looked_up<A: overlap::Again>(
+    own: Loaded<'_, '_>,
+    members: &PoolMembers,
+    records: &PoolRecords,
+    live: &records::Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    maker: &(impl RequestMaker + ?Sized),
+    late: Option<&Made<'_, '_>>,
+    now: Instant,
+    (rows, by_request): (u16, bool),
+    decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
+    lent: Option<Lent<'_>>,
+) -> Decision {
+    let spec = &own.document.spec;
+    let (engine, workers) = (spec.engine(), members.workers());
+    let (room, kept) = match lent {
+        Some(Lent { room, kept }) => (Some(room), Some(kept)),
+        None => (None, None),
+    };
+    // The test the whole pass asks of a row, for the holders a naming
+    // names: asked of each holder's record as a read of one worker
+    // writes it, up to the first that every filter keeps. A lent
+    // placement map asks it of each head (`head`), and a naming that
+    // fills its cap asks it of the holders named, but where the
+    // decision's own draw asked its filters about them
+    // ([`overlap::Again`]). A head stands by a
+    // holder every filter keeps. Where none of its named holders is
+    // one, the head's word is said out of line (`refused`). The test
+    // is made anew for each ask: one more lookup of the request's
+    // binding. The form says, as a constant, whether the request's own
+    // profile is asked where profiles read rows of their own.
+    let hand = Lending::new(
+        |facts, holders, head| {
+            let test = engine.keeps_for(by_request, facts.model, facts.phase, facts, cx)?;
+            let read = |place: u32| records.read(workers, live, place);
+            let keeps = |at: u32| read(at).is_some_and(|row| test.keeps(&row));
+            let first = holders.iter().position(|holder| keeps(holder.row));
+            if first.is_some() || !head {
+                return Some(first);
+            }
+            let stands = refused(&test, holders, cx.places, records, workers, live);
+            stands.map(|kept| kept.then_some(0))
+        },
+        room,
+    );
+    let decision = overlap::decide_hashed_lent::<A>(
+        &own.affinity,
+        members.affinity().of_rows(rows, spec),
+        spec,
+        workers,
+        records.ids(),
+        facts,
+        cx.places,
+        |page| maker.token_key(page),
+        || maker.text_key(),
+        |target| maker.sends_to(target),
+        || late?.hashed_whole(spec),
+        &hand,
+        || now,
+        decide,
+    );
+    // A walk that took the room wrote its decision there, and the value
+    // above states none: the pass's word says so.
+    if let Some(kept) = kept {
+        *kept = hand.took();
+    }
+    decision
+}
+
 /// The holder test's word on a head none of whose named `holders` passes
-/// every filter of `test`, for [`by_facts`]: `Some(false)` where the head
+/// every filter of `test`, for [`looked_up`]: `Some(false)` where the head
 /// is passed for the next, and `None` where the pass alone says which
 /// rows stay, so the head stands as named.
 ///
@@ -945,7 +1665,9 @@ fn handed_on(
     )
 }
 
-/// A retry's decision over a list where an engine holds several workers.
+/// A retry's decision, out of line: over a list where an engine holds
+/// several workers, and under a document whose every profile turns the
+/// crate's own rotation ([`decide`] says which retries come here).
 /// The request is decided ([`by_facts`]) by a copy of its facts whose tried
 /// workers are its own and every other worker of their engines, which the
 /// list's records name in one operation ([`PoolRecords::tried_engines`]).
@@ -957,10 +1679,10 @@ fn handed_on(
 ///
 /// The workers stand in the calling thread's own list ([`TRIED`]), so a
 /// retry allocates nothing once the list has grown. Out of line and cold:
-/// a first attempt's path, and a retry's over a list with no such engine,
-/// hold one test of this and nothing else. The records' own answer is read
-/// here all the same: over a list with no such engine they hand no list
-/// back, and the copy names the request's own.
+/// a first attempt's path holds one test of this and nothing else, and so
+/// does the path of a retry that does not come here. The records' own
+/// answer is read here all the same: over a list with no such engine they
+/// hand no list back, and the copy names the request's own.
 #[cold]
 #[inline(never)]
 #[expect(
@@ -984,7 +1706,11 @@ fn retried(
         tried: tried.as_deref().unwrap_or(facts.tried),
         ..*facts
     };
-    let decision = by_facts::<true>(
+    // The binding the labels' road lent the request goes on with the
+    // retry's copy: the word names the facts it was stated for, and the
+    // copy's are others.
+    let _lending = own.document.spec.engine().lend_on(facts, &widened);
+    let decision = by_facts::<true, _>(
         own,
         members,
         records,
@@ -995,6 +1721,8 @@ fn retried(
         late,
         now,
         whole,
+        // A retry is lent no room: its decision is answered as a value.
+        None,
     );
     facts.now_micros = widened.now_micros;
     if let Some(tried) = tried {
@@ -1005,8 +1733,9 @@ fn retried(
 
 /// The constraints a request that states a hard demand is decided under
 /// ([`held_in`]). The places stand in `meeting`, the calling thread's own
-/// list, taken here: its caller puts it back ([`MEETING`]). Out of line:
-/// its code stays off the path of a request that states no demand.
+/// list, taken where a row is judged ([`held_taking`]): its caller puts it
+/// back ([`MEETING`]). Out of line: its code stays off the path of a
+/// request that states no demand.
 ///
 /// A request stands alone here, so its list is held to what a worker of
 /// its `phase`'s role holds of the demands ([`Demands::held_by`]). A
@@ -1027,7 +1756,50 @@ fn held<'a>(
     if demands.is_none() {
         return Ok(cx);
     }
-    held_in(records, cx, meeting.insert(MEETING.take()))
+    held_taking(records, cx, meeting)
+}
+
+/// [`held_in`] for a single request, whose list is the calling thread's
+/// own ([`MEETING`]): it is taken into `meeting` behind the test of the
+/// list's entry ([`PoolRecords::all_meet`]). A list whose every worker
+/// meets the demands is not walked, so the thread's list is not taken for
+/// it and [`decide`] has none to put back.
+///
+/// Out of line behind [`held`], as [`held_in`] stood behind it: a request
+/// whose demand a worker fails runs the test and the walk in one function,
+/// as it did.
+#[inline(never)]
+fn held_taking<'a>(
+    records: &PoolRecords,
+    cx: Constraints<'a>,
+    meeting: &'a mut Option<Vec<u32>>,
+) -> Result<Constraints<'a>, UnmetDemand> {
+    if records.all_meet(cx.demands) {
+        return Ok(cx);
+    }
+    walked_in(records, cx, meeting.insert(MEETING.take()))
+}
+
+/// The shed of a request whose demands leave its list nobody ([`held`]):
+/// no endpoint, under the stage of the demand that took its last worker
+/// ([`UnmetDemand::stage`]). The calling thread's list of places is put
+/// back first ([`MEETING`]), as [`decide`] puts it back behind a decision.
+///
+/// Cold and out of line: its code stays off the path of a request whose
+/// demands a worker meets, and out of the pass that holds [`decide`]. The
+/// guarded pass of a host's own entry ([`Loaded::decide_into`]) is built
+/// into its caller only while the compiler counts it small enough, and
+/// this shed, with the list's return, was part of that count.
+#[cold]
+#[inline(never)]
+fn left_nobody(
+    own: Loaded<'_, '_>,
+    request: &Request<'_>,
+    meeting: Option<Vec<u32>>,
+    unmet: UnmetDemand,
+) -> Decision {
+    MEETING.set(meeting.unwrap_or_default());
+    shed(own, request, ShedReason::NoEndpoints, unmet.stage())
 }
 
 /// The constraints a request that states a hard demand is decided under:
@@ -1038,10 +1810,40 @@ fn held<'a>(
 /// the demands, it is held to no more than its host said. Where none does,
 /// the answer is the demand that took the last worker.
 ///
-/// The places are written into `kept`, a list its caller keeps: a single
-/// request's is its thread's ([`held`]), and each side of a pair has its
-/// own, judged by what that side's role is held to ([`super::pair`]).
+/// A list whose own entry meets the demands is not walked: every worker of
+/// it meets them, the demand is judged once for the list
+/// ([`PoolRecords::all_meet`]), and `kept` stands as it was.
+///
+/// The places are written into `kept`, a list its caller keeps: the
+/// count of a pair's decode has its own ([`super::pair`]). A door that
+/// asks the entry itself comes to the walk alone ([`walked_in`]): a single
+/// request's, whose list is its thread's ([`held_taking`]), and each side
+/// of a pair, judged by what that side's role is held to.
 pub(super) fn held_in<'a>(
+    records: &PoolRecords,
+    cx: Constraints<'a>,
+    kept: &'a mut Vec<u32>,
+) -> Result<Constraints<'a>, UnmetDemand> {
+    // Every worker of the list meets the demands, by the list's own
+    // entry: no row is judged, and `kept` stands as it was.
+    if records.all_meet(cx.demands) {
+        return Ok(cx);
+    }
+    walked_in(records, cx, kept)
+}
+
+/// [`held_in`] behind the test of the list's entry: the walk of the
+/// list's rows ([`PoolRecords::meeting`]), and the constraints held to
+/// the places it keeps. A door that asks the entry itself, ahead of what
+/// it sets up for the walk, comes here for the walk alone: a single
+/// request ahead of its thread's list ([`held_taking`]), and each side of
+/// a pair ahead of its constraints ([`super::pair`]). Each door asks the
+/// entry once on its way here.
+///
+/// Laid into its callers: a road that runs the walk enters no function
+/// more for it.
+#[inline(always)]
+pub(super) fn walked_in<'a>(
     records: &PoolRecords,
     cx: Constraints<'a>,
     kept: &'a mut Vec<u32>,
@@ -1087,6 +1889,7 @@ pub(super) fn shed(
         emptied_by,
         retry_after_secs: 1,
         wait_allowed: false,
+        amount: None,
         side: None,
         trace: Trace {
             seed: request.facts.seed,
@@ -1123,11 +1926,177 @@ pub(super) fn issued(
     request: &Request<'_>,
     now: Instant,
 ) -> DecideOutcome {
+    let lease = leased(own, &decision, request, now);
+    DecideOutcome {
+        decision,
+        lease,
+        decode_session: Session::NONE,
+    }
+}
+
+/// [`issued`] for the decision of a request that a limit of tokens charged
+/// ([`Beside::Kept`](super::with_shadow::Beside::Kept)): its
+/// pick is issued a lease whatever the document hears of one
+/// ([`leased_by`]). The end of that lease trues the limits up, behind the
+/// door that tells a lease of such a document out of line. The stages hear
+/// the issue where the document takes it, as of any pick.
+pub(super) fn issued_kept(
+    own: Loaded<'_, '_>,
+    decision: Decision,
+    request: &Request<'_>,
+    now: Instant,
+) -> DecideOutcome {
+    let lease = leased_by::<true>(own, &decision, request, now);
+    DecideOutcome {
+        decision,
+        lease,
+        decode_session: Session::NONE,
+    }
+}
+
+/// [`issued`], written into `whole` beside `later`, the room the caller of
+/// the pass keeps for its whole decision. The decision is written there
+/// first and once, and its lease is issued over it where it stands
+/// ([`leased`]): a stage that takes the issue is handed it there. Handed
+/// back as a value it was written three times, out of the arm that
+/// decided it, into its outcome and into that room.
+#[inline(always)]
+pub(super) fn issued_into(
+    own: Loaded<'_, '_>,
+    decision: Decision,
+    request: &Request<'_>,
+    now: Instant,
+    later: bool,
+    whole: &mut Option<(DecideOutcome, bool)>,
+) {
+    let decided = DecideOutcome {
+        decision,
+        lease: None,
+        decode_session: Session::NONE,
+    };
+    let (decided, _) = whole.insert((decided, later));
+    decided.lease = leased(own, &decided.decision, request, now);
+}
+
+/// A made single request's decision written into `whole`, the room the
+/// caller of its pass keeps, beside `later`, with no lease and no later
+/// decode's session: the pass issues it where it stands
+/// ([`issued_where_kept`]). It is written there once, and what this
+/// answers is the place it stands in.
+#[inline(always)]
+pub(super) fn kept_in(
+    decision: Decision,
+    later: bool,
+    whole: &mut Room,
+) -> &mut (DecideOutcome, bool) {
+    let decided = DecideOutcome {
+        decision,
+        lease: None,
+        decode_session: Session::NONE,
+    };
+    whole.insert((decided, later))
+}
+
+/// The decision a lent tree's walk wrote into `whole` ([`Lent`]), with
+/// `later` stated beside it: the walk states no later decode, and the pass
+/// states it here ahead of the issue ([`issued_where_kept`]).
+///
+/// The walk's one write takes the room ([`Keeps::keep`]), so the pass's
+/// word that the room was taken stands beside a decision. The room is read
+/// here as the option it is: an empty one is answered the answer of a room
+/// no road wrote ([`unwritten`]), and a debug build stops there.
+#[inline(always)]
+pub(super) fn kept_by_walk(later: bool, whole: &mut Room) -> &mut (DecideOutcome, bool) {
+    debug_assert!(whole.is_some(), "the word of a room that holds no decision");
+    let kept = whole.get_or_insert_with(unwritten);
+    kept.1 = later;
+    kept
+}
+
+/// The answer of a room no road wrote, with no later decode: it states no
+/// decision ([`undecided`]) and reads as a shed. Cold and out of line: no
+/// road asks it ([`kept_by_walk`]).
+#[cold]
+#[inline(never)]
+fn unwritten() -> (DecideOutcome, bool) {
+    let decided = DecideOutcome {
+        decision: undecided(),
+        lease: None,
+        decode_session: Session::NONE,
+    };
+    (decided, false)
+}
+
+/// The issue of a made single request's decision where it stands in its
+/// keeper's room (`kept`), for the pass that places the request
+/// ([`Loaded::placed_or`]). The pass wrote it there as the value its road
+/// answered ([`kept_in`]), or a lent tree's walk did ([`Lent`],
+/// [`kept_by_walk`]): both are issued by this one body, and its lease is
+/// issued over the decision where it stands ([`leased`]), so a stage that
+/// takes the issue is handed it there.
+///
+/// The decision of a request the engine's own call made (`late`) goes
+/// into a placement and nowhere else. Under a document where a count of
+/// sends is all that takes a word of a lease it is issued none
+/// ([`unleased`]): the request keeps the decision's instant with the count
+/// its facts state of it, which its placement's send reads.
+#[inline(always)]
+pub(super) fn issued_where_kept(
+    own: Loaded<'_, '_>,
+    request: &Request<'_>,
+    now: Instant,
+    late: Option<&Made<'_, '_>>,
+    kept: &mut (DecideOutcome, bool),
+) {
+    let (decided, _) = kept;
+    if let Some(made) = late.filter(|_| own.document.owes_sends_alone) {
+        debug_assert!(
+            decided.decision.pick().is_none_or(|pick| {
+                pick.session_verdict == SessionVerdict::None && !pick.untold()
+            }),
+            "no binding states a sessions rule where a count of sends alone takes a lease's word"
+        );
+        made.dated.keep(now, request.facts.now_micros);
+    } else {
+        decided.lease = leased(own, &decided.decision, request, now);
+    }
+}
+
+/// The lease `decision`'s pick is issued, due a dispatch's time behind
+/// `now`, and `None` for a decision that is issued none ([`issued`]). The
+/// stages that take the issue hear of it here.
+///
+/// Not generic, so it is compiled once, in this crate: every pick that no
+/// limit of tokens charged is issued by this one function. A generic
+/// issue ([`leased_by`]) is compiled into each host's own entry instead,
+/// where a build may lay it out another way.
+fn leased(
+    own: Loaded<'_, '_>,
+    decision: &Decision,
+    request: &Request<'_>,
+    now: Instant,
+) -> Option<Leased> {
+    leased_by::<false>(own, decision, request, now)
+}
+
+/// [`leased`], and the lease of a request that a limit of tokens charged.
+///
+/// `KEPT` says that a limit of tokens charged the request
+/// ([`issued_kept`]): its pick is issued a lease whatever the document
+/// hears of one. The word is its caller's, compiled in: the issue of
+/// every other pick tests nothing for it.
+#[inline(always)]
+fn leased_by<const KEPT: bool>(
+    own: Loaded<'_, '_>,
+    decision: &Decision,
+    request: &Request<'_>,
+    now: Instant,
+) -> Option<Leased> {
     let facts = &request.facts;
     let document = own.document;
     let noted = decision
         .pick()
-        .filter(|pick| document.hears_leases_of(pick.session_verdict));
+        .filter(|pick| KEPT || document.hears_leases_of(pick.session_verdict));
     let lease = noted.and_then(|pick| {
         let first = pick.targets.first()?;
         Some(Lease {
@@ -1149,59 +2118,92 @@ pub(super) fn issued(
     if let Some(lease) = lease.as_ref().filter(|_| issue) {
         // Asked behind the document's own word: a document whose stages
         // take no issue reads nothing of the pick here.
-        if lease_events::stages_hear(&decision, Side::Single) {
-            own.word_caught(|| document.spec.engine().on_decision_issued(lease, &decision));
+        if lease_events::stages_hear(decision, Side::Single) {
+            own.word_caught(|| document.spec.engine().on_decision_issued(lease, decision));
         }
     }
-    DecideOutcome {
-        decision,
-        lease: lease.map(|lease| Leased {
-            lease,
-            due: now + DISPATCH_TTL,
-        }),
-        decode_session: Session::NONE,
-    }
+    lease.map(|lease| Leased {
+        lease,
+        due: now + DISPATCH_TTL,
+    })
 }
 
 /// [`issued`] for a decision over a request's bare facts
 /// ([`Loaded::decide_bare_at`]), which the engine's own call for a request
 /// alone asks: its answer goes into a placement and nowhere else.
 ///
-/// Under a document where a count of sends is all that takes a word of a
-/// lease, and that keeps no sample ([`InForce::owes_sends_alone`]), the
-/// pick is issued no lease: no id is taken, and nothing of the pick is
-/// told. A count reads of a lease its dispatch alone, and of that the
-/// rank, the instant and the size. The placement states the three itself
-/// at its send ([`Placement::sent`](crate::tracking::Placement::sent)), by
-/// what the call that placed the request states of it
-/// (`place::owing`). Such a place's binding states no
-/// sessions rule, so the pick is the profile's own and its session table
-/// has no word for it.
+/// Under a document where the counts of sends, with the load limits of an
+/// admission where a binding turns one on, are all that take a word of a
+/// lease, and that keeps no sample ([`FirstAsk::owes_sends_unadmitted`]),
+/// the pick is issued no lease: no id is taken, and nothing of the pick is
+/// told. A count reads of a single request's lease its dispatch alone, and
+/// of that the rank, the instant and the size. The placement states the
+/// three itself at its send
+/// ([`Placement::sent`](crate::tracking::Placement::sent)), by what the
+/// call that placed the request states of it (`place::owing`). Such a
+/// place's binding states no sessions rule, so the pick is the profile's
+/// own and its session table has no word for it. It names no admission
+/// either: a request of it books nothing a load limit would end, and the
+/// load limits take its send by its worker.
 ///
 /// Under any other document the decision is issued as every whole
-/// decision is.
+/// decision is. Either way it is written into `whole`, the room its
+/// caller keeps, once and with no later decode ([`issued_into`]).
 ///
-/// [`InForce::owes_sends_alone`]: super::document::InForce
+/// `made` is the request as its call states it. Where the pick is issued
+/// no lease it keeps the decision's instant with the count the bare facts
+/// state of it, the two a lease would carry ([`Dated`]): the placement's
+/// send reads them there.
+///
+/// [`FirstAsk::owes_sends_unadmitted`]: super::first_ask::FirstAsk
+/// [`Dated`]: super::made::Dated
+#[inline(always)]
 pub(super) fn issued_bare(
     own: Loaded<'_, '_>,
     decision: Decision,
     request: &Request<'_>,
+    made: &Made<'_, '_>,
     now: Instant,
-) -> DecideOutcome {
-    if !own.document.owes_sends_alone {
-        return issued(own, decision, request, now);
+    whole: &mut Option<(DecideOutcome, bool)>,
+) {
+    if !own.document.first_ask.owes_sends_unadmitted {
+        return issued_into(own, decision, request, now, false, whole);
     }
+    made.dated.keep(now, request.facts.now_micros);
+    unleased(decision, false, whole);
+}
+
+/// A decision written into `whole` beside `later` with no lease, where the
+/// placement it goes into owes its send: the one over a request's bare
+/// facts ([`issued_bare`]), beside the load limits of an admission too. The
+/// one over the single request the engine's own call made is written by
+/// its pass and issued no lease in the same way ([`issued_where_kept`]),
+/// under a document where a count of sends is all that takes a word of a
+/// lease ([`InForce::owes_sends_alone`]). A limit's shed ahead of a charged
+/// pick is written here under any document (`place::charged_made`): a shed
+/// is issued no lease. A request made
+/// states in its facts the instant and the size its placement states at its
+/// send, which its lease would carry. The decision states what the worker
+/// holds, which a lease's dispatch reads of it: the placement keeps that
+/// share for its send, and a count that credits a send's remainder takes
+/// the send less it. No binding of such a document states a sessions rule:
+/// one makes the engine's session table take a lease's words.
+///
+/// [`InForce::owes_sends_alone`]: super::document::InForce
+#[inline(always)]
+pub(super) fn unleased(decision: Decision, later: bool, whole: &mut Option<(DecideOutcome, bool)>) {
     debug_assert!(
         decision
             .pick()
             .is_none_or(|pick| { pick.session_verdict == SessionVerdict::None && !pick.untold() }),
-        "a place decided with no request made states no sessions rule"
+        "no binding states a sessions rule where a count of sends alone takes a lease's word"
     );
-    DecideOutcome {
+    let decided = DecideOutcome {
         decision,
         lease: None,
         decode_session: Session::NONE,
-    }
+    };
+    *whole = Some((decided, later));
 }
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ default = []
 # One feature a provider: a host builds the providers it runs and no other.
 consul = ["dep:reqwest", "dep:rustls"]
 file = ["fs-watch"]
-kubernetes = ["dep:futures", "dep:k8s-openapi", "dep:kube", "dep:rustls"]
+kubernetes = ["dep:arc-swap", "dep:futures", "dep:k8s-openapi", "dep:kube", "dep:rustls"]
 slurm = ["tokio/process"]
 # The watch on a directory. The file provider needs it, and a host's own file
 # readers share it without building a provider.
@@ -28,6 +28,7 @@ fs-watch = ["dep:notify"]
 test-util = ["smg-worker/test-util", "dep:parking_lot"]
 
 [dependencies]
+arc-swap = { version = "1.9.1", optional = true }
 async-trait.workspace = true
 blake3.workspace = true
 futures = { workspace = true, optional = true }

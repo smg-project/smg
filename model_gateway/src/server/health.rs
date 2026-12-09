@@ -125,6 +125,7 @@ use crate::{
         },
         grpc::multimodal::{mm_settings, models_without_media_processing},
     },
+    server::{connection_timeouts::ConnectionTimeouts, http_acceptor},
 };
 
 /// How often the maintainer re-derives readiness from the registry even
@@ -139,20 +140,6 @@ const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 /// taken no first snapshot of the controller's worker list.
 pub(crate) const NO_LIST_FROM_THE_CONTROLLER: &str =
     "no worker list from the controller yet (--grand-central-address)";
-
-/// Whether `follower` has taken a first snapshot of its controller's worker
-/// list.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn has_first_snapshot(follower: &ListFollower) -> bool {
-    follower.has_first_snapshot()
-}
-
-/// No follower exists on this target: a controller's address is refused at
-/// the start.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn has_first_snapshot(follower: &ListFollower) -> bool {
-    match *follower {}
-}
 
 /// Result of one readiness evaluation. Field semantics are identical to the
 /// values the `/readiness` handler used to compute inline per probe.
@@ -402,7 +389,7 @@ impl ProbeState {
         self.follower.as_ref().is_some_and(|follower| {
             !follower
                 .upgrade()
-                .is_some_and(|follower| has_first_snapshot(&follower))
+                .is_some_and(|follower| follower.has_first_snapshot())
         })
     }
 
@@ -817,6 +804,39 @@ pub fn probe_router(probe_state: Arc<ProbeState>) -> Router {
         .with_state(probe_state)
 }
 
+/// Handle to a running dedicated probe listener and its OS thread, allowing
+/// startup error paths to shut the listener down and wait for its socket to
+/// close before returning.
+///
+/// Dropping this handle does NOT shut down the listener (so
+/// [`start_probe_listener`] keeps running for process lifetime, and
+/// `ObservabilityGuard::disarm` leaves probes alive across shutdown drain).
+pub(crate) struct ProbeListenerHandle {
+    handle: axum_server::Handle<SocketAddr>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProbeListenerHandle {
+    /// Non-blocking shutdown signal used by `ObservabilityGuard::drop` as a
+    /// best-effort fallback when the future is dropped without awaiting
+    /// [`Self::shutdown`].
+    pub(crate) fn request_shutdown(&self) {
+        self.handle.shutdown();
+    }
+
+    /// Request shutdown and wait for the dedicated probe thread to exit so the
+    /// bound socket is closed and immediately rebindable before returning.
+    pub(crate) async fn shutdown(&mut self) {
+        self.handle.shutdown();
+        if let Some(thread) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = thread.join();
+            })
+            .await;
+        }
+    }
+}
+
 /// Start the dedicated probe listener on `host:port`.
 ///
 /// Binds synchronously so startup fails fast on port conflicts, then serves
@@ -825,13 +845,27 @@ pub fn probe_router(probe_state: Arc<ProbeState>) -> Router {
 /// pattern): probes keep answering even when every request-runtime worker is
 /// busy, and the O(1) handlers never need extra worker threads. The thread
 /// and runtime live until process exit — probes must stay answerable through
-/// the whole drain window. Returns the bound address (useful when `port` is
-/// `0`).
+/// the whole drain window. `timeouts` bound a connection that carries no
+/// request, as on the data listener. Returns the bound address (useful when
+/// `port` is `0`).
 pub fn start_probe_listener(
     host: &str,
     port: u16,
     probe_state: Arc<ProbeState>,
+    timeouts: ConnectionTimeouts,
 ) -> Result<SocketAddr, String> {
+    start_probe_listener_with_handle(host, port, probe_state, timeouts).map(|(addr, _)| addr)
+}
+
+/// Like [`start_probe_listener`], also returning a [`ProbeListenerHandle`] so
+/// `server::startup_with` can shut down and join the probe listener thread if
+/// a later startup step fails before serving begins.
+pub(crate) fn start_probe_listener_with_handle(
+    host: &str,
+    port: u16,
+    probe_state: Arc<ProbeState>,
+    timeouts: ConnectionTimeouts,
+) -> Result<(SocketAddr, ProbeListenerHandle), String> {
     // Parse host+port exactly like the main listener (server.rs), through the
     // shared bind-host rule: IPv6 with or without brackets (`::`, `[::]`,
     // `::1`), and a bad host is a hard error rather than a silent rebind to
@@ -848,8 +882,10 @@ pub fn start_probe_listener(
     let local_addr = listener
         .local_addr()
         .map_err(|err| format!("failed to read probe listener address: {err}"))?;
+    let handle = axum_server::Handle::new();
+    let server_handle = handle.clone();
 
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("smg-probe".to_string())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -863,8 +899,10 @@ pub fn start_probe_listener(
                 }
             };
             runtime.block_on(async move {
-                let listener = match tokio::net::TcpListener::from_std(listener) {
-                    Ok(listener) => listener,
+                let server = match axum_server::from_tcp(listener) {
+                    Ok(server) => server
+                        .acceptor(http_acceptor(timeouts))
+                        .handle(server_handle),
                     Err(err) => {
                         error!("Failed to adopt probe listener socket: {err}");
                         return;
@@ -874,14 +912,23 @@ pub fn start_probe_listener(
                     "Probe listener serving /liveness, /readiness, /health on {local_addr} \
                      (dedicated current-thread runtime)"
                 );
-                if let Err(err) = axum::serve(listener, probe_router(probe_state)).await {
+                if let Err(err) = server
+                    .serve(probe_router(probe_state).into_make_service())
+                    .await
+                {
                     error!("Probe listener error: {err}");
                 }
             });
         })
         .map_err(|err| format!("failed to spawn probe listener thread: {err}"))?;
 
-    Ok(local_addr)
+    Ok((
+        local_addr,
+        ProbeListenerHandle {
+            handle,
+            thread: Some(thread),
+        },
+    ))
 }
 
 /// Whether the admitted workers hold one prepared-input pipeline: an encoder, a prefill

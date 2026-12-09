@@ -24,9 +24,9 @@ use super::{
 };
 #[cfg(test)]
 use super::{names::reading, template::Templates};
-use crate::routers::grpc::utils::{decode_in_chunks, gives_way, isolation, CallIdFamily};
 #[cfg(test)]
-use crate::{config::ParserChoice, routers::grpc::utils::ModelNames};
+use crate::routers::grpc::utils::ModelNames;
+use crate::routers::grpc::utils::{decode_in_chunks, isolation, CallIdFamily};
 
 /// Symphony's assignment to a response: the table that reads it, as the request's asks make it
 /// ([`assign_for`]), and the part of the rendered prompt the engine replays.
@@ -55,13 +55,8 @@ pub(crate) struct Assignment {
     /// the output opens as that JSON does, which makes it the call from there, with nothing of
     /// the prompt replayed. `None` where the start is known when the assignment is made.
     pub opener: Option<u8>,
-    /// The model's family and the count of calls in the conversation's history, where the
-    /// gateway's JSON-schema constraint forces the call and the family numbers its ids by the
-    /// conversation ([`CallIdFamily`]). The forced JSON has no header for the table to take an id
-    /// from, so the reader gives each of its calls the family's id, as the older forced arm does.
-    /// So it does for every call of a table whose own name gives way ([`gives_way`]: today
-    /// `kimi`): it reads in the place of the legacy parsers, which numbered the family's calls.
-    /// `None` for every other request: its ids are the table's.
+    /// Family and call-history length for formats that number forced tool calls within a
+    /// conversation.
     pub forced_ids: Option<(CallIdFamily, usize)>,
     /// The request holds the answer to JSON (a `json_object` or `json_schema` response format, a
     /// Messages request's output format, [`Asks::json_answer`]): the reader's engine reads it
@@ -76,10 +71,26 @@ pub(crate) struct Assignment {
     /// Set by the first reading of the request that marks the span ([`Tally::mark`],
     /// [`telemetry::mark_failed`]): one reading stands on the span, the first that was not clean,
     /// and a later choice's reading or a later failure of the same request leaves it.
-    pub marked: Arc<AtomicBool>,
+    pub marked: Option<Arc<AtomicBool>>,
 }
 
 impl Assignment {
+    /// Unformatted output for a response spec built directly without preparation.
+    pub(crate) fn plain() -> Self {
+        Self {
+            format: symphony::formats::Table::Plain.shared(),
+            prompt: String::new(),
+            forbids_calls: Forbids::Nothing,
+            past_the_end: false,
+            forcing: None,
+            opener: None,
+            forced_ids: None,
+            json_answer: false,
+            span: Span::none(),
+            marked: None,
+        }
+    }
+
     /// The `table` label of the format, for the counters and the lines.
     pub(crate) fn table(&self) -> &'static str {
         telemetry::table_label(self.format.name())
@@ -99,6 +110,8 @@ pub(super) fn assignment(
 ) -> Assignment {
     debug!(model, table = format.name(), "Symphony reads the response");
     let prompt = format.replay(prompt).to_string();
+    let span = Span::current();
+    let marked = (!span.is_disabled()).then(Arc::default);
     Assignment {
         format,
         prompt,
@@ -108,20 +121,13 @@ pub(super) fn assignment(
         opener: None,
         forced_ids,
         json_answer: false,
-        span: Span::current(),
-        marked: Arc::default(),
+        span,
+        marked,
     }
 }
 
-/// The table as the request's asks make it: without its calls when the legacy path would run no
-/// tool parser and the table does not read a call with no tool declared (the response is not
-/// scanned for calls:
-/// [`scans_for_tool_calls_for`](crate::routers::grpc::spec::scans_for_tool_calls_for)), so a table that reads calls from the output's first byte (`json`,
-/// `xlam`) is content from it; without its thought when the request keeps the reasoning in the
-/// content, as the legacy path runs no reasoning parser then. A variant is a copy of the shared
-/// table; a request that asks for neither reads with the shared table itself. A `tool_choice` of
-/// `none` asks for no variant: the table keeps its calls and the reader drops them
-/// ([`Assignment::forbids_calls`]).
+/// Derive the format variant that exposes the requested channels, reusing the shared table when
+/// both channels are active.
 pub(crate) fn asked(format: Arc<Format>, no_calls: bool, no_reasoning: bool) -> Arc<Format> {
     if !no_calls && !no_reasoning {
         return format;
@@ -268,15 +274,14 @@ struct AskedVariant {
 /// from the model and workers that do not say where they start a grammar, as the tests ask it.
 #[cfg(test)]
 pub(crate) fn assign(
-    parser: ParserChoice,
     names: &ModelNames<'_>,
     asks: Asks<'_>,
     constraint: Option<&(String, String)>,
     prompt: &str,
     templates: &Templates,
-) -> Result<Option<Assignment>, SymphonyError> {
+) -> Result<Assignment, SymphonyError> {
     Ok(assign_for(
-        reading(parser, names, asks.model(), templates)?,
+        reading(names, asks.model(), templates)?,
         asks,
         constraint,
         prompt,
@@ -285,49 +290,8 @@ pub(crate) fn assign(
     ))
 }
 
-/// Symphony's assignment to a request, if a table reads the response (`read`, the table decision:
-/// preparation reads it once per request, [`reading`](super::names::reading), and request building
-/// passes it, `ProcessingState::reading`). The table goes without its calls where the legacy path
-/// would run no tool parser and the table reads no call with no tool declared, without its
-/// thought where it would run no reasoning parser
-/// ([`Asks::no_calls_for`], [`Asks::no_reasoning`], [`asked`]). A call the conversation
-/// established without a tool inventory comes back as a call under either parser.
-///
-/// `constraint` is one no table built (`WorkerConstraint::table`): the older registry's where
-/// the table has no tag, or the forced call's JSON schema where the table's tag opens with free
-/// text; the table's own is never passed, whatever kind its backend's spelling gave it.
-///
-/// Under a JSON-schema constraint (the forced call the older registry writes where the table has
-/// no tag for it) the output has none of the table's call markers: it is the model's thought,
-/// where the engine holds the output to the schema only once the thought is over, and then the
-/// JSON alone. The table reads it with its forced call ([`forced`]): the thought as the table
-/// reads a thought, then the arguments of the function the request names
-/// ([`Assignment::forcing`]) or the list of calls a required call writes. A schema with no call
-/// forced is an answer, which the table reads without its calls. The older reasoning parser is
-/// not asked. The forced call's id is the family's where the model's family numbers its ids
-/// ([`Assignment::forced_ids`]), the table's otherwise.
-///
-/// The reader of a forced call starts where the grammar starts ([`ForcedStart`]): the schema
-/// holds the output from the first token on workers that start a grammar there, so the JSON
-/// comes alone whatever the prompt opened, and nothing of the prompt is replayed; on workers
-/// that start it once the thought is over the prompt's replay stands; where the workers do not
-/// say, the output's first bytes decide ([`Assignment::opener`]). One forced call has no opener
-/// to name there: a named function's arguments the schema does not hold to an object
-/// ([`holds_to_an_object`]), with the reasoning kept in the content. That JSON may open with any
-/// byte, and read after the replay it would be content and no call, so it starts in the call;
-/// a thought written first is the call's text there. With the reasoning separated the opener
-/// is named whatever the schema: an output that opens otherwise is read where the replay
-/// leaves the reader, and JSON alone inside a thought the prompt opened is that thought.
-/// `pool_start` says which start, for the model's workers together
-/// ([`grammar_start_of`](super::constraint::grammar_start_of)); it is asked for a forced call
-/// alone, so no other request pays for the answer.
-///
-/// `None` where the legacy parsers read the response, which the response's header then says; a
-/// request Symphony was configured for is counted once here, by the reason
-/// ([`telemetry::record_fallback`]): request building asks once per request, and nothing else
-/// decides the reader. `provider` is the model's provider profile as the preparation stage derived
-/// it once per request; request building passes it. The tests ask through `assign`, which reads
-/// the decision and derives the profile first.
+/// Assign the resolved format, rendered prompt and request constraints to one response. Forced JSON
+/// is read by the selected format’s forced-call variant.
 pub(crate) fn assign_for(
     read: Reading,
     asks: Asks<'_>,
@@ -335,15 +299,8 @@ pub(crate) fn assign_for(
     prompt: &str,
     provider: ProviderProfile,
     pool_start: impl FnOnce() -> GrammarStart,
-) -> Option<Assignment> {
-    let format = match read {
-        Reading::Table(format, _) => format,
-        Reading::Legacy => return None,
-        Reading::Fallback(why) => {
-            telemetry::record_fallback(why);
-            return None;
-        }
-    };
+) -> Assignment {
+    let Reading(format, _) = read;
     // The word of the table that reads the response, read once for the rule's two uses below
     // (`Asks::no_calls_for`, `Asks::forbids_for`); request building reads the word of the table
     // as assigned for the response spec (its variant without calls answers `false`).
@@ -374,11 +331,9 @@ pub(crate) fn assign_for(
             false,
         )
     };
-    // The forced JSON has no header to read an id from, and a table whose own name gives way
-    // (`GIVING_WAY`: today `kimi`) leaves its ids to the gateway: a family that numbers its ids
-    // by the conversation numbers these too, as the older parsers do. A table read through
-    // another such name (`command`, through `cohere_cmd`) mints its own.
-    let forced_ids = (is_forced || gives_way(format.name()))
+    // Forced JSON has no call ID. Kimi's generic format also takes its IDs from the
+    // model family so its calls continue the numbering in the request history.
+    let forced_ids = (is_forced || format.name() == symphony::formats::Table::Kimi.name())
         .then(|| CallIdFamily::of(asks.model()))
         .flatten()
         .map(|family| (family, asks.history_tool_calls_count()));
@@ -402,7 +357,7 @@ pub(crate) fn assign_for(
         },
         Some(ForcedStart::AfterTheReplay) | None => (prompt, None),
     };
-    Some(Assignment {
+    Assignment {
         opener,
         json_answer: asks.json_answer(),
         ..assignment(
@@ -414,7 +369,7 @@ pub(crate) fn assign_for(
             forcing,
             forced_ids,
         )
-    })
+    }
 }
 
 /// Where the reader of a forced call under the JSON schema starts, by where the model's workers
@@ -475,9 +430,24 @@ fn follows_the_opener(opener: u8, byte: u8) -> bool {
     matches!((opener, byte), (b'{', b'"' | b'}') | (b'[', b'{' | b']'))
 }
 
-/// The engine's finish reason as Symphony takes it.
-pub(crate) fn engine_finish(reason: &str) -> EngineFinish {
+/// The engine's finish reason as Symphony takes it, beside the matched stop the client is told
+/// (the stop decoder's, else the engine's). A matched string is a stop sequence of the
+/// request's, and its `stop` reaches Symphony as another finish than the model's own,
+/// `Other("stop")`, since a stop sequence never completes a call: a table's stop row closes the
+/// call it finds open at the model's stop alone (`symphony::Format::closes_at_stop`). A matched
+/// token id is the model's stop, with one exception this reads wrong: a single-token stop string
+/// that the gateway forwards to the engine as a stop id (`resolve_string_stops`, for SGLang and
+/// the token-only wires) comes back as that id, and reads as a stop sequence only where the stop
+/// decoder matched its text first; a special token `skip_special_tokens` hides reads as the
+/// model's stop. The API's reason is `stop` either way.
+pub(crate) fn engine_finish(
+    reason: &str,
+    matched_stop: Option<&serde_json::Value>,
+) -> EngineFinish {
     match reason {
+        "stop" if matched_stop.is_some_and(serde_json::Value::is_string) => {
+            EngineFinish::Other(reason.to_string())
+        }
         "stop" => EngineFinish::Stop,
         "length" => EngineFinish::Length,
         "abort" => EngineFinish::Abort,
@@ -645,7 +615,7 @@ pub(crate) struct Reader {
     /// reading on it ([`Tally::mark`]).
     span: Span,
     /// The request's mark ([`Assignment::marked`]): set by the first reading that is not clean.
-    marked: Arc<AtomicBool>,
+    marked: Option<Arc<AtomicBool>>,
     /// The start the output's first bytes decide, until they do ([`Self::decide`]). `None` for
     /// every reader whose start the assignment knew, and from the deciding byte on: one branch
     /// per step.
@@ -697,7 +667,7 @@ impl Reader {
             framing_text: String::new(),
             trap: isolation::test_trap(),
             span: assignment.span.clone(),
-            marked: Arc::clone(&assignment.marked),
+            marked: assignment.marked.clone(),
             undecided: assignment.opener.map(|opener| {
                 Box::new(Undecided {
                     prompt: assignment.prompt.as_str().into(),
@@ -979,8 +949,9 @@ impl Reader {
             self.tally.released(released.len());
             release_before_the_finish(released, out);
         }
-        self.tally
-            .mark(&self.span, &self.marked, self.table, who.choice);
+        if let Some(marked) = &self.marked {
+            self.tally.mark(&self.span, marked, self.table, who.choice);
+        }
         // The line is written inside the request's span, after the mark: a streamed response's
         // reading runs outside the span, and only from within does the line carry the span's
         // request id and the fields just marked.
@@ -1000,7 +971,9 @@ impl Reader {
     pub(crate) fn failed(&mut self, why: String) -> SymphonyError {
         self.ended = true;
         telemetry::record_failed(self.table);
-        telemetry::mark_failed(&self.span, &self.marked, self.table, self.read);
+        if let Some(marked) = &self.marked {
+            telemetry::mark_failed(&self.span, marked, self.table, self.read);
+        }
         SymphonyError::Read(why)
     }
 

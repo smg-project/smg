@@ -41,6 +41,11 @@ SCHEMA = CHART / "values.schema.json"
 ROUTER_TEMPLATE = CHART / "templates" / "deployment-router.yaml"
 # The discovery crate's Consul provider, which reads Consul's own variables.
 CONSUL_PROVIDER = REPO / "crates" / "service_discovery" / "src" / "consul.rs"
+# The opt-in Rust-only Gateway API CLI arguments.
+GATEWAY_API_CONFIG = REPO / "model_gateway" / "src" / "gateway_api" / "config.rs"
+# Chart examples that target the Rust binary entrypoint directly with opt-in
+# `--features gateway-api` flags not exposed by the Python launcher.
+RUST_GATEWAY_API_EXAMPLES = {"with-gateway-api.yaml"}
 # The chart needs Kubernetes >= 1.26 and `helm template` checks it against
 # its default version, which older helm releases put below that.
 KUBE_VERSION = "1.30.0"
@@ -859,11 +864,75 @@ def test_chart_workers_without_discovery_are_passed_as_worker_urls():
     )
 
 
+def gateway_api_rust_flags() -> dict[str, bool]:
+    """Map each ``--gateway-*`` flag in ``GatewayApiArgs`` to whether it takes a value."""
+    text = GATEWAY_API_CONFIG.read_text()
+    match = re.search(r"pub struct GatewayApiArgs \{(.*?)\n\}", text, re.DOTALL)
+    assert match is not None, f"GatewayApiArgs struct not found in {GATEWAY_API_CONFIG}"
+    flags: dict[str, bool] = {}
+    pattern = re.compile(
+        r'#\[arg\([^)]*long\s*=\s*"([^"]+)"[^)]*\)\]\s*pub\s+\w+\s*:\s*([^,\n]+)',
+        re.DOTALL,
+    )
+    for flag_name, field_type in pattern.findall(match.group(1)):
+        flags[f"--{flag_name}"] = field_type.strip() != "bool"
+    assert flags, f"no #[arg(long = ...)] flags found in {GATEWAY_API_CONFIG}"
+    return flags
+
+
+def strip_rust_gateway_api_args(args: list[str]) -> tuple[list[str], list[str]]:
+    """Strip and validate Rust-only ``--gateway-*`` flags against ``GatewayApiArgs``."""
+    known = gateway_api_rust_flags()
+    remaining: list[str] = []
+    matched: list[str] = []
+    idx = 0
+    while idx < len(args):
+        token = args[idx]
+        flag, has_eq, value = token.partition("=")
+        if flag.startswith("--gateway-"):
+            assert flag in known, f"unknown Gateway API flag: {flag}"
+            takes_value = known[flag]
+            if takes_value:
+                if has_eq:
+                    assert value, f"{flag} requires a non-empty value"
+                else:
+                    has_next = idx + 1 < len(args) and not args[idx + 1].startswith("-")
+                    assert has_next, f"{flag} requires a value"
+                    idx += 1
+            else:
+                assert not has_eq, f"boolean flag {flag} does not accept '='"
+            matched.append(flag)
+        else:
+            remaining.append(token)
+        idx += 1
+    return remaining, matched
+
+
 @needs_helm
 @pytest.mark.parametrize("example", EXAMPLES, ids=[example.name for example in EXAMPLES])
 def test_every_example_renders_arguments_the_launcher_parses(example, tmp_path):
     _, documents = render(files=(example,))
-    launcher_args(with_readable_files(router_container(documents)["args"], tmp_path))
+    args = with_readable_files(router_container(documents)["args"], tmp_path)
+    if example.name in RUST_GATEWAY_API_EXAMPLES:
+        if not (REPO / "Cargo.toml").exists():
+            pytest.skip("Rust sources are not in this checkout")
+        args, gw_flags = strip_rust_gateway_api_args(args)
+        assert "--gateway-api" in gw_flags
+    launcher_args(args)
+
+
+@needs_chart
+@needs_rust_sources
+def test_gateway_api_example_flags_match_rust_cli():
+    """Gateway API example extraArgs match the Rust ``GatewayApiArgs`` CLI."""
+    for name in sorted(RUST_GATEWAY_API_EXAMPLES):
+        values = yaml.safe_load((CHART / "examples" / name).read_text())
+        extra_args = values["router"]["extraArgs"]
+        remaining, gw_flags = strip_rust_gateway_api_args(extra_args)
+        assert not remaining, f"unexpected non-Gateway-API extraArgs in {name}: {remaining}"
+        assert "--gateway-api" in gw_flags
+        assert "--gateway-name" in gw_flags
+        assert "--gateway-lease-name" in gw_flags
 
 
 def launcher_policies() -> list[str]:
@@ -1185,6 +1254,136 @@ def test_the_address_names_the_service_the_chart_renders_for_the_controller():
     assert f"{service['metadata']['name']}:{port}" == CONTROLLER_ADDRESS
 
 
+# The file the router pod mounts the root of its controller's certificate as.
+CONTROLLER_ROOT = "/etc/smg/grand-central-ca/ca.crt"
+
+
+@needs_helm
+def test_a_secrets_key_is_mounted_as_the_root_of_the_controllers_certificate():
+    """``router.grandCentralCaCert`` names an existing Secret and its key:
+    the router pod mounts that one key read-only, under the file name the
+    chart passes as ``--grand-central-ca-cert-path`` behind the address. The
+    launcher reads the path as given."""
+    _, documents = render(
+        f"router.grandCentralAddress={CONTROLLER_ADDRESS}",
+        "router.grandCentralCaCert.existingSecret=controller-ca",
+        "router.grandCentralCaCert.secretKey=root.pem",
+    )
+    pod = router_pod(documents)
+    container = pod["spec"]["containers"][0]
+    args = container["args"]
+    at = args.index("--grand-central-address")
+    assert args[at : at + 4] == [
+        "--grand-central-address",
+        CONTROLLER_ADDRESS,
+        "--grand-central-ca-cert-path",
+        CONTROLLER_ROOT,
+    ]
+    assert launcher_args(args).grand_central_ca_cert_path == CONTROLLER_ROOT
+    assert named(pod["spec"]["volumes"], "grand-central-ca")["secret"] == {
+        "secretName": "controller-ca",
+        "items": [{"key": "root.pem", "path": "ca.crt"}],
+    }
+    assert named(container["volumeMounts"], "grand-central-ca") == {
+        "name": "grand-central-ca",
+        "mountPath": "/etc/smg/grand-central-ca",
+        "readOnly": True,
+    }
+
+
+@needs_helm
+@pytest.mark.parametrize("key", [(), ("router.grandCentralCaCert.secretKey=null",)])
+def test_the_roots_key_is_ca_crt_where_none_is_named(key):
+    """The key is ``ca.crt`` where the values name none, and where the value
+    is absent: an upgrade that reuses an older release's values and names
+    the Secret alone leaves it so, as the null does here."""
+    _, documents = render(
+        f"router.grandCentralAddress={CONTROLLER_ADDRESS}",
+        "router.grandCentralCaCert.existingSecret=controller-ca",
+        *key,
+    )
+    volume = named(router_pod(documents)["spec"]["volumes"], "grand-central-ca")
+    assert volume["secret"]["items"] == [{"key": "ca.crt", "path": "ca.crt"}]
+
+
+@needs_helm
+def test_a_secret_and_a_key_that_read_as_numbers_stay_strings(tmp_path):
+    """The pod names the Secret and its key as strings, also where each
+    reads as a number: the cluster refuses a number in either place."""
+    values = tmp_path / "values.yaml"
+    values.write_text(
+        "router:\n"
+        f'  grandCentralAddress: "{CONTROLLER_ADDRESS}"\n'
+        "  grandCentralCaCert:\n"
+        '    existingSecret: "123"\n'
+        '    secretKey: "456"\n'
+    )
+    _, documents = render(files=(values,))
+    volume = named(router_pod(documents)["spec"]["volumes"], "grand-central-ca")
+    assert volume["secret"] == {
+        "secretName": "123",
+        "items": [{"key": "456", "path": "ca.crt"}],
+    }
+
+
+@needs_helm
+def test_a_key_the_roots_block_does_not_know_is_refused_by_the_schema():
+    """A misspelled key of the block would render no root and leave the dial
+    in clear: the schema refuses it at render, by the key's name."""
+    error = render_error(
+        f"router.grandCentralAddress={CONTROLLER_ADDRESS}",
+        "router.grandCentralCaCert.existingSecretName=controller-ca",
+    )
+    assert "existingSecretName" in error
+
+
+@needs_helm
+@pytest.mark.parametrize(
+    "settings",
+    [
+        (),
+        ("router.grandCentralCaCert.existingSecret=",),
+        ("router.grandCentralCaCert=null",),
+    ],
+)
+def test_without_a_root_the_router_dials_its_controller_as_before(settings):
+    """No Secret, an empty name and a null value each leave the dial plain:
+    under a controller's address the router is passed no root and mounts
+    none, and the launcher keeps its own default."""
+    _, documents = render(f"router.grandCentralAddress={CONTROLLER_ADDRESS}", *settings)
+    pod = router_pod(documents)
+    container = pod["spec"]["containers"][0]
+    assert "--grand-central-ca-cert-path" not in container["args"]
+    assert launcher_args(container["args"]).grand_central_ca_cert_path is None
+    assert "grand-central-ca" not in {volume["name"] for volume in pod["spec"]["volumes"]}
+    assert "grand-central-ca" not in {mount["name"] for mount in container["volumeMounts"]}
+
+
+@needs_helm
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        (
+            ("router.grandCentralCaCert.existingSecret=controller-ca",),
+            "needs router.grandCentralAddress",
+        ),
+        (
+            (
+                f"router.grandCentralAddress={CONTROLLER_ADDRESS}",
+                "router.grandCentralCaCert.existingSecret=controller-ca",
+                "router.grandCentralCaCert.secretKey=",
+            ),
+            "needs router.grandCentralCaCert.secretKey",
+        ),
+    ],
+)
+def test_a_root_the_gateway_would_refuse_is_refused_at_render(settings, message):
+    """The gateway refuses a root with no controller's address at its start,
+    and a Secret named with an empty key mounts no file: the chart refuses
+    each at render, by the value's name."""
+    assert message in render_error(*settings)
+
+
 @needs_helm
 @pytest.mark.parametrize("settle", [None, 0, 5, 30])
 def test_shutdown_settle_window(settle):
@@ -1306,6 +1505,22 @@ def test_the_decode_role_renders_its_policy_and_workers():
 
 
 @needs_helm
+def test_role_dp_awareness_preserves_an_explicit_false():
+    _, documents = render(
+        "router.disaggregation.mode=epd",
+        "router.disaggregation.prefillDpAware=false",
+        "router.disaggregation.decodeDpAware=true",
+        "router.disaggregation.encodeDpAware=false",
+    )
+    parsed = launcher_args(router_container(documents)["args"])
+    assert (parsed.prefill_dp_aware, parsed.decode_dp_aware, parsed.encode_dp_aware) == (
+        False,
+        True,
+        False,
+    )
+
+
+@needs_helm
 def test_the_encode_role_renders_under_epd():
     _, documents = render(
         "router.disaggregation.mode=epd",
@@ -1317,6 +1532,24 @@ def test_the_encode_role_renders_under_epd():
     assert parsed.epd_disaggregation is True and parsed.pd_disaggregation is False
     assert parsed.encode_policy == "consistent_hashing"
     assert parsed.encode_urls == [("http://encode-0:8000", 8998)]
+
+
+@needs_helm
+def test_engine_count_overrides_reach_the_launcher():
+    _, documents = render(
+        "router.disaggregation.mode=epd",
+        "router.engineCount=2",
+        "router.disaggregation.prefillEngineCount=4",
+        "router.disaggregation.decodeEngineCount=16",
+        "router.disaggregation.encodeEngineCount=1",
+    )
+    parsed = launcher_args(router_container(documents)["args"])
+    assert parsed.engine_count == 2
+    assert (
+        parsed.prefill_engine_count,
+        parsed.decode_engine_count,
+        parsed.encode_engine_count,
+    ) == (4, 16, 1)
 
 
 @needs_helm
@@ -1466,6 +1699,9 @@ def test_a_role_value_outside_the_launcher_choices_is_refused_by_the_schema(sett
 
 ADMIN_EXAMPLE = CHART / "examples" / "with-admin-plane.yaml"
 ADMISSION_EXAMPLE = CHART / "examples" / "with-admission-config.yaml"
+INGRESS_EXAMPLE = CHART / "examples" / "with-ingress.yaml"
+NO_KEY_WARNING = "WARNING: the chart sets no API key"
+NO_SHARED_KEY_WARNING = "WARNING: the chart sets no shared API key"
 CONTROL_PLANE_KEYS = "ops:Operations:admin:hunter2\nro:Read only:user:hunter3\n"
 
 
@@ -1474,10 +1710,10 @@ def services(documents: list[dict]) -> dict[str, dict]:
 
 
 @needs_helm
-def test_an_admin_host_without_an_admin_port_is_refused_at_render():
-    """A host without the port fails at the gateway's start; the chart refuses
-    it where the values are written."""
-    assert "router.adminPort" in render_error("router.adminHost=0.0.0.0")
+def test_an_admin_host_without_an_admin_port_renders_as_no_host():
+    """A host without the port renders what no host renders: --admin-host goes
+    out only with --admin-port, so the gateway never reads a host alone."""
+    assert render("router.adminHost=0.0.0.0")[0] == render()[0]
 
 
 LISTENER_PORT_KEYS = ("router.port", "router.metrics.port", "router.mesh.port")
@@ -1654,6 +1890,117 @@ def test_the_admin_plane_example_renders_arguments_the_launcher_parses():
 
 
 @needs_helm
+def test_the_admin_plane_example_takes_its_keys_from_an_existing_secret():
+    """The example writes no control-plane key: the pod mounts a Secret the operator makes."""
+    assert "apiKeys" not in yaml.safe_load(ADMIN_EXAMPLE.read_text())["auth"]["controlPlane"]
+    _, documents = render(files=(ADMIN_EXAMPLE,))
+    volumes = {v["name"]: v for v in router_pod(documents)["spec"]["volumes"]}
+    assert volumes["control-plane"]["secret"]["secretName"] == "smg-control-plane-keys"
+    assert "smg-control-plane" not in secret_names(documents)
+
+
+@needs_helm
+def test_the_ingress_example_keeps_the_control_plane_off_the_published_port():
+    """The Ingress publishes the data port: the example serves the control
+    plane on the admin port, which no Ingress names, and the serving routes
+    under the shared key of an existing Secret."""
+    _, documents = render(files=(INGRESS_EXAMPLE,))
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    RouterArgs.add_cli_args(parser)
+    parsed = parser.parse_args(router_container(documents)["args"])
+    assert parsed.admin_port == 9001
+    assert parsed.api_key_file is not None
+    (ingress,) = [d for d in documents if d["kind"] == "Ingress"]
+    ports = {
+        path["backend"]["service"]["port"]["name"]
+        for rule in ingress["spec"]["rules"]
+        for path in rule["http"]["paths"]
+    }
+    assert ports == {"http"}
+
+
+def test_the_ingress_example_makes_the_secret_it_names_before_the_install():
+    """The router pod waits for the Secret the example names: its usage lines
+    make that Secret, under the key the chart reads, ahead of the install."""
+    text = INGRESS_EXAMPLE.read_text()
+    secret = yaml.safe_load(text)["auth"]["existingSecret"]
+    key = yaml.safe_load((CHART / "values.yaml").read_text())["auth"]["apiKeySecretKey"]
+    usage = [line for line in text.splitlines() if line.startswith("#")]
+    create = f"kubectl create secret generic {secret} --from-literal={key}="
+    (made,) = [at for at, line in enumerate(usage) if create in line]
+    (installed,) = [at for at, line in enumerate(usage) if "helm install" in line]
+    assert made < installed
+
+
+@pytest.fixture
+def notes(tmp_path):
+    """The chart's notes as an install prints them, by ``--set`` pairs and
+    files. ``helm template`` prints no notes and an install's dry run asks a
+    cluster, so a copy of the chart renders their text into a ConfigMap, as
+    test_helm_chart_grand_central.py does."""
+    chart = tmp_path / "smg"
+    shutil.copytree(CHART, chart)
+    shutil.copy(chart / "templates" / "NOTES.txt", chart / "notes.txt")
+    (chart / "templates" / "notes-rendered.yaml").write_text(
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: notes\n"
+        'data:\n  notes: {{ tpl (.Files.Get "notes.txt") . | toJson }}\n'
+    )
+
+    def printed(*settings: str, files: tuple[Path, ...] = ()) -> str:
+        completed = helm_template(settings, files, chart=chart)
+        assert completed.returncode == 0, completed.stderr
+        documents = [d for d in yaml.safe_load_all(completed.stdout) if d]
+        (rendered,) = [
+            d for d in documents if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "notes"
+        ]
+        return rendered["data"]["notes"]
+
+    return printed
+
+
+@needs_helm
+def test_the_notes_warn_once_of_an_install_with_no_key(notes):
+    printed = notes()
+    assert printed.count(NO_KEY_WARNING) == 1
+    assert NO_SHARED_KEY_WARNING not in printed
+
+
+@needs_helm
+@pytest.mark.parametrize(
+    "settings",
+    [
+        ("auth.controlPlane.apiKeys=ops:Operations:admin:example-key",),
+        ("auth.controlPlane.existingSecret=smg-control-plane",),
+    ],
+    ids=["control-plane keys", "their Secret"],
+)
+def test_the_notes_warn_of_the_serving_routes_where_only_control_plane_keys_are_set(
+    notes, settings
+):
+    """Control-plane keys guard the control plane alone: with no shared key
+    the serving routes take none, and the notes say so."""
+    printed = notes(*settings)
+    assert printed.count(NO_SHARED_KEY_WARNING) == 1
+    assert NO_KEY_WARNING not in printed
+
+
+@needs_helm
+@pytest.mark.parametrize(
+    ("settings", "files"),
+    [
+        (("auth.apiKey=example-key",), ()),
+        (("auth.existingSecret=smg-auth",), ()),
+        ((), (INGRESS_EXAMPLE,)),
+    ],
+    ids=["a shared key", "its Secret", "the Ingress example"],
+)
+def test_the_notes_carry_no_warning_where_the_chart_sets_a_shared_key(notes, settings, files):
+    printed = notes(*settings, files=files)
+    assert NO_KEY_WARNING not in printed
+    assert NO_SHARED_KEY_WARNING not in printed
+
+
+@needs_helm
 def test_without_admission_config_nothing_names_it():
     """Neither block set: no flag, no mount, no volume."""
     _, documents = render()
@@ -1723,17 +2070,35 @@ def test_admission_config_maps_mount_whole_and_render_their_flags():
             "router.priorityScheduler.configMap.name=smg-scheduler",
             "router.priorityScheduler.enabled",
         ),
-        (
-            "router.tenantRateLimit.configMap.name=smg-rate-limit",
-            "router.tenantRateLimit.enabled",
-        ),
     ],
 )
 def test_admission_config_the_gateway_would_refuse_or_ignore_is_refused_at_render(setting, words):
     """The rate limit enabled without its YAML fails at the gateway's start,
-    and a limits or scheduler table without its flag is ignored with a
-    warning; the chart refuses all three where the values are written."""
+    and a scheduler table without the scheduler is ignored with a warning;
+    the chart refuses both where the values are written."""
     assert words in render_error(setting)
+
+
+@needs_helm
+def test_a_rate_limit_config_map_without_the_flag_renders_its_file_alone():
+    """Values may name the limits ConfigMap ahead of the flag: it is mounted
+    and its file flag renders without --tenant-rate-limit-enabled, which the
+    gateway reads as the limit off."""
+    _, documents = render("router.tenantRateLimit.configMap.name=smg-rate-limit")
+    pod = router_pod(documents)
+    args = pod["spec"]["containers"][0]["args"]
+    assert "--tenant-rate-limit-enabled" not in args
+    assert (
+        args[args.index("--tenant-rate-limit-config") + 1] == "/etc/smg/rate-limit/rate-limit.yaml"
+    )
+    mounts = {m["name"]: m for m in pod["spec"]["containers"][0]["volumeMounts"]}
+    assert mounts["rate-limit"] == {
+        "name": "rate-limit",
+        "mountPath": "/etc/smg/rate-limit",
+        "readOnly": True,
+    }
+    volumes = {v["name"]: v for v in pod["spec"]["volumes"]}
+    assert volumes["rate-limit"] == {"name": "rate-limit", "configMap": {"name": "smg-rate-limit"}}
 
 
 @needs_helm

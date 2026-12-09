@@ -99,7 +99,7 @@ pub async fn handle_non_streaming_response(mut ctx: RequestContext) -> Response 
         let mut session = McpToolSession::new_with_headers(
             &mcp_orchestrator,
             mcp_servers,
-            &session_request_id,
+            session_request_id,
             forwarded_headers,
         );
         if let Some(tools) = original_body.tools.as_deref() {
@@ -108,10 +108,9 @@ pub async fn handle_non_streaming_response(mut ctx: RequestContext) -> Response 
         prepare_mcp_tools_as_functions(&mut payload, &session);
 
         match execute_tool_loop(
-            ctx.components.client(),
+            worker.as_ref(),
             &url,
             ctx.headers(),
-            worker.api_key(),
             payload,
             ToolLoopExecutionContext {
                 original_body,
@@ -134,7 +133,8 @@ pub async fn handle_non_streaming_response(mut ctx: RequestContext) -> Response 
 
         restore_original_tools(&mut response_json, original_body, Some(&session));
     } else {
-        let mut request_builder = ctx.components.client().post(&url).json(&payload);
+        let client = worker.http_client();
+        let mut request_builder = client.post(&url).json(&payload);
         let provider = ApiProvider::from_url(&url);
         let auth_header = provider.extract_auth_header(ctx.headers(), worker.api_key());
         request_builder = provider.apply_headers(request_builder, auth_header.as_ref());

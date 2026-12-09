@@ -41,17 +41,22 @@ use image::{DynamicImage, ImageReader, RgbImage, Rgba, RgbaImage};
 use llm_multimodal::{
     buffer_pool::{self, recycled_bytes},
     configure_parallelism,
-    encoder_inputs::{EncoderDtype, EncoderInput, PreprocessedEncoderInputs},
+    encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PreprocessedEncoderInputs},
     jpeg_turbo::turbojpeg_available,
     minimax_resize::SGLANG_RESIZE_KEY,
     types::{ImageDetail, ImageFrame, ImageSize, ImageSource, TransparencyPolicy},
     vision::{
         preprocessor_config::PreProcessorConfig,
-        processors::{MiniMaxM3VisionProcessor, NemotronOmniProcessor, Qwen3VLProcessor},
+        processors::{
+            nemotron_omni::NemotronGeometry, DeepseekV41Processor, Gemma4Processor,
+            Inkling2ImageProcessor, InklingImageProcessor, MiniMaxM3VisionProcessor,
+            NemotronOmniProcessor, Qwen3VLProcessor, Step3VLProcessor,
+        },
         transforms::{resize_bicubic_pil, resize_bilinear_pil, resize_lanczos_pil},
         VideoClipOptions, VisionPreProcessor,
     },
-    MediaConnector, Modality, Parallelism, RgbFrameRef,
+    MediaConnector, Modality, ModelMetadata, ModelRegistry, Parallelism, RgbFrameRef, Tokenizer,
+    VideoSamplingInfo,
 };
 
 #[global_allocator]
@@ -115,6 +120,23 @@ fn a_counted_window_reads_its_own_thread_alone() {
             "a thread beside the window allocated 1,000 times"
         );
     });
+}
+
+/// A slice of a 1-D value allocates its copy of the rows and nothing beside it.
+#[test]
+fn a_one_dim_slice_allocates_its_copy_alone() {
+    let _window = window();
+    let values = [
+        ModelSpecificValue::IntVec(vec![4, 5, 6]),
+        ModelSpecificValue::UintVec(vec![4, 5, 6]),
+        ModelSpecificValue::FloatVec(vec![4.0, 5.0, 6.0]),
+        ModelSpecificValue::TupleVec(vec![(1, 2), (3, 4), (5, 6)]),
+    ];
+    for value in &values {
+        let (sliced, count) = counted(|| value.slice_first_dim(1, 2));
+        let sliced = sliced.unwrap();
+        assert_eq!(count.calls, 1, "{value:?} sliced to {sliced:?}");
+    }
 }
 
 /// The Qwen3-VL family's image preprocessing settings (its checkpoint's
@@ -285,7 +307,7 @@ struct Pin {
     decode_large: Frames,
     copy: (usize, usize),
     preprocess_calls: Calls,
-    preprocess_large: usize,
+    preprocess_large: Large,
     serialize_calls: usize,
 }
 
@@ -336,6 +358,24 @@ impl Calls {
     }
 }
 
+/// A large-buffer count of the preprocess per architecture: on x86-64 the banded passes take
+/// a resized photo's bytes from the pool, which serves them in the steady state; the torch
+/// module's rows elsewhere allocate their own.
+struct Large {
+    x86_64: usize,
+    other: usize,
+}
+
+impl Large {
+    fn here(&self) -> usize {
+        if cfg!(target_arch = "x86_64") {
+            self.x86_64
+        } else {
+            self.other
+        }
+    }
+}
+
 /// The rows this host resizes through, the way the crate decides them: on x86-64 the
 /// AVX-512 arm needs the five features `transforms::avx512::detected` reads, else AVX2, else
 /// the portable rows; on AArch64 the NEON rows or the plain loops; the plain loops elsewhere.
@@ -372,19 +412,25 @@ fn row_path() -> &'static str {
 const PINS: &[Pin] = &[
     Pin {
         class: "jpeg-large",
+        // With TurboJPEG loaded this stage makes no large buffer: the one it
+        // made belonged to the decoder the header read built, and the header
+        // walk builds none.
         decode_large: Frames {
             fallback: 1,
-            turbo: 1,
+            turbo: 0,
         },
         copy: (1, 1),
         preprocess_calls: Calls {
-            scalar: 6038,
-            neon: 6037,
-            portable: 6037,
-            avx2: 6037,
-            avx512: 6037,
+            scalar: 23,
+            neon: 22,
+            portable: 21,
+            avx2: 21,
+            avx512: 21,
         },
-        preprocess_large: 2,
+        preprocess_large: Large {
+            x86_64: 1,
+            other: 2,
+        },
         serialize_calls: 0,
     },
     Pin {
@@ -395,13 +441,16 @@ const PINS: &[Pin] = &[
         },
         copy: (1, 0),
         preprocess_calls: Calls {
-            scalar: 1050,
-            neon: 1051,
-            portable: 1048,
-            avx2: 1052,
-            avx512: 1051,
+            scalar: 28,
+            neon: 29,
+            portable: 25,
+            avx2: 29,
+            avx512: 28,
         },
-        preprocess_large: 0,
+        preprocess_large: Large {
+            x86_64: 0,
+            other: 0,
+        },
         serialize_calls: 0,
     },
     Pin {
@@ -412,13 +461,16 @@ const PINS: &[Pin] = &[
         },
         copy: (1, 1),
         preprocess_calls: Calls {
-            scalar: 1370,
-            neon: 1371,
-            portable: 1368,
-            avx2: 1372,
-            avx512: 1371,
+            scalar: 28,
+            neon: 29,
+            portable: 24,
+            avx2: 28,
+            avx512: 27,
         },
-        preprocess_large: 2,
+        preprocess_large: Large {
+            x86_64: 0,
+            other: 2,
+        },
         serialize_calls: 0,
     },
     Pin {
@@ -429,13 +481,16 @@ const PINS: &[Pin] = &[
         },
         copy: (1, 0),
         preprocess_calls: Calls {
-            scalar: 1050,
-            neon: 1051,
-            portable: 1048,
-            avx2: 1052,
-            avx512: 1051,
+            scalar: 28,
+            neon: 29,
+            portable: 25,
+            avx2: 29,
+            avx512: 28,
         },
-        preprocess_large: 0,
+        preprocess_large: Large {
+            x86_64: 0,
+            other: 0,
+        },
         serialize_calls: 0,
     },
     Pin {
@@ -446,13 +501,16 @@ const PINS: &[Pin] = &[
         },
         copy: (1, 1),
         preprocess_calls: Calls {
-            scalar: 1429,
-            neon: 1428,
-            portable: 1428,
-            avx2: 1428,
-            avx512: 1428,
+            scalar: 22,
+            neon: 21,
+            portable: 20,
+            avx2: 20,
+            avx512: 20,
         },
-        preprocess_large: 1,
+        preprocess_large: Large {
+            x86_64: 0,
+            other: 1,
+        },
         serialize_calls: 0,
     },
     Pin {
@@ -469,7 +527,10 @@ const PINS: &[Pin] = &[
             avx2: 15,
             avx512: 15,
         },
-        preprocess_large: 0,
+        preprocess_large: Large {
+            x86_64: 0,
+            other: 0,
+        },
         serialize_calls: 0,
     },
 ];
@@ -530,7 +591,7 @@ fn every_stage_allocates_what_it_allocates_today() {
             (
                 "preprocess large buffers",
                 measured.preprocess.large,
-                pin.preprocess_large,
+                pin.preprocess_large.here(),
             ),
             (
                 "serialize calls",
@@ -639,16 +700,52 @@ fn a_clip_s_frames_allocate_what_they_allocate_today() {
 
 /// The four-frame clip's pins: the calls per resize row path and the large buffers
 /// of its preprocess. A path's count is recorded with the other rows forced off (a
-/// host without the vector unit records the plain loops' count as it stands).
+/// host without the vector unit records the plain loops' count as it stands). On
+/// x86-64 the kernels of the resize are built once for the clip, so a frame behind
+/// the first adds a handful of calls; on the other targets every frame builds its own
+/// kernel, four calls.
 const VIDEO_FRAMES: usize = 4;
 const VIDEO_CALLS: Calls = Calls {
-    scalar: 8741,
-    neon: 8737,
-    portable: 8737,
-    avx2: 8737,
-    avx512: 8737,
+    scalar: 41,
+    neon: 37,
+    portable: 25,
+    avx2: 25,
+    avx512: 25,
 };
 const VIDEO_LARGE: usize = 4;
+
+/// A Gemma 4 clip writes every frame straight into the one patch tensor of the clip:
+/// four frames already at the size of the resize rule take no resize, and the one large
+/// buffer the clip allocates is that tensor, with no float buffer a frame beside it.
+#[test]
+fn a_gemma4_clip_writes_its_frames_into_one_tensor() {
+    let _window = window();
+    let processor =
+        Gemma4Processor::from_config_for(&PreProcessorConfig::default(), Modality::Video)
+            .expect("video processor");
+    let clip = VideoClipOptions::sampled_at(2.0);
+    // 384 x 384 holds 576 patches of the 630 the video budget allows: the rule keeps it.
+    let (side, frames) = (384_usize, 4);
+    let frame_bytes = side * side * 3;
+    let data: Vec<u8> = (0..frame_bytes * frames)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let views: Vec<RgbFrameRef<'_>> = data
+        .chunks_exact(frame_bytes)
+        .map(|data| RgbFrameRef {
+            width: side as u32,
+            height: side as u32,
+            data,
+        })
+        .collect();
+    let (inputs, count) = counted(|| processor.preprocess_video_rgb(&views, &clip).expect("clip"));
+    let tensor = size_of_val(floats(&inputs));
+    assert_eq!(count.large, 1, "the clip tensor alone: {count:?}");
+    assert!(
+        count.bytes < tensor + tensor / 8,
+        "{count:?} for a tensor of {tensor} bytes"
+    );
+}
 
 /// The Inkling processor's rescaled path walks the resized image where the resize left it:
 /// it allocates what the resize and the plain preprocess of the resized image allocate,
@@ -683,6 +780,30 @@ fn an_inkling_rescale_copies_no_resized_image() {
         ),
         (1, 3 * 640 * 480),
         "the rescaled preprocess allocates no copy of the resized image"
+    );
+}
+
+/// A Pillow-style resize builds the taps of an axis at once, not an output row or column at a
+/// time: it takes fewer allocations than its output has rows.
+#[test]
+fn a_pillow_resize_takes_fewer_allocations_than_its_output_has_rows() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(1000, 600, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    }));
+    // The first call fills what the thread keeps; the second is counted.
+    drop(resize_bicubic_pil(&image, 640, 480));
+    let resize = counted(|| resize_bicubic_pil(&image, 640, 480)).1;
+    assert!(
+        resize.calls < 480,
+        "a Pillow resize to 480 rows took {} allocations: its kernel allocates the taps an \
+         output row or column at a time",
+        resize.calls
     );
 }
 
@@ -721,6 +842,287 @@ fn an_alpha_composite_allocates_its_output_alone() {
         (1, 3 * 640 * 480),
         "the composite of an RGBA8 image allocates its output alone"
     );
+}
+
+#[cfg(target_endian = "little")]
+#[test]
+fn one_llava_image_is_its_own_batch() {
+    // Only this pin uses the processor: its import is gated with the pin.
+    use llm_multimodal::vision::processors::LlavaProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = LlavaProcessor::new();
+    // The size the processor takes as it stands: no resize, one tensor of 1.3 MiB.
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(336, 336, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    }));
+    // Warm: the first pass pays for the thread-local scratch.
+    drop(processor.preprocess(&[&image]).expect("warm"));
+    empty_the_float_shelf();
+    let (inputs, count) = counted(|| processor.preprocess(&[&image]).expect("preprocess"));
+    assert_eq!(inputs.encoder_input.shape(), [1, 3, 336, 336]);
+    assert_eq!(
+        count.large, 1,
+        "one image is its batch: its tensor is the one large buffer, with no copy beside it"
+    );
+}
+
+/// The tensor goes out as a sent request's does: its storage returns to the scratch pool
+/// of the thread that preprocessed it.
+fn sent(inputs: PreprocessedEncoderInputs) {
+    drop(recycled_bytes(
+        inputs
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .expect("wire"),
+    ));
+}
+
+fn floats(inputs: &PreprocessedEncoderInputs) -> &[f32] {
+    match &inputs.encoder_input {
+        EncoderInput::F32(array) => array.as_slice(),
+        _ => None,
+    }
+    .expect("a float tensor in its own layout")
+}
+
+/// A call takes the storage of the tensor a sent request returned: against a call that
+/// finds none it allocates one buffer less, the tensor's own, and it writes the same
+/// values into the storage it took. Every road of a processor that appends its tensor,
+/// and one view, a batch of several views written back to back and a batch whose wide
+/// images add crops beside their views, and one image of each processor that reserves its
+/// tensor whole before it writes it. The batch of views alone allocates less than two
+/// tensors beside the storage it took, so no view is copied into it.
+#[test]
+fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    // Nothing on the float pool's shelf for a call to take: the call a host makes on a
+    // period, twice in a row.
+    let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+    let geometry = |vision: serde_json::Value| {
+        NemotronGeometry::from_model_config(&serde_json::json!({
+            "patch_size": 16, "downsample_ratio": 0.5, "force_image_size": 512,
+            "use_thumbnail": true, "norm_mean": [0.5, 0.5, 0.5], "norm_std": [0.5, 0.5, 0.5],
+            "vision_config": vision
+        }))
+        .expect("geometry")
+    };
+    let packed = NemotronOmniProcessor::new();
+    let tiled = NemotronOmniProcessor::reference(geometry(serde_json::json!({"args": {}})));
+    let dynamic = NemotronOmniProcessor::reference(geometry(serde_json::json!({
+        "args": {"min_num_patches": 1024, "max_num_patches": 13312},
+        "video_target_num_patches": 1024, "video_temporal_patch_size": 2,
+        "video_maintain_aspect_ratio": true
+    })));
+    let step3 = Step3VLProcessor::new();
+    let deepseek = DeepseekV41Processor::new();
+    let gemma4 = Gemma4Processor::new();
+    let inkling = InklingImageProcessor::new();
+    let inkling2 = Inkling2ImageProcessor::new();
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    }));
+    // Wide enough that each image adds crops beside its view.
+    let wide = DynamicImage::ImageRgb8(RgbImage::from_fn(1000, 600, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    }));
+    let frames = [vec![10_u8; 64 * 64 * 3], vec![240_u8; 64 * 64 * 3]];
+    let frames = frames.each_ref().map(|data| RgbFrameRef {
+        width: 64,
+        height: 64,
+        data,
+    });
+    let clip = VideoClipOptions::sampled_at(30.0);
+    let sampling = VideoSamplingInfo {
+        source_fps: 30.0,
+        frame_indices: vec![0, 15],
+    };
+    type Road<'a> = (&'a str, Box<dyn Fn() -> PreprocessedEncoderInputs + 'a>);
+    let roads: [Road<'_>; 12] = [
+        (
+            "packed image",
+            Box::new(|| packed.preprocess(&[&image]).expect("preprocess")),
+        ),
+        (
+            "packed clip",
+            Box::new(|| {
+                packed
+                    .preprocess_video_rgb(&frames, &clip)
+                    .expect("preprocess")
+            }),
+        ),
+        (
+            "tiles",
+            Box::new(|| tiled.preprocess(&[&image]).expect("preprocess")),
+        ),
+        (
+            "patches",
+            Box::new(|| dynamic.preprocess(&[&image]).expect("preprocess")),
+        ),
+        (
+            "clip",
+            Box::new(|| {
+                dynamic
+                    .preprocess_video_rgb_sampled(&frames, &clip, Some(&sampling))
+                    .expect("preprocess")
+            }),
+        ),
+        (
+            "one view",
+            Box::new(|| step3.preprocess(&[&image]).expect("preprocess")),
+        ),
+        (
+            "two views in one batch",
+            Box::new(|| step3.preprocess(&[&image, &image]).expect("preprocess")),
+        ),
+        (
+            "two views and their crops in one batch",
+            Box::new(|| step3.preprocess(&[&wide, &wide]).expect("preprocess")),
+        ),
+        (
+            "deepseek_v41 image",
+            Box::new(|| deepseek.preprocess(&[&image]).expect("preprocess")),
+        ),
+        (
+            "gemma4 image",
+            Box::new(|| gemma4.preprocess(&[&image]).expect("preprocess")),
+        ),
+        (
+            "inkling image",
+            Box::new(|| inkling.preprocess(&[&image]).expect("preprocess")),
+        ),
+        (
+            "inkling2 image",
+            Box::new(|| inkling2.preprocess(&[&image]).expect("preprocess")),
+        ),
+    ];
+    let mut failures = Vec::new();
+    println!("road | tensor bytes | calls, bytes with the storage | calls, bytes without it");
+    for (road, run) in &roads {
+        let first = run();
+        let values = floats(&first).to_vec();
+        let tensor = size_of_val(values.as_slice());
+        sent(first);
+        let (second, with) = counted(run);
+        let same = floats(&second) == values.as_slice();
+        // `second` holds the storage until it drops: the third call finds none.
+        let (third, without) = counted(run);
+        drop((second, third));
+        println!(
+            "{road} | {tensor} | {}, {} | {}, {}",
+            with.calls, with.bytes, without.calls, without.bytes
+        );
+        if !same {
+            failures.push(format!("{road}: the values differ on the storage it took"));
+        }
+        if (without.calls, without.bytes) != (with.calls + 1, with.bytes + tensor) {
+            failures.push(format!(
+                "{road}: {} calls and {} bytes with the returned storage, {} and {} without: \
+                 the difference is not the tensor's one buffer of {tensor} bytes",
+                with.calls, with.bytes, without.calls, without.bytes
+            ));
+        }
+        // Written once: a batch filled by a copy out of buffers of its own allocates its
+        // tensor a second time beside the storage it took.
+        if *road == "two views in one batch" && with.bytes >= 2 * tensor {
+            failures.push(format!(
+                "{road}: {} bytes with the returned storage, two tensors of {tensor} or more: \
+                 a view is copied into the batch",
+                with.bytes
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a call does not take the storage a sent tensor returned:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// A torch-style resize allocates the weights of an axis at once, not an output
+/// row or column at a time: a step3 view, which that resize writes, takes fewer
+/// allocations than the view has rows.
+#[test]
+fn a_torch_resized_view_takes_fewer_allocations_than_it_has_rows() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let step3 = Step3VLProcessor::new();
+    let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    }));
+    // The first call fills what the thread keeps; the second is counted.
+    drop(step3.preprocess(&[&image]).expect("preprocess"));
+    let (view, count) = counted(|| step3.preprocess(&[&image]).expect("preprocess"));
+    let EncoderInput::F32(array) = &view.encoder_input else {
+        panic!("a float tensor");
+    };
+    let rows = array.shape()[array.ndim() - 2];
+    assert!(
+        count.calls < rows,
+        "a step3 view of {rows} rows took {} allocations: the resize allocates its weights \
+         an output row or column at a time",
+        count.calls
+    );
+}
+
+/// A batch whose crops outweigh its views, behind a sent batch whose returned storage holds
+/// either buffer, gives that storage to its crops: against a call that finds none it
+/// allocates one buffer less, the crops' own, so the buffer it allocates is the smaller.
+#[test]
+fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let step3 = Step3VLProcessor::new();
+    let pixels = |width, height| {
+        DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }))
+    };
+    let small = pixels(640, 480);
+    // The views of the small images sent first return storage that holds the crops of
+    // the next image, four or eight crops of 504 x 504 beside its one view.
+    for (sent_images, width, height, crops) in [(2, 1024, 768, 4), (4, 1920, 1080, 8)] {
+        // Nothing on the float pool's shelf ahead of the sent batch.
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let next = pixels(width, height);
+        let crops_bytes = crops * 3 * 504 * 504 * size_of::<f32>();
+        let batch = vec![&small; sent_images];
+        sent(step3.preprocess(&batch).expect("preprocess"));
+        let (with_storage, with) = counted(|| step3.preprocess(&[&next]).expect("preprocess"));
+        // `with_storage` holds the storage until it drops: the next call finds none.
+        let (without_storage, without) =
+            counted(|| step3.preprocess(&[&next]).expect("preprocess"));
+        let views_bytes = size_of_val(floats(&with_storage));
+        drop((with_storage, without_storage));
+        assert!(
+            crops_bytes > views_bytes,
+            "{width}x{height}: its crops outweigh its views"
+        );
+        assert_eq!(
+            (without.calls, without.bytes),
+            (with.calls + 1, with.bytes + crops_bytes),
+            "{width}x{height} behind {sent_images} sent views: the call allocates its crops of \
+             {crops_bytes} bytes beside the returned storage, not its views of {views_bytes}"
+        );
+    }
 }
 
 /// The Inkling2 processor reads an RGBA8 image where it stands: against the same pixels
@@ -878,6 +1280,19 @@ fn a_resized_clip_reads_its_rgb8_frames_where_they_stand() {
     returned(of_spread);
 }
 
+/// The frame the gateway plans from a picture's bytes: its hash, its size and its
+/// orientation tag from the header, the pixels still encoded.
+fn planned(bytes: Bytes) -> Arc<ImageFrame> {
+    MediaConnector::decode_image(
+        bytes,
+        ImageDetail::Auto,
+        None,
+        TransparencyPolicy::CompositeOverWhite,
+        ImageSource::InlineBytes,
+    )
+    .expect("a frame")
+}
+
 /// Planning a JPEG picture (its hash, its size, its orientation tag) copies
 /// nothing of the file's size: the header is read from the part before the
 /// first scan. The `image` crate's JPEG decoder copies all it is handed before
@@ -895,19 +1310,9 @@ fn a_jpeg_s_header_read_copies_no_file() {
     );
     let file = Bytes::from(fixture("large.jpg"));
     assert!(file.len() >= LARGE, "a large buffer: {} bytes", file.len());
-    let plan = |bytes: Bytes| {
-        MediaConnector::decode_image(
-            bytes,
-            ImageDetail::Auto,
-            None,
-            TransparencyPolicy::CompositeOverWhite,
-            ImageSource::InlineBytes,
-        )
-        .expect("a frame")
-    };
     // Warm: the first read pays for what the process keeps.
-    drop(plan(file.clone()));
-    let (frame, count) = counted(|| plan(file.clone()));
+    drop(planned(file.clone()));
+    let (frame, count) = counted(|| planned(file.clone()));
     assert_eq!(frame.raw_bytes().len(), file.len());
     assert_eq!(
         count.large, 0,
@@ -917,6 +1322,39 @@ fn a_jpeg_s_header_read_copies_no_file() {
         count.bytes < file.len() / 8,
         "the header read of a JPEG allocates a fraction of the file: {count:?} for {} bytes",
         file.len()
+    );
+}
+
+/// The allocation calls of one planned JPEG whose header the walk reads: the
+/// same for every such file, where a built decoder adds its own.
+const JPEG_PLAN_CALLS: usize = 3;
+
+/// Planning a JPEG picture whose header keeps the rules of the `image` crate's
+/// decoder builds no decoder: the walk of the header states the size and the
+/// orientation tag, so the plan allocates for the frame alone, the same for a
+/// header of any length. That decoder, built for the same two answers, copies
+/// the header it is handed and allocates for the tables it parses.
+#[test]
+fn a_jpeg_s_header_read_builds_no_decoder() {
+    let _window = window();
+    // Every task on this thread: a window counts its own thread alone, so work handed to a
+    // pool thread would go uncounted and the pin would read low.
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let calls = ["small.jpg", "odd_dims.jpg", "large.jpg"].map(|name| {
+        let file = Bytes::from(fixture(name));
+        // Warm: the first read pays for what the process keeps.
+        drop(planned(file.clone()));
+        let (frame, count) = counted(|| planned(file.clone()));
+        assert_eq!(frame.raw_bytes().len(), file.len());
+        count.calls
+    });
+    assert_eq!(
+        calls, [JPEG_PLAN_CALLS; 3],
+        "the plan of a JPEG allocates for its frame alone, whatever its header holds"
     );
 }
 
@@ -1048,5 +1486,286 @@ fn a_float_batch_sent_from_another_thread_is_the_storage_of_the_next() {
         empty_the_float_shelf(),
         len,
         "two trims in a row free the shelved batch"
+    );
+}
+
+fn pixel_bytes(inputs: &PreprocessedEncoderInputs) -> &[u8] {
+    match &inputs.encoder_input {
+        EncoderInput::U8 { patches, .. } => patches.as_slice(),
+        _ => None,
+    }
+    .expect("a byte tensor in its own layout")
+}
+
+/// A batch of same-size images that stays bytes takes the storage of the tensor a sent
+/// request returned: against a call that finds none it allocates one buffer less, the
+/// tensor's own at the capacity its pool keeps, and it writes every byte of the storage
+/// it took, which held another image. Two images and three, and two whose batch is
+/// shorter than the pool's smallest class, which that class serves and keeps.
+#[test]
+fn a_byte_batch_takes_the_tensor_storage_a_sent_request_returned() {
+    use llm_multimodal::vision::processors::PixtralProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = PixtralProcessor::new();
+    let mut failures = Vec::new();
+    println!(
+        "size, images | tensor bytes | calls, bytes with the storage | calls, bytes without it"
+    );
+    for (width, height, images, short) in [
+        (640_u32, 480_u32, 2_usize, false),
+        (640, 480, 3, false),
+        (128, 128, 2, true),
+    ] {
+        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }));
+        // The same size with another value at every byte.
+        let other = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([
+                255 - (x % 256) as u8,
+                255 - (y % 256) as u8,
+                255 - ((x + y) % 256) as u8,
+            ])
+        }));
+        let list = vec![&image; images];
+        let others = vec![&other; images];
+        let run = || processor.preprocess(&list).expect("preprocess");
+        // Nothing idle in the byte pool for a call to take: the call a host makes on a
+        // period, twice in a row.
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        // The bytes a call writes, out of storage of its own that is freed here.
+        let values = pixel_bytes(&run()).to_vec();
+        let tensor = values.len();
+        // The storage the next call takes held the other image: a byte that call leaves
+        // unwritten differs in every build profile.
+        sent(processor.preprocess(&others).expect("preprocess"));
+        let (second, with) = counted(run);
+        let same = pixel_bytes(&second) == values.as_slice();
+        // `second` holds the storage until it drops: the third call finds none.
+        let (third, without) = counted(run);
+        drop((second, third));
+        println!(
+            "{width}x{height}, {images} | {tensor} | {}, {} | {}, {}",
+            with.calls, with.bytes, without.calls, without.bytes
+        );
+        if (tensor < buffer_pool::SMALLEST) != short {
+            failures.push(format!(
+                "{width}x{height}, {images}: a tensor of {tensor} bytes is on the other side of \
+                 the pool's smallest class"
+            ));
+        }
+        if !same {
+            failures.push(format!(
+                "{width}x{height}, {images}: the bytes differ on the storage it took"
+            ));
+        }
+        // A batch shorter than the smallest class is kept at that class's capacity.
+        let kept = buffer_pool::allocation_capacity(tensor.max(buffer_pool::SMALLEST));
+        if (without.calls, without.bytes) != (with.calls + 1, with.bytes + kept) {
+            failures.push(format!(
+                "{width}x{height}, {images}: {} calls and {} bytes with the returned storage, \
+                 {} and {} without: the difference is not the tensor's one buffer of {kept} bytes",
+                with.calls, with.bytes, without.calls, without.bytes
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a byte batch does not take the storage a sent tensor returned:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// One image's byte tensor holds exactly its length, whatever the byte pool holds: a
+/// cache that charges an entry its length can keep it. With storage of its class idle
+/// in the pool and with none, the call allocates the same: the tensor itself, at its
+/// length and not at a class of the pool.
+#[test]
+fn a_single_image_byte_tensor_holds_its_exact_length() {
+    use llm_multimodal::vision::processors::PixtralProcessor;
+
+    /// More than a call allocates beside its tensor, less than a class adds to a length.
+    const BESIDE: usize = 4096;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = PixtralProcessor::new();
+    let mut failures = Vec::new();
+    println!("size | tensor bytes | calls, bytes with idle storage | calls, bytes with none");
+    for (width, height) in [(640_u32, 480_u32), (256, 256), (16, 16)] {
+        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }));
+        let one = vec![&image; 1];
+        let run = || processor.preprocess(&one).expect("preprocess");
+        let tensor = pixel_bytes(&run()).len();
+        // Storage of the class a pooled take of the tensor is served from, idle in the pool.
+        let class = buffer_pool::allocation_capacity(tensor.max(buffer_pool::SMALLEST));
+        buffer_pool::recycle(Vec::with_capacity(class));
+        let (first, with) = counted(run);
+        drop(first);
+        // Nothing idle in the byte pool: the call a host makes on a period, twice in a row.
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (second, without) = counted(run);
+        drop(second);
+        println!(
+            "{width}x{height} | {tensor} | {}, {} | {}, {}",
+            with.calls, with.bytes, without.calls, without.bytes
+        );
+        if (with.calls, with.bytes) != (without.calls, without.bytes) {
+            failures.push(format!(
+                "{width}x{height}: {} calls and {} bytes with idle storage in the pool, {} and \
+                 {} with none: the tensor's storage depends on the pool",
+                with.calls, with.bytes, without.calls, without.bytes
+            ));
+        }
+        if !(tensor..tensor + BESIDE).contains(&without.bytes) {
+            failures.push(format!(
+                "{width}x{height}: {} bytes for a tensor of {tensor}: not the tensor at its length",
+                without.bytes
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "one image's byte tensor does not hold its exact length:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// A clip resizes its frames into one buffer: behind a sent request a call of eight
+/// frames allocates less than the floats of two frames, where a buffer a frame would
+/// allocate eight.
+#[test]
+fn a_clip_resizes_its_frames_into_one_buffer() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let dynamic = NemotronOmniProcessor::reference(
+        NemotronGeometry::from_model_config(&serde_json::json!({
+            "patch_size": 16, "downsample_ratio": 0.5, "force_image_size": 512,
+            "use_thumbnail": true, "norm_mean": [0.5, 0.5, 0.5], "norm_std": [0.5, 0.5, 0.5],
+            "vision_config": {
+                "args": {"min_num_patches": 1024, "max_num_patches": 13312},
+                "video_target_num_patches": 1024, "video_temporal_patch_size": 2,
+                "video_maintain_aspect_ratio": true
+            }
+        }))
+        .expect("geometry"),
+    );
+    let data: Vec<Vec<u8>> = (0..8_u8).map(|i| vec![i * 30; 64 * 64 * 3]).collect();
+    let frames: Vec<_> = data
+        .iter()
+        .map(|data| RgbFrameRef {
+            width: 64,
+            height: 64,
+            data,
+        })
+        .collect();
+    let clip = VideoClipOptions::sampled_at(30.0);
+    let sampling = VideoSamplingInfo {
+        source_fps: 30.0,
+        frame_indices: (0..frames.len()).map(|i| i * 15).collect(),
+    };
+    let run = || {
+        dynamic
+            .preprocess_video_rgb_sampled(&frames, &clip, Some(&sampling))
+            .expect("clip")
+    };
+    let first = run();
+    let frame_bytes = size_of_val(floats(&first)) / frames.len();
+    sent(first);
+    let (second, with) = counted(run);
+    drop(second);
+    assert!(
+        with.bytes < 2 * frame_bytes,
+        "a clip of {} frames allocated {} bytes beside the storage it took; a frame is {frame_bytes}",
+        frames.len(),
+        with.bytes
+    );
+}
+
+struct NoTokenizer;
+
+impl Tokenizer for NoTokenizer {
+    fn token_to_id(&self, _token: &str) -> Option<u32> {
+        None
+    }
+
+    fn id_to_token(&self, _id: u32) -> Option<String> {
+        None
+    }
+
+    fn encode_text(&self, _text: &str) -> Option<Vec<u32>> {
+        None
+    }
+}
+
+/// An image whose planned whole target or thumbnail holds more patches than a
+/// tile is refused before the patch reservation and the resize allocate
+/// anything large.
+#[test]
+fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
+    let _window = window();
+    let config = serde_json::json!({ "model_type": "lfm2_vl" });
+    let metadata = ModelMetadata {
+        model_id: "lfm2-vl",
+        tokenizer: &NoTokenizer,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("the lfm2_vl spec");
+    let processor = spec
+        .vision_processor(&config, &PreProcessorConfig::default(), Modality::Image)
+        .expect("the lfm2_vl processor");
+    let narrow = DynamicImage::ImageRgb8(RgbImage::new(1, 10_000));
+    let (result, count) = counted(|| processor.preprocess(&[&narrow]).map(drop));
+    assert!(result.is_err());
+    assert_eq!(count.large, 0, "{count:?}");
+    // Split in 1 x 10 tiles, with a thumbnail of 14,308 patches.
+    let long = DynamicImage::ImageRgb8(RgbImage::new(2, 100_000));
+    let (result, count) = counted(|| processor.preprocess(&[&long]).map(drop));
+    assert!(result.is_err());
+    assert_eq!(count.large, 0, "{count:?}");
+}
+
+/// One image's planes are taken behind its resize, so the resize's own buffers (its
+/// band rows among them) are gone by then: the thread holds at most two buffers of the
+/// image's scale at once, the resized image and the planes.
+#[test]
+fn one_pixtral_image_takes_its_planes_behind_its_resize() {
+    use common::counting_alloc::HELD;
+    use llm_multimodal::vision::processors::PixtralProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = PixtralProcessor::new();
+    let image = clip_frame(0);
+    let [held, _] = HELD.get();
+    HELD.set([held, held]);
+    let output = processor.preprocess(&[&image]).expect("one image");
+    let [_, most] = HELD.get();
+    drop(output);
+    assert!(
+        most - held <= 2,
+        "buffers of the image's scale held at once: {}",
+        most - held
     );
 }

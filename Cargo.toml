@@ -1,6 +1,6 @@
 [workspace]
-members = ["model_gateway", "model_gateway/test_harness", "crates/protocols", "crates/worker", "crates/service_discovery", "crates/reasoning_parser", "crates/response_template", "crates/tool_parser", "crates/symphony", "crates/workflow", "crates/tokenizer", "crates/auth", "crates/mcp",
-    "crates/external_router", "crates/kv_index", "crates/data_connector", "crates/multimodal", "crates/mm_rdma", "crates/wasm", "crates/mesh", "crates/grpc_client", "crates/engine_zmq_client", "crates/engine_zmq_adapter", "crates/engine_servicer", "bindings/python", "bindings/golang", "clients/rust", "clients/openapi-gen", "crates/mock_worker", "crates/gateway_perf", "crates/rl", "crates/radix_tree", "crates/grand_central", "examples/grand-central"]
+members = ["model_gateway", "model_gateway/test_harness", "crates/protocols", "crates/worker", "crates/service_discovery", "crates/response_template", "crates/symphony", "crates/workflow", "crates/tokenizer", "crates/auth", "crates/mcp",
+    "crates/external_router", "crates/kv_index", "crates/data_connector", "crates/multimodal", "crates/mm_rdma", "crates/wasm", "crates/mesh", "crates/grpc_client", "crates/engine_zmq_client", "crates/engine_zmq_adapter", "crates/engine_servicer", "bindings/python", "bindings/golang", "clients/rust", "clients/openapi-gen", "crates/mock_worker", "crates/gateway_perf", "crates/rl", "crates/grand_central", "examples/grand-central", "crates/gateway_api"]
 resolver = "2"
 
 [workspace.package]
@@ -13,9 +13,7 @@ openai-protocol = { version = "1.18.0", path = "crates/protocols" }
 smg-worker = { version = "0.1.0", path = "crates/worker" }
 smg-service-discovery = { version = "0.1.0", path = "crates/service_discovery" }
 smg-mm-rdma = { version = "0.1.1", path = "crates/mm_rdma" }
-reasoning-parser = { version = "1.11.0", path = "crates/reasoning_parser" }
 smg-response-template = { version = "0.3.0", path = "crates/response_template" }
-tool-parser = { version = "1.11.0", path = "crates/tool_parser" }
 smg-symphony = { version = "0.3.0", path = "crates/symphony" }
 wfaas = { version = "1.1.1", path = "crates/workflow" }
 llm-tokenizer = { version = "2.0.0", path = "crates/tokenizer" }
@@ -35,6 +33,7 @@ engine-zmq-adapter = { version = "0.3.0", path = "crates/engine_zmq_adapter" }
 engine-servicer = { version = "0.4.0", path = "crates/engine_servicer" }
 smg-rl = { version = "0.3.1", path = "crates/rl" }
 smg-grand-central = { version = "0.1.0", path = "crates/grand_central", default-features = false }
+smg-gateway-api = { version = "0.1.0", path = "crates/gateway_api" }
 
 # Shared dependencies
 anyhow = "1.0"
@@ -68,7 +67,6 @@ tikv-jemalloc-ctl = { version = "0.6", default-features = false }
 http = "1.4.2"
 lru = "0.18.0"
 memchr = "2"
-num-traits = "0.2"
 parking_lot = "0.13.0"
 rand = "0.10.1"
 reqwest = { version = "0.13.4", default-features = false }
@@ -84,17 +82,19 @@ tokio = { version = "1.54.1" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "chrono"] }
 uuid = { version = "1.23", features = ["v7", "serde"] }
-# The wasm runtime's default feature set as of wasmtime 49, named explicitly, without `cache` and
+# The wasm runtime's default feature set as of wasmtime 48, named explicitly, without `cache` and
 # without `component-model-async`. Nothing configures wasmtime's compilation cache (no
 # `Config::cache` call anywhere), and that cache crate was the only path by which zstd 0.13
 # reached the lockfile. No crate here makes an async component call (a concurrent call, or a
 # stream or a future across the component boundary), and a runtime built with
 # `component-model-async` charges every component call that feature's task bookkeeping.
-# `wasmtime-wasi` turns the feature on for each build that links it (its `p3` default), so this
-# list decides for the builds that do not: Grand Central's. A crate that comes to make
-# such a call names the feature on its own dependency line. A wasmtime bump re-reads the
-# `default` list in its Cargo.toml and adds a new default here on purpose, not by inheritance.
-wasmtime = { version = "49.0", default-features = false, features = [
+# On the 48.0 line `wasmtime-wasi` defaults to `p1` and `p2` alone, so this list decides for
+# every build. From 49.0 on its `p3` default turns the feature on again for each build that
+# links it: a bump past 48.0 brings that cost back unless it is named on purpose. A crate that
+# comes to make such a call names the feature on its own dependency line. A wasmtime bump
+# re-reads the `default` list in its Cargo.toml and adds a new default here on purpose, not by
+# inheritance.
+wasmtime = { version = "48.0.11", default-features = false, features = [
     "anyhow",
     "async",
     "backtrace",
@@ -120,12 +120,12 @@ wasmtime = { version = "49.0", default-features = false, features = [
     "compile-time-builtins",
     "wit-parser",
 ] }
-wasmtime-wasi = "49.0"
+wasmtime-wasi = "48.0.11"
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 webpki-roots = "1.0"
 multer = "3"
-str0m = { version = "0.24", default-features = false, features = ["openssl"] }
+str0m = { version = "0.26", default-features = false, features = ["openssl"] }
 scopeguard = "1.2"
 bitflags = "2.13.0"
 schemars = "1.2"

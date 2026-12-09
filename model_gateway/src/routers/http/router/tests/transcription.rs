@@ -180,7 +180,7 @@ impl Bed {
         // The router is built as the gateway builds it, by its own
         // constructor over a context: a field the router gains is filled
         // there, and this file names none of them.
-        let context = app_context_for_tests(config, worker_registry, None);
+        let context = app_context_for_tests(config, worker_registry);
         let router = Router::new(&context)
             .await
             .expect("the router builds over a test context");
@@ -200,7 +200,8 @@ impl Bed {
             tried,
             ..Default::default()
         };
-        self.router.select_transcription_worker(own, MODEL, inputs)
+        self.router
+            .select_transcription_worker(own, None, MODEL, inputs, None)
     }
 
     /// The route's answer to a transcription of the pool's model: the

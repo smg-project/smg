@@ -7,6 +7,7 @@
 //! encode request in `encode::sessions`.
 
 use super::*;
+use crate::document::spec::Bounds;
 
 /// The `n`th pair of [`GATEWAY`]'s leased with its decode asked for later,
 /// and its prefill dispatched to the pick's target at `index`: the pair's
@@ -180,22 +181,57 @@ fn a_decode_call_answers_no_decode_then_the_decodes_emptied_then_none_dialed() {
     assert!(shed_of(&answer).is_some(), "{answer:?}");
 }
 
-/// The pair plan's document whose sides go by the least load, the best
-/// first, among the workers the health filter keeps.
-fn least_load_pair_plan() -> AppliedSpec {
-    let document = r#"{
-      "apiVersion": "smg.policy/v1",
-      "generation": 1,
-      "profiles": {
-        "side": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" }
-      },
-      "bindings": [
-        { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-          "profiles": { "prefill": "side", "decode": "side" } }
-      ]
-    }"#;
-    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
-    staged(&document, &StageRegistry::builtin())
+/// A decode call's pick is counted where its issue is told, and its
+/// dispatch frame adds nothing. Two pairs' calls are decided and issued
+/// with no dispatch frame between them. The second reads the first one's
+/// decode a request heavier, and takes the other decode.
+///
+/// The first decode's dispatch frame then comes. Each of the two decodes
+/// holds one send, so a third pair's call takes the first again.
+///
+/// The first decode reports an empty queue and the second one token in
+/// its queue, under one snapshot sampled ahead of every call.
+#[test]
+fn a_decode_call_ahead_of_the_last_calls_dispatch_frame_takes_another_decode() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(least_load_pair_plan())
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    side_member(&store, &objects, "p0", Role::Prefill, None);
+    let decodes = ["d0", "d1"].map(|name| side_member(&store, &objects, name, Role::Decode, None));
+    let reports = [("p0", 0), ("d0", 0), ("d1", 1)].map(|(name, queued)| {
+        (
+            format!("http://{name}:8000"),
+            one_rank_load(queued, 0.1, 10.0),
+        )
+    });
+    let loads = LoadSnapshot::from_loads_for_test(reports.into_iter().collect());
+    // The word to the engine of a frame applied to a lease, and a session's
+    // hand at the files: no decider is at work here, so the hand applies
+    // the frame.
+    lifecycle::tells(&store, &objects);
+    let hand = Hand::new(GATEWAY);
+    // Every call stands behind the snapshot's sample: no report ends a
+    // send.
+    let now = Instant::now() + Duration::from_millis(10);
+    // The `n`th pair's decode call behind its prefill's dispatch: the
+    // pair's lease and the decode the call takes.
+    let called = |n: u8| -> (Lease, WorkerId) {
+        let (_, pair) = held_pair_at(&store, &objects, (n, 0), now);
+        let frame = at_call(n, pair.id, WireModes::NONE, None);
+        let (decision, issued) = leased_call_reading(&store, &objects, frame, now, &loads);
+        issued.expect("a pick's issue");
+        (pair, pairs_of(&decision).first().expect("a pick").1)
+    };
+    let (first, decode) = called(1);
+    assert_eq!(decode, decodes[0]);
+    // No dispatch frame came: the first pair's decode has not been sent.
+    assert_eq!(called(2).1, decodes[1]);
+    let frame = sent(&first, proto::Side::Decode, 0);
+    lifecycle::dispatched(&store, &hand, &frame, now).expect("the frame reads");
+    assert_eq!(called(3).1, decodes[0], "the dispatch frame adds nothing");
 }
 
 /// A decode call's request is given the load monitor's snapshot as its
@@ -503,8 +539,8 @@ fn a_decode_calls_pick_under_a_world_that_lists_its_decode_is_issued_behind_the_
         assert_eq!(pairs_of(&decision), [(p, d)], "its one pair");
         // The row leaves around the holder while the decision holds its
         // world.
-        let row = store.row(d).expect("the row");
-        store.remove(d, row.revision).expect("removed");
+        let row = objects.read_row(d).expect("the row");
+        store.remove_handed(row).expect("removed");
         assert!(!store.lists(d), "the store lists it");
         assert!(world.lists(d), "the decision's world");
         assert_eq!(load_of(&objects, d), 0, "a chosen side books a count");
@@ -660,6 +696,7 @@ fn a_dispatched_frame_at_an_index_its_pick_does_not_hold_leaves_a_chosen_side_as
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     lifecycle::tests::completed(&store, &hand, &ended).expect("the frame reads");
     assert!(heard().is_empty(), "a side no stage heard issued");
@@ -688,4 +725,313 @@ fn a_dispatched_frame_at_an_index_its_pick_does_not_hold_leaves_a_chosen_side_as
     assert!(heard().is_empty(), "the same frame again");
     let sent_to = Some((LeaseState::Dispatched { at: now }, d));
     assert_eq!((side_on_file(third.id), booked()), (sent_to, [2, 2]));
+}
+
+/// A decode that a call issued beside its held prefill, that the deadline
+/// gave up and that a late dispatch took up again on file, is told to its
+/// end in balance. The stages hear the side's release at the deadline, its
+/// issue again ahead of its dispatch, and one end: a completion's under
+/// one store, a release's under another. That release ends the chosen side
+/// the call replaced too, and no stage hears of that side: none heard it
+/// issued. Behind the decode's end the file books the prefill alone, and a
+/// stage that books by the words it heard holds nothing once the prefill
+/// ends.
+#[test]
+fn a_calls_decode_taken_up_again_is_told_to_its_end_in_balance() {
+    for by_release in [false, true] {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&told);
+        let mut catalog = StageRegistry::builtin();
+        let stage = move || -> Box<dyn Picker> { Box::new(SideWords(Arc::clone(&kept))) };
+        catalog.picker("side-words", stage).expect("a free name");
+        store
+            .apply(pair_plan(
+                &catalog,
+                r#"["healthy"]"#,
+                ["random", "side-words"],
+            ))
+            .expect("above the unbound start");
+        let p = side_member(&store, &objects, "p0", Role::Prefill, None);
+        let d = side_member(&store, &objects, "d0", Role::Decode, None);
+        MemoryStore::set_term(&store, 1);
+        lifecycle::tells(&store, &objects);
+        let hand = Hand::new(GATEWAY);
+        let now = Instant::now();
+        // Every word the stage heard, and those since the last read.
+        let mut words = Vec::new();
+        let mut heard = || {
+            let since = mem::take(&mut *told.lock());
+            words.extend(since.iter().copied());
+            since
+        };
+        // What the leases on file book on the prefill and on the decode.
+        let booked = || {
+            let load = |name: &str| {
+                let url = format!("http://{name}:8000");
+                let object = objects.registry().get_by_url(&url).expect("its object");
+                object.load()
+            };
+            [load("p0"), load("d0")]
+        };
+        // A `Completed` frame of `side` of the lease `id`, served by `worker`.
+        let ended = |id: LeaseId, side: proto::Side, worker: WorkerId| proto::Completed {
+            lease_id: id.0,
+            side: side.into(),
+            served: worker.0,
+            status: 200,
+            class: proto::completed::Class::Ok.into(),
+            ttft_micros: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            duration_micros: 0,
+            tokens_cached: 0,
+        };
+
+        let (_, pair) = held_pair_at(&store, &objects, (1, 0), now);
+        let call = at_call(2, pair.id, WireModes::NONE, None);
+        let (_, issued) = leased_call(&store, &objects, call, now);
+        issued.expect("a pick's issue");
+        let issues = [("issued", Side::Prefill, p), ("issued", Side::Decode, d)];
+        assert_eq!((heard(), booked()), (issues.to_vec(), [1, 1]));
+
+        // The deadline gives the decode up beside its prefill in flight.
+        let due = now + DISPATCH_TTL + Duration::from_secs(1);
+        MemoryStore::expire(&store, due);
+        let given_up = [("released", Side::Decode, d)];
+        assert_eq!((heard(), booked()), (given_up.to_vec(), [1, 0]));
+
+        // Its late dispatch takes the side up again on file: the stages
+        // hear its issue, then its dispatch.
+        let sent = proto::Dispatched {
+            lease_id: pair.id.0,
+            target_index: 0,
+            side: proto::Side::Decode.into(),
+            since_decision_micros: 0,
+        };
+        let late = due + Duration::from_secs(30);
+        lifecycle::dispatched(&store, &hand, &sent, late).expect("the frame reads");
+        let taken_up = [("issued", Side::Decode, d), ("dispatched", Side::Decode, d)];
+        assert_eq!((heard(), booked()), (taken_up.to_vec(), [1, 1]));
+
+        // The side's end by either word: the stages hear one end.
+        let end = if by_release {
+            let gone = proto::Released {
+                what: Some(proto::released::What::LeaseId(pair.id.0)),
+                reason: proto::released::Reason::ClientGone.into(),
+                side: proto::Side::Decode.into(),
+            };
+            lifecycle::released(&store, &hand, &gone).expect("the frame reads");
+            "released"
+        } else {
+            let done = ended(pair.id, proto::Side::Decode, d);
+            lifecycle::tests::completed(&store, &hand, &done).expect("the frame reads");
+            "completed"
+        };
+        let one_end = [(end, Side::Decode, d)];
+        assert_eq!((heard(), booked()), (one_end.to_vec(), [1, 0]), "{end}");
+
+        let done = ended(pair.id, proto::Side::Prefill, p);
+        lifecycle::tests::completed(&store, &hand, &done).expect("the frame reads");
+        let last = [("completed", Side::Prefill, p)];
+        assert_eq!((heard(), booked()), (last.to_vec(), [0, 0]), "{end}");
+
+        // A stage that books one more at an issue and one fewer at an end.
+        let holds = |side: Side| -> i32 {
+            let of_side = words.iter().filter(|word| word.1 == side);
+            let sides = of_side.map(|word| match word.0 {
+                "issued" => 1,
+                "dispatched" => 0,
+                _ => -1,
+            });
+            sides.sum()
+        };
+        assert_eq!([holds(Side::Prefill), holds(Side::Decode)], [0, 0], "{end}");
+    }
+}
+
+/// A decode call under a document whose pair binding names a shadow for
+/// the decode side has its decode decided once more by it, behind the live
+/// call. The word is counted where a pair's two are, and apart from them:
+/// behind an issue of the side that stands, and behind a shed, which
+/// issues none. The decision alone counts nothing, and neither does a
+/// decision whose issue the store refuses.
+///
+/// Over one decode the shadow agrees with the live call. Beside a call its
+/// profile sheds the shadow is not asked, and is said as skipped. A call
+/// that is answered ahead of the engine lends no room and counts none.
+#[test]
+fn a_served_decode_calls_shadow_is_counted_behind_its_issue_and_a_shed() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(pair::shadowed_pair(["random", "random"]))
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    let p = side_member(&store, &objects, "p0", Role::Prefill, None);
+    let d = side_member(&store, &objects, "d0", Role::Decode, None);
+    let now = Instant::now();
+    // Each pair's first decision counts its two sides, and no decode again.
+    let (_, first) = held_pair_at(&store, &objects, (1, 0), now);
+    let (_, second) = held_pair_at(&store, &objects, (2, 0), now);
+    let pairs = [2, 0, 0, 0];
+    let again = || {
+        let [prefill, decode, again] = pair::shadow_kinds(&store);
+        assert_eq!([prefill, decode], [pairs; 2], "the pairs' own counts stand");
+        again
+    };
+    assert_eq!(again(), [0; 4]);
+
+    // The decision alone: its word waits for an issue.
+    let frame = at_call(3, first.id, WireModes::NONE, None);
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let unread = Arc::new(LoadSnapshot::default());
+    let held = store.held_pair(GATEWAY, first.id);
+    let held = held.expect("the lease takes a decode side");
+    let decided = store.deciding(|world| {
+        decide_decode(
+            &store,
+            world,
+            &objects,
+            &taken,
+            held,
+            &mut frames,
+            &unread,
+            &own,
+        )
+    });
+    let (decision, booked) = decided.expect("the engine decides");
+    assert_eq!(pairs_of(&decision), [(p, d)]);
+    assert_eq!(again(), [0; 4]);
+    // Another call issues the side first: an issue that stands counts its
+    // word once.
+    let frame = at_call(4, first.id, WireModes::NONE, None);
+    let (_, issued) = leased_call(&store, &objects, frame, now);
+    assert!(issued.is_some(), "a pick's issue");
+    assert_eq!(again(), [1, 0, 0, 0]);
+    // The lease moved under the first decision: the store refuses its
+    // issue, and its word is counted nowhere.
+    let refused =
+        store.deciding(|world| issue_decode(&store, world, &taken, first.id, &decision, booked));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(again(), [1, 0, 0, 0]);
+
+    // A call whose subset hint takes every decode is shed ahead of the
+    // engine: no room is lent, and none is counted.
+    let hinted = at_call(5, second.id, WireModes::HTTP, Some(0));
+    let (shed, issued) = leased_call(&store, &objects, hinted, now);
+    let at_hint = Some((ShedReason::NoEndpoints, SUBSET_HINT));
+    assert_eq!((shed_of(&shed), issued.is_none()), (at_hint, true));
+    assert_eq!(again(), [1, 0, 0, 0]);
+    // The gateway vetoes the one decode, and the call's profile sheds.
+    store.gateway_veto(GATEWAY, d, Some(now + Duration::from_secs(60)));
+    let frame = at_call(6, second.id, WireModes::NONE, None);
+    let (shed, issued) = leased_call(&store, &objects, frame, now);
+    let at_health = Some((ShedReason::NoEndpoints, "healthy"));
+    assert_eq!((shed_of(&shed), issued.is_none()), (at_health, true));
+    assert_eq!(again(), [1, 0, 0, 1]);
+}
+
+/// Under a document that names no shadow a decode call is decided and
+/// issued as before, and no table of the shadows counts.
+#[test]
+fn a_served_decode_call_under_a_document_that_names_no_shadow_counts_none() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(stock_pair_plan())
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    let p = side_member(&store, &objects, "p0", Role::Prefill, None);
+    let d = side_member(&store, &objects, "d0", Role::Decode, None);
+    let now = Instant::now();
+    let (_, prefill) = held_pair_at(&store, &objects, (1, 0), now);
+    let frame = at_call(2, prefill.id, WireModes::NONE, None);
+    let (decision, issued) = leased_call(&store, &objects, frame, now);
+    assert_eq!(pairs_of(&decision), [(p, d)]);
+    assert!(issued.is_some(), "a pick's issue");
+    assert_eq!(pair::shadow_kinds(&store), [[0; 4]; 3]);
+}
+
+/// Under a document whose pair bindings ask a fact of the request, a
+/// served pair's sides ask the shadows of the binding its frame takes, and
+/// a decode call's decode asks the shadow of the binding its own frame
+/// takes, as under a host's own process. A frame of the binding that names
+/// no shadow asks none. Where no pair binding takes a call's frame, the
+/// call runs under the first of them and asks that one's shadow. Every
+/// count stands under the place of the binding that names the shadows,
+/// whichever of the two that is. Over one worker a side each shadow agrees
+/// with its live side.
+#[test]
+fn a_served_pair_beside_a_match_asks_the_shadows_of_its_frames_binding() {
+    const LONG: u32 = 2_048;
+    // The second binding takes the short prompts alone: a prompt of a
+    // size between the two is no binding's.
+    let short = Bounds {
+        min: None,
+        max: Some(99),
+    };
+    for (named, at, [own, other]) in [
+        ([true, false], 0, [LONG, 16]),
+        ([false, true], 1, [16, LONG]),
+    ] {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        let spec = pair::shadowed_by_size(named, LONG, Some(short.clone()));
+        store.apply(spec).expect("above the unbound start");
+        MemoryStore::set_term(&store, 1);
+        side_member(&store, &objects, "p0", Role::Prefill, None);
+        side_member(&store, &objects, "d0", Role::Decode, None);
+        let now = Instant::now();
+        // The `n`th pair's lease: its frame states `tokens` and asks for
+        // its decode later, and its prefill is dispatched.
+        let pair = |n: u8, tokens: u32| {
+            let mut frame = at_prefill(n, WireModes::NONE, None);
+            frame.decode_later = true;
+            let facts = frame.facts.as_mut().expect("the case's frame has facts");
+            facts.prompt_tokens = tokens;
+            let (_, prefill, _) = leased_pair(&store, &objects, frame, now);
+            let sent = Dispatch {
+                side: Side::Prefill,
+                target_index: 0,
+                since_decision_micros: 0,
+            };
+            assert!(MemoryStore::dispatched(
+                &store, GATEWAY, prefill.id, sent, now
+            ));
+            prefill.id
+        };
+        // One call of `lease`, whose own frame states `tokens`.
+        let call = |n: u8, lease: LeaseId, tokens: u32| {
+            let mut frame = at_call(n, lease, WireModes::NONE, None);
+            let facts = frame.facts.as_mut().expect("the case's frame has facts");
+            facts.prompt_tokens = tokens;
+            let (_, issued) = leased_call(&store, &objects, frame, now);
+            assert!(issued.is_some(), "{named:?}: a pick's issue");
+        };
+        let kinds = || pair::shadow_kinds_of(&store, at);
+        let agreed = |n: u64| [n, 0, 0, 0];
+
+        // A pair of the other binding asks none, and one of the binding
+        // that names the shadows asks each side's.
+        let plain = pair(1, other);
+        assert_eq!(kinds(), [[0; 4]; 3], "{named:?}");
+        let shadowed = pair(2, own);
+        assert_eq!(kinds(), [agreed(1), agreed(1), [0; 4]], "{named:?}");
+        // A call asks by its own frame, whichever binding its pair's first
+        // decision ran under.
+        call(3, plain, own);
+        assert_eq!(kinds()[2], agreed(1), "{named:?}");
+        call(4, shadowed, other);
+        assert_eq!(kinds()[2], agreed(1), "{named:?}: the other binding's");
+        // No binding takes the call's frame: it runs under the first.
+        let third = pair(5, own);
+        call(6, third, 1_000);
+        let first = u64::from(named[0]);
+        let pairs = [agreed(2), agreed(2), agreed(1 + first)];
+        assert_eq!(kinds(), pairs, "{named:?}");
+    }
 }

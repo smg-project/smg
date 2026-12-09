@@ -9,9 +9,7 @@ use std::{
 
 use async_trait::async_trait;
 use dashmap::DashSet;
-use openai_protocol::worker::{
-    ConnectionMode, RuntimeType, WorkerSpec, WorkerType, WorkerUpdateRequest,
-};
+use openai_protocol::worker::{RuntimeType, WorkerSpec, WorkerType, WorkerUpdateRequest};
 pub use queue::{JobOutcomeError, JobQueueConfig};
 use smg_mcp::McpConfig;
 use smg_worker::{
@@ -36,10 +34,11 @@ use crate::{
         create_mcp_workflow_data, create_tokenizer_workflow_data,
         create_wasm_registration_workflow_data, create_wasm_removal_workflow_data,
         create_worker_removal_workflow, create_worker_removal_workflow_data,
-        create_worker_update_workflow_data, create_worker_workflow_data,
-        note_tokenizer_load_outcome, note_tokenizer_removed, registered_entries, registered_in,
-        McpServerConfigRequest, TokenizerConfigRequest, TokenizerRemovalRequest,
-        WasmModuleConfigRequest, WasmModuleRemovalRequest, WorkerRegistrationMode, WorkflowEngines,
+        create_worker_update_workflow, create_worker_update_workflow_data,
+        create_worker_workflow_data, note_tokenizer_load_outcome, note_tokenizer_removed,
+        registered_entries, registered_in, McpServerConfigRequest, TokenizerConfigRequest,
+        TokenizerRemovalRequest, WasmModuleConfigRequest, WasmModuleRemovalRequest,
+        WorkerRegistrationMode, WorkflowEngines,
     },
 };
 
@@ -53,6 +52,10 @@ pub enum Job {
         config: Box<WorkerSpec>,
         registration_mode: WorkerRegistrationMode,
         asker: WorkerJobAsker,
+        /// Expected `InferencePool` `BackendTlsPolicyConfig` BLAKE3 digest for
+        /// discovery-queued `https://` pool registrations (kept outside
+        /// [`WorkerSpec`]).
+        expected_pool_tls_digest: Option<[u8; 32]>,
     },
     UpdateWorker {
         url: String,
@@ -243,10 +246,16 @@ impl QueueJob for Job {
 impl From<WorkerJob> for Job {
     fn from(job: WorkerJob) -> Self {
         match job {
-            WorkerJob::Add { spec, mode, asker } => Self::AddWorker {
+            WorkerJob::Add {
+                spec,
+                mode,
+                asker,
+                expected_pool_tls_digest,
+            } => Self::AddWorker {
                 config: spec,
                 registration_mode: mode,
                 asker,
+                expected_pool_tls_digest,
             },
             WorkerJob::Update { url, update, asker } => Self::UpdateWorker { url, update, asker },
             WorkerJob::RefreshLabels { url, asker } => Self::RefreshWorkerLabels { url, asker },
@@ -474,6 +483,13 @@ fn removal_wait() -> Duration {
     run_bound(&create_worker_removal_workflow())
 }
 
+/// How long a worker update or label refresh job waits for its run. A job
+/// that gave up earlier would report a failure while its run went on to
+/// update the worker.
+fn update_wait() -> Duration {
+    run_bound(&create_worker_update_workflow())
+}
+
 /// The longest a run of `workflow` spends in its steps: each step's bound
 /// times its attempts, added up. A step counts at least once: the engine
 /// runs it once even under a policy of no attempts. The backoff between
@@ -544,6 +560,7 @@ impl JobHost for AppContext {
                 config,
                 registration_mode,
                 asker,
+                expected_pool_tls_digest,
             } => {
                 // A DELETE that came before this job started ended the
                 // registration (`cancel_registration`): the job ends as a
@@ -565,12 +582,13 @@ impl JobHost for AppContext {
                         + 30,
                 );
 
-                let workflow_data = create_worker_workflow_data(
+                let mut workflow_data = create_worker_workflow_data(
                     (**config).clone(),
                     registration_mode.clone(),
                     Arc::clone(context),
                     asker.clone(),
                 );
+                workflow_data.expected_pool_tls_digest = *expected_pool_tls_digest;
                 let instance_id = engines
                     .worker_registration
                     .start_workflow(WorkflowId::new("worker_registration"), workflow_data)
@@ -631,20 +649,35 @@ impl JobHost for AppContext {
                     // its end is read as any other. The job writes the
                     // engine's words for the wait that ended.
                     Err(_) => {
-                        let waited_out = format!(
-                            "Workflow timeout after {}s for {label}",
-                            timeout_duration.as_secs()
-                        );
-                        engine.cancel_workflow(instance_id).await.map_err(|e| {
-                            format!("{waited_out}; its run could not be cancelled: {e:?}")
-                        })?;
-                        let state = engine
-                            .wait_for_terminal_state(instance_id, &label, timeout_duration)
+                        // The wait reads its run up to two seconds apart, and
+                        // a cancel writes over any status: a run that
+                        // completed after the last read keeps its end.
+                        let completed = engine
+                            .get_status(instance_id)
                             .await
-                            .map_err(|e| {
-                                format!("{waited_out}; its cancelled run did not end: {e}")
+                            .is_ok_and(|state| state.status == WorkflowStatus::Completed);
+                        if completed {
+                            let state = engine
+                                .wait_for_terminal_state(instance_id, &label, timeout_duration)
+                                .await?;
+                            let outcome = wfaas::completion_outcome(&state, &label);
+                            (state, outcome)
+                        } else {
+                            let waited_out = format!(
+                                "Workflow timeout after {}s for {label}",
+                                timeout_duration.as_secs()
+                            );
+                            engine.cancel_workflow(instance_id).await.map_err(|e| {
+                                format!("{waited_out}; its run could not be cancelled: {e:?}")
                             })?;
-                        (state, Err(format!("{waited_out}; its run was cancelled")))
+                            let state = engine
+                                .wait_for_terminal_state(instance_id, &label, timeout_duration)
+                                .await
+                                .map_err(|e| {
+                                    format!("{waited_out}; its cancelled run did not end: {e}")
+                                })?;
+                            (state, Err(format!("{waited_out}; its run was cancelled")))
+                        }
                     }
                 };
                 // A POST's registration that put its worker in the registry
@@ -725,7 +758,7 @@ impl JobHost for AppContext {
                     "worker update",
                     &Job::workflow_label(url),
                     workflow_data,
-                    Duration::from_secs(30),
+                    update_wait(),
                 )
                 .await
             }
@@ -752,7 +785,7 @@ impl JobHost for AppContext {
                     "worker label refresh",
                     &Job::workflow_label(url),
                     workflow_data,
-                    Duration::from_secs(30),
+                    update_wait(),
                 )
                 .await
             }
@@ -909,6 +942,7 @@ impl JobHost for AppContext {
                         config: Box::new(config),
                         registration_mode: WorkerRegistrationMode::Upsert,
                         asker: WorkerJobAsker::Startup,
+                        expected_pool_tls_digest: None,
                     };
 
                     if let Some(queue) = context.worker_job_queue.get() {
@@ -1040,8 +1074,7 @@ impl JobHost for AppContext {
     }
 }
 
-/// Stamp the router-config-derived fields onto a startup worker's spec: the
-/// pinned runtime, the grouped-ZMQ engine count, and the connection budget.
+/// Apply the pinned runtime and connection budget to a startup worker.
 /// Identity fields (url, worker type, api key, bootstrap port) are the
 /// caller's.
 fn apply_startup_worker_config(spec: &mut WorkerSpec, router_config: &RouterConfig) {
@@ -1050,15 +1083,6 @@ fn apply_startup_worker_config(spec: &mut WorkerSpec, router_config: &RouterConf
     // `--backend` — keeps auto-detection in detect_backend.
     if let Some(runtime) = router_config.startup_worker_runtime_type {
         spec.runtime_type = runtime;
-    }
-    // A ZMQ worker given an engine count: the handshake awaits this many DP
-    // engines on one socket set, and the worker registers as one worker per
-    // engine. Only ZMQ URLs — dp_size on an HTTP/gRPC startup worker would
-    // misread as a rank worker's.
-    if let Some(count) = router_config.zmq_engine_count.filter(|&n| n > 1) {
-        if ConnectionMode::from_url(&spec.url) == Some(ConnectionMode::Zmq) {
-            spec.dp_size = Some(count);
-        }
     }
     // Health config is resolved at worker build time from router defaults +
     // per-worker overrides (spec.health). No need to set spec.health here since
@@ -1085,6 +1109,7 @@ async fn submit_external_worker_jobs(
             config: Box::new(config),
             registration_mode: WorkerRegistrationMode::Upsert,
             asker: WorkerJobAsker::Startup,
+            expected_pool_tls_digest: None,
         };
 
         if let Some(queue) = context.worker_job_queue.get() {

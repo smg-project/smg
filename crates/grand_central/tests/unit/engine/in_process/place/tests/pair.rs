@@ -1,15 +1,30 @@
 //! The cases of a request with a pair's two lists.
 
+mod budget;
+mod by_estimate;
+mod by_request;
+pub(super) mod canary;
 mod decode_again;
+mod issued;
 mod named;
+#[path = "pair/lent/no_block.rs"]
 mod no_block;
 mod overriding;
 mod owed_nothing;
+pub(super) mod ring_by_request;
+#[path = "pair/lent/ring_words.rs"]
 mod ring_words;
 pub(super) mod rows;
+#[path = "pair/rule/rule_cell.rs"]
+mod rule_cell;
+#[path = "pair/rule/ruled.rs"]
 mod ruled;
 pub(super) mod trace_rows;
+#[path = "pair/lent/trees.rs"]
 mod trees;
+#[path = "pair/rule/turns.rs"]
+pub(super) mod turns;
+#[path = "pair/rule/waits.rs"]
 mod waits;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -51,15 +66,22 @@ fn paired(keyed: bool) -> (&'static InProcess, HeardBy) {
 /// [`paired`] under a document that picks a pair's decode when `decode`
 /// says.
 fn paired_picking(keyed: bool, decode: DecodePick) -> (&'static InProcess, HeardBy) {
-    let heard = HeardBy::default();
-    let kept = Arc::clone(&heard);
+    let (engine, heard, _) = paired_told(keyed, decode);
+    (engine, heard)
+}
+
+/// [`paired_picking`], and the budget each side's pick was given: one
+/// list for both pickers, in the order the sides ran.
+fn paired_told(keyed: bool, decode: DecodePick) -> (&'static InProcess, HeardBy, Budgets) {
+    let (heard, budgets) = (HeardBy::default(), Budgets::default());
+    let (kept, told) = (Arc::clone(&heard), Arc::clone(&budgets));
     let mut stages = StageRegistry::builtin();
     let added = stages.picker("in-order", move || {
         let own = Heard::default();
         kept.lock().push(Arc::clone(&own));
         Box::new(InOrder {
             heard: own,
-            budgets: Budgets::default(),
+            budgets: Arc::clone(&told),
             panics: false,
         })
     });
@@ -85,7 +107,7 @@ fn paired_picking(keyed: bool, decode: DecodePick) -> (&'static InProcess, Heard
     }
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
     let engine = InProcess::new(spec.expect("the stages hold the picker"));
-    (hosted(engine), heard)
+    (hosted(engine), heard, budgets)
 }
 
 /// What the stages heard. The document's two pickers both hear every word
@@ -320,7 +342,7 @@ fn a_side_that_cannot_be_sent_to_is_left_out_of_the_next_ask_by_its_own_id() {
     let pair = lists.under(&classes, &Open);
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     let mut call = Call::default();
-    let first = ask(engine.loaded(), &request, &pair, &request.lists, &mut call);
+    let first = ask::<true, false>(engine.loaded(), &request, &pair, &request.lists, &mut call);
     assert!(matches!(first, Ok(None)), "no target holds");
     assert_eq!(
         call.missed,
@@ -336,7 +358,7 @@ fn a_side_that_cannot_be_sent_to_is_left_out_of_the_next_ask_by_its_own_id() {
             ("released CommitFailed".to_owned(), lists.decode_id(0)),
         ]
     );
-    let second = ask(engine.loaded(), &request, &pair, &request.lists, &mut call);
+    let second = ask::<true, false>(engine.loaded(), &request, &pair, &request.lists, &mut call);
     let second = second.expect("an answer").expect("a placement");
     assert_eq!(lists.places(&second), (1, 0), "the decode is named again");
     drop(second);
@@ -352,7 +374,7 @@ fn a_side_that_cannot_be_sent_to_is_left_out_of_the_next_ask_by_its_own_id() {
         decode.set_status(WorkerStatus::NotReady);
     }
     let mut call = Call::default();
-    let third = ask(engine.loaded(), &request, &pair, &request.lists, &mut call);
+    let third = ask::<true, false>(engine.loaded(), &request, &pair, &request.lists, &mut call);
     assert!(matches!(third, Ok(None)));
     assert_eq!(call.missed, [lists.decode_id(0), lists.decode_id(1)]);
 
@@ -360,7 +382,7 @@ fn a_side_that_cannot_be_sent_to_is_left_out_of_the_next_ask_by_its_own_id() {
     // the prefill every target of the decision names joins once.
     lists.prefills[0].set_status(WorkerStatus::NotReady);
     let mut call = Call::default();
-    let fourth = ask(engine.loaded(), &request, &pair, &request.lists, &mut call);
+    let fourth = ask::<true, false>(engine.loaded(), &request, &pair, &request.lists, &mut call);
     assert!(matches!(fourth, Ok(None)));
     assert_eq!(
         call.missed,
@@ -371,7 +393,7 @@ fn a_side_that_cannot_be_sent_to_is_left_out_of_the_next_ask_by_its_own_id() {
     // told to leave decode 1 out, it names the prefill and decode 0.
     let mut call = Call::default();
     call.missed.push(lists.decode_id(1));
-    let fifth = ask(engine.loaded(), &request, &pair, &request.lists, &mut call);
+    let fifth = ask::<true, false>(engine.loaded(), &request, &pair, &request.lists, &mut call);
     assert!(matches!(fifth, Ok(None)));
     assert_eq!(
         call.missed,
@@ -426,7 +448,7 @@ fn no_pair_crosses_the_classes_its_caller_states() {
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
     lists.decodes[0].set_status(WorkerStatus::NotReady);
     let mut call = Call::default();
-    let held = ask(keeps.loaded(), &request, &pair, &request.lists, &mut call);
+    let held = ask::<true, false>(keeps.loaded(), &request, &pair, &request.lists, &mut call);
     assert!(matches!(held, Ok(None)), "prefill 0 has no other partner");
     assert_eq!(call.missed, [lists.decode_id(0)]);
 }
@@ -1203,11 +1225,93 @@ fn a_pairs_placement_states_what_its_prefill_holds() {
     }
 }
 
+/// Under a hash index a side of a pair reads the engine's record of sent
+/// prefixes: a host lends a pair no placement map. Under the uncached
+/// credit a pair's prefill send counts what is left by that record. The
+/// pick states the blocks the record names its prefill at, and the prefill
+/// profile's count takes the send less that share of its tokens. A
+/// prompt's first pair is a miss and counts whole. Its next goes back to
+/// that prefill, which the record names at the head of 256 tokens, the
+/// deepest boundary the prompt reaches: the send counts the prompt less
+/// the head.
+///
+/// The classic policy books a prefill it picks among the holders of its
+/// own placement map the prompt less the boundary
+/// (`select_worker_hash` and `select_expected_wait_on_holders`,
+/// model_gateway/src/policies/cache_aware.rs).
+#[test]
+fn a_pairs_prefill_under_a_hash_index_counts_what_is_left_by_the_record() {
+    use super::unleased::counted;
+    use crate::{
+        document::spec::{IndexKind, IndexSpec, ScoreSpec, ScoreStage},
+        engine::decision::OverlapSource,
+    };
+    const PROMPT: u32 = 4_096;
+    const HEAD: u32 = 256;
+    let mut document = PolicySpec::pair_presets("cache_aware", "round_robin").expect("presets");
+    document.generation = 1;
+    document.view.boundaries = vec![64, HEAD];
+    let hash = IndexSpec {
+        kind: IndexKind::Hash,
+        ..IndexSpec::default()
+    };
+    document.index.insert("*".into(), hash);
+    // The prefill side as a gateway's flags mean it under a hash index: no
+    // warm-up stage, and a match threshold of 0.
+    let prefill = document.profiles.get_mut("prefill");
+    let prefill = prefill.expect("the prefill side's profile");
+    prefill.score.retain(|stage| stage.name() != "warmup-slice");
+    for stage in &mut prefill.score {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+            prefix.threshold = Some(0.0);
+            let spill = prefix.spill.get_or_insert_with(Default::default);
+            spill.uncached_credit = Some(true);
+        }
+    }
+    let engine = hosted(engine_of(&document));
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let tokens: Vec<u32> = (0..PROMPT).collect();
+    let request = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&tokens),
+            ..Prompt::NONE
+        },
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let send = || {
+        let mut placement = engine.place(&request).expect("a pair");
+        placement.sent(Side::Prefill);
+        placement.sent(Side::Decode);
+        (worker_id(placement.worker.as_ref()), placement.overlap)
+    };
+    let (prefill, said) = send();
+    assert_eq!((said.blocks, said.source), (0, OverlapSource::None));
+    let whole = counted(engine, prefill).0[1];
+    assert_eq!(whole, u64::from(PROMPT), "a miss counts whole");
+    let (again, said) = send();
+    assert_eq!(again, prefill, "the prompt goes back to its prefill");
+    let held = (HEAD / 16, PROMPT / 16, OverlapSource::Predictor);
+    assert_eq!(
+        (u32::from(said.blocks), u32::from(said.of), said.source),
+        held
+    );
+    let sent = counted(engine, prefill).0[1] - whole;
+    assert_eq!(sent, u64::from(PROMPT - HEAD), "the send less the head");
+}
+
 /// A placement's decode call the rule places on another decode than the
 /// pair's first decision claimed takes the key with it: the decode is sent
 /// there, and the key's next request follows that decode. The decode the
 /// request left is no pin of the key, though it is ready again and the
 /// lighter of the two by then.
+///
+/// So it is where the holder of the host's load guard says that it counts
+/// the request under no key (`counted` of zero). The decision reads its
+/// first decode's count by that word. The two claims are tied by the key
+/// that the pair's first decision read, which is the handle's own: tied by
+/// the guard's word, the first claim would stand, and the key's next
+/// request would follow the load to the decode the request left.
 #[test]
 fn a_decode_placed_again_on_another_decode_takes_the_keys_pin_with_it() {
     let mut document = PolicySpec::pair_presets("manual", "manual").expect("presets");
@@ -1217,38 +1321,42 @@ fn a_decode_placed_again_on_another_decode_takes_the_keys_pin_with_it() {
     let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
     rule.assignment = Assignment::MinLoad;
     document.bindings[0].sessions = Some(rule);
-    let engine = hosted(engine_of(&document));
-    // The first decode is the lighter: the key's first decision claims it.
-    let lists = Lists::of(1, 2);
-    lists.decodes[1].increment_load();
-    let classes = lists.every();
-    let pair = lists.under(&classes, &Open);
-    let headers = [(MANUAL_SESSION_HEADER, "talk-moved")];
-    let keyed = PlaceRequest {
-        decode_again: true,
-        headers: &headers,
-        ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
-    };
-    let mut placement = engine.place(&keyed).expect("a placement");
-    assert_eq!(lists.places(&placement), (0, 0), "the lighter decode");
-    placement.sent(Side::Prefill);
-    lists.decodes[0].set_status(WorkerStatus::NotReady);
-    placement.decode_again(&keyed).expect("the other decode");
-    assert_eq!(lists.places(&placement), (0, 1), "the decode that is ready");
-    placement.sent(Side::Decode);
-    drop(placement);
-    // The key's next request, with the first decode ready again and the
-    // second one the busier: the load alone would take the first.
-    lists.decodes[0].set_status(WorkerStatus::Ready);
-    for _ in 0..8 {
+    for counted in [None, Some(0)] {
+        let engine = hosted(engine_of(&document));
+        // The first decode is the lighter: the key's first decision claims
+        // it.
+        let lists = Lists::of(1, 2);
         lists.decodes[1].increment_load();
+        let classes = lists.every();
+        let pair = lists.under(&classes, &Open);
+        let headers = [(MANUAL_SESSION_HEADER, "talk-moved")];
+        let keyed = PlaceRequest {
+            decode_again: true,
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
+        };
+        let mut placement = engine.place(&keyed).expect("a placement");
+        assert_eq!(lists.places(&placement), (0, 0), "the lighter decode");
+        placement.sent(Side::Prefill);
+        lists.decodes[0].set_status(WorkerStatus::NotReady);
+        let taken = placement.decode_taken(&keyed, counted).map(|_| ());
+        assert_eq!(taken, Ok(()), "the other decode: {counted:?}");
+        assert_eq!(lists.places(&placement), (0, 1), "the decode that is ready");
+        placement.sent(Side::Decode);
+        drop(placement);
+        // The key's next request, with the first decode ready again and the
+        // second one the busier: the load alone would take the first.
+        lists.decodes[0].set_status(WorkerStatus::Ready);
+        for _ in 0..8 {
+            lists.decodes[1].increment_load();
+        }
+        let next = engine.place(&keyed).expect("a placement");
+        assert_eq!(
+            lists.places(&next),
+            (0, 1),
+            "the decode the key was served on: {counted:?}"
+        );
     }
-    let next = engine.place(&keyed).expect("a placement");
-    assert_eq!(
-        lists.places(&next),
-        (0, 1),
-        "the decode the key was served on"
-    );
 }
 
 /// A second decode call behind one that took no decode keeps the key's
@@ -1316,4 +1424,103 @@ fn a_second_decode_call_behind_one_that_took_no_decode_keeps_the_keys_first_pin(
     lists.decodes[0].set_status(WorkerStatus::NotReady);
     let other = engine.place(&keyed).expect("a placement");
     assert_eq!(lists.places(&other), (0, 2), "the key's other pin");
+}
+
+/// A pair's side under a hash index reads the record of sent prefixes at
+/// the view's boundaries. Between two prefills that hold a conversation's
+/// deepest head a turn goes to the one with the least expected wait,
+/// whatever overlap decay the settings name: beside a hash index they
+/// write none. The quick holder waits on 10,000 tokens at 100,000 a
+/// second, a tenth of a second. The slow one waits on 2,000 at 1,000 a
+/// second, two seconds: the shorter backlog, which a decay written into
+/// the stage would rank first.
+///
+/// The classic policy picks among the live holders of the deepest boundary
+/// by expected wait, and reads no decay there (`select_worker_hash` and
+/// `select_final_from_affinity`, model_gateway/src/policies/cache_aware.rs).
+#[tokio::test(start_paused = true)]
+async fn two_prefills_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_decay() {
+    use crate::document::{
+        routing_settings::{ModeSettings, PolicySettings, RoutingSettings},
+        spec::IndexKind,
+    };
+    for decay in [0.0, 0.01, 1.0] {
+        let mut prefill = PolicySettings::of_label("cache_aware").expect("a policy of that name");
+        if let PolicySettings::CacheAware {
+            overlap_decay,
+            cache_index,
+            cache_boundaries,
+            ..
+        } = &mut prefill
+        {
+            *overlap_decay = decay;
+            *cache_index = IndexKind::Hash;
+            *cache_boundaries = vec![256];
+        }
+        let settings = RoutingSettings {
+            mode: ModeSettings::PrefillDecode {
+                prefill_policy: Some(prefill),
+                decode_policy: Some(PolicySettings::RoundRobin),
+            },
+            ..RoutingSettings::default()
+        };
+        let mut document = settings.policy_document().expect("the settings translate");
+        document.generation = 1;
+        let engine = hosted(engine_of(&document));
+        let lists = Lists::of(3, 2);
+        let classes = lists.every();
+        let send = |tokens: &[u32]| {
+            let request = PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(tokens),
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+            };
+            let mut placement = engine.place(&request).expect("a pair");
+            placement.sent(Side::Prefill);
+            placement.sent(Side::Decode);
+            lists.places(&placement).0
+        };
+        let said: Vec<u32> = (0..4_096).collect();
+        let quick = send(&said);
+        // The same prompt sent while its holder is away: a second prefill
+        // is written at the head.
+        lists.prefills[quick].set_status(WorkerStatus::NotReady);
+        let slow = send(&said);
+        assert_ne!(slow, quick, "a decay of {decay}");
+        lists.prefills[quick].set_status(WorkerStatus::Ready);
+        let reports: HashMap<_, _> = (0..3)
+            .map(|at| {
+                let (queued, rate) = if at == quick {
+                    (10_000, 100_000.0)
+                } else if at == slow {
+                    (2_000, 1_000.0)
+                } else {
+                    (50_000, 1_000.0)
+                };
+                let url = lists.prefills[at].url().to_owned();
+                let mut report = one_rank_load(queued, 0.1, rate);
+                for rank in &mut report.loads {
+                    rank.prefill_throughput = Some(rate);
+                }
+                (url, report)
+            })
+            .collect();
+        let mut channel = None;
+        let feed = TestFeed::attached_to(|loads| channel = loads);
+        feed.publish(&reports);
+        engine.set_loads(channel.expect("the feed's channel"));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the case holds the task's handle and ends the task"
+        )]
+        let task = tokio::spawn(engine.run());
+        // The task's first step takes the channel and keeps its snapshot.
+        sleep(Duration::from_millis(1)).await;
+        for turn in 0..8 {
+            assert_eq!(send(&said), quick, "a decay of {decay}, turn {turn}");
+        }
+        task.abort();
+    }
 }

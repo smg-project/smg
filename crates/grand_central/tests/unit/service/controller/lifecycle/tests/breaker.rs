@@ -530,7 +530,7 @@ fn a_worker_that_left_and_came_back_counts_from_nothing() {
     let told = OwnEnds::of(&store, &objects);
     let failed = |served| (0..9).for_each(|_| told.single(served, (500, Class::ServerError)));
     failed(a);
-    let row = store.row(a).expect("the row");
+    let row = objects.read_row(a).expect("the row");
     let left = objects.remove(&store, a, row.revision);
     assert!(left.is_some(), "the row leaves");
     let back = ready(
@@ -565,7 +565,7 @@ fn the_count_holds_no_more_rows_than_the_holder_has_objects() {
     failed(b);
     assert_eq!((rows(), objects.len()), (2, 2));
 
-    let row = store.row(a).expect("the row");
+    let row = objects.read_row(a).expect("the row");
     let left = objects.remove(&store, a, row.revision);
     assert!(left.is_some(), "the row leaves");
     assert_eq!(rows(), 2, "no end added a row since: its row stands");

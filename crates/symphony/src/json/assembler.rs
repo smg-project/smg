@@ -30,6 +30,12 @@ use crate::{
 /// at most as long as the larger of this and what the object then holds ([`Assembler::feed`]).
 const FIRST_PIECE: usize = 1024;
 
+/// The room an object's text takes once the first short delta that holds bytes leaves it open (an
+/// empty one takes none): a call object of a usual length then grows in place, where doubling
+/// from eight bytes copied it up to five times on the way. A delta that holds the whole object
+/// takes its own length, as before.
+const FIRST_ROOM: usize = 256;
+
 /// The events of one tool call, from the bytes of its object.
 #[derive(Clone, Debug)]
 pub struct Assembler {
@@ -100,6 +106,13 @@ impl Assembler {
         self
     }
 
+    /// The object names the call at the key `name` alone and holds its arguments at the key
+    /// `arguments` alone, as the shape of an envelope names them.
+    pub fn keyed(mut self, name: &str, arguments: &str) -> Self {
+        self.scanner = std::mem::take(&mut self.scanner).keyed(name, arguments);
+        self
+    }
+
     /// Whether the object ended where its arguments stopped being a JSON prefix: it ends there
     /// ([`Self::ending_where_refused`]), and they did. An object that ended where its outline
     /// stopped, or one that closed after its arguments broke, did not.
@@ -138,28 +151,44 @@ impl Assembler {
 
     /// Append the next bytes of the object, push the events they complete, and return how many of
     /// the bytes the object took: all of them before the close, up to the closing brace in the
-    /// piece that carries it, none after it. An argument fragment that lies within `bytes`
-    /// borrows them (`'d`, the delta's life, as the events of a text delta borrow it).
+    /// piece that carries it, none after it. An object that ends where its outline stopped
+    /// ([`Self::ending_where_refused`]) takes a long delta up to the end of the piece in which it
+    /// stopped. An argument fragment, and the source of the call's start or end, that lies
+    /// within `bytes` borrows them (`'d`, the delta's life, as the events of a text delta borrow
+    /// it).
     pub fn feed<'d>(&mut self, bytes: &'d str, out: &mut Events<'d>) -> usize {
         if self.done {
             return 0;
         }
         let before = self.text.len();
+        let mut fed = bytes.len();
         if bytes.len() <= FIRST_PIECE {
+            let first = self.text.capacity() == 0 && !bytes.is_empty();
             self.text.push_str(bytes);
             self.scanner.advance(&self.text);
+            if first && self.scanner.found().close.is_none() {
+                // The first delta that holds bytes left the object open: the rest of a usual
+                // object then fits.
+                self.text
+                    .reserve(FIRST_ROOM.saturating_sub(self.text.len()));
+            }
         } else {
             // A long delta goes in a piece at a time, each at most as long as the larger of
             // `FIRST_PIECE` and what the object holds, until the object closes: what stands
             // behind the close is the caller's, and the copy runs past the close by less than
             // one such piece. Appending the whole delta copied the rest of it once for every
             // object of a run.
-            let mut fed = 0;
+            fed = 0;
             while fed < bytes.len() && self.scanner.found().close.is_none() {
                 let end = bytes.floor_char_boundary(fed + self.text.len().max(FIRST_PIECE));
                 self.text.push_str(&bytes[fed..end]);
                 self.scanner.advance(&self.text);
                 fed = end;
+                if self.stopped_at().is_some() {
+                    // The outline stopped short of the close: the bytes from there on go back
+                    // to the caller, so the rest of the delta stays with it.
+                    break;
+                }
             }
         }
         let taken = match self.scanner.found().close {
@@ -168,7 +197,7 @@ impl Assembler {
                 self.text.truncate(close);
                 close - before
             }
-            None => bytes.len(),
+            None => fed,
         };
         let arrived = Arrived {
             at: before,
@@ -225,7 +254,7 @@ impl Assembler {
                 index: self.index,
                 id: self.id.clone(),
                 name,
-                source: Text::uncounted(self.text[..head_end].to_owned()),
+                source: Text::uncounted(Arrived::bytes(&self.text, 0, head_end, Some(arrived))),
             });
             self.started = true;
         }
@@ -259,7 +288,7 @@ impl Assembler {
             });
             out.push(Event::ToolCallEnd {
                 index: self.index,
-                source: Text::uncounted(self.text[tail_start..at].to_owned()),
+                source: Text::uncounted(Arrived::bytes(&self.text, tail_start, at, Some(arrived))),
                 ended: CallEnd::Closed,
             });
             self.done = true;
@@ -288,7 +317,12 @@ impl Assembler {
             });
             out.push(Event::ToolCallEnd {
                 index: self.index,
-                source: Text::uncounted(self.text[tail_start..close].to_owned()),
+                source: Text::uncounted(Arrived::bytes(
+                    &self.text,
+                    tail_start,
+                    close,
+                    Some(arrived),
+                )),
                 ended: CallEnd::Closed,
             });
             self.done = true;
@@ -708,6 +742,30 @@ mod tests {
             ]
         );
         assert_eq!(sources(&events), CALL);
+    }
+
+    #[test]
+    fn the_start_and_the_end_of_a_whole_object_borrow_its_delta() {
+        let mut assembler = Assembler::new(0, "call_0");
+        let mut out = Events::new();
+        assembler.feed(CALL, &mut out);
+        let delta = CALL.as_bytes().as_ptr_range();
+        let borrowed = out
+            .as_slice()
+            .iter()
+            .filter(|event| match event {
+                Event::ToolCallStart { source, .. } | Event::ToolCallEnd { source, .. } => {
+                    delta.contains(&source.text.as_ptr())
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(
+            borrowed,
+            2,
+            "the start or the end copied the bytes of its delta: {:?}",
+            out.as_slice()
+        );
     }
 
     #[test]
@@ -1261,6 +1319,66 @@ mod tests {
         }
     }
 
+    /// The first short delta takes room for an object of a usual length at once, so the pieces of
+    /// such an object take no new room and its text is never copied to a larger one.
+    #[test]
+    fn the_first_short_delta_takes_room_for_a_usual_object_at_once() {
+        assert!(CALL.len() <= FIRST_ROOM);
+        let mut assembler = Assembler::new(0, "call_0");
+        let mut out = Events::new();
+        let mut room = None;
+        for piece in CALL.as_bytes().chunks(8) {
+            let piece = std::str::from_utf8(piece).expect("the call is ASCII");
+            assert_eq!(assembler.feed(piece, &mut out), piece.len());
+            let now = assembler.text.capacity();
+            assert!(now >= FIRST_ROOM, "{now} bytes of room after {piece:?}");
+            let first = *room.get_or_insert(now);
+            assert_eq!(first, now, "the text took new room at {piece:?}");
+        }
+        assert!(assembler.done());
+        assert_eq!(sources(out.as_slice()), CALL);
+        let mut whole = Assembler::new(0, "call_0");
+        assert_eq!(whole.feed(CALL, &mut Events::new()), CALL.len());
+        assert!(
+            whole.text.capacity() < FIRST_ROOM,
+            "a whole object took more than its length"
+        );
+    }
+
+    /// An empty first piece (where the marker of a named call ends a delta) takes no room: an
+    /// object whole in the next delta takes its own length, and one in short pieces the first room.
+    #[test]
+    fn an_empty_first_piece_takes_no_room() {
+        let long = format!(
+            r#"{{"name": "f", "arguments": {{"q": "{}"}}}}"#,
+            "x".repeat(FIRST_ROOM)
+        );
+        let mut whole = Assembler::new(0, "call_0");
+        assert_eq!(whole.feed("", &mut Events::new()), 0);
+        assert_eq!(whole.text.capacity(), 0, "an empty piece took room");
+        assert_eq!(whole.feed(&long, &mut Events::new()), long.len());
+        assert!(whole.done());
+        assert_eq!(
+            whole.text.capacity(),
+            long.len(),
+            "a whole object took more than its length"
+        );
+        let mut pieces = Assembler::new(0, "call_0");
+        assert_eq!(pieces.feed("", &mut Events::new()), 0);
+        let mut out = Events::new();
+        for piece in CALL.as_bytes().chunks(8) {
+            let piece = std::str::from_utf8(piece).expect("the call is ASCII");
+            assert_eq!(pieces.feed(piece, &mut out), piece.len());
+            assert_eq!(
+                pieces.text.capacity(),
+                FIRST_ROOM,
+                "the room after {piece:?}"
+            );
+        }
+        assert!(pieces.done());
+        assert_eq!(sources(out.as_slice()), CALL);
+    }
+
     #[test]
     fn feed_says_how_many_bytes_the_object_took_and_takes_none_after_the_close() {
         let mut assembler = Assembler::new(0, "call_0");
@@ -1560,6 +1678,30 @@ mod tests {
         assert!(
             elapsed.as_secs() < 10,
             "a character at a time took {elapsed:?}; the cost is not linear"
+        );
+    }
+
+    #[test]
+    fn an_object_that_ends_where_refused_takes_a_piece_of_a_long_delta_past_its_stop() {
+        // One object refused at its 25th byte, with 200 KB behind it in the same delta: what
+        // it took past the stop goes back to the caller, so it takes a piece of it, not all.
+        let behind = "x".repeat(200_000);
+        let text = format!(r#"{{"arguments": {{"a": 1}}, x</f>{behind}"#);
+        let mut assembler = Assembler::new(0, "call_0").ending_where_refused();
+        let mut out = Events::new();
+        let taken = assembler.feed(&text, &mut out);
+        assert!(assembler.done());
+        let (tail, before) = assembler.refused_tail().expect("it ended where refused");
+        assert_eq!(before, Some(' '));
+        assert_eq!(
+            format!("{tail}{}", &text[taken..]),
+            format!("x</f>{behind}")
+        );
+        assert!(
+            taken <= 2 * FIRST_PIECE && tail.len() <= 2 * FIRST_PIECE,
+            "of {} bytes the object took {taken} and handed {} back",
+            text.len(),
+            tail.len()
         );
     }
 

@@ -78,21 +78,21 @@ pub struct Lease {
     /// issue books, and the lease as issued, and as given up where its
     /// answer does not leave, carries that word. Where the served store
     /// tells of a lease on its file, at a dispatch and at an end, it names
-    /// its record's target: the same worker until a dispatch moves the
-    /// lease, and the worker it moved to behind one. A stage that books at
-    /// the issue reads it at the dispatch ([`Lifecycle::on_dispatched`]),
-    /// where `target_index` names the target the dispatch took.
-    /// `WorkerId(0)` where a host names none. A controller answer gives
-    /// the worker by `target_index` into its pick.
+    /// its record's target. That is the same worker until a dispatch moves
+    /// the lease, and the worker it moved to behind one. A stage that books
+    /// at the issue reads it at the dispatch
+    /// ([`Lifecycle::on_dispatched`]), where `target_index` names the
+    /// target the dispatch took. `WorkerId(0)` where a host names none. A
+    /// controller answer gives the worker by `target_index` into its pick.
     ///
     /// [`Lifecycle::on_dispatched`]: crate::stages::Lifecycle::on_dispatched
     pub booked: WorkerId,
     pub generation: u64,
     /// The request's session ([`crate::engine::RequestFacts::session`]: its key
-    /// within its model and phase), which the host fills for every keyed
-    /// request, whatever rule governed it, so the commit moves that
-    /// session's pins and a sticky in-flight cap counts per session per
-    /// worker from leases; [`Session::NONE`] when the request carried no
+    /// within its model and phase). The host fills it for every keyed
+    /// request, whatever rule governed it. So the commit moves that
+    /// session's pins, and a sticky in-flight cap counts per session per
+    /// worker from leases. [`Session::NONE`] when the request carried no
     /// key. The wire carries [`Session::get`] in its `session_key` field.
     pub session: Session,
     /// What the decision did with the session key, copied from its pick, so
@@ -118,8 +118,10 @@ pub struct Lease {
     /// `resident-work` stages credit a dispatch of no stated size at their
     /// own mean prefill. A profile's count of sends keeps such a dispatch
     /// by the estimate of its text ([`Self::prompt_size`]), which a
-    /// document's `sent.tokens` term adds. Every other reader takes the 0
-    /// as stated.
+    /// document's `sent.tokens` term adds. An admission's load limit that
+    /// reads the tokens left to prefill counts it by that estimate, less
+    /// what its worker holds of it. Every other reader takes the 0 as
+    /// stated.
     pub tokens: u32,
     /// The length of the request's text in characters
     /// ([`crate::engine::RequestFacts::prompt_chars`]): 0 where the request
@@ -138,14 +140,13 @@ pub struct Lease {
 
 impl Lease {
     /// The size the request stated in tokens, for a reader that prices a
-    /// request of text by its length: [`Self::tokens`], and where the
-    /// request stated none its text's bytes over four ([`Self::bytes`]).
-    /// It is the number
+    /// request of text by its length. It is [`Self::tokens`], and where
+    /// the request stated none its text's bytes over four
+    /// ([`Self::bytes`]). It is the number
     /// [`RequestFacts::prompt_size`](crate::engine::RequestFacts::prompt_size)
-    /// reads of the request: a plugin's view of a held decision shows
-    /// this where its view of the request showed that, and the two are
-    /// one number for every text, under every document. The decode side
-    /// of a pair that a decode call picked states that call's request.
+    /// reads of the request: the two are one number for every text, under
+    /// every document. The decode side of a pair that a decode call picked
+    /// states that call's request.
     #[inline]
     #[must_use]
     pub const fn prompt_size(&self) -> u32 {
@@ -194,10 +195,26 @@ pub struct Outcome {
     pub status: u16,
     pub class: TransportClass,
     pub ttft_micros: u32,
+    /// The tokens the answer took of its request, as the reader of that
+    /// answer stated them. A host states them through its handle on the
+    /// request's end (`RequestEnd::add_tokens`, with the feature
+    /// `in-process`), or by writing the field. Zero where none was stated:
+    /// a reader of the outcome corrects nothing by a zero. On a failed end
+    /// the count is a lower bound: what the request's readers stated ahead
+    /// of the failure. So is it on a good end one of whose several readers
+    /// stated no part.
     pub tokens_in: u32,
+    /// The tokens the answer gave, stated and read as [`Self::tokens_in`].
     pub tokens_out: u32,
     /// Microseconds the dispatch took, saturating at `u32::MAX`, never wrapping.
     pub duration_micros: u32,
+    /// The part of [`Self::tokens_in`] that the worker took from a cache,
+    /// stated as that count is (`RequestEnd::add_cached_tokens`, with the
+    /// feature `in-process`, or the field written). It is a part of the
+    /// input, never a number beside it. Zero where none was stated: the
+    /// input then counts as uncached, whole. Nothing holds it to the input:
+    /// a reader takes the smaller of the two.
+    pub tokens_cached: u32,
 }
 
 impl Outcome {
@@ -227,6 +244,7 @@ impl Outcome {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         }
     }
 
@@ -247,8 +265,8 @@ impl Outcome {
 #[non_exhaustive]
 pub enum ReleaseReason {
     /// The lease ended before a dispatch: its host gave up, no dispatch
-    /// was named by its deadline, or its answer was stopped for the fence
-    /// (its controller no longer led the term that minted it).
+    /// was named by its deadline, or its answer was stopped for the fence.
+    /// Its controller then no longer led the term that minted it.
     Abandoned,
     /// A late decision: it arrived after a fallback dispatch, or was cut
     /// before it left, for its request's budget or its dispatch span.
@@ -261,14 +279,31 @@ pub enum ReleaseReason {
     Expired,
     /// An immediate deregistration released the worker's leases.
     WorkerRemoved,
+    /// The placed request was put out: an arrival whose queue may preempt
+    /// took its room ahead of the first byte of its answer. The contracts
+    /// name the reason, and no release states it yet.
+    Preempted,
 }
 
 /// The time a gateway has to name a lease's dispatch: the design's default.
 /// A lease still issued past it is released as abandoned. A pair's decode
 /// side that was issued with its prefill has at least that time from the
-/// prefill's end: a whole deadline from its file's first sweep behind that
-/// end. A controller's file holds it while the prefill is dispatched.
+/// prefill's end.
 pub(crate) const DISPATCH_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How many leases a store's file remembers behind the end their dispatch
+/// deadline gave them: the last 4,096 ends, so a dispatch said late is
+/// counted. It is the bound the crate states for a file's other lists: the
+/// sides a snapshot reads of one file, and the watched events replication
+/// keeps. Past it the oldest end leaves first. Private: no flag sets it.
+pub(crate) const REMEMBERED: usize = 4_096;
+
+/// How long a file remembers such a lease, counted from that end. It is the
+/// longest wait ahead of a send that a gateway bounds by a budget of its
+/// own: the handoff of a prepared input. Counted from the end, a send that
+/// took that whole budget still finds its lease: [`DISPATCH_TTL`] stands as
+/// slack. Private: no flag sets it.
+pub(crate) const REMEMBERED_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// What a gateway's `Dispatched` report says beside its lease.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -296,16 +331,17 @@ pub enum Said {
 }
 
 /// A membership change the host reports. A host tells a join when it takes
-/// it, and a view that lists the row may follow: a stage that lists by the
-/// feed treats a member its candidates do not hold as one a filter took.
+/// it, and a view that lists the row may follow. So a stage that lists by
+/// the feed treats a member its candidates do not hold as one a filter
+/// took.
 ///
 /// A join may be told again of a worker that stands, and a leave may name
-/// a worker the stage did not hear join: a new document's stages are told
+/// a worker the stage did not hear join. A new document's stages are told
 /// the workers that stand, beside the words of the host's registry. A
 /// stage takes each word as a statement of what stands.
 ///
 /// Further changes add their cases, and a case with named fields may gain
-/// one: a `match` outside this crate keeps an arm for the rest and ends
+/// one. A `match` outside this crate keeps an arm for the rest and ends
 /// such a case's pattern with `..`. It makes those two cases by their
 /// calls ([`Membership::replaced`], [`Membership::left`]).
 ///
@@ -441,9 +477,9 @@ pub enum Signal<'a> {
         sampled_at_micros: u64,
         /// The named values the report states, for a stage that keeps a
         /// signal's column
-        /// ([`SignalColumn::told`](crate::load::SignalColumn::told)): one
-        /// cell a signal the document declares, each value under its own
-        /// sample instant on the clock of `sampled_at_micros`. They are
+        /// ([`SignalColumn::told`](crate::load::SignalColumn::told)). There
+        /// is one cell a signal the document declares, each value under its
+        /// own sample instant on the clock of `sampled_at_micros`. They are
         /// lent for the call that tells the word
         /// ([`Lifecycle::on_signal`](crate::stages::Lifecycle::on_signal)).
         /// In-process only: no plugin's wire carries them, and a plugin is

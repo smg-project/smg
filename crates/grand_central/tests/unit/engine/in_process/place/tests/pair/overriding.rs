@@ -134,7 +134,9 @@ fn a_pair_that_names_one_sides_profile_is_decided_by_it_on_both_sides() {
 /// already hold that profile. The spec then holds no other document for
 /// it, and the request is placed as `place` places it. So is a request
 /// with an empty name, and any name under a binding that does not say
-/// `override: allowed`.
+/// `override: allowed`. A pair that names the binding's own profile keeps
+/// the name by its number all the same. One with an empty name keeps none,
+/// and neither does any pair under a locked binding.
 #[test]
 fn a_name_both_sides_already_hold_names_nothing() {
     let sides = r#""profiles": { "prefill": "turns", "decode": "turns" }"#;
@@ -146,7 +148,11 @@ fn a_name_both_sides_already_hold_names_nothing() {
             .engine()
             .binding_position(MODEL, Phase::Prefill);
         let binding = binding.expect("the pair's binding");
-        let held = |name: &[u8]| in_force.named(binding, name).map(|held| held.is_some());
+        // Whether the spec holds another document for the name.
+        let held = |name: &[u8]| {
+            let named = in_force.named(binding, name);
+            named.map(|named| named.is_some_and(|(document, _)| document.is_some()))
+        };
         assert_eq!(
             held(b"turns").ok(),
             Some(false),
@@ -167,6 +173,8 @@ fn a_name_both_sides_already_hold_names_nothing() {
                 .place_overriding(&request, name)
                 .expect("a placement");
             assert_eq!(labels(&placed), ("turns", Some("turns")), "{word}");
+            let keeps = !locked && !name.is_empty();
+            assert_eq!(placed.named.is_some(), keeps, "{word}: {name:?}");
         }
         let other = engine
             .place_overriding(&request, b"first")
@@ -218,15 +226,13 @@ fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
 
 /// A pair names no profile whose name the process has no number left for:
 /// its placement could not keep the name. Such a pair is declined under
-/// the engine's own name. The binding's own profile's name still names
-/// nothing, and a request with no name is placed.
+/// the engine's own name. A pair that names the binding's own profile is
+/// still placed, and keeps no name: its later decision goes by the spec in
+/// force then. A request with no name is placed too.
 #[test]
 fn a_pair_whose_name_has_no_number_is_declined() {
-    use crate::names::tests::SPENT;
-
-    SPENT.with(|spent| spent.set(true));
-    let engine = engine(FIRST_ALLOWED);
-    SPENT.with(|spent| spent.set(false));
+    let engine = InProcess::new(validated(&spec(FIRST_ALLOWED)));
+    let engine = hosted(engine.with_no_number());
     let lists = Lists::of(4, 4);
     let classes = lists.every();
     let request = PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)));
@@ -236,6 +242,7 @@ fn a_pair_whose_name_has_no_number_is_declined() {
         let own = engine.place_overriding(&request, name);
         let own = own.expect("the binding's own profile decides");
         assert_eq!(labels(&own), ("first", Some("first")));
+        assert!(own.named.is_none(), "{name:?}: no number, no name kept");
     }
 }
 
@@ -403,6 +410,73 @@ fn a_decode_decided_again_behind_a_newer_spec_goes_by_the_name_it_kept() {
     apply(spec_later(locked, 4));
     assert_eq!(ignored.decode_again(&request), Ok(()));
     assert_eq!(lists.places(&ignored).1, 0, "the binding's own decode side");
+}
+
+/// A pair that names its binding's own profile is placed as one that names
+/// none, and its placement keeps the name. Behind a newer spec that writes
+/// another profile on the binding, its decode decided again is decided by
+/// the profile it named, as a controller decides a pair whose decode call
+/// states the name again. Here the binding's own profile is `turns`, and
+/// the newer spec writes `first` on both sides, which takes the first
+/// decode each time. A rotation's decode decided again keeps the decode
+/// its pair's first decision named, so a pair that named `turns` stays
+/// where its turn put it. A pair that named none is decided by the newer
+/// spec's own profile, and goes to the first decode. Behind a spec whose
+/// binding cannot take the name the call is declined, and a locked binding
+/// ignores the name.
+#[test]
+fn a_pair_that_names_its_bindings_own_profile_goes_by_the_name_behind_a_newer_spec() {
+    let turns = r#""profiles": { "prefill": "turns", "decode": "turns" }, "override": "allowed""#;
+    let engine = hosted(InProcess::new(validated(&spec_later(turns, 1))));
+    let lists = Lists::of(4, 4);
+    let classes = lists.every();
+    let request = later(lists.under(&classes, &Open));
+    let placed = |name: &[u8]| {
+        let placed = engine.place_overriding(&request, name);
+        let mut placed = placed.expect("a placement under the binding's own profile");
+        assert_eq!(labels(&placed), ("turns", Some("turns")));
+        assert_eq!(placed.named.is_some(), !name.is_empty(), "{name:?}");
+        placed.sent(Side::Prefill);
+        placed
+    };
+    let apply = |document: PolicySpec| {
+        let applied = engine.apply(validated(&document));
+        applied.expect("a number above the standing one");
+    };
+    let mut named: Vec<_> = (0..6).map(|_| placed(b"turns")).collect();
+    let mut plain: Vec<_> = (0..6).map(|_| placed(b"")).collect();
+    let (mut declined, mut ignored) = (placed(b"turns"), placed(b"turns"));
+    // The decode each pair's turn named: some of each six stand off the
+    // first decode.
+    let decode_of = |pair: &Placement<'_>| lists.places(pair).1;
+    let turned: Vec<_> = named.iter().map(decode_of).collect();
+    let plainly: Vec<_> = plain.iter().map(decode_of).collect();
+    assert!(turned.iter().any(|&decode| decode != 0), "{turned:?}");
+    assert!(plainly.iter().any(|&decode| decode != 0), "{plainly:?}");
+
+    // The newer spec writes another profile on both sides of the binding.
+    apply(spec_later(FIRST_ALLOWED, 2));
+    for (turn, pair) in named.iter_mut().enumerate() {
+        assert_eq!(pair.decode_again(&request), Ok(()), "turn {turn}");
+    }
+    let stayed: Vec<_> = named.iter().map(decode_of).collect();
+    assert_eq!(stayed, turned, "the profile each pair named");
+    for (turn, pair) in plain.iter_mut().enumerate() {
+        assert_eq!(pair.decode_again(&request), Ok(()), "turn {turn}");
+        assert_eq!(decode_of(pair), 0, "turn {turn}: the newer spec's own");
+    }
+
+    // A newer spec that writes no profile of that name declines the call.
+    let mut nameless = spec_later(FIRST_ALLOWED, 3);
+    nameless.profiles.remove("turns");
+    apply(nameless);
+    assert_eq!(declined.decode_again(&request).err(), Some(DECLINED));
+
+    // A locked binding ignores the name: its own decode side decides.
+    let locked = r#""profiles": { "prefill": "first", "decode": "first" }"#;
+    apply(spec_later(locked, 4));
+    assert_eq!(ignored.decode_again(&request), Ok(()));
+    assert_eq!(decode_of(&ignored), 0, "the binding's own decode side");
 }
 
 /// The spec in force says what a named pair reads. A pair's binding that

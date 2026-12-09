@@ -190,6 +190,7 @@ fn a_status_at_a_new_row_revision_waits_for_the_new_object() {
     replica.write(facts(A, 1));
     let row = replica.row(A);
     let before = replica.at(A);
+    replica.keep_rows();
     let moved = store.set_status(row.id, WorkerStatus::Ready, row.revision);
     assert!(moved.is_some(), "the status moved");
     replica.patch_around(A, labels("gold"));
@@ -271,8 +272,12 @@ fn a_cut_laid_whole_lays_the_status_of_both_kept_and_replaced_objects() {
     assert_eq!(replica.told(), [("status", id_a)]);
 }
 
+/// A new incarnation of a key is laid in the old object's place. The
+/// address keeps its id in the registry, the new object takes the running
+/// state of the one that stood, and the registry tells one replacement.
+/// The old row's entry leaves, and the new row's stands under that id.
 #[test]
-fn a_new_incarnation_of_a_key_drops_the_old_object_and_builds_one_under_a_new_id() {
+fn a_new_incarnation_of_a_key_is_laid_in_the_old_objects_place_with_its_running_state() {
     let mut replica = Replica::new();
     let old = replica.write(facts(A, 1));
     let (old_id, before) = (replica.id(A), replica.at(A));
@@ -281,21 +286,22 @@ fn a_new_incarnation_of_a_key_drops_the_old_object_and_builds_one_under_a_new_id
     let new = replica.write(facts(A, 2));
     assert_ne!(old, new);
     let new_id = replica.id(A);
-    assert_ne!(old_id, new_id);
-    assert_eq!(replica.at(A).load(), 0, "nothing of the old object runs on");
+    assert_eq!(old_id, new_id, "the registry's id of the address");
+    assert!(!Arc::ptr_eq(&before, &replica.at(A)), "another object");
+    assert_eq!(
+        replica.at(A).load(),
+        1,
+        "what ran on the old object runs on"
+    );
     assert_eq!(replica.objects.len(), 1);
     assert_eq!(replica.objects.object(old), None);
-    assert_eq!(replica.objects.standing(&old_id), None);
     assert_eq!(replica.objects.object(new), Some(new_id.clone()));
     let row = replica
         .objects
         .standing(&new_id)
         .map(|standing| standing.row);
-    assert_eq!(row, Some(new));
-    assert_eq!(
-        replica.told(),
-        [("removed", old_id), ("registered", new_id)]
-    );
+    assert_eq!(row, Some(new), "the id's one row is the new one");
+    assert_eq!(replica.told(), [("replaced", new_id)]);
 }
 
 /// Models another writer of the registry set on a standing object read
@@ -318,14 +324,19 @@ fn a_cut_laid_whole_lays_a_row_again_where_models_were_set_on_its_object() {
     assert!(registry.refresh_models(&set, vec![card("m"), card("late")]));
     replica.told();
 
-    let cut = replica.store.checkpoint();
+    // The cut of a leader whose objects state each row's models as the
+    // row stated them: no writer of its registry set any.
+    let leader = Replica::new();
+    leader.write(facts(A, 1));
+    leader.write(facts(B, 1));
+    let cut = leader.objects.checkpoint(&leader.store);
     assert!(replica.objects.restore_from(&replica.store, cut));
 
     // A's object is another under its id, and states the row's models.
     assert_eq!(replica.id(A), a);
     assert!(!Arc::ptr_eq(&set, &replica.at(A)), "A is laid again");
     let row = replica.objects.row_of(&a).expect("A's row");
-    assert_eq!(row.facts, replica.row(A).facts);
+    assert_eq!(row.facts, facts(A, 1));
     // B's row reads back as stated: the very object.
     assert!(Arc::ptr_eq(&kept, &replica.at(B)), "B is kept");
     assert_eq!(replica.told(), [("replaced", a)]);
@@ -427,10 +438,42 @@ fn a_standing_object_finds_its_row_by_itself() {
     assert_eq!(found(&replica), 2, "a row's end");
 }
 
+/// The holder reads a standing row's reach two ways: by the row's record,
+/// and by the row's object itself, which answers its record with it. Each
+/// states the wires and the dialing gateway that the row's registration
+/// stated. A worker that states no gateway is dialed by any. A row that
+/// left answers neither way.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_holder_reads_a_rows_reach_by_its_record_and_by_its_object() {
+    let replica = Replica::new();
+    let theirs = Reachability::Gateway(GatewayId(7));
+    let stated = WorkerFacts {
+        reachable_from: theirs,
+        ..facts(A, 1)
+    };
+    let wires = stated.wire_modes;
+    let row = replica.write(stated);
+    replica.write(facts(B, 1));
+    let reach = replica.objects.reach_of(row).expect("A's row stands");
+    assert_eq!((reach.wires, reach.from), (wires, theirs));
+    let object = replica.at(A);
+    let standing = replica.objects.reach_standing(&object);
+    assert_eq!(standing, Some((row, reach)), "by the object itself");
+    let other = replica.objects.reach_standing(&replica.at(B));
+    let (_, other) = other.expect("B's row stands");
+    assert_eq!(other.from, Reachability::Any, "a worker that states none");
+    replica.remove(A);
+    assert_eq!(replica.objects.reach_of(row), None);
+    assert_eq!(replica.objects.reach_standing(&object), None);
+}
+
 /// A cut laid whole reads every row once: one write of each kind went
-/// around the holder ahead of it. The objects of
-/// the rows that went leave first, then each row that does not stand as
-/// its object was built is laid again.
+/// around the holder ahead of it. The object of a row that went and left
+/// its address to no row leaves first, then each row that does not stand
+/// as its object was built is laid again. A row that went whose address
+/// a row of the cut takes leaves at that row's lay: its removal is told
+/// right ahead of that row's registration.
 /// A row only a status write touched keeps the very object, and takes
 /// the cut's status. A
 /// registration refreshed with equal facts moved its revision and is
@@ -450,6 +493,7 @@ fn a_cut_laid_whole_drops_the_rows_that_went_and_lays_the_moved_rows_again() {
     let stood = replica.at(E);
     replica.told();
 
+    replica.keep_rows();
     replica.remove_around(A);
     replica.patch_around(B, labels("gold"));
     let next = replica.store.upsert(facts(C, 2)).id();
@@ -498,10 +542,15 @@ fn a_cut_laid_whole_drops_the_rows_that_went_and_lays_the_moved_rows_again() {
     // The cut's one status that moved, E's, is told behind the lays.
     let mut told = replica.told();
     assert_eq!(told.pop(), Some(("status", e)));
-    let left: HashSet<_> = told.iter().take(2).cloned().collect();
-    assert_eq!(left, HashSet::from([("removed", a), ("removed", c)]));
-    let laid: HashSet<_> = told.iter().skip(2).cloned().collect();
+    // A left its address to no row: its object leaves first. C's old life
+    // leaves at its next life's put, right ahead of that registration.
+    assert_eq!(told.first(), Some(&("removed", a)));
+    let handed = told.iter().position(|word| *word == ("removed", c.clone()));
+    let handed = handed.expect("C's old life leaves");
+    assert_eq!(told.get(handed + 1), Some(&("registered", c_next.clone())));
+    let laid: HashSet<_> = told.iter().skip(1).cloned().collect();
     let each = [
+        ("removed", c),
         ("replaced", b),
         ("registered", c_next),
         ("registered", d),
@@ -528,7 +577,7 @@ fn a_holder_reads_the_status_an_adapter_told_while_it_stood_at_the_objects_lock(
     let row = row.expect("the store takes the write").id();
     let id = objects.object(row).expect("the row's object");
     let worker = registry.get(&id).expect("a registered worker");
-    let revision = store.row(row).expect("the worker's row").revision;
+    let revision = objects.read_row(row).expect("the worker's row").revision;
     assert!(store
         .set_status(row, WorkerStatus::NotReady, revision)
         .is_some());
@@ -549,7 +598,7 @@ fn a_holder_reads_the_status_an_adapter_told_while_it_stood_at_the_objects_lock(
         },
     );
     assert_eq!(
-        store.row(row).map(|row| row.status),
+        objects.told_row(&store, row).map(|row| row.status),
         Some(WorkerStatus::Ready)
     );
     assert_eq!(
@@ -576,6 +625,49 @@ fn an_object_another_writer_left_under_a_rows_url_gives_way_to_the_rows() {
         [("registered", id.clone()), ("replaced", id)]
     );
     assert_eq!(format!("{:?}", replica.objects), "Objects { held: 1, .. }");
+}
+
+/// Another writer takes a row's object out of the registry, and the
+/// registry forgets the id of its address with it. The row then moves
+/// and is laid again at that address. The id reserved for the lay stays
+/// through the end of the entry it replaces. So the entry and the
+/// object the registry takes stand under one id. A told status and the
+/// row's removal both reach that object.
+#[test]
+fn a_row_laid_again_behind_another_writers_removal_stands_under_one_id() {
+    let mut replica = Replica::new();
+    let row = replica.write(labelled(A, 1, "silver"));
+    replica.keep_rows();
+    let registry = Arc::clone(replica.objects.registry());
+    let first = replica.id(A);
+    let gone = registry.remove(&first);
+    assert!(gone.is_some(), "another writer's removal");
+    assert_eq!(replica.objects.object(row), Some(first.clone()));
+    assert_eq!(registry.get_id_by_url_or_reservation(A), None);
+    replica.told();
+
+    replica.patch_around(A, labels("gold"));
+    replica.lay_standing();
+    let (laid, worker) = (replica.id(A), replica.at(A));
+    assert_ne!(laid, first, "the address takes a new id");
+    assert_eq!(replica.objects.object(row), Some(laid.clone()), "one id");
+    let standing = replica.objects.standing(&laid).map(|standing| standing.row);
+    assert_eq!(standing, Some(row));
+    assert_eq!(replica.tier(A).as_deref(), Some("gold"));
+    assert_eq!(replica.told(), [("registered", laid.clone())]);
+
+    // A told status reaches the object, and so does the row's removal.
+    let (store, revision) = (Arc::clone(&replica.store), replica.row(A).revision);
+    let moved = store.set_status(row, WorkerStatus::Ready, revision);
+    assert!(moved.is_some(), "the status moved");
+    replica.objects.copy_status(&store, row);
+    assert_eq!(worker.status(), ObjectStatus::Ready);
+    assert_eq!(replica.told(), [("status", laid.clone())]);
+    replica.remove(A);
+    assert!(registry.get_by_url(A).is_none(), "the removal reaches it");
+    assert_eq!(registry.get_id_by_url_or_reservation(A), None);
+    assert_eq!(replica.told(), [("removed", laid)]);
+    assert!(replica.objects.is_empty());
 }
 
 /// Another store's cut can hold under one id and one revision a row of
@@ -668,7 +760,7 @@ fn an_objects_entry_stands_before_the_registry_tells_of_it() {
     );
 
     assert!(objects.patch(&store, row, labels("gold"), built).is_some());
-    let replaced = store.row(row).expect("a row").revision;
+    let replaced = objects.read_row(row).expect("a row").revision;
     assert_ne!(replaced, built);
     let at_replacement = READ.take();
     assert!(!at_replacement.is_empty(), "a replacement publishes");
@@ -720,6 +812,7 @@ fn a_rows_connector_stands_on_each_object_laid_of_it() {
     };
     replica.patch(A, relabelled("bronze"));
     assert_eq!(held("bronze").as_deref(), Some("NixlConnector"));
+    replica.keep_rows();
     replica.patch_around(A, relabelled("copper"));
     replica.lay_standing();
     assert_eq!(held("copper").as_deref(), Some("NixlConnector"));

@@ -1,12 +1,31 @@
 //! The cases of a request with an encode request's three lists.
 
+#[path = "encode/admission/admitted.rs"]
+mod admitted;
+mod budget;
+mod by_estimate;
+mod by_request;
+mod canary;
+mod canary_by_request;
+#[path = "encode/admission/encoders_load_limit.rs"]
+mod encoders_load_limit;
+#[path = "encode/admission/held.rs"]
+mod held;
+mod holding;
+#[path = "encode/admission/limit.rs"]
 mod limit;
 mod named;
 mod overriding;
+mod ring_by_request;
 mod rows;
+#[path = "encode/rule/ruled.rs"]
 mod ruled;
 mod sessions;
 mod trace_rows;
+#[path = "encode/admission/trued.rs"]
+mod trued;
+#[path = "encode/rule/turns.rs"]
+mod turns;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -560,7 +579,7 @@ fn an_item_whose_encoder_cannot_be_sent_to_is_placed_by_the_calls_next_decision(
     };
     let lists = three.lists((&[PLAIN; 2], &[1]));
     let mut call = Call::default();
-    let asked = ask(
+    let asked = ask::<true, false>(
         engine.loaded(),
         &asking(lists, both),
         &lists,
@@ -575,7 +594,7 @@ fn an_item_whose_encoder_cannot_be_sent_to_is_placed_by_the_calls_next_decision(
     // be sent to.
     trip(&three.workers[0][0]);
     let mut call = Call::default();
-    let asked = ask(
+    let asked = ask::<true, false>(
         engine.loaded(),
         &asking(lists, both),
         &lists,
@@ -720,7 +739,7 @@ fn a_prompt_behind_an_encoder_that_cannot_be_sent_to_is_written_for_no_pair() {
         };
         trip(encoder);
         heard.lock().clear();
-        let asked = ask(
+        let asked = ask::<true, false>(
             engine.loaded(),
             &request,
             &lists,
@@ -787,7 +806,7 @@ fn a_call_takes_its_decisions_answer_on_each_of_five_encoders() {
     };
     let mut call = Call::default();
     let lent = &request.lists;
-    let asked = ask(engine.loaded(), &request, &lists, items, lent, &mut call);
+    let asked = ask::<true, false>(engine.loaded(), &request, &lists, items, lent, &mut call);
     let placement = asked.expect("a decision").expect("a placement");
     assert_eq!(three.places(&placement).2, vec![0, 1, 2, 3, 4]);
     assert!(call.missed.is_empty(), "{:?}", call.missed);
@@ -872,6 +891,7 @@ fn an_encode_sides_send_and_end_say_nothing_and_leave_the_pair_owed() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     placement.sent(Side::Encode);
     placement.ended(Side::Encode, served);

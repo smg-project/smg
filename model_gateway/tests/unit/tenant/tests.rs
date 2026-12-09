@@ -68,6 +68,27 @@ fn a_key_past_the_stack_buffer_keeps_its_form() {
     assert_eq!(short.as_str(), "header:team-red");
 }
 
+/// An IPv4 caller's key, laid out by hand, reads as the formatted address:
+/// every first octet, and one, two and three digits in each place.
+#[test]
+fn an_ipv4_callers_key_is_the_formatted_address() {
+    let mut addrs: Vec<Ipv4Addr> = ["0.0.0.0", "255.255.255.255", "127.0.0.1", "10.1.20.255"]
+        .iter()
+        .map(|addr| addr.parse().unwrap())
+        .collect();
+    for first in 0..=u8::MAX {
+        addrs.push(Ipv4Addr::new(first, 9, 99, 100));
+        addrs.push(Ipv4Addr::new(100, first, 9, first));
+    }
+    for addr in addrs {
+        let key = TenantIdentity::IpAddress(IpAddr::V4(addr)).into_key();
+        assert_eq!(key.as_str(), format!("ip:{addr}"));
+        assert!(is_canonical_serving_tenant_key(key.as_str()));
+    }
+    let v6 = TenantIdentity::IpAddress("2001:db8::1".parse().unwrap()).into_key();
+    assert_eq!(v6.as_str(), "ip:2001:db8::1");
+}
+
 #[test]
 fn stack_text_refuses_a_write_past_its_capacity_and_keeps_what_it_had() {
     let mut text = StackText::<8>::default();
@@ -92,4 +113,21 @@ fn matches_what_tenant_identity_actually_produces() {
     assert!(is_canonical_serving_tenant_key(
         canonical_tenant_key(TenantIdentity::Anonymous).as_str()
     ));
+}
+
+/// A `header:` key is the key a tenant header's identity makes, and no
+/// other identity's key is one: the form a request resolves to only while
+/// the tenant header is trusted.
+#[test]
+fn only_a_header_identitys_key_is_a_header_tenant_key() {
+    let header = canonical_tenant_key(TenantIdentity::Header(Arc::from("team-red")));
+    assert!(is_header_tenant_key(header.as_str()));
+    for other in [
+        TenantIdentity::Authenticated(Arc::from("team-red")),
+        TenantIdentity::IpAddress("127.0.0.1".parse().unwrap()),
+        TenantIdentity::Anonymous,
+    ] {
+        let key = canonical_tenant_key(other);
+        assert!(!is_header_tenant_key(key.as_str()), "{}", key.as_str());
+    }
 }

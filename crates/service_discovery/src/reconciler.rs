@@ -381,6 +381,61 @@ fn build_worker_spec(
     spec
 }
 
+/// Drops desired entries whose canonical endpoint is already held by a worker
+/// that this provider does not own (manual, static, another discovery provider,
+/// or mesh-imported), recording a conflict skip for each.
+///
+/// Called by `InferencePool` discovery before [`reconcile`] so an `Upsert`
+/// never overwrites a foreign worker at the same Pod address and two providers
+/// never flap on one address.
+#[cfg(any(test, feature = "kubernetes"))]
+pub(super) fn drop_foreign_addresses(
+    desired: &mut DesiredState,
+    host: &dyn DiscoveryHost,
+    kind: DiscoveryKind,
+) {
+    if desired.workers.is_empty() {
+        return;
+    }
+    let foreign_keys: HashSet<EndpointKey> = host
+        .workers()
+        .into_iter()
+        .filter_map(|(worker_id, worker)| {
+            let is_owned = host.origin_of(&worker_id) == Some(WorkerOrigin::Local)
+                && worker
+                    .metadata()
+                    .spec
+                    .labels
+                    .get(DISCOVERY_PROVIDER_LABEL)
+                    .map(String::as_str)
+                    == Some(kind.as_label());
+            if is_owned {
+                return None;
+            }
+            Endpoint::parse_with_rank(worker.url())
+                .ok()
+                .map(|(endpoint, _)| endpoint.key())
+        })
+        .collect();
+    if foreign_keys.is_empty() {
+        return;
+    }
+    desired.workers.retain(|key, worker| {
+        if foreign_keys.contains(key) {
+            warn!(
+                provider = kind.as_label(),
+                discovery_id = %worker.discovery_id,
+                endpoint = %worker.endpoint.redacted(),
+                "Skipping discovered worker because address is already owned by another source"
+            );
+            series::record_skip(kind.metric_label(), series::DISCOVERY_SKIP_CONFLICT);
+            false
+        } else {
+            true
+        }
+    });
+}
+
 /// One reconcile pass: diff the workers a provider published against the
 /// registry entries it owns and submit Add/Remove jobs for the gap. Failed or
 /// missed work is retried on the next pass by construction.
@@ -480,21 +535,48 @@ pub(super) async fn reconcile(
         }
     }
 
+    #[cfg(any(test, feature = "kubernetes"))]
+    let registered_urls: HashSet<String> =
+        if kind == DiscoveryKind::InferencePool && !additions.is_empty() {
+            registered
+                .iter()
+                .map(|worker| worker.endpoint.render())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
     for worker in additions {
         info!(
             "Registering worker {} ({:?}) as {}",
             worker.endpoint, worker.worker_type, worker.discovery_id
         );
         let spec = build_worker_spec(worker, kind, host);
+        // Brand-new `InferencePool` URLs (including scheme transitions such as
+        // `http://` -> `https://` at a shared `EndpointKey`) register with
+        // `CreateOnly` so a concurrent manual/foreign `POST /workers` at that
+        // exact URL cannot be overwritten at commit time; updates and draining
+        // reclaims at an already-owned exact URL keep `Upsert`.
+        #[cfg(any(test, feature = "kubernetes"))]
+        let registration_mode = if kind == DiscoveryKind::InferencePool
+            && !registered_urls.contains(&worker.endpoint.render())
+        {
+            WorkerRegistrationMode::CreateOnly
+        } else {
+            WorkerRegistrationMode::Upsert
+        };
+        #[cfg(not(any(test, feature = "kubernetes")))]
+        let registration_mode = WorkerRegistrationMode::Upsert;
         // The status read above and this submission are two steps, and the
         // pass can wait for a queue slot between them: the claim is taken
         // with the check, so a registration that took the URL since (a
         // `POST`'s) keeps it, and the next pass adds what is still missing.
         match jobs
-            .add_worker(
+            .add_worker_with_pool_tls_digest(
                 spec,
-                WorkerRegistrationMode::Upsert,
+                registration_mode,
                 WorkerJobAsker::Discovery,
+                worker.expected_pool_tls_digest,
             )
             .await
         {

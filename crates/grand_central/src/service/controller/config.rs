@@ -14,13 +14,14 @@ use std::{
     time::Duration,
 };
 
-use smg_worker::health::overload::{
-    OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS,
+use smg_worker::{
+    health::overload::{OverloadThresholds, DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS},
+    load::monitor::LEAST_POLL_INTERVAL,
 };
 
+use super::replication::election::{ElectionConfig, LeasePlace};
 #[cfg(feature = "discovery")]
-pub use super::discovery::DiscoverySettings;
-use super::election::{ElectionConfig, LeasePlace};
+pub use super::workers::discovery::DiscoverySettings;
 use crate::service::elector::ElectError;
 
 /// Worker discovery's settings in a build without the `discovery` feature:
@@ -180,8 +181,11 @@ pub struct Config {
     /// How often the load monitor, whose reports a decision reads, polls a
     /// worker whose stream is not serving it, and the freshness bound a
     /// pushed record must meet to stand in for the poll: the gateway's
-    /// `--load-monitor-interval`. The monitor polls by the interval cut to
-    /// whole seconds, and by one second for less.
+    /// `--load-monitor-interval`, or its `--load-monitor-interval-ms`. The
+    /// monitor polls at the interval as it is stated, a part of a second
+    /// too: 100 milliseconds at the least, the worker crate's own floor,
+    /// and a shorter one is refused ([`Self::validate`]). A WatchRegime
+    /// stream is told no faster than once a second, whatever the interval.
     pub load_poll_interval: Duration,
     /// The overload thresholds the object of an engine's worker states for
     /// each signal its registration names none for (design, decision 10):
@@ -309,6 +313,22 @@ impl Config {
         Ok(())
     }
 
+    /// Holds a load poll interval to its bound: what [`Self::validate`]
+    /// asks of [`Self::load_poll_interval`], and the command line of the
+    /// value `--load-monitor-interval-ms` is typed with. Zero is no
+    /// interval. Under the worker crate's floor the monitor would poll at
+    /// the floor and not at what was stated, so a shorter one is refused by
+    /// its own sentence.
+    pub(super) fn load_poll_in_bounds(every: Duration) -> Result<(), ConfigError> {
+        if every.is_zero() {
+            return Err(ConfigError::ZeroLoadPollInterval);
+        }
+        if every < LEAST_POLL_INTERVAL {
+            return Err(ConfigError::LoadPollIntervalUnderLeast(every));
+        }
+        Ok(())
+    }
+
     /// Refuses the configuration by the first field that is wrong.
     ///
     /// Two listeners on port `0` do not share an address: each takes its
@@ -379,9 +399,7 @@ impl Config {
                 grace: self.shutdown_grace,
             });
         }
-        if self.load_poll_interval.is_zero() {
-            return Err(ConfigError::ZeroLoadPollInterval);
-        }
+        Self::load_poll_in_bounds(self.load_poll_interval)?;
         Self::overload_in_bounds(self.worker_overload)?;
         if !(1..=Self::MAX_DECIDE_SHARDS).contains(&self.decide_shards) {
             return Err(ConfigError::DecideShards(self.decide_shards));
@@ -622,6 +640,11 @@ pub enum ConfigError {
     /// The load poll interval is zero.
     #[error("the load poll interval is zero")]
     ZeroLoadPollInterval,
+    /// A load poll interval that is not zero and is under the least the
+    /// load monitor polls at: the monitor would poll at its floor, and not
+    /// at the interval stated.
+    #[error("the load poll interval of {0:?} is under {least:?}, the least a worker is polled at", least = LEAST_POLL_INTERVAL)]
+    LoadPollIntervalUnderLeast(Duration),
     /// A default overload threshold of queued requests outside its range:
     /// zero, or over the most a load report states. A worker at or above a
     /// threshold is vetoed, and a count over a report's is read as a

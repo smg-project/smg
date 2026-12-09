@@ -375,13 +375,13 @@ fn health_policy() -> HealthPolicy {
 
 /// The policy in the contract's form, for an operator's add.
 fn wire_health(policy: HealthPolicy) -> proto::HealthPolicy {
-    proto::HealthPolicy {
-        failure_threshold: policy.failure_threshold,
-        success_threshold: policy.success_threshold,
-        check_interval_ms: policy.check_interval_ms,
-        timeout_ms: policy.timeout_ms,
-        disabled: !policy.probes,
-    }
+    let mut health_policy = proto::HealthPolicy::default();
+    health_policy.failure_threshold = policy.failure_threshold;
+    health_policy.success_threshold = policy.success_threshold;
+    health_policy.check_interval_ms = policy.check_interval_ms;
+    health_policy.timeout_ms = policy.timeout_ms;
+    health_policy.disabled = !policy.probes;
+    health_policy
 }
 
 /// `role` as the contract names it.
@@ -468,6 +468,8 @@ fn serve_engine(
                 return;
             }
         };
+        // A port handed out again keeps a finished engine's overrides.
+        mock_worker::overrides::fresh_for_port(addr.port());
         let config = Arc::new(EngineConfig {
             engine: engine_params(),
             ..wire_config(kind, addr.port(), ranks)
@@ -1246,24 +1248,28 @@ impl Harness {
     /// The call reads its answer behind its write, so a controller that
     /// probes by itself may have readied the row by then.
     async fn add(&mut self, endpoint: &str, shape: &Shape) -> Result<WorkerId, String> {
-        let mut request = Request::new(proto::RegisterWorkerRequest {
-            spec: Some(proto::WorkerSpec {
-                url: endpoint.to_owned(),
-                wire: proto::WireMode::Grpc.into(),
-                role: wire_role(shape.role).into(),
-                runtime: shape.runtime.as_str().to_owned(),
-                models: vec![shape.model.to_owned()],
-                health_policy: Some(wire_health(health_policy())),
-                signals: Some(proto::Signals {
-                    events: !counts_resident(shape.runtime),
-                    ..proto::Signals::default()
-                }),
-                demand_facts: self.stating,
-                vision: self.seeing,
-                ..proto::WorkerSpec::default()
-            }),
-            mode: Mode::Add.into(),
-            wait_ready: false,
+        let mut request = Request::new({
+            let mut register_worker_request = proto::RegisterWorkerRequest::default();
+            register_worker_request.spec = Some({
+                let mut worker_spec = proto::WorkerSpec::default();
+                endpoint.clone_into(&mut worker_spec.url);
+                worker_spec.wire = proto::WireMode::Grpc.into();
+                worker_spec.role = wire_role(shape.role).into();
+                shape.runtime.as_str().clone_into(&mut worker_spec.runtime);
+                worker_spec.models = vec![shape.model.to_owned()];
+                worker_spec.health_policy = Some(wire_health(health_policy()));
+                worker_spec.signals = Some({
+                    let mut signals = proto::Signals::default();
+                    signals.events = !counts_resident(shape.runtime);
+                    signals
+                });
+                worker_spec.demand_facts = self.stating;
+                worker_spec.vision = self.seeing;
+                worker_spec
+            });
+            register_worker_request.mode = Mode::Add.into();
+            register_worker_request.wait_ready = false;
+            register_worker_request
         });
         request
             .metadata_mut()
@@ -1335,11 +1341,12 @@ impl Harness {
                 .replica
                 .row(id)
                 .ok_or("a rank of the engine holds no row")?;
-            let mut request = Request::new(proto::PatchWorkerRequest {
-                worker_id: id.0,
-                overload: Some(overload),
-                revision: row.revision,
-                ..proto::PatchWorkerRequest::default()
+            let mut request = Request::new({
+                let mut patch_worker_request = proto::PatchWorkerRequest::default();
+                patch_worker_request.worker_id = id.0;
+                patch_worker_request.overload = Some(overload);
+                patch_worker_request.revision = row.revision;
+                patch_worker_request
             });
             request
                 .metadata_mut()
@@ -1528,12 +1535,11 @@ impl Harness {
             .serve_request(engine, format!("sent-{engine}-{lease_id}"), bound)
             .await?;
         let side = Side::Single.into();
-        let dispatched = Dispatched {
-            lease_id,
-            target_index: 0,
-            side,
-            since_decision_micros: 0,
-        };
+        let mut dispatched = Dispatched::default();
+        dispatched.lease_id = lease_id;
+        dispatched.target_index = 0;
+        dispatched.side = side;
+        dispatched.since_decision_micros = 0;
         bounded(
             "the client reports a dispatch",
             ROOM,
@@ -1541,23 +1547,24 @@ impl Harness {
         )
         .await?
         .map_err(|error| error.to_string())?;
-        let completed = Completed {
-            lease_id,
-            side,
-            served: served.0,
-            // The gRPC code the request ended with.
-            status: match class {
-                Class::Ok => 0,
-                Class::Timeout => 4,
-                Class::ConnectFailed => 14,
-                _ => 2,
-            },
-            class: class.into(),
-            ttft_micros: 0,
-            tokens_in: 8,
-            tokens_out: frames,
-            duration_micros: u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX),
+        let mut completed = Completed::default();
+        completed.lease_id = lease_id;
+        completed.side = side;
+        completed.served = served.0;
+        // The gRPC code the request ended with.
+        completed.status = match class {
+            Class::Ok => 0,
+            Class::Timeout => 4,
+            Class::ConnectFailed => 14,
+            _ => 2,
         };
+        completed.class = class.into();
+        completed.ttft_micros = 0;
+        completed.tokens_in = 8;
+        completed.tokens_out = frames;
+        completed.duration_micros =
+            u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
+        completed.tokens_cached = 0;
         bounded(
             "the client reports a completion",
             ROOM,
@@ -1593,12 +1600,11 @@ impl Harness {
     /// pick, best first: a gateway that sent its request past the first
     /// target names the one it sent to.
     pub async fn dispatch_at(&mut self, lease: u64, target: u32) -> Result<(), String> {
-        let dispatched = Dispatched {
-            lease_id: lease,
-            target_index: target,
-            side: Side::Single.into(),
-            since_decision_micros: 0,
-        };
+        let mut dispatched = Dispatched::default();
+        dispatched.lease_id = lease;
+        dispatched.target_index = target;
+        dispatched.side = Side::Single.into();
+        dispatched.since_decision_micros = 0;
         bounded(
             "the client reports a dispatch",
             ROOM,

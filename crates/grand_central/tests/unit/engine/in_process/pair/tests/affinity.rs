@@ -49,6 +49,130 @@ fn a_pairs_first_pick_states_what_its_prefill_holds() {
     );
 }
 
+/// The word a pair's pass states by is the lookup's for every model that
+/// a binding names, under every document. The document's own word stands
+/// ahead of the lookup where every binding that can be a model's first
+/// binding of the prefill phase reads who holds a prompt by its own
+/// profile: the bindings up to the first that names every model. A
+/// document one of whose such bindings reads none says no such word: its
+/// pass asks the model's binding. The word is the model's, as the lookup
+/// is, and no request's own. A binding behind the first that names every
+/// model can decide a request only under a document that states a request
+/// field, and there this build's validator leaves no pair a side that
+/// reads holders: the last row pins it. For a model that no binding names
+/// the word answers yes where the lookup answers no, and no pass states
+/// by it: such a request has no pick. A road that asks its lists by the
+/// answer stands on a second word, said where the first is and one of
+/// those bindings names every model: it answers as the lookup for every
+/// model. Each document's row pins where the build says each word.
+#[test]
+fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
+    // Whether the build says the passes' word, whether it says the word of
+    // a road that asks its lists by the answer, and the lookup's answer.
+    let words = |document: &PolicySpec, model: &str| {
+        let spec = AppliedSpec::validate(document).expect("a valid document");
+        let rules = spec.engine();
+        let looked = rules.profile_reads_affinity(model, Phase::Prefill);
+        assert_eq!(rules.states_prefill(model), looked, "{model}");
+        assert_eq!(rules.reads_holders_at_prefill(model), looked, "{model}");
+        (
+            rules.prefills_read_holders(),
+            rules.every_prefill_reads_holders(),
+            looked,
+        )
+    };
+    let presets =
+        |prefill: &str| PolicySpec::pair_presets(prefill, "round_robin").expect("the pair presets");
+    let reads = presets("cache_aware");
+    assert_eq!(
+        words(&reads, "any"),
+        (true, true, true),
+        "every binding reads"
+    );
+    let drawn = presets("round_robin");
+    assert_eq!(words(&drawn, "any"), (false, false, false), "none reads");
+    // Two pair bindings: the models named `plain-*` take a prefill profile
+    // that is drawn, and every other model one that reads holders.
+    let mixed = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": {
+            "reading": { "score": [ { "prefix-affinity": {} } ], "pick": "best" },
+            "drawn": { "pick": "random" }
+          },
+          "bindings": [
+            { "match": { "model": "plain-*" }, "plan": "pd-pair",
+              "profiles": { "prefill": "drawn", "decode": "drawn" } },
+            { "plan": "pd-pair",
+              "profiles": { "prefill": "reading", "decode": "drawn" } }
+          ]
+        }"#;
+    let mixed: PolicySpec = serde_json::from_str(mixed).expect("a document of this build");
+    assert_eq!(
+        words(&mixed, "plain-1"),
+        (false, false, false),
+        "its own is drawn"
+    );
+    assert_eq!(words(&mixed, "any"), (false, false, true), "its own reads");
+    // One binding that reads, and none that names every model: a model
+    // outside its pattern has no binding. The passes' word is said all the
+    // same and answers yes for that model, which no pass states by: its
+    // request has no pick. The word of a road that asks its lists by the
+    // answer is not said, and answers as the lookup for that model too.
+    let only = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": {
+            "reading": { "score": [ { "prefix-affinity": {} } ], "pick": "best" },
+            "drawn": { "pick": "random" }
+          },
+          "bindings": [
+            { "match": { "model": "plain-*" }, "plan": "pd-pair",
+              "profiles": { "prefill": "reading", "decode": "drawn" } }
+          ]
+        }"#;
+    let only: PolicySpec = serde_json::from_str(only).expect("a document of this build");
+    assert_eq!(
+        words(&only, "plain-1"),
+        (true, false, true),
+        "its own reads"
+    );
+    let spec = AppliedSpec::validate(&only).expect("a valid document");
+    let rules = spec.engine();
+    let unnamed = "other";
+    assert!(!rules.profile_reads_affinity(unnamed, Phase::Prefill));
+    assert!(rules.states_prefill(unnamed), "the passes' word");
+    assert!(!rules.reads_holders_at_prefill(unnamed), "the lists' word");
+    // The document that would say the word beside a request field: the
+    // first binding names every model, asks a header and reads holders,
+    // and a drawn pair stands behind it for a request without the header.
+    // The build's walk ends at the first, and the lookup would answer by
+    // it too. This build's validator refuses the document: no pair's side
+    // reads who holds a prompt beside a request field. A build that admits
+    // it turns this row to each word's equality with the lookup.
+    let asking = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "view": { "headers": ["x-tier"] },
+          "profiles": {
+            "reading": { "score": [ { "prefix-affinity": {} } ], "pick": "best" },
+            "drawn": { "pick": "random" }
+          },
+          "bindings": [
+            { "match": { "model": "*", "header": { "name": "x-tier", "values": ["gold"] } },
+              "plan": "pd-pair",
+              "profiles": { "prefill": "reading", "decode": "drawn" } },
+            { "plan": "pd-pair",
+              "profiles": { "prefill": "drawn", "decode": "drawn" } }
+          ]
+        }"#;
+    let asking: PolicySpec = serde_json::from_str(asking).expect("a document of this build");
+    let refused = AppliedSpec::validate(&asking).err();
+    let refused = refused.map(|refusal| format!("{refusal:?}"));
+    let named = |text: &str| text.contains("bindings[0].profiles.prefill");
+    assert!(refused.as_deref().is_some_and(named), "{refused:?}");
+}
+
 /// Under `cache_aware` on both sides, a prompt sent to a pair goes to
 /// that pair again under any draw: each side reads its own list's
 /// column of who was sent the prompt, and its pick is written behind
@@ -1168,7 +1292,7 @@ fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
             ..Target::default()
         });
         let first = *prefill.first().expect("a prefill");
-        targets.pair_under(&first, verdict, prefill.placing());
+        targets.pair_under(&first, verdict, prefill.placing(), false);
         Decision::Pick(Pick {
             targets,
             ..Pick::default()
@@ -1214,7 +1338,7 @@ fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
     };
     let key = decode_session(&facts);
     let seen = table.lookup(key, 5_000, &rule);
-    let made = table.claim(key, seen, id(102), 5_000);
+    let made = table.claim(key, seen, id(102), 5_000, &rule);
     assert_eq!(made, Claim::Made(id(102)));
     let claimed = SessionVerdict::Claimed(id(102));
     let none = || (Session::NONE, WorkerId(0));

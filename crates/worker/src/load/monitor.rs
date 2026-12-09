@@ -253,6 +253,17 @@ impl WorkerLoadManager {
         worker: &dyn Worker,
         increment: isize,
     ) -> Option<isize> {
+        self.select_and_increment_dp_load_within(worker, increment, None)
+    }
+
+    /// As above, within the ranks a caller can dispatch to. A rejected rank
+    /// receives no optimistic load increment.
+    pub fn select_and_increment_dp_load_within(
+        &self,
+        worker: &dyn Worker,
+        increment: isize,
+        width: Option<usize>,
+    ) -> Option<isize> {
         let mut cached = self.dp_cached_loads.write();
         let loads = &mut cached
             .get_mut(worker.url())
@@ -261,9 +272,10 @@ impl WorkerLoadManager {
         let (&dp_rank, _) = loads
             .iter()
             .filter(|(rank, _)| {
-                worker
-                    .dp_rank()
-                    .is_none_or(|pinned| **rank == pinned as isize)
+                width.is_none_or(|width| usize::try_from(**rank).is_ok_and(|r| r < width))
+                    && worker
+                        .dp_rank()
+                        .is_none_or(|pinned| **rank == pinned as isize)
             })
             .min_by_key(|&(rank, load)| (*load, *rank))?;
         if let Some(v) = loads.get_mut(&dp_rank) {
@@ -375,11 +387,11 @@ impl NativeLoadsPath {
         }
     }
 
-    /// Where to probe this route on `worker`: its engine's address (a
-    /// dp-aware rank worker's URL carries the router's `@rank` suffix, which
-    /// is no part of the host).
+    /// Where to probe this route on `worker`: its HTTP dial base (the SNI
+    /// origin when a pinned TLS client dials an IP-hosted backend, else the
+    /// rank-free base URL without the router's `@rank` suffix).
     fn probe_url(self, worker: &Arc<dyn Worker>) -> String {
-        let base = worker.base_url();
+        let base = worker.http_base_url();
         match self {
             Self::Engine => Self::engine_url(base),
             // A gateway serves a whole fleet, so an unscoped `/loads` blends
@@ -687,7 +699,12 @@ fn write_sentinel(
     live: impl Fn(Option<&str>, i32, &LoadTest<'_>) -> bool,
 ) {
     let url = worker.url();
-    let width = worker.dp_size().unwrap_or(1).max(1);
+    let mut width = worker.dp_size().unwrap_or(1).max(1);
+    if *worker.connection_mode() == ConnectionMode::Http && worker.dp_rank().is_none() {
+        // A grouped HTTP engine reports its full width for routing. Its load
+        // series only cover the ranks that an unpinned report can publish.
+        width = width.min(value_bounds::MAX_RANKS);
+    }
     let mut ranks: Vec<i32> = (0..width)
         .filter_map(|rank| i32::try_from(rank).ok())
         .chain(
@@ -2513,6 +2530,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // JSON response is not mistaken for an authoritative empty snapshot.
         #[derive(serde::Deserialize)]
         struct NativeResponse {
+            #[serde(deserialize_with = "value_bounds::rows")]
             loads: Vec<SchedulerLoadSnapshot>,
             #[serde(flatten)]
             response: WorkerLoadResponse,
@@ -2551,7 +2569,7 @@ impl<G: Generation> WorkerMonitor<G> {
     async fn fetch_http_load_vllm(
         worker: &Arc<dyn Worker>,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
-        let url = format!("{}/metrics", worker.base_url());
+        let url = format!("{}/metrics", worker.http_base_url());
         let body = Self::authed_text(worker, &url).await?;
         scrape::vllm(&body)
             .map(Self::single_rank)
@@ -2564,7 +2582,7 @@ impl<G: Generation> WorkerMonitor<G> {
     async fn fetch_http_load_sglang(
         worker: &Arc<dyn Worker>,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
-        let url = format!("{}/metrics", worker.base_url());
+        let url = format!("{}/metrics", worker.http_base_url());
         let body = Self::authed_text(worker, &url).await?;
         scrape::sglang(&body)
             .map(Self::single_rank)
@@ -4405,6 +4423,29 @@ mod native_loads_tests {
             memo.get(worker.url()).and_then(|hit| hit.memo.answered()),
             Some(NativeLoadsPath::Engine)
         );
+    }
+
+    /// The report a worker keeps until its next poll holds room for the
+    /// rows it read: one row for one rank, and for more ranks the room of
+    /// a list grown row by row.
+    #[tokio::test]
+    async fn a_report_of_one_rank_holds_room_for_one_row() {
+        for (body, ranks) in [(NATIVE_BODY, 1), (NATIVE_DP_BODY, 2)] {
+            let stub = spawn_engine(StatusCode::OK, body).await;
+            let worker = gauge_worker(&stub.url);
+
+            let resp = WorkerMonitor::fetch_http_load(&worker, None, NativeLoadsFile::next_round())
+                .await
+                .expect("load response");
+
+            assert_eq!(resp.loads.len(), ranks);
+            let mut grown = Vec::new();
+            for row in &resp.loads {
+                grown.push(row.clone());
+            }
+            let room = if ranks == 1 { 1 } else { grown.capacity() };
+            assert_eq!(resp.loads.capacity(), room, "{ranks} ranks");
+        }
     }
 
     /// Seventy named values for rank 0, and for rank 1 a `values` key of
@@ -7591,6 +7632,39 @@ mod native_loads_tests {
         monitor.evict_worker_loads(&next);
         monitor.flush_pending_evictions();
         assert_eq!(reads(), (None, None), "a kept report ends with its worker");
+    }
+
+    #[test]
+    fn native_loads_probe_url_uses_http_base_url_when_sni_override_set() {
+        let plain: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("https://10.0.0.5:8443")
+                .model(ModelCard::new("llama"))
+                .build(),
+        );
+        assert_eq!(
+            NativeLoadsPath::Engine.probe_url(&plain),
+            "https://10.0.0.5:8443/v1/loads?include=core,disagg,queues,memory"
+        );
+        assert_eq!(
+            NativeLoadsPath::Gateway.probe_url(&plain),
+            "https://10.0.0.5:8443/loads?model=llama"
+        );
+
+        let sni_pinned: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("https://10.0.0.5:8443")
+                .http_request_base_url("https://vllm.ml.svc:8443")
+                .model(ModelCard::new("llama"))
+                .build(),
+        );
+        assert_eq!(sni_pinned.base_url(), "https://10.0.0.5:8443");
+        assert_eq!(
+            NativeLoadsPath::Engine.probe_url(&sni_pinned),
+            "https://vllm.ml.svc:8443/v1/loads?include=core,disagg,queues,memory"
+        );
+        assert_eq!(
+            NativeLoadsPath::Gateway.probe_url(&sni_pinned),
+            "https://vllm.ml.svc:8443/loads?model=llama"
+        );
     }
 }
 

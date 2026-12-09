@@ -1,4 +1,4 @@
-//! The policy spec's store source end to end (design 4.6): this package's
+//! The policy spec's store source end to end (design 10.1): this package's
 //! binary started on a spec store, an empty directory, on ephemeral ports,
 //! and handed its document by the generated client on the control listener.
 //! Before any apply the start reads ready and a decision is shed, declined
@@ -116,17 +116,17 @@ async fn decide(replica: &Replica) -> Option<decide_answer::Answer> {
         .await
         .expect("a session opens")
         .into_inner();
-    let hello = Hello {
-        gateway_id: "gateway-a".to_owned(),
-        protocol_min: 1,
-        protocol_max: 1,
-        ..Hello::default()
-    };
+    let mut hello = Hello::default();
+    "gateway-a".clone_into(&mut hello.gateway_id);
+    hello.protocol_min = 2;
+    hello.protocol_max = 2;
     frames
-        .send(GatewayFrame {
-            seq: 0,
-            term_floor: 0,
-            frame: Some(gateway_frame::Frame::Hello(hello)),
+        .send({
+            let mut built = GatewayFrame::default();
+            built.seq = 0;
+            built.term_floor = 0;
+            built.frame = Some(gateway_frame::Frame::Hello(hello));
+            built
         })
         .await
         .expect("the session takes the Hello");
@@ -146,16 +146,18 @@ async fn decide(replica: &Replica) -> Option<decide_answer::Answer> {
         .expect("a present gateway's stream opens")
         .into_inner();
     requests
-        .send(DecideRequest {
-            request_id: vec![1],
-            facts: Some(RequestFacts {
-                model: "model-a".to_owned(),
-                budget_micros: 5_000_000,
-                ..RequestFacts::default()
-            }),
-            constraints: None,
-            again: false,
-            ..Default::default()
+        .send({
+            let mut decide_request = DecideRequest::default();
+            decide_request.request_id = vec![1];
+            decide_request.facts = Some({
+                let mut request_facts = RequestFacts::default();
+                "model-a".clone_into(&mut request_facts.model);
+                request_facts.budget_micros = 5_000_000;
+                request_facts
+            });
+            decide_request.constraints = None;
+            decide_request.again = false;
+            decide_request
         })
         .await
         .expect("the stream takes the request");
@@ -169,7 +171,11 @@ async fn decide(replica: &Replica) -> Option<decide_answer::Answer> {
 /// One `RollbackPolicySpec` call on the control listener, as `operator-a`.
 async fn rollback(replica: &Replica, generation: u64) -> Result<ApplyResult, Status> {
     let mut client = control(replica).await?;
-    let call = client.rollback_policy_spec(as_operator(RollbackRequest { generation }));
+    let call = client.rollback_policy_spec(as_operator({
+        let mut rollback_request = RollbackRequest::default();
+        rollback_request.generation = generation;
+        rollback_request
+    }));
     inside("the rollback call's answer", call)
         .await
         .map(Response::into_inner)
@@ -179,10 +185,8 @@ async fn rollback(replica: &Replica, generation: u64) -> Result<ApplyResult, Sta
 /// `operator-a`.
 async fn status(replica: &Replica) -> Result<SpecStatus, Status> {
     let mut client = control(replica).await?;
-    let request = SnapshotRequest {
-        slices: vec![Slice::Spec.into()],
-        ..SnapshotRequest::default()
-    };
+    let mut request = SnapshotRequest::default();
+    request.slices = vec![Slice::Spec.into()];
     let call = client.get_snapshot(as_operator(request));
     let answer = inside("the snapshot call's answer", call).await?;
     Ok(answer.into_inner().spec.expect("the spec slice"))
@@ -494,10 +498,10 @@ bindings:
 /// The stock controller takes a canary on a binding of one profile: a dry
 /// run of its spec would run, by a share and by tenants. A controller
 /// says that it states each request's tenant, as its client's frame gives
-/// it. It still refuses a canary under a pair's plan, by the canary's
-/// path.
+/// it. It takes a canary under a pair's plan too: it says that a later
+/// decode follows its pair's first decision, by its file of leases.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stock_controller_takes_a_canary_on_a_binding_of_one_profile() {
+async fn a_stock_controller_takes_a_canary_on_a_binding_of_one_profile_and_of_a_pair() {
     let dir = tempfile::tempdir().expect("a directory");
     let replica = start("store-canary", dir.path());
     // A write is the leader's: the replica answers once it leads its lease.
@@ -513,13 +517,13 @@ async fn a_stock_controller_takes_a_canary_on_a_binding_of_one_profile() {
         "  - profile: live\n",
         "  - plan: pd-pair\n    profiles: { prefill: live, decode: live }\n",
     );
-    let refused = apply(&replica, ApplyMode::DryRun, &paired).await;
-    let refused = refused.expect("a verdict");
-    assert!(!refused.accepted, "{refused:?}");
-    let [issue] = refused.issues.as_slice() else {
-        panic!("one issue: {refused:?}")
-    };
-    assert_eq!(issue.field_path, "bindings[0].canary", "{issue:?}");
+    let paired = paired.replace(
+        "      profile: next\n",
+        "      profiles: { decode: next }\n",
+    );
+    let would = apply(&replica, ApplyMode::DryRun, &paired).await;
+    let would = would.expect("a verdict");
+    assert!(would.accepted, "{would:?}");
 }
 
 /// A start that names no source of the policy spec is refused by the

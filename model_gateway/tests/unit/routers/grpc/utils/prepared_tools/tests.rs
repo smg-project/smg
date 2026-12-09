@@ -412,6 +412,7 @@ fn a_kept_constraint_is_charged_to_its_sets_bound_and_to_the_tables() {
         start: GrammarStart::Unknown,
         vocabulary: TagVocabulary::Current,
         continues: false,
+        answer_opened: false,
     };
     let call = |len: usize| KeptCall {
         text: Arc::from("x".repeat(len)),
@@ -505,6 +506,7 @@ fn forced(one_call: bool) -> ForcedCallKey {
         start: GrammarStart::Unknown,
         vocabulary: TagVocabulary::Current,
         continues: false,
+        answer_opened: false,
     }
 }
 

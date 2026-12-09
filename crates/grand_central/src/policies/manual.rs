@@ -63,8 +63,9 @@ pub(crate) fn view_headers() -> Vec<String> {
 /// worker, the fewest requests in flight or the fewest session keys. With
 /// no stages of its own to delegate to, `delegate` and a binding without a
 /// rule read the fewest requests in flight. A side of a pair is placed the
-/// same way. The picker itself ranks nothing: asked to pick, as a side's
-/// shadow asks its profile, it declines.
+/// same way, and so is its shadow beside a side that is placed. The picker
+/// itself ranks nothing: asked to pick, as a side's shadow asks its profile
+/// beside a side its profile ran, it declines.
 #[derive(Debug, Default)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct Manual;

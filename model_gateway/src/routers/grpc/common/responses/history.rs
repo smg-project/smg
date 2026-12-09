@@ -10,7 +10,7 @@
 //! a conversation longer than [`MAX_CONVERSATION_HISTORY_ITEMS`] replays its
 //! newest items, from a turn boundary on.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use axum::response::Response;
 use openai_protocol::{
@@ -566,46 +566,46 @@ async fn resolve_item_references(
     items: Vec<ResponseInputOutputItem>,
     tenant: Option<&str>,
 ) -> Result<Vec<ResponseInputOutputItem>, Response> {
-    let mut resolved: Vec<ResponseInputOutputItem> = Vec::with_capacity(items.len());
+    let mut resolved = ResolvedRows::with_capacity(items.len());
+    // The output of the stored response the last look-up handed back: a
+    // reference to another of its items reads it there, not from the store.
+    let mut held: Option<HeldOutput> = None;
     for item in items {
         let ResponseInputOutputItem::ItemReference { id, .. } = &item else {
             resolved.push(item);
             continue;
         };
-        if let Some(found) = resolved
-            .iter()
-            .find(|candidate| input_item_id(candidate) == Some(id.as_str()))
-            .cloned()
-        {
-            resolved.push(found);
+        if resolved.push_copy_of(id) {
             continue;
         }
-        let stored = storage
-            .find_response_by_output_item(id)
-            .await
-            .map_err(|e| {
-                error::storage_failure(
-                    "resolve_item_reference_failed",
-                    format!("Failed to resolve item '{id}'"),
-                    &e,
-                )
-            })?
-            // The items of a response its client asked not to store are not
-            // stored items (its record is kept for its polling window only),
-            // and a response of another tenant has none the caller may see.
-            .filter(|response| {
-                !data_connector::is_unstored(response) && response.is_visible_to(tenant)
-            });
-        let candidate = stored
-            .as_ref()
-            .and_then(|response| response.raw_response.get("output"))
-            .and_then(Value::as_array)
-            .and_then(|output| {
-                output
-                    .iter()
-                    .find(|candidate| candidate.get("id").and_then(Value::as_str) == Some(id))
-            });
-        let Some(candidate) = candidate else {
+        let mut at = held.as_mut().and_then(|held| held.position_of(id));
+        if at.is_none() {
+            // One stored response at a time: the held one goes before the
+            // look-up.
+            drop(held.take());
+            #[cfg(test)]
+            OUTPUT_ITEM_LOOKUPS.set(OUTPUT_ITEM_LOOKUPS.get() + 1);
+            held = storage
+                .find_response_by_output_item(id)
+                .await
+                .map_err(|e| {
+                    error::storage_failure(
+                        "resolve_item_reference_failed",
+                        format!("Failed to resolve item '{id}'"),
+                        &e,
+                    )
+                })?
+                // The items of a response its client asked not to store are
+                // not stored items (its record is kept for its polling window
+                // only), and a response of another tenant has none the caller
+                // may see.
+                .filter(|response| {
+                    !data_connector::is_unstored(response) && response.is_visible_to(tenant)
+                })
+                .map(HeldOutput::new);
+            at = held.as_mut().and_then(|held| held.position_of(id));
+        }
+        let Some(candidate) = at.and_then(|at| held.as_ref()?.items.get(at)) else {
             return Err(error::not_found(
                 "item_not_found",
                 format!("Item with id '{id}' not found."),
@@ -630,7 +630,164 @@ async fn resolve_item_references(
             }
         }
     }
-    Ok(resolved)
+    Ok(resolved.rows)
+}
+
+/// How many times over the references of one request may walk a list (the
+/// rows resolved so far, the output of a held response) before its ids are
+/// indexed.
+const WALKS_BEFORE_ID_INDEX: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// The rows the references resolved on this thread walked to compare
+    /// their ids. A test reads it to pin where the walks end.
+    static REFERENCE_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The keys the index of the ids copied for the rows pushed on this
+    /// thread. A test reads it to pin which pushes copy one.
+    static ID_KEYS_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The output items of a held response the references on this thread
+    /// walked to compare their ids. A test reads it to pin where the walks
+    /// end.
+    static HELD_OUTPUT_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The stored responses the references on this thread looked up. A test
+    /// reads it to pin which references ask the store.
+    static OUTPUT_ITEM_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Where the first entry of each id stands in a list that only grows. A
+/// look-up walks from the first entry, which is what a few look-ups cost
+/// least. Once the walks have read more entries than `WALKS_BEFORE_ID_INDEX`
+/// times the list holds, the ids are indexed and a look-up reads one entry.
+/// The entry a look-up finds is the same by the walk and by the index: the
+/// first one of its id.
+#[derive(Default)]
+struct FirstOfId {
+    /// Entries the walks read so far, one compare an entry.
+    walked: usize,
+    /// Where the first entry of each id stands; `None` while the walks serve.
+    index: Option<HashMap<String, usize>>,
+}
+
+impl FirstOfId {
+    /// Notes `entry`, pushed at `at`, under its id where the index stands,
+    /// unless an earlier entry has that id.
+    fn note<T>(&mut self, entry: &T, at: usize, id_of: impl Fn(&T) -> Option<&str>) {
+        if let Some(index) = &mut self.index {
+            if let Some(id) = id_of(entry) {
+                #[cfg(test)]
+                ID_KEYS_COPIED.set(ID_KEYS_COPIED.get() + 1);
+                index.entry(id.to_string()).or_insert(at);
+            }
+        }
+    }
+
+    /// Where the first of `entries` that has `id` stands, if one does.
+    fn find<T>(
+        &mut self,
+        entries: &[T],
+        id: &str,
+        id_of: impl Fn(&T) -> Option<&str>,
+    ) -> Option<usize> {
+        if self.index.is_none() && self.walked > WALKS_BEFORE_ID_INDEX.saturating_mul(entries.len())
+        {
+            let mut index = HashMap::with_capacity(entries.len());
+            for (at, entry) in entries.iter().enumerate() {
+                if let Some(id) = id_of(entry) {
+                    index.entry(id.to_string()).or_insert(at);
+                }
+            }
+            self.index = Some(index);
+        }
+        match &self.index {
+            Some(index) => index.get(id).copied(),
+            None => {
+                let at = entries.iter().position(|entry| id_of(entry) == Some(id));
+                self.walked += at.map_or(entries.len(), |at| at + 1);
+                at
+            }
+        }
+    }
+}
+
+/// The output items of the stored response a reference looked up. The rest
+/// of the response is dropped at once.
+struct HeldOutput {
+    items: Vec<Value>,
+    ids: FirstOfId,
+}
+
+impl HeldOutput {
+    fn new(mut response: StoredResponse) -> Self {
+        let items = match response.raw_response.get_mut("output").map(Value::take) {
+            Some(Value::Array(items)) => items,
+            _ => Vec::new(),
+        };
+        Self {
+            items,
+            ids: FirstOfId::default(),
+        }
+    }
+
+    /// Where the first output item that has `id` stands, if one does.
+    fn position_of(&mut self, id: &str) -> Option<usize> {
+        #[cfg(test)]
+        let walked = self.ids.walked;
+        let at = self.ids.find(&self.items, id, output_item_id);
+        #[cfg(test)]
+        HELD_OUTPUT_WALKED.set(HELD_OUTPUT_WALKED.get() + (self.ids.walked - walked));
+        at
+    }
+}
+
+/// The id an output item of a stored response carries.
+fn output_item_id(item: &Value) -> Option<&str> {
+    item.get("id").and_then(Value::as_str)
+}
+
+/// The rows `resolve_item_references` resolved so far; a reference finds the
+/// first row of its id through `FirstOfId`.
+struct ResolvedRows {
+    rows: Vec<ResponseInputOutputItem>,
+    ids: FirstOfId,
+}
+
+impl ResolvedRows {
+    fn with_capacity(rows: usize) -> Self {
+        Self {
+            rows: Vec::with_capacity(rows),
+            ids: FirstOfId::default(),
+        }
+    }
+
+    /// Adds a row of the request or of the store. Where the index stands, the
+    /// row is noted under its id unless an earlier row has that id.
+    fn push(&mut self, row: ResponseInputOutputItem) {
+        self.ids.note(&row, self.rows.len(), input_item_id);
+        self.rows.push(row);
+    }
+
+    /// Adds a copy of the first row that has `id` and says whether one does.
+    /// That first row stays the one a reference finds, so the index of the
+    /// ids is left as it stands: the copy costs it no key and no second
+    /// look-up.
+    fn push_copy_of(&mut self, id: &str) -> bool {
+        let Some(found) = self.first_of(id).cloned() else {
+            return false;
+        };
+        self.rows.push(found);
+        true
+    }
+
+    /// The first row that has `id`, if one does.
+    fn first_of(&mut self, id: &str) -> Option<&ResponseInputOutputItem> {
+        #[cfg(test)]
+        let walked = self.ids.walked;
+        let at = self.ids.find(&self.rows, id, input_item_id);
+        #[cfg(test)]
+        REFERENCE_ROWS_WALKED.set(REFERENCE_ROWS_WALKED.get() + (self.ids.walked - walked));
+        at.and_then(|at| self.rows.get(at))
+    }
 }
 
 /// The id an input item carries, for `item_reference` resolution. Every

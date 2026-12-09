@@ -119,6 +119,47 @@ fn an_outcome_reported_states_its_end_and_no_measure() {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     };
     assert_eq!(reported, literal);
+}
+
+/// The record holds its cached count in the bytes it had: the count lies
+/// where the record's padding lay, and the record is 32 bytes as before.
+#[test]
+fn an_outcome_holds_its_cached_count_in_the_bytes_it_had() {
+    assert_eq!(size_of::<Outcome>(), 32);
+}
+
+/// A completion's frame carries the cached part of the outcome's input as
+/// it stands. The frame of an outcome that states none holds no such field:
+/// its bytes are the ones a frame held before the count, and a stated count
+/// rides behind them.
+#[cfg(any(feature = "follower", feature = "controller"))]
+#[test]
+fn a_completions_frame_carries_the_cached_count_behind_the_bytes_it_held_before() {
+    use prost::Message as _;
+
+    let mut outcome = Outcome::reported(200, TransportClass::Ok);
+    (outcome.tokens_in, outcome.tokens_out) = (700, 9);
+    let none = wire::completed(LeaseId(3), &outcome).encode_to_vec();
+    outcome.tokens_cached = 300;
+    let frame = wire::completed(LeaseId(3), &outcome);
+    assert_eq!(frame.tokens_cached, 300);
+    // Field 10 as a varint: its tag, then 300 in two bytes.
+    let stated = [none.as_slice(), &[0x50, 0xac, 0x02]].concat();
+    assert_eq!(frame.encode_to_vec(), stated);
+}
+
+/// A completion's frame carries the outcome's two token counts as they
+/// stand: a gateway's client sends a controller the frame, and a plugin's
+/// host shows it.
+#[cfg(any(feature = "follower", feature = "controller"))]
+#[test]
+fn a_completions_frame_carries_the_outcomes_two_token_counts() {
+    let mut outcome = Outcome::reported(200, TransportClass::Ok);
+    outcome.tokens_in = 7;
+    outcome.tokens_out = 9;
+    let frame = wire::completed(LeaseId(3), &outcome);
+    assert_eq!((frame.tokens_in, frame.tokens_out), (7, 9));
 }

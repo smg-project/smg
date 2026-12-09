@@ -264,3 +264,223 @@ fn overlapping_streams_of_one_dialer_add_up() {
         "two streams were open:\n{while_both_open}"
     );
 }
+
+/// A relayed probe goes only to a member this node holds, at the address it
+/// holds that member at: a PingReq that names a member it does not hold, or a
+/// held member at another address, is refused, and nothing is dialed there.
+#[tokio::test]
+async fn a_ping_req_for_an_address_no_member_holds_dials_nothing() {
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    use crate::service::gossip::{
+        gossip_message::Payload, gossip_server::Gossip, GossipMessage, NodeState, PingReq,
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the named address");
+    let named = listener.local_addr().expect("the named address");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&accepted);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the listener lives for the duration of the case"
+    )]
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let member = NodeState {
+        name: "member".to_string(),
+        address: "127.0.0.1:1".to_string(),
+        ..Default::default()
+    };
+    let state = Arc::new(parking_lot::RwLock::new(BTreeMap::from([(
+        member.name.clone(),
+        member,
+    )])));
+    let own: SocketAddr = "127.0.0.1:0".parse().expect("an address");
+    let service = super::GossipService::new(state, own, own, "self");
+
+    // A name no member holds, then the held member's name at another address.
+    for name in ["elsewhere", "member"] {
+        let ask = GossipMessage {
+            payload: Some(Payload::PingReq(PingReq {
+                node: Some(NodeState {
+                    name: name.to_string(),
+                    address: named.to_string(),
+                    ..Default::default()
+                }),
+            })),
+        };
+        let answer = tokio::time::timeout(
+            Duration::from_secs(10),
+            service.ping_server(tonic::Request::new(ask)),
+        )
+        .await
+        .expect("an answer inside the bound");
+        let status = answer.expect_err("a refusal");
+        assert_eq!(status.code(), tonic::Code::NotFound, "{name}");
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+}
+
+/// A peer's table that names this node at a later version leaves the status
+/// and address of this node's own entry as they stand and raises its version
+/// one past the peer's; another member of the same table is still taken.
+#[test]
+fn a_peer_table_leaves_the_status_and_address_of_this_node_as_they_stand() {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use parking_lot::RwLock;
+
+    use super::{ClusterState, GossipService, NodeState, NodeStatus};
+
+    let address: SocketAddr = "127.0.0.1:39527".parse().unwrap();
+    let own = NodeState {
+        name: "node-a".to_string(),
+        address: address.to_string(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        ..Default::default()
+    };
+    let state: ClusterState = Arc::new(RwLock::new(BTreeMap::from([(own.name.clone(), own)])));
+    let service = GossipService::new(Arc::clone(&state), address, address, "node-a");
+
+    let updated = service.merge_state(vec![
+        NodeState {
+            name: "node-a".to_string(),
+            address: "127.0.0.1:1".to_string(),
+            status: NodeStatus::Leaving as i32,
+            version: 7,
+            ..Default::default()
+        },
+        NodeState {
+            name: "node-b".to_string(),
+            address: "127.0.0.1:39528".to_string(),
+            status: NodeStatus::Alive as i32,
+            version: 1,
+            ..Default::default()
+        },
+    ]);
+
+    assert!(updated, "the other member joins");
+    let table = state.read();
+    let entry = &table["node-a"];
+    assert_eq!(
+        (entry.status, entry.version, entry.address.as_str()),
+        (NodeStatus::Alive as i32, 8, "127.0.0.1:39527")
+    );
+    assert!(table.contains_key("node-b"));
+}
+
+/// A node a peer suspected once answers with its own entry one version past
+/// the peer's, so the peer holds it `Alive` again, and its leave goes out
+/// above that version too, so the peer takes its `Leaving`.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_suspected_this_node_takes_its_entry_and_its_leave() {
+    use std::sync::Arc;
+
+    use super::{GossipService, NodeState, NodeStatus};
+
+    let address: SocketAddr = "127.0.0.1:39529".parse().unwrap();
+    let peer_address: SocketAddr = "127.0.0.1:39530".parse().unwrap();
+    let (_node_server, node) =
+        MeshServerBuilder::new("node-a".to_string(), address, address, Vec::new()).build();
+    let (_peer_server, peer) =
+        MeshServerBuilder::new("node-b".to_string(), peer_address, peer_address, Vec::new())
+            .build();
+    let node_service = GossipService::new(Arc::clone(&node.state), address, address, "node-a");
+    let peer_service = GossipService::new(
+        Arc::clone(&peer.state),
+        peer_address,
+        peer_address,
+        "node-b",
+    );
+
+    // One failed probe: the peer holds node-a `Suspected` one version up, and
+    // node-a takes a table of the peer that says so.
+    let suspected = NodeState {
+        name: "node-a".to_string(),
+        address: address.to_string(),
+        status: NodeStatus::Suspected as i32,
+        version: 2,
+        ..Default::default()
+    };
+    peer_service.merge_state(vec![suspected.clone()]);
+    node_service.merge_state(vec![suspected]);
+
+    let own = node.state.read()["node-a"].clone();
+    peer_service.merge_state(vec![own]);
+    let on_peer = peer.state.read()["node-a"].clone();
+    assert_eq!(
+        (on_peer.status, on_peer.version),
+        (NodeStatus::Alive as i32, 3)
+    );
+
+    node.graceful_shutdown().await.expect("node-a leaves");
+    let leaving = node.state.read()["node-a"].clone();
+    peer_service.merge_state(vec![leaving]);
+    let on_peer = peer.state.read()["node-a"].clone();
+    assert_eq!(
+        (on_peer.status, on_peer.version),
+        (NodeStatus::Leaving as i32, 4)
+    );
+}
+
+/// A member that missed a node's leave and then probed the stopped node
+/// holds it `Suspected` at the version the node wrote `Leaving` at. The
+/// two entries meet in either order, and the member holds `Leaving`. A
+/// member held `Alive` at that version keeps it: the leave takes the place
+/// of a suspicion alone.
+#[test]
+fn a_leave_beats_a_suspicion_at_the_same_version_in_either_order() {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use parking_lot::RwLock;
+
+    use super::{status_of, ClusterState, GossipService, NodeState, NodeStatus};
+
+    let address: SocketAddr = "127.0.0.1:39531".parse().unwrap();
+    let node_d = |status: NodeStatus| NodeState {
+        name: "node-d".to_string(),
+        address: "127.0.0.1:39532".to_string(),
+        status: status as i32,
+        version: 2,
+        ..Default::default()
+    };
+    let kept = [
+        (NodeStatus::Suspected, NodeStatus::Leaving),
+        (NodeStatus::Leaving, NodeStatus::Suspected),
+        (NodeStatus::Alive, NodeStatus::Leaving),
+    ]
+    .map(|(held, incoming)| {
+        let state: ClusterState = Arc::new(RwLock::new(BTreeMap::from([(
+            "node-d".to_string(),
+            node_d(held),
+        )])));
+        let service = GossipService::new(Arc::clone(&state), address, address, "node-a");
+        service.merge_state(vec![node_d(incoming)]);
+        let entry = state.read()["node-d"].clone();
+        (status_of(&entry), entry.version)
+    });
+
+    assert_eq!(
+        kept,
+        [
+            (NodeStatus::Leaving, 2),
+            (NodeStatus::Leaving, 2),
+            (NodeStatus::Alive, 2)
+        ],
+        "held Suspected, then took Leaving; held Leaving or Alive, kept it"
+    );
+}

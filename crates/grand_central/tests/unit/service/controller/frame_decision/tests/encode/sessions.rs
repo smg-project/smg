@@ -91,7 +91,7 @@ type Filed = Option<(Lease, Option<Lease>)>;
 /// under term 1, as a deciding thread does both under one load of the
 /// world. It answers the decision, the encoders its answer names, and what
 /// was filed. The load monitor published nothing.
-fn leased_encode(
+pub(super) fn leased_encode(
     store: &MemoryStore,
     objects: &Objects<Members>,
     frame: proto::DecideRequest,
@@ -110,7 +110,7 @@ fn leased_encode(
         })
     };
     let (id, placed) = frames.answered(request, &decision);
-    let answer = wire::decided(id, 1, &decision, None, placed);
+    let answer = wire::decided(id, 1, &decision, None, placed, None);
     (decision, encoders_of(answer.encode.as_ref()), filed)
 }
 

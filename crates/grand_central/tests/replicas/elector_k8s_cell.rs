@@ -1,4 +1,4 @@
-//! The three-process Kubernetes cell (design 10; the step's gate for the
+//! The three-process Kubernetes cell (design 10.1; the step's gate for the
 //! `Lease` backend): three controllers, each in its own process, over one
 //! `Lease` object on an API server stand-in the parent serves over HTTP
 //! (the three calls the backend makes, the resource version's precondition,
@@ -480,7 +480,7 @@ fn client_configuration(kubeconfig: &Path, url: &str) {
     .expect("the client configuration");
 }
 
-/// The binary over the same stand-in (design 5.3): two replicas named the
+/// The binary over the same stand-in (design 10.1): two replicas named the
 /// `Lease` by flag, both given one client configuration that names the
 /// stand-in and its namespace, asked who leads by the generated client.
 /// One leads and the other names it; the leader is stopped, releases the
@@ -660,7 +660,7 @@ impl Witness {
     }
 }
 
-/// A release the stand-in refuses once (design 5.3): the stopped leader
+/// A release the stand-in refuses once (design 10.1): the stopped leader
 /// writes it again no sooner than a renew period after the first, the
 /// stand-in stores that one, and the other replica takes the object. The
 /// row of the Numbers table is printed for that stop: the signal to the
@@ -863,7 +863,7 @@ async fn a_refused_release(record: &mut replicas::Record) {
 #[cfg(feature = "controller")]
 const LONG_SETTLE_SECS: u64 = 2 * replicas::ROOM.as_secs();
 
-/// The release is at the signal, ahead of the settle window (design 5.3):
+/// The release is at the signal, ahead of the settle window (design 10.1):
 /// a leader stopped under a settle window longer than the cell waits has
 /// its release stored, and then still answers `Leader`, as a replica that
 /// does not lead. The cell holds the stop to that order and to no clock: a
@@ -929,7 +929,7 @@ async fn a_stopped_leader_releases_while_its_listeners_still_answer() {
 const FAILED_STEP: &str =
     "an election step failed; the fence closes at the renew deadline unless a later step lands";
 
-/// A read the stand-in never answers (design 5.3): the lease client's
+/// A read the stand-in never answers (design 10.1): the lease client's
 /// timeouts are the renew deadline, so the replica's look fails there and
 /// its thread goes on to the next, where the client's own would hold the
 /// thread for minutes.

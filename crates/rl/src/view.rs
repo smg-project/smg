@@ -31,6 +31,12 @@ pub struct RlWorkerInfo {
     /// HTTP worker, the engine-advertised `rl.control_url` (wildcard host
     /// resolved) for a gRPC or ZMQ worker, `None` when it has neither.
     pub control_url: Option<String>,
+    /// Optional dial-target override used by the RL proxy when sending HTTP
+    /// control requests over [`Self::control_client`], while [`Self::control_url`]
+    /// keeps the canonical per-worker identity reported by discovery (for
+    /// example, an SNI hostname origin for an IP-addressed backend under
+    /// `BackendTLSPolicy`).
+    pub control_dial_url: Option<String>,
     /// The client for control calls. For an HTTP worker it is the client the
     /// gateway negotiated for the worker (HTTP version, TLS identity and
     /// roots, pool tuning); for other transports it is a client with the same
@@ -60,6 +66,7 @@ impl fmt::Debug for RlWorkerInfo {
             .field("dp_size", &self.dp_size)
             .field("labels", &self.labels)
             .field("control_url", &self.control_url)
+            .field("control_dial_url", &self.control_dial_url)
             .field(
                 "control_client",
                 &self.control_client.as_ref().map(|_| ".."),

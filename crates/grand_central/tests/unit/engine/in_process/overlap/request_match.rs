@@ -55,7 +55,7 @@ fn a_request_is_named_its_holders_where_the_profile_that_decides_it_reads_them()
     let engine = bed.spec.engine();
     assert!(engine.names_by_request(MODEL, Phase::Single));
     let long = prompt(1_000, 4);
-    assert!(engine.names_holders(&request(&long, 7, NOW)));
+    assert_eq!(engine.names_holders(&request(&long, 7, NOW)), 1);
     assert!(bed.holders(&long, NOW).is_empty());
     bed.decide(&request(&long, 7, NOW), Some(1));
     assert_eq!(bed.holders(&long, NOW), [(1, 0, 4)]);
@@ -65,7 +65,7 @@ fn a_request_is_named_its_holders_where_the_profile_that_decides_it_reads_them()
     // One block short of the binding's bound, and another prompt of that
     // size: the other binding's.
     let (short, other) = (prompt(1_000, 3), prompt(5_000, 3));
-    assert!(!engine.names_holders(&request(&other, 7, NOW)));
+    assert_eq!(engine.names_holders(&request(&other, 7, NOW)), 0);
     assert_eq!(bed.decide(&request(&other, 7, NOW), Some(2)), None);
     assert_eq!(bed.decide(&request(&short, 7, NOW), Some(3)), None);
     assert_eq!(bed.decide(&request(&other, 7, NOW), None), None);
@@ -128,7 +128,7 @@ fn an_accounting_time_is_read_from_the_profile_a_fact_of_the_request_picks() {
     assert_eq!(held, 4);
 
     let short = prompt(5_000, 3);
-    assert!(!engine.names_holders(&request(&short, 7, NOW)));
+    assert_eq!(engine.names_holders(&request(&short, 7, NOW)), 0);
     assert_eq!(bed.decide(&request(&short, 7, NOW), Some(3)), None);
     assert_eq!(kept(&bed), held, "the record's count does not move");
 }
@@ -161,10 +161,78 @@ fn a_document_that_states_no_request_field_names_holders_by_its_lists_table() {
         model: "other-1",
         ..own
     };
-    assert!(engine.names_holders(&own) && !engine.names_holders(&others));
+    assert_eq!(engine.names_holders(&own), 1);
+    assert_eq!(engine.names_holders(&others), 0);
     let by_request = |model| engine.names_by_request(model, Phase::Single);
     assert!(!by_request(MODEL) && !by_request("other-1"));
     assert_eq!(bed.decide(&others, Some(2)), None);
     assert!(bed.decide(&own, Some(1)).is_some());
     assert_eq!(bed.holders(&asked, NOW), [(1, 0, 4)]);
+}
+
+/// Two profiles of one model's requests may each read who holds a prompt
+/// by rows of its own, over a catalog that says its host reads holders by
+/// the profile: the sum of the placing calls says it. Here prompts of four
+/// blocks or more go under the cache-aware profile, which is named sixteen
+/// rows a list, and the rest under that profile with a sample of one,
+/// which is named one. The list keeps a table for each, and a request is
+/// named its holders by its own profile's cap.
+///
+/// The record of sent prefixes is the model's, and both profiles read it:
+/// a long prompt that begins with a short one is named the workers the
+/// short one was sent to.
+#[test]
+fn two_profiles_that_read_rows_of_their_own_are_each_named_by_their_own_table() {
+    use crate::{
+        document::spec::{BestParams, PickStage},
+        stages::registry::StageRegistry,
+    };
+
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let mut document = keyed_by_block(document);
+    let rest = document.bindings[0].clone();
+    let held = rest.profile.clone().expect("the preset's profile");
+    let mut narrow = document.profiles[&held].clone();
+    narrow.pick = PickStage::Best(BestParams { sample: 1 }).into();
+    document.profiles.insert("narrow".to_owned(), narrow);
+    let least = format!(r#"{{"min":{}}}"#, 4 * BLOCK);
+    document.bindings[0].matcher.prompt_tokens = serde_json::from_str(&least).ok();
+    assert!(document.bindings[0].matcher.prompt_tokens.is_some());
+    document.bindings.push(rest);
+    document.bindings[1].profile = Some("narrow".to_owned());
+    // The stock catalog refuses the later binding, and the sum takes it.
+    assert!(AppliedSpec::validate(&document).is_err());
+    let sum = StageRegistry::builtin().asking_by_placing_calls();
+    let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
+    let (affinity, _, _) = hosted(false);
+    let bed = Bed::new(affinity, spec, 4);
+    let engine = bed.spec.engine();
+    let (long, short) = (prompt(1_000, 4), prompt(5_000, 3));
+    assert_eq!(engine.names_holders(&request(&long, 7, NOW)), 1);
+    assert_eq!(engine.names_holders(&request(&short, 7, NOW)), 2);
+
+    // Each prompt is sent to two workers. The wide profile is named both
+    // of its prompt's, and the narrow one a single row.
+    for target in [1, 2] {
+        bed.decide(&request(&long, 7, NOW), Some(target));
+        bed.decide(&request(&short, 7, NOW), Some(target));
+    }
+    let rows = |prompt: &PromptHashes| {
+        let mut held = bed.holders(prompt, NOW);
+        held.sort_unstable();
+        held
+    };
+    assert_eq!(rows(&long), [(1, 0, 4), (2, 0, 4)]);
+    assert_eq!(rows(&short).len(), 1);
+    // The two tables stand apart: the list's own, and the later set's.
+    let cap = |pool: &PoolAffinity| pool.table.load().as_deref().map(|table| table.cap);
+    let later = bed.pool.later.get().expect("a later set was asked");
+    assert_eq!(
+        (cap(&bed.pool), later.len(), cap(&later[0])),
+        (Some(16), 1, Some(1))
+    );
+    // What the narrow profile sent is in the model's record: a long prompt
+    // that begins with it is named both workers.
+    assert_eq!(rows(&prompt(5_000, 5)), [(1, 0, 3), (2, 0, 3)]);
 }

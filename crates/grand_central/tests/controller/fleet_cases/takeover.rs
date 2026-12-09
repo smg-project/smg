@@ -8,7 +8,7 @@ use smg_grand_central::{
 
 use crate::{
     fleet::{within, Harness, GATEWAY, POLL_INTERVAL, PROBE_INTERVAL, ROOM},
-    given_up, kept, keyed, nth, picked, ASKS, CASE, FLEET, HELD, MODEL,
+    given_up, kept, keyed, nth, picked, replicas, ASKS, CASE, FLEET, HELD, MODEL,
 };
 
 /// A pair's case in this harness: a standby takes the fleet when its leader
@@ -27,7 +27,7 @@ use crate::{
 )]
 async fn a_standby_takes_the_fleet_when_its_leader_stops() {
     let case = async {
-        let dir = tempfile::tempdir().expect("a temp dir");
+        let dir = replicas::lease_dir();
         let (mut harness, standby) = Harness::start_pair(&dir.path().join("lease"))
             .await
             .expect("a leader and its standby start");

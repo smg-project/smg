@@ -1,3 +1,5 @@
+#[cfg(feature = "in-process")]
+use super::LeastStated;
 use super::{DemandFacts, Demands, References, UnmetDemand};
 use crate::engine::view::Role;
 
@@ -222,6 +224,39 @@ fn a_decided_constraint_is_met_by_the_same_number_alone() {
     assert_eq!(long.unmet_by(false, narrow), Some(UnmetDemand::Window));
 }
 
+/// A realtime session's set-up is met by the workers that take such a
+/// session alone: a worker that states nothing meets no demand for one.
+/// It is judged last, behind the way a constraint was decided, and no
+/// role sets it down.
+#[test]
+fn a_realtime_set_up_is_met_by_the_workers_that_take_one_alone() {
+    let takes = |realtime: bool| DemandFacts {
+        realtime,
+        ..DemandFacts::default()
+    };
+    let set_up = Demands {
+        realtime: true,
+        ..Demands::default()
+    };
+    assert!(!set_up.is_none());
+    assert_eq!(
+        [takes(true), takes(false)].map(|facts| set_up.unmet_by(false, facts)),
+        [None, Some(UnmetDemand::Realtime)]
+    );
+    assert!(Demands::default().met_by(false, takes(false)));
+    let retried = Demands {
+        decoding: 5,
+        ..set_up
+    };
+    assert_eq!(
+        retried.unmet_by(false, takes(false)),
+        Some(UnmetDemand::Decoding)
+    );
+    for role in [Role::Single, Role::Prefill, Role::Decode, Role::Encode] {
+        assert_eq!(set_up.held_by(role), set_up, "{role:?}");
+    }
+}
+
 /// The test of a request that demands nothing reads every field: the
 /// default demands nothing, and a request that states one demand alone
 /// demands something, whichever it is.
@@ -229,7 +264,7 @@ fn a_decided_constraint_is_met_by_the_same_number_alone() {
 fn a_request_that_states_one_demand_alone_demands_something() {
     let nothing = Demands::default();
     assert!(nothing.is_none());
-    let mut alone = [nothing; 8];
+    let mut alone = [nothing; 9];
     alone[0].runtime = 1;
     alone[1].vision = true;
     alone[2].references = References::Any;
@@ -238,6 +273,7 @@ fn a_request_that_states_one_demand_alone_demands_something() {
     alone[5].input_window = 1;
     alone[6].output_window = 1;
     alone[7].decoding = 1;
+    alone[8].realtime = true;
     for demands in alone {
         assert!(!demands.is_none(), "{demands:?}");
     }
@@ -256,6 +292,7 @@ fn a_prefill_is_held_to_the_input_alone() {
         input_window: 40,
         output_window: 400,
         decoding: 5,
+        realtime: true,
     };
     let input_alone = Demands {
         output_window: 0,
@@ -288,6 +325,7 @@ fn an_encoder_and_a_pair_beside_it_split_a_requests_demand() {
         input_window: 40,
         output_window: 400,
         decoding: 5,
+        realtime: false,
     };
     let the_media = Demands {
         input_window: 0,
@@ -331,6 +369,7 @@ fn the_demands_stand_in_a_hosts_order_each_with_its_stage() {
         UnmetDemand::Pipeline,
         UnmetDemand::Window,
         UnmetDemand::Decoding,
+        UnmetDemand::Realtime,
     ];
     assert!(order.is_sorted());
     assert_eq!(
@@ -341,7 +380,162 @@ fn the_demands_stand_in_a_hosts_order_each_with_its_stage() {
             "references",
             "pipeline",
             "context-window",
-            "decoding"
+            "decoding",
+            "realtime"
         ]
     );
+}
+
+/// What a list's entry keeps of its workers ([`LeastStated`]). Workers
+/// that state one thing are judged by the entry as each of them is. Where
+/// two state another runtime, another way to decide a constraint or
+/// another pipeline, the entry states none, and meets no demand for one.
+/// It keeps the narrower window, and takes images and a realtime session
+/// only where both workers do. A list of no worker states nothing.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_lists_entry_keeps_what_every_worker_of_the_list_states() {
+    let worker = DemandFacts {
+        runtime: 7,
+        references: true,
+        host_pipeline: true,
+        window: 8_192,
+        decoding: 2,
+        realtime: true,
+    };
+    let alike = LeastStated::of([(true, worker), (true, worker), (true, worker)]);
+    assert_eq!((alike.vision, alike.facts), (true, worker));
+    assert_eq!(LeastStated::of([]), LeastStated::default());
+
+    let other = DemandFacts {
+        runtime: 8,
+        host_pipeline: false,
+        window: 4_096,
+        decoding: 3,
+        realtime: false,
+        ..worker
+    };
+    let mixed = LeastStated::of([(true, worker), (false, other)]);
+    let met = |demands: Demands| demands.met_by(mixed.vision, mixed.facts);
+    let none = Demands::default();
+    assert!(met(none), "a request that demands nothing");
+    for runtime in [7, 8] {
+        assert!(!met(Demands { runtime, ..none }), "two runtimes");
+    }
+    for decoding in [2, 3] {
+        assert!(!met(Demands { decoding, ..none }), "two ways to decide");
+    }
+    for references in [References::Any, References::Caller, References::Worker] {
+        let asked = Demands { references, ..none };
+        assert!(!met(asked), "two pipelines: {references:?}");
+    }
+    let fits = Demands {
+        input_window: 4_096,
+        output_window: 4_096,
+        ..none
+    };
+    assert!(met(fits), "the narrower window holds the request");
+    let over = Demands {
+        input_window: 4_097,
+        ..none
+    };
+    assert!(!met(over), "a token over the narrower window");
+    assert!(!met(Demands {
+        vision: true,
+        ..none
+    }));
+    assert!(!met(Demands {
+        realtime: true,
+        ..none
+    }));
+
+    // A worker that states no window takes a request of any size, and
+    // leaves the window of the one that states one.
+    let open = DemandFacts {
+        window: 0,
+        ..worker
+    };
+    let one_window = LeastStated::of([(true, open), (true, worker), (true, open)]);
+    assert_eq!(one_window.facts.window, 8_192);
+    assert_eq!(
+        LeastStated::of([(true, open), (true, open)]).facts.window,
+        0
+    );
+}
+
+/// A demand a list's entry meets is met by each worker of the list. The
+/// lists are 2,000 of one to four workers, drawn from every value the
+/// case gives a fact, and the demands are every one of 864 over the same
+/// values. A list whose workers state one thing is judged by its entry as
+/// each of them is: there the entry's word is the walk's.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_demand_a_lists_entry_meets_is_met_by_each_worker_of_the_list() {
+    const WINDOWS: [u32; 3] = [0, 4_096, 8_192];
+    const NUMBERS: [u8; 3] = [0, 1, 2];
+    // A worker by the digits of `draw`: 432 workers.
+    let worker = |mut draw: usize| {
+        let mut digit = |base: usize| {
+            let digit = draw % base;
+            draw /= base;
+            digit
+        };
+        let facts = DemandFacts {
+            runtime: u32::from(NUMBERS[digit(3)]),
+            references: digit(2) == 1,
+            host_pipeline: digit(2) == 1,
+            window: WINDOWS[digit(3)],
+            decoding: NUMBERS[digit(3)],
+            realtime: digit(2) == 1,
+        };
+        (digit(2) == 1, facts)
+    };
+    let workers = 3 * 2 * 2 * 3 * 3 * 2 * 2;
+    // A request's demands by the digits of `draw`: 864 demands.
+    let demands = |mut draw: usize| {
+        let mut digit = |base: usize| {
+            let digit = draw % base;
+            draw /= base;
+            digit
+        };
+        Demands {
+            runtime: u32::from(NUMBERS[digit(3)]),
+            vision: digit(2) == 1,
+            references: [
+                References::None,
+                References::Any,
+                References::Caller,
+                References::Worker,
+            ][digit(4)],
+            input_window: [0, 4_096, 6_000][digit(3)],
+            output_window: [0, 5_000][digit(2)],
+            decoding: NUMBERS[digit(3)],
+            realtime: digit(2) == 1,
+        }
+    };
+    let demands: Vec<Demands> = (0..3 * 2 * 4 * 3 * 2 * 3 * 2).map(demands).collect();
+    let met_by =
+        |demand: &Demands, (vision, facts): (bool, DemandFacts)| demand.met_by(vision, facts);
+
+    let mut seed = 0x9E37_79B9_usize;
+    let mut drawn = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) & 0xFFFF_FFFF;
+        (seed >> 8) % workers
+    };
+    for list in 0..2_000 {
+        let list: Vec<_> = (0..=list % 4).map(|_| worker(drawn())).collect();
+        let entry = LeastStated::of(list.iter().copied());
+        for demand in &demands {
+            let each = list.iter().all(|stated| met_by(demand, *stated));
+            let by_entry = met_by(demand, (entry.vision, entry.facts));
+            assert!(!by_entry || each, "{demand:?} over {list:?}");
+        }
+    }
+    for one in (0..workers).map(worker) {
+        let entry = LeastStated::of([one, one, one]);
+        for demand in &demands {
+            let by_entry = met_by(demand, (entry.vision, entry.facts));
+            assert_eq!(by_entry, met_by(demand, one), "{demand:?} over {one:?}");
+        }
+    }
 }

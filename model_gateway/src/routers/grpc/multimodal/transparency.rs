@@ -5,39 +5,6 @@
 use llm_multimodal::{TransparencyPolicy, VisionPreProcessor};
 use smg_worker::identity::basic::RuntimeType;
 
-use crate::routers::common::snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt};
-
-/// The policy for the frames of a request to `model_id` served from the
-/// routing pools `pools`: the pools of the pipeline's mode, read as the
-/// selection reads them, so the workers resolved here are the workers that
-/// can be picked (the image wire dtype is resolved over the same pools).
-///
-/// Every worker of those pools shares one runtime in a deployment the router
-/// can match; that runtime's loader rule applies. A model whose workers in
-/// the pools mix runtimes, or has none there, keeps the frame as decoded,
-/// which is the behaviour before this policy existed: no engine family
-/// changes behaviour without being named below.
-pub(crate) fn engine_transparency_policy(
-    registry: &WorkerRegistry,
-    model_id: &str,
-    pools: &[RoutingPool],
-) -> TransparencyPolicy {
-    // One pool's snapshot after the other, nothing allocated: the shared
-    // runtime, or the frame as decoded as soon as two disagree.
-    let mut shared: Option<RuntimeType> = None;
-    for pool in pools {
-        for worker in registry.get_routing_pool(model_id, *pool).iter() {
-            let runtime = worker.metadata().spec.runtime_type;
-            match shared {
-                None => shared = Some(runtime),
-                Some(existing) if existing == runtime => {}
-                Some(_) => return TransparencyPolicy::KeepAlpha,
-            }
-        }
-    }
-    shared.map_or(TransparencyPolicy::KeepAlpha, runtime_transparency_policy)
-}
-
 /// The policy the frames of a request decode under: `engine` (the destination
 /// fleet's rule), unless the model's image processor takes the image as
 /// decoded and handles alpha itself ([`VisionPreProcessor::keeps_alpha`]).

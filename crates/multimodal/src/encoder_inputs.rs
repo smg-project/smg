@@ -14,6 +14,7 @@ use std::{
     collections::HashMap,
     fmt,
     mem::{size_of, size_of_val},
+    ops::Range,
     str::FromStr,
 };
 
@@ -1276,6 +1277,28 @@ impl ModelSpecificValue {
         }
     }
 
+    /// Where the rows `start..start + len` along the first dimension stand in
+    /// the data, with the shape they make: what [`Self::slice_first_dim`]
+    /// copies, read in place, under the same checks. `None` for a value with
+    /// no first dimension, which a slice keeps whole.
+    pub fn first_dim_span(&self, start: usize, len: usize) -> AnyhowResult<Option<FirstDimSpan>> {
+        let span = match self {
+            Self::Tensor { data, shape } => tensor_first_dim_span(data.len(), shape, start, len)?,
+            Self::IntTensor { data, shape } => {
+                tensor_first_dim_span(data.len(), shape, start, len)?
+            }
+            Self::UintTensor { data, shape } => {
+                tensor_first_dim_span(data.len(), shape, start, len)?
+            }
+            Self::IntVec(values) => span_1d(values.len(), start, len)?,
+            Self::UintVec(values) => span_1d(values.len(), start, len)?,
+            Self::FloatVec(values) => span_1d(values.len(), start, len)?,
+            Self::TupleVec(values) => span_1d(values.len(), start, len)?,
+            _ => return Ok(None),
+        };
+        Ok(Some(span))
+    }
+
     /// Stack per-item values along their first dimension. A scalar has no
     /// item dimension: it must be the same in every part and is kept once.
     pub(crate) fn concat_first_dim(parts: &[&Self]) -> AnyhowResult<Self> {
@@ -1428,12 +1451,33 @@ fn concat_vecs<'a, T: Clone + 'a>(
     Ok(joined)
 }
 
+/// The rows of a value along its first dimension: the range of its data they
+/// hold and the shape they make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstDimSpan {
+    /// The positions of the rows in the value's flat data.
+    pub elements: Range<usize>,
+    /// The shape of the rows: the value's own, with the first dimension cut
+    /// to the rows asked.
+    pub shape: Vec<usize>,
+}
+
 fn slice_tensor_first_dim<T: Clone>(
     data: &[T],
     shape: &[usize],
     start: usize,
     len: usize,
 ) -> AnyhowResult<(Vec<T>, Vec<usize>)> {
+    let span = tensor_first_dim_span(data.len(), shape, start, len)?;
+    Ok((data[span.elements].to_vec(), span.shape))
+}
+
+fn tensor_first_dim_span(
+    total: usize,
+    shape: &[usize],
+    start: usize,
+    len: usize,
+) -> AnyhowResult<FirstDimSpan> {
     let first_dim = *shape
         .first()
         .ok_or_else(|| anyhow::anyhow!("cannot slice scalar tensor"))?;
@@ -1458,22 +1502,37 @@ fn slice_tensor_first_dim<T: Clone>(
         .checked_add(data_len)
         .ok_or_else(|| anyhow::anyhow!("tensor data end overflow"))?;
     anyhow::ensure!(
-        data_end <= data.len(),
-        "tensor slice data range {data_start}..{data_end} exceeds {}",
-        data.len()
+        data_end <= total,
+        "tensor slice data range {data_start}..{data_end} exceeds {total}"
     );
     let mut new_shape = shape.to_vec();
     new_shape[0] = len;
-    Ok((data[data_start..data_end].to_vec(), new_shape))
+    Ok(FirstDimSpan {
+        elements: data_start..data_end,
+        shape: new_shape,
+    })
 }
 
 fn slice_1d<T>(values: &[T], start: usize, len: usize) -> AnyhowResult<&[T]> {
+    Ok(&values[range_1d(values.len(), start, len)?])
+}
+
+fn span_1d(values_len: usize, start: usize, len: usize) -> AnyhowResult<FirstDimSpan> {
+    Ok(FirstDimSpan {
+        elements: range_1d(values_len, start, len)?,
+        shape: vec![len],
+    })
+}
+
+fn range_1d(values_len: usize, start: usize, len: usize) -> AnyhowResult<Range<usize>> {
     let end = start
         .checked_add(len)
         .ok_or_else(|| anyhow::anyhow!("slice range overflow"))?;
-    values
-        .get(start..end)
-        .ok_or_else(|| anyhow::anyhow!("slice range {start}..{end} exceeds {}", values.len()))
+    anyhow::ensure!(
+        end <= values_len,
+        "slice range {start}..{end} exceeds {values_len}"
+    );
+    Ok(start..end)
 }
 
 /// Preprocessed encoder inputs ready for model consumption.
@@ -1662,6 +1721,84 @@ mod tests {
     use ndarray::Array4;
 
     use super::*;
+
+    /// A span names the rows a slice copies, with the shape and the error a
+    /// slice has, and none for a value with no first dimension.
+    #[test]
+    fn a_span_names_the_rows_a_slice_copies() {
+        let values = [
+            ModelSpecificValue::Tensor {
+                data: (0..12).map(|v| v as f32).collect(),
+                shape: vec![3, 2, 2],
+            },
+            ModelSpecificValue::IntTensor {
+                data: (0..6).collect(),
+                shape: vec![3, 2],
+            },
+            ModelSpecificValue::UintTensor {
+                data: (0..3).collect(),
+                shape: vec![3],
+            },
+            ModelSpecificValue::IntVec(vec![4, 5, 6]),
+            ModelSpecificValue::UintVec(vec![4, 5, 6]),
+            ModelSpecificValue::FloatVec(vec![4.0, 5.0, 6.0]),
+            ModelSpecificValue::TupleVec(vec![(1, 2), (3, 4), (5, 6)]),
+        ];
+        for value in &values {
+            for (start, len) in [(0, 1), (1, 2), (2, 1), (3, 0)] {
+                let span = value.first_dim_span(start, len).unwrap().unwrap();
+                let sliced = value.slice_first_dim(start, len).unwrap();
+                let rows = match (value, &sliced) {
+                    (
+                        ModelSpecificValue::Tensor { data, .. },
+                        ModelSpecificValue::Tensor { data: cut, shape },
+                    ) => (data[span.elements.clone()] == cut[..], shape),
+                    (
+                        ModelSpecificValue::IntTensor { data, .. },
+                        ModelSpecificValue::IntTensor { data: cut, shape },
+                    ) => (data[span.elements.clone()] == cut[..], shape),
+                    (
+                        ModelSpecificValue::UintTensor { data, .. },
+                        ModelSpecificValue::UintTensor { data: cut, shape },
+                    ) => (data[span.elements.clone()] == cut[..], shape),
+                    (ModelSpecificValue::IntVec(data), ModelSpecificValue::IntVec(cut)) => {
+                        (data[span.elements.clone()] == cut[..], &span.shape)
+                    }
+                    (ModelSpecificValue::UintVec(data), ModelSpecificValue::UintVec(cut)) => {
+                        (data[span.elements.clone()] == cut[..], &span.shape)
+                    }
+                    (ModelSpecificValue::FloatVec(data), ModelSpecificValue::FloatVec(cut)) => {
+                        (data[span.elements.clone()] == cut[..], &span.shape)
+                    }
+                    (ModelSpecificValue::TupleVec(data), ModelSpecificValue::TupleVec(cut)) => {
+                        (data[span.elements.clone()] == cut[..], &span.shape)
+                    }
+                    other => panic!("a slice changed the kind: {other:?}"),
+                };
+                assert!(rows.0, "{value:?} rows {start}+{len}");
+                assert_eq!(rows.1, &span.shape, "{value:?} rows {start}+{len}");
+            }
+            for (start, len) in [(2, 2), (4, 0), (usize::MAX, 1)] {
+                assert_eq!(
+                    value.first_dim_span(start, len).unwrap_err().to_string(),
+                    value.slice_first_dim(start, len).unwrap_err().to_string(),
+                    "{value:?} rows {start}+{len}"
+                );
+            }
+        }
+        let scalar = ModelSpecificValue::IntTensor {
+            data: vec![1],
+            shape: vec![],
+        };
+        assert_eq!(
+            scalar.first_dim_span(0, 1).unwrap_err().to_string(),
+            "cannot slice scalar tensor"
+        );
+        assert_eq!(
+            ModelSpecificValue::Int(3).first_dim_span(0, 1).unwrap(),
+            None
+        );
+    }
 
     /// The parser's table: each wire name and its common spellings parse in
     /// their canonical, upper and mixed case and with surrounding whitespace;

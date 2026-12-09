@@ -497,6 +497,7 @@ fn tell(stage: &dyn Lifecycle) {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         },
     );
     stage.on_released(&lease, ReleaseReason::ClientGone);
@@ -629,6 +630,41 @@ fn an_adapter_hands_the_kinds_the_row_lists_and_no_other() {
     }
 }
 
+/// An issue whose pick names no worker for its first target is forwarded
+/// to no plugin, by a scorer's adapter or a picker's. A controller lends
+/// such a pick with one issue alone: that of a pair's decode side it
+/// restored under a prefill that had ended. A pick that names its first
+/// target is forwarded, and so is the dispatch of either.
+#[test]
+fn an_issue_whose_pick_names_no_first_worker_is_forwarded_to_no_plugin() {
+    let issued = |first: u64| {
+        let mut targets = Targets::new();
+        for id in [first, 9] {
+            targets.push(Target {
+                id: WorkerId(id),
+                ..Target::default()
+            });
+        }
+        Decision::Pick(Pick {
+            targets,
+            ..Pick::default()
+        })
+    };
+    let lease = Lease {
+        side: Side::Decode,
+        ..Lease::default()
+    };
+    for as_picker in [false, true] {
+        let heard = Told::listing(EventSet::ALL);
+        let stage = staged(as_picker, &heard, None);
+        stage.on_decision_issued(&lease, &issued(0));
+        assert_eq!(heard.told(), [0; 6], "{}", role(as_picker));
+        stage.on_decision_issued(&lease, &issued(7));
+        stage.on_dispatched(&lease, &Target::default(), Side::Decode, 0);
+        assert_eq!(heard.told(), [1, 1, 0, 0, 0, 0], "{}", role(as_picker));
+    }
+}
+
 /// Of the scorers and pickers made through one binder one forwards, the
 /// first made, and every scorer and picker of a plugin that hears says it
 /// needs the lifecycle's calls, the forwarding one or not. A plugin that
@@ -756,6 +792,22 @@ impl Loaded for Loads {
         let plugin = Arc::clone(&self.0);
         Box::new(move || Arc::clone(&plugin))
     }
+}
+
+/// A catalog keeps each plugin its host hands it for an operator's read
+/// of it, and the stock catalog holds none. The read tries this crate's
+/// kinds: a plugin of another kind, as the double of these cases is, is
+/// shown by its name with nothing read, and the controller's snapshot
+/// tells it by that name alone.
+#[cfg(feature = "controller")]
+#[test]
+fn a_catalog_shows_a_plugin_of_no_kind_it_reads_by_its_name_alone() {
+    let mut catalog = StageRegistry::builtin();
+    assert_eq!(catalog.plugins_shown().count(), 0, "the stock catalog");
+    let loaded = Arc::new(Loads(Told::listing(EventSet::NONE)));
+    catalog.plugin(&loaded).expect("a free name");
+    let shown: Vec<_> = catalog.plugins_shown().collect();
+    assert_eq!(shown, [("told", None)]);
 }
 
 /// A plugin that a document names in its `plugins` block meets the checks

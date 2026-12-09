@@ -1,5 +1,5 @@
 //! A store that follows a controller's watch of its workers: a gateway's
-//! side of `WatchWorkers` (design 5.2), for a host that decides against a
+//! side of `WatchWorkers` (design 11), for a host that decides against a
 //! standalone controller and keeps what it was last told.
 //!
 //! A [`Watcher`] takes a snapshot's rows at its last page
@@ -23,6 +23,14 @@
 //! the object of each row stands when the event that told it returns, and
 //! the host follows nothing behind the watch.
 //!
+//! **A row another gateway alone reaches.** A watch tells every row, also
+//! one that names another gateway as the one that dials it. A watcher
+//! opened on a link tells the holder its host's own gateway first, from
+//! the subject the link's welcome echoes ([`Watcher::open_on`]). The
+//! holder keeps such a row in the copy and, as the one exception to the
+//! above, puts no object of it in the registry. A watcher opened on a
+//! bare client tells the holder nothing, and every row gets its object.
+//!
 //! **One stream at a time.** A stream is followed through the watcher
 //! ([`WatchStream`]), which borrows it: the watcher takes that stream's
 //! events and no other's, and opens its next stream only once this one is
@@ -45,17 +53,27 @@
 //! watcher takes nothing more of it. The next stream starts from a
 //! snapshot. What the store held stands until that snapshot's last page.
 
-use std::{future::Future, mem, sync::Arc, time::Instant};
+use std::{
+    future::Future,
+    mem,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use smg_worker::registry::Generation;
+use smg_worker::{
+    health::circuit_breaker::CircuitState,
+    identity::basic::{BasicWorker, Worker},
+    registry::Generation,
+};
 
 use crate::{
+    engine::view::{fingerprint, WorkerId},
     service::{
         client::{self, Client, Link, Watch},
-        proto::{self, worker_event::Event},
+        proto::{self, gateway_veto, worker_event::Event},
         protocol::told_rows::{self, Refused},
     },
-    store::{MemoryStore, Position, StoreCheckpoint, WorkerRow},
+    store::{MembershipChange, MemoryStore, Position, StoreCheckpoint, WorkerRow},
     worker_host::Objects,
 };
 
@@ -101,6 +119,58 @@ enum Stands {
     At(Position),
     /// The stream lost the place: nothing more of it is taken.
     LetGo,
+}
+
+/// Which workers' statuses an event's lay wrote on their objects: what the
+/// lift behind that lay reads ([`Watcher::lift`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Wrote {
+    /// None: a snapshot's page short of its last, a generation's needs, a
+    /// worker that left.
+    Nothing,
+    /// One worker's, by its record: the row an event of the tail tells, or
+    /// the one whose status it tells.
+    Row(WorkerId),
+    /// Every worker's: a snapshot's last page lays them all.
+    Every,
+}
+
+impl Wrote {
+    /// Whether the lay wrote the status of the worker under `row`.
+    fn names(self, row: WorkerId) -> bool {
+        match self {
+            Self::Nothing => false,
+            Self::Row(wrote) => wrote == row,
+            Self::Every => true,
+        }
+    }
+
+    /// What the lay of a tail's `change` wrote: the status of the row that
+    /// stands behind it. A removal leaves none.
+    fn of(change: &MembershipChange) -> Self {
+        match *change {
+            MembershipChange::Registered { id }
+            | MembershipChange::Replaced { new: id, .. }
+            | MembershipChange::StatusChanged { id, .. }
+            | MembershipChange::Relabelled { id }
+            | MembershipChange::Resized { id } => Self::Row(id),
+            MembershipChange::Removed { .. } => Self::Nothing,
+        }
+    }
+}
+
+/// Whether the circuit breaker of `worker` lets a request through: it is
+/// not open, by a read that moves nothing. False for a worker whose object
+/// is not the worker crate's own ([`BasicWorker`]): another kind of object
+/// states no breaker, and the crate says no veto of it.
+fn lets_through(worker: &dyn Worker) -> bool {
+    let object = worker.as_any().downcast_ref::<BasicWorker>();
+    object.is_some_and(|object| {
+        !matches!(
+            object.circuit_breaker.load().peek_state(),
+            CircuitState::Open
+        )
+    })
 }
 
 /// One store and its host's worker objects, written as a controller's
@@ -154,6 +224,26 @@ impl<G: Generation> WatchStream<'_, G> {
                 .take(&event, Instant::now())
                 .map(|()| true)
                 .map_err(WatchStreamEnd::Lost),
+            Ok(None) => Ok(false),
+            Err(error) => Err(WatchStreamEnd::Client(error)),
+        }
+    }
+
+    /// [`Self::next`] for the keeper of `link`, the link the stream was
+    /// opened on. Behind the event's lay it tells the link the key of each
+    /// row the lay put in the list or took out of it ([`Watcher::key`]).
+    /// Then it takes back the link's veto of the breaker's kind on each
+    /// worker whose status the lay wrote, where that worker's breaker lets
+    /// a request through again ([`Watcher::lift`]).
+    pub(crate) async fn next_lifting(&mut self, link: &Link) -> Result<bool, WatchStreamEnd> {
+        match self.watch.next().await {
+            Ok(Some(event)) => {
+                let laid = self.watcher.lay(&event, Instant::now());
+                let wrote = laid.map_err(WatchStreamEnd::Lost)?;
+                self.watcher.key(link, &event, wrote);
+                self.watcher.lift(link, wrote);
+                Ok(true)
+            }
             Ok(None) => Ok(false),
             Err(error) => Err(WatchStreamEnd::Client(error)),
         }
@@ -239,7 +329,21 @@ impl<G: Generation> Watcher<G> {
     }
 
     /// Opens the watch as [`Self::open`] does, on the link's channel.
+    ///
+    /// The holder is told its host's own gateway ahead of the stream: the
+    /// key of the subject the link's welcome echoes, as the controller
+    /// keys that gateway. A row that names another gateway then gets no
+    /// object in the host's registry, and stays in the copy.
+    ///
+    /// The holder learns it here and nowhere else. A link that never had
+    /// a session echoes no subject. So a watch opened ahead of its link's
+    /// first welcome tells the holder nothing. Each row of that stream
+    /// gets its object, and keeps it until the row is put again. The
+    /// crate's keeper opens its watch behind a session's welcome.
     pub async fn open_on(&mut self, link: &Link) -> Result<WatchStream<'_, G>, client::Error> {
+        if let Some(own) = link.gateway() {
+            self.objects.follow_as(own);
+        }
         self.open_with(|request| link.watch_workers(request)).await
     }
 
@@ -284,6 +388,12 @@ impl<G: Generation> Watcher<G> {
     /// Every later event of it is refused until the next stream, which
     /// starts from a snapshot.
     fn take(&mut self, told: &proto::WorkerEvent, now: Instant) -> Result<(), WatchPositionLost> {
+        self.lay(told, now).map(|_| ())
+    }
+
+    /// [`Self::take`], with which workers' statuses the lay wrote on their
+    /// objects: what a lift behind it reads ([`Self::lift`]).
+    fn lay(&mut self, told: &proto::WorkerEvent, now: Instant) -> Result<Wrote, WatchPositionLost> {
         let taken = self.taken(told, now);
         if taken.is_err() {
             self.stands = Stands::LetGo;
@@ -291,7 +401,71 @@ impl<G: Generation> Watcher<G> {
         taken
     }
 
-    fn taken(&mut self, told: &proto::WorkerEvent, now: Instant) -> Result<(), WatchPositionLost> {
+    /// Tells `link` the registration key of each row the lay of `told` put
+    /// in the store's list, and each row that lay took out of it: what the
+    /// link's pages state beside a worker ([`Link::key_row`]). A key is
+    /// told as its fingerprint, by the crate's one function, off the row
+    /// the event states. A snapshot's last page, which `wrote` says laid
+    /// every row, tells the store's list whole ([`Link::key_rows`]). A row
+    /// changed in place keeps its id and its key, and a status moves
+    /// neither: both tell nothing.
+    ///
+    /// All of it on the task that follows the watch, behind a lay that the
+    /// store took: no request's road reads any of it.
+    fn key(&self, link: &Link, told: &proto::WorkerEvent, wrote: Wrote) {
+        let keyed = |row: &proto::WorkerRow| {
+            let key = fingerprint(row.registration_key.as_bytes());
+            (WorkerId(row.id), key)
+        };
+        match told.event.as_ref() {
+            Some(Event::Snapshot(_)) if wrote == Wrote::Every => link.key_rows(self.store.keyed()),
+            Some(Event::Registered(row)) => link.key_row(None, Some(keyed(row))),
+            Some(Event::Replaced(replaced)) => {
+                let left = replaced.old.as_ref().map(|old| WorkerId(old.id));
+                link.key_row(left, replaced.new.as_ref().map(keyed));
+            }
+            Some(Event::Removed(removed)) => link.key_row(Some(WorkerId(removed.worker_id)), None),
+            _ => {}
+        }
+    }
+
+    /// Takes back the veto of the breaker's kind that `link` holds on a
+    /// worker whose status the lay behind `wrote` put on its object, where
+    /// that worker's circuit breaker lets a request through again.
+    ///
+    /// The veto says that the host's own breaker refuses the worker
+    /// ([`Link::say_breaker_vetoes`]), and it stands for what was left of
+    /// the breaker's open window. The registry puts an open breaker on
+    /// trial where its worker's status turns ready, ahead of that window:
+    /// a status the watch tells is such a write, and it is this watcher's
+    /// own. So the lift follows the breaker and not the status. It is said
+    /// behind every lay that wrote the worker's status, and only where the
+    /// breaker is not open. A write that leaves the breaker open says
+    /// nothing, and the veto stands to its end.
+    ///
+    /// One load where the host did not turn the saying on. Else one lock
+    /// of the link for the vetoes that stand, and for each the lay wrote
+    /// one read of the worker's breaker, which moves nothing. All of it on
+    /// the task that follows the watch: no request's road reads any of it.
+    /// A worker the holder holds no object for says nothing.
+    fn lift(&self, link: &Link, wrote: Wrote) {
+        if wrote == Wrote::Nothing || !link.says_breaker_vetoes() {
+            return;
+        }
+        for row in link.breaker_vetoes() {
+            let through = |object: Arc<dyn Worker>| lets_through(object.as_ref());
+            if wrote.names(row) && self.objects.object_of(row).is_some_and(through) {
+                // A lift is never refused: the kind is named.
+                let _ = link.veto(row, gateway_veto::Kind::Breaker, Duration::ZERO);
+            }
+        }
+    }
+
+    fn taken(
+        &mut self,
+        told: &proto::WorkerEvent,
+        now: Instant,
+    ) -> Result<Wrote, WatchPositionLost> {
         let at = Position {
             seq: told.seq,
             term: told.term,
@@ -308,17 +482,22 @@ impl<G: Generation> Watcher<G> {
                 if at.seq <= held.seq || at.term < held.term {
                     return Err(WatchPositionLost::Order);
                 }
-                if !matches!(event, Event::Needs(_)) {
-                    let (epoch, change, row) = told_rows::told_change(told, now).map_err(unread)?;
+                let wrote = if matches!(event, Event::Needs(_)) {
+                    Wrote::Nothing
+                } else {
+                    let (epoch, change, row) =
+                        told_rows::followed_change(told, now).map_err(unread)?;
+                    let wrote = Wrote::of(&change);
                     // A change that does not fit writes nothing, and one
                     // at the epoch the store held already moves none: the
                     // holder says whether the store took it.
                     if !self.objects.follow_at(&self.store, at, epoch, change, row) {
                         return Err(WatchPositionLost::Apart);
                     }
-                }
+                    wrote
+                };
                 self.stands = Stands::At(at);
-                Ok(())
+                Ok(wrote)
             }
             None => Err(WatchPositionLost::Unread {
                 path: "event",
@@ -327,14 +506,15 @@ impl<G: Generation> Watcher<G> {
         }
     }
 
-    /// Keep a snapshot's pages until the last, then apply its rows together.
+    /// Keep a snapshot's pages until the last, then apply its rows together:
+    /// the last page's lay writes every worker's status.
     fn page(
         &mut self,
         at: Position,
         epoch: u64,
         page: &proto::WorkerSnapshot,
         now: Instant,
-    ) -> Result<(), WatchPositionLost> {
+    ) -> Result<Wrote, WatchPositionLost> {
         // A snapshot starts where the watcher stands nowhere. A page at a
         // place held is out of its order: a stream that resumes is told
         // the tail or the controller's word, and no page follows the tail.
@@ -353,11 +533,11 @@ impl<G: Generation> Watcher<G> {
         for row in &page.workers {
             staged
                 .rows
-                .push(told_rows::told_row(row, now).map_err(unread)?);
+                .push(told_rows::followed_row(row, now).map_err(unread)?);
         }
         if !page.last {
             self.stands = Stands::Inside(staged);
-            return Ok(());
+            return Ok(Wrote::Nothing);
         }
         let cut = StoreCheckpoint {
             at,
@@ -369,7 +549,7 @@ impl<G: Generation> Watcher<G> {
         }
         self.snapshots += 1;
         self.stands = Stands::At(at);
-        Ok(())
+        Ok(Wrote::Every)
     }
 }
 

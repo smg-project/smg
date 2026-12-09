@@ -1,7 +1,25 @@
 //! A record made anew: the worker that left ahead of it, and the count of
-//! leaves it begins past.
+//! leaves it begins past. And two records whose counts stop the sweep that
+//! takes them out, made for the case of a host's upkeep.
 
 use super::*;
+
+#[cfg(debug_assertions)]
+impl Affinity {
+    /// Asks the records of two models and writes their counts of writes
+    /// left out: `u64::MAX` and one. For a table that holds no record of
+    /// either model: the two are made here, the map alone holds them, and
+    /// they hold no place. The sweep that takes the two out adds their
+    /// counts, and a build that checks overflow panics there. The two are
+    /// out of the map by then, so the next sweep runs whole. For the case
+    /// of a host's upkeep, which needs a sweep that panics once.
+    pub(in crate::engine::in_process) fn lone_records_past_the_bound(&self) {
+        for (model, left_out) in [(MODEL, u64::MAX), ("model-b", 1)] {
+            let record = self.record_of(model, 8, 1, false, None);
+            record.left_out.store(left_out, Ordering::Relaxed);
+        }
+    }
+}
 
 /// A worker that left behind a decision's read of the record is given no
 /// place where the write meets a record made anew: the list's table was

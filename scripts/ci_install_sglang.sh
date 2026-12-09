@@ -88,15 +88,19 @@ else
 
     # Install mooncake for SGLang PD disaggregation (KV transfer)
     # Mooncake's native transfer engine requires InfiniBand/RDMA libraries at runtime.
-    # Package and pin track upstream sglang v0.5.21 CI on the cu13 stack
-    # (cuda13 wheel variant + nvrtc, since torch 2.13 defaults to CUDA 13):
+    # Package and nvrtc companion track upstream sglang v0.5.21 CI on the cu13
+    # stack (cuda13 wheel variant + nvrtc, since torch 2.13 defaults to CUDA 13):
     # https://github.com/sgl-project/sglang/blob/v0.5.21/scripts/ci/cuda/ci_install_dependency.sh
+    # Pinned to 0.3.14 (ahead of upstream's 0.3.12.post1) so TcpTransport uses
+    # fixed pooled lanes by default under MC_FORCE_TCP=1; 0.3.12.post1 opened
+    # short-lived sockets per transfer and exhausted Linux ephemeral ports in
+    # TIME_WAIT during multi-topology PD suites.
     echo "Installing mooncake system dependencies..."
     bash "${SCRIPT_DIR}/ci_apt_mirror.sh"
     $RETRY 3 10 $SUDO apt-get update -qq
     $RETRY 3 10 $SUDO apt-get install -y --no-install-recommends libnuma-dev libibverbs-dev libibverbs1 ibverbs-providers ibverbs-utils
     echo "Installing mooncake..."
-    $RETRY 3 10 uv pip install mooncake-transfer-engine-cuda13==0.3.12.post1 nvidia-cuda-nvrtc
+    $RETRY 3 10 uv pip install "mooncake-transfer-engine-cuda13==0.3.14" nvidia-cuda-nvrtc
 fi
 
 # NIXL for SGLang PD disaggregation over NIXL (--disaggregation-transfer-backend

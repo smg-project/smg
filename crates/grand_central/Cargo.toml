@@ -72,6 +72,9 @@ smg-grpc-client = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 smg-worker = { workspace = true, optional = true }
 wfaas = { workspace = true, optional = true }
+# The hash of the ring a worker host lays over a generation's members (the
+# `worker-host` feature): the wire contract spells that ring by it.
+blake3 = { workspace = true, optional = true }
 # The header map a request's headers are read from (the `in-process` feature).
 http = { workspace = true, optional = true }
 # Worker discovery (the `discovery` feature): the discovery crate with its
@@ -90,7 +93,8 @@ metrics-exporter-prometheus = { version = "0.18.3", default-features = false, op
 # the build script writes from the contract files names both.
 prost = { workspace = true, optional = true }
 # The process TLS crypto provider, installed once before the first listener;
-# the gateway, the servicer and the mock worker install the same one.
+# the gateway, the servicer and the mock worker install the same one. And
+# the root store that the check of a dial's root file fills (`follower`).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
 tokio = { workspace = true, features = ["sync"], optional = true }
 tonic = { workspace = true, features = ["tls-ring"], optional = true }
@@ -187,12 +191,14 @@ controller = [
 # a pushed policy spec is applied in process (`operator`), and the host's
 # own engine decides (`in-process`). The blocking client drives its
 # connection on a runtime of its own, one worker thread
-# (`tokio/rt-multi-thread`).
+# (`tokio/rt-multi-thread`). The check of a dial's root file reads its
+# certificates into the TLS library's own store (`dep:rustls`).
 follower = [
     "in-process",
     "operator",
     "protocol",
     "worker-host",
+    "dep:rustls",
     "dep:tokio-stream",
     "tokio/fs",
     "tokio/rt-multi-thread",
@@ -215,6 +221,7 @@ kubernetes = ["dep:k8s-openapi", "dep:kube", "tokio/rt"]
 # gRPC connector.
 worker-host = [
     "dep:async-trait",
+    "dep:blake3",
     "dep:smg-worker",
     "dep:tokio",
     "dep:tracing",
@@ -235,10 +242,13 @@ discovery = ["controller", "dep:smg-service-discovery"]
 # runtime. The engine's own task takes Tokio's timer, which that runtime
 # builds already. The owner of the trees a host lends starts a task and a
 # blocking task for its host (`tokio/rt`), which that runtime builds too.
+# The log lines of an admission's load limits go through the optional
+# tracing, which that runtime builds as well.
 in-process = [
     "dep:http",
     "dep:smg-worker",
     "dep:tokio",
+    "dep:tracing",
     "smg-worker/runtime",
     "tokio/macros",
     "tokio/rt",
@@ -345,6 +355,12 @@ required-features = ["controller"]
 [[example]]
 name = "in_process"
 required-features = ["in-process"]
+
+# A controller that dials its workers with a client of the program's own:
+# a client of a made-up protocol, handed to the controller's bind.
+[[example]]
+name = "own_client"
+required-features = ["controller"]
 
 # With no block here, Cargo finds a test program only at `tests/*.rs` and at
 # `tests/*/main.rs`. A program's root anywhere else under `tests/` takes a
