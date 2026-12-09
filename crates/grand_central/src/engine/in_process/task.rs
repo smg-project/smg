@@ -85,7 +85,11 @@ impl Loads {
 
     /// Keeps the newest snapshot of `feed` at hand, behind `tell`, which
     /// is handed it first: a decision reads no report of it in the
-    /// engine's snapshot until `tell` has ended.
+    /// engine's snapshot until `tell` has ended. A list first asked
+    /// between the telling and the keep enters its workers in its load
+    /// limits' pool with the reports of the snapshot before. They read the
+    /// newer reports at the next telling: as a rule the monitor's next
+    /// publication.
     fn keep(&self, feed: Option<&mut LoadReceiver>, tell: impl FnOnce(&LoadSnapshot)) {
         if let Some(feed) = feed {
             let newest = Arc::clone(&feed.borrow_and_update());
