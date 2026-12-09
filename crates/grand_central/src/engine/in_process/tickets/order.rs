@@ -201,6 +201,10 @@ impl Order {
     /// that wait no more as tickets wait, or more, and drop them first
     /// ([`Self::keep_lined`]). The rings then hold fewer than twice the
     /// tickets that wait, behind every filing.
+    ///
+    /// The filing tells the rings which tickets of the band wait still:
+    /// a tenant whose line holds, at its front, a ticket whose turn came
+    /// by arrival keeps no place by it ([`Rings::file`]).
     pub(super) fn join_line(&mut self, key: &Key, tenant: u64) {
         debug_assert!(self.arrivals.contains(key), "a ticket that waits no more");
         // Filed ahead of a ticket of its band: it joins no line.
@@ -212,8 +216,9 @@ impl Order {
         if rings.is_some_and(|rings| rings.len() >= most) {
             self.keep_lined();
         }
+        let (arrivals, band) = (&self.arrivals, key.0);
         let rings = self.tenants.get_or_insert_default();
-        rings.file(key.0 .0, key.1, tenant);
+        rings.file(band.0, key.1, tenant, |id| arrivals.contains(&(band, id)));
     }
 
     /// The rings drop every ticket that waits no more: one that the

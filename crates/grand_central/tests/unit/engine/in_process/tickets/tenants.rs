@@ -788,9 +788,10 @@ fn a_ticket_that_joins_a_line_alone_has_the_rings_drop_what_went() {
 
 /// The rings hold fewer than twice the tickets that wait. One tenant's
 /// tickets take their turns by arrival, one a wake, between two lists of
-/// their host: the line keeps each. A filing that finds as many of those
-/// in the rings as tickets wait has the rings drop them first. One that
-/// finds fewer drops none.
+/// their host: the line keeps each. A filing of another tenant that finds
+/// as many of those in the rings as tickets wait has the rings drop them
+/// first. One that finds fewer drops none. The tenant's own filing would
+/// drop them from its line at once ([`Rings::file`]).
 #[test]
 fn the_rings_hold_fewer_than_twice_the_tickets_that_wait() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
@@ -806,13 +807,14 @@ fn the_rings_hold_fewer_than_twice_the_tickets_that_wait() {
     assert_eq!(lined(&tickets), Some(4), "two that wait, two that went");
     // Three tickets wait with the new one: four in the rings are under
     // twice that less one, and stay.
-    let [fifth] = filed(&tickets, &spec, now, [of_tenant(5, A)]);
+    let [fifth] = filed(&tickets, &spec, now, [of_tenant(5, B)]);
     assert_eq!(lined(&tickets), Some(5));
     by_arrival(third);
     // Three wait again, and the rings hold five: the three that went go.
-    let [sixth] = filed(&tickets, &spec, now, [of_tenant(6, A)]);
+    let [sixth] = filed(&tickets, &spec, now, [of_tenant(6, B)]);
     assert_eq!(lined(&tickets), Some(3), "the three that wait");
-    assert_eq!(ring(&tickets), Some(vec![fourth]), "one line, its front");
+    let fronts = Some(vec![fourth, fifth]);
+    assert_eq!(ring(&tickets), fronts, "two lines, each one's front");
     let mut waiting = vec![fourth, fifth, sixth];
     let mut turns = Vec::new();
     while let Some(id) = next_turn(&tickets, &spec, &waiting, now) {
@@ -979,12 +981,12 @@ fn a_pushed_document_that_moves_a_ticket_of_no_line_lines_no_ticket_ahead_of_a_l
 }
 
 /// Where two `tenant-fair` queues meet in a third, a tenant that stands in
-/// both keeps the later of its two places, whichever of its tickets the
-/// push moves first ([`Rings::moved`]). Two tenants wait in both queues,
-/// and the first one is next in each. Behind the push the first tenant
-/// takes the next turn, and the two take turns on.
+/// both and took no turn keeps the earlier of its two places, whichever
+/// of its tickets the push moves first ([`Rings::met`]). Two tenants wait
+/// in both queues, and the first one is next in each. Behind the push the
+/// first tenant takes the next turn, and the two take turns on.
 #[test]
-fn a_pushed_document_that_joins_two_queues_gives_a_tenant_the_later_of_its_places() {
+fn a_pushed_document_that_joins_two_queues_gives_a_tenant_the_earlier_of_its_places() {
     let entries = [
         ((UPPER, UPPER), QueueOrder::TenantFair),
         ((BAND, BAND), QueueOrder::TenantFair),
@@ -1032,9 +1034,9 @@ fn a_pushed_document_that_joins_queues_gives_a_lone_tenant_no_second_turn() {
 }
 
 /// A tenant that stands in two of the queues that a push joins, and took
-/// a turn in one, stands where that turn sent it, its later place: the
-/// place it joined the other queue at gives it no turn ahead of a tenant
-/// that waited meanwhile ([`Rings::moved`]). Here the first tenant waits
+/// a turn in one, stands where that turn sent it: the place it joined
+/// the other queue at gives it no turn ahead of a tenant that waited
+/// meanwhile ([`Rings::met`]). Here the first tenant waits
 /// in the middle queue, and with two tickets in the upper one, where it
 /// takes a turn. The second tenant waits in the lower queue since ahead
 /// of that turn, and goes first behind the push.
@@ -1124,6 +1126,58 @@ fn a_pushed_document_reads_no_place_of_a_line_whose_tickets_wait_no_more() {
         let turns = turns_on(&tickets, &joined, vec![a_low, b_low], now);
         assert_eq!(turns, [a_low, b_low], "joined under {under}");
     }
+}
+
+/// A ticket that a tenant files in a second queue costs it no turn that
+/// the first queue owes it, where the two meet. Here the second tenant
+/// waits with two tickets in the lower queue ahead of the first tenant
+/// and takes a turn, so the next turn there is the first tenant's. The
+/// first tenant then files a ticket in the upper queue, which holds no
+/// other. The push joins the two queues under the upper queue's
+/// priority, or under another one: behind either, the first tenant takes
+/// the next turn.
+#[test]
+fn a_pushed_document_that_joins_two_queues_keeps_the_turn_a_tenant_is_owed() {
+    for under in [UPPER, UPPER + 10] {
+        let (tickets, spec, now) = (Tickets::default(), two_queues(), Instant::now());
+        let asked = [of_tenant(1, B), of_tenant(2, B), of_tenant(3, A)];
+        let [b1, b2, a1] = filed(&tickets, &spec, now, asked);
+        let went = next_turn(&tickets, &spec, &[b1, b2, a1], now);
+        assert_eq!(went, Some(b1), "the second tenant's turn");
+        let a2 = file_one(&tickets, &spec, now, of_band(UPPER, of_tenant(4, A)));
+        let joined = ordered(&[((BAND, under), QueueOrder::TenantFair)]).later();
+        tickets.pushing().applied(&joined, now);
+        let turns = turns_on(&tickets, &joined, vec![b2, a1, a2], now);
+        assert_eq!(turns, [a1, b2, a2], "joined under {under}");
+    }
+}
+
+/// A tenant keeps no place by a ticket whose turn came by its arrival.
+/// Such a ticket stands in its tenant's line until a pass drops it, or
+/// until its tenant files again: that filing drops it, and the tenant
+/// joins the ring's back, as one that left the ring does. Here the first
+/// tenant's only ticket takes its turn by arrival, between two worker
+/// lists, and the tenant files again. It stands behind the second
+/// tenant, which waited meanwhile, and takes its turn behind it.
+#[test]
+fn a_tenant_that_files_again_takes_no_place_of_a_ticket_that_had_its_turn() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let asked = [of_tenant(1, A), of_tenant(2, B)];
+    let [gone, waits] = filed(&tickets, &spec, now, asked);
+    spec.pool().unlisted.set(true);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, gone), Some(Wait::Now), "by its arrival");
+    assert_eq!(ring(&tickets), Some(vec![gone, waits]), "its line keeps it");
+    let again = file_one(&tickets, &spec, now, of_tenant(3, A));
+    assert_eq!(
+        ring(&tickets),
+        Some(vec![waits, again]),
+        "at the ring's back"
+    );
+    let later = fair().later();
+    tickets.pushing().applied(&later, now);
+    let turns = turns_on(&tickets, &later, vec![waits, again], now);
+    assert_eq!(turns, [waits, again]);
 }
 
 /// Under a controller the ring is the fleet's: one tenant's requests
