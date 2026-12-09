@@ -1513,7 +1513,8 @@ mod under_a_share_of_auto {
     use crate::{
         app_context::AppContext,
         config::types::{DiscoveryConfig, KubernetesDiscoveryConfig},
-        server::start_discovery,
+        mesh::discovery::MeshDiscoveryConfig,
+        server::{start_discovery, watch_handed},
     };
 
     /// A gateway whose registry reads ready, its engine, and the probe
@@ -1712,10 +1713,12 @@ mod under_a_share_of_auto {
     /// it, with peers of its own and no discovery: the watch takes no state
     /// of that mesh, so it writes no member of it, and the start says the
     /// count's lines and no line of the mesh's discovery. The case runs
-    /// where no client's settings can be inferred, as on a hosted runner:
-    /// there the start says, by the count's line, that the watch failed.
-    /// Where a host holds such settings the start would watch that cluster,
-    /// so the case ends ahead of it.
+    /// where no client's settings can be inferred: there the start says,
+    /// by the count's line, that the watch failed. Where a host holds such
+    /// settings, as a runner that is a pod of a cluster does, the start
+    /// would watch that cluster, so the case ends ahead of it. What the
+    /// watch is handed has a case for every runner
+    /// ([`the_watch_for_the_count_alone_is_handed_no_state_of_a_mesh`]).
     #[traced_test]
     #[tokio::test]
     async fn the_router_settings_watch_takes_no_state_of_a_callers_mesh() {
@@ -1740,6 +1743,36 @@ mod under_a_share_of_auto {
             assert!(!logs_contain(line), "no line of the mesh's discovery");
         }
         assert!(mesh.read().is_empty(), "no member written");
+    }
+
+    /// What the watch of router pods is handed, in each shape of a start.
+    /// The case reads no client's settings, so it runs on every runner.
+    /// The watch that the router settings name for a promised count runs
+    /// for the count alone where the server's own settings name no router
+    /// selector, left out or empty: it is handed no state of the mesh.
+    /// Where the server's own name a selector they stand, with the mesh's
+    /// state. With no count promised the server's own are handed as they
+    /// are, and with neither nothing is.
+    #[test]
+    fn the_watch_for_the_count_alone_is_handed_no_state_of_a_mesh() {
+        let named = |app: &str| MeshDiscoveryConfig {
+            router_selector: [("app".to_owned(), app.to_owned())].into(),
+            ..MeshDiscoveryConfig::default()
+        };
+        let (own, told) = (named("own"), named("told"));
+        let empty = MeshDiscoveryConfig::default();
+        let handed = |own: Option<&MeshDiscoveryConfig>, told: Option<&MeshDiscoveryConfig>| {
+            let mesh: smg_mesh::ClusterState = Arc::default();
+            let handed = watch_handed(own.cloned(), told.cloned(), Some(mesh));
+            handed.map(|(watch, mesh)| (watch.router_selector.get("app").cloned(), mesh.is_some()))
+        };
+        let of = |app: &str, mesh: bool| Some((Some(app.to_owned()), mesh));
+        assert_eq!(handed(None, Some(&told)), of("told", false));
+        assert_eq!(handed(Some(&empty), Some(&told)), of("told", false));
+        assert_eq!(handed(Some(&own), Some(&told)), of("own", true));
+        assert_eq!(handed(Some(&own), None), of("own", true));
+        assert_eq!(handed(Some(&empty), None), Some((None, true)));
+        assert_eq!(handed(None, None), None);
     }
 }
 

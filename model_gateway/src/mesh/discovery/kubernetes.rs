@@ -160,9 +160,20 @@ impl RouterPods {
     /// A list states every pod again, and no delete of one that went while
     /// the watch was away: the pods held go at its start, and no count is
     /// answered before its end.
+    ///
+    /// A list that ends with no pod held is said in a warning that names
+    /// the selector and the namespace. A gateway that runs as a pod stands
+    /// under its own selector, so such a list is likely a wrong selector or
+    /// namespace. The count reads 1 all the same.
     fn heard(&mut self, event: &Event<Pod>, config: &MeshDiscoveryConfig) -> Option<NonZeroU32> {
         match event {
             Event::Init => self.held.clear(),
+            Event::InitDone if self.held.is_empty() => warn!(
+                "The router selector '{}' matches no pod (namespace: {}): the count of \
+                 gateways reads 1, so this gateway takes the whole of a share of auto",
+                config.label_selector(),
+                config.namespace.as_deref().unwrap_or("any")
+            ),
             Event::InitDone => {}
             Event::Apply(pod) | Event::InitApply(pod) | Event::Delete(pod) => {
                 let uid = pod.metadata.uid.clone()?;

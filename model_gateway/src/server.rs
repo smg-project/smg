@@ -2242,11 +2242,12 @@ pub(crate) async fn start_observability_guarded(
 /// address runs no discovery, and nothing states it a count.
 ///
 /// The server's settings may hold no settings of the mesh-router
-/// discovery, as `ServerConfig::minimal` leaves them. Where the gateway's
-/// table then promised a standing engine a count, the router settings' own
-/// are read (`RouterConfig::router_watch`), as the command line reads
-/// them, for the count alone. Beside a mesh that such a caller runs, the
-/// watch writes no member: that mesh's peers are its caller's own. The
+/// discovery, as `ServerConfig::minimal` leaves them, or settings that
+/// name no router selector. Where the gateway's table then promised a
+/// standing engine a count, the router settings' own are read
+/// (`RouterConfig::router_watch`), as the command line reads them, for the
+/// count alone ([`watch_handed`]). Beside a mesh that such a caller runs,
+/// the watch writes no member: that mesh's peers are its caller's own. The
 /// table reads its promise from the same settings, so no start promises a
 /// count that no watch states. With no engine nothing is read there, and
 /// such a start runs no mesh-router discovery.
@@ -2277,13 +2278,11 @@ async fn start_discovery(
 
     // The engine that is promised a count and the watch that the router
     // settings name for it: both, or neither. With no engine nothing is
-    // read of them. That watch states the count alone: where the server's
-    // settings name no watch, a mesh that runs beside it hands it no state.
+    // read of them.
     let told = |engine| Some((engine, app_context.router_config.router_watch()?));
     let (engine, watch) = app_context.policy_registry.engine().and_then(told).unzip();
-    let mesh_cluster_state = mesh_cluster_state.filter(|_| mesh_discovery_config.is_some());
-    let mesh_discovery_config = mesh_discovery_config.or(watch);
-    if let Some(mesh_discovery_config) = mesh_discovery_config {
+    let handed = watch_handed(mesh_discovery_config, watch, mesh_cluster_state);
+    if let Some((mesh_discovery_config, mesh_cluster_state)) = handed {
         let hosts = engine.map(|engine| -> Box<dyn Fn(NonZeroU32) + Send> {
             Box::new(move |hosts| engine.set_hosts(hosts))
         });
@@ -2327,6 +2326,24 @@ async fn start_discovery(
         }
     }
     discovery_tasks
+}
+
+/// The settings that the watch of router pods runs under, and the state of
+/// a mesh that it writes. Where the router settings name a watch for a
+/// promised count (`told`) and the server's own settings name no router
+/// selector, that watch runs for the count alone: it is handed no state of
+/// a mesh that runs beside it. Anywhere else the server's own settings
+/// stand as they are, with the state of the mesh.
+fn watch_handed(
+    own: Option<MeshDiscoveryConfig>,
+    told: Option<MeshDiscoveryConfig>,
+    mesh: Option<ClusterState>,
+) -> Option<(MeshDiscoveryConfig, Option<ClusterState>)> {
+    let selects = own.as_ref().is_some_and(MeshDiscoveryConfig::is_enabled);
+    match told {
+        Some(told) if !selects => Some((told, None)),
+        _ => Some((own?, mesh)),
+    }
 }
 
 /// The job queue and the typed workflow engines, then the start-up jobs on
