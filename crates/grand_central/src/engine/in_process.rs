@@ -973,7 +973,8 @@ impl PoolMembers {
     /// nothing is kept. `None` where the list keeps no word yet.
     ///
     /// The placing call asks it ahead of a hold to the workers that meet a
-    /// demand (`place::single::unmet`). A gateway's list is one model's, so
+    /// demand (`place::single::demand::unmet`).
+    /// A gateway's list is one model's, so
     /// a word that names no place the rotation picks at alone says there
     /// that no pick would follow such a hold. A request of another model
     /// than the list's reads the same word, and is handed to its decision,

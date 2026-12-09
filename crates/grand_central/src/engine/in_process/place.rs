@@ -105,8 +105,10 @@
 mod asked;
 mod decode_again;
 mod encode;
+mod key_reads;
 mod overriding;
 mod pair;
+mod rule_places;
 mod single;
 pub(crate) mod target;
 
@@ -125,7 +127,11 @@ use smg_worker::{identity::basic::Worker, registry::Generation};
 
 #[cfg(feature = "follower")]
 pub use self::asked::{Asked, DecodeAsked};
-use self::single::{drawn_ahead, key_ahead, owing_ahead, place_ahead, single};
+use self::{
+    key_reads::{key_verdicts, states_key_read},
+    rule_places::{hold_ahead, hold_to_rule, taken_ahead},
+    single::{drawn_ahead, key_ahead, owing_ahead, place_ahead, single},
+};
 use super::{
     call::{Call, Named, ASKED_AGAIN},
     document::SingleFirst,
@@ -149,19 +155,17 @@ use crate::{
             AlonePick, DecideOutcome, DecisionRefused, Plain, Request, RequestMaker, TextKey,
             TokenKey,
         },
-        framework::{admission::FIRST, AloneAsks, PAIR_CANARIES},
+        framework::{admission::FIRST, AloneAsks},
         in_process::lists::LentList,
         prompt_hashes::{prompt_bytes_of, prompt_chars_of, PromptHashes},
         records::worker_id,
-        sticky_sessions::{DecodeVerdict, SessionVerdict},
+        sticky_sessions::SessionVerdict,
         view::{Constraints, Header, Identity, Phase, RequestFacts, WorkerId},
     },
     fresh_seed,
     policies::consistent_hashing::LentRing,
     store::GatewayId,
-    tracking::{
-        lease::ReleaseReason, placement::KeyReads, DecisionGuard, Encoders, KeyRead, Placement,
-    },
+    tracking::{lease::ReleaseReason, DecisionGuard, Encoders, KeyRead, Placement},
 };
 
 impl<'a> Made<'_, 'a> {
@@ -675,119 +679,6 @@ fn picked_own(decision: &Decision) -> Result<&Pick, Unplaced> {
     }
 }
 
-/// The two verdicts of a routing key that `decision` carries, and `None`
-/// where it placed nobody. The first is the profile of the pick where the
-/// pick's own verdict, its first side's, is one of the key. The second
-/// says whether the pair of the pick's first target carries one for the
-/// decode side.
-#[inline(always)]
-fn key_verdicts(decision: &Decision) -> Option<(Option<u16>, bool)> {
-    let pick = decision.pick()?;
-    let first = (pick.session_verdict != SessionVerdict::None).then_some(pick.trace.profile);
-    let decode = pick.targets.first().and_then(|target| target.pair);
-    let decode = decode.is_some_and(|pair| pair.decode_verdict != DecodeVerdict::NONE);
-    Some((first, decode))
-}
-
-/// States what the placement of a pair or of an encode request states of
-/// its request's routing key ([`Placement::key_read`]) into the guard its
-/// walk made for it ([`Placement::taken`]): where the last making derived
-/// the key from a source, the kind of that source for each side whose
-/// decision carries a verdict of the key under a picker of the profile's
-/// own ([`key_read_into`]).
-///
-/// `from` is the maker's own cell, read here and not ahead of the walk: a
-/// request with no key pays one test of it, and its ask carries nothing
-/// across the walk for the word. A keyed request pays that one test too
-/// under a document no sessions rule of which can override a picker: its
-/// making kept no source.
-///
-/// A single request's walk states nothing here: its guard is told the
-/// cell's kind beside its profile's word
-/// ([`DecisionGuard::tell_key_from`]), and its placement reads the
-/// decision's verdict where it is asked.
-#[inline(always)]
-fn states_key_read(
-    engine: Loaded<'_, '_>,
-    request: &PlaceRequest<'_>,
-    held: &mut DecisionGuard<&'static InProcess>,
-    from: &Cell<KeyRead>,
-) {
-    let from = from.get();
-    if from != KeyRead::NONE {
-        key_read_into(engine, request.model, held, from);
-    }
-}
-
-/// [`states_key_read`] of a request whose key came `from` a source: the
-/// word of the decision `held` holds, written into it. A side states
-/// `from` where its decision carries a verdict of the key
-/// ([`key_verdicts`]), so its sessions rule read it, and the side's picker
-/// picks by itself, so the rule stands over it as an override
-/// ([`Engine::placed_by_rule`](crate::engine::Engine::placed_by_rule) says
-/// which pickers leave the placement to the rule). A decision that placed
-/// nobody is stated nothing: its guard was made with no word.
-///
-/// Out of line: a request with no key holds nothing of it. A pair's
-/// decode side is judged one call further out
-/// ([`decode_key_read_into`]), so a request whose decode side carries no
-/// verdict saves no register for that side's lookup.
-#[inline(never)]
-fn key_read_into(
-    engine: Loaded<'_, '_>,
-    model: &str,
-    held: &mut DecisionGuard<&'static InProcess>,
-    from: KeyRead,
-) {
-    let Some((first, decode)) = key_verdicts(held.decision()) else {
-        return;
-    };
-    let framework = engine.document.spec.engine();
-    let first = first.is_some_and(|position| !framework.placed_by_rule(position));
-    let first = if first { from } else { KeyRead::NONE };
-    if decode {
-        return decode_key_read_into(engine, model, held, from, first);
-    }
-    held.set_key_read(KeyReads::of([first, KeyRead::NONE]));
-}
-
-/// [`key_read_into`] of a pair whose decode side carries a verdict of the
-/// key: that side is judged under the profile that ran it, and both
-/// sides' words are written, `first` as its caller judged it. The profile
-/// is the one the model's lookup answers, the lookup that labels the side
-/// first ([`pair::decode_label_under`]): the one the binding of `model`
-/// names for the side
-/// ([`Engine::decode_profile_of`](crate::engine::Engine::decode_profile_of)),
-/// and the canary's for a pair the binding's canary decided
-/// ([`Engine::canary_decode`](crate::engine::Engine::canary_decode)): one
-/// test under a spec no pair binding of which names a canary.
-///
-/// Where that lookup answers none, a request's facts choose among the
-/// model's pair bindings, and the walk borrows what a lookup by the
-/// request reads. The side states nothing here then: the call states its
-/// word behind the walk, where it labels the side by the request.
-#[inline(never)]
-fn decode_key_read_into(
-    engine: Loaded<'_, '_>,
-    model: &str,
-    held: &mut DecisionGuard<&'static InProcess>,
-    from: KeyRead,
-    first: KeyRead,
-) {
-    let framework = engine.document.spec.engine();
-    let named = framework.seat_flags() & PAIR_CANARIES != 0;
-    let pair = || held.decision().pick()?.targets.first()?.pair;
-    let canary = named && pair().is_some_and(|pair| pair.decode_placing.under_canary());
-    let position = if canary {
-        framework.canary_decode(model)
-    } else {
-        framework.decode_profile_of(model)
-    };
-    let overrides = position.is_some_and(|position| !framework.placed_by_rule(position));
-    let decode = if overrides { from } else { KeyRead::NONE };
-    held.set_key_read(KeyReads::of([first, decode]));
-}
-
 /// The workers of one target, as its caller's lists hold them: the worker
 /// the request goes to, and a pair's decode.
 pub(super) type Sides = (Arc<dyn Worker>, Option<Arc<dyn Worker>>);
@@ -943,84 +834,6 @@ pub(super) fn give_up(
     }
 }
 
-/// Holds the later asks of a call to the workers of `list` its route's
-/// rule takes: a single request's one list, or one of a pair's two, a
-/// list at a time. An encode request's pair is a pair here, with the items
-/// the request carries or with none, and its encoders' list never comes
-/// here. The rule is asked of every worker of `list`, ready or not, in the
-/// list's order, among the places its caller states for the list
-/// (`stated`, and every place for `None`). The places it takes are kept in
-/// `held`, ascending, each once: a single request's in its call
-/// ([`Call::admitted`]), and each of a pair's two beside the asks that are
-/// lent them ([`pair`]). It is asked of a list once a call, while the call
-/// holds no decision: behind the call's first decision none of whose
-/// targets can be sent to, whether it refused them or they were not ready,
-/// and behind a pair's or an encode request's first decision that sheds
-/// the request: as saturated, or with no endpoint or for a wait where the
-/// pair's own test sends it to the rule ([`pair::goes_to_the_rule`]). A
-/// request that
-/// states no rule keeps no places: its later asks are made over its lists
-/// whole. A rule that panics here leaves no lease behind. Out of line: a
-/// request whose first decision takes a target runs none of it. A single
-/// request under a picker that takes turns, or under a scorer that orders
-/// by its rows, is held ahead of its first
-/// ask ([`hold_ahead`]): where that hold kept places, this one finds them
-/// and asks nothing. Where it kept none and a decision named a worker,
-/// the rule took every worker then, and this hold asks it of the list a
-/// second time.
-///
-/// A worker that is not ready is asked too. A rule that takes no worker
-/// is so told from a rule whose workers are not ready: the first is the
-/// rule's own answer, and the second is the decision's, by the filter
-/// that left nobody.
-///
-/// Here the rule's workers are found behind the call's first ask that
-/// takes no target, so the two asks the call has left are made among
-/// them ([`ASKS`]). A call held ahead of its first ask makes all three
-/// among them ([`hold_ahead`]).
-///
-/// # Errors
-///
-/// The shed of a request whose rule takes no worker of the list
-/// ([`ShedReason::NoEndpoints`], under `admits`): a single request is
-/// asked no further decision. A pair's routine answers its first
-/// decision's shed in its place where that shed stands, or the shed of
-/// one decision more over the rule's prefills ([`pair::again`]).
-///
-/// [`ASKS`]: super::call::ASKS
-#[cold]
-#[inline(never)]
-fn hold_to_rule(
-    request: &PlaceRequest<'_>,
-    list: Option<LentList<'_>>,
-    stated: Option<&[u32]>,
-    held: &mut Option<Vec<u32>>,
-) -> Result<(), Unplaced> {
-    if held.is_some() || request.admits.is_none() {
-        return Ok(());
-    }
-    let workers = list.map_or(&[][..], |list| &list.workers[..]);
-    let takes = |worker: &Arc<dyn Worker>| admitted(request, worker.as_ref());
-    let places: Vec<u32> = match stated {
-        None => (0..)
-            .zip(workers)
-            .filter_map(|(place, worker)| takes(worker).then_some(place))
-            .collect(),
-        // A place past the list's end names no worker: the caller's
-        // places may be those of an older list.
-        Some(stated) => stated
-            .iter()
-            .copied()
-            .filter(|&place| workers.get(place as usize).is_some_and(takes))
-            .collect(),
-    };
-    if places.is_empty() {
-        return Err(shed_under_admits());
-    }
-    *held = Some(places);
-    Ok(())
-}
-
 /// The shed of a request whose route's rule takes no worker of its list:
 /// with no endpoint, under `admits`.
 const fn shed_under_admits() -> Unplaced {
@@ -1129,88 +942,6 @@ fn asked_on<'l>(
     }
     call.admitted = Some(places);
     Ok(None)
-}
-
-/// [`hold_to_rule`] ahead of a single request's first ask (`ruled`):
-/// the places of `list` whose worker the request's rule takes, kept in
-/// `call` where the rule refuses a worker of the list. The rule is asked
-/// of every worker, ready or not, in the list's order, each once. A rule
-/// that takes every worker keeps no places and allocates nothing: its
-/// request takes its list's turn, as one with no rule does, and the rule
-/// is asked of its pick. A rule that refuses a worker and takes another
-/// has its places kept in a list of their own, sized once for the list
-/// less the worker refused and filled as the rule answers. `rotation`
-/// says whether the request is held by the crate's own rotation, and by
-/// no other picker's word or a scorer's
-/// ([`Engine::turns_for`](crate::engine::framework::Engine::turns_for)):
-/// the call is marked with it ([`Call::held_by_rotation`]). A list of no
-/// worker has none to refuse: its request goes on to a decision.
-///
-/// # Errors
-///
-/// What [`taken_by_none`] answers for a request whose rule takes no
-/// worker of a list that holds one: its shed under the rule's name, or a
-/// fault of the read of the list's records.
-fn hold_ahead(
-    engine: Loaded<'static, '_>,
-    request: &PlaceRequest<'_>,
-    list: LentList<'_>,
-    call: &mut Call,
-    rotation: bool,
-) -> Result<(), Unplaced> {
-    let Some(places) = taken_ahead(request, list, None) else {
-        return Ok(());
-    };
-    if places.is_empty() {
-        return taken_by_none(engine, request, list);
-    }
-    call.admitted = Some(places);
-    call.held_by_rotation = rotation;
-    Ok(())
-}
-
-/// The places of `list` whose worker `request`'s rule takes, where the
-/// rule refuses a worker: the one read of a list ahead of a call's first
-/// ask, for a single request ([`hold_ahead`]) and for each of a pair's two
-/// lists ([`pair::Ahead`]). The rule is asked among the places `stated`
-/// for the list, in their order, and of every place for `None`: of each
-/// worker once, ready or not. `None` where it refuses none of them:
-/// nothing is allocated, and the list stands as it is lent. The places it
-/// takes are else kept in a list of their own, sized once for the places
-/// asked less the one refused and filled as the rule answers, and a list
-/// of no place says a rule that takes none. A stated place past the
-/// list's end names no worker: the rule is not asked of it, and it is no
-/// place the rule takes, as behind a first decision ([`hold_to_rule`]).
-///
-/// Inlined into each caller: a single request's hold then runs the scan
-/// as its own lines, with no stated place to test.
-#[inline(always)]
-fn taken_ahead(
-    request: &PlaceRequest<'_>,
-    list: LentList<'_>,
-    stated: Option<&[u32]>,
-) -> Option<Vec<u32>> {
-    let takes = |worker: &Arc<dyn Worker>| admitted(request, worker.as_ref());
-    let Some(stated) = stated else {
-        let mut asked = (0..).zip(&list.workers[..]);
-        // The first place the rule refuses: every place ahead of it is
-        // one the rule took.
-        let (refused, _) = asked.by_ref().find(|(_, worker)| !takes(worker))?;
-        // One worker is refused: the list less that one holds every place
-        // the rule can take, so no place kept grows it.
-        let mut places = Vec::with_capacity(list.workers.len() - 1);
-        places.extend(0..refused);
-        places.extend(asked.filter_map(|(place, worker)| takes(worker).then_some(place)));
-        return Some(places);
-    };
-    let takes = |place: &&u32| list.workers.get(**place as usize).is_some_and(takes);
-    let mut asked = stated.iter();
-    let refused = asked.by_ref().position(|place| !takes(&place))?;
-    // The same bound over the places stated: one of them is refused.
-    let mut places = Vec::with_capacity(stated.len() - 1);
-    places.extend(stated.iter().take(refused));
-    places.extend(asked.filter(takes));
-    Some(places)
 }
 
 /// The answer of [`hold_ahead`] for a request whose rule takes no worker
