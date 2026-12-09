@@ -172,7 +172,10 @@ pub(super) struct Call {
     /// (`hold_to_rule`), or from ahead of the first ask, as below. The
     /// call's asks behind them are held to them
     /// ([`Constraints::places`]). `None` until then, and for a
-    /// request with no rule. For a request that names its worker they are
+    /// request with no rule but one: a first attempt whose hard demand a
+    /// worker of its list fails is held to the places of the workers that
+    /// meet it, under the crate's own rotation, from ahead of the first
+    /// ask (`held_to_demand`). For a request that names its worker they are
     /// that worker's one place, from ahead of the call's first ask
     /// ([`target`]), and the rule is not asked of the list again. Under a
     /// picker that takes turns, and under a scorer that orders by its
@@ -186,7 +189,8 @@ pub(super) struct Call {
     /// [`Constraints::places`]: crate::engine::view::Constraints::places
     pub(super) admitted: Option<Vec<u32>>,
     /// Whether [`Self::admitted`] stands by the hold of the crate's own
-    /// rotation, ahead of the call's first ask (`hold_ahead`). That
+    /// rotation, ahead of the call's first ask (`hold_ahead` for a rule's
+    /// workers, `held_to_demand` for the ones that meet a demand). That
     /// ask's request is then picked among those places by the short path,
     /// where it is plain but for them ([`Made::held`]). Under a host's own
     /// picker that takes turns, and under a scorer that orders by its

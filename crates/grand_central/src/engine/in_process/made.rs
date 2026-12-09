@@ -360,8 +360,10 @@ impl<'r, 'a> Made<'r, 'a> {
     }
 
     /// What a request that the crate's own rotation held ahead of its
-    /// call's first ask states, with the places it was held to
-    /// (`hold_ahead`): `Some` where the request is plain but for those
+    /// call's first ask states, with the places it was held to: the
+    /// workers its route's rule takes (`hold_ahead`), or the ones that
+    /// meet its hard demand, where a copy of it that states none is asked
+    /// (`held_to_demand`). `Some` where the request is plain but for those
     /// places, by the one test of a plain request asked with none
     /// ([`plain_of`]). The engine's pass then picks among the workers at
     /// the places, and makes no whole decision
@@ -393,7 +395,10 @@ impl<'r, 'a> Made<'r, 'a> {
     /// A request that states a route's rule keeps nothing: its rule is
     /// asked at the walk, of a worker that is ready. Every request the
     /// rotation held to its rule's workers states one ([`Self::held`]),
-    /// and its pick over a list at rest reads no worker.
+    /// and its pick over a list at rest reads no worker. A request it
+    /// held to the workers that meet a demand states none, and no pick
+    /// of one comes here: the pass answers it whole, by the word of
+    /// every document whose call holds one (`held_to_demand`).
     pub(super) fn pick_read(&self, place: u32) {
         if self.request.admits.is_none() {
             let mut sent = self.sent.get();

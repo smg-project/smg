@@ -521,8 +521,9 @@ pub(super) fn charged(
 }
 
 /// The short path of a call's request that was held, ahead of its first
-/// ask, to the workers its route's rule takes, and is plain but for their
-/// places ([`Made::held`]): the place in `members` of the worker picked
+/// ask, to the workers its route's rule takes or to the ones that meet
+/// its hard demand, and is plain but for their places ([`Made::held`]).
+/// It answers the place in `members` of the worker picked
 /// among those at `places`, and the profile whose pick it is. `None` where
 /// the request takes the whole pass ([`decide`]), held to the places: one
 /// pick does not decide every request of the place of `model`, a worker of
@@ -556,7 +557,7 @@ pub(super) fn charged(
 /// ([`AloneAsks::SessionKeyByPicker`]): no maker is asked here, so a held
 /// request cannot say whether it states a key.
 ///
-/// Out of line: a request that states no rule runs none of it.
+/// Out of line: a request its call holds to no places runs none of it.
 #[inline(never)]
 pub(super) fn alone_among(
     own: Loaded<'_, '_>,

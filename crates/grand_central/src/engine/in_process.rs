@@ -967,6 +967,22 @@ impl PoolMembers {
         (**named == *model).then_some(*alone)
     }
 
+    /// The word the list keeps of its first model's single place
+    /// ([`Self::alone`]), whatever model a request is of: one read of what
+    /// stands. No name is compared, the document is asked nothing and
+    /// nothing is kept. `None` where the list keeps no word yet.
+    ///
+    /// The placing call asks it ahead of a hold to the workers that meet a
+    /// demand (`place::single::unmet`). A gateway's list is one model's, so
+    /// a word that names no place the rotation picks at alone says there
+    /// that no pick would follow such a hold. A request of another model
+    /// than the list's reads the same word, and is handed to its decision,
+    /// as it was.
+    #[inline]
+    fn alone_of_first(&self) -> Option<Option<AloneWord>> {
+        self.alone.get().map(|(_, alone, ..)| *alone)
+    }
+
     /// Whether the list keeps a word, of whatever model, that names no
     /// pick which decides that model's single place by itself
     /// ([`picks_alone`]). One read of what stands: no name is compared and
@@ -2112,10 +2128,10 @@ impl Loaded<'_, '_> {
 
     /// One pick under `profile` among the workers of `members` at
     /// `places`, ahead of a whole decision held to those places: the short
-    /// path of a call whose request was held to the workers its route's
-    /// rule takes ahead of its first ask ([`single::alone_among`]). The
-    /// places stand ascending, and one past the list's end names no
-    /// worker.
+    /// path of a call whose request was held ahead of its first ask to
+    /// the workers its route's rule takes, or to the ones that meet its
+    /// hard demand ([`single::alone_among`]). The places stand ascending,
+    /// and one past the list's end names no worker.
     ///
     /// It is the pass a plain request's refused turn takes, over those
     /// places alone ([`among_listed`]): each worker there is read once, and the
@@ -3479,9 +3495,9 @@ impl Loaded<'_, '_> {
     /// request states where it is plain ([`Plain`]). `None` asks no pick
     /// over the request's list: the request is not plain, or its caller
     /// asked that pick itself ahead of this pass and it kept nobody. A
-    /// request its call held to the workers its route's rule takes is not
-    /// plain: `late` says so, and its one pick is among those workers
-    /// ([`Made::held`]).
+    /// request its call held to the workers its route's rule takes, or to
+    /// the ones that meet its hard demand, is not plain: `late` says so,
+    /// and its one pick is among those workers ([`Made::held`]).
     ///
     /// A request whose caller asked its pick ahead may be lent the place
     /// that ask's lookup found for its binding ([`Made::lent`]). The word
@@ -3643,9 +3659,10 @@ impl Loaded<'_, '_> {
                 }
             }
             // A call's request that was held ahead of its first ask to the
-            // workers its route's rule takes, and is plain but for their
-            // places ([`Made::held`]): its pick is among those workers. A
-            // host's own maker hands no such request.
+            // workers its route's rule takes, or to the ones that meet its
+            // hard demand, and is plain but for their places
+            // ([`Made::held`]): its pick is among those workers. A host's
+            // own maker hands no such request.
             (None, Some(lent)) => {
                 // A request whose pick its caller asked ahead of this pass
                 // comes here, and it alone is lent a place.
