@@ -161,6 +161,77 @@ fn a_demand_a_worker_fails_lands_where_its_decision_landed_it() {
     assert_eq!(places[0], by_turns, "by turns");
 }
 
+/// A first attempt held to the workers that meet its demand takes the turn
+/// its decision takes, request for request, at every size. Over a list at
+/// rest no pass runs for it. Where one kind of worker alone meets the
+/// demand and its workers are more than four, the pick turns their set by
+/// the key their list keeps. Four workers or fewer are folded from the
+/// list's rows, and so are the workers of two kinds that meet the demand.
+/// A whole decision held to the same workers folds the key of the rows it
+/// kept, so the two turn one rotation. While a worker that meets the
+/// demand is not ready the pass picks among the others, as before, and the
+/// two still land alike.
+///
+/// Two engines of the stock rotation's document are each asked the same
+/// run of held requests over fresh lists of 4, 6, 8, 17, 64 and 200
+/// workers: one through the call, one its decision. Every third worker
+/// states another runtime, so 2, 4, 5, 11, 42 and 133 workers meet the
+/// demand. In the second layout the workers state two windows by turns,
+/// so two kinds are on the runtime. The last worker on the runtime is not
+/// ready for a stretch of the run: the list rests, moves and rests again.
+#[test]
+fn a_held_demands_turn_at_rest_is_its_decisions_at_every_size() {
+    let on_runtime = |at: usize| !at.is_multiple_of(3);
+    for size in [4, 6, 8, 17, 64, 200] {
+        for windows in [1, 2] {
+            let stated = |at: usize, facts: &mut FixedFacts| {
+                facts.demands.runtime = if on_runtime(at) { HELD } else { HELD + 1 };
+                facts.demands.window = 4_096 * (at % windows) as u32;
+            };
+            let stretch = size + 2..2 * size;
+            // Each request's place, and whether a pass picked it.
+            let run = |through_call: bool| {
+                let engine = hosted(preset("round_robin"));
+                let (list, members) = stating_facts(size, stated);
+                let lent = members.lent();
+                let held = over(&members, true);
+                let last = (0..size).rev().find(|&at| on_runtime(at));
+                let moved = &list[last.expect("a worker on the runtime")];
+                let ask = |turn: usize| {
+                    let ready = !stretch.contains(&turn);
+                    moved.set_status(if ready {
+                        WorkerStatus::Ready
+                    } else {
+                        WorkerStatus::NotReady
+                    });
+                    let (passed, placement) = passed_by(|| {
+                        if through_call {
+                            engine.place(&held)
+                        } else {
+                            single(engine.loaded(), &held, Some(lent), &mut Call::default())
+                        }
+                    });
+                    let at = place_in(&list, &placement.expect("a placement"));
+                    (at, passed.is_some())
+                };
+                let asked: Vec<(usize, bool)> = (0..3 * size + 7).map(ask).collect();
+                assert_eq!(engine.faults(), 0);
+                asked
+            };
+            let case = format!("{size} workers, {windows} kinds on the runtime");
+            let picked = run(true);
+            let (places, passes): (Vec<usize>, Vec<bool>) = picked.into_iter().unzip();
+            assert!(places.iter().all(|&at| on_runtime(at)), "{case}");
+            let moving: Vec<bool> = (0..places.len())
+                .map(|turn| stretch.contains(&turn))
+                .collect();
+            assert_eq!(passes, moving, "{case}: a pass while the list moves");
+            let (decided, _): (Vec<usize>, Vec<bool>) = run(false).into_iter().unzip();
+            assert_eq!(places, decided, "{case}: through the call, and decided");
+        }
+    }
+}
+
 /// A first attempt whose demand a worker of its list fails is held to the
 /// workers that meet it, once the list's records stand, and one pick among
 /// them answers it: no request is made. Under the stock rotation, over a

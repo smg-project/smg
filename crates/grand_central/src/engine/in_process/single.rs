@@ -552,8 +552,10 @@ pub(super) fn charged(
 /// Over a list that rests, where the places are a third of it or more,
 /// no worker is read for the pick ([`Loaded::pick_eligible`]): the pass
 /// would keep every place there, so the key of their set is folded from
-/// the list's rows and its turn is taken. Over a list that does not
-/// rest, and for fewer places, the pass picks.
+/// the list's rows and its turn is taken. Where more than a few places
+/// are every worker of one kind of the list's, the list keeps that key
+/// and no row is folded. Over a list that does not rest, and for fewer
+/// places, the pass picks.
 ///
 /// At a place where a request's key decides ([`AloneAsks::SessionKey`],
 /// [`AloneAsks::RingKey`]) the whole pass decides: the hold is a picker's

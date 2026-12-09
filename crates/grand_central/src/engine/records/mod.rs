@@ -995,9 +995,10 @@ pub struct PoolRecords {
     /// request's hard demands ([`Kinds`]): made here, from the rows and the
     /// column above. A demand that a worker of the list fails is judged
     /// once a kind, and the places of the kinds that meet it are kept with
-    /// no row judged ([`Self::meeting`]). None for a list of one kind,
-    /// whose every worker the entry above judges, and for a list of more
-    /// kinds than a judgement's word holds.
+    /// no row judged ([`Self::meeting`]). With each kind stands the
+    /// rotation key of the set of its rows ([`Self::key_at`]). None for a
+    /// list of one kind, whose every worker the entry above judges, and
+    /// for a list of more kinds than a judgement's word holds.
     kinds: Option<Kinds>,
     /// The ids in their own order, each with its worker's position
     /// ([`Self::place_of`]). Empty where two rows of the list carry one
@@ -1231,10 +1232,14 @@ impl PoolRecords {
         };
         let least = LeastStated::of(fixed.iter().enumerate().map(stated));
         // The kinds of worker the list holds: a demand one of them fails
-        // is judged once a kind.
-        let kinds = Kinds::of(fixed.len(), |place| {
+        // is judged once a kind. Each kind's rows are keyed as a set here,
+        // as each cut's are above.
+        let stated_at = |place: usize| {
             let vision = fixed.get(place).is_some_and(|row| row.vision);
             (vision, column.get(place).copied().unwrap_or_default())
+        };
+        let kinds = Kinds::of(fixed.len(), stated_at, |places| {
+            RoundRobin::set_key(&fixed, places)
         });
         Self {
             states: states.unwrap_or_default(),
@@ -1588,6 +1593,28 @@ impl PoolRecords {
             "a list's kinds keep the places its rows keep, and answer as they do"
         );
         unmet
+    }
+
+    /// The rotation key the list keeps of the set of its rows at `places`,
+    /// where they are every row of one kind of its workers, in the list's
+    /// order: the places [`Self::meeting`] keeps of every place where one
+    /// kind alone meets the demands. It is the key a pass that kept those
+    /// rows folds of them ([`RoundRobin::set_key`]), folded once with the
+    /// list's kinds, so a pick among those places turns their set with no
+    /// row folded. So does a label cut's pick, by the key made with the
+    /// cut ([`Self::cut_at`]).
+    ///
+    /// `None` for any other places, and for a list that keeps no kinds:
+    /// whoever turns such a set folds its key from the rows.
+    #[inline]
+    pub(crate) fn key_at(&self, places: &[u32]) -> Option<u64> {
+        let key = self.kinds.as_ref()?.key_at(places)?;
+        debug_assert_eq!(
+            key,
+            RoundRobin::set_key(&self.fixed, places),
+            "the key kept of a kind is the key of the set of its rows"
+        );
+        Some(key)
     }
 
     /// Whether a walk of the list's rows keeps the places `kept` under
