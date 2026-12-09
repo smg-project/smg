@@ -31,7 +31,6 @@ fn app_context() -> Arc<AppContext> {
             .round_robin_policy()
             .build_unchecked(),
         Arc::new(WorkerRegistry::new()),
-        None,
     )
 }
 
@@ -253,7 +252,6 @@ async fn autoload_disabled_keeps_the_entry() {
             .disable_tokenizer_autoload(true)
             .build_unchecked(),
         Arc::new(WorkerRegistry::new()),
-        None,
     );
     let only = worker(&app_context, "http://w1:8000", "m", "/tok/m");
     worker_tokenizer(&app_context, "m", "/tok/m").await;
@@ -306,7 +304,6 @@ async fn the_startup_entry_stays_when_an_http_workers_model_is_the_model_path() 
             .model_path("/models/m")
             .build_unchecked(),
         Arc::new(WorkerRegistry::new()),
-        None,
     );
     tokenizer(&app_context, "/models/m", "/models/m").await;
     let only = bare_http_worker(&app_context, "http://w1:8000", "/models/m");

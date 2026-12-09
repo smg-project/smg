@@ -37,7 +37,8 @@
 //!   worker gets the request), or, with a `key` or `input_ids`, what every
 //!   worker answers to that prompt; `GET` reads the queue length and the hit
 //!   and miss counts, `DELETE` drops the queue ([`crate::script`]); a name no
-//!   worker of the process has is a 404, as on the fault routes.
+//!   worker of the process has is a 404 for a request that is otherwise
+//!   valid, as on the fault routes.
 //! - `GET /admin/zmq/{worker}`: a ZMQ rank's `batch_messages` (the output
 //!   messages that carried request outputs) and `outputs` (the outputs in
 //!   them) since it connected, and its side of the wave protocol when it is

@@ -18,14 +18,11 @@ use super::{
 };
 use crate::{
     observability::metrics::test_support::render_with_recorder,
-    routers::{
-        common::snapshot::WorkerRegistry,
-        grpc::{
-            backend_client::BasicWorkerBuilder,
-            context::WorkerSelection,
-            proto_wrapper::ENGINE_ERROR_MESSAGE,
-            utils::{stream_failure::UpstreamStream, StreamFailure, StreamSource},
-        },
+    routers::grpc::{
+        backend_client::BasicWorkerBuilder,
+        context::WorkerSelection,
+        proto_wrapper::ENGINE_ERROR_MESSAGE,
+        utils::{stream_failure::UpstreamStream, StreamFailure, StreamSource},
     },
 };
 
@@ -37,12 +34,7 @@ const DECODE_URL: &str = "grpc://decode-1:30000";
 const LOOPBACK_PREFILL_URL: &str = "grpc://127.0.0.1:30000";
 
 fn processor() -> StreamingProcessor {
-    StreamingProcessor::new(
-        ToolParserFactory::new(),
-        ReasoningParserFactory::new(),
-        utils::ParserResolver::with_flags(Arc::new(WorkerRegistry::new()), None, None),
-        metrics_labels::BACKEND_PD,
-    )
+    StreamingProcessor::new(metrics_labels::BACKEND_PD)
 }
 
 fn dispatch() -> context::DispatchMetadata {
@@ -157,7 +149,7 @@ async fn stream_pd(
             decode,
             &dispatch(),
             Arc::new(CharacterTokenizer::default()),
-            (None, None, false, false, false),
+            false,
             &mut chat_spec(false),
             &tx,
             context::PdTiming {

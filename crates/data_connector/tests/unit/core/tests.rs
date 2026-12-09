@@ -328,6 +328,41 @@ fn a_chain_is_cut_at_the_first_record_of_another_tenant() {
     assert!(visible_chain(Vec::new(), a).is_empty());
 }
 
+/// The cut is made in the list the caller hands over: a chain with nothing
+/// hidden comes back in its own buffer, and behind a hidden record the
+/// visible ones move to the front of that buffer. No second list is built.
+#[test]
+fn a_chain_is_cut_in_the_list_it_came_in() {
+    let stored = |id: &str, tenant: Option<&str>| {
+        let mut stored = StoredResponse::new(None);
+        stored.id = ResponseId::from(id);
+        stored.tenant = tenant.map(str::to_string);
+        Arc::new(stored)
+    };
+    let a = Some("header:a");
+
+    let whole = vec![
+        stored("resp_1", a),
+        stored("resp_2", None),
+        stored("resp_3", a),
+    ];
+    let buffer = whole.as_ptr();
+    let seen = visible_chain(whole, a);
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen.as_ptr(), buffer, "a whole chain is answered as it is");
+
+    let cut = vec![
+        stored("resp_1", Some("header:b")),
+        stored("resp_2", a),
+        stored("resp_3", a),
+    ];
+    let buffer = cut.as_ptr();
+    let seen = visible_chain(cut, a);
+    let ids: Vec<&str> = seen.iter().map(|stored| stored.id.0.as_str()).collect();
+    assert_eq!(ids, ["resp_2", "resp_3"]);
+    assert_eq!(seen.as_ptr(), buffer, "a cut chain keeps its list");
+}
+
 /// A record stored under a tenant is served to that tenant only; a record
 /// stored under none is served to every caller, as before.
 #[test]
@@ -609,4 +644,123 @@ async fn the_default_conditional_writes_write_nothing_over_a_record_they_cannot_
         ConditionalStore::Stored
     ));
     assert_eq!(stores(), 2, "an open record takes both writes");
+}
+
+/// The default page read asks the list read for one row beyond the page and says the
+/// list ended where none came: a last page that is exactly full ends the list, and a
+/// count of 0 says whether the list holds a row at all.
+#[tokio::test]
+async fn the_default_page_read_says_the_list_ended_where_no_row_came_beyond_the_page() {
+    let store = crate::memory::MemoryConversationItemStorage::new();
+    let (conversation_id, ids) = crate::test_support::a_conversation_of(&store, 3).await;
+    let empty = ConversationId::from("conv_empty");
+    // The conversation, the row of the cursor, the count, then the rows listed and
+    // whether the list ended.
+    for (conversation, after, limit, rows, ended) in [
+        (&conversation_id, None, 3, &ids[..], true),
+        (&conversation_id, None, 2, &ids[..2], false),
+        (&conversation_id, Some(0), 2, &ids[1..], true),
+        (&conversation_id, Some(0), 1, &ids[1..2], false),
+        (&conversation_id, Some(2), 2, &ids[3..], true),
+        (&conversation_id, None, 0, &ids[..0], false),
+        (&empty, None, 0, &ids[..0], true),
+        (&empty, None, 2, &ids[..0], true),
+    ] {
+        let params = ListParams {
+            limit,
+            order: SortOrder::Asc,
+            after: after.map(|row: usize| ids[row].0.clone()),
+        };
+        let (page, said) = store.list_page(conversation, params).await.unwrap();
+        let listed: Vec<&ConversationItemId> = page.iter().map(|item| &item.id).collect();
+        assert_eq!(
+            (listed, said),
+            (rows.iter().collect(), ended),
+            "a page of {limit} behind row {after:?}"
+        );
+    }
+}
+
+/// A store of the five required methods takes the trait's scoped walk, as a remote
+/// store does: over a chain longer than the depth limit it keeps what the in-memory
+/// walk keeps, the newest records, and reads no record beyond those it keeps.
+#[tokio::test]
+async fn the_default_scoped_walk_keeps_what_the_in_memory_walk_keeps() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PlainStore {
+        inner: crate::memory::MemoryResponseStorage,
+        reads: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ResponseStorage for PlainStore {
+        async fn store_response(&self, response: StoredResponse) -> ResponseResult<ResponseId> {
+            self.inner.store_response(response).await
+        }
+
+        async fn get_response(
+            &self,
+            response_id: &ResponseId,
+        ) -> ResponseResult<Option<StoredResponse>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_response(response_id).await
+        }
+
+        async fn delete_response(&self, response_id: &ResponseId) -> ResponseResult<()> {
+            self.inner.delete_response(response_id).await
+        }
+
+        async fn list_identifier_responses(
+            &self,
+            identifier: &str,
+            tenant: Option<&str>,
+            limit: Option<usize>,
+        ) -> ResponseResult<Vec<StoredResponse>> {
+            self.inner
+                .list_identifier_responses(identifier, tenant, limit)
+                .await
+        }
+
+        async fn delete_identifier_responses(
+            &self,
+            identifier: &str,
+            tenant: Option<&str>,
+        ) -> ResponseResult<usize> {
+            self.inner
+                .delete_identifier_responses(identifier, tenant)
+                .await
+        }
+    }
+
+    let store = PlainStore {
+        inner: crate::memory::MemoryResponseStorage::new(),
+        reads: AtomicUsize::new(0),
+    };
+    let mut newest = None;
+    for _ in 0..150 {
+        let response = StoredResponse::new(newest.take());
+        newest = Some(store.store_response(response).await.unwrap());
+    }
+    let newest = newest.unwrap();
+    let ids = |chain: &ResponseChain| -> Vec<ResponseId> {
+        chain
+            .responses
+            .iter()
+            .map(|response| response.id.clone())
+            .collect()
+    };
+
+    let walked = store.get_response_chain_for(&newest, None).await.unwrap();
+    let kept = store
+        .inner
+        .get_response_chain_for(&newest, None)
+        .await
+        .unwrap();
+    assert_eq!(ids(&walked), ids(&kept), "the newest records, oldest first");
+    assert_eq!(
+        store.reads.load(Ordering::SeqCst),
+        walked.responses.len(),
+        "no record is read beyond those kept"
+    );
 }

@@ -182,7 +182,7 @@ fn a_null_under_a_built_in_rule_is_told_both_forms_at_its_path() {
                 SpecRejected::Unparsed { path, message, .. }
                     if path == "profiles.p.filter[0].has-room"
                         && message.contains(
-                            "expected a rule with `used` and `capacity`, or the bare name `has-room`"
+                            "expected a rule with `used` and `capacity_per_worker`, or the bare name `has-room`"
                         )
             ),
             "{refused:?}"
@@ -197,8 +197,8 @@ fn a_null_under_a_built_in_rule_is_told_both_forms_at_its_path() {
 fn an_unknown_parameter_of_a_built_in_rule_is_refused_at_its_own_path() {
     let store = Arc::new(MemoryStore::new());
     let door = DocumentManager::new(store, Arc::new(StageRegistry::builtin()), Vec::new());
-    let json = br#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"random","filter":[{"has-room":{"arp":0,"used":{"load.running":1},"capacity":10}}]}}}"#;
-    let yaml = b"apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n    filter:\n    - has-room: {arp: 0, used: {load.running: 1}, capacity: 10}\n";
+    let json = br#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"random","filter":[{"has-room":{"arp":0,"used":{"load.running":1},"capacity_per_worker":10}}]}}}"#;
+    let yaml = b"apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n    filter:\n    - has-room: {arp: 0, used: {load.running: 1}, capacity_per_worker: 10}\n";
     for (format, bytes) in [
         (Format::Json, json.as_slice()),
         (Format::Yaml, yaml.as_slice()),

@@ -31,13 +31,24 @@ use crate::{
 
 /// The Qwen3 table, with the call syntax the checkpoint writes; under the direct placement
 /// (MiMo) without the thought layout, whose two newlines after the close that template does not
-/// write.
+/// write, and with nothing between two calls, as that template writes them.
 pub fn qwen3(syntax: CallSyntax) -> Format {
-    let format = Format::new("qwen3")
+    under_call_markers("qwen3", "<tool_call>", "</tool_call>", syntax)
+}
+
+/// The table of [`qwen3()`] under a name and a pair of call markers of its own: what a family
+/// takes that writes Qwen3's turn between other call markers ([`zaya()`](super::zaya())).
+pub(super) fn under_call_markers(
+    name: &str,
+    call_open: &str,
+    call_close: &str,
+    syntax: CallSyntax,
+) -> Format {
+    let format = Format::new(name)
         .terminal("think_open", "<think>")
         .terminal("think_close", "</think>")
-        .terminal("call_open", "<tool_call>")
-        .terminal("call_close", "</tool_call>")
+        .terminal("call_open", call_open)
+        .terminal("call_close", call_close)
         .state("content", Emits::Content)
         .state("reasoning", Emits::Reasoning)
         .state("calls", Emits::Arguments)
@@ -49,11 +60,9 @@ pub fn qwen3(syntax: CallSyntax) -> Format {
         .calls(syntax)
         .opens_turn("<|im_start|>assistant");
     if matches!(syntax, CallSyntax::Tagged(_, Placement::Direct)) {
-        return format;
+        return format.with_layout(super::calls_layout(""));
     }
-    let mut layout = super::thought_layout("</think>", "\n\n");
-    layout.between_calls = Some("\n".into());
-    format.with_layout(layout)
+    format.with_layout(super::thought_layout("</think>", "\n\n", "\n"))
 }
 
 #[cfg(test)]
@@ -1861,8 +1870,8 @@ mod tests {
         // grammar's first text: an engine that takes a marker the model rehearses inside its
         // thought for the thought's end cannot start the forced call there once the marker cannot
         // start the grammar. With the thought closed, at the first token or where the engine does
-        // not say, the calls at once, as before. MiMo's table, the direct placement, carries no
-        // layout: its template writes what follows right after the close.
+        // not say, the calls at once, as before. MiMo's table, the direct placement, says no
+        // thought in its layout: its template writes what follows right after the close.
         use crate::grammar::{GrammarStart, Options};
         let tools = weather_tools();
         for format in [
@@ -1878,7 +1887,9 @@ mod tests {
             );
         }
         let direct = qwen3(CallSyntax::Tagged(Spelling::Json, Placement::Direct));
-        assert!(direct.layout().is_none());
+        assert!(direct
+            .layout()
+            .is_some_and(|layout| layout.thought.is_none()));
         let gated = direct
             .grammar_for(
                 &tools[..1],

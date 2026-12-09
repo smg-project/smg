@@ -4,9 +4,7 @@
 //! Request building is the last reader of the parsed request; the spec it
 //! hands on (the Messages spec is begun by preparation, which renders its
 //! tools, and completed by request building) is the only request-derived
-//! input available to response processing and streaming tasks. The Harmony
-//! variant is the one deliberate exception: its tool loop re-reads the
-//! request across iterations, so its spec explicitly owns a handle to it.
+//! input available to response processing and streaming tasks.
 
 use std::sync::Arc;
 
@@ -18,12 +16,10 @@ use openai_protocol::{
     generate::GenerateRequest,
     messages::{self, CreateMessageRequest},
     profile::ProviderProfile,
-    responses::ResponsesRequest,
 };
 
 use crate::routers::grpc::{
     regular::{stages::decisions::scoring::DecisionScoring, symphony::Assignment},
-    utils::Names,
     wire::Wire,
 };
 
@@ -40,7 +36,6 @@ pub(crate) enum ResponseSpec {
     /// Classify response processing needs only dispatch metadata.
     Classify,
     Decisions(DecisionsResponseSpec),
-    Harmony(HarmonyResponseSpec),
     Transcription(TranscriptionResponseSpec),
 }
 
@@ -89,14 +84,10 @@ pub(crate) struct ChatResponseSpec {
     /// The wire the answer leaves in, selected by the profile of the model
     /// the client asked for ([`Wire::of`]): the stream's shape follows it.
     pub wire: Wire,
-    pub separate_reasoning: bool,
-    /// Preserve JSON string data when a typed reasoning parser removes framing.
-    pub json_mode: bool,
     pub tool_choice: Option<ToolChoice>,
     /// The tools the response is read against, shared with the readers that
     /// type its calls (one per choice) rather than copied into each.
     pub tools: Option<Arc<[Tool]>>,
-    pub history_tool_calls_count: usize,
     pub stream_options: Option<StreamOptions>,
     /// `parallel_tool_calls: false`: only the first tool call is returned.
     pub first_tool_call_only: bool,
@@ -124,18 +115,9 @@ pub(crate) struct ChatResponseSpec {
     /// multimodal intermediate. `None` for a request without an image the
     /// gateway processed (no media, or media a worker processes itself).
     pub image_tokens: Option<u32>,
-    /// Whether the prompt ends inside the model's thinking block, decided by
-    /// request building from the rendered prompt.
-    pub reasoning_in_prefill: bool,
-    /// Set by request building when Symphony reads the response (`regular::symphony`):
+    /// Set by request building for the response (`regular::symphony`):
     /// the table, and the part of the rendered prompt the engine replays.
-    pub symphony: Option<Assignment>,
-    /// The parser names the request's preparation resolved once from the model's
-    /// cards (`ProcessingState::parser_names`), handed on by request building for
-    /// the response's two readers (the reasoning parser's and the tool-call
-    /// parser's names); `None` when no resolution was made (a spec built from the
-    /// request alone), and the readers resolve them as before.
-    pub parser_names: Option<Names>,
+    pub symphony: Assignment,
 }
 
 /// Whether the response to a chat `request` is scanned for tool calls: the
@@ -146,11 +128,10 @@ pub(crate) struct ChatResponseSpec {
 /// of `none` is the drivers' to check. [`ChatResponseSpec::tools`] is `Some`
 /// exactly then, and Symphony keeps a table's calls exactly then
 /// (`regular::symphony::assign_for`), so a call the conversation established
-/// without a tool inventory comes back as a call under either parser. `provider`
+/// without a tool inventory comes back as a call when Symphony reads the output. `provider`
 /// is the model's profile as the request's preparation derived it once;
 /// `table_reads` is the word of the table that reads the response
-/// (`Format::reads_calls_without_tools` of the Symphony crate), `false` where
-/// the legacy parsers read it.
+/// (`Format::reads_calls_without_tools` of the Symphony crate).
 pub(crate) fn scans_for_tool_calls_for(
     request: &ChatCompletionRequest,
     provider: ProviderProfile,
@@ -163,15 +144,18 @@ pub(crate) fn scans_for_tool_calls_for(
 
 impl From<&ChatCompletionRequest> for ChatResponseSpec {
     fn from(request: &ChatCompletionRequest) -> Self {
-        Self::for_request(request, ProviderProfile::for_model(&request.model), false)
+        Self::for_request(
+            request,
+            ProviderProfile::for_model(&request.model),
+            Assignment::plain(),
+        )
     }
 }
 
 impl ChatResponseSpec {
-    /// The spec's `json_mode` of `request`: a `json_object` or `json_schema`
+    /// A `json_object` or `json_schema`
     /// response format holds the answer to JSON; a structural tag is free text
-    /// around its tags. The one rule the legacy chat path and the Symphony
-    /// path read (its `Asks::json_answer`).
+    /// around its tags.
     pub(crate) fn json_mode_of(request: &ChatCompletionRequest) -> bool {
         matches!(
             request.response_format,
@@ -179,20 +163,15 @@ impl ChatResponseSpec {
         )
     }
 
-    /// The spec of `request` under `provider`, its model's profile as the
-    /// request's preparation derived it once, and under the word of the table
-    /// that reads the response (`table_reads`, the third operand of
-    /// [`scans_for_tool_calls_for`]); `From` derives the profile for a request
-    /// that carries none and has no table.
+    /// Build the response contract from the request and its resolved output format.
     pub(crate) fn for_request(
         request: &ChatCompletionRequest,
         provider: ProviderProfile,
-        table_reads: bool,
+        assignment: Assignment,
     ) -> Self {
+        let table_reads = assignment.format.reads_calls_without_tools();
         Self {
             wire: Wire::of(provider),
-            separate_reasoning: request.separate_reasoning,
-            json_mode: Self::json_mode_of(request),
             tool_choice: request.tool_choice.clone(),
             // Every tool the model may call, dynamic tools declared on messages
             // included: the request's own list shared, not copied (a new list
@@ -204,7 +183,6 @@ impl ChatResponseSpec {
             // (`scans_for_tool_calls_for`).
             tools: scans_for_tool_calls_for(request, provider, table_reads)
                 .then(|| request.shared_tool_list_for(provider)),
-            history_tool_calls_count: request.history_tool_calls_count(),
             stream_options: request.stream_options.clone(),
             first_tool_call_only: request.disables_parallel_tool_calls(),
             expected_choices: request.choices(),
@@ -218,9 +196,7 @@ impl ChatResponseSpec {
             prompt_text: None,
             unbilled_prompt_tokens: 0,
             image_tokens: None,
-            reasoning_in_prefill: false,
-            symphony: None,
-            parser_names: None,
+            symphony: assignment,
         }
     }
 }
@@ -252,9 +228,6 @@ pub(crate) struct MessagesResponseSpec {
     /// The thinking blocks carry their text: a `thinking.display` other than
     /// `omitted`, or none (see `ThinkingDisplay::returns_text`).
     pub thinking_text_returned: bool,
-    /// Whether the prompt ends inside the model's thinking block, decided by
-    /// request building from the rendered prompt.
-    pub reasoning_in_prefill: bool,
     /// The rendered prompt's whole token count, set by request building:
     /// what the stream's `message_start` reports as `input_tokens` before
     /// the engine has said anything. The final `message_delta` carries the
@@ -269,26 +242,18 @@ pub(crate) struct MessagesResponseSpec {
     /// by request building and again when a retry selects another worker;
     /// `None` when the worker advertises none.
     pub context_window: Option<u32>,
-    pub tool_choice: Option<messages::ToolChoice>,
     pub has_tools: bool,
-    pub history_tool_calls_count: usize,
     /// The custom tools as chat tools, converted once: the template renders
     /// them (narrowed by `tool_choice`), the constraints and the parsers
     /// read them; shared with the reader that types the calls.
     pub chat_tools: Arc<[Tool]>,
     /// The stop sequences as the decoders match them.
     pub stop_sequences: Option<StringOrArray>,
-    /// Symphony's assignment when a table reads the message (see `regular::symphony`).
-    pub symphony: Option<Assignment>,
+    /// Symphony's assignment for this message (see `regular::symphony`).
+    pub symphony: Assignment,
     /// `disable_parallel_tool_use: true`: only the first tool call is
     /// returned.
     pub first_tool_call_only: bool,
-    /// The parser names the request's preparation resolved once from the model's
-    /// cards (`ProcessingState::parser_names`), handed on by request building for
-    /// the response's two readers (the reasoning parser's and the tool-call
-    /// parser's names); `None` when no resolution was made (a spec built from the
-    /// request alone), and the readers resolve them as before.
-    pub parser_names: Option<Names>,
 }
 
 /// A Messages request's tools as the pipeline carries them: whether the
@@ -344,18 +309,14 @@ impl MessagesResponseSpec {
             thinking_text_returned: request
                 .thinking_display()
                 .is_none_or(messages::ThinkingDisplay::returns_text),
-            reasoning_in_prefill: false,
             prompt_tokens: 0,
             max_tokens: request.max_tokens,
             context_window: None,
-            tool_choice: request.tool_choice.clone(),
             has_tools: tools.declared,
-            history_tool_calls_count: request.history_tool_calls_count(),
             chat_tools: tools.chat_tools,
             stop_sequences: request.stop_sequences.clone().map(StringOrArray::Array),
-            symphony: None,
+            symphony: Assignment::plain(),
             first_tool_call_only: request.disables_parallel_tool_use(),
-            parser_names: None,
         }
     }
 }
@@ -430,15 +391,6 @@ impl CompletionResponseSpec {
             ignore_eos: request.ignore_eos,
         }
     }
-}
-
-/// Harmony's spec owns the request: the tool loop and channel parsers
-/// legitimately re-read it after dispatch. Post-build code reaches the
-/// request only through this explicit handle.
-#[derive(Clone)]
-pub(crate) enum HarmonyResponseSpec {
-    Chat(Arc<ChatCompletionRequest>),
-    Responses(Arc<ResponsesRequest>),
 }
 
 #[cfg(test)]

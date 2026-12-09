@@ -254,7 +254,8 @@ jobs:
 
   python-unit-tests:
     needs: build-wheel
-    runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
+    # Run wheel consumers on hosted Linux to avoid a second queue in the CPU pool.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:
@@ -304,11 +305,16 @@ jobs:
           pip install ./crates/grpc_client/python msgspec pydantic numpy pyzmq prometheus_client
           pytest -q grpc_servicer/tests -rs
 
-      # The release tests drive scripts/release/release.sh, which runs `make`; this
-      # runner's image ships no build tools (go-unit-tests installs its own too).
+      # The release tests drive scripts/release/release.sh, which runs `make`, and
+      # the shard-table tests read the workspace with `cargo metadata`. The hosted
+      # image has rustup but not the toolchain rust-toolchain.toml pins, so the
+      # first cargo call in the checkout downloads it. The release host fails in
+      # spells (scripts/ci_install_rust.sh), so that download happens here under
+      # retries instead of inside a test.
       - name: Install the tools the tooling tests drive
         run: |
           bash scripts/ci_apt_install.sh sudo -y --no-install-recommends make
+          bash scripts/ci_retry.sh 5 10 timeout 300 cargo --version
 
       # Every test under scripts/tests runs: the Python files as one pytest run, the
       # shell tests one by one. The tools the step above can install come from there; a
@@ -409,9 +415,8 @@ jobs:
           bash scripts/ci_retry.sh 5 10 timeout 180 rustup component add clippy
           bash scripts/ci_rust_tests.sh lint ${{ matrix.leg }}
 
-      # The shard table is a partition of the workspace: every package, every
-      # gateway test binary and every radix-tree test binary in exactly one
-      # shard of rust-tests (cargo metadata only; one leg is enough).
+      # Verify workspace package ownership and that the gateway's integration
+      # test binaries each run once. The default build checks Cargo metadata.
       - name: Check the Rust test shards
         if: matrix.leg == 'default-build'
         run: |
@@ -527,6 +532,7 @@ jobs:
           bash scripts/ci_apt_install.sh $sudo -y --no-install-recommends libturbojpeg
 
       - name: Build the Rust tests
+        id: build-rust-tests
         timeout-minutes: 40
         run: |
           source "$HOME/.cargo/env"
@@ -547,6 +553,23 @@ jobs:
         run: |
           source "$HOME/.cargo/env"
           bash scripts/ci_rust_tests.sh run ${{ matrix.shard }}
+
+      # The gateway's integration tests once more, with Grand Central placing
+      # the requests. The value turns Grand Central on in each context the
+      # test harness builds for a test (model_gateway/test_harness): the ones
+      # of create_test_context and its siblings, and the ones of test_app.
+      # Nothing is built again. The unit shard is left out: no unit test
+      # builds such a context. A successful build enables this pass even if
+      # the default run fails.
+      - name: Run the gateway's tests with Grand Central on
+        if: >-
+          !cancelled()
+          && matrix.shard == 'gateway-integration'
+          && steps.build-rust-tests.outcome == 'success'
+        timeout-minutes: ${{ matrix.test_timeout }}
+        run: |
+          source "$HOME/.cargo/env"
+          SMG_TEST_GRAND_CENTRAL=on bash scripts/ci_rust_tests.sh run ${{ matrix.shard }}
 
       # The example controller where a user stands: its own script writes it
       # outside the workspace as a repository of its own, with the crate
@@ -688,7 +711,7 @@ jobs:
     # so whoever asks for the numbers gets them, whatever the commit changed.
     if: github.event_name == 'workflow_dispatch' && inputs.benchmarks
     runs-on: ${{ vars.SMG_RUNNER_GPU_4 || '4-gpu-h100' }}
-    container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE }}
+    container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE != '' && fromJSON(format('{{"image":{0},"options":"--ulimit memlock=-1:-1"}}', toJSON(vars.SMG_CI_GPU_CONTAINER_IMAGE))) || '' }}
     continue-on-error: true
     timeout-minutes: 36
     permissions:
@@ -974,19 +997,12 @@ jobs:
               - 'scripts/ci_retry.sh'
               - 'scripts/ci_install_build_deps.sh'
               - 'scripts/ci_install_protoc.sh'
-            # The gateway and everything it links: every crate but the radix tree,
-            # the OpenAPI generator (the gateway's control-plane route test reads
-            # its route list), plus the sources two gateway integration tests read from disk
-            # (the metrics catalogue test walks model_gateway, crates, clients,
-            # bindings and examples for recorder and family names, Rust sources
-            # only; the dashboard test reads the Helm chart), which the previous
-            # filter ran the gateway tests for too. The radix tree keeps its own
-            # shard: no gateway metric is named there.
+            # The gateway, its dependencies, and the sources its integration tests
+            # read from disk: OpenAPI routes, metric names, and the Helm dashboard.
             rust-gateway: &rust-gateway
               - *rust-infra
               - 'model_gateway/**'
               - 'crates/**'
-              - '!crates/radix_tree/**'
               - 'clients/openapi-gen/**'
               - 'bindings/python/src/**/*.rs'
               - 'bindings/golang/src/**/*.rs'
@@ -1014,8 +1030,6 @@ jobs:
             rust-symphony:
               - *rust-infra
               - 'crates/symphony/**'
-              - 'crates/tool_parser/**'
-              - 'crates/reasoning_parser/**'
               - 'crates/response_template/**'
               - 'crates/protocols/**'
               - 'crates/worker/**'
@@ -1038,6 +1052,7 @@ jobs:
               - 'crates/workflow/**'
               - 'crates/external_router/**'
               - 'crates/service_discovery/**'
+              - 'crates/gateway_api/**'
               - 'crates/auth/**'
               - 'crates/rl/**'
               - 'clients/rust/**'
@@ -1068,10 +1083,12 @@ jobs:
               # The controller binary's allocator settings are held to the
               # gateway's constant, which the crate's test reads from this file.
               - 'model_gateway/src/observability/metrics.rs'
+              # The crate's page test holds its benchmarks page's table of
+              # gates to the gate files, which it reads from this folder.
+              - '.github/bench-gates/**'
               - 'examples/grand-central/**'
               - 'examples/wasm/wasm-guest-policy/**'
               - 'scripts/ci_install_wasm_tools.sh'
-              - 'crates/radix_tree/**'
               - 'crates/grpc_client/**'
               - 'crates/engine_zmq_client/**'
               - 'crates/engine_zmq_adapter/**'
@@ -1081,10 +1098,6 @@ jobs:
               - 'crates/worker/**'
               - 'crates/workflow/**'
               - 'crates/tokenizer/**'
-            rust-radix:
-              - *rust-infra
-              - 'crates/radix_tree/**'
-              - 'crates/kv_index/**'
             # The dependency graph: the cargo-audit job runs on a pull request
             # that changes it (or the audit's ignore list and script).
             dependencies:
@@ -1216,7 +1229,7 @@ jobs:
           # the other engines' rows or the PD, EPD, DP and worker-side media lanes
           # exercise (the policies the PD and EPD routers resolve, the KV index the
           # cache-aware policy of the EPD suite reads, the media pipeline with its
-          # worker-side and 4-GPU classes, the tool parser whose forced-call grammars
+          # worker-side and 4-GPU classes, Symphony, whose forced-call grammars
           # each engine's own backend compiles).
           CORE_EVERY_ENGINE = "chat-completions agentic vendor"
           CORE_EVERY_ENGINE_GO = CORE_EVERY_ENGINE + " go-bindings"
@@ -1380,14 +1393,16 @@ jobs:
               ("crates/grpc_client/go/**",                       NONE),
               ("crates/mock_worker/**",                          NONE),
               ("crates/gateway_perf/**",                         NONE),
-              ("crates/radix_tree/**",                           NONE),
-              # the Grand Central crate: linked by no binary yet (its gateway host is
-              # a later change, which moves this row to the core)
+              # the Gateway API crate: the gateway does not link it yet
+              ("crates/gateway_api/**",                          NONE),
+              # the Grand Central crate: the gateway links it, and its engine decides
+              # under the gateway's own option alone, which no e2e lane sets yet (a
+              # lane that sets it moves this row to the core)
               ("crates/grand_central/**",                        NONE),
               ("crates/tokenizer/**",                            "go-bindings"),
               # Symphony and the response templates it compiles: the default
               # parser, read on every lane's chat, messages and responses path
-              ("crates/symphony/**",                             CORE_EVERY_ENGINE),
+              ("crates/symphony/**",                             CORE_EVERY_ENGINE_GO),
               ("crates/response_template/**",                    CORE_EVERY_ENGINE),
               # the Rust servicer and the ZMQ wire: lanes of the chat family
               ("crates/engine_servicer/**",                      "chat-completions"),
@@ -1401,17 +1416,7 @@ jobs:
               ("crates/external_router/src/anthropic/**",        "agentic vendor"),
               ("crates/external_router/src/gemini/**",           "agentic vendor"),
               ("crates/external_router/**",                      FULL),
-              # crates the gateway links on every suite's path: the core; the Go
-              # library links the tool parser directly too (and the tokenizer, the
-              # protocols and the gRPC client: the tokenizer's row names the Go lane,
-              # the other two reach every lane); the tool parser, the media pipeline
-              # and the KV index the core on every engine (the forced-call grammars
-              # the parser builds, structural tags and JSON schemas, are compiled by
-              # each engine's own grammar backend and the tool-choice cases run them
-              # on every engine; the worker-side media lanes and the 4-GPU Llama-4
-              # class; the EPD suite's cache-aware policy)
-              ("crates/tool_parser/**",                          CORE_EVERY_ENGINE_GO),
-              ("crates/reasoning_parser/**",                     CORE),
+              # The media pipeline runs on every engine; the Go bindings also exercise KV routing.
               ("crates/multimodal/**",                           CORE_EVERY_ENGINE),
               ("crates/kv_index/**",                             CORE_EVERY_ENGINE_GO),
               ("crates/data_connector/**",                       CORE),
@@ -1617,7 +1622,7 @@ jobs:
       servicer_unit_tests: true
       gpu_vendor: amd
       container_image: vllm/vllm-openai-rocm:v0.31.0@sha256:749f6f3f944f12af49966ac523c1f8573e4b229594b541954bd5f879b4496b1f
-      container_options: ${{ vars.SMG_AMD_CONTAINER_OPTIONS || '--device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --shm-size=32g --volume /models:/models --env HF_HOME=/models --env HF_TOKEN' }}
+      container_options: ${{ vars.SMG_AMD_CONTAINER_OPTIONS || '--device=/dev/kfd --device=/dev/dri --group-add video --ipc=host --shm-size=32g --ulimit memlock=-1:-1 --volume /models:/models --env HF_HOME=/models --env HF_TOKEN' }}
     secrets: inherit
 
   # The chat cases against the deprecated Python gRPC servicer
@@ -1985,6 +1990,7 @@ jobs:
       timeout: ${{ matrix.timeout }}
       test_timeout: ${{ matrix.test_timeout || 34 }}
       test_dirs: e2e_test/router
+      pd_scope: "true"
       vllm_kv_backend: ${{ matrix.kv_backend || 'nixl' }}
       # The rank-pin cases read the servicer's per-request line.
       worker_log_filter: info,engine_servicer::request=debug
@@ -2073,6 +2079,7 @@ jobs:
       timeout: 25
       test_dirs: e2e_test/router
       test_filter: "-k TestIGWMixedWorkerClassification"
+      pd_scope: "false"
       provider_api_keys: true
     secrets: inherit
 
@@ -2196,9 +2203,9 @@ jobs:
       && needs.build-wheel.result == 'success'
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.docs-only != 'true'
-    runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
-    # The mock worker and its dependencies build cold, about two minutes of
-    # the job.
+    runs-on: ubuntu-24.04
+    # The mock worker and its dependencies build cold, about four and a half
+    # minutes of the job on the hosted runner.
     timeout-minutes: 40
     permissions:
       contents: read
@@ -2234,7 +2241,8 @@ jobs:
           python-version: "3.13"
 
       # No Rust cache: the job builds one crate in the dev profile, about two
-      # minutes cold. An entry of its own took 0.6 GB of the repository's
+      # minutes cold on the CPU pool and four and a half on the hosted runner.
+      # On the CPU pool an entry of its own took 0.6 GB of the repository's
       # 10 GB cache to save under a minute of that, and an entry under the
       # unit-test shards' key would be a fragment the shards and the cache
       # warmer then restore as up to date.
@@ -2288,18 +2296,11 @@ jobs:
             repository="${pinned%@*}"
             revision="${pinned##*@}"
             echo "$repository at $revision"
+            # A checkpoint can keep its chat template in a file of its own
+            # (`chat_template.jinja`) that none of its JSON files repeats.
             bash scripts/ci_retry.sh 3 30 hf download "$repository" --revision "$revision" \
-              --include '*.json' --local-dir "$ROUTER_LOCAL_MODEL_PATH/$repository"
+              --include '*.json' --include '*.jinja' --local-dir "$ROUTER_LOCAL_MODEL_PATH/$repository"
           done
-          # The Harmony vocab the gateway loads when a gpt-oss worker registers
-          # (from this directory, TIKTOKEN_ENCODINGS_BASE on the test step; a
-          # download on first use otherwise). Fetched only when the restored
-          # copy is missing or wrong: the digest is the one the loader checks.
-          mkdir -p "$ROUTER_LOCAL_MODEL_PATH/tiktoken"
-          vocab="$ROUTER_LOCAL_MODEL_PATH/tiktoken/o200k_base.tiktoken"
-          echo "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d  $vocab" | sha256sum -c --status 2>/dev/null \
-            || bash scripts/ci_retry.sh 3 30 curl -fsSL --connect-timeout 10 --max-time 120 -o "$vocab" \
-              https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken
 
       # Right after the fetch and before the tests, so a run on main that the
       # next push cancels during the tests has saved already.
@@ -2342,7 +2343,6 @@ jobs:
           E2E_MIN_SELECTED: "515"
           MOCK_WORKER_BIN: ${{ github.workspace }}/target/debug/mock-worker
           ROUTER_LOCAL_MODEL_PATH: ${{ runner.temp }}/models
-          TIKTOKEN_ENCODINGS_BASE: ${{ runner.temp }}/models/tiktoken
         run: |
           pytest e2e_test/chat_completions e2e_test/completions e2e_test/router e2e_test/responses \
             --reruns 2 --reruns-delay 5 \
@@ -2519,7 +2519,7 @@ jobs:
       && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
       && needs.detect-changes.outputs.skip-go-bindings != 'true'
     runs-on: ${{ vars.SMG_RUNNER_GPU_1 || '1-gpu-h100' }}
-    container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE }}
+    container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE != '' && fromJSON(format('{{"image":{0},"options":"--ulimit memlock=-1:-1"}}', toJSON(vars.SMG_CI_GPU_CONTAINER_IMAGE))) || '' }}
     # 19 min on a quiet host (SGLang setup ~6.5 min, Go ~4 min, tests ~6.5
     # min); under runner contention the setup step reached 10 min and the
     # job was cancelled as the last test passed. Keep ~35% headroom.
@@ -2590,7 +2590,7 @@ jobs:
     needs: [build-wheel, build-go-ffi]
     if: false  # Disabled
     runs-on: ${{ vars.SMG_RUNNER_GPU || 'k8s-runner-gpu' }}
-    container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE }}
+    container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE != '' && fromJSON(format('{{"image":{0},"options":"--ulimit memlock=-1:-1"}}', toJSON(vars.SMG_CI_GPU_CONTAINER_IMAGE))) || '' }}
     timeout-minutes: 32
     permissions:
       contents: read

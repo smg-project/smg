@@ -13,11 +13,17 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 
 use super::{
     data::{WorkerKind, WorkerRegistrationWorkflowData},
-    host::{require_host, WorkflowHost},
-    reach::{try_grpc_reachable, try_http_reachable},
+    host::{
+        check_plaintext_inference_pool, is_https_url, is_pool_tls_superseded, registration_client,
+        require_host, WorkflowHost,
+    },
+    reach::{http_reachable_with, try_grpc_reachable_guarded},
     registration::DETECT_CONNECTION_MODE_STEP,
 };
-use crate::identity::{basic::ConnectionMode, endpoint::Endpoint};
+use crate::{
+    connection::{backend_tls::PoolTlsPolicyGuard, http_client::LazyHttpClient},
+    identity::{basic::ConnectionMode, endpoint::Endpoint},
+};
 
 /// Detects the connection mode (HTTP or gRPC).
 ///
@@ -41,16 +47,20 @@ impl HttpVersionPolicy {
         match declared {
             Some(http2) => Self::Fixed(http2),
             // TLS negotiates the version via ALPN; prior knowledge would pin it.
-            None if upstream_http2 && !url.starts_with("https://") => Self::Negotiate,
+            None if upstream_http2 && !is_https_url(url) => Self::Negotiate,
             None => Self::Fixed(false),
         }
     }
 }
 
-/// A reachable HTTP worker: the version it answered and the client to keep.
+/// A reachable HTTP worker: the version it answered, the hot-reloadable cache
+/// slot to keep, any SNI-origin dial base URL paired with an IP-pinned TLS
+/// client, and any live `InferencePool` TLS policy guard.
 struct HttpProbe {
     http2: bool,
-    client: Arc<reqwest::Client>,
+    slot: Arc<LazyHttpClient>,
+    request_base_url: Option<String>,
+    policy_guard: Option<PoolTlsPolicyGuard>,
 }
 
 async fn probe_http<H: WorkflowHost>(
@@ -59,29 +69,42 @@ async fn probe_http<H: WorkflowHost>(
     timeout: u64,
 ) -> Result<HttpProbe, String> {
     let config = &data.config;
-    let cache = host.worker_client_cache();
     let policy = HttpVersionPolicy::resolve(
         &config.url,
         config.http_pool.http2,
         host.registration_settings().upstream_http2,
     );
+    // The worker's key rides on the probe, as on every later request to the
+    // worker: an engine whose health route asks for it answers.
+    let key = config.api_key.as_deref();
+    let expected_digest = data.expected_pool_tls_digest;
     match policy {
         HttpVersionPolicy::Fixed(http2) => {
-            let client = cache.get(&config.http_pool, http2)?;
-            try_http_reachable(&config.url, timeout, &client).await?;
-            Ok(HttpProbe { http2, client })
+            let target = registration_client(host, config, http2, expected_digest)?;
+            let probe_url = target.request_base_url.as_deref().unwrap_or(&config.url);
+            http_reachable_with(probe_url, timeout, &target.client, key).await?;
+            Ok(HttpProbe {
+                http2,
+                slot: target.slot,
+                request_base_url: target.request_base_url,
+                policy_guard: target.policy_guard,
+            })
         }
         HttpVersionPolicy::Negotiate => {
-            let h2 = cache.get(&config.http_pool, true)?;
-            let h1 = cache.get(&config.http_pool, false)?;
+            let h2 = registration_client(host, config, true, expected_digest)?;
+            let h1 = registration_client(host, config, false, expected_digest)?;
+            let h2_url = h2.request_base_url.as_deref().unwrap_or(&config.url);
+            let h1_url = h1.request_base_url.as_deref().unwrap_or(&config.url);
             let (h2_result, h1_result) = tokio::join!(
-                try_http_reachable(&config.url, timeout, &h2),
-                try_http_reachable(&config.url, timeout, &h1)
+                http_reachable_with(h2_url, timeout, &h2.client, key),
+                http_reachable_with(h1_url, timeout, &h1.client, key)
             );
             match (h2_result, h1_result) {
                 (Ok(()), _) => Ok(HttpProbe {
                     http2: true,
-                    client: h2,
+                    slot: h2.slot,
+                    request_base_url: h2.request_base_url,
+                    policy_guard: h2.policy_guard,
                 }),
                 (Err(h2_err), Ok(())) => {
                     debug!(
@@ -91,7 +114,9 @@ async fn probe_http<H: WorkflowHost>(
                     );
                     Ok(HttpProbe {
                         http2: false,
-                        client: h1,
+                        slot: h1.slot,
+                        request_base_url: h1.request_base_url,
+                        policy_guard: h1.policy_guard,
                     })
                 }
                 (Err(h2_err), Err(h1_err)) => Err(format!("HTTP/2: {h2_err}; HTTP/1.1: {h1_err}")),
@@ -105,7 +130,10 @@ fn record_http<H: WorkflowHost>(
     probe: HttpProbe,
 ) {
     context.data.http2 = Some(probe.http2);
-    context.data.http_client_handle = Some(probe.client);
+    context.data.http_client_handle = Some(probe.slot.client());
+    context.data.http_client_slot = Some(probe.slot);
+    context.data.http_request_base_url = probe.request_base_url;
+    context.data.pool_tls_policy_guard = probe.policy_guard;
 }
 
 #[async_trait]
@@ -147,7 +175,24 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
                         Err(err) => Err(err),
                     }
                 }
-                ConnectionMode::Grpc => try_grpc_reachable(connector.as_ref(), &url, timeout).await,
+                ConnectionMode::Grpc => {
+                    match check_plaintext_inference_pool(host.as_ref(), &context.data.config) {
+                        Ok(guard) => {
+                            let res = try_grpc_reachable_guarded(
+                                connector.as_ref(),
+                                &url,
+                                timeout,
+                                guard.as_ref(),
+                            )
+                            .await;
+                            if res.is_ok() {
+                                context.data.pool_tls_policy_guard = guard;
+                            }
+                            res
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
                 // The host binds the ZMQ sockets and the engine dials in, so there is
                 // no endpoint to probe before binding; an explicit ipc:// URL is
                 // taken as reachable.
@@ -165,10 +210,22 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             debug!("{shown} explicitly configured as {connection_mode}");
             connection_mode
         } else {
-            let (http_result, grpc_result) = tokio::join!(
-                probe_http(host.as_ref(), &context.data, timeout),
-                try_grpc_reachable(connector.as_ref(), &url, timeout)
-            );
+            let grpc_guard = check_plaintext_inference_pool(host.as_ref(), &context.data.config);
+            let (http_result, grpc_result) =
+                tokio::join!(probe_http(host.as_ref(), &context.data, timeout), async {
+                    match &grpc_guard {
+                        Ok(guard) => {
+                            try_grpc_reachable_guarded(
+                                connector.as_ref(),
+                                &url,
+                                timeout,
+                                guard.as_ref(),
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err.clone()),
+                    }
+                });
 
             match (http_result, grpc_result) {
                 (Ok(probe), _) => {
@@ -178,6 +235,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
                 }
                 (_, Ok(())) => {
                     debug!("{shown} detected as gRPC");
+                    if let Ok(guard) = grpc_guard {
+                        context.data.pool_tls_policy_guard = guard;
+                    }
                     ConnectionMode::Grpc
                 }
                 (Err(http_err), Err(grpc_err)) => {
@@ -200,6 +260,10 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
         }
         context.data.connection_mode = Some(connection_mode);
         Ok(StepResult::Success)
+    }
+
+    fn is_retryable(&self, error: &WorkflowError) -> bool {
+        !is_pool_tls_superseded(error)
     }
 }
 

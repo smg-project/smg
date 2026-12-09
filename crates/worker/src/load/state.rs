@@ -534,10 +534,11 @@ impl<G: Generation> LoadState<G> {
         self.publishes.load(Ordering::Relaxed)
     }
 
-    /// Copy-on-write rebuild: clone the entry map shallowly (pointer bumps),
-    /// let `mutate` edit it, and publish a fresh `Arc` only when something
-    /// changed. Publishers serialize on the watch channel's internal lock;
-    /// readers holding older `Arc`s are unaffected.
+    /// Let `mutate` edit the entry maps and publish only when something
+    /// changed. A snapshot no reader holds is edited in place; one a reader
+    /// holds is copied (pointer bumps) and a fresh `Arc` is published, so
+    /// the reader's `Arc` reads as it did. Publishers serialize on the watch
+    /// channel's internal lock.
     fn rebuild(
         &self,
         mutate: impl FnOnce(
@@ -546,11 +547,18 @@ impl<G: Generation> LoadState<G> {
         ) -> bool,
     ) {
         self.tx.send_if_modified(|snapshot| {
-            let mut entries = snapshot.entries.clone();
-            let mut kept = snapshot.kept.clone();
-            let changed = mutate(&mut entries, &mut kept);
+            let changed = if let Some(alone) = Arc::get_mut(snapshot) {
+                mutate(&mut alone.entries, &mut alone.kept)
+            } else {
+                let mut entries = snapshot.entries.clone();
+                let mut kept = snapshot.kept.clone();
+                let changed = mutate(&mut entries, &mut kept);
+                if changed {
+                    *snapshot = Arc::new(LoadSnapshot { entries, kept });
+                }
+                changed
+            };
             if changed {
-                *snapshot = Arc::new(LoadSnapshot { entries, kept });
                 self.publishes.fetch_add(1, Ordering::Relaxed);
             }
             changed
@@ -607,6 +615,26 @@ mod tests {
         assert_eq!(waiting_of(&held, "http://w1:8080"), Some(1));
         // ...while a fresh grab observes the newer publication.
         assert_eq!(waiting_of(&state.snapshot(), "http://w1:8080"), Some(2));
+    }
+
+    #[test]
+    fn a_publication_no_reader_holds_edits_the_snapshot_in_place() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(1))]);
+        let mut rx = state.subscribe();
+        rx.borrow_and_update();
+        let published = Arc::as_ptr(&state.snapshot());
+
+        let _ = state.publish_group(&[], vec![(Arc::clone(&worker), load(2))]);
+
+        // No reader held the snapshot, so it was edited, not copied...
+        assert_eq!(Arc::as_ptr(&state.snapshot()), published);
+        assert_eq!(waiting_of(&state.snapshot(), "http://w1:8080"), Some(2));
+        // ...and the readers are still told of the publication.
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(state.publish_count(), 2);
     }
 
     #[test]

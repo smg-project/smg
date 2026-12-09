@@ -145,6 +145,7 @@ fn a_video_prompt_is_laid_out_as_the_reference_processor_lays_it_out() {
         sample_fps: golden.sampling.fps,
         max_long_side_pixel: None,
         sampling: spec.video_frame_sampling(),
+        loader_fps: None,
     };
 
     for case in &golden.cases {

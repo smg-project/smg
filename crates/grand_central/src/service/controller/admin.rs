@@ -21,7 +21,7 @@ use serde_json::json;
 
 use super::{
     decision_slots::DecideStats,
-    metrics::{LoadTotals, Metrics},
+    metrics::{LoadTotals, Metrics, Scraped},
     readiness::Readiness,
     PROTOCOL_PACKAGE,
 };
@@ -40,7 +40,7 @@ pub struct Version {
 }
 
 /// This build's version.
-pub const VERSION: Version = Version {
+pub(crate) const VERSION: Version = Version {
     name: "smg-grand-central",
     version: env!("CARGO_PKG_VERSION"),
     protocol: PROTOCOL_PACKAGE,
@@ -55,8 +55,14 @@ pub(crate) struct Admin {
     pub(crate) loads: Arc<dyn Fn() -> LoadTotals + Send + Sync>,
     /// The decide call's counts, rendered with the metrics.
     pub(crate) decides: Arc<DecideStats>,
-    /// The store, whose counts the metrics render reads.
+    /// The store, whose counts the metrics render reads, and its engine's
+    /// shadow counts with them. The page ends with the series that engine
+    /// keeps itself.
     pub(crate) store: Arc<MemoryStore>,
+    /// The reader of the members outside the standing generation's lists,
+    /// `engines` then `zones`: the holder of the rows counts them at each
+    /// render.
+    pub(crate) outside: Arc<dyn Fn() -> [u32; 2] + Send + Sync>,
 }
 
 /// The admin routes over their state.
@@ -98,17 +104,27 @@ async fn version() -> Json<Version> {
 }
 
 async fn metrics(AxumState(admin): AxumState<Admin>) -> Response {
+    let mut page = admin.metrics.render(
+        || admin.readiness.sample(),
+        &(admin.loads)(),
+        &admin.decides,
+        || Scraped {
+            store: admin.store.stats(),
+            outside: (admin.outside)(),
+            shadows: Some(&admin.store),
+        },
+    );
+    // The store's engine writes the series it keeps itself behind the
+    // page's other text: the families of a spec's admissions, which no
+    // recorder of the controller holds.
+    let store = &admin.store;
+    store.deciding(|world| world.applied().render_series(&mut page));
     (
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        admin.metrics.render(
-            || admin.readiness.sample(),
-            &(admin.loads)(),
-            &admin.decides,
-            || admin.store.stats(),
-        ),
+        page,
     )
         .into_response()
 }

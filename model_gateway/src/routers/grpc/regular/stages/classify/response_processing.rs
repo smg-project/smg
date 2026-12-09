@@ -70,11 +70,14 @@ impl ClassifyResponseProcessingStage {
         exp_vals.iter().map(|&x| x / sum).collect()
     }
 
-    /// Find the index of the maximum value (argmax).
+    /// Find the index of the maximum value (argmax): the first of the
+    /// classes that tie for it, as an argmax reads it. `max_by` keeps the
+    /// last of equal maxima, so the classes are walked from the end.
     fn argmax(probs: &[f32]) -> u32 {
         probs
             .iter()
             .enumerate()
+            .rev()
             .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(idx, _)| idx as u32)
             .unwrap_or(0)

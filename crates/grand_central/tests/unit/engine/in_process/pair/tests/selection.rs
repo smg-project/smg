@@ -116,7 +116,7 @@ fn a_request_that_states_what_a_pair_is_not_narrowed_by_is_shed_under_that_stage
     let classes = every(1, 1);
     stamp(&mut prefills, &mut decodes, &classes, &OPEN);
     let shed_under = |cx: &Constraints<'_>| {
-        let decision = decide_records(
+        let decision = decide_stated(
             spec.engine(),
             &facts(),
             (cx, [unvetoed(None); 2]),
@@ -306,7 +306,7 @@ fn a_decode_among_the_places_is_handed_only_with_the_prefill_it_partners() {
         stamp(&mut prefills, &mut decodes, &classes, &OPEN);
         decodes[0].health.healthy = first_ready;
         let facts = RequestFacts { seed, ..facts() };
-        decide_records(
+        decide_stated(
             spec.engine(),
             &facts,
             (&free, places.map(unvetoed)),
@@ -462,6 +462,55 @@ fn a_pair_that_states_a_demand_and_places_of_its_own_is_declined_under_the_place
         });
         let decision = host.decide_among(&OPEN, 0, None, stated, [None, None]);
         assert_eq!(shed_of(&decision), declined, "takes images: {sees}");
+    }
+}
+
+/// A pair's request that names its decode by a number beside no places of
+/// its decodes is declined under the number's name, and a hard demand it
+/// states is not judged ahead of that, at its first decision and at its
+/// decode decided again: a demand's cut would state places that the
+/// decodes' host never lent, and the number would count them. The request
+/// reads what it reads with no demand, whichever side its demand would
+/// leave nobody.
+#[test]
+fn a_pairs_number_beside_no_places_is_declined_ahead_of_its_demand() {
+    let numbered = |demands| Constraints {
+        target_worker: Some(0),
+        ..demanding(demands)
+    };
+    let pixels = Demands {
+        vision: true,
+        ..Demands::default()
+    };
+    let declined = ((ShedReason::PolicyDeclined, "target-worker"), None);
+    // No prefill takes images, then every prefill and the second decode
+    // alone, then no worker.
+    let fleets: [fn(usize, usize) -> bool; 3] = [
+        |side, _| side == 1,
+        |side, at| side == 0 || at == 1,
+        |_, _| false,
+    ];
+    for (fleet, sees) in fleets.into_iter().enumerate() {
+        let host = stating(2, 2, |side, at| FixedFacts {
+            vision: sees(side, at),
+            ..FixedFacts::default()
+        });
+        let held = prefill_alone(worker_id(host.prefills[0].as_ref()));
+        for (demands, stated) in [(pixels, "a demand"), (Demands::default(), "no demand")] {
+            let cx = numbered(demands);
+            let first = host.decide_among(&OPEN, 0, None, cx, [None, None]);
+            assert_eq!(
+                (shed_of(&first), side_of(&first)),
+                declined,
+                "{fleet}, {stated}"
+            );
+            let again = host.decide_among(&OPEN, 0, Some(&held), cx, [None, None]);
+            assert_eq!(
+                (shed_of(&again), side_of(&again)),
+                declined,
+                "{fleet}, {stated}, again"
+            );
+        }
     }
 }
 
@@ -662,6 +711,87 @@ fn a_pair_that_scores_by_load_reads_the_reports_its_host_hands() {
     }
 }
 
+/// Two pairs decided with no send between them take two decodes. The
+/// counts of sends take a pair's decode where its issue is told, so the
+/// second decision reads the first one's decode a request heavier. A
+/// route makes a decode's guard at the selection and sends the decode
+/// behind its prefill's answer. The pairs decided meanwhile read that
+/// pick, as the classic policy's do: it credits its winner inside the
+/// pick (`model_gateway/src/policies/least_load.rs:1127-1160`, at main
+/// `57e5dd111`).
+///
+/// Both decisions read one snapshot, sampled ahead of them
+/// ([`two_light_decodes`]). The prefill's send is counted at its
+/// dispatch, so both pairs take the idle prefill.
+#[test]
+fn a_second_pair_decided_ahead_of_the_firsts_decode_send_takes_another_decode() {
+    for seed in 0..16 {
+        let (host, classes) = of_presets("least_load", "least_load");
+        let loads = two_light_decodes();
+        // Both decisions stand behind the snapshot's sample: no report ends
+        // the first one's send.
+        let now = Instant::now() + Duration::from_millis(10);
+        let asks = host.asks_by(&classes, (seed, false), Some(Arc::clone(&loads)));
+        let first = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now)
+            .expect("a decision");
+        assert_eq!(host.picked(first.decision()), (2, 1), "seed {seed}");
+        // No send is said: the first pair's prefill has not answered.
+        let asks = host.asks_by(&classes, (seed + 64, false), Some(Arc::clone(&loads)));
+        let second = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now)
+            .expect("a decision");
+        assert_eq!(host.picked(second.decision()), (2, 3), "seed {seed}");
+    }
+}
+
+/// One snapshot of the workers' reports. The third prefill and the second
+/// decode report an empty queue, and the fourth decode one token in its
+/// queue. Every other worker waits on a long queue.
+fn two_light_decodes() -> Arc<LoadSnapshot> {
+    let mut loads = reports(2, 1);
+    for (url, load) in &mut loads {
+        if url == "grpc://decode-3:9000" {
+            *load = one_rank_load(1, 0.1, 1_000.0);
+        }
+    }
+    LoadSnapshot::from_loads_for_test(loads)
+}
+
+/// A decode asked again behind its prefill is counted where that call's
+/// issue is told, and its dispatch adds nothing. Two pairs state a later
+/// decode, and the first one's call takes the decode with the empty
+/// queue. The second pair's call comes ahead of that decode's send. It
+/// reads that decode a request heavier, and takes the decode with one
+/// token in its queue.
+///
+/// The first decode's dispatch is then said. Each of the two decodes
+/// holds one send, so a third pair's call takes the first again.
+#[test]
+fn a_decode_call_ahead_of_the_last_calls_send_takes_another_decode() {
+    for seed in 0..16 {
+        let (host, classes) = of_presets("least_load", "least_load");
+        let loads = two_light_decodes();
+        // Every call stands behind the snapshot's sample: no report ends a
+        // send.
+        let now = Instant::now() + Duration::from_millis(10);
+        // A pair whose prefill was sent, and the decode its call takes.
+        let called = |seed: u64| {
+            let asks = host.asks_by(&classes, (seed, true), Some(Arc::clone(&loads)));
+            let guard = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now);
+            let mut guard = guard.expect("a decision");
+            guard.dispatched(now);
+            let again = *guard.decide_decode_under(&asks, now).expect("a decision");
+            (guard, host.picked(&again).1)
+        };
+        let (mut first, decode) = called(seed);
+        assert_eq!(decode, 1, "seed {seed}");
+        let (_second, decode) = called(seed + 64);
+        assert_eq!(decode, 3, "seed {seed}: ahead of the first decode's send");
+        first.dispatched_decode(now);
+        let (_third, decode) = called(seed + 128);
+        assert_eq!(decode, 1, "seed {seed}: the dispatch adds nothing");
+    }
+}
+
 /// The snapshot reaches a side that scores by load beside a side that
 /// reads no report. With round robin prefills the decode whose queue is
 /// empty is picked at every seed, and with round robin decodes the
@@ -790,7 +920,7 @@ fn a_prefill_whose_partners_stand_outside_the_decode_places_is_no_candidate() {
     let free = Constraints::default();
     for seed in 0..24 {
         let facts = RequestFacts { seed, ..facts() };
-        let decision = decide_records(
+        let decision = decide_stated(
             spec.engine(),
             &facts,
             (&free, [unvetoed(None), unvetoed(Some(&[5]))]),
@@ -822,7 +952,7 @@ fn a_pair_with_no_ready_prefill_among_its_places_is_shed_at_the_prefill_stage() 
         decode.health.overloaded = true;
     }
     let free = Constraints::default();
-    let decision = decide_records(
+    let decision = decide_stated(
         spec.engine(),
         &facts(),
         (&free, [unvetoed(Some(&[0])), unvetoed(None)]),
@@ -847,8 +977,8 @@ fn a_pair_with_no_ready_prefill_among_its_places_is_shed_at_the_prefill_stage() 
 /// and a free one does not keep the pool from the rule. Under a binding
 /// that sheds both are refused as saturated. Where the one place holds
 /// a decode that is not ready, a decode outside it that is over its
-/// thresholds or doubted takes nothing: the rule looks at every row of
-/// the side and the pair is refused at the place's own stage, under
+/// thresholds or doubted takes nothing: the rule reads the side's
+/// places and the pair is refused at the place's own stage, under
 /// either word. The gateway's classic router counts only the decodes
 /// its request's rule admits when it lifts a decode pool, and pairs
 /// among those
@@ -878,7 +1008,7 @@ fn the_all_vetoed_rule_keeps_to_a_sides_places() {
         let (mut prefills, mut decodes) = lists(2, 2);
         stamp(&mut prefills, &mut decodes, &classes, &OPEN);
         health(&mut decodes);
-        decide_records(
+        decide_stated(
             spec.engine(),
             &facts(),
             (&free, [unvetoed(None), unvetoed(Some(&[1]))]),
@@ -956,7 +1086,7 @@ fn the_lifted_rule_opens_no_prefill_for_a_decode_outside_the_decode_places() {
     let free = Constraints::default();
     for seed in 0..24 {
         let facts = RequestFacts { seed, ..facts() };
-        let decision = decide_records(
+        let decision = decide_stated(
             steers.engine(),
             &facts,
             (&free, [unvetoed(None), unvetoed(Some(&[5]))]),
@@ -1014,6 +1144,7 @@ fn each_gateway_pairs_its_reachable_decodes_by_the_full_lists_table() {
 
         BUFFERS.with_borrow(|buffers| {
             let written: Vec<_> = buffers.rows[1]
+                .rows()
                 .iter()
                 .map(|row| (row.id, row.pair_class))
                 .collect();
@@ -1176,9 +1307,14 @@ const MARK: u32 = u32::MAX;
 /// the ones a judged side gives: a side that is not judged keeps every
 /// place its host states, and none where its host states no place.
 ///
-/// A side that is judged writes the places it keeps into its decision's
+/// A side that is judged is walked where a worker of its list may fail
+/// its part, and then writes the places it keeps into its decision's
 /// list for it: the thread's list here, where no decision is asked
-/// inside another. Where the lists are read, each starts empty, or as
+/// inside another. A side whose every worker meets its part by the
+/// list's own entry is not walked and writes nothing
+/// (`PoolRecords::all_meet`): the second worker of each side here states
+/// a window under the bounds asked, so a side those bounds judge is
+/// walked. Where the lists are read, each starts empty, or as
 /// one or two marks no place can be, and a judged side keeps a place: a
 /// list that stands as it started tells a side this decision's demand
 /// did not judge. Under a completion's bound the prefills' list stands
@@ -1205,11 +1341,13 @@ fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
     // made past the prefills' mask: `None` for a row that is shed, which
     // makes no pair.
     type Row<'a> = (Option<&'a [u32]>, [&'a [u32]; 2], &'a [u32], Option<bool>);
-    // Every worker states a window of 4,096. The first decode alone
-    // states a way to decide a constraint.
+    // The first worker of each side states a window of 4,096 and the
+    // second one of 512: a bound of 1,024 is past the second, so a side
+    // that bound judges is walked. The first decode alone states a way to
+    // decide a constraint.
     let host = stating(2, 2, |side, at| FixedFacts {
         demands: DemandFacts {
-            window: 4_096,
+            window: if at == 0 { 4_096 } else { 512 },
             decoding: if (side, at) == (1, 0) { 3 } else { 0 },
             ..DemandFacts::default()
         },
@@ -1240,24 +1378,31 @@ fn a_side_held_to_no_part_of_a_demand_is_not_judged() {
     let both = BTreeSet::from([0, 1]);
     let all = (both.clone(), both.clone());
     let none = Demands::default();
-    assert_eq!(judged(none), ([false, false], all.clone()), "no demand");
+    assert_eq!(judged(none), ([false, false], all), "no demand");
     let way = Demands {
         decoding: 3,
         ..none
     };
     let one = (both, BTreeSet::from([0]));
-    assert_eq!(judged(way), ([false, true], one), "a way: the decodes");
+    let decodes = ([false, true], one);
+    assert_eq!(judged(way), decodes, "a way: the decodes");
+    // The second decode's window is under the budget.
     let budget = Demands {
         output_window: 1_024,
         ..none
     };
-    let decodes = ([false, true], all.clone());
     assert_eq!(judged(budget), decodes, "a budget: the decodes");
+    // The second worker's window is under the input, on each side.
     let prompt = Demands {
         input_window: 1_024,
         ..none
     };
-    assert_eq!(judged(prompt), ([true, true], all), "the input: each side");
+    let first = (BTreeSet::from([0]), BTreeSet::from([0]));
+    assert_eq!(
+        judged(prompt),
+        ([true, true], first),
+        "the input: each side"
+    );
     // Under a budget the prefills' list stands as it started, and the
     // decodes' is written: whatever the lists held, whichever places the
     // prefills' host states and whether a veto masks their second place.
@@ -1437,7 +1582,7 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
     // and its list as a single request's rule does.
     let told = |records: &PoolRecords, (places, stalled, held): Stated<'_>| {
         for start in starts {
-            for unmet in [None, Some(UnmetDemand::Vision)] {
+            for unmet in [None, Some(Unmet::Demand(UnmetDemand::Vision))] {
                 let stated = Beside {
                     places,
                     stalled,
@@ -1462,10 +1607,12 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
                     places,
                     ..Constraints::default()
                 };
-                let mut ruled = Vec::new();
+                // The rule's own call starts over the side's list: a list
+                // whose entry answers for every worker is not written.
+                let mut ruled = start.to_vec();
                 let rule = match single::held_in(records, cx, &mut ruled) {
                     Ok(cx) => (cx.places, None),
-                    Err(unmet) => (places, Some(unmet)),
+                    Err(unmet) => (places, Some(Unmet::Demand(unmet))),
                 };
                 let mut kept = start.to_vec();
                 let side = stated.meeting(records, part, &mut kept);
@@ -1546,8 +1693,9 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
     // list of the other two. Vision is named over every place. Of a list
     // of the third worker and the first, the two bounds as one number keep
     // the first worker. Over the second worker alone they are named. A
-    // completion's bound of one token leaves every place whole and writes
-    // each into the list. The two bounds as two numbers, an input of one
+    // completion's bound of one token leaves every place whole, and the
+    // list as it was: every worker meets it by the list's own entry, and
+    // no row is judged. The two bounds as two numbers, an input of one
     // token and a completion of two, keep the first worker of every
     // place: the completion is past the others' window. Over the three
     // that state nothing, a runtime is named, and so is media by
@@ -1566,7 +1714,7 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
         (&full, pixels, None, None, blind, &[]),
         (&full, bounds, Some(&[2, 0]), Some(&[0]), None, &[0]),
         (&full, bounds, Some(&[1]), Some(&[1]), narrow, &[]),
-        (&full, budget, None, None, None, &[0, 1, 2]),
+        (&full, budget, None, None, None, &[MARK]),
         (&full, unequal, None, Some(&[0]), None, &[0]),
         (&bare, runtime, None, None, wire, &[]),
         (&bare, pinned, None, None, unread, &[]),
@@ -1581,7 +1729,11 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
         };
         let mut kept = vec![MARK];
         let side = stated.meeting(records, part, &mut kept);
-        let handed = (side.places, side.unmet);
+        let demand = side.unmet.map(|unmet| match unmet {
+            Unmet::Demand(demand) => demand,
+            other => panic!("a demand alone was judged: {other:?}"),
+        });
+        let handed = (side.places, demand);
         assert_eq!(handed, (back, unmet), "{places:?}, {part:?}");
         assert_eq!(kept, list, "{places:?}, {part:?}");
     }

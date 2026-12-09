@@ -1,5 +1,12 @@
 use super::*;
 
+/// What an isolated reading that never awaits ends as, on its first poll.
+fn at_once<T>(reading: impl Future<Output = T>) -> T {
+    reading
+        .now_or_never()
+        .expect("a reading that never awaits ends on its first poll")
+}
+
 #[test]
 fn a_slice_panics_quoted_bytes_are_elided() {
     assert_eq!(
@@ -34,15 +41,19 @@ fn a_long_message_is_cut_on_a_character_boundary() {
 
 #[test]
 fn a_panics_payload_of_either_text_kind_is_its_message() {
-    let caught: Result<(), _> = isolated_sync(|| std::panic::panic_any("a static message"));
+    let caught: Result<(), _> = at_once(isolated(async {
+        std::panic::panic_any("a static message")
+    }));
     assert_eq!(caught.expect_err("the panic").message(), "a static message");
-    let caught: Result<(), _> = isolated_sync(|| std::panic::panic_any(format!("built {}", 1)));
+    let caught: Result<(), _> = at_once(isolated(async {
+        std::panic::panic_any(format!("built {}", 1))
+    }));
     assert_eq!(caught.expect_err("the panic").message(), "built 1");
-    let caught: Result<(), _> = isolated_sync(|| std::panic::panic_any(7_u32));
+    let caught: Result<(), _> = at_once(isolated(async { std::panic::panic_any(7_u32) }));
     assert_eq!(caught.expect_err("the panic").message(), "unknown panic");
     // The test trap's own panic quotes the marker the way a slice panic
     // quotes its bytes, so the line elides it like any quoted span.
-    let caught: Result<(), _> = isolated_sync(|| spring_test_trap("MARK"));
+    let caught: Result<(), _> = at_once(isolated(async { spring_test_trap("MARK") }));
     let sprung = caught.expect_err("the trap");
     assert_eq!(
         sprung.message(),

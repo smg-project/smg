@@ -5,7 +5,7 @@ use crate::{
     stages::{
         pickers::CountFirst,
         scorers::{
-            tests::{candidate, kept, picked, picked_within},
+            tests::{candidate, kept, picked, picked_within, unlike_the_default},
             LeastRequests,
         },
     },
@@ -288,4 +288,36 @@ fn the_power_of_two_preset_has_four_forms_by_its_load_metric() {
         .expect("a preset")
         .validate()
         .expect("the tokens alone");
+}
+
+/// The picker draws its two rows by the request's seed and takes the
+/// better scored. Of the request it reads the seed and no other fact, and
+/// it says so ([`Picker::reads_request`]). So two requests of one seed
+/// that differ in every other fact are narrowed and picked alike, at every
+/// seed. The form that compares the counts first does not say what it
+/// reads: a request of its place is made.
+#[test]
+fn power_of_two_picks_by_no_fact_of_the_request_but_its_seed() {
+    let pool: Vec<Candidate> = (0..9).map(|at| candidate(at, at % 4)).collect();
+    let by_position = |rows: &[u32]| -> Vec<f32> {
+        let level = |&row: &u32| [0.0f32, 0.5, 1.0][row as usize % 3];
+        rows.iter().map(level).collect()
+    };
+    assert!(!PowerOfTwo.reads_request());
+    assert!(PowerOfTwoCountFirst.reads_request());
+    let mut leaders = [0u32; 9];
+    for seed in 0..100u64 {
+        let plain = RequestFacts {
+            seed,
+            ..RequestFacts::default()
+        };
+        let unlike = unlike_the_default(seed, plain.now_micros);
+        let order = picked(&PowerOfTwo, &plain, &pool, &by_position);
+        let other = picked(&PowerOfTwo, &unlike, &pool, &by_position);
+        assert_eq!(order, other, "seed {seed}");
+        assert_eq!(order.len(), 2, "seed {seed}");
+        leaders[order[0] as usize] += 1;
+    }
+    // The seeds draw over the pool: no one row leads every pick.
+    assert!(leaders.iter().all(|&led| led < 100), "{leaders:?}");
 }

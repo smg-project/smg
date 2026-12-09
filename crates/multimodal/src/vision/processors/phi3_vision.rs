@@ -209,17 +209,15 @@ impl Phi3VisionProcessor {
         // The reference resizes the PIL image through torchvision's `resize`
         // at its default interpolation, which is `PIL.Image.resize(BILINEAR)`:
         // Pillow's triangle filter widened by the downscale factor, in its
-        // fixed point, two passes.
-        let resized = transforms::resize_bilinear_pil(&img, new_w, new_h);
-
-        // Pad height to multiple of 336
-        let padded = self.padding_336(resized.into_rgb8());
+        // fixed point, two passes. Its rows are written straight into the
+        // canvas padded to whole tiles high.
+        let padded = self.padding_336(new_w, new_h, |rows| {
+            transforms::resize_bilinear_pil_pooled_into(&img, new_w, new_h, rows);
+        });
 
         // Transpose back if needed (transpose is self-inverse). The image has
-        // then been read for the last time and its buffer is offered to the
-        // pool. A padded canvas came from the pool; an image that needed no
-        // padding still has the resize's buffer, which the pool frees unless
-        // it is of one of its classes.
+        // then been read for the last time and its canvas is offered back to
+        // the pool it came from.
         DynamicImage::ImageRgb8(if transposed {
             let turned = transforms::transpose_rgb(&padded);
             buffer_pool::recycle(padded.into_raw());
@@ -229,41 +227,38 @@ impl Phi3VisionProcessor {
         })
     }
 
-    /// Pad image height to multiple of 336 (centered, white padding). An image
-    /// already whole tiles high comes back as given. A padded one has its
-    /// pixels in a buffer from the pool's `take` (a plain allocation outside
-    /// the pooled range), which its last reader offers back to the pool:
-    /// `process_single_image`, or the transpose back.
+    /// An image of `width` x `height` padded to whole tiles high (centered,
+    /// white padding), its rows written by `write_rows` straight into the
+    /// middle of the canvas; an image already whole tiles high is the canvas
+    /// whole. `write_rows` must write every byte of the slice it is given
+    /// (`width * height * 3` bytes): the canvas is not cleared, and a pooled
+    /// one holds the bytes of an earlier request. The canvas is a buffer from
+    /// the pool's `take` (a plain allocation outside the pooled range), which
+    /// its last reader offers back to the pool: `process_single_image`, or the
+    /// transpose back.
     #[expect(
         clippy::unused_self,
         reason = "method logically belongs to the processor; keeps API consistent"
     )]
-    fn padding_336(&self, image: RgbImage) -> RgbImage {
-        let (width, height) = image.dimensions();
+    #[expect(
+        clippy::expect_used,
+        reason = "the canvas holds exactly width * target_h * 3 bytes by construction"
+    )]
+    fn padding_336(&self, width: u32, height: u32, write_rows: impl FnOnce(&mut [u8])) -> RgbImage {
         let target_h = ((height as f64 / TILE_SIZE as f64).ceil() * TILE_SIZE as f64) as u32;
-
-        if height == target_h {
-            return image;
-        }
-
         let top_padding = (target_h - height) / 2;
 
         // The canvas is a buffer of the pool, so its bytes are a previous
         // request's and every one of them is written here: the image's rows
         // are one block in its middle (the two have one width), and the band
         // above them and the band below are white.
-        let rows = image.as_raw();
         let top = top_padding as usize * width as usize * 3;
         let mut canvas = buffer_pool::take(width as usize * target_h as usize * 3);
         let (above, rest) = canvas.split_at_mut(top);
-        let (middle, below) = rest.split_at_mut(rows.len());
+        let (middle, below) = rest.split_at_mut(width as usize * height as usize * 3);
         above.fill(255);
-        middle.copy_from_slice(rows);
+        write_rows(middle);
         below.fill(255);
-        #[expect(
-            clippy::expect_used,
-            reason = "the canvas holds exactly width * target_h * 3 bytes by construction"
-        )]
         RgbImage::from_raw(width, target_h, canvas).expect("padded canvas size")
     }
 
@@ -462,6 +457,54 @@ mod tests {
     use super::*;
     use crate::test_support::{create_test_image, lcg_bytes};
 
+    /// The HD resize writes its rows into the canvas, a buffer of the pool,
+    /// which hands back the bytes of a previous request (and fills a fresh one
+    /// with the sentinel in a debug build): every byte is written, so an image
+    /// resized into a buffer filled with the sentinel equals the one the
+    /// unpooled resize writes on zeroed buffers.
+    #[test]
+    fn the_hd_resize_writes_every_byte_of_a_pooled_buffer() {
+        use crate::buffer_pool::SENTINEL;
+        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(500, 300, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let expected = transforms::resize_bilinear_pil(&image, 1344, 806);
+        let mut resized = vec![SENTINEL; 1344 * 806 * 3];
+        transforms::resize_bilinear_pil_pooled_into(&image, 1344, 806, &mut resized);
+        assert!(
+            resized == *expected.to_rgb8().as_raw(),
+            "a byte of a pooled buffer was left unwritten"
+        );
+    }
+
+    /// The HD resize of an image that needs padding writes its rows straight
+    /// into the padded canvas: the canvas is the one image buffer the
+    /// transform takes from the pool, not a second one beside the resized
+    /// rows.
+    #[test]
+    fn the_hd_resize_writes_its_rows_into_the_padded_canvas() {
+        use crate::{
+            buffer_pool::{allocation_capacity, with_pool, BufferPool},
+            vision::execution::on_caller,
+        };
+        let processor = Phi3VisionProcessor::with_config(4);
+        // 1344x1200 resizes to a width of 672 and pads to 672x672: the resized
+        // rows and the canvas fall in one class of the pool, which holds one
+        // buffer of it.
+        let image = create_test_image(1344, 1200, Rgb([90, 120, 150]));
+        let pool: &'static BufferPool = Box::leak(Box::new(BufferPool::new()));
+        let kept = vec![0u8; allocation_capacity(672 * 672 * 3)];
+        let address = kept.as_ptr();
+        pool.recycle(kept);
+        let hd = with_pool(pool, || on_caller(|| processor.hd_transform(&image)));
+        assert_eq!(hd.dimensions(), (672, 672));
+        assert_eq!(
+            hd.as_bytes().as_ptr(),
+            address,
+            "the canvas is the buffer the pool held"
+        );
+    }
+
     #[test]
     fn test_phi3_vision_processor_default() {
         let processor = Phi3VisionProcessor::new();
@@ -625,6 +668,8 @@ mod tests {
 
         let processor = Phi3VisionProcessor::from_preprocessor_config(&config);
         assert_eq!(processor.num_crops, 8);
+        assert_eq!(processor.mean, [0.5, 0.5, 0.5]);
+        assert_eq!(processor.std, [0.5, 0.5, 0.5]);
     }
 
     #[test]
@@ -880,6 +925,7 @@ mod tests {
     /// for a tall one (the canvas is transposed back, then returned).
     #[test]
     fn the_padded_canvas_is_taken_from_the_pool_and_returned_to_it() {
+        use crate::vision::execution::on_caller;
         static POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         buffer_pool::with_pool(&POOL, || {
             let processor = Phi3VisionProcessor::with_config(4);
@@ -889,7 +935,8 @@ mod tests {
             image::imageops::replace(&mut expected, &rows, 0, 147);
             let class = buffer_pool::allocation_capacity(expected.as_raw().len());
             for round in 0..2 {
-                let canvas = processor.padding_336(rows.clone());
+                let canvas =
+                    processor.padding_336(672, 378, |middle| middle.copy_from_slice(rows.as_raw()));
                 assert!(canvas == expected, "round {round}: pixels differ");
                 assert_eq!(
                     POOL.held(),
@@ -903,13 +950,21 @@ mod tests {
                     "round {round}: the canvas is idle in the pool"
                 );
             }
+            // On the caller's thread every band of the resize takes and returns its buffer here,
+            // so what the pool holds does not depend on how the resize is split across threads.
             for (width, height) in [(1920, 1080), (1080, 1920)] {
                 let image = create_test_image(width, height, Rgb([90, 120, 150]));
-                processor.preprocess(&[&image]).expect("a photo");
+                on_caller(|| processor.preprocess(&[&image])).expect("a photo");
+                let held = POOL.held();
+                assert!(
+                    held > class,
+                    "{width}x{height}: the request returned the canvas"
+                );
+                on_caller(|| processor.preprocess(&[&image])).expect("a photo again");
                 assert_eq!(
                     POOL.held(),
-                    class,
-                    "{width}x{height}: the request returned the canvas"
+                    held,
+                    "{width}x{height}: a second request takes and returns the same buffers"
                 );
             }
         });

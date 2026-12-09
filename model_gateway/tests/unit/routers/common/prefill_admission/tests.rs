@@ -583,6 +583,7 @@ fn pair_selection<'a>(
             capacity,
             inputs,
             Stated::nothing,
+            None,
         )
     }
 }
@@ -615,6 +616,7 @@ async fn acquired(
             capacity,
             inputs,
             Stated::nothing,
+            None,
         )
     };
     let acquired = acquire_prefill(

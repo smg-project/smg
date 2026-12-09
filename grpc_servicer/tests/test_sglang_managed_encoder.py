@@ -263,49 +263,6 @@ def test_launcher_complete_and_window_validation():
     cfg = epd_launcher.complete(args, "encoder")
     assert cfg["control_listen"] == "10.0.0.1:30010"
     assert cfg["receive_endpoint"] == "http://10.0.0.1:30000"
-    cap, _ = epd_launcher.encoder_window(cfg)
-    assert 0 < cap <= cfg["max_active"]
-    assert epd_launcher.encoder_staging_bytes(4096, "bfloat16") == 32768 * 4096 * 2
-    qwen3_cfg = SimpleNamespace(
-        vision_config={
-            "patch_size": 16,
-            "temporal_patch_size": 2,
-            "spatial_merge_size": 2,
-            "in_chans": 3,
-        }
-    )
-    assert epd_launcher.encoder_artifact_bytes(qwen3_cfg, "bfloat16") == 388 * 1024**2
-    assert epd_launcher.encoder_artifact_bytes(qwen3_cfg, "float32") == 772 * 1024**2
-    qwen25_cfg = SimpleNamespace(
-        vision_config=SimpleNamespace(
-            patch_size={"height": 14, "width": 14},
-            temporal_patch_size=2,
-            merge_size=2,
-            num_channels=3,
-        )
-    )
-    assert epd_launcher.encoder_artifact_bytes(qwen25_cfg, "bfloat16") == 298 * 1024**2
-    assert epd_launcher.encoder_artifact_bytes(SimpleNamespace(), "bfloat16") == 388 * 1024**2
-    for backend_name in ("mooncake", "zmq_to_scheduler"):
-        win_cfg = {
-            **cfg,
-            "embedding_backend": backend_name,
-            "max_artifact_bytes": epd_launcher.encoder_artifact_bytes(qwen3_cfg, "bfloat16"),
-            "max_staging_bytes_per_request": epd_launcher.encoder_staging_bytes(4096, "bfloat16"),
-        }
-        win_cap, win_exec_bytes = epd_launcher.encoder_window(win_cfg)
-        assert 0 < win_cap <= win_cfg["max_active"]
-        expected_copies = 1 if backend_name == "mooncake" else win_cfg["max_receivers"]
-        assert win_exec_bytes == 2 * win_cfg["max_artifact_bytes"] + win_cfg[
-            "max_staging_bytes_per_request"
-        ] * (1 + expected_copies)
-    with pytest.raises(ValueError, match="visual dtype"):
-        epd_launcher.encoder_artifact_bytes(qwen3_cfg, "int8")
-    with pytest.raises(ValueError, match="vision geometry"):
-        epd_launcher.encoder_artifact_bytes(
-            SimpleNamespace(vision_config={"patch_size": True}), "bfloat16"
-        )
-
     args.host = "::1"
     args.dtype = "half"
     v6_cfg = epd_launcher.complete(args, "encoder")
@@ -339,7 +296,17 @@ def test_launcher_complete_and_window_validation():
     args.port = 30000
 
 
-def test_plugin_register_hooks_by_role(monkeypatch):
+@pytest.mark.parametrize(
+    "queue",
+    ["process_disagg_prefill_transfer_queue", "process_disagg_prefill_inflight_queue", None],
+)
+def test_plugin_register_hooks_by_role(monkeypatch, queue):
+    """Attach the release hook to the completion queue exposed by this scheduler."""
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.managers.scheduler",
+        SimpleNamespace(Scheduler=SimpleNamespace(**({queue: lambda: []} if queue else {}))),
+    )
     registered = []
     monkeypatch.setitem(
         sys.modules,
@@ -351,8 +318,18 @@ def test_plugin_register_hooks_by_role(monkeypatch):
     )
     monkeypatch.setattr(epd_plugin, "_registered_role", None)
     monkeypatch.setenv(epd_plugin.ROLE_ENV, "prefill")
+    if queue is None:
+        with pytest.raises(ValueError, match="missing Scheduler prefill completion queue"):
+            epd_plugin.register()
+        assert not registered
+        return
     epd_plugin.register()
     targets = {t for t, _, _ in registered}
+    assert [
+        (target, kind)
+        for target, hook, kind in registered
+        if hook is epd_plugin.release_inflight_owners
+    ] == [(f"sglang.srt.managers.scheduler.Scheduler.{queue}", "after")]
     assert any(t.endswith("._add_request_to_queue") for t in targets)
     assert any(t.endswith("._get_multimodal_inputs") for t in targets)
 
@@ -558,7 +535,6 @@ async def test_serve_native_bounded_shutdown_on_hung_task(tmp_path, monkeypatch)
         "native_events": evt_ep,
         "max_control_bytes": 4096,
         "max_artifact_bytes": 4096,
-        "max_staging_bytes_per_request": 4096,
         "max_receivers": 2,
         "shutdown_timeout_seconds": 0.15,
     }
@@ -639,54 +615,6 @@ def test_launcher_pd_item_limits_and_high_token_windows(monkeypatch):
             epd_launcher.complete(args, "encoder")
     monkeypatch.delenv("SMG_SGLANG_SERVICER_DRAIN_SECS")
 
-    # Baseline media token floor and auto-derived ceiling constants.
-    assert epd_launcher.MAX_IMAGE_TOKENS_PER_REQUEST == 32768
-    assert epd_launcher.MAX_MEDIA_TOKENS_CEILING == 262144
-
-    qwen3_cfg = SimpleNamespace(
-        vision_config={
-            "patch_size": 16,
-            "temporal_patch_size": 2,
-            "spatial_merge_size": 2,
-            "in_chans": 3,
-        }
-    )
-    # Verify realistic execution_capacity across 8B, 32B, and 122B MoE models under the 48 GiB
-    # fallback budget: default cap stays tightly aligned with EncoderScheduler (8) so bursts queue
-    # in Rust, while memory budget headroom remains >= 30..37 when max_batch_size is raised.
-    for hidden_size, min_budget_cap in (
-        (4096, 33),  # Qwen3-VL-8B
-        (5120, 30),  # Qwen3-VL-32B
-        (3072, 37),  # Qwen3.5-122B-A10B
-    ):
-        model_win_cfg = {
-            **cfg,
-            "max_context_bytes": epd_launcher.MAX_CONTEXT_BYTES,
-            "embedding_backend": "mooncake",
-            "max_artifact_bytes": epd_launcher.encoder_artifact_bytes(qwen3_cfg, "bfloat16"),
-            "max_staging_bytes_per_request": epd_launcher.encoder_staging_bytes(
-                hidden_size, "bfloat16"
-            ),
-        }
-        default_cap, _ = epd_launcher.encoder_window(model_win_cfg, max_batch_size=8)
-        assert default_cap == 8
-        assert default_cap <= cfg["max_active"]
-        raised_cap, _ = epd_launcher.encoder_window(model_win_cfg, max_batch_size=64)
-        assert raised_cap >= min_budget_cap
-
-    # Verify custom max_batch_size alignment and fallback on unset/non-positive max_batch_size.
-    custom_bs_cfg = {
-        **cfg,
-        "max_context_bytes": epd_launcher.MAX_CONTEXT_BYTES,
-        "embedding_backend": "mooncake",
-        "max_artifact_bytes": epd_launcher.encoder_artifact_bytes(
-            qwen3_cfg, "bfloat16", max_tokens=32768
-        ),
-        "max_staging_bytes_per_request": epd_launcher.encoder_staging_bytes(
-            3072, "bfloat16", max_tokens=32768
-        ),
-    }
-    assert epd_launcher.encoder_window(custom_bs_cfg, max_batch_size=16)[0] == 16
     assert epd_launcher.max_execution_capacity(None) == epd_launcher.DEFAULT_MAX_EXECUTION_CAPACITY
     assert epd_launcher.max_execution_capacity(0) == epd_launcher.DEFAULT_MAX_EXECUTION_CAPACITY
     assert epd_launcher.max_execution_capacity(-2) == epd_launcher.DEFAULT_MAX_EXECUTION_CAPACITY
@@ -706,59 +634,6 @@ def test_launcher_pd_item_limits_and_high_token_windows(monkeypatch):
             epd_launcher.resolve_max_cpu(8, max_batch_size=8)
     monkeypatch.delenv("SMG_SGLANG_MM_MAX_INFLIGHT")
 
-    # Safety math still holds for large media token budgets and tight memory contexts.
-    for backend_name in ("mooncake", "zmq_to_scheduler"):
-        win_cfg = {
-            **cfg,
-            "max_context_bytes": epd_launcher.MAX_CONTEXT_BYTES,
-            "embedding_backend": backend_name,
-            "max_artifact_bytes": epd_launcher.encoder_artifact_bytes(
-                qwen3_cfg, "bfloat16", max_tokens=131072
-            ),
-            "max_staging_bytes_per_request": epd_launcher.encoder_staging_bytes(
-                4096, "bfloat16", max_tokens=131072
-            ),
-        }
-        win_cap, _ = epd_launcher.encoder_window(win_cfg)
-        assert win_cap >= 1
-
-    tight_cfg = {
-        **cfg,
-        "embedding_backend": "mooncake",
-        "max_context_bytes": 6 * 1024**3,
-        "max_artifact_bytes": epd_launcher.encoder_artifact_bytes(
-            qwen3_cfg, "bfloat16", max_tokens=32768
-        ),
-        "max_staging_bytes_per_request": epd_launcher.encoder_staging_bytes(
-            3072, "bfloat16", max_tokens=32768
-        ),
-    }
-    tight_cap, tight_exec = epd_launcher.encoder_window(tight_cfg)
-    assert tight_cap < 8
-    assert tight_cap * tight_exec <= 6 * 1024**3
-
-    glm55_cfg = SimpleNamespace(
-        vision_config={
-            "patch_size": 14,
-            "temporal_patch_size": 2,
-            "spatial_merge_size": 2,
-            "in_channels": 3,
-        }
-    )
-    glm55_win_cfg = {
-        **cfg,
-        "max_context_bytes": epd_launcher.MAX_CONTEXT_BYTES,
-        "embedding_backend": "mooncake",
-        "max_artifact_bytes": epd_launcher.encoder_artifact_bytes(
-            glm55_cfg, "bfloat16", max_tokens=131072
-        ),
-        "max_staging_bytes_per_request": epd_launcher.encoder_staging_bytes(
-            6144, "bfloat16", max_tokens=131072
-        ),
-    }
-    glm55_cap, _ = epd_launcher.encoder_window(glm55_win_cfg)
-    assert glm55_cap >= 7
-
 
 @pytest.mark.asyncio
 async def test_native_encoder_video_and_multipart_metadata(monkeypatch):
@@ -777,7 +652,7 @@ async def test_native_encoder_video_and_multipart_metadata(monkeypatch):
     server_mod = SimpleNamespace(meta_registry=FakeMetaRegistry())
 
     async def fake_execute(encoder, submitter, native, send_sockets=None):
-        published_calls.append(("execute", native, send_sockets))
+        published_calls.append(("execute", dict(native), send_sockets))
         execute_started.set()
         await allow_deliver.wait()
         owner.entries[native["req_id"]].delivered.set()
@@ -806,9 +681,7 @@ async def test_native_encoder_video_and_multipart_metadata(monkeypatch):
     backend = SimpleNamespace(
         encoder=encoder, scheduler=SimpleNamespace(), send_sockets=["tp-sock-1"]
     )
-    owner = epd_encoder.NativeEncoder(
-        {"max_receivers": 2, "max_staging_bytes_per_request": 4096}, backend
-    )
+    owner = epd_encoder.NativeEncoder({"max_receivers": 2}, backend)
 
     bridge = epd_encoder.RustPreprocessorBridge(None, 4096)
     assert bridge.supports_modality(SimpleNamespace(name="IMAGE"))
@@ -1218,16 +1091,17 @@ async def test_cache_copies_only_embeddings_that_fit(monkeypatch):
         get_feature_fn=lambda _: embeddings,
     )
     host_copies = []
-    original_cpu = torch.Tensor.cpu
+    original_to = torch.Tensor.to
 
-    def track_cpu(tensor):
-        host_copies.append(tensor.nbytes)
-        return original_cpu(tensor)
+    def track_to(tensor, *args, **kwargs):
+        if kwargs.get("device") == "cpu" and kwargs.get("copy"):
+            host_copies.append(tensor.nbytes)
+        return original_to(tensor, *args, **kwargs)
 
     async def fallback(*args, **kwargs):
         pytest.fail("the managed item-cache path should handle the request")
 
-    monkeypatch.setattr(torch.Tensor, "cpu", track_cpu)
+    monkeypatch.setattr(torch.Tensor, "to", track_to)
     output = await epd_encoder.cached_compute_direct_embedding(
         fallback, encoder, ctx, keep_on_gpu=True
     )
@@ -1235,6 +1109,77 @@ async def test_cache_copies_only_embeddings_that_fit(monkeypatch):
     assert host_copies == [embeddings[:1].nbytes]
     assert encoder._smg_item_cache.contains(keys[0])
     assert not encoder._smg_item_cache.contains(keys[1])
+
+
+@pytest.mark.asyncio
+async def test_mixed_cache_hit_keeps_its_cpu_charge_after_eviction(monkeypatch):
+    """A hit remains charged while assembly still uses it after a miss evicts it."""
+    import weakref
+
+    torch = pytest.importorskip("torch")
+    hit = torch.ones((1, 4))
+    miss = torch.full((1, 4), 2.0)
+    cache = epd_encoder.PerItemEmbeddingCache(hit.nbytes)
+    cache.put(b"hit", hit)
+
+    class Lease:
+        """A weakly observed stand-in for the Rust host reservation."""
+
+    reservations = []
+
+    def reserve_cpu(nbytes):
+        lease = Lease()
+        reservations.append((nbytes, weakref.ref(lease)))
+        return lease
+
+    encoder = SimpleNamespace(
+        _smg_item_cache_budget_bytes=cache.max_bytes,
+        _smg_item_cache=cache,
+        _smg_reserve_cpu_bytes=reserve_cpu,
+        _build_model_mm_items=lambda *_: [],
+    )
+    ctx = SimpleNamespace(
+        preprocess_result=SimpleNamespace(_smg_item_keys=[b"hit", b"miss"], token_counts=[1, 1]),
+        modality=SimpleNamespace(name="IMAGE"),
+        is_health_check=False,
+        num_items=2,
+        mm_feature=None,
+        get_feature_fn=lambda _: miss,
+    )
+    original_cat = torch.cat
+
+    def concatenate(tensors, *args, **kwargs):
+        assert cache.get(b"hit") is None
+        assert reservations[0][1]() is not None
+        return original_cat(tensors, *args, **kwargs)
+
+    async def fallback(*args, **kwargs):
+        pytest.fail("the managed item-cache path should handle the request")
+
+    monkeypatch.setattr(torch, "cat", concatenate)
+    output = await epd_encoder.cached_compute_direct_embedding(
+        fallback, encoder, ctx, keep_on_gpu=True
+    )
+    assert torch.equal(output, original_cat((hit, miss)))
+    assert [nbytes for nbytes, _ in reservations] == [hit.nbytes, miss.nbytes]
+    assert all(lease() is None for _, lease in reservations)
+
+
+@pytest.mark.asyncio
+async def test_follower_discards_consumed_input_without_masking_native_results():
+    """Batch and direct follower calls drop media from the IPC dict they consumed."""
+
+    async def consume(request, *_):
+        return request
+
+    encoder = SimpleNamespace(batch_encode=consume, encode_request=consume)
+    epd_encoder._release_follower_inputs(encoder)
+    batch = [{"req_id": "image", "mm_items": [object()]}]
+    single = {"req_id": "video", "mm_items": [object()]}
+    assert await encoder.batch_encode(batch) == [{"req_id": "image"}]
+    assert await encoder.encode_request(single) == {"req_id": "video"}
+    request = SimpleNamespace(mm_items=[object()])
+    assert await encoder.encode_request(request) is request
 
 
 def test_plugin_registers_item_cache_hook_on_encoder(monkeypatch):
@@ -1755,7 +1700,7 @@ async def test_early_cache_hit_mixed_batch_and_eviction_race(monkeypatch):
         monkeypatch.setitem(sys.modules, name, mod)
 
     owner = epd_encoder.NativeEncoder(
-        {"max_receivers": 2, "max_staging_bytes_per_request": 4096},
+        {"max_receivers": 2},
         SimpleNamespace(encoder=enc, scheduler=SimpleNamespace()),
     )
     missing_hex = "ff" * 32
@@ -1863,36 +1808,20 @@ async def test_partial_pixel_cache_hit_with_invalid_keys_raises_instead_of_fallb
     assert not called
 
 
-def test_explicit_large_context_length_still_fits_within_memory_budget():
-    """fit_auto_media_tokens bounds explicit --context-length and reserves item_cache_bytes."""
-    qwen3_cfg = SimpleNamespace(
-        vision_config={
-            "patch_size": 16,
-            "temporal_patch_size": 2,
-            "spatial_merge_size": 2,
-            "in_chans": 3,
-        }
+def test_encoder_window_reserves_host_bytes_and_keeps_native_batch_limit():
+    """Control and host caches share cgroup RAM while native batch slots stay independent."""
+    gib = 1024**3
+    config = dict(
+        max_active=16,
+        max_context_bytes=16 * gib,
+        max_queued_control_bytes=2 * gib,
+        item_cache_bytes=4 * gib,
+        native_host_cache_bytes=2 * gib,
     )
-    cfg = {
-        "max_active": 64,
-        "max_control_bytes": 256 * 1024**2,
-        "max_receivers": 8,
-        "embedding_backend": "mooncake",
-        "max_context_bytes": 24 * 1024**3,
-        "item_cache_bytes": 4 * 1024**3,
-    }
-    target = epd_launcher.resolve_max_media_tokens(SimpleNamespace(context_length=262144))
-    fitted = epd_launcher.fit_auto_media_tokens(
-        target, qwen3_cfg, "bfloat16", 4096, "bfloat16", cfg, max_batch_size=8
-    )
-    cfg["max_artifact_bytes"] = epd_launcher.encoder_artifact_bytes(
-        qwen3_cfg, "bfloat16", max_tokens=fitted
-    )
-    cfg["max_staging_bytes_per_request"] = epd_launcher.encoder_staging_bytes(
-        4096, "bfloat16", max_tokens=fitted
-    )
-    cap, _ = epd_launcher.encoder_window(cfg, max_batch_size=8)
-    assert fitted <= target and cap >= 8
+    assert epd_launcher.encoder_window(config, max_batch_size=8) == (8, 8 * gib)
+    assert epd_launcher.encoder_window(config, max_batch_size=64) == (16, 8 * gib)
+    with pytest.raises(ValueError, match="cannot admit queued controls and native work"):
+        epd_launcher.encoder_window({**config, "max_context_bytes": 8 * gib})
 
 
 def test_encoder_initialized_uses_derived_context_bytes_without_handoff_envs(monkeypatch, tmp_path):
@@ -1981,6 +1910,9 @@ async def test_serve_uses_mm_dtype_mm_max_inflight_and_zmq_socket_dir(monkeypatc
             captured["processor_options"] = dict(proc_opts)
             captured["max_artifact_bytes"] = max_art_bytes
 
+        def reserve_cpu_bytes(self, size):
+            raise AssertionError("fake backend has no active requests")
+
         def drain(self):
             pass
 
@@ -1998,6 +1930,7 @@ async def test_serve_uses_mm_dtype_mm_max_inflight_and_zmq_socket_dir(monkeypatc
 
     backend = SimpleNamespace(
         encoder=SimpleNamespace(
+            _smg_item_cache_budget_bytes=0,
             preprocessor=SimpleNamespace(max_artifact_bytes=epd_launcher.MAX_CONTEXT_BYTES),
             model_config=SimpleNamespace(
                 hidden_size=4096,
@@ -2022,7 +1955,7 @@ async def test_serve_uses_mm_dtype_mm_max_inflight_and_zmq_socket_dir(monkeypatc
     monkeypatch.setitem(sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=FakeServer))
     monkeypatch.setattr(model_artifacts, "encoder_artifact_dirs", lambda args: ("/m", "/t"))
     monkeypatch.setattr(epd_encoder, "launch_runtime", lambda args, max_active: backend)
-    monkeypatch.setattr(epd_encoder, "serve_native", lambda cfg, b: asyncio.sleep(0))
+    monkeypatch.setattr(epd_encoder, "serve_native", lambda cfg, b, reserve_cpu: asyncio.sleep(0))
 
     socket_root = tmp_path / "epd-sockets"
     monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(socket_root))
@@ -2047,7 +1980,7 @@ async def test_serve_uses_mm_dtype_mm_max_inflight_and_zmq_socket_dir(monkeypatc
     assert captured["processor_options"]["encoder_dtype"] == "float32"
     assert captured["processor_options"]["max_inflight"] == 12
     assert captured["config"]["max_cpu"] == 12
-    assert captured["max_artifact_bytes"] == 772 * 1024**2
+    assert captured["max_artifact_bytes"] == captured["config"]["max_cpu_work_bytes"]
     assert captured["config"]["native_commands"].startswith(f"ipc://{socket_root}/smg-encoder-")
     assert captured["config"]["native_events"].startswith(f"ipc://{socket_root}/smg-encoder-")
     # TemporaryDirectory cleans up the per-run subdir while socket_root stays created.
@@ -2205,176 +2138,8 @@ def test_available_memory_and_context_bytes_cgroup_v2_v1_and_host_fallback(monke
     assert epd_launcher.resolve_max_context_bytes() == epd_launcher.MAX_CONTEXT_BYTES
 
 
-def test_resolve_max_media_tokens_cli_model_config_and_clamping():
-    # Default fallback when neither CLI nor model_config provides a context length.
-    assert epd_launcher.resolve_max_media_tokens() == 32768
-    assert (
-        epd_launcher.resolve_max_media_tokens(SimpleNamespace(context_length=None), None) == 32768
-    )
-
-    # Model config context_len is clamped to [32768, 262144].
-    assert epd_launcher.resolve_max_media_tokens(None, SimpleNamespace(context_len=8192)) == 32768
-    assert (
-        epd_launcher.resolve_max_media_tokens(None, SimpleNamespace(context_len=202752)) == 202752
-    )
-    assert (
-        epd_launcher.resolve_max_media_tokens(None, SimpleNamespace(context_len=262144)) == 262144
-    )
-    assert (
-        epd_launcher.resolve_max_media_tokens(None, SimpleNamespace(context_len=1013760)) == 262144
-    )
-    # Non-positive or non-int model_config.context_len falls back to floor.
-    for bad_model_ctx in (0, -1, True, 65536.0, "262144"):
-        assert (
-            epd_launcher.resolve_max_media_tokens(None, SimpleNamespace(context_len=bad_model_ctx))
-            == 32768
-        )
-
-    # Explicit --context-length overrides model_config.context_len and clamps to [32768, 262144].
-    assert (
-        epd_launcher.resolve_max_media_tokens(
-            SimpleNamespace(context_length=262144), SimpleNamespace(context_len=202752)
-        )
-        == 262144
-    )
-    assert (
-        epd_launcher.resolve_max_media_tokens(
-            SimpleNamespace(context_length=1048576), SimpleNamespace(context_len=202752)
-        )
-        == 262144
-    )
-    assert (
-        epd_launcher.resolve_max_media_tokens(
-            SimpleNamespace(context_length=65536), SimpleNamespace(context_len=262144)
-        )
-        == 65536
-    )
-    assert (
-        epd_launcher.resolve_max_media_tokens(
-            SimpleNamespace(context_length=16384), SimpleNamespace(context_len=262144)
-        )
-        == 32768
-    )
-
-    # Invalid CLI --context-length fails fast in resolve_max_media_tokens and complete().
-    base_args = SimpleNamespace(
-        nnodes=1,
-        pp_size=1,
-        dp_size=1,
-        attn_dp_size=1,
-        tp_size=1,
-        enable_unified_memory=False,
-        revision="rev1",
-        host="10.0.0.1",
-        port=30000,
-        dtype="bfloat16",
-        disaggregation_transfer_backend="mooncake",
-        encoder_transfer_backend="mooncake",
-        disaggregation_bootstrap_port=8998,
-        model_path="model",
-    )
-    for invalid_ctx in (0, -8, True, 1.5, "not-an-int"):
-        base_args.context_length = invalid_ctx
-        with pytest.raises(ValueError, match="--context-length"):
-            epd_launcher.resolve_max_media_tokens(base_args)
-        with pytest.raises(ValueError, match="--context-length"):
-            epd_launcher.complete(base_args, "encoder")
-
-
-def test_auto_budget_glm54_and_qwen3vl_window_stability():
-    gib = 1024**3
-    video_1080p_60s_bytes = int(1.415 * gib)
-    glm54_hf = SimpleNamespace(
-        vision_config={
-            "patch_size": 14,
-            "temporal_patch_size": 2,
-            "spatial_merge_size": 2,
-            "in_channels": 3,
-        }
-    )
-    qwen3_hf = SimpleNamespace(
-        vision_config={
-            "patch_size": 16,
-            "temporal_patch_size": 2,
-            "spatial_merge_size": 2,
-            "in_chans": 3,
-        }
-    )
-
-    def make_cfg(ram_gib, backend="mooncake"):
-        return {
-            "max_active": 256,
-            "max_control_bytes": 256 * 1024**2,
-            "max_receivers": 8,
-            "max_context_bytes": (ram_gib * gib) // 2,
-            "embedding_backend": backend,
-            "embedding_dtype": "bfloat16",
-        }
-
-    # 1. GLM-5.4 8e4p2d (928 GiB cgroup) & 8e1p1d (1024 GiB host RAM):
-    # both 202752 native context and 262144 ceiling admit 1080p/60s video (~1.415 GiB) with 8 slots.
-    for ram_gib in (928, 1024):
-        for ctx_len, expected_tokens in ((1013760, 262144), (202752, 202752)):
-            cfg = make_cfg(ram_gib, "mooncake")
-            target = epd_launcher.resolve_max_media_tokens(
-                None, SimpleNamespace(context_len=ctx_len)
-            )
-            tokens = epd_launcher.fit_auto_media_tokens(
-                target, glm54_hf, "bfloat16", 6144, "bfloat16", cfg, max_batch_size=8
-            )
-            assert tokens == expected_tokens
-            cfg["max_artifact_bytes"] = epd_launcher.encoder_artifact_bytes(
-                glm54_hf, "bfloat16", max_tokens=tokens
-            )
-            cfg["max_staging_bytes_per_request"] = epd_launcher.encoder_staging_bytes(
-                6144, "bfloat16", max_tokens=tokens
-            )
-            assert cfg["max_artifact_bytes"] > video_1080p_60s_bytes
-            if expected_tokens == 262144:
-                assert cfg["max_artifact_bytes"] == 262144 * 9408 + 4 * 1024**2
-            cap, exec_bytes = epd_launcher.encoder_window(cfg, max_batch_size=8)
-            assert cap == 8
-            assert cap * exec_bytes <= cfg["max_context_bytes"]
-
-    # 2. Qwen3-VL-8B & Qwen3-VL-32B: full 262144 tokens on H200 / 256 GiB+ containers,
-    # stable 8-slot execution_capacity on 32..128 GiB containers, and safe non-zero cap on 16 GiB.
-    for hidden_size in (4096, 5120):
-        for ram_gib, backend, expect_full_tokens, expected_cap in (
-            (2048, "mooncake", True, 8),
-            (1024, "mooncake", True, 8),
-            (1024, "zmq_to_scheduler", True, 8),
-            (256, "mooncake", True, 8),
-            (128, "mooncake", False, 8),
-            (64, "mooncake", False, 8),
-            (32, "mooncake", False, 8),
-            (16, "mooncake", False, 5),
-        ):
-            cfg = make_cfg(ram_gib, backend)
-            target = epd_launcher.resolve_max_media_tokens(
-                None, SimpleNamespace(context_len=262144)
-            )
-            tokens = epd_launcher.fit_auto_media_tokens(
-                target, qwen3_hf, "bfloat16", hidden_size, "bfloat16", cfg, max_batch_size=8
-            )
-            if expect_full_tokens:
-                assert tokens == 262144
-            elif ram_gib >= 32:
-                assert 32768 < tokens < 262144
-            else:
-                assert tokens == 32768
-            cfg["max_artifact_bytes"] = epd_launcher.encoder_artifact_bytes(
-                qwen3_hf, "bfloat16", max_tokens=tokens
-            )
-            cfg["max_staging_bytes_per_request"] = epd_launcher.encoder_staging_bytes(
-                hidden_size, "bfloat16", max_tokens=tokens
-            )
-            cap, exec_bytes = epd_launcher.encoder_window(cfg, max_batch_size=8)
-            assert cap == expected_cap
-            assert cap * exec_bytes <= cfg["max_context_bytes"]
-
-
 @pytest.mark.asyncio
-async def test_serve_auto_derives_budgets_from_cgroup_and_context_length(monkeypatch, tmp_path):
+async def test_serve_reserves_cpu_bytes_independent_of_context_length(monkeypatch, tmp_path):
     from smg_grpc_servicer.sglang import model_artifacts
 
     gib = 1024**3
@@ -2384,6 +2149,9 @@ async def test_serve_auto_derives_budgets_from_cgroup_and_context_length(monkeyp
         def __init__(self, cfg_json, proc_opts, tok_dir, max_art_bytes):
             captured["config"] = json.loads(cfg_json)
             captured["max_artifact_bytes"] = max_art_bytes
+
+        def reserve_cpu_bytes(self, size):
+            raise AssertionError("fake backend has no active requests")
 
         def drain(self):
             pass
@@ -2402,22 +2170,22 @@ async def test_serve_auto_derives_budgets_from_cgroup_and_context_length(monkeyp
 
     monkeypatch.setitem(sys.modules, "smg.smg_rs", SimpleNamespace(ManagedEncoderServer=FakeServer))
     monkeypatch.setattr(model_artifacts, "encoder_artifact_dirs", lambda args: ("/m", "/t"))
-    monkeypatch.setattr(epd_encoder, "serve_native", lambda cfg, b: asyncio.sleep(0))
+    monkeypatch.setattr(epd_encoder, "serve_native", lambda cfg, b, reserve_cpu: asyncio.sleep(0))
     monkeypatch.delenv("SMG_SGLANG_MM_DTYPE", raising=False)
     monkeypatch.delenv("SMG_SGLANG_MM_MAX_INFLIGHT", raising=False)
     monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path / "sockets"))
 
-    async def run_case(ram_gib, *, hidden_size, vision_cfg, model_ctx, cli_ctx=None):
+    async def run_case(ram_gib, cli_ctx):
         monkeypatch.setattr(epd_launcher, "available_memory_bytes", lambda: ram_gib * gib)
         backend = SimpleNamespace(
             encoder=SimpleNamespace(
+                _smg_item_cache_budget_bytes=gib,
                 preprocessor=SimpleNamespace(
                     max_artifact_bytes=epd_launcher.resolve_max_context_bytes()
                 ),
                 model_config=SimpleNamespace(
-                    hidden_size=hidden_size,
-                    context_len=model_ctx,
-                    hf_config=SimpleNamespace(model_type="glm5_next", vision_config=vision_cfg),
+                    context_len=1_013_760,
+                    hf_config=SimpleNamespace(model_type="glm5_next"),
                 ),
                 model=SimpleNamespace(visual=SimpleNamespace(dtype="bfloat16")),
             ),
@@ -2449,49 +2217,16 @@ async def test_serve_auto_derives_budgets_from_cgroup_and_context_length(monkeyp
         await epd_launcher.serve(config, args)
         return dict(captured["config"]), captured["max_artifact_bytes"]
 
-    glm54_vision = {
-        "patch_size": 14,
-        "temporal_patch_size": 2,
-        "spatial_merge_size": 2,
-        "in_channels": 3,
-    }
-    qwen3_vision = {
-        "patch_size": 16,
-        "temporal_patch_size": 2,
-        "spatial_merge_size": 2,
-        "in_chans": 3,
-    }
-
-    # Case 1: GLM-5.4 8e4p2d (928 GiB cgroup, model context_len=1013760) -> 262144 tokens, 8 slots.
-    cfg_glm, art_glm = await run_case(
-        928, hidden_size=6144, vision_cfg=glm54_vision, model_ctx=1013760
-    )
-    assert cfg_glm["max_context_bytes"] == 464 * gib
-    assert art_glm == 262144 * 9408 + 4 * 1024**2
-    assert cfg_glm["max_staging_bytes_per_request"] == 262144 * 6144 * 2
-    assert cfg_glm["execution_capacity"] == 8
-
-    # Case 2: Small 32 GiB container with Qwen3-VL-32B (auto-derived) keeps 8 execution slots.
-    cfg_qwen, art_qwen = await run_case(
-        32, hidden_size=5120, vision_cfg=qwen3_vision, model_ctx=262144
-    )
-    assert cfg_qwen["max_context_bytes"] == 16 * gib
-    assert cfg_qwen["execution_capacity"] == 8
-    assert art_qwen > epd_launcher.encoder_artifact_bytes(
-        SimpleNamespace(vision_config=qwen3_vision), "bfloat16", max_tokens=32768
-    )
-
-    # Case 3: Explicit --context-length 262144 on 128 GiB container (64 GiB budget) uses 262144 as
-    # upper cap and fits media tokens to preserve full target execution_capacity (8 slots).
-    cfg_explicit, art_explicit = await run_case(
-        128, hidden_size=6144, vision_cfg=glm54_vision, model_ctx=202752, cli_ctx=262144
-    )
-    assert cfg_explicit["max_context_bytes"] == 64 * gib
-    assert art_explicit <= 262144 * 9408 + 4 * 1024**2
-    assert art_explicit > epd_launcher.encoder_artifact_bytes(
-        SimpleNamespace(vision_config=glm54_vision), "bfloat16", max_tokens=32768
-    )
-    assert cfg_explicit["execution_capacity"] == 8
+    for ram_gib in (32, 128, 928):
+        for cli_context in (None, 1_048_576):
+            config, artifact_bytes = await run_case(ram_gib, cli_context)
+            assert config["max_context_bytes"] == ram_gib * gib // 2
+            assert config["execution_capacity"] == 8
+            assert config["item_cache_bytes"] == gib
+            assert artifact_bytes == config["max_cpu_work_bytes"]
+            assert artifact_bytes == (
+                config["max_context_bytes"] - config["max_queued_control_bytes"] - gib
+            )
 
 
 @pytest.mark.parametrize(
@@ -2654,26 +2389,47 @@ def test_reuse_materialized_feature_hashes_v0521_and_0523_compat():
     assert isinstance(encoder.preprocessor, epd_encoder.RustPreprocessorBridge)
 
 
-def test_encoder_staging_bytes_prefers_loaded_encoder_dims_and_element_size():
-    hf_cfg = SimpleNamespace(vision_config={"deepstack_visual_indexes": [8, 16, 24]})
-    loaded = SimpleNamespace(
-        _embedding_dims={"image": 20480, "video": 12288},
+@pytest.mark.asyncio
+async def test_native_staging_charges_host_tensors_and_preserves_owned_storage():
+    """Mooncake uses no GPU byte quota and ZMQ keeps each CPU slice independently owned."""
+    torch = pytest.importorskip("torch")
+    reservations = []
+    published = []
+
+    def reserve_cpu(size):
+        reservations.append(size)
+        return object()
+
+    encoder = SimpleNamespace(
+        transfer_backend="mooncake",
+        _embedding_dims={"image": 6144},
         _element_size=2,
-        _embedding_dtype="bfloat16",
-        model_config=SimpleNamespace(hidden_size=4096),
+        _stage_embedding_batch=published.extend,
+        tp_size=2,
     )
-    assert (
-        epd_launcher._encoder_staging_bytes(loaded, hf_cfg, "bfloat16", max_tokens=100)
-        == 100 * 20480 * 2
-    )
-    fallback = SimpleNamespace(
-        _embedding_dtype="float16",
-        model_config=SimpleNamespace(hidden_size=4096),
-    )
-    assert (
-        epd_launcher._encoder_staging_bytes(fallback, hf_cfg, "bfloat16", max_tokens=100)
-        == 100 * (4096 * 4) * 2
-    )
+    backend = SimpleNamespace(encoder=encoder, scheduler=SimpleNamespace())
+    owner = epd_encoder.NativeEncoder({}, backend, reserve_cpu)
+    assert owner._reserve_cpu_staging("image", 398650, None) is None
+    assert reservations == []
+
+    old_cache_entry = torch.zeros((2, 32))
+    pinned = {"pinned_embeddings": [old_cache_entry, old_cache_entry]}
+    owner._reserve_cpu_staging("image", 398650, pinned)
+    assert reservations == [old_cache_entry.nbytes]
+
+    encoder.transfer_backend = "zmq_to_scheduler"
+    owner = epd_encoder.NativeEncoder({}, backend, reserve_cpu)
+    lease = owner._reserve_cpu_staging("image", 9, None)
+    assert reservations[-1] == 9 * 6144 * 2 * 3
+    backing = torch.zeros((8, 32))
+    entry = epd_encoder.NativeEntry(time.monotonic() + 1, "r", prefill_host="127.0.0.1")
+    entry.staging_memory = lease
+    owner.entries["r"] = entry
+    item = SimpleNamespace(req_id="r", embedding=backing[2:4])
+    encoder._stage_embedding_batch([item])
+    assert published == [item]
+    assert item.embedding.untyped_storage().nbytes() == item.embedding.nbytes
+    assert item.embedding._smg_staging_memory is lease
 
 
 @pytest.mark.asyncio
@@ -2753,6 +2509,9 @@ async def test_serve_does_not_reserve_item_cache_bytes_when_tp_gt_1(monkeypatch)
     captured = {}
 
     class _FakeServer:
+        def reserve_cpu_bytes(self, size):
+            raise AssertionError("fake backend has no active requests")
+
         def __init__(self, cfg_json, *_a):
             captured.update(json.loads(cfg_json))
 
@@ -2776,6 +2535,7 @@ async def test_serve_does_not_reserve_item_cache_bytes_when_tp_gt_1(monkeypatch)
 
     fake_backend = SimpleNamespace(
         encoder=SimpleNamespace(
+            _smg_item_cache_budget_bytes=0,
             preprocessor=SimpleNamespace(max_artifact_bytes=1),
             model=SimpleNamespace(visual=SimpleNamespace(dtype="bfloat16")),
             model_config=SimpleNamespace(

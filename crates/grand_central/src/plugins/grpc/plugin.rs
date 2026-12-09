@@ -36,9 +36,10 @@ use crate::{
     },
     plugins::shared::{
         config::{EventSet, Exposure, Failure, FrameBudget},
-        intern, BoundPlugin, Budget, Counters, Fallback, HalfOpen, Stage,
+        intern, BoundPlugin, Budget, Counters, Fallback, HalfOpen, Loaded, Shown, Stage,
     },
     service::proto,
+    stages::registry::StageKind,
     tracking::lease::{Lease, Membership, Outcome, ReleaseReason, Side, Signal},
 };
 
@@ -279,6 +280,10 @@ pub struct Plugin {
     /// One stream per deciding thread, by `thread_local`'s thread id (a
     /// thread that exited leaves its lane to the next thread with its id).
     lanes: ThreadLocal<Arc<Lane>>,
+    /// The stage bits the ack listed on the loading thread's stream: the
+    /// plugin's word on the stages it serves, kept for its life. A document
+    /// that names the plugin at a place of another stage is refused.
+    served: u32,
 }
 
 impl fmt::Debug for Plugin {
@@ -357,12 +362,15 @@ impl Plugin {
             observe_tx,
             observe_rx: Mutex::new((!spec.observes.is_empty()).then_some(observe_rx)),
         });
-        let plugin = Arc::new(Self {
+        let mut plugin = Self {
             inner,
             lanes: ThreadLocal::new(),
-        });
-        plugin.warm()?;
-        Ok(plugin)
+            served: 0,
+        };
+        // A load that hands a plugin back heard its ack: the wait reads the
+        // ack's stages where it reads the stream open.
+        plugin.served = plugin.open()?;
+        Ok(Arc::new(plugin))
     }
 
     fn lane(&self) -> &Arc<Lane> {
@@ -383,10 +391,16 @@ impl Plugin {
     /// and settles behind. A failed stream is asked for at once: the pause
     /// between two asks is the decisions' alone.
     pub fn warm(&self) -> Result<(), LoadError> {
+        self.open().map(|_stages| ())
+    }
+
+    /// [`Self::warm`], with the stage bits the ack listed on this thread's
+    /// stream.
+    fn open(&self) -> Result<u32, LoadError> {
         let lane = self.lane();
         lane.connect(&self.inner.runtime);
         match lane.wait_ready(Instant::now() + self.inner.peer.connect) {
-            Readiness::Ready => Ok(()),
+            Readiness::Ready(stages) => Ok(stages),
             Readiness::NotYet => Err(LoadError::Connect(
                 "the hello was not acked within the connect frame".to_owned(),
             )),
@@ -470,6 +484,56 @@ impl Plugin {
     /// set would forward the lifecycle.
     pub fn bind(self: &Arc<Self>) -> Arc<PluginBinding> {
         self.binder().bind()
+    }
+
+    /// What the plugin shows an operator ([`Shown`]), by atomic reads and
+    /// a walk of its lanes that takes no lock. It was handed no bytes, so
+    /// it shows no digest. Its instances are its lanes: one stream for the
+    /// thread that loaded it and one for each thread that decides, open
+    /// or not. No call of it traps. Its budget hits are the two its
+    /// breaker counts: a decision whose budget was gone on arrival, and a
+    /// frame missed under the plugin's own bound. A budget the decision's
+    /// other stages spent is no hit ([`Stats::budget_spent`]). A Busy
+    /// frame is no hit either: it counts among the declines, by the
+    /// stages it declines.
+    pub(crate) fn shown(&self) -> Shown {
+        let stats = self.stats();
+        Shown {
+            digest: None,
+            instances: u32::try_from(self.lanes.iter().count()).unwrap_or(u32::MAX),
+            traps: 0,
+            budget_hits: stats.budget_gone.saturating_add(stats.own_misses),
+            declines: stats.declined,
+            breaker_open: self.inner.unit.is_open(self.inner.now()),
+        }
+    }
+}
+
+/// The plugin as a stage catalog takes it: a document names it by the name
+/// its row gave it, and each engine build takes one binder of it.
+impl Loaded for Plugin {
+    type Bound = PluginBinding;
+
+    fn name(&self) -> &'static str {
+        Plugin::name(self)
+    }
+
+    fn observes(&self) -> EventSet {
+        Plugin::observes(self)
+    }
+
+    fn hold(self: &Arc<Self>) -> Box<dyn Fn() -> Arc<PluginBinding>> {
+        let binder = self.binder();
+        Box::new(move || binder.bind())
+    }
+
+    fn serves(&self, kind: StageKind) -> bool {
+        let bit = match kind {
+            StageKind::Filter => FILTER,
+            StageKind::Scorer => SCORE,
+            StageKind::Picker => PICK,
+        };
+        self.served & bit != 0
     }
 }
 
@@ -1115,6 +1179,12 @@ impl DecisionScope for PluginBinding {
 
     fn close(&self) {
         PluginBinding::close(self);
+    }
+
+    /// The plugin's own frame, or the default one where its row states
+    /// none: what one decision waits for its answer at the longest.
+    fn frame_micros(&self) -> u32 {
+        self.plugin.inner.frame.frame_micros(u32::MAX)
     }
 }
 

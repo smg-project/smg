@@ -80,7 +80,7 @@ const ENCODE_SIDE: &str = "encode";
 type Side<'a> = (&'static str, &'a PolicySettings);
 
 /// A document and, binding by binding, the sides its plan runs.
-type Planned<'a> = (PolicySpec, Vec<Vec<Side<'a>>>);
+pub(super) type Planned<'a> = (PolicySpec, Vec<Vec<Side<'a>>>);
 
 /// The presets the mode's policies name, as a document of one binding, with
 /// its profiles: one named for the policy under the regular mode, one a side
@@ -265,12 +265,15 @@ pub(super) fn written_from((planned, bindings): &Planned<'_>, document: &PolicyS
 /// policy into its profile, what the sides of a binding share into that
 /// binding, and what every side shares into the places the document holds
 /// once. The overload block lands on every binding, so one switch and one
-/// shed word stand for the pools of each family.
+/// shed word stand for the pools of each family. `lends_rings` is the
+/// host's word that it lends its ring to every request a ring places
+/// ([`StageRegistry::lending_rings`](crate::stages::StageRegistry::lending_rings)).
 pub(super) fn written<'a>(
     config: &'a RoutingSettings,
     planned: Planned<'a>,
+    lends_rings: bool,
 ) -> Result<PolicySpec, RoutingSettingsError> {
-    written_with(config, planned, &[])
+    written_with(config, planned, &[], lends_rings)
 }
 
 /// A label's refusal, from the builder's own for its side or its binding: a
@@ -416,10 +419,17 @@ fn label_binding(
 /// under every gateway: no document of a label's stood before it. A label
 /// of the main policy is the exception: it writes the settings' own side
 /// again, and keeps what that side keeps.
+///
+/// A host that lends its ring (`lends_rings`) holds no ring to a block
+/// size, a label's neither. Its ring keys a prompt by its heads, cut in
+/// tokens, and reads no block: a key ends where the gateway's own policy
+/// ends it, beside any size another policy names. So no ring's depths are
+/// asked ([`rings_keep_their_depths`]), and both families are bound.
 pub(super) fn written_with<'a>(
     config: &'a RoutingSettings,
     (mut document, bindings): Planned<'a>,
     labels: &'a [Labelled<'a>],
+    lends_rings: bool,
 ) -> Result<PolicySpec, RoutingSettingsError> {
     // A plan of several sides runs the pair: the pairing mode is its rule.
     if bindings.iter().any(|sides| sides.len() > 1) {
@@ -467,6 +477,14 @@ pub(super) fn written_with<'a>(
         }
         bound.push((sides.len(), std::mem::take(&mut shared.bound)));
     }
+    // A ring whose depth holds no block of the default size has no key in
+    // that size. Where no policy of the document names a size, the
+    // settings name the one such rings count in, ahead of every label: a
+    // label that names another size is refused by its name, as a second
+    // size is.
+    if shared.block_size.is_none() {
+        shared.block_size = size_of_short_rings(&shared, &document.view, &bound);
+    }
     // A pair mode of one router binds its single request for one side
     // route, a token count: that binding leaves the pairs' keys where they
     // were. Many routers serve each family as a fleet of its own, and keep
@@ -475,9 +493,11 @@ pub(super) fn written_with<'a>(
     // too, so the single binding costs it no document that was taken. The
     // sticky override changes none of this: its rule reads no block, so
     // the plan of three sides keeps under it the size it has without it,
-    // and so does the plan of two families where that one stands.
+    // and so does the plan of two families where that one stands. A host
+    // that lends its ring is asked nothing: no key of its rings ends on a
+    // block.
     let encode_mode = matches!(config.mode, ModeSettings::EncodePrefillDecode { .. });
-    if !config.enable_igw || encode_mode {
+    if !lends_rings && (!config.enable_igw || encode_mode) {
         rings_keep_their_depths(&shared, &document.view, &bound)?;
     }
     // The binding of every model's single requests: the last plan of one
@@ -497,8 +517,9 @@ pub(super) fn written_with<'a>(
                 label_side(model, policy, config, &mut document, &mut shared).map_err(refused)?;
             let side = (1, side);
             // A label of the main policy writes the settings' own side
-            // again: what the settings' sides keep, it keeps.
-            if policy.name() != config.policy.name() {
+            // again: what the settings' sides keep, it keeps. A host that
+            // lends its ring holds a label's ring to no size either.
+            if !lends_rings && policy.name() != config.policy.name() {
                 rings_keep_their_depths(&shared, &document.view, std::slice::from_ref(&side))
                     .map_err(refused)?;
             }
@@ -543,6 +564,51 @@ pub(super) fn written_with<'a>(
     Ok(document)
 }
 
+/// The block size the settings name for the view where no policy of the
+/// document names one and a prefix ring's depth holds no block of the
+/// default size. A policy the document does not write names none for it.
+/// Such a ring has no key in that size: its key ends with the last whole
+/// block at or under its depth, so the document's own check refuses its
+/// stage ([`ViewSpec::compare_depth`]). The gateway's own policy keys a
+/// prompt by that many tokens all the same. The settings then name the
+/// largest size that every ring's depth and every cache boundary of the
+/// document ends on a whole block of, their greatest common divisor: each
+/// key ends at its whole depth. They name it only where the check takes
+/// each of those depths in it, so a request carries no more blocks than
+/// the view's bound, whatever the size. Otherwise they name none, and none
+/// where every ring holds a block of the default size: the document stands
+/// as it stood, and the check answers for it as it did.
+fn size_of_short_rings(
+    shared: &Shared<'_>,
+    view: &ViewSpec,
+    bound: &[(usize, Bound)],
+) -> Option<usize> {
+    let silent = Gates::default().block_size;
+    let rings = || {
+        let sides = bound.iter();
+        sides.flat_map(|(_, binding)| binding.rings.iter().copied())
+    };
+    if rings().all(|depth| view.compare_depth(depth, silent) != Ordering::Less) {
+        return None;
+    }
+    let boundaries = shared.boundaries.unwrap_or_default();
+    let boundaries = boundaries.iter().map(|&at| u32::try_from(at).ok());
+    let depths: Vec<u32> = rings().map(Some).chain(boundaries).collect::<Option<_>>()?;
+    let size = depths.iter().copied().fold(0, common_divisor);
+    let held = |&depth: &u32| view.compare_depth(depth, size) == Ordering::Equal;
+    let size = depths.iter().all(held).then_some(size)?;
+    usize::try_from(size).ok()
+}
+
+/// The greatest common divisor of two counts: the other one where one of
+/// them is zero.
+fn common_divisor(left: u32, right: u32) -> u32 {
+    match left.checked_rem(right) {
+        Some(rest) => common_divisor(right, rest),
+        None => left,
+    }
+}
+
 /// A prefix ring keeps the depths its key ends at, in a gateway of one
 /// router and in the encode mode of many routers. The view holds one block
 /// size for every profile. A ring names none: its key ends with the last
@@ -559,6 +625,9 @@ pub(super) fn written_with<'a>(
 /// and the document plans the mode's own family alone.
 /// Sides of one binding that name a size beside a ring say one document
 /// together, as they did.
+///
+/// The rule is a ring's that counts in blocks. A host that lends its ring
+/// is not asked ([`written_with`]): its ring reads none.
 fn rings_keep_their_depths(
     shared: &Shared<'_>,
     view: &ViewSpec,
@@ -773,9 +842,18 @@ fn write_policy<'a>(
                 IndexKind::Hash => 0.0,
                 IndexKind::Tree => *cache_threshold,
             };
+            // The classic hash index reads no overlap decay: among the
+            // holders of a request's deepest boundary it picks by the
+            // least expected wait, whatever backlog each reports. The
+            // stage ranks a prefix's holders by their backlog under a
+            // decay, so the settings write none beside that index.
+            let decay = match cache_index {
+                IndexKind::Hash => 0.0,
+                IndexKind::Tree => *overlap_decay,
+            };
             let affinity = PrefixAffinityParams {
                 threshold: unless(match_threshold, DEFAULT_THRESHOLD),
-                decay: unless(*overlap_decay, 0.0),
+                decay: unless(decay, 0.0),
                 // The classic policy draws under its temperature among the
                 // workers that hold the prefix: the stage's own draw.
                 temperature: unless(*selection_temperature, 0.0),
@@ -1133,7 +1211,7 @@ impl Bound {
                 return Err(unsupported(
                     "routing_key_override.enabled",
                     true,
-                    "the sticky sessions' rule and the manual policy's rule would stand on the two sides of one pair, and a binding holds one rule",
+                    "the sticky sessions' rule and the manual policy's rule would stand on the two sides of one pair, and a binding holds one rule: run the manual policy on both sides, run consistent_hashing in its place, or switch the override off",
                 ));
             }
             let named = self.manual_sides.iter().map(|&side| side.to_owned());

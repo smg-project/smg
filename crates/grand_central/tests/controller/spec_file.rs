@@ -1,8 +1,9 @@
-//! The policy spec's file source end to end (design 4.6): this package's
+//! The policy spec's file source end to end (design 10.1): this package's
 //! binary started on a spec file laid out as a mounted ConfigMap, on
 //! ephemeral ports, asked for its document by the generated client on the
 //! control listener. A start on a valid file answers its bytes under
-//! generation 1, or under the number the file writes. The mount is then
+//! generation 1, or under the number the file writes, a file that matches
+//! by a tenant and by a priority band among them. The mount is then
 //! updated as a ConfigMap's is, a link swapped to a new directory, and the
 //! read call answers the next generation; a changed document under the
 //! standing line is rejected, counted once, and the running generation keeps
@@ -169,6 +170,24 @@ async fn a_replica_started_on_a_spec_file_answers_its_document() {
     );
 }
 
+/// The binary starts on a document that matches by a tenant and by a
+/// priority band, and answers it under generation 1: the stock controller
+/// says of itself that it states both facts, as each client's frame gives
+/// them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_starts_on_a_document_that_matches_by_a_tenant_and_a_band() {
+    const BY_CALLER: &str = "apiVersion: smg.policy/v1\nprofiles:\n  named:\n    pick: random\n  raised:\n    pick: random\n  shared:\n    pick: random\nbindings:\n  - match: { tenant: acme }\n    profile: named\n  - match: { priority: { min: 100 } }\n    profile: raised\n  - profile: shared\n";
+
+    let lease = tempfile::tempdir().expect("a directory");
+    let mount = Mount::new(BY_CALLER);
+    let replica = start("spec-callers", &lease, &mount.file());
+
+    let first = answers(&replica, 1).await;
+    assert_eq!(first.document, BY_CALLER.as_bytes());
+    let applied = replica.logs(|replica| replica.logged("policy spec applied"));
+    assert!(applied.await, "{}", replica.log());
+}
+
 /// The mount updated as a ConfigMap's is, the read call answers the next
 /// generation with the new bytes, and the one before it is not retained. A
 /// changed document under the standing line is rejected: one count, one
@@ -215,6 +234,18 @@ async fn a_swapped_link_under_a_running_replica_is_the_next_generation() {
             "no line {line:?} in {metrics}"
         );
     }
+    // Each of the two families stands once on a controller's page, by its
+    // recorder: the store's engine, which writes the same two names in a
+    // gateway, appends neither here.
+    for family in ["smg_policy_spec_generation", "smg_policy_spec_apply_total"] {
+        let head = format!("# TYPE {family} ");
+        let heads = metrics.lines().filter(|line| line.starts_with(&head));
+        assert_eq!(heads.count(), 1, "{family}: {metrics}");
+    }
+    let gauge = metrics
+        .lines()
+        .filter(|line| line.starts_with("smg_policy_spec_generation "));
+    assert_eq!(gauge.count(), 1, "{metrics}");
 }
 
 /// A dry run on a running replica answers its document's verdict and writes
@@ -325,7 +356,7 @@ async fn a_replica_on_a_listing_file_counts_the_member_its_list_does_not_name() 
     };
 
     let lease = tempfile::tempdir().expect("a directory");
-    let listing = format!("{LEAST_LOAD}view:\n  engines: [other]\n");
+    let listing = format!("{LEAST_LOAD}view:\n  runtimes: [other]\n");
     let mount = Mount::new(&listing);
     let replica = start("spec-listing", &lease, &mount.file());
     let none = "smg_grand_central_members_outside_list{list=\"engines\"} 0";
@@ -333,23 +364,21 @@ async fn a_replica_on_a_listing_file_counts_the_member_its_list_does_not_name() 
     page(&replica, "/metrics", Some(none)).await;
 
     // Its checks off, the worker is ready from its registration.
-    let spec = WorkerSpec {
-        url: "http://127.0.0.1:9/outside".to_owned(),
-        wire: WireMode::Grpc as i32,
-        role: Role::Single as i32,
-        runtime: RuntimeType::Vllm.as_str().to_owned(),
-        models: vec!["model-a".to_owned()],
-        health_policy: Some(HealthPolicy {
-            disabled: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let ask = RegisterWorkerRequest {
-        spec: Some(spec),
-        mode: Mode::Add as i32,
-        wait_ready: false,
-    };
+    let mut spec = WorkerSpec::default();
+    spec.url = "http://127.0.0.1:9/outside".to_owned();
+    spec.wire = WireMode::Grpc as i32;
+    spec.role = Role::Single as i32;
+    spec.runtime = RuntimeType::Vllm.as_str().to_owned();
+    spec.models = vec!["model-a".to_owned()];
+    spec.health_policy = Some({
+        let mut health_policy = HealthPolicy::default();
+        health_policy.disabled = true;
+        health_policy
+    });
+    let mut ask = RegisterWorkerRequest::default();
+    ask.spec = Some(spec);
+    ask.mode = Mode::Add as i32;
+    ask.wait_ready = false;
     // A replica that does not lead yet refuses the registration and writes
     // nothing, so the ask is made until the leader takes it.
     let registered = until(
@@ -369,9 +398,9 @@ async fn a_replica_on_a_listing_file_counts_the_member_its_list_does_not_name() 
 /// crate does. Under a file that lists one runtime and one zone, a worker
 /// registered in another spelling of that runtime stands inside the list of
 /// engine families. A second worker, of a name and a zone the lists do not
-/// hold, is the one member counted outside each list. One build counts
-/// both lists, so the scrape that counts the second worker's zone has read
-/// both rows.
+/// hold, is the one member counted outside each list. One walk of a
+/// scrape counts both lists, so the scrape that counts the second worker's
+/// zone has read both rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_counts_a_listed_runtime_in_another_spelling_inside_its_list() {
     use openai_protocol::worker::RuntimeType;
@@ -382,7 +411,7 @@ async fn a_replica_counts_a_listed_runtime_in_another_spelling_inside_its_list()
 
     let name = RuntimeType::Generic.as_str();
     let lease = tempfile::tempdir().expect("a directory");
-    let listing = format!("{LEAST_LOAD}view:\n  engines: [{name}]\n  zones: [east]\n");
+    let listing = format!("{LEAST_LOAD}view:\n  runtimes: [{name}]\n  zones: [east]\n");
     let mount = Mount::new(&listing);
     let replica = start("spec-spelled", &lease, &mount.file());
     let members = [
@@ -391,24 +420,22 @@ async fn a_replica_counts_a_listed_runtime_in_another_spelling_inside_its_list()
     ];
     for (path, runtime, zone) in members {
         // Its checks off, the worker is ready from its registration.
-        let spec = WorkerSpec {
-            url: format!("http://127.0.0.1:9/{path}"),
-            wire: WireMode::Grpc as i32,
-            role: Role::Single as i32,
-            runtime,
-            zone: zone.to_owned(),
-            models: vec!["model-a".to_owned()],
-            health_policy: Some(HealthPolicy {
-                disabled: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let ask = RegisterWorkerRequest {
-            spec: Some(spec),
-            mode: Mode::Add as i32,
-            wait_ready: false,
-        };
+        let mut spec = WorkerSpec::default();
+        spec.url = format!("http://127.0.0.1:9/{path}");
+        spec.wire = WireMode::Grpc as i32;
+        spec.role = Role::Single as i32;
+        spec.runtime = runtime;
+        spec.zone = zone.to_owned();
+        spec.models = vec!["model-a".to_owned()];
+        spec.health_policy = Some({
+            let mut health_policy = HealthPolicy::default();
+            health_policy.disabled = true;
+            health_policy
+        });
+        let mut ask = RegisterWorkerRequest::default();
+        ask.spec = Some(spec);
+        ask.mode = Mode::Add as i32;
+        ask.wait_ready = false;
         // The ask is made until the leader takes it.
         let registered = until(
             || async {

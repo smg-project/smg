@@ -42,9 +42,10 @@ mod counts;
 mod deciders;
 mod gateways;
 mod host_count;
+mod late;
 mod leases;
 mod pairs;
-mod pins;
+pub(crate) mod pins;
 mod snapshots;
 mod turn;
 mod workers;
@@ -63,7 +64,6 @@ fn facts(key: &str, incarnation: u64) -> WorkerFacts {
 
 fn ready(store: &MemoryStore, key: &str) -> WorkerId {
     let id = store.upsert(facts(key, 1)).id();
-    store.publish_now();
     let revision = store.row(id).expect("the row").revision;
     store
         .set_status(id, WorkerStatus::Ready, revision)
@@ -188,6 +188,7 @@ fn done(side: Side) -> Outcome {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     }
 }
 
@@ -275,6 +276,7 @@ fn decode_side(target: WorkerId) -> DecodeSide {
         state: LeaseState::ISSUED,
         tokens: 0,
         target_index: 0,
+        untold: false,
     }
 }
 
@@ -374,20 +376,4 @@ fn told_ids() -> Vec<(u64, Said)> {
     let told = told().into_iter();
     told.map(|(record, said)| (record.lease.id.0 & 0xffff_ffff, said))
         .collect()
-}
-
-thread_local! {
-    static LEASE_HASHES: Cell<usize> = const { Cell::new(0) };
-}
-
-#[derive(Default)]
-pub(super) struct LeaseHashes;
-
-impl std::hash::BuildHasher for LeaseHashes {
-    type Hasher = rustc_hash::FxHasher;
-
-    fn build_hasher(&self) -> Self::Hasher {
-        LEASE_HASHES.set(LEASE_HASHES.get() + 1);
-        Self::Hasher::default()
-    }
 }

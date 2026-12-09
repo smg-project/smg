@@ -1,14 +1,18 @@
 use axum::http::StatusCode;
 use bytes::Bytes;
-use llm_multimodal::registry::{
-    qwen3_asr::transcription::MAX_PROMPT_BYTES, transcription::FAMILIES,
+use llm_multimodal::{
+    registry::{qwen3_asr::transcription::MAX_PROMPT_BYTES, transcription::FAMILIES},
+    MediaPartOrder, Modality,
 };
+use llm_tokenizer::chat_template::ChatTemplateContentFormat;
+use serde_json::Value;
 use tracing::Level;
 
 use super::*;
 use crate::{
     middleware::ReportedRefusal,
     observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove},
+    routers::grpc::{multimodal::PlaceholderTokens, utils::process_content_format_with_order},
 };
 
 fn transcription_request() -> TranscriptionRequest {
@@ -124,4 +128,83 @@ fn an_unsupported_language_is_one_warn_and_marked() {
             "unsupported transcription language".to_string()
         )]
     );
+}
+
+/// A family with an instruction sends it ahead of the audio in the user turn, with its
+/// template flags; a family without one sends the audio alone and no flags.
+#[test]
+fn the_audio_goes_ahead_of_the_instruction_with_the_template_flags() {
+    let mut body = TranscriptionRequest {
+        model: "local/nemotron-3.5-transcribe".to_string(),
+        ..Default::default()
+    };
+    body.prompt = Some("domain vocabulary".to_string());
+    body.language = Some("en".to_string());
+    let claimed = FAMILIES
+        .iter()
+        .copied()
+        .find(|family| family.is_identifier(&body.model))
+        .unwrap();
+
+    let chat = build_chat_request(&body, &wav_file(), claimed).unwrap();
+
+    assert!(!chat.continue_final_message);
+    assert_eq!(chat.messages.len(), 1);
+    match &chat.messages[0] {
+        ChatMessage::User {
+            content: MessageContent::Parts(parts),
+            ..
+        } => match parts.as_slice() {
+            // A newline joins the two for a string template, and only an
+            // anchor that leads is moved behind the text with one space.
+            [ContentPart::InputAudio { .. }, ContentPart::Text { text }] => {
+                assert!(text.starts_with("Audio transcription."), "{text}");
+            }
+            other => panic!("expected the audio then the instruction, got {other:?}"),
+        },
+        other => panic!("expected user message, got {other:?}"),
+    }
+    let flags = chat.chat_template_kwargs.unwrap();
+    assert_eq!(flags.len(), 1);
+    assert_eq!(flags["enable_thinking"], Value::Bool(false));
+
+    let chat = build_chat_request(&transcription_request(), &wav_file(), family()).unwrap();
+    match &chat.messages[0] {
+        ChatMessage::User {
+            content: MessageContent::Parts(parts),
+            ..
+        } => assert!(matches!(parts.as_slice(), [ContentPart::InputAudio { .. }])),
+        other => panic!("expected user message, got {other:?}"),
+    }
+    assert!(chat.chat_template_kwargs.is_none());
+}
+
+#[test]
+fn the_audio_goes_ahead_of_the_instruction_in_the_string_of_the_family() {
+    let body = TranscriptionRequest {
+        model: "local/nemotron-3.5-transcribe".to_string(),
+        ..Default::default()
+    };
+    let claimed = FAMILIES
+        .iter()
+        .copied()
+        .find(|family| family.is_identifier(&body.model))
+        .unwrap();
+    let chat = build_chat_request(&body, &wav_file(), claimed).unwrap();
+    let mut tokens = PlaceholderTokens::default();
+    tokens.insert(Modality::Audio, "<|audio|>".to_string());
+
+    // The family's template takes one string a message, in the order its
+    // processor spec keeps (as authored), and moves a leading anchor behind
+    // the text with one space; an anchor behind the text keeps the newline.
+    let messages = process_content_format_with_order(
+        &chat.messages,
+        ChatTemplateContentFormat::String,
+        Some(&tokens),
+        MediaPartOrder::Authored,
+    )
+    .unwrap();
+
+    let instruction = claimed.instruction().unwrap();
+    assert_eq!(messages[0]["content"], format!("<|audio|>\n{instruction}"));
 }

@@ -12,7 +12,7 @@ use smg_worker::{
     health::{
         circuit_breaker::CircuitBreakerConfig, liveness::Budgets, overload::OverloadThresholds,
     },
-    settings::RegistrationSettings,
+    settings::{RegistrationSettings, RoleDpAwareness},
 };
 
 use super::types::RouterConfig;
@@ -70,10 +70,26 @@ impl RouterConfig {
         }
     }
 
+    /// [`Self::worker_http_client_settings`] for the workers this gateway
+    /// follows from a controller's list: each setting but the client
+    /// certificate and its key. The gateway did not write that list, so it
+    /// presents its identity to no worker of it.
+    pub fn followed_worker_http_client_settings(&self) -> WorkerHttpClientSettings {
+        WorkerHttpClientSettings {
+            client_identity: None,
+            ..self.worker_http_client_settings()
+        }
+    }
+
     /// The settings the worker's detection and creation steps read.
     pub fn registration_settings(&self) -> RegistrationSettings {
         let breaker = self.effective_circuit_breaker_config();
         RegistrationSettings {
+            dp_awareness: RoleDpAwareness {
+                prefill: self.prefill_dp_aware,
+                decode: self.decode_dp_aware,
+                encode: self.encode_dp_aware,
+            },
             upstream_http2: self.upstream_http2,
             health_check_timeout_secs: self.health_check.timeout_secs,
             startup_timeout_secs: self.worker_startup_timeout_secs,

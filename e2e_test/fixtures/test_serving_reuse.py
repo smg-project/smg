@@ -16,7 +16,7 @@ pytest_plugins = ["pytester"]
 class _Item:
     cls = None
 
-    def __init__(self, name, *, reuse=True, parser="llama", gpus=2):
+    def __init__(self, name, *, reuse=True, parser="json", gpus=2):
         self.nodeid = f"test.py::{name}::test_case[grpc]"
         self.callspec = SimpleNamespace(params={"setup_backend": "grpc"})
         self.markers = {
@@ -33,10 +33,10 @@ class _Item:
 
 def test_collection_groups_complete_config_and_preserves_items(monkeypatch):
     monkeypatch.setenv("E2E_CONNECTION_MODE", "zmq")
-    first = _Item("A", parser="llama")
-    different = _Item("B", parser="pythonic")
-    matching = _Item("C", parser="llama")
-    topology = _Item("D", parser="llama", gpus=1)
+    first = _Item("A", parser="json")
+    different = _Item("B", parser="llama4")
+    matching = _Item("C", parser="json")
+    topology = _Item("D", parser="json", gpus=1)
     items = [first, different, matching, topology]
     ordered = sorted(items, key=hooks._pool_sort_key)
     assert set(ordered) == set(items)
@@ -45,8 +45,8 @@ def test_collection_groups_complete_config_and_preserves_items(monkeypatch):
 
 def test_non_zmq_order_is_unchanged(monkeypatch):
     monkeypatch.delenv("E2E_CONNECTION_MODE", raising=False)
-    first = _Item("A", parser="pythonic")
-    second = _Item("B", parser="llama")
+    first = _Item("A", parser="llama4")
+    second = _Item("B", parser="json")
     assert sorted([second, first], key=hooks._pool_sort_key) == [first, second]
 
 

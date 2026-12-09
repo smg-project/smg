@@ -63,8 +63,7 @@ body:
         - mcp (Model Context Protocol)
         - mesh (HA clustering)
         - tokenizer
-        - reasoning-parser
-        - tool-parser
+        - symphony
         - workflow (wfaas)
         - data-connector (storage)
         - multimodal

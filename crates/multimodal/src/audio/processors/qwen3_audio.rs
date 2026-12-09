@@ -12,13 +12,16 @@ use serde_json::Value;
 
 use crate::{
     audio::{
-        transforms::{bandlimited_resample, hann_window, mel_bands, mel_basis},
+        decode::audio_max_decoded_bytes,
+        transforms::{
+            bandlimited_resample, ensure_resampled_within_cap, hann_window, mel_bands, mel_basis,
+        },
         AudioPreProcessor, DecodedAudio,
     },
     encoder_inputs::{ModelSpecificValue, PreprocessedEncoderInputs},
     error::TransformError,
     types::AudioClip,
-    vision::PreProcessorConfig,
+    vision::{scratch, PreProcessorConfig},
 };
 
 /// Parameters used by the Qwen3 audio frontend.
@@ -31,6 +34,10 @@ pub struct Qwen3AudioParams {
     pub n_window: usize,
     pub padding_value: f32,
     pub max_samples: Option<usize>,
+    /// A shorter clip is zero-padded to this many samples before its
+    /// features, and the mask counts the padding as real frames. 0 pads
+    /// nothing.
+    pub min_length: usize,
 }
 
 impl Default for Qwen3AudioParams {
@@ -43,6 +50,7 @@ impl Default for Qwen3AudioParams {
             n_window: 50,
             padding_value: 0.0,
             max_samples: None,
+            min_length: 0,
         }
     }
 }
@@ -111,6 +119,12 @@ impl Qwen3AudioParams {
                             })
                     })
             });
+        // Read strictly, so a whole number written as a float is taken; a
+        // value that is no sample count stays 0 here and the processor
+        // refuses it.
+        if let Ok(Some(value)) = preprocessor_config.extra_usize("min_length") {
+            params.min_length = value;
+        }
 
         params
     }
@@ -129,6 +143,10 @@ fn find_model_usize(config: &Value, paths: &[&[&str]]) -> Option<usize> {
 #[derive(Debug, Clone)]
 pub struct Qwen3AudioProcessor {
     params: Qwen3AudioParams,
+    /// A `min_length` of the config that is no sample count, kept for
+    /// [`validate_params`](Self::validate_params) to refuse by key and value:
+    /// a silent 0 would serve every short clip unpadded.
+    invalid_min_length: Option<Value>,
     /// The window, the filter bank and the FFT plan of these parameters, built on the first clip
     /// (after the parameters are validated) and kept for every clip after it.
     frontend: OnceLock<Arc<MelFrontend>>,
@@ -148,31 +166,52 @@ impl Qwen3AudioProcessor {
     pub(crate) fn with_params(params: Qwen3AudioParams) -> Self {
         Self {
             params,
+            invalid_min_length: None,
             frontend: OnceLock::new(),
         }
     }
 
     pub fn from_configs(model_config: &Value, preprocessor_config: &PreProcessorConfig) -> Self {
-        Self::with_params(Qwen3AudioParams::from_configs(
-            model_config,
-            preprocessor_config,
-        ))
+        Self {
+            invalid_min_length: preprocessor_config.extra_usize("min_length").err().cloned(),
+            ..Self::with_params(Qwen3AudioParams::from_configs(
+                model_config,
+                preprocessor_config,
+            ))
+        }
     }
 
     pub fn params(&self) -> &Qwen3AudioParams {
         &self.params
     }
 
-    /// The log-mel features of a batch of decoded clips.
+    /// The log-mel features of a batch of decoded clips. A batch whose padded
+    /// features would take more bytes than `SMG_AUDIO_MAX_DECODED_BYTES` is
+    /// refused before any clip is resampled or its features allocated.
     pub fn preprocess_decoded_clips(
         &self,
         clips: &[&DecodedAudio],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        self.preprocess_decoded_clips_within(clips, audio_max_decoded_bytes())
+    }
+
+    fn preprocess_decoded_clips_within(
+        &self,
+        clips: &[&DecodedAudio],
+        max_feature_bytes: usize,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
         self.validate_params()?;
         TransformError::if_empty(clips)?;
 
-        let mut waveforms: Vec<Cow<'_, [f32]>> = Vec::with_capacity(clips.len());
-        for (clip_index, clip) in clips.iter().enumerate() {
+        // The reference pads ahead of its cut, so the pad stops at max_samples.
+        let pad_to = match self.params.max_samples {
+            Some(max_samples) => self.params.min_length.min(max_samples),
+            None => self.params.min_length,
+        };
+        // Size the batch from the clips' lengths alone: a short clip beside a
+        // long one still takes a row as wide as the longest.
+        let mut widest = 0;
+        for clip in clips {
             if clip.sample_rate == 0 {
                 return Err(TransformError::ShapeError(
                     "decoded audio sample rate must be positive".to_string(),
@@ -188,6 +227,29 @@ impl Qwen3AudioProcessor {
                     "decoded audio contains a non-finite sample".to_string(),
                 ));
             }
+            let mut len = if clip.sample_rate == self.params.sample_rate {
+                clip.samples.len()
+            } else {
+                ensure_resampled_within_cap(
+                    clip.samples.len(),
+                    clip.sample_rate,
+                    self.params.sample_rate,
+                )?
+            };
+            if let Some(max_samples) = self.params.max_samples {
+                len = len.min(max_samples);
+            }
+            widest = widest.max(len.max(pad_to));
+        }
+        ensure_padded_features_within(
+            clips.len(),
+            self.params.n_mels,
+            widest / self.params.hop_length,
+            max_feature_bytes,
+        )?;
+
+        let mut waveforms: Vec<Cow<'_, [f32]>> = Vec::with_capacity(clips.len());
+        for (clip_index, clip) in clips.iter().enumerate() {
             let mut samples: Cow<'_, [f32]> = if clip.sample_rate == self.params.sample_rate {
                 Cow::Borrowed(clip.samples.as_slice())
             } else {
@@ -213,6 +275,29 @@ impl Qwen3AudioProcessor {
                     "decoded audio contains no samples after truncation".to_string(),
                 ));
             }
+            if samples.len() < pad_to {
+                let pad_error = |e: std::collections::TryReserveError| {
+                    TransformError::ShapeError(format!(
+                        "failed to allocate the Qwen3 audio pad: {e}"
+                    ))
+                };
+                let mut padded = match samples {
+                    Cow::Borrowed(borrowed) => {
+                        let mut padded = Vec::new();
+                        padded.try_reserve_exact(pad_to).map_err(pad_error)?;
+                        padded.extend_from_slice(borrowed);
+                        padded
+                    }
+                    Cow::Owned(mut owned) => {
+                        owned
+                            .try_reserve_exact(pad_to - owned.len())
+                            .map_err(pad_error)?;
+                        owned
+                    }
+                };
+                padded.resize(pad_to, 0.0);
+                samples = Cow::Owned(padded);
+            }
             if samples.len() < self.params.hop_length {
                 return Err(TransformError::ShapeError(format!(
                     "Qwen3 audio clip at batch index {clip_index} has {} samples after resampling and truncation; at least {} are required",
@@ -229,8 +314,8 @@ impl Qwen3AudioProcessor {
             .max()
             .unwrap_or(0);
         // Whisper's centered STFT yields floor(samples / hop) + 1 frames and
-        // then drops the final frame. This matches padding=True with the batch
-        // padded to its longest waveform.
+        // then drops the final frame. The batch is as wide as its longest
+        // waveform; each clip's frames come from its own samples, as alone.
         let max_frames = max_samples / self.params.hop_length;
         if max_frames == 0 {
             return Err(TransformError::ShapeError(format!(
@@ -249,12 +334,12 @@ impl Qwen3AudioProcessor {
         let feature_values = batch_size.checked_mul(clip_values).ok_or_else(|| {
             TransformError::ShapeError("Qwen3 audio feature size overflow".to_string())
         })?;
-        let mut all_features = Vec::new();
-        all_features
-            .try_reserve_exact(feature_values)
-            .map_err(|e| {
-                TransformError::ShapeError(format!("failed to allocate Qwen3 audio features: {e}"))
-            })?;
+        // The features take their storage from the thread's scratch pool, as
+        // the image tensors do: the encoder input gives it back when it is
+        // written out, so the next clip's features land on mapped pages.
+        let mut all_features = scratch::try_take_f32_cap(feature_values).map_err(|e| {
+            TransformError::ShapeError(format!("failed to allocate Qwen3 audio features: {e}"))
+        })?;
         all_features.resize(feature_values, 0.0);
         let frontend = self
             .frontend
@@ -269,7 +354,7 @@ impl Qwen3AudioProcessor {
             let feature_length = (waveform.len() / self.params.hop_length).min(max_frames);
             frontend.log_mel(
                 waveform,
-                max_samples,
+                feature_length,
                 max_frames,
                 &self.params,
                 &mut scratch,
@@ -347,8 +432,14 @@ impl Qwen3AudioProcessor {
                 "Qwen3 audio max_samples must be positive".to_string(),
             ));
         }
+        if let Some(value) = &self.invalid_min_length {
+            return Err(TransformError::ShapeError(format!(
+                "Qwen3 audio min_length must be a non-negative integer, got {value}"
+            )));
+        }
         if self.params.n_fft > MAX_N_FFT
             || self.params.n_mels > MAX_N_MELS
+            || self.params.min_length > MAX_MIN_LENGTH
             || self.params.n_window.checked_mul(2).is_none()
         {
             return Err(TransformError::ShapeError(
@@ -371,6 +462,9 @@ impl AudioPreProcessor for Qwen3AudioProcessor {
 
 const MAX_N_FFT: usize = 1 << 16;
 const MAX_N_MELS: usize = 1 << 12;
+/// The longest pad, 2^24 samples (64 MiB of `f32`): every shorter clip takes
+/// one, so a config cannot make the first short clip abort.
+const MAX_MIN_LENGTH: usize = 1 << 24;
 
 #[cfg_attr(
     target_arch = "x86_64",
@@ -380,6 +474,29 @@ fn all_samples_finite(samples: &[f32]) -> bool {
     samples
         .chunks(256)
         .all(|chunk| chunk.iter().fold(true, |ok, s| ok & s.is_finite()))
+}
+
+/// Refuses a batch whose padded `f32` features would take more than
+/// `max_bytes`, from its sizes alone.
+fn ensure_padded_features_within(
+    batch_size: usize,
+    n_mels: usize,
+    frames: usize,
+    max_bytes: usize,
+) -> Result<(), TransformError> {
+    let bytes = batch_size
+        .checked_mul(n_mels)
+        .and_then(|values| values.checked_mul(frames))
+        .and_then(|values| values.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| {
+            TransformError::ShapeError("Qwen3 audio feature size overflow".to_string())
+        })?;
+    if bytes > max_bytes {
+        return Err(TransformError::ShapeError(format!(
+            "padded Qwen3 audio features require {bytes} bytes, exceeding the {max_bytes}-byte output limit"
+        )));
+    }
+    Ok(())
 }
 
 fn qwen_audio_cnn_output_length(mut input_length: usize) -> usize {
@@ -399,8 +516,11 @@ fn qwen3_audio_output_length(input_length: usize, n_window: usize) -> usize {
         + qwen_audio_cnn_output_length(remainder)
 }
 
-/// Sized so default `power` and `power_cols` fit together inside 32 KiB L1d.
+/// Sized so default `power_cols` fits inside 32 KiB L1d.
 const FRAMES_PER_CHUNK: usize = 16;
+
+/// The least mel power the log takes; silence reads its log.
+const POWER_FLOOR: f32 = 1e-10;
 
 #[derive(Clone, Copy)]
 #[repr(align(64))]
@@ -430,7 +550,6 @@ impl fmt::Debug for MelFrontend {
 struct MelScratch {
     frames: Vec<Complex32>,
     fft_scratch: Vec<Complex32>,
-    power: Vec<f32>,
     power_cols: Vec<ChunkFrames>,
 }
 
@@ -440,7 +559,6 @@ impl MelScratch {
         Self {
             frames: vec![Complex32::new(0.0, 0.0); FRAMES_PER_CHUNK * params.n_fft],
             fft_scratch: vec![Complex32::new(0.0, 0.0); frontend.fft.get_inplace_scratch_len()],
-            power: vec![0.0_f32; FRAMES_PER_CHUNK * fft_bins],
             power_cols: vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); fft_bins],
         }
     }
@@ -460,22 +578,23 @@ impl MelFrontend {
         }
     }
 
-    /// The normalised log-mel rows of one clip into `out` (`n_mels` rows of `frame_count`
-    /// values), as the frame-by-frame computation produced them: the same window, the same FFT
-    /// of every frame, the same power term, the same product in the same bin order, so the
-    /// bits do not move. Centre reflection sees `samples` extended to `padded_len` with
-    /// `padding_value`, matching a padded batch in the reference.
+    /// The normalised log-mel rows of one clip into `out` (`n_mels` rows of `stride` values,
+    /// the first `frame_count` of each its frames), as the frame-by-frame computation produced
+    /// them: the same window, the same FFT of every frame, the same power term, the same
+    /// product in the same bin order, so the bits do not move. Centre reflection sees the
+    /// clip's own end, so a clip reads the same in any batch; the values past `frame_count`
+    /// read as silence.
     fn log_mel(
         &self,
         samples: &[f32],
-        padded_len: usize,
         frame_count: usize,
+        stride: usize,
         params: &Qwen3AudioParams,
         scratch: &mut MelScratch,
         out: &mut [f32],
     ) {
-        debug_assert!(samples.len() <= padded_len);
-        debug_assert_eq!(out.len(), self.bands.len() * frame_count);
+        debug_assert!(frame_count <= stride);
+        debug_assert_eq!(out.len(), self.bands.len() * stride);
         let n_fft = params.n_fft;
 
         let mut peak = f32::NEG_INFINITY;
@@ -484,7 +603,7 @@ impl MelFrontend {
             let count = FRAMES_PER_CHUNK.min(frame_count - frame);
             window_chunk(
                 samples,
-                padded_len,
+                samples.len(),
                 params.padding_value,
                 params.hop_length,
                 &self.window,
@@ -498,17 +617,23 @@ impl MelFrontend {
 
             let chunk_peak = power_and_mel_rows(
                 &scratch.frames[..count * n_fft],
-                (&mut scratch.power, &mut scratch.power_cols),
+                &mut scratch.power_cols,
                 &self.filters,
                 &self.bands,
                 n_fft,
-                (frame, frame_count),
+                (frame, stride),
                 out,
             );
             peak = peak.max(chunk_peak);
             frame += count;
         }
 
+        if frame_count < stride {
+            let silence = POWER_FLOOR.log10();
+            for row in out.chunks_exact_mut(stride) {
+                row[frame_count..].fill(silence);
+            }
+        }
         clamp_and_scale(out, peak - 8.0);
     }
 }
@@ -555,7 +680,7 @@ fn window_chunk(
 )]
 fn power_and_mel_rows(
     frames: &[Complex32],
-    power: (&mut [f32], &mut [ChunkFrames]),
+    power_cols: &mut [ChunkFrames],
     filters: &[f32],
     bands: &[(usize, usize)],
     n_fft: usize,
@@ -565,43 +690,29 @@ fn power_and_mel_rows(
     if n_fft == 0 {
         return f32::NEG_INFINITY;
     }
-    let (power_rows, power_cols) = power;
-    let (frame, frame_count) = span;
+    let (frame, stride) = span;
     let count = (frames.len() / n_fft).min(FRAMES_PER_CHUNK);
     let fft_bins = n_fft / 2 + 1;
-    debug_assert!(
-        count > 0 && power_cols.len() >= fft_bins && power_rows.len() >= count * fft_bins
-    );
-    let (Some(power_cols), Some(power_rows)) = (
-        power_cols.get_mut(..fft_bins),
-        power_rows.get_mut(..count * fft_bins),
-    ) else {
+    debug_assert!(count > 0 && power_cols.len() >= fft_bins);
+    let Some(power_cols) = power_cols.get_mut(..fft_bins) else {
         return f32::NEG_INFINITY;
     };
 
-    // The power term of each bin once per frame; `mul_add`, as the product reads it,
-    // not `re * re + im * im`, which rounds twice and differs on real spectra (the
+    // The power term of each bin once per frame, written straight into the
+    // bin's column; `mul_add`, as the product reads it, not
+    // `re * re + im * im`, which rounds twice and differs on real spectra (the
     // sibling frontends hoist the unfused form; this one must not copy it).
     let mut all_finite = true;
-    for (row, frame_bins) in power_rows
-        .chunks_exact_mut(fft_bins)
-        .zip(frames.chunks_exact(n_fft).take(count))
-    {
-        for (value, bin) in row.iter_mut().zip(frame_bins) {
+    for (at, frame_bins) in frames.chunks_exact(n_fft).take(count).enumerate() {
+        for (col, bin) in power_cols.iter_mut().zip(frame_bins) {
             let p = bin.re.mul_add(bin.re, bin.im * bin.im);
-            *value = p;
+            col.0[at] = p;
             all_finite &= p.is_finite();
         }
     }
 
-    for (bin, col) in power_cols.iter_mut().enumerate() {
-        for (slot, row) in col.0[..count]
-            .iter_mut()
-            .zip(power_rows.chunks_exact(fft_bins))
-        {
-            *slot = row[bin];
-        }
-        if count < FRAMES_PER_CHUNK {
+    if count < FRAMES_PER_CHUNK {
+        for col in power_cols.iter_mut() {
             col.0[count..].fill(0.0);
         }
     }
@@ -613,7 +724,7 @@ fn power_and_mel_rows(
         let (Some(weights), Some(cols), Some(dst)) = (
             filters.get(mel * fft_bins + first..mel * fft_bins + last),
             power_cols.get(first..last),
-            out.get_mut(mel * frame_count + frame..mel * frame_count + frame + count),
+            out.get_mut(mel * stride + frame..mel * stride + frame + count),
         ) else {
             continue;
         };
@@ -624,7 +735,7 @@ fn power_and_mel_rows(
             }
         }
         for (slot, &value) in dst.iter_mut().zip(&acc) {
-            *slot = value.max(1e-10).log10();
+            *slot = value.max(POWER_FLOOR).log10();
         }
         for (peak, &logged) in peaks[..count].iter_mut().zip(&*dst) {
             *peak = peak.max(logged);
@@ -669,6 +780,7 @@ fn reflected_sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder_inputs::EncoderInput;
 
     fn decoded(samples: usize) -> DecodedAudio {
         DecodedAudio {
@@ -684,6 +796,42 @@ mod tests {
             .unwrap();
         assert_eq!(features.shape(), &[128, 10]);
         assert!(features.iter().all(|value| (*value + 1.5).abs() < 1e-6));
+    }
+
+    /// The features take their storage from the thread's scratch pool, where
+    /// the encoder input gives it back once written out: a buffer the thread
+    /// keeps is the next clip's features, and every value is the clip's own,
+    /// none the buffer held before.
+    #[test]
+    fn the_features_take_their_storage_from_the_scratch_pool() {
+        std::thread::spawn(|| {
+            let processor = Qwen3AudioProcessor::new();
+            let clip = DecodedAudio {
+                samples: (0..4_000)
+                    .map(|index| ((index % 37) as f32 - 18.0) / 64.0)
+                    .collect(),
+                sample_rate: 16_000,
+            };
+            let first = processor.preprocess_decoded_clips(&[&clip]).unwrap();
+            let EncoderInput::F32(first) = &first.encoder_input else {
+                panic!("the features are f32");
+            };
+            let mut kept = scratch::take_f32(first.len());
+            kept.fill(f32::NAN);
+            let ptr = kept.as_ptr();
+            scratch::give_f32(kept);
+            let second = processor.preprocess_decoded_clips(&[&clip]).unwrap();
+            let EncoderInput::F32(second) = &second.encoder_input else {
+                panic!("the features are f32");
+            };
+            assert_eq!(second.as_ptr(), ptr, "the kept buffer holds the features");
+            assert!(first
+                .iter()
+                .zip(second.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
@@ -763,6 +911,83 @@ mod tests {
     }
 
     #[test]
+    fn clip_beside_a_longer_clip_reads_as_alone() {
+        let tone = |samples: usize| DecodedAudio {
+            samples: (0..samples)
+                .map(|index| {
+                    (index as f32 * 0.07).sin() * 0.5 + ((index % 23) as f32 - 11.0) / 64.0
+                })
+                .collect(),
+            sample_rate: 16_000,
+        };
+        let processor = Qwen3AudioProcessor::new();
+        let long = tone(32_000);
+        // A whole number of hops: the last frame's window reaches past the clip's end.
+        let short = tone(11_680);
+        let batch = processor
+            .preprocess_decoded_clips(&[&long, &short])
+            .unwrap()
+            .encoder_input;
+        let batch = batch.as_f32();
+        for (index, clip) in [&long, &short].into_iter().enumerate() {
+            let alone = processor
+                .preprocess_decoded_clips(&[clip])
+                .unwrap()
+                .encoder_input;
+            let alone = alone.as_f32();
+            let frames = alone.shape()[2];
+            let beside = batch.slice(ndarray::s![index, .., ..frames]);
+            let differing = beside
+                .iter()
+                .zip(alone.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(differing, 0, "clip {index} differs from itself alone");
+            let past = batch.slice(ndarray::s![index, .., frames..]);
+            let fill = past.iter().next().map(|value| value.to_bits());
+            assert!(
+                past.iter().all(|value| Some(value.to_bits()) == fill),
+                "clip {index} reads more than padding past its frames"
+            );
+        }
+    }
+
+    #[test]
+    fn past_its_frames_a_short_clip_reads_as_silence() {
+        // Past its frames a clip reads as silence: the floor of its own scale, eight decades of
+        // power below its loudest value, so two below it once scaled by a quarter. The short clip
+        // has a tenth of the amplitude of the long one, so the floor of the louder clip of the
+        // batch lies two decades above its own.
+        let tone = |samples: usize, amplitude: f32| DecodedAudio {
+            samples: (0..samples)
+                .map(|index| (index as f32 * 0.07).sin() * amplitude)
+                .collect(),
+            sample_rate: 16_000,
+        };
+        let processor = Qwen3AudioProcessor::new();
+        let short = tone(11_680, 0.05);
+        let batch = processor
+            .preprocess_decoded_clips(&[&tone(32_000, 0.5), &short])
+            .unwrap()
+            .encoder_input;
+        let batch = batch.as_f32();
+        let alone = processor
+            .preprocess_decoded_clips(&[&short])
+            .unwrap()
+            .encoder_input;
+        let alone = alone.as_f32();
+        let silence = alone.iter().copied().fold(f32::NEG_INFINITY, f32::max) - 2.0;
+        let past = batch.slice(ndarray::s![1, .., alone.shape()[2]..]);
+        assert!(!past.is_empty());
+        for value in past {
+            assert!(
+                (value - silence).abs() < 1e-5,
+                "past its frames the clip reads {value}, its silence {silence}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_sub_hop_clip_in_mixed_batch() {
         let error = Qwen3AudioProcessor::new()
             .preprocess_decoded_clips(&[&decoded(320), &decoded(159)])
@@ -804,7 +1029,7 @@ mod tests {
     #[test]
     fn reads_preprocessor_and_nested_model_config() {
         let preprocessor = PreProcessorConfig::from_json(
-            r#"{"sampling_rate": 16000, "feature_size": 64, "n_fft": 320, "hop_length": 80, "n_samples": 4800000}"#,
+            r#"{"sampling_rate": 16000, "feature_size": 64, "n_fft": 320, "hop_length": 80, "n_samples": 4800000, "padding_value": 0.25}"#,
         )
         .unwrap();
         let params = Qwen3AudioParams::from_configs(
@@ -818,6 +1043,7 @@ mod tests {
         assert_eq!(params.n_fft, 320);
         assert_eq!(params.hop_length, 80);
         assert_eq!(params.n_window, 64);
+        assert_eq!(params.padding_value, 0.25);
         assert_eq!(params.max_samples, None);
 
         let truncating_preprocessor = PreProcessorConfig::from_json(
@@ -827,6 +1053,13 @@ mod tests {
         let params =
             Qwen3AudioParams::from_configs(&serde_json::json!({}), &truncating_preprocessor);
         assert_eq!(params.max_samples, Some(4_800_000));
+
+        let chunked_preprocessor = PreProcessorConfig::from_json(
+            r#"{"sampling_rate": 16000, "chunk_length": 30, "truncation": true}"#,
+        )
+        .unwrap();
+        let params = Qwen3AudioParams::from_configs(&serde_json::json!({}), &chunked_preprocessor);
+        assert_eq!(params.max_samples, Some(480_000));
 
         let params = Qwen3AudioParams::from_configs(
             &serde_json::json!({
@@ -1042,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_of_unequal_clips_equals_each_clip_padded_to_the_longest() {
+    fn a_batch_of_unequal_clips_equals_each_clip_alone() {
         let processor = Qwen3AudioProcessor::new();
         let params = processor.params().clone();
         let corpus = waveform_corpus();
@@ -1061,11 +1294,13 @@ mod tests {
         let values = output.encoder_input.as_f32();
         let values = values.as_slice_memory_order().expect("contiguous");
         for (index, (name, samples)) in corpus.iter().enumerate() {
-            assert_same_bits(
-                name,
-                &values[index * 128 * frames..(index + 1) * 128 * frames],
-                &frame_by_frame_reference(samples, longest, frames, &params),
-            );
+            let own = samples.len() / params.hop_length;
+            let alone = frame_by_frame_reference(samples, samples.len(), own, &params);
+            let rows =
+                values[index * 128 * frames..(index + 1) * 128 * frames].chunks_exact(frames);
+            for (row, expected) in rows.zip(alone.chunks_exact(own)) {
+                assert_same_bits(name, &row[..own], expected);
+            }
         }
     }
 
@@ -1239,5 +1474,117 @@ mod tests {
             ),
             "a clone after the first clip carries the same tables"
         );
+    }
+
+    fn padding_processor(min_length: usize) -> Qwen3AudioProcessor {
+        Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+            min_length,
+            ..Qwen3AudioParams::default()
+        })
+    }
+
+    #[test]
+    fn pads_a_clip_under_min_length_with_real_frames() {
+        // 1600 samples pad to 8000: 50 true frames and 7 tokens, the reading
+        // of 8001 samples, which no pad changes.
+        let output = padding_processor(8000)
+            .preprocess_decoded_clips(&[&decoded(1600), &decoded(8001)])
+            .unwrap();
+
+        assert_eq!(output.encoder_input.shape(), &[2, 128, 50]);
+        assert_eq!(output.feature_token_counts, vec![7, 7]);
+        assert_eq!(output.item_sizes, vec![(128, 50), (128, 50)]);
+    }
+
+    #[test]
+    fn serves_a_sub_hop_clip_padded_to_min_length() {
+        let output = padding_processor(8000)
+            .preprocess_decoded_clips(&[&decoded(100)])
+            .unwrap();
+
+        assert_eq!(output.feature_token_counts, vec![7]);
+        assert!(matches!(
+            output.model_specific.get("audio_feature_lengths"),
+            Some(ModelSpecificValue::IntTensor { data, .. }) if data == &vec![50]
+        ));
+    }
+
+    fn processor_of(preprocessor_json: &str) -> Qwen3AudioProcessor {
+        let preprocessor = PreProcessorConfig::from_json(preprocessor_json).unwrap();
+        Qwen3AudioProcessor::from_configs(&serde_json::json!({}), &preprocessor)
+    }
+
+    #[test]
+    fn reads_min_length_from_the_config() {
+        let min_length = |json: &str| processor_of(json).params().min_length;
+        assert_eq!(min_length(r#"{"min_length": 8000}"#), 8000);
+        assert_eq!(min_length(r#"{"min_length": 8000.0}"#), 8000);
+        assert_eq!(min_length("{}"), 0);
+    }
+
+    #[test]
+    fn refuses_every_clip_of_a_min_length_that_is_no_sample_count() {
+        for value in [r#""8000""#, "-1", "0.5"] {
+            let error = processor_of(&format!(r#"{{"min_length": {value}}}"#))
+                .preprocess_decoded_clips(&[&decoded(8001)])
+                .unwrap_err();
+
+            match error {
+                TransformError::ShapeError(message) => assert_eq!(
+                    message,
+                    format!("Qwen3 audio min_length must be a non-negative integer, got {value}")
+                ),
+                other => panic!("expected a shape error, got {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_min_length_like_the_other_sizes() {
+        assert!(padding_processor(1 << 24).validate_params().is_ok());
+        assert!(padding_processor((1 << 24) + 1).validate_params().is_err());
+    }
+
+    #[test]
+    fn the_pad_stops_at_max_samples() {
+        let output = Qwen3AudioProcessor::with_params(Qwen3AudioParams {
+            min_length: 8000,
+            max_samples: Some(320),
+            ..Qwen3AudioParams::default()
+        })
+        .preprocess_decoded_clips(&[&decoded(100)])
+        .unwrap();
+
+        assert_eq!(output.encoder_input.shape(), &[1, 128, 2]);
+        assert_eq!(output.item_sizes, vec![(128, 2)]);
+    }
+
+    #[test]
+    fn the_padded_batch_is_held_to_its_bound() {
+        let processor = Qwen3AudioProcessor::new();
+        let (long, short) = (decoded(1600), decoded(160));
+        // Both rows take the long clip's 10 frames: 2 x 128 x 10 f32.
+        let bound = 2 * 128 * 10 * size_of::<f32>();
+
+        let output = processor
+            .preprocess_decoded_clips_within(&[&long, &short], bound)
+            .unwrap();
+        assert_eq!(output.encoder_input.shape(), &[2, 128, 10]);
+
+        let error = processor
+            .preprocess_decoded_clips_within(&[&long, &short], bound - 1)
+            .unwrap_err();
+        assert!(matches!(error, TransformError::ShapeError(_)), "{error}");
+        assert!(error.to_string().contains("10240 bytes"), "{error}");
+
+        // The bound answers ahead of a clip's own refusal: a clip short of
+        // one hop does not answer first.
+        let error = processor
+            .preprocess_decoded_clips_within(
+                &[&long, &short, &decoded(100)],
+                3 * 128 * 10 * size_of::<f32>() - 1,
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("output limit"), "{error}");
     }
 }

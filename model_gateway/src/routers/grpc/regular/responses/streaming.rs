@@ -22,7 +22,7 @@ use axum::{
     response::Response,
 };
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{future::OptionFuture, StreamExt};
 use memchr::memmem;
 use openai_protocol::{
     chat::{
@@ -49,9 +49,9 @@ use uuid::Uuid;
 use super::{
     common::{
         build_next_request, convert_mcp_tools_to_chat_tools, dispatch_arguments,
-        extract_all_tool_calls_from_chat, has_unfinished_mcp_call, partition_tool_calls,
-        prepare_tool_choice, record_mcp_call, ExtractedToolCall, McpToolCallLimit,
-        ResponsesCallContext, ToolLoopState,
+        has_unfinished_mcp_call, partition_tool_calls, prepare_tool_choice, record_mcp_call,
+        take_all_tool_calls_from_chat, thought_key_beside_calls, ExtractedToolCall,
+        McpToolCallLimit, ResponsesCallContext, ToolLoopState,
     },
     conversions,
 };
@@ -62,25 +62,24 @@ use crate::{
         common::{
             mcp_utils::DEFAULT_MAX_ITERATIONS,
             openai_bridge::{self, FormatRegistry, ResponseFormat},
+            placement::IssuedHeader,
             sse::{sse_channel, SseSender},
         },
         error,
         grpc::{
             common::{
                 responses::{
-                    await_stream_startup, build_sse_response, naming_parser,
-                    persist_response_if_needed, signal_stream_startup, stored_foreground,
-                    stream_startup_channel,
+                    await_stream_startup, build_sse_response, persist_response_if_needed,
+                    signal_stream_startup, stored_foreground, stream_startup_channel,
                     streaming::{
-                        attach_mcp_server_label, ChatChunkParts, ResponseStreamEventEmitter,
-                        StreamStartupSender, ToolCallParts,
+                        attach_mcp_server_label, with_issued_session, ChatChunkParts,
+                        ResponseStreamEventEmitter, StreamStartupSender, ToolCallParts,
                     },
-                    BackgroundStream, ResponsesContext,
+                    writes_record, BackgroundStream, ResponsesContext,
                 },
                 stages::{iteration_charge, RateLimitCell},
             },
             proto_wrapper::ClientGone,
-            regular::symphony,
             utils,
         },
     },
@@ -137,10 +136,9 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
         return chat_response;
     }
 
-    // The chat answer's body, and the parser that read it, which this
-    // answer names as the chat route does.
-    let (parts, body) = chat_response.into_parts();
-    let parser = parts.headers.get(symphony::HEADER).cloned();
+    // Keep the placement policy's header before consuming the chat response.
+    let issued = chat_response.extensions().get::<IssuedHeader>().cloned();
+    let body = chat_response.into_body();
 
     // Create channel for transformed SSE events
     let (tx, rx) = sse_channel();
@@ -200,7 +198,7 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
     }
 
     // Build SSE response with transformed stream
-    naming_parser(build_sse_response(rx), parser)
+    with_issued_session(build_sse_response(rx), issued)
 }
 
 /// The text of one frame of the chat stream's body: the gateway's own
@@ -505,7 +503,7 @@ async fn record_departure(
             conversation_storage,
             conversation_item_storage,
             response_storage,
-            &final_response,
+            Cow::Owned(final_response),
             original_request,
             tenant,
             request_context,
@@ -513,7 +511,7 @@ async fn record_departure(
         .await
         {
             debug!(
-                response_id = %final_response.id,
+                response_id = %event_emitter.response_id,
                 error = %e.message,
                 "The record of a stream its client left could not be written"
             );
@@ -548,7 +546,7 @@ async fn process_and_transform_sse_stream(
     let model = original_request.model.clone();
     let created_at = chrono::Utc::now().timestamp() as u64;
     let mut event_emitter = ResponseStreamEventEmitter::new(response_id, model, created_at);
-    event_emitter.set_original_request(ResponsesRequest::clone(&original_request));
+    event_emitter.set_original_request(Arc::clone(&original_request));
     event_emitter.set_effective_tools(effective_tools);
 
     // Emit initial response.created and response.in_progress events (a
@@ -636,7 +634,12 @@ async fn process_and_transform_sse_stream(
     // recorded, under the id it announced; the answer is the departure.
     drop(stream);
     if client_left {
-        return record_departure(
+        // The departure's future is boxed: only a stored stream its client
+        // left runs it, and awaited in place its state would size this
+        // future, and with it the task of every stream, for its whole life.
+        // Measured in an optimized build, this future was 12,440 B with the
+        // departure awaited in place and 9,008 B with it boxed.
+        return Box::pin(record_departure(
             event_emitter,
             usage.as_ref().map(ResponseUsage::from),
             &original_request,
@@ -646,7 +649,7 @@ async fn process_and_transform_sse_stream(
             tenant.as_deref(),
             request_context,
             &tx,
-        )
+        ))
         .await;
     }
 
@@ -654,32 +657,38 @@ async fn process_and_transform_sse_stream(
     // under the ids they carry, so the stored object and the stream agree. A
     // stream cut short before its finish closes its open items first (a
     // generation that failed leaves them in progress), the record follows,
-    // then the terminal event.
+    // then the terminal event. Only the record reads that object: a response
+    // that writes none (an unstored one in the foreground) builds none.
     if terminal_error.is_some() {
         event_emitter.set_finish_reason(Some("failed"));
     }
     event_emitter.close_items(&tx).await?;
     let usage = usage.as_ref().map(ResponseUsage::from);
-    let final_response = match terminal_error.as_ref() {
-        Some(error) => event_emitter.finalize_failed(usage, error.clone()),
-        None => event_emitter.finalize(usage),
-    };
-    let usage_json = final_response.usage.as_ref().map(|usage| json!(usage));
-    let persist = persist_response_if_needed(
-        conversation_storage,
-        conversation_item_storage,
-        response_storage,
-        &final_response,
-        &original_request,
-        tenant.as_deref(),
-        request_context,
-    );
+    let usage_json = usage.as_ref().map(|usage| json!(usage));
+    let persist = OptionFuture::from(writes_record(&original_request).then(|| {
+        let final_response = match terminal_error.as_ref() {
+            Some(error) => event_emitter.finalize_failed(usage, error.clone()),
+            None => event_emitter.finalize(usage),
+        };
+        persist_response_if_needed(
+            conversation_storage,
+            conversation_item_storage,
+            response_storage,
+            Cow::Owned(final_response),
+            &original_request,
+            tenant.as_deref(),
+            request_context,
+        )
+    }));
     if stored_foreground(&original_request) {
         // A foreground response the client expects stored is written before
         // its terminal event: a record that could not be written ends the
         // stream with response.failed, not with a completed response that
         // can be neither retrieved nor continued.
-        let not_stored = persist.await.err().map(|e| e.error_object());
+        let not_stored = persist
+            .await
+            .and_then(Result::err)
+            .map(|e| e.error_object());
         let error = terminal_error.as_ref().or(not_stored.as_ref());
         event_emitter.emit_terminal(usage_json, error, &tx).await?;
     } else {
@@ -689,8 +698,8 @@ async fn process_and_transform_sse_stream(
         event_emitter
             .emit_terminal(usage_json, terminal_error.as_ref(), &tx)
             .await?;
-        if let Err(e) = persist.await {
-            debug!(response_id = %final_response.id, error = %e.message, "Response not stored");
+        if let Some(Err(e)) = persist.await {
+            debug!(response_id = %event_emitter.response_id, error = %e.message, "Response not stored");
         }
     }
 
@@ -839,7 +848,7 @@ async fn stream_mcp_call(
     emitter.send_event(&event, tx).await?;
 
     // Emit arguments events for mcp_call only (skip for builtin tools)
-    if matches!(response_format, ResponseFormat::Passthrough) {
+    if openai_bridge::descriptor(response_format).streams_arguments {
         // Emit mcp_call_arguments.delta (simulate streaming by sending full arguments)
         emitter
             .send_arguments_delta(
@@ -953,7 +962,7 @@ enum Turns {
     Done,
     Failed(Value),
     /// The client left: at the loop's own sends between generations (the
-    /// tool list, a call's events, the reasoning item), or inside one.
+    /// tool list, a call's events), or inside one.
     ClientLeft {
         between: bool,
     },
@@ -985,7 +994,7 @@ impl Turns {
 async fn execute_tool_loop_streaming_internal(
     ctx: &ResponsesContext,
     mut current_request: ResponsesRequest,
-    original_request: &ResponsesRequest,
+    original_request: &Arc<ResponsesRequest>,
     params: ResponsesCallContext,
     mcp_servers: Vec<McpServerBinding>,
     tx: SseSender,
@@ -1019,7 +1028,7 @@ async fn execute_tool_loop_streaming_internal(
         .as_secs();
     let mut emitter =
         ResponseStreamEventEmitter::new(response_id, current_request.model.clone(), created_at);
-    emitter.set_original_request(original_request.clone());
+    emitter.set_original_request(Arc::clone(original_request));
     emitter.set_effective_tools(current_request.tools.clone());
 
     // Emit initial response.created and response.in_progress events (a
@@ -1046,6 +1055,10 @@ async fn execute_tool_loop_streaming_internal(
     // stamp has none on any turn.
     let mut turn_entered = entered;
 
+    // What the turns so far folded of the request: a turn folds the items the
+    // last one appended, not the whole input again.
+    let mut folded = conversions::FoldedInput::default();
+
     let turns = 'turns: loop {
         trace!("Streaming MCP tool loop iteration {}", state.iteration);
 
@@ -1071,9 +1084,10 @@ async fn execute_tool_loop_streaming_internal(
         }
 
         // Convert to chat request, the MCP tools in its tool list
-        let mut chat_request = match conversions::responses_to_chat_with_mcp_tools(
+        let mut chat_request = match conversions::responses_to_chat_in_tool_loop(
             &current_request,
             &mcp_chat_tools,
+            &mut folded,
         ) {
             Ok(request) => request,
             Err(e) => {
@@ -1100,8 +1114,9 @@ async fn execute_tool_loop_streaming_internal(
         // it ends, a refused or failed start closes it with its debit kept.
         let startup_pending = startup.is_some();
         let reservation = Arc::new(RateLimitCell::new());
+        let chat_request = Arc::new(chat_request);
         let generation = ctx.pipeline.execute_chat(
-            Arc::new(chat_request),
+            Arc::clone(&chat_request),
             params.headers.clone(),
             params.model_id.clone(),
             ctx.components.clone(),
@@ -1131,11 +1146,11 @@ async fn execute_tool_loop_streaming_internal(
 
         // A fresh generation: no finish until its terminal chunk names one, so
         // the finish of an earlier turn of the request never reads for this
-        // one (as the Harmony loop does).
+        // one.
         emitter.set_finish_reason(None);
         // Convert chat stream to Responses API events while accumulating for tool call detection
         // Stream text naturally - it only appears on final iteration (tool iterations have empty content)
-        let accumulated_response =
+        let mut accumulated_response =
             match convert_and_accumulate_stream(response.into_body(), &mut emitter, &tx, |name| {
                 session.has_exposed_tool(name)
             })
@@ -1152,6 +1167,7 @@ async fn execute_tool_loop_streaming_internal(
                 }
                 Err(error) => break Turns::Failed(error),
             };
+        folded.take_back(chat_request);
         state.record_usage(accumulated_response.usage.as_ref());
         // Truncated or failed generation cannot request MCP execution.
         if accumulated_response
@@ -1163,8 +1179,19 @@ async fn execute_tool_loop_streaming_internal(
             break Turns::Done;
         }
 
+        // The turn's thought rides ahead of the first call recorded below,
+        // where the model's table names a key for it (as the plain loop).
+        // The answer is read no more: its thought and its calls move out.
+        let thought = accumulated_response
+            .choices
+            .first_mut()
+            .and_then(|choice| choice.message.reasoning_content.take());
+        state.keep_turn_thought(thought, || {
+            thought_key_beside_calls(&ctx.components, &params, &current_request.model)
+        });
+
         // Check for tool calls (extract all of them for parallel execution)
-        let tool_calls = extract_all_tool_calls_from_chat(&accumulated_response);
+        let tool_calls = take_all_tool_calls_from_chat(accumulated_response);
         // Neither can a server call the generation did not finish.
         if has_unfinished_mcp_call(&tool_calls, &session) {
             break Turns::Done;
@@ -1220,22 +1247,7 @@ async fn execute_tool_loop_streaming_internal(
         // No tool calls, this is the final response
         trace!("No tool calls found, ending streaming MCP loop");
 
-        // Check for reasoning content
-        let reasoning_content = accumulated_response
-            .choices
-            .first()
-            .and_then(|c| c.message.reasoning_content.clone());
-
-        // Emit reasoning item if present
-        if let Some(reasoning) = reasoning_content {
-            if !reasoning.is_empty() {
-                if let Err(message) = emitter.emit_reasoning_item(&tx, Some(reasoning)).await {
-                    break 'turns Turns::left_or(&tx, message)?;
-                }
-            }
-        }
-
-        // Text message events already emitted naturally by process_chunk during stream processing
+        // The thought and the text were already emitted by process_chunk during stream processing
         // (OpenAI router approach - text only appears on final iteration when no tool calls)
 
         break Turns::Done;
@@ -1270,35 +1282,53 @@ async fn execute_tool_loop_streaming_internal(
         }
     };
     let terminal_usage = state.usage.as_ref().map(|usage| json!(usage));
+    // A generation whose stream ended or failed before its finish left its
+    // thought or its text open: they close before the final object is read,
+    // as the regular stream closes them, so the record holds what the stream
+    // told (a failed run leaves them in progress). A client that left at
+    // that instant does not stop the record: a close that could not be sent
+    // returns where the terminal event returned it before, behind the write
+    // of a stored foreground response.
+    if terminal_error.is_some() {
+        emitter.set_finish_reason(Some("failed"));
+    }
+    let closed = emitter.close_items(&tx).await;
     // The final object, read before the terminal event drains the emitter's
     // items; a background response needs its terminal record under the id
-    // the client polls.
-    let final_response = match terminal_error.as_ref() {
-        Some(error) => emitter.finalize_failed(state.usage.clone(), error.clone()),
-        None => emitter.finalize(state.usage.clone()),
-    };
+    // the client polls. A response that writes no record builds none.
     let tenant = crate::tenant::storage_tenant(&params.tenant_request_meta);
-    let persist = persist_response_if_needed(
-        ctx.conversation_storage.clone(),
-        ctx.conversation_item_storage.clone(),
-        ctx.response_storage.clone(),
-        &final_response,
-        original_request,
-        tenant.as_deref(),
-        ctx.request_context.clone(),
-    );
+    let persist = OptionFuture::from(writes_record(original_request).then(|| {
+        let final_response = match terminal_error.as_ref() {
+            Some(error) => emitter.finalize_failed(state.usage.clone(), error.clone()),
+            None => emitter.finalize(state.usage.clone()),
+        };
+        persist_response_if_needed(
+            ctx.conversation_storage.clone(),
+            ctx.conversation_item_storage.clone(),
+            ctx.response_storage.clone(),
+            Cow::Owned(final_response),
+            original_request,
+            tenant.as_deref(),
+            ctx.request_context.clone(),
+        )
+    }));
     if stored_foreground(original_request) {
         // Written before its terminal event: a record that could not be
         // written ends the stream with response.failed.
-        let not_stored = persist.await.err().map(|e| e.error_object());
+        let not_stored = persist
+            .await
+            .and_then(Result::err)
+            .map(|e| e.error_object());
+        closed?;
         let error = terminal_error.as_ref().or(not_stored.as_ref());
         emitter.emit_terminal(terminal_usage, error, &tx).await?;
     } else {
+        closed?;
         emitter
             .emit_terminal(terminal_usage, terminal_error.as_ref(), &tx)
             .await?;
-        if let Err(e) = persist.await {
-            debug!(response_id = %final_response.id, error = %e.message, "Response not stored");
+        if let Some(Err(e)) = persist.await {
+            debug!(response_id = %emitter.response_id, error = %e.message, "Response not stored");
         }
     }
     Ok(())
@@ -1382,11 +1412,13 @@ async fn convert_and_accumulate_stream(
     Ok(accumulator.finalize())
 }
 
-/// Accumulates chat streaming chunks into complete ChatCompletionResponse
+/// Accumulates chat streaming chunks into complete ChatCompletionResponse,
+/// all but the text: the loop reads of the answer its usage, its finish,
+/// its thought and its calls, and the text reaches the client and the
+/// stored response through the emitter alone.
 struct ChatResponseAccumulator {
     id: String,
     model: String,
-    content: String,
     reasoning_content: Option<String>,
     tool_calls: HashMap<usize, ToolCall>,
     finish_reason: Option<String>,
@@ -1398,7 +1430,6 @@ impl ChatResponseAccumulator {
         Self {
             id: String::new(),
             model: String::new(),
-            content: String::new(),
             reasoning_content: None,
             tool_calls: HashMap::new(),
             finish_reason: None,
@@ -1415,11 +1446,6 @@ impl ChatResponseAccumulator {
         }
 
         if let Some(choice) = chunk.choices.first() {
-            // Accumulate content
-            if let Some(content) = &choice.delta.content {
-                self.content.push_str(content);
-            }
-
             // Accumulate reasoning content
             if let Some(reasoning) = &choice.delta.reasoning_content {
                 self.reasoning_content
@@ -1478,11 +1504,7 @@ impl ChatResponseAccumulator {
                 index: 0,
                 message: ChatCompletionMessage {
                     role: "assistant".to_string(),
-                    content: if self.content.is_empty() {
-                        None
-                    } else {
-                        Some(self.content)
-                    },
+                    content: None,
                     refusal: None,
                     annotations: Vec::new(),
                     tool_calls: if tool_calls.is_empty() {

@@ -1,10 +1,9 @@
-use std::{cell::Cell, ptr};
+use std::ptr;
 
 use super::{super::InProcess, *};
 use crate::{
     document::spec::{BindingSpec, Match, PolicySpec},
     engine::{decision::Trace, Phase},
-    names::tests::ASKED,
 };
 
 /// The `round_robin` preset's document with a copy of its profile under
@@ -70,8 +69,7 @@ fn a_profiles_label_is_read_by_its_position_in_the_document() {
 /// the policy is. The profile is named for the preset and the model's
 /// id, and the document places the model's single requests by it. Two
 /// labelled models of one policy bear one label. It is the preset's own
-/// string and no kept name: of the three profiles the keeper is asked
-/// for the one that bears its name.
+/// string and no kept name.
 #[test]
 fn a_labelled_models_profile_bears_its_policy() {
     for preset in PRESETS {
@@ -79,9 +77,7 @@ fn a_labelled_models_profile_bears_its_policy() {
         let (first, second) = (own("m-a"), own("m-b"));
         let document = document(&[(&first, "m-a"), (&second, "m-b")]);
         let spec = AppliedSpec::validate(&document).expect("the document validates");
-        let asked = ASKED.with(Cell::get);
         let labels = of(&spec);
-        assert_eq!(ASKED.with(Cell::get) - asked, 1, "{preset}: one name");
         let label = |name: &str| labels[position_of(&spec, name)];
         let (one, other) = (label(&first), label(&second));
         assert_eq!((one, other), (preset, preset));

@@ -1,5 +1,6 @@
 //! The connection detection's cases.
 
+use http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wfaas::WorkflowInstanceId;
 
@@ -33,7 +34,27 @@ fn local_context(
 
 /// axum::serve answers HTTP/1.1 and prior-knowledge h2c on one listener.
 async fn spawn_dual_protocol_server() -> String {
-    let app = axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }));
+    serve(axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }))).await
+}
+
+/// [`spawn_dual_protocol_server`] for a worker whose health route asks for
+/// `key`: it answers 401 to a request that does not carry the key as a
+/// bearer token.
+async fn spawn_keyed_server(key: &'static str) -> String {
+    let health = move |headers: HeaderMap| async move {
+        let sent = headers.get(AUTHORIZATION);
+        let sent = sent.and_then(|value| value.to_str().ok());
+        if sent == Some(format!("Bearer {key}").as_str()) {
+            StatusCode::OK
+        } else {
+            StatusCode::UNAUTHORIZED
+        }
+    };
+    serve(axum::Router::new().route("/health", axum::routing::get(health))).await
+}
+
+/// `app` served on a listener of its own, at the URL answered.
+async fn serve(app: axum::Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -51,6 +72,19 @@ async fn spawn_dual_protocol_server() -> String {
 /// HTTP/1.1-only server: drops a connection that opens with the HTTP/2
 /// preface and answers every HTTP/1.1 request 200.
 async fn spawn_http1_only_server() -> String {
+    spawn_http1_only_server_asking(None).await
+}
+
+/// [`spawn_http1_only_server`] for a worker that asks for `key`, where it
+/// is one: an HTTP/1.1 request that does not carry the key as a bearer
+/// token is answered 401.
+async fn spawn_http1_only_server_asking(key: Option<&'static str>) -> String {
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const REFUSED: &[u8] =
+        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    // A header's name is matched in any case, so the request's head is
+    // read in lower case, and the key with it.
+    let bearer = key.map(|key| format!("authorization: bearer {key}").to_ascii_lowercase());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -62,6 +96,7 @@ async fn spawn_http1_only_server() -> String {
     tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.expect("accept");
+            let bearer = bearer.clone();
             #[expect(clippy::disallowed_methods, reason = "one task per test connection")]
             tokio::spawn(async move {
                 let mut buf = [0u8; 1024];
@@ -69,11 +104,9 @@ async fn spawn_http1_only_server() -> String {
                 if buf[..n].starts_with(b"PRI * HTTP/2.0") {
                     return;
                 }
-                let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    )
-                    .await;
+                let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let keyed = bearer.is_none_or(|bearer| head.contains(&bearer));
+                let _ = stream.write_all(if keyed { OK } else { REFUSED }).await;
             });
         }
     });
@@ -191,6 +224,48 @@ async fn a_failed_probe_names_the_worker_masked_in_its_lines_and_its_message() {
     assert!(logs_contain(&format!("http://***@127.0.0.1:{port}")));
 }
 
+/// An engine whose health route asks for the worker's API key is reached:
+/// each probe sends the key the registration states, as every later request
+/// to the worker does. The three probes are the one of a fixed version and
+/// the two a negotiation sends, and each row holds one of them. With no key
+/// or with another the step fails as it did, by the status, and neither its
+/// message nor a line it wrote holds a key. Both keys are made up.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn an_engine_whose_health_asks_for_the_key_is_reached_with_it() {
+    const KEY: &str = "made-up-key-of-this-case";
+    const OTHER: &str = "another-made-up-key";
+    let dual = spawn_keyed_server(KEY).await;
+    let http1 = spawn_http1_only_server_asking(Some(KEY)).await;
+    let keyed = |url: &str, key: Option<&str>| {
+        let mut spec = WorkerSpec::new(url.to_owned());
+        spec.api_key = key.map(str::to_owned);
+        spec
+    };
+
+    for (row, url, upstream_http2, http2) in [
+        ("the fixed probe", &dual, false, false),
+        ("the negotiation's HTTP/2 probe", &dual, true, true),
+        ("the negotiation's HTTP/1.1 probe", &http1, true, false),
+    ] {
+        let mut ctx = local_context(host(upstream_http2), keyed(url, Some(KEY)));
+        let result = DetectConnectionModeStep.execute(&mut ctx).await;
+        assert_eq!(result.expect(row), StepResult::Success, "{row}");
+        assert_eq!(ctx.data.connection_mode, Some(ConnectionMode::Http));
+        assert_eq!(ctx.data.http2, Some(http2), "{row}");
+    }
+
+    for key in [None, Some(OTHER)] {
+        let mut ctx = local_context(host(true), keyed(&dual, key));
+        let refused = DetectConnectionModeStep.execute(&mut ctx).await;
+        let message = refused.expect_err("no worker is reached").to_string();
+        assert!(message.contains("401"), "{message}");
+        assert!(!message.contains(OTHER), "{message}");
+    }
+    assert!(!logs_contain(KEY));
+    assert!(!logs_contain(OTHER));
+}
+
 #[tokio::test]
 async fn bare_host_port_negotiates_too() {
     let url = spawn_dual_protocol_server().await;
@@ -248,4 +323,395 @@ async fn an_explicit_grpc_address_no_engine_answers_at_fails_the_step() {
     assert!(message.contains("gRPC not reachable"), "{message}");
     assert!(!message.contains("secret"), "{message}");
     assert_eq!(ctx.data.connection_mode, None);
+}
+
+#[tokio::test]
+async fn https_inference_pool_probe_enforces_mtls_and_fails_closed_without_policy() {
+    use std::collections::HashMap;
+
+    use openssl::{
+        asn1::Asn1Time,
+        bn::BigNum,
+        hash::MessageDigest,
+        pkey::{PKey, Private},
+        rsa::Rsa,
+        x509::{
+            extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName},
+            X509Builder, X509NameBuilder, X509,
+        },
+    };
+    use rustls::{
+        crypto::ring,
+        pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+        server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier},
+        sign::CertifiedKey,
+        RootCertStore, ServerConfig,
+    };
+    use tokio_rustls::TlsAcceptor;
+
+    use crate::{
+        connection::{
+            backend_tls::BackendTlsPolicyConfig, client_factory::install_crypto_provider,
+        },
+        inference_pool::{
+            InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL,
+        },
+        labels::DISCOVERY_PROVIDER_LABEL,
+    };
+
+    fn make_ca(cn: &str) -> (X509, PKey<Private>, Vec<u8>) {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", cn).unwrap();
+        let name = name.build();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+        builder.set_serial_number(&serial).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(7).unwrap())
+            .unwrap();
+        builder
+            .append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+            .unwrap();
+        builder
+            .append_extension(
+                KeyUsage::new()
+                    .critical()
+                    .key_cert_sign()
+                    .crl_sign()
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+        let cert = builder.build();
+        let pem = cert.to_pem().unwrap();
+        (cert, key, pem)
+    }
+
+    fn issue_leaf(
+        ca: &X509,
+        ca_key: &PKey<Private>,
+        cn: &str,
+        server: bool,
+        dns_san: Option<&str>,
+    ) -> (X509, PKey<Private>) {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", cn).unwrap();
+        let name = name.build();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        let serial = BigNum::from_u32(2).unwrap().to_asn1_integer().unwrap();
+        builder.set_serial_number(&serial).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(ca.subject_name()).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(7).unwrap())
+            .unwrap();
+        builder
+            .append_extension(BasicConstraints::new().build().unwrap())
+            .unwrap();
+        builder
+            .append_extension(
+                KeyUsage::new()
+                    .critical()
+                    .digital_signature()
+                    .key_encipherment()
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut eku = ExtendedKeyUsage::new();
+        if server {
+            eku.server_auth();
+        } else {
+            eku.client_auth();
+        }
+        builder.append_extension(eku.build().unwrap()).unwrap();
+        if let Some(dns) = dns_san {
+            let mut san = SubjectAlternativeName::new();
+            san.dns(dns);
+            let ext = san.build(&builder.x509v3_context(Some(ca), None)).unwrap();
+            builder.append_extension(ext).unwrap();
+        }
+        builder.sign(ca_key, MessageDigest::sha256()).unwrap();
+        (builder.build(), key)
+    }
+
+    install_crypto_provider();
+    let (server_ca, server_ca_key, server_ca_pem) = make_ca("pool-server-ca");
+    let (client_ca, client_ca_key, client_ca_pem) = make_ca("pool-client-ca");
+    let (wrong_ca, wrong_ca_key, _) = make_ca("untrusted-client-ca");
+
+    // Server cert carries ONLY DNS SAN `pool-backend.internal` (no IP SAN),
+    // proving BackendServerCertVerifier authenticates `sni_hostname` on Pod-IP URLs.
+    let (server_cert, server_key) = issue_leaf(
+        &server_ca,
+        &server_ca_key,
+        "pool-backend.internal",
+        true,
+        Some("pool-backend.internal"),
+    );
+    let server_cert_der = CertificateDer::from(server_cert.to_der().unwrap());
+    let server_key_der =
+        PrivateKeyDer::from_pem_slice(&server_key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+
+    #[derive(Debug)]
+    struct RequireSniResolver {
+        expected_sni: &'static str,
+        key: Arc<CertifiedKey>,
+    }
+
+    impl ResolvesServerCert for RequireSniResolver {
+        fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            (client_hello.server_name() == Some(self.expected_sni)).then(|| Arc::clone(&self.key))
+        }
+    }
+
+    let provider = Arc::new(ring::default_provider());
+    let signing_key = provider
+        .key_provider
+        .load_private_key(server_key_der)
+        .unwrap();
+    let certified = Arc::new(CertifiedKey::new(vec![server_cert_der], signing_key));
+
+    let mut client_roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(&client_ca_pem) {
+        client_roots.add(cert.unwrap()).unwrap();
+    }
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider))
+            .build()
+            .unwrap();
+    let server_cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_cert_resolver(Arc::new(RequireSniResolver {
+            expected_sni: "pool-backend.internal",
+            key: certified,
+        }));
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test mTLS server runs for the duration of the unit test"
+    )]
+    tokio::spawn(async move {
+        const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "one task per test TLS connection"
+            )]
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = tls.read(&mut buf).await;
+                let _ = tls.write_all(OK).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+
+    let pool_key = InferencePoolKey::new("ml", "mtls-pool").unwrap();
+    let make_spec = || {
+        let mut spec = WorkerSpec::new(format!("https://{addr}"));
+        spec.labels.insert(
+            DISCOVERY_PROVIDER_LABEL.to_string(),
+            INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+        );
+        spec.labels
+            .insert(INFERENCE_POOL_LABEL.to_string(), pool_key.to_string());
+        spec
+    };
+
+    // 1. Missing policy fails closed without contacting the server.
+    let host = host(false);
+    let mut ctx = local_context(Arc::clone(&host), make_spec());
+    let err = DetectConnectionModeStep
+        .execute(&mut ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("no BackendTLSPolicy for InferencePool ml/mtls-pool"),
+        "{err}"
+    );
+
+    // 2. Wrong client cert fails the mTLS handshake.
+    let (bad_client_cert, bad_client_key) =
+        issue_leaf(&wrong_ca, &wrong_ca_key, "wrong-client", false, None);
+    let mut bad_client_pem = bad_client_cert.to_pem().unwrap();
+    bad_client_pem.extend(bad_client_key.private_key_to_pem_pkcs8().unwrap());
+    host.pool_backend_tls().replace(HashMap::from([(
+        pool_key.clone(),
+        Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![server_ca_pem.clone()],
+            sni_hostname: Some("pool-backend.internal".to_string()),
+            client_identity: Some(bad_client_pem),
+            ..BackendTlsPolicyConfig::default()
+        }),
+    )]));
+    let mut ctx = local_context(Arc::clone(&host), make_spec());
+    assert!(DetectConnectionModeStep.execute(&mut ctx).await.is_err());
+
+    // 3. Valid CA + sni_hostname + trusted client identity succeeds over mTLS.
+    let (good_client_cert, good_client_key) =
+        issue_leaf(&client_ca, &client_ca_key, "smg-gateway", false, None);
+    let mut good_client_pem = good_client_cert.to_pem().unwrap();
+    good_client_pem.extend(good_client_key.private_key_to_pem_pkcs8().unwrap());
+    host.pool_backend_tls().replace(HashMap::from([(
+        pool_key.clone(),
+        Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![server_ca_pem],
+            sni_hostname: Some("pool-backend.internal".to_string()),
+            client_identity: Some(good_client_pem),
+            ..BackendTlsPolicyConfig::default()
+        }),
+    )]));
+    let mut ctx = local_context(Arc::clone(&host), make_spec());
+    let result = DetectConnectionModeStep.execute(&mut ctx).await.unwrap();
+    assert_eq!(result, StepResult::Success);
+    assert_eq!(ctx.data.connection_mode, Some(ConnectionMode::Http));
+    assert!(ctx.data.http_client_handle.is_some());
+    assert_eq!(
+        ctx.data.http_request_base_url.as_deref(),
+        Some(format!("https://pool-backend.internal:{}", addr.port()).as_str())
+    );
+}
+
+#[tokio::test]
+async fn superseded_pool_tls_and_plaintext_refusal_are_non_retryable() {
+    use std::collections::HashMap;
+
+    use crate::{
+        connection::backend_tls::BackendTlsPolicyConfig,
+        inference_pool::{
+            InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL,
+        },
+        labels::DISCOVERY_PROVIDER_LABEL,
+        workflow::{
+            detect_runtime::DetectRuntimeStep, discover_dp::DiscoverDpInfoStep,
+            discover_metadata::DiscoverMetadataStep, host::testing::ProbingHost,
+        },
+    };
+
+    let is_retryable = |error: &WorkflowError| {
+        <DetectConnectionModeStep as StepExecutor<WorkerRegistrationWorkflowData<ProbingHost>>>::is_retryable(
+            &DetectConnectionModeStep,
+            error,
+        )
+    };
+    let host = host(false);
+    let pool_key = InferencePoolKey::new("ml", "llama").unwrap();
+    let policy_b = Arc::new(BackendTlsPolicyConfig {
+        ca_certificates: vec![b"ca-b".to_vec()],
+        sni_hostname: Some("llama.ml.svc".to_string()),
+        ..BackendTlsPolicyConfig::default()
+    });
+    host.pool_backend_tls()
+        .replace(HashMap::from([(pool_key, Arc::clone(&policy_b))]));
+
+    // 1. Queued https:// registration stamped for an old digest fails with a
+    //    non-retryable error so discovery can immediately enqueue the new policy.
+    let mut https_spec = WorkerSpec::new("https://127.0.0.1:9");
+    https_spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    https_spec
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    let mut https_ctx = local_context(Arc::clone(&host), https_spec);
+    https_ctx.data.expected_pool_tls_digest = Some([0x11; 32]);
+    let err = DetectConnectionModeStep
+        .execute(&mut https_ctx)
+        .await
+        .expect_err("superseded digest must fail closed");
+    assert!(
+        !is_retryable(&err),
+        "superseded digest error must be non-retryable: {err:?}"
+    );
+
+    // 2. Queued plaintext http:// InferencePool registration is refused with a
+    //    non-retryable error once the pool requires TLS (never dials plaintext).
+    let mut http_spec = WorkerSpec::new("http://127.0.0.1:9");
+    http_spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    http_spec
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    let mut http_ctx = local_context(Arc::clone(&host), http_spec);
+    let plain_err = DetectConnectionModeStep
+        .execute(&mut http_ctx)
+        .await
+        .expect_err("plaintext InferencePool probe must fail closed when pool requires TLS");
+    assert!(
+        !is_retryable(&plain_err),
+        "plaintext-refused-under-TLS error must be non-retryable: {plain_err:?}"
+    );
+
+    // 3. Queued plaintext grpc:// InferencePool registration is also refused
+    //    with a non-retryable error when the pool is not explicitly plaintext.
+    let mut grpc_spec = WorkerSpec::new("grpc://127.0.0.1:9");
+    grpc_spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    grpc_spec
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    let mut grpc_ctx = local_context(Arc::clone(&host), grpc_spec);
+    let grpc_err = DetectConnectionModeStep
+        .execute(&mut grpc_ctx)
+        .await
+        .expect_err(
+            "plaintext gRPC InferencePool probe must fail closed when pool is not plaintext",
+        );
+    assert!(
+        !is_retryable(&grpc_err),
+        "gRPC plaintext-refused error must be non-retryable: {grpc_err:?}"
+    );
+
+    // 4. Down-pipeline steps (DetectRuntimeStep, DiscoverMetadataStep,
+    //    DiscoverDpInfoStep) also treat superseded guard errors as non-retryable.
+    assert!(!<DetectRuntimeStep as StepExecutor<
+        WorkerRegistrationWorkflowData<ProbingHost>,
+    >>::is_retryable(&DetectRuntimeStep, &err));
+    assert!(!<DiscoverMetadataStep as StepExecutor<
+        WorkerRegistrationWorkflowData<ProbingHost>,
+    >>::is_retryable(&DiscoverMetadataStep, &err));
+    assert!(!<DiscoverDpInfoStep as StepExecutor<
+        WorkerRegistrationWorkflowData<ProbingHost>,
+    >>::is_retryable(&DiscoverDpInfoStep, &err));
+
+    // 5. Transient probe failures remain retryable.
+    let transient = WorkflowError::StepFailed {
+        step_id: StepId::new(DETECT_CONNECTION_MODE_STEP),
+        message: "HTTP health check failed: connection refused".to_string(),
+    };
+    assert!(is_retryable(&transient));
 }

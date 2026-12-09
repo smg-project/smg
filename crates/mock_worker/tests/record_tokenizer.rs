@@ -15,7 +15,7 @@ use mock_worker::{
 use prost::Message as _;
 use smg_grpc_client::{
     common_proto::GetTokenizerChunk, SglangSchedulerClient, TokenSpeedSchedulerClient,
-    VllmEngineClient,
+    TrtllmServiceClient, VllmEngineClient,
 };
 use tokio::net::TcpListener;
 
@@ -24,7 +24,7 @@ const DATA: [&[u8]; 2] = [b"the first chunk of a tokenizer, ", b"the last chunk"
 /// The fingerprint of the last chunk: the SHA-256 of the data of both.
 const SHA256: &str = "18012ae635f6231e0768caf4067c540382348cec0ff101234f9a90d114c83d56";
 /// Each wire with the service its calls are named by.
-const WIRES: [(SchedulerWire, &str); 3] = [
+const WIRES: [(SchedulerWire, &str); 4] = [
     (SchedulerWire::Vllm, "/vllm.grpc.engine.VllmEngine"),
     (
         SchedulerWire::TokenSpeed,
@@ -34,6 +34,7 @@ const WIRES: [(SchedulerWire, &str); 3] = [
         SchedulerWire::Sglang,
         "/sglang.grpc.scheduler.SglangScheduler",
     ),
+    (SchedulerWire::Trtllm, "/trtllm.TrtllmService"),
 ];
 
 /// The fetch as an info file holds it, in hex: the chunks one behind the
@@ -95,6 +96,7 @@ async fn fetched(wire: SchedulerWire, address: &str) -> anyhow::Result<Fetched> 
         SchedulerWire::Vllm => fetched!(VllmEngineClient, address),
         SchedulerWire::TokenSpeed => fetched!(TokenSpeedSchedulerClient, address),
         SchedulerWire::Sglang => fetched!(SglangSchedulerClient, address),
+        SchedulerWire::Trtllm => fetched!(TrtllmServiceClient, address),
     })
 }
 

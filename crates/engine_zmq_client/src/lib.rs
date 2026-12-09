@@ -27,6 +27,7 @@
 pub mod codec;
 pub mod connector;
 mod error;
+mod load_signal;
 pub mod protocol;
 pub mod startup;
 pub mod transport;
@@ -45,8 +46,9 @@ pub use connector::{
     ENGINE_SILENCE_DEATH_TIMEOUT,
 };
 pub use error::{Error, Result};
+pub use load_signal::LoadSignal;
 pub use startup::{EngineLiveness, StartupBudget};
 pub use transport::{
     check_engine_layouts, connect_handshake, ConnectedEngine, EngineCount, EngineId,
-    ENGINE_CORE_DEAD_SENTINEL,
+    HandshakeConfig, ENGINE_CORE_DEAD_SENTINEL,
 };
