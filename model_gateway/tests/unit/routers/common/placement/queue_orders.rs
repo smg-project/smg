@@ -227,9 +227,9 @@ fn pairs_behind_nine<const N: usize>(
 
 /// Under `first-fit` a small pair is placed while a large one of its band
 /// waits. A pair of eight tokens waits, and one of two behind it. Room
-/// opens for the small pair alone, under the queue's threshold: its turn
-/// comes past the band's first ticket, and it is placed with its ticket.
-/// The large pair still waits.
+/// opens for the small pair alone before the large ticket has waited half
+/// the queue's longest wait. The small pair passes it and is placed with
+/// its ticket. The large pair still waits.
 #[tokio::test(start_paused = true)]
 async fn under_first_fit_a_small_pair_is_placed_while_a_large_one_waits() {
     let (registry, policies, pairs) = pair_under(ordered_spec("first-fit"));

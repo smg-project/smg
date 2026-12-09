@@ -1,14 +1,16 @@
 //! The order `tenant-fair` in the file of tickets: under an entry whose
 //! queue says it, a band's tenants take turns in a ring, each with its
 //! earliest ticket where that ticket fits. Requests of no tenant take
-//! turns as one tenant, nobody passes a starved ticket, and bands stay
-//! strict among themselves. The rings' own cases stand with them
+//! turns as one tenant. The band goes by arrival once its earliest ticket
+//! has waited half its queue's longest wait. Each ring gives turns within
+//! its band. The rings' own cases stand with them
 //! (tests/unit/engine/in_process/tickets/tenant_fair/tests.rs).
 
 use super::*;
 use crate::engine::framework::admission::BandTerms;
 
-/// The age the cases' entries state: half a second.
+/// Half the one-second wait. From this age no ticket of the band passes
+/// one that waited it.
 const AGE: Duration = Duration::from_millis(500);
 
 /// A part too large for the cases' rooms, which take one of eight tokens
@@ -28,7 +30,8 @@ const BAND: i32 = -100;
 
 /// A document whose one room has no free place, takes a part of eight
 /// tokens at the most and holds 64 tickets. It lists one entry for each
-/// range of `entries`, which ages at half a second and states the order.
+/// range of `entries`. Each states its order and a one-second wait with
+/// no starvation threshold. From [`AGE`] a ticket is passed no more.
 fn ordered(entries: &[((i32, i32), QueueOrder)]) -> Spec {
     putting_out(entries, &[])
 }
@@ -38,11 +41,11 @@ fn ordered(entries: &[((i32, i32), QueueOrder)]) -> Spec {
 fn putting_out(entries: &[((i32, i32), QueueOrder)], rights: &[bool]) -> Spec {
     let listed = entries.iter().map(|&(bands, queue_order)| BandTerms {
         bands,
-        queue_timeout_ms: 10_000,
-        starvation_threshold_ms: 500,
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
         queue_size: 64,
         queue_order,
-        reserved_share: 0.0,
+        limit_percent: 100,
     });
     let pool = Pool {
         entries: BandEntries::of(listed).putting_out(rights.iter().copied()),
@@ -56,8 +59,8 @@ fn putting_out(entries: &[((i32, i32), QueueOrder)], rights: &[bool]) -> Spec {
     Spec::default().with(ADMISSION, MODEL, pool)
 }
 
-/// The document of most cases: one entry for [`BAND`] that says
-/// `tenant-fair`.
+/// The [`ordered`] document for [`BAND`]. Its `tenant-fair` pass runs
+/// while the earliest ticket has waited less than half a second.
 fn fair() -> Spec {
     ordered(&[((BAND, BAND), QueueOrder::TenantFair)])
 }
@@ -472,45 +475,429 @@ fn a_key_with_no_record_leaves_the_order_in_the_turns_by_arrival() {
     assert_eq!(lined(&tickets), Some(0), "the pass dropped the key's line");
 }
 
-/// Nobody passes a starved ticket. At its threshold the band's earliest
-/// ticket is starved: it is tried first, and where it does not fit no
-/// tenant takes a turn by the ring. A millisecond under that age the
-/// next tenant's ticket goes.
+/// At half its longest wait the band's earliest ticket goes by arrival.
+/// It does not fit, so the next tenant waits too. A millisecond earlier
+/// the next tenant takes the turn by the ring.
 #[test]
-fn no_tenant_takes_a_turn_while_the_bands_earliest_ticket_is_starved() {
+fn no_tenant_passes_the_bands_earliest_ticket_once_it_has_waited_half_its_wait() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
     let [first, small] = filed(&tickets, &spec, now, [large(1, A), of_tenant(2, B)]);
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, small), None, "the first one is starved");
+    assert_eq!(stands(&tickets, small), None, "half the wait");
     assert_eq!(stands(&tickets, first), None, "and it does not fit");
     assert_eq!(spec.pool().looks.get(), 0, "no look is taken behind it");
 
     let under = now + AGE - Duration::from_millis(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
-    assert_eq!(stands(&tickets, small), Some(Wait::Now), "not starved yet");
+    assert_eq!(
+        stands(&tickets, small),
+        Some(Wait::Now),
+        "under half the wait"
+    );
 }
 
-/// A starved ticket's turn moves no tenant: its tenant keeps its place in
-/// the ring with its next ticket, ahead of a tenant that joined later. A
-/// turn by the ring would have sent it behind that tenant.
+/// Two requests that file at once read their clocks ahead of the file's
+/// lock, so the later number may bear the earlier instant. A ticket filed
+/// under the word counts its wait from no earlier than the latest issue of
+/// a ticket that joined a line of its band ahead of it, which the rings
+/// keep. So a band's earliest ticket that stands in a line answers for
+/// every age behind it. Neither of the first two tickets fits. A third
+/// tenant passes neither once the first one waited half its wait, and
+/// passes both under that: the second one waited no longer.
+#[test]
+fn a_filing_counts_its_wait_from_no_earlier_than_the_ticket_ahead() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let later = Duration::from_millis(2);
+    let first = file_one(&tickets, &spec, now + later, large(1, A));
+    let second = file_one(&tickets, &spec, now, large(2, B));
+    let third = file_one(&tickets, &spec, now + later, of_tenant(3, 0xC));
+    let issued = |id| {
+        let file = tickets.file.lock();
+        file.tickets.get(&id).map(|ticket| ticket.issued)
+    };
+    assert_eq!(issued(first), Some(now + later));
+    assert_eq!(issued(second), issued(first), "raised to the one ahead");
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + later + AGE);
+    for id in [first, second, third] {
+        assert_eq!(stands(&tickets, id), None, "both waited half their wait");
+    }
+
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(
+        stands(&tickets, third),
+        Some(Wait::Now),
+        "under half the wait"
+    );
+}
+
+/// A request that a later document lends files ahead of that document's
+/// push, under its own entries. Here they say `fifo`, so its ticket joins
+/// no line: its filing raises its issue to the issue of the ticket just
+/// ahead of it, where the order keeps rings. So the band's earliest
+/// ticket answers for its age too. Its longest wait still counts from its
+/// own filing.
+#[test]
+fn a_later_documents_filing_counts_its_wait_from_no_earlier_than_the_ticket_ahead() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let fifo = ordered(&[((BAND, BAND), QueueOrder::Fifo)]).later();
+    let later = Duration::from_millis(2);
+    let first = file_one(&tickets, &spec, now + later, large(1, A));
+    let second = file_one(&tickets, &fifo, now, large(2, B));
+    let read = |id| {
+        let file = tickets.file.lock();
+        let ticket = file.tickets.get(&id).expect("the ticket waits");
+        (ticket.issued, ticket.waiter.deadline)
+    };
+    assert_eq!(read(second).0, read(first).0, "raised to the one ahead");
+    assert_eq!(read(second).1 + later, read(first).1, "its own deadline");
+    assert_eq!(lined(&tickets), Some(1), "it joins no line");
+}
+
+/// A ticket that stands in no line holds the ring's pass back while it is
+/// the band's earliest, and goes by its arrival. Behind its turn the ring
+/// gives its turns again, in the same turn. With room for three, the
+/// second tenant's ticket goes ahead of the first tenant's second one,
+/// which came earlier: by arrival that one went, and the second tenant
+/// waited.
+#[test]
+fn the_ring_gives_its_turns_again_behind_a_ticket_in_no_line() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let unlined = filed_in_no_line(&tickets, now, BAND, 1);
+    let lines = [of_tenant(2, A), of_tenant(3, A), of_tenant(4, B)];
+    let [first, second, other] = filed(&tickets, &spec, now, lines);
+
+    spec.pool().free.set(3);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, unlined), Some(Wait::Now), "by its arrival");
+    assert_eq!(
+        stands(&tickets, first),
+        Some(Wait::Now),
+        "its tenant's turn"
+    );
+    assert_eq!(stands(&tickets, other), Some(Wait::Now), "by the ring");
+    assert_eq!(stands(&tickets, second), None, "its tenant took a turn");
+}
+
+/// A turn of the ring that takes the band's earliest ticket may leave one
+/// in no line first. The pass ends there, and that ticket goes by its
+/// arrival ahead of the ring's next turn: while a ticket in no line is the
+/// band's earliest, the ring gives no turn. Four tickets wait, the first
+/// and the third in no line, and room opens for three. The third goes
+/// ahead of the fourth, whose tenant the ring had come to.
+#[test]
+fn a_turn_of_the_ring_that_leaves_a_ticket_in_no_line_first_ends_the_pass() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let first = filed_in_no_line(&tickets, now, BAND, 1);
+    let second = file_one(&tickets, &spec, now, of_tenant(2, A));
+    let third = filed_in_no_line(&tickets, now, BAND, 3);
+    let fourth = file_one(&tickets, &spec, now, of_tenant(4, B));
+
+    spec.pool().free.set(3);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now), "by its arrival");
+    assert_eq!(stands(&tickets, second), Some(Wait::Now), "by the ring");
+    assert_eq!(stands(&tickets, third), Some(Wait::Now), "by its arrival");
+    assert_eq!(stands(&tickets, fourth), None, "behind the third");
+}
+
+/// A later document that brings the word to a band is put in force behind
+/// filings under both documents. A request that the later document lends
+/// joins its tenant's line. One that the document in force lends files
+/// behind it on its own clock, here the earlier instant: under `fifo` no
+/// filing raises an issue. The push raises it to the issue of the ticket
+/// in a line ahead of it, so that ticket answers for its age. A third
+/// tenant passes neither once the first one waited half its wait, and
+/// passes both under that. The ticket's longest wait still counts from
+/// its own filing.
+#[test]
+fn a_pushed_document_that_says_the_word_raises_an_issue_behind_a_ticket_in_a_line() {
+    let fifo = ordered(&[((BAND, BAND), QueueOrder::Fifo)]);
+    let (tickets, spec, now) = (Tickets::default(), fair().later(), Instant::now());
+    let later = Duration::from_millis(2);
+    let first = file_one(&tickets, &spec, now + later, large(1, A));
+    let second = file_one(&tickets, &fifo, now, large(2, B));
+    let read = |id| {
+        let file = tickets.file.lock();
+        let ticket = file.tickets.get(&id).expect("the ticket waits");
+        (ticket.issued, ticket.waiter.deadline)
+    };
+    assert_eq!(read(second).0, now, "its own clock, under `fifo`");
+
+    tickets.applied(&spec, now + later);
+    assert_eq!(read(second).0, read(first).0, "raised to the one in a line");
+    assert_eq!(read(second).1 + later, read(first).1, "its own deadline");
+
+    let third = file_one(&tickets, &spec, now + later, of_tenant(3, 0xC));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + later + AGE);
+    for id in [first, second, third] {
+        assert_eq!(stands(&tickets, id), None, "both waited half their wait");
+    }
+
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(
+        stands(&tickets, third),
+        Some(Wait::Now),
+        "under half the wait"
+    );
+}
+
+/// A push raises no issue to that of a ticket in no line. An older
+/// leader's ticket is filed ahead of the tickets that this leader minted,
+/// and counts its age from that filing: it waited less than the ones
+/// behind it. The document is put in force again, and the ticket behind
+/// keeps its issue.
+#[test]
+fn a_pushed_document_raises_no_issue_behind_a_ticket_in_no_line() {
+    let (older, term) = (2 << LeaseId::MINTED_UNDER, 3 << LeaseId::MINTED_UNDER);
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let under = |asked: Asked<'static>| Asked {
+        minted_under: term,
+        ..asked
+    };
+    let second = file_one(&tickets, &spec, now, under(large(1, A)));
+    let kept = Asked {
+        ticket: Some(older | 9),
+        ..under(large(2, B))
+    };
+    let first = file_one(&tickets, &spec, now + AGE, kept);
+    assert_eq!(first, older | 9, "under its own number, ahead of the other");
+
+    tickets.applied(&spec, now + AGE);
+    let file = tickets.file.lock();
+    let issued = file.tickets.get(&second).map(|ticket| ticket.issued);
+    assert_eq!(issued, Some(now), "it waited longer than the one ahead");
+}
+
+/// A request that a later document lends files into a band that keeps no
+/// line, while another band of its order keeps a ring. Its ticket bears
+/// its own clock: the raise is the band's own. Only a band whose pass asks
+/// its earliest ticket for the ages behind it raises a filing's issue, and
+/// a starved ticket of any other band is found by its own clock.
+#[test]
+fn a_later_documents_filing_keeps_its_own_clock_in_a_band_with_no_line() {
+    const HIGHER: i32 = BAND + 50;
+    let entries = [
+        ((HIGHER, HIGHER), QueueOrder::Fifo),
+        ((BAND, BAND), QueueOrder::TenantFair),
+    ];
+    let (tickets, spec, now) = (Tickets::default(), ordered(&entries), Instant::now());
+    let pushed = ordered(&entries).later();
+    let later = Duration::from_millis(2);
+    let higher = |seed| Asked {
+        part: LARGE,
+        ..asked(HIGHER, seed)
+    };
+    file_one(&tickets, &spec, now + later, large(1, A));
+    file_one(&tickets, &spec, now + later, higher(2));
+    let second = file_one(&tickets, &pushed, now, higher(3));
+    assert_eq!(lined(&tickets), Some(1), "the other band keeps its ring");
+
+    let file = tickets.file.lock();
+    let issued = file.tickets.get(&second).map(|ticket| ticket.issued);
+    assert_eq!(issued, Some(now), "no pass asks its band's earliest ticket");
+}
+
+/// A ticket's issue is raised within its band alone: no pass asks one
+/// band's ticket for another band's age. Two bands say the word. A request
+/// of the lower band files first, on the later clock, and the higher
+/// band's first ticket keeps its own, the earlier one. So no tenant passes
+/// that ticket once it waited half its wait by its own clock, and the next
+/// tenant passes it a millisecond under that.
+#[test]
+fn another_bands_line_raises_no_issue() {
+    const HIGHER: i32 = BAND + 50;
+    let entries = [
+        ((HIGHER, HIGHER), QueueOrder::TenantFair),
+        ((BAND, BAND), QueueOrder::TenantFair),
+    ];
+    let (tickets, spec, now) = (Tickets::default(), ordered(&entries), Instant::now());
+    let later = Duration::from_millis(2);
+    let higher = |seed, tenant, part| Asked {
+        part,
+        tenant,
+        ..asked(HIGHER, seed)
+    };
+    file_one(&tickets, &spec, now + later, large(1, A));
+    let first = file_one(&tickets, &spec, now, higher(2, A, LARGE));
+    let small = file_one(&tickets, &spec, now, higher(3, B, PART));
+    let issued = {
+        let file = tickets.file.lock();
+        file.tickets.get(&first).map(|ticket| ticket.issued)
+    };
+    assert_eq!(issued, Some(now), "its own clock");
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(stands(&tickets, small), None, "half the wait");
+
+    let under = now + AGE - Duration::from_millis(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
+    assert_eq!(
+        stands(&tickets, small),
+        Some(Wait::Now),
+        "under half the wait"
+    );
+}
+
+/// A request that a later document lends files under the word behind a
+/// ticket that waits by size, and its filing raises its issue to that
+/// ticket's. The rings keep the raised issue as their band's latest. So a
+/// ticket that files behind it on an earlier clock, once the document is
+/// put in force and the ticket by size went, counts its wait from no
+/// earlier, and the band's earliest ticket answers for its age. A third
+/// tenant passes neither once the first one waited half its wait, and
+/// passes both under that.
+#[test]
+fn the_rings_keep_an_issue_that_a_later_documents_filing_raised() {
+    let by_size = ordered(&[((BAND, BAND), QueueOrder::SmallestFirst)]);
+    let (tickets, spec, now) = (Tickets::default(), fair().later(), Instant::now());
+    let (two, four) = (Duration::from_millis(2), Duration::from_millis(4));
+    let sized = file_one(&tickets, &by_size, now + four, large(1, A));
+    let first = file_one(&tickets, &spec, now, large(2, A));
+    let issued = |id| {
+        let file = tickets.file.lock();
+        file.tickets.get(&id).map(|ticket| ticket.issued)
+    };
+    assert_eq!(issued(first), Some(now + four), "raised to the one by size");
+
+    tickets.applied(&spec, now + four);
+    tickets.give_up(sized, &spec, now + four);
+    let second = file_one(&tickets, &spec, now + two, large(3, B));
+    assert_eq!(issued(second), issued(first), "raised to the one in a line");
+
+    let third = file_one(&tickets, &spec, now + four, of_tenant(4, 0xC));
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + four + AGE);
+    for id in [first, second, third] {
+        assert_eq!(stands(&tickets, id), None, "both waited half their wait");
+    }
+
+    let under = now + four + AGE - Duration::from_millis(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
+    assert_eq!(
+        stands(&tickets, third),
+        Some(Wait::Now),
+        "under half the wait"
+    );
+}
+
+/// The first ticket of a band whose lines all left keeps its own clock:
+/// the band's latest issue went with its last line. A ticket files on the
+/// later clock and is given up. The next one files on the earlier clock,
+/// behind no ticket, and no tenant passes it once it waited half its wait
+/// by that clock.
+#[test]
+fn a_ticket_keeps_its_own_clock_behind_no_ticket_in_a_line() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let later = Duration::from_millis(2);
+    let gone = file_one(&tickets, &spec, now + later, large(1, A));
+    tickets.give_up(gone, &spec, now + later);
+    let first = file_one(&tickets, &spec, now, large(2, B));
+    let small = file_one(&tickets, &spec, now, of_tenant(3, 0xC));
+    let issued = {
+        let file = tickets.file.lock();
+        file.tickets.get(&first).map(|ticket| ticket.issued)
+    };
+    assert_eq!(issued, Some(now), "its own clock");
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(stands(&tickets, small), None, "half the wait");
+}
+
+/// A ticket that went in the order's own turns stands in its line still,
+/// and raises nobody: the rings hear nothing of that turn, and a filing is
+/// raised by a ticket that waits ahead of it alone. Two bands say the
+/// word. The higher band's ticket files on the later clock, and takes its
+/// turn between two lists of its host, with nothing booked. The band's
+/// next ticket files on the earlier clock and keeps it.
+#[test]
+fn a_ticket_that_waits_no_more_raises_no_issue() {
+    const HIGHER: i32 = BAND + 50;
+    let entries = [
+        ((HIGHER, HIGHER), QueueOrder::TenantFair),
+        ((BAND, BAND), QueueOrder::TenantFair),
+    ];
+    let (tickets, spec, now) = (Tickets::default(), ordered(&entries), Instant::now());
+    let later = Duration::from_millis(2);
+    let higher = |seed, tenant| Asked {
+        part: LARGE,
+        tenant,
+        ..asked(HIGHER, seed)
+    };
+    let went = file_one(&tickets, &spec, now + later, higher(1, A));
+    file_one(&tickets, &spec, now, large(2, A));
+    file_one(&tickets, &spec, now, large(3, B));
+    spec.pool().unlisted.set(true);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + later);
+    spec.pool().unlisted.set(false);
+    assert_eq!(stands(&tickets, went), Some(Wait::Now), "one turn a word");
+    assert_eq!(lined(&tickets), Some(3), "its line keeps it");
+
+    let next = file_one(&tickets, &spec, now, higher(4, B));
+    let issued = {
+        let file = tickets.file.lock();
+        file.tickets.get(&next).map(|ticket| ticket.issued)
+    };
+    assert_eq!(issued, Some(now), "no ticket in a line waits ahead");
+}
+
+/// A filing's pass may end at a ticket in no line that its own turn left
+/// first. The filing then goes on as a turn does: that ticket goes by its
+/// arrival, and the ring gives its turns again behind it. A ticket in a
+/// line waits ahead of one in no line, and room for three stands open
+/// where a third request files: all three go under that filing.
+#[test]
+fn a_filings_pass_that_ends_at_a_ticket_in_no_line_goes_on_as_a_turn_does() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let first = file_one(&tickets, &spec, now, of_tenant(1, A));
+    let unlined = filed_in_no_line(&tickets, now, BAND, 2);
+
+    spec.pool().free.set(3);
+    let third = file_one(&tickets, &spec, now, of_tenant(3, B));
+    assert_eq!(stands(&tickets, first), Some(Wait::Now), "by the ring");
+    assert_eq!(stands(&tickets, unlined), Some(Wait::Now), "by its arrival");
+    assert_eq!(
+        stands(&tickets, third),
+        Some(Wait::Now),
+        "by the ring again"
+    );
+}
+
+/// The entry's first ticket is starved at 500 ms. It takes the room
+/// before the ring gives a turn. Its tenant keeps its place with its next
+/// ticket, ahead of the other tenant. Half the wait is five seconds.
 #[test]
 fn a_starved_turn_keeps_its_tenants_place() {
-    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
-    let [old] = filed(&tickets, &spec, now, [of_tenant(1, A)]);
-    let later = now + AGE / 2;
+    let entry = BandTerms {
+        bands: (BAND, BAND),
+        queue_timeout_ms: 10_000,
+        starvation_threshold_ms: 500,
+        queue_size: TERMS.queue_size,
+        queue_order: QueueOrder::TenantFair,
+        ..BandTerms::NOTHING
+    };
+    let pool = Pool {
+        entries: BandEntries::of([entry]),
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let [first] = filed(&tickets, &spec, now, [of_tenant(1, A)]);
+    let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
+    let later = now + threshold / 2;
     let [next, other] = filed(&tickets, &spec, later, [of_tenant(2, A), of_tenant(3, B)]);
-    // At the first ticket's threshold it alone is starved, and takes the
-    // room for one by its arrival.
+    let at = now + threshold;
     assert_eq!(
-        next_turn(&tickets, &spec, &[old, next, other], now + AGE),
-        Some(old)
+        next_turn(&tickets, &spec, &[first, next, other], at),
+        Some(first)
     );
-    assert_eq!(
-        next_turn(&tickets, &spec, &[next, other], now + AGE),
-        Some(next)
-    );
-    assert_eq!(next_turn(&tickets, &spec, &[other], now + AGE), Some(other));
+    assert_eq!(next_turn(&tickets, &spec, &[next, other], at), Some(next));
+    assert_eq!(next_turn(&tickets, &spec, &[other], at), Some(other));
 }
 
 /// Bands stay strict. Where no tenant of the order's first band has a
@@ -603,14 +990,15 @@ fn a_ticket_filed_under_another_order_goes_by_its_arrival() {
     assert_eq!(next_turn(&tickets, &spec, &[theirs], now), Some(theirs));
 }
 
-/// No ticket passes a starved one behind a leader change. A new leader
-/// files an older leader's ticket under its own number, ahead of the
-/// tickets it minted itself, and counts its age from that filing: the
-/// band's earliest ticket is then younger than the one behind it. Such a
-/// ticket joins no line, and the ring gives no turn while it is the
-/// band's earliest. Here it does not fit, the second ticket is starved,
-/// and the third one, which fits, waits. In a line, the older ticket had
-/// the pass ask it its age, and the third ticket took a turn by the ring.
+/// No ticket passes one that waited half its wait behind a leader change.
+/// A new leader files an older leader's ticket under its own number,
+/// ahead of the tickets it minted itself, and counts its age from that
+/// filing: the band's earliest ticket is then younger than the one behind
+/// it. Such a ticket joins no line, and the ring gives no turn while it is
+/// the band's earliest. Here it does not fit, the second ticket waited
+/// half its wait, and the third one, which fits, waits. In a line, the
+/// older ticket had the pass ask it its age, and the third ticket took a
+/// turn by the ring.
 #[test]
 fn an_older_leaders_ticket_joins_no_line_and_no_tenant_passes_behind_it() {
     let (older, term) = (2 << LeaseId::MINTED_UNDER, 3 << LeaseId::MINTED_UNDER);
@@ -632,7 +1020,10 @@ fn an_older_leaders_ticket_joins_no_line_and_no_tenant_passes_behind_it() {
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     let waits = [first, second, third].map(|id| stands(&tickets, id));
-    assert_eq!(waits, [None; 3], "the second is starved: nobody passes it");
+    assert_eq!(
+        waits, [None; 3],
+        "nobody passes the second at half its wait"
+    );
 }
 
 /// An order keeps rings from the first ticket that joins a line, and none

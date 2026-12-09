@@ -393,11 +393,11 @@ fn a_hosts_own_sends_in_what_the_workers_hold_stand_beside_its_other_parts() {
     }
 }
 
-/// Under an entry's reserve both tests read the band's own ceiling. A
-/// reserve of a fifth lies over the part's band here, so the band reads
-/// 800 of the 1,000, and a quarter of that is 200. A part of 201 holds,
-/// and so does one of 800. A part of 801 holds nowhere: the room of its
-/// band does not take it, and the reserve over the band stays free. A
+/// Under an entry's own ceiling both tests read that ceiling. The entry
+/// of the part's band states four fifths here, so the band reads 800 of
+/// the 1,000, and a quarter of that is 200. A part of 201 holds, and so
+/// does one of 800. A part of 801 holds nowhere: the room of its band does
+/// not take it, and what lies over its band's ceiling stays free. A
 /// starved ticket states no band: it reads the load limit's own ceiling,
 /// and its part of 801 holds.
 #[test]
@@ -414,8 +414,8 @@ fn a_part_larger_than_the_share_holds_under_its_bands_own_ceiling() {
     for (tokens, starved, holds) in rows {
         let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
         let entry = BandTerms {
-            bands: (-10, -1),
-            reserved_share: 0.2,
+            bands: (-100, -11),
+            limit_percent: 80,
             ..BandTerms::default()
         };
         let hold = Hold {

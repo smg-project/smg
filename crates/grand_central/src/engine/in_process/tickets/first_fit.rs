@@ -6,7 +6,7 @@ use std::cmp::Reverse;
 use rustc_hash::FxHashMap;
 
 use super::{
-    order::{Asks, Chooses, Key, Look, Order, Starved, REACH},
+    order::{AgeCut, Asks, Chooses, Key, Look, Order, REACH},
     Measure, Room, Ticket,
 };
 
@@ -22,9 +22,10 @@ pub(super) struct FirstFit {
     taken: usize,
     /// How many of them the pass walked.
     walked: usize,
-    /// Which tickets are starved at the pass's instant ([`Starved`]):
-    /// taken at the pass's first look, the first to hear its asks.
-    starved: Option<Starved>,
+    /// Which tickets are passed no more at the pass's instant
+    /// ([`AgeCut`]): taken at the pass's first look, the first to hear
+    /// its asks.
+    waited: Option<AgeCut>,
     /// The room's measure for the band ([`Room::measure`]), which the pass
     /// sets each later ticket's part against. Read where the pass goes on
     /// to a second ticket, and again behind each ticket the pass gave.
@@ -79,7 +80,7 @@ impl Chooses for FirstFit {
             reach,
             taken,
             walked: 0,
-            starved: None,
+            waited: None,
             measure: Kept::Unread,
         }
     }
@@ -89,10 +90,10 @@ impl Chooses for FirstFit {
     /// ticket that fits goes first, and then the next one, while room
     /// lasts.
     ///
-    /// Nobody passes a starved ticket: the pass ends at the first ticket
-    /// that waited its entry's `starvation_threshold_ms`. Past that age
-    /// the band is `fifo` again. Each ticket is asked its age by one
-    /// compare of its issue time with one time of the pass.
+    /// Nobody passes a ticket that waited half of its queue's longest
+    /// wait: the pass ends at the first such ticket. Past that age the
+    /// band is `fifo` again. Each ticket is asked its age by one compare
+    /// of its issue time with one time of the pass.
     ///
     /// Behind its first look the pass reads the room's measure, as a turn
     /// of `best-fit` does: the tightest load limit that sizes a request
@@ -130,9 +131,9 @@ impl Chooses for FirstFit {
         // One band a pass: the key is the pass's band and the number.
         let at = (Reverse(band), id);
         // The pass's first ticket is the one that takes its asks.
-        let first = self.starved.is_none();
-        let starved = *self.starved.get_or_insert_with(|| Starved::of(asks));
-        if starved.at(ticket.issued) {
+        let first = self.waited.is_none();
+        let waited = *self.waited.get_or_insert_with(|| AgeCut::of(asks));
+        if ticket.passed_no_more(waited) {
             return Look::End;
         }
         if !first {

@@ -915,24 +915,25 @@ async fn a_ticket_keeps_the_part_it_was_issued_for() {
     );
 }
 
-/// A queue's reserve holds over a load limit of the tokens left to prefill
-/// as over any other. A band under the queue takes a ticket at its band's
-/// ceiling, and a request of the queue's band books into the reserve. The
-/// ticket's turn books the part of its issue under that ceiling, and every
-/// booking ends whole: nothing stands booked behind the last request.
+/// A queue's own ceiling holds over a load limit of the tokens left to
+/// prefill as over any other. A request of the queue's band whose part
+/// does not fit under that ceiling takes a ticket, and a request of a band
+/// over the queue books into the room over it. The ticket's turn books
+/// the part of its issue under that ceiling, and every booking ends whole:
+/// nothing stands booked behind the last request.
 #[tokio::test]
-async fn a_reserve_holds_a_band_at_its_ceiling_of_the_tokens_left_to_prefill() {
+async fn a_queues_own_ceiling_holds_a_band_at_its_part_of_the_tokens_left_to_prefill() {
     // Three whole prompts fill the load limit. The bands from -10 to -1
-    // reserve a quarter of it: the bands under them read two prompts and a
-    // quarter.
+    // read it whole, and the bands under them three quarters of it: two
+    // prompts and a quarter.
     let queues = json!([
-        { "priority": { "max": -11 }, "size": 8, "timeout_ms": 1000 },
         {
-            "priority": { "min": -10, "max": -1 },
+            "priority": { "max": -11 },
             "size": 8,
             "timeout_ms": 1000,
-            "reserved_share": 0.25,
+            "limit_percent": 75,
         },
+        { "priority": { "min": -10, "max": -1 }, "size": 8, "timeout_ms": 1000 },
     ]);
     let document = queued(holding(stock("cache_aware"), 1, load_limits(), 8), queues);
     let (engine, _tree) = lending(validated(&document));
@@ -954,11 +955,11 @@ async fn a_reserve_holds_a_band_at_its_ceiling_of_the_tokens_left_to_prefill() {
         panic!("its band's ceiling holds two prompts: {waits:?}");
     };
     assert_eq!(held(engine), (vec![2.0 * whole], 2), "a third stands free");
-    // The entry's own band reads the whole ceiling, past the ticket.
-    let high = place(-5, None, 3_000_000).expect("the reserve");
+    // A band over the queue reads the whole ceiling, past the ticket.
+    let high = place(-5, None, 3_000_000).expect("the room over the lower ceiling");
     assert_eq!(held(engine), (vec![3.0 * whole], 3));
 
-    // The reserve empties: a third prompt is over the lower band's ceiling
+    // That prompt ends: a third prompt is over the lower band's ceiling
     // still, and the ticket waits on.
     drop(high);
     engine.sweep(Instant::now());

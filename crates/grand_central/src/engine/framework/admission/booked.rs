@@ -58,10 +58,10 @@ use super::put_out::OfLease;
 use super::{
     crossed_for,
     limits::{self, Charged},
-    Admitted, Engine, LoadLimitRule, LoadLimits, Part, Sums, POOLS, UNLISTED, WAITS,
+    percent_of, Admitted, Engine, LoadLimitRule, LoadLimits, Part, Sums, POOLS, UNLISTED, WAITS,
 };
 use crate::{
-    document::spec::QueueOrder,
+    document::spec::{AdmissionQueue, QueueOrder},
     engine::{decision::Decision, decision_engine::HeldDecision, view::Phase},
     stages::cost_terms::Coefficients,
     tracking::lease::{Lease, Outcome, Side, TransportClass},
@@ -73,9 +73,9 @@ use crate::{
 pub(crate) const ENCODERS: u8 = 1 << LoadLimits::ENCODERS;
 
 /// What one queue of an admission's scheduler says of the tickets of its
-/// bands: an entry. A queue that states the hold's own size and wait and
-/// nothing more gives none.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// bands: an entry. A queue that states the hold's own size and wait, and
+/// beside them no more than its own ceiling, gives none.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BandTerms {
     /// The entry's bands, both inclusive.
     pub(crate) bands: (i32, i32),
@@ -91,15 +91,48 @@ pub(crate) struct BandTerms {
     /// The order in which the tickets of one of those bands take their
     /// turns (the queue's `order`): `fifo` where the queue states none.
     pub(crate) queue_order: QueueOrder,
-    /// The share of every load limit that the bands under the entry leave
-    /// free (`reserved_share`).
-    pub(crate) reserved_share: f64,
+    /// The entry's own ceiling: the percent of every load limit's ceiling
+    /// under which a request of those bands passes (the queue's
+    /// `limit_percent`, a whole number). 100 where the queue states none:
+    /// the whole. Entries that are built by themselves give the levels by
+    /// it ([`BandEntries::of`]).
+    pub(crate) limit_percent: u8,
+}
+
+/// An entry that states nothing ([`BandTerms::NOTHING`]).
+impl Default for BandTerms {
+    fn default() -> Self {
+        Self::NOTHING
+    }
 }
 
 impl BandTerms {
+    /// An entry that states nothing: the one band 0, no ticket and no
+    /// wait, `fifo`, no age, and every load limit whole.
+    pub(crate) const NOTHING: Self = Self {
+        bands: (0, 0),
+        queue_timeout_ms: 0,
+        starvation_threshold_ms: 0,
+        queue_size: 0,
+        queue_order: QueueOrder::Fifo,
+        limit_percent: Self::WHOLE,
+    };
+
+    /// The whole of a ceiling, in percent: the spec's own number
+    /// ([`AdmissionQueue::WHOLE_LIMIT`]).
+    pub(crate) const WHOLE: u8 = AdmissionQueue::WHOLE_LIMIT;
+
     /// Whether `band` is one of the entry's.
     pub(crate) const fn names(&self, band: i32) -> bool {
         self.bands.0 <= band && band <= self.bands.1
+    }
+
+    /// The age from which no ticket of the entry's bands passes one that
+    /// waited it, in milliseconds: half of the longest wait (the queue's
+    /// `timeout_ms`), rounded up to a whole millisecond. No word of the
+    /// queue states it.
+    pub(crate) const fn passed_until_ms(&self) -> u32 {
+        self.queue_timeout_ms.div_ceil(2)
     }
 
     /// Whether `order` gives every turn of its band, the earliest
@@ -112,7 +145,9 @@ impl BandTerms {
 }
 
 /// The entries an admission's queues give, in the document's order. A band
-/// that no entry names reads the hold's own words.
+/// that no entry names reads the hold's own words. The levels of the
+/// queues' own ceilings stand beside the entries: a queue gives its level
+/// with an entry or with none ([`Self::lowering`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BandEntries {
     entries: [BandTerms; Self::MOST],
@@ -121,17 +156,30 @@ pub(crate) struct BandEntries {
     /// Whether one of them states the age at which its first ticket is
     /// starved ([`Self::ages`]).
     ages: bool,
+    /// Whether one of them ages or says an order other than `fifo`
+    /// ([`Self::passes`]): one byte, so a turn reads no second word.
+    passes: bool,
     /// The entries that state that age, each by its place among `entries`,
     /// the lowest band's first ([`Self::ageing`]). A place behind the last
     /// of them names no entry: no count of them is kept.
     aged: [u8; Self::MOST],
-    /// The lowest band of each entry that reserves a share
-    /// (`reserved_share`), the highest entry first, and how many they are.
-    floors: [i32; Self::MOST],
-    reserving: u8,
-    /// The part of a load limit's ceiling that a band of each level may
-    /// fill: 1 less the reserves of the entries over it.
-    factors: [f64; Self::LEVELS],
+    /// The highest band of each queue that states a lower ceiling of its
+    /// own (`limit_percent`) than every queue over it, the highest queue
+    /// first, and how many they are: a band at or under one of them
+    /// stands one level lower.
+    level_tops: [i32; Self::MOST],
+    lowered: u8,
+    /// The percent of a load limit's ceiling that a band of each level may
+    /// fill: the whole at the highest level, and at each level under it
+    /// the percent that the queue at its top states
+    /// ([`Self::ceiling_of`]).
+    percents: [u8; Self::LEVELS],
+    /// The bands of each queue that states a ceiling of its own under the
+    /// whole and gives no entry, and how many they are. Such a queue keeps
+    /// a class of its own among the placed requests that may be put out,
+    /// as an entry does ([`Self::ranges`]).
+    own_ceilings: [(i32, i32); Self::MOST],
+    ceiled: u8,
     /// What the entries' orders (a queue's `order`) ask of a turn and of
     /// a filing, four bits: [`Self::CHOOSES`] where an entry says an
     /// order other than `fifo`, [`Self::EVERY_TURN`] where such an order
@@ -145,9 +193,9 @@ pub(crate) struct BandEntries {
     /// (`can_preempt`), a bit an entry in the document's order
     /// ([`Self::putting_out`]).
     rights: u8,
-    /// Whether an entry reserves a share or states that right
-    /// ([`Self::banded`]): one byte, so the request that reads it behind a
-    /// closed latch reads no second word.
+    /// Whether a queue states a ceiling of its own under the whole or an
+    /// entry states that right ([`Self::banded`]): one byte, so the
+    /// request that reads it behind a closed latch reads no second word.
     banded: bool,
     /// Whether an entry says an order other than `fifo` or states that
     /// right ([`Self::files_apart`]): one byte, so the filing of a ticket
@@ -166,8 +214,9 @@ impl BandEntries {
     /// a document to as many queues.
     pub(crate) const MOST: usize = 4;
 
-    /// The levels a band may stand at: one for each count of entries that
-    /// reserve a share over it, from none to all of them.
+    /// The levels a band may stand at: one for each count of queues at or
+    /// over it that state a lower ceiling than every queue over them, from
+    /// none to all of them.
     pub(crate) const LEVELS: usize = Self::MOST + 1;
 
     /// The bit of an entry that says an order other than `fifo`.
@@ -189,27 +238,25 @@ impl BandEntries {
 
     /// No entry: every band reads the hold's own words.
     pub(crate) const NONE: Self = Self {
-        entries: [BandTerms {
-            bands: (0, 0),
-            queue_timeout_ms: 0,
-            starvation_threshold_ms: 0,
-            queue_size: 0,
-            queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
-        }; Self::MOST],
+        entries: [BandTerms::NOTHING; Self::MOST],
         listed: 0,
         ages: false,
+        passes: false,
         aged: [u8::MAX; Self::MOST],
-        floors: [0; Self::MOST],
-        reserving: 0,
-        factors: [1.0; Self::LEVELS],
+        level_tops: [0; Self::MOST],
+        lowered: 0,
+        percents: [BandTerms::WHOLE; Self::LEVELS],
+        own_ceilings: [(0, 0); Self::MOST],
+        ceiled: 0,
         chosen: 0,
         rights: 0,
         banded: false,
         apart: false,
     };
 
-    /// The entries of `listed`, in their order: the first four stand.
+    /// The entries of `listed`, in their order: the first four stand. Each
+    /// entry's own ceiling gives a level, as under a scheduler whose
+    /// queues all give an entry ([`Self::lowering`]).
     pub(crate) fn of(listed: impl IntoIterator<Item = BandTerms>) -> Self {
         let mut entries = Self::NONE;
         for (kept, entry) in entries.entries.iter_mut().zip(listed) {
@@ -244,43 +291,77 @@ impl BandEntries {
         if let Some(aged) = entries.aged.get_mut(..aged) {
             aged.sort_unstable_by_key(|&at| table.get(usize::from(at)).map(|entry| entry.bands.0));
         }
-        // A level's factor leaves the reserves of the entries over it, the
-        // highest entry first: ranges do not meet, so an entry lies wholly
-        // over a band or not at all. An entry that reserves nothing makes
-        // no level.
-        let mut over = entries.entries;
-        let over = over
-            .get_mut(..usize::from(entries.listed))
-            .unwrap_or_default();
-        over.sort_unstable_by_key(|entry| core::cmp::Reverse(entry.bands.0));
-        let mut reserving = over.iter().filter(|entry| entry.reserved_share > 0.0);
-        let mut reserved = 0.0;
-        let levels = entries
-            .floors
-            .iter_mut()
-            .zip(entries.factors.iter_mut().skip(1));
-        for (floor, factor) in levels {
-            if let Some(entry) = reserving.next() {
-                (*floor, reserved) = (entry.bands.0, reserved + entry.reserved_share);
-                entries.reserving += 1;
-            }
-            *factor = 1.0 - reserved;
-        }
-        entries.banded = entries.reserving != 0;
         entries.apart = entries.chosen != 0;
-        entries
+        entries.passes = entries.ages || entries.chosen != 0;
+        let own = table.map(|entry| (entry.bands, entry.limit_percent));
+        entries.lowering(own.into_iter().take(usize::from(entries.listed)))
     }
 
-    /// Whether an entry reserves a share of the load limits. Where none
-    /// does, every band stands at the highest level.
-    pub(crate) const fn reserves(&self) -> bool {
-        self.reserving != 0
+    /// These entries with the queues' own ceilings: `ceilings` says the
+    /// bands and the percent (`limit_percent`) of each queue of the
+    /// scheduler, the first four, the queues that give no entry among
+    /// them. A queue's own ceiling is a word of its bands: a band reads it
+    /// by its level ([`Self::level_of`]), and no entry is kept for it.
+    ///
+    /// A level starts at each queue that states a lower ceiling than every
+    /// queue over it, the highest queue first, and reads that queue's
+    /// percent. Ranges do not meet, so the queues stand apart by their
+    /// bands, and a band at or under such a queue's highest reads that
+    /// ceiling or a lower one. A queue that states no lower ceiling than
+    /// the ones over it starts no level: it stands at theirs.
+    ///
+    /// The bands of a queue that states a ceiling under the whole and
+    /// gives no entry are kept too: the list of the placed requests that
+    /// may be put out keeps a class for each such queue, as for an entry
+    /// ([`Self::ranges`]).
+    pub(crate) fn lowering(mut self, ceilings: impl IntoIterator<Item = ((i32, i32), u8)>) -> Self {
+        let mut over = [((0, 0), BandTerms::WHOLE); Self::MOST];
+        let mut queues = 0;
+        for (kept, ceiling) in over.iter_mut().zip(ceilings) {
+            *kept = ceiling;
+            queues += 1;
+        }
+        let over = over.get_mut(..queues).unwrap_or_default();
+        over.sort_unstable_by_key(|&((least, _), _)| core::cmp::Reverse(least));
+        let mut stated = over.iter();
+        let mut lowest = BandTerms::WHOLE;
+        (self.level_tops, self.lowered) = ([0; Self::MOST], 0);
+        let levels = self
+            .level_tops
+            .iter_mut()
+            .zip(self.percents.iter_mut().skip(1));
+        for (top, percent) in levels {
+            if let Some(&((_, most), own)) = stated.find(|(_, own)| *own < lowest) {
+                (*top, lowest) = (most, own);
+                self.lowered += 1;
+            }
+            *percent = lowest;
+        }
+        let mut own_ceilings = [(0, 0); Self::MOST];
+        let mut ceiled = 0;
+        let alone = over
+            .iter()
+            .filter(|&&((least, _), own)| own < BandTerms::WHOLE && self.of_band(least).is_none());
+        for (kept, &(bands, _)) in own_ceilings.iter_mut().zip(alone) {
+            *kept = bands;
+            ceiled += 1;
+        }
+        (self.own_ceilings, self.ceiled) = (own_ceilings, ceiled);
+        self.banded = self.lowered != 0 || self.rights != 0;
+        self
+    }
+
+    /// Whether a queue states a ceiling of its own under the whole of a
+    /// load limit's (`limit_percent`). Where none does, every band stands
+    /// at the highest level.
+    pub(crate) const fn lowers(&self) -> bool {
+        self.lowered != 0
     }
 
     /// Whether a request of these entries is judged by its band behind a
-    /// latch that never stands open: an entry reserves a share
-    /// ([`Self::reserves`]) or may put a request out ([`Self::puts_out`]).
-    /// The step reads this one byte for both.
+    /// latch that never stands open: a queue states a ceiling of its own
+    /// ([`Self::lowers`]) or an entry may put a request out
+    /// ([`Self::puts_out`]). The step reads this one byte for both.
     pub(crate) const fn banded(&self) -> bool {
         self.banded
     }
@@ -293,56 +374,64 @@ impl BandEntries {
         self.apart
     }
 
-    /// The level of `band`: how many entries that reserve a share lie
-    /// wholly over it. A band of the highest level, 0, reads a load limit
-    /// whole.
+    /// The level of `band`: how many of the queues that start a level
+    /// ([`Self::lowering`]) stand at or over it. A band of the highest
+    /// level, 0, reads a load limit whole.
     pub(crate) fn level_of(&self, band: i32) -> usize {
-        if !self.reserves() {
+        if !self.lowers() {
             return 0;
         }
-        self.level_under(band)
+        self.lowered_level(band)
     }
 
-    /// [`Self::level_of`] under entries that reserve a share, as the caller
-    /// read: it asks that word no second time.
-    pub(crate) fn level_under(&self, band: i32) -> usize {
-        let floors = self.floors.iter().take(usize::from(self.reserving));
-        floors.filter(|&&floor| floor > band).count()
+    /// [`Self::level_of`] where a queue states a ceiling of its own, as
+    /// the caller read: it asks that word no second time.
+    pub(crate) fn lowered_level(&self, band: i32) -> usize {
+        let tops = self.level_tops.iter().take(usize::from(self.lowered));
+        tops.filter(|&&top| top >= band).count()
     }
 
     /// The ceiling of a band of `level` on a load limit whose ceiling is
-    /// `ceiling`: the load limit's, less the reserves of the entries over
-    /// the band. Every reader of a band's ceiling takes it here: the judge,
-    /// a ticket's issue and turn, a crossing and its clearing. The highest
-    /// level reads the load limit's own ceiling, and multiplies nothing.
+    /// `ceiling`: the percent of the load limit's that the band's queue
+    /// states (`limit_percent`). Every reader of a band's ceiling takes it
+    /// here: the judge, a ticket's issue and turn, a crossing and its
+    /// clearing. The highest level reads the load limit's own ceiling, and
+    /// computes nothing.
+    ///
+    /// A level under it takes its percent of the ceiling by the one
+    /// function of a load limit's percents ([`percent_of`]). A percent
+    /// that makes a whole number of a ceiling gives exactly that number:
+    /// 29 percent of 100 reads 29. A ceiling with a fraction is right to
+    /// one step of a double.
     #[inline(always)]
     pub(crate) fn ceiling_of(&self, level: usize, ceiling: f64) -> f64 {
         if level == 0 {
             return ceiling;
         }
-        self.factors
+        self.percents
             .get(level)
-            .map_or(ceiling, |factor| ceiling * factor)
+            .map_or(ceiling, |&percent| percent_of(ceiling, percent))
     }
 
-    /// How many levels the bands stand at: one more than the entries that
-    /// reserve a share, and one where none does.
+    /// How many levels there are: the whole ceiling's, which a starved
+    /// ticket reads under every entry, and one more for each entry that
+    /// starts a level ([`Self::of`]).
     pub(crate) fn levels(&self) -> usize {
-        usize::from(self.reserving) + 1
+        usize::from(self.lowered) + 1
     }
 
-    /// The least band of the entry whose reserve the bands of `level`
-    /// stand under, the lowest of the reserves over them: the log names
-    /// the level by it. None for the bands above every reserve.
-    pub(crate) fn floor_over(&self, level: usize) -> Option<i32> {
-        let floors = self.floors.get(..usize::from(self.reserving))?;
-        floors.get(level.checked_sub(1)?).copied()
+    /// The highest band of `level`: that of the queue that starts it
+    /// ([`Self::lowering`]). The log names the level by it. None for the
+    /// highest level, which reads a load limit whole.
+    pub(crate) fn top_of(&self, level: usize) -> Option<i32> {
+        let tops = self.level_tops.get(..usize::from(self.lowered))?;
+        tops.get(level.checked_sub(1)?).copied()
     }
 
-    /// The bit of every level the bands stand at ([`crossed_for`]): the
-    /// one bit where no entry reserves.
+    /// The bit of every level there is ([`crossed_for`]): the one bit
+    /// where no queue states a ceiling of its own.
     pub(crate) const fn every_level(&self) -> u32 {
-        (2 << self.reserving) - 1
+        (2 << self.lowered) - 1
     }
 
     /// Whether the document's queues give no entry.
@@ -350,18 +439,29 @@ impl BandEntries {
         self.listed == 0
     }
 
-    /// Whether an entry ages: the one word of the entries that a turn's
-    /// choice reads. Where none does, an order's turns are chosen as
-    /// under a document whose queues give none.
+    /// Whether an entry ages: it states the age at which its first ticket
+    /// is starved. The word of the entries that an arrival reads ahead of
+    /// its own booking, and by which the tickets' counter writes the end
+    /// `aged`. Where none does, no ticket goes ahead of a higher band.
     pub(crate) const fn ages(&self) -> bool {
         self.ages
+    }
+
+    /// Whether a turn runs a pass ahead of its order's own turns: an entry
+    /// ages ([`Self::ages`]), whose starved tickets go first, or says an
+    /// order other than `fifo` ([`Self::chooses`]), whose band has a pass.
+    /// The one word of the entries that a turn's choice reads. Where
+    /// neither stands, an order's turns are chosen as under a document
+    /// whose queues give none.
+    pub(crate) const fn passes(&self) -> bool {
+        self.passes
     }
 
     /// Whether an entry says an order other than `fifo`: the word of the
     /// entries that the filing of a ticket reads. Where none does, no
     /// ticket passes another, as under a document whose queues give none. A
     /// band reads its own entry's order ([`Self::order_of`]). Such an
-    /// entry ages: the validator refuses one that states no threshold.
+    /// entry need not age: an order asks for no threshold.
     pub(crate) const fn chooses(&self) -> bool {
         self.chosen != 0
     }
@@ -400,12 +500,13 @@ impl BandEntries {
     }
 
     /// The order of the tickets of `band` (its queue's `order`), with the age
-    /// at which one of them is starved, in milliseconds: the words of the
+    /// from which no ticket of the band passes one that waited it, in
+    /// milliseconds ([`BandTerms::passed_until_ms`]): the words of the
     /// entry that names the band. A band that no entry names is `fifo`,
     /// and reads no age.
     pub(crate) fn order_of(&self, band: i32) -> (QueueOrder, u32) {
         self.of_band(band).map_or((QueueOrder::Fifo, 0), |entry| {
-            (entry.queue_order, entry.starvation_threshold_ms)
+            (entry.queue_order, entry.passed_until_ms())
         })
     }
 
@@ -439,17 +540,25 @@ impl BandEntries {
         (self.rights & (1 << index) != 0).then_some(entry.bands.0)
     }
 
-    /// The entries' bands, the lowest entry first, and how many they are:
-    /// the order a list of placed requests keeps its classes in. No band
-    /// stands in two entries, so the entries stand apart by their lowest
-    /// band.
+    /// The bands of each queue that keeps a class of its own in a list of
+    /// placed requests, the lowest queue first, and how many they are:
+    /// every entry, and every queue that states a ceiling of its own and
+    /// gives no entry ([`Self::lowering`]). No band stands in two queues,
+    /// so they stand apart by their lowest band.
     pub(crate) fn ranges(&self) -> ([(i32, i32); Self::MOST], usize) {
-        let listed = usize::from(self.listed);
-        let mut ranges = self.entries.map(|entry| entry.bands);
-        if let Some(stated) = ranges.get_mut(..listed) {
+        let entries = self.entries.iter().take(usize::from(self.listed));
+        let entries = entries.map(|entry| entry.bands);
+        let ceiled = self.own_ceilings.iter().take(usize::from(self.ceiled));
+        let mut ranges = [(0, 0); Self::MOST];
+        let mut stated = 0;
+        for (kept, bands) in ranges.iter_mut().zip(entries.chain(ceiled.copied())) {
+            *kept = bands;
+            stated += 1;
+        }
+        if let Some(stated) = ranges.get_mut(..stated) {
             stated.sort_unstable_by_key(|&(lowest, _)| lowest);
         }
-        (ranges, listed)
+        (ranges, stated)
     }
 
     /// The highest of the lowest bands of the entries that may put a
@@ -471,12 +580,16 @@ impl BandEntries {
         aged.map_while(|&at| self.entries.get(usize::from(at)))
     }
 
+    /// The entries the document's queues give, in the document's order.
+    pub(crate) fn stated(&self) -> impl Iterator<Item = &BandTerms> {
+        self.entries.iter().take(usize::from(self.listed))
+    }
+
     /// What the entry that names `band` says: `None` for a band that no
     /// entry names. No band stands in two entries, so the first that
     /// names it is the one.
     pub(crate) fn of_band(&self, band: i32) -> Option<&BandTerms> {
-        let mut listed = self.entries.iter().take(usize::from(self.listed));
-        listed.find(|entry| entry.names(band))
+        self.stated().find(|entry| entry.names(band))
     }
 }
 
@@ -580,17 +693,18 @@ impl LoadLimits {
 
     /// Whether a request of a held band passes with no word of the file
     /// of tickets: no load limit is crossed, and no ticket waits. Never
-    /// under entries that reserve a share, whose request reads the word of
-    /// its own band ([`Self::open_at`]): the one read says that too, so an
-    /// admission that reserves nothing reads no word of a reserve here.
+    /// where a queue states a ceiling of its own: such an admission's
+    /// request reads the word of its own band ([`Self::open_at`]): the one
+    /// read says that too, so an admission whose queues state no such
+    /// ceiling reads no word of a level here.
     pub(crate) fn open(&self) -> bool {
         self.latch.load(Relaxed) == 0
     }
 
-    /// [`Self::open`] for a request of a band of `level`, under entries
-    /// that reserve a share: no load limit is crossed for its band, and no
-    /// ticket waits. A load limit that is crossed for the bands under a
-    /// reserve alone closes nothing to a band over it.
+    /// [`Self::open`] for a request of a band of `level`, where a queue
+    /// states a ceiling of its own: no load limit is crossed for its band,
+    /// and no ticket waits. A load limit that is crossed for the
+    /// bands of a lower level alone closes nothing to a band over them.
     pub(crate) fn open_at(&self, level: usize) -> bool {
         self.latch.load(Relaxed) & (WAITS | crossed_for(level)) == 0
     }
@@ -704,13 +818,12 @@ impl LoadLimits {
     /// marks it: that crossing is its pass's word, and its first counted
     /// worker ends it.
     ///
-    /// A part of a band that an entry's reserve lies over ([`Under`]) reads
-    /// its band's ceiling wherever a part reads a ceiling here: the load
-    /// limit's, less the reserves over the band
-    /// ([`BandEntries::ceiling_of`]). One word stays the load limit's own:
-    /// a part is over the whole ceiling by that ceiling. A part over its
-    /// band's ceiling alone holds nowhere, and the reserves over its band
-    /// stay free.
+    /// A part of a band whose queue states a ceiling of its own ([`Under`])
+    /// reads its band's ceiling wherever a part reads a ceiling here: that
+    /// percent of the load limit's ([`BandEntries::ceiling_of`]). One word
+    /// stays the load limit's own: a part is over the whole ceiling by that
+    /// ceiling. A part over its band's ceiling alone holds nowhere, and
+    /// what lies over that ceiling stays free for the bands above.
     ///
     /// The caller says by the part's type whether these load limits read the
     /// tokens left to prefill ([`Booked`]). A part of such load limits moves
@@ -722,8 +835,8 @@ impl LoadLimits {
 
     /// [`Self::book`] for the ticket that takes the room of a request put
     /// out: with no word of the latch. The part books where every load
-    /// limit holds with it under its band's ceiling, though a load limit
-    /// stands crossed: one request left, and one enters. The crossing
+    /// limit holds with it under the ceiling of its level, though a load
+    /// limit stands crossed: one request left, and one enters. The crossing
     /// stays until its mark, for every other request.
     ///
     /// Out of line and cold: only the end of a request that was put out
@@ -983,8 +1096,8 @@ impl LoadLimits {
                 let (held, whole) = sums.whole();
                 (held, whole, 0.0)
             };
-            // The ceiling of the part's band: the load limit's own, less
-            // the reserves of the entries over the band. A part that states
+            // The ceiling of the part's band: the percent of the load
+            // limit's own that the band's queue states. A part that states
             // no level reads the load limit's own, and multiplies nothing.
             let ceiling = self.hold.entries.ceiling_of(part.level(), whole);
             // The load limit's use, as the judge reads it: no tried part.
@@ -1000,8 +1113,8 @@ impl LoadLimits {
                 continue;
             }
             // A part is over the whole ceiling by the load limit's own. One
-            // over its band's ceiling alone holds nowhere: the reserves over
-            // its band stay free.
+            // over its band's ceiling alone holds nowhere: what lies over
+            // that ceiling stays free for the bands above.
             holds &= if asked > whole {
                 // The parts that the other requests try.
                 let others = if among {
@@ -1176,9 +1289,9 @@ pub(crate) trait Booked: Copy {
     /// Whether the part's load limits read the tokens left to prefill.
     fn sized(self) -> bool;
 
-    /// How many entries reserve room over the part's band
-    /// ([`BandEntries::level_of`]). None for a part that states no level
-    /// ([`Under`]): it is judged by each load limit's whole ceiling.
+    /// The level of the part's band ([`BandEntries::level_of`]). A part
+    /// states one by its type ([`Under`]): any other stands at the highest,
+    /// 0, and is judged by each load limit's whole ceiling.
     #[inline(always)]
     fn level(self) -> usize {
         0
@@ -1223,11 +1336,11 @@ impl Booked for Left {
     }
 }
 
-/// A part of a band that `level` entries lie over, under an
-/// admission whose entries reserve room (`reserved_share`): each load limit
-/// is judged by the band's own ceiling ([`BandEntries::ceiling_of`]). The
-/// level is the part's type, as the word of [`Left`] is: the booking of a
-/// part under an admission that reserves nothing holds no instruction of a
+/// A part of a band of `level`, under an admission of which a queue states
+/// a ceiling of its own (`limit_percent`): each load limit is judged by
+/// the band's own ceiling ([`BandEntries::ceiling_of`]). The level is the
+/// part's type, as the word of [`Left`] is: the booking of a part under an
+/// admission whose queues state no such ceiling holds no instruction of a
 /// level.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Under<B> {

@@ -22,7 +22,7 @@ fn entry(bands: (i32, i32), queue_size: u16, queue_timeout_ms: u32) -> BandTerms
         starvation_threshold_ms: 0,
         queue_size,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     }
 }
 
@@ -85,16 +85,82 @@ fn a_queue_that_says_more_than_the_holds_own_words_is_an_entry() {
     assert_eq!(of(json!(8), ages), hold(1000, 8, BandEntries::of([aged])));
 
     let fits = json!({
-        "size": 8, "timeout_ms": 1000, "starvation_threshold_ms": 400, "order": "first-fit",
+        "size": 8, "timeout_ms": 1000, "order": "first-fit",
     });
     let first_fit = BandTerms {
         queue_order: QueueOrder::FirstFit,
-        ..aged
+        ..entry(every, 8, 1000)
     };
     assert_eq!(
         of(json!(8), fits),
         hold(1000, 8, BandEntries::of([first_fit]))
     );
+}
+
+/// A queue's own ceiling asks no entry: it is a word of the queue's bands,
+/// and a band reads it by its level. So a queue that says the hold's own
+/// two words and a ceiling under the whole is the hold itself, with one
+/// level under the whole. A queue that is an entry for another word gives
+/// its level beside a queue that is none. Written at the whole, the word
+/// makes no level. A queue that states a ceiling with no entry still keeps
+/// its bands apart for the list of the placed requests that may be put
+/// out, as an entry does.
+#[test]
+fn a_queues_own_ceiling_is_a_level_and_asks_no_entry() {
+    let retry = json!({ "min": 1, "max": 5 });
+    let of = |queues: Value| {
+        let written = json!({
+            "mode": "enforce", "retry_after_s": retry, "size": 8, "queues": queues,
+        });
+        hold_of(&scheduler(written), 1.0).1
+    };
+    let every = (i32::MIN, i32::MAX);
+
+    let lower = json!([{ "size": 8, "timeout_ms": 1000, "limit_percent": 80 }]);
+    let built = of(lower);
+    let levelled = BandEntries::NONE.lowering([(every, 80)]);
+    assert_eq!(built, hold(1000, 8, levelled));
+    assert!(built.entries.is_empty());
+    assert_eq!(built.entries.level_of(0), 1);
+    // Of a load limit of 10 its bands read four fifths: a part of 8 fits,
+    // and one of 9 does not.
+    let read = built.entries.ceiling_of(1, 10.0);
+    assert!((8.0..9.0).contains(&read), "four fifths of 10");
+    let (ranges, apart) = built.entries.ranges();
+    assert_eq!((ranges[0], apart), (every, 1), "its bands, with no entry");
+
+    // The higher queue is an entry for its threshold, and the lower one is
+    // none: each states a ceiling.
+    let two = json!([
+        {
+            "priority": { "min": 0 },
+            "size": 8,
+            "timeout_ms": 1000,
+            "limit_percent": 80,
+            "starvation_threshold_ms": 400,
+        },
+        { "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000, "limit_percent": 50 },
+    ]);
+    let aged = BandTerms {
+        starvation_threshold_ms: 400,
+        limit_percent: 80,
+        ..entry((0, i32::MAX), 8, 1000)
+    };
+    let ceilings = [((0, i32::MAX), 80), ((i32::MIN, -1), 50)];
+    let built = of(two);
+    let levelled = BandEntries::of([aged]).lowering(ceilings);
+    assert_eq!(built, hold(1000, 8, levelled));
+    assert_eq!(built.entries.level_of(0), 1);
+    assert_eq!(built.entries.level_of(-1), 2);
+    let (ranges, apart) = built.entries.ranges();
+    assert_eq!(apart, 2, "the entry, and the queue that is none");
+    assert_eq!(ranges[..2], [(i32::MIN, -1), (0, i32::MAX)]);
+
+    // Written at the whole, the word says no more than the hold's own two.
+    let whole = json!([{ "size": 8, "timeout_ms": 1000, "limit_percent": 100 }]);
+    let built = of(whole);
+    assert_eq!(built, hold(1000, 8, BandEntries::NONE));
+    assert_eq!(built.entries.ranges().1, 0, "no queue stands apart");
 }
 
 /// A spec of the old layout with one entry and a stretch that no entry
@@ -112,7 +178,6 @@ fn a_queue_beside_an_entry_reads_the_holds_own_words() {
                 "priority": { "min": -10, "max": -1 },
                 "size": 192,
                 "timeout_ms": 30_000,
-                "reserved_share": 0.2,
                 "starvation_threshold_ms": 20_000,
                 "order": "first-fit",
             },
@@ -127,7 +192,7 @@ fn a_queue_beside_an_entry_reads_the_holds_own_words() {
         starvation_threshold_ms: 20_000,
         queue_size: 192,
         queue_order: QueueOrder::FirstFit,
-        reserved_share: 0.2,
+        limit_percent: 100,
     };
     assert_eq!(built, hold(120_000, 256, BandEntries::of([stated])));
 }

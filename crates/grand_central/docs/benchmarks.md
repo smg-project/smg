@@ -124,6 +124,7 @@ cargo bench -p smg-grand-central --locked --features in-process --bench in_proce
 
 - `--order` names the order of the requests' band by its queue's `order` word, in a queue that ages.
   A run of `enforced-queue` takes it, and so does a run that times one caller's ticket.
+  `--no-threshold 1` has that queue state the order alone, with no `starvation_threshold_ms`.
 
 - `--sizes` has the requests of `enforced-queue` state prompts of that many sizes.
   Its load limit then counts tokens, and `--room` is of the largest prompt: fewer than the callers hold of the mean one.

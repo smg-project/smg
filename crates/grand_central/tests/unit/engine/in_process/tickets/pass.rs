@@ -1,7 +1,8 @@
 //! A band's pass under an order of the cases' own: the pass asks the
 //! order for the band's next ticket, books the part of each one it is
 //! given, and tells the order what became of it. An order that gives its
-//! band's every turn goes ahead of the band's earliest ticket.
+//! band's every turn chooses before the earliest ticket's turn until
+//! that ticket has waited half its longest wait.
 //!
 //! Each filing of the cases takes one look at its own part
 //! ([`File::fits_behind`]). A case that counts the looks of a turn sets the
@@ -13,7 +14,8 @@ use crate::engine::{
     in_process::tickets::{order::Key, Ticket},
 };
 
-/// The age the cases' entry states: half a second.
+/// Half the one-second wait. From this age no ticket of the band passes
+/// one that waited it.
 const AGE: Duration = Duration::from_millis(500);
 
 /// The band of the cases' tickets.
@@ -61,18 +63,17 @@ impl Chooses for Latest {
 }
 
 /// A document whose one room has no free place and holds 64 tickets. Its
-/// one entry names the cases' band, ages at half a second, and says
-/// `best-fit`: a word whose order gives every turn. Where that order
-/// would choose, the cases blind the room's looks, so that it finds no
-/// ticket to give and their own order chooses alone.
+/// one entry names the cases' band and states a one-second wait with no
+/// starvation threshold. Its `best-fit` pass stops once the earliest
+/// ticket has waited [`AGE`]. A blind room gives that order no candidate.
 fn every_turn() -> Spec {
     let entry = BandTerms {
         bands: (BAND, BAND),
-        queue_timeout_ms: 10_000,
-        starvation_threshold_ms: 500,
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
         queue_size: 64,
         queue_order: QueueOrder::BestFit,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let pool = Pool {
         entries: BandEntries::of([entry]),
@@ -104,7 +105,8 @@ fn turn(tickets: &Tickets, room: &dyn Room, now: Instant) {
     let order = waits.orders.get_mut(MODEL).expect("tickets wait");
     let (filed, turned) = (&mut file.tickets, &mut file.turned);
     File::starved::<false>(filed, turned, (&mut *order, &mut waits.waiting), room, now);
-    let asks = (BAND, now, AGE);
+    let (_, until) = room.entries().order_of(BAND);
+    let asks = (BAND, now, Duration::from_millis(until.into()));
     File::pass::<Latest>(filed, turned, (order, &mut waits.waiting), room, asks);
 }
 
@@ -148,12 +150,10 @@ fn the_order_hears_a_booking_that_lost_its_room() {
     assert_eq!(stands(&tickets, first), None);
 }
 
-/// Nobody passes a starved ticket. The band's earliest ticket waited its
-/// entry's threshold and does not fit the room: the pass of an order that
-/// gives every turn asks that ticket its age first, and asks the order
-/// nothing.
+/// The earliest ticket waited half its longest wait and does not fit.
+/// The pass skips the order that gives every turn. The fitting ticket waits.
 #[test]
-fn a_starved_earliest_ticket_ends_the_pass_ahead_of_the_order() {
+fn the_pass_skips_the_order_when_the_earliest_ticket_has_waited_half_its_wait() {
     let spec = every_turn();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let large = Asked {

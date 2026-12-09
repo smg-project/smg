@@ -28,35 +28,40 @@ pub(super) type Key = (Reverse<i32>, u64);
 pub(super) const REACH: usize = 32;
 
 /// What a pass asks its order with: the band, the pass's one instant, and
-/// the age at which a ticket of the band's entry is starved.
+/// the age from which no ticket of the band passes one that waited it:
+/// half of its queue's longest wait
+/// ([`BandEntries::order_of`](crate::engine::framework::admission::BandEntries::order_of)).
 pub(super) type Asks = (i32, Instant, Duration);
 
-/// Which tickets are starved at a pass's instant: those issued at that
-/// instant less their entry's threshold, or earlier. An order that asks
-/// each ticket of its reach its age takes this once a pass, and compares
-/// two times a ticket: the clock's own subtraction is a call a ticket.
+/// The cut of an age at a pass's instant: the tickets issued at that
+/// instant less the age, or earlier, waited the age. A test of an age,
+/// and no end of a ticket's whole wait. An order that asks each ticket of
+/// its reach its age takes this once a pass, and compares two times a
+/// ticket: the clock's own subtraction is a call a ticket. The pass of
+/// the starved tickets asks an entry's first ticket the same way, by the
+/// age that its queue states.
 #[derive(Clone, Copy)]
-pub(super) struct Starved {
-    /// Whether the threshold is no time at all: every ticket is starved.
+pub(super) struct AgeCut {
+    /// Whether the age is no time at all: every ticket waited it.
     all: bool,
-    /// The latest issue time of a starved ticket. `None` where the clock
-    /// holds no time that early: no ticket is starved.
+    /// The latest issue time of a ticket that waited the age. `None`
+    /// where the clock holds no time that early: no ticket waited it.
     by: Option<Instant>,
 }
 
-impl Starved {
-    /// By a pass's asks: its instant less the threshold.
+impl AgeCut {
+    /// By a pass's asks: its instant less the age.
     #[inline(always)]
-    pub(super) fn of((_, now, threshold): Asks) -> Self {
+    pub(super) fn of((_, now, age): Asks) -> Self {
         Self {
-            all: threshold.is_zero(),
-            by: now.checked_sub(threshold),
+            all: age.is_zero(),
+            by: now.checked_sub(age),
         }
     }
 
-    /// Whether a ticket issued at `issued` is starved: whether it waited
-    /// the threshold or longer, as the clock's own subtraction answers
-    /// (`now.saturating_duration_since(issued) >= threshold`).
+    /// Whether a ticket issued at `issued` waited the age or longer, as
+    /// the clock's own subtraction answers
+    /// (`now.saturating_duration_since(issued) >= age`).
     #[inline(always)]
     pub(super) fn at(self, issued: Instant) -> bool {
         self.all || self.by.is_some_and(|by| issued <= by)
@@ -178,10 +183,30 @@ impl Order {
     /// it minted itself, and counts its age from that filing: such a
     /// ticket waited less than the ones behind it. In a line it would
     /// stand as the band's earliest ticket that the ring's pass asks its
-    /// age ([`super::File::pass`]), and a tenant would pass a starved
+    /// age ([`super::File::pass`]), and a tenant would pass an older
     /// ticket behind it. It joins none, and the ring gives no turn while
-    /// it is the band's earliest. So every ticket behind a band's
-    /// earliest one that stands in a line waited no longer than it.
+    /// it is the band's earliest.
+    ///
+    /// `issued` is the issue that the ticket's filing left it: its
+    /// request's own clock, or the issue that a later document's filing
+    /// raised it to ([`super::File::files_behind`]). The answer is
+    /// whether a ticket in a line of its band may bear a later issue: the
+    /// rings keep each band's latest ([`Rings::issued`]). Two requests
+    /// that file at once read their clocks ahead of the file's lock, so
+    /// the later filing may bear the earlier instant. A ticket that joins
+    /// no line is answered the same way ([`Rings::later_than`]). Where
+    /// the answer is yes, the filing raises its ticket's issue to that of
+    /// the nearest ticket ahead of it that waits in a line
+    /// ([`Self::lined_ahead`], [`super::File::lines_up`]). So a ticket
+    /// filed under the word waited no longer than any ticket of its band
+    /// that waits in a line ahead of it, and a band's earliest ticket
+    /// that stands in a line answers for its age. A filing on the later
+    /// clock, as nearly every one is, searches nothing, and no other
+    /// band's line raises it. Nor does a ticket that waits no more. A
+    /// ticket filed under another order is raised where a later document
+    /// lends its request ([`super::File::files_behind`]), and where a
+    /// document that says the word is put in force
+    /// ([`super::File::issued_again`]).
     ///
     /// Apart from [`Self::join`], which keeps the one call of the
     /// arrivals' insert: with a second call of it here the compiler laid
@@ -196,11 +221,13 @@ impl Order {
     /// that wait no more as tickets wait, or more, and drop them first
     /// ([`Self::keep_lined`]). The rings then hold fewer than twice the
     /// tickets that wait, behind every filing.
-    pub(super) fn join_line(&mut self, key: &Key, tenant: u64) {
+    pub(super) fn join_line(&mut self, key: &Key, tenant: u64, issued: Instant) -> bool {
         debug_assert!(self.arrivals.contains(key), "a ticket that waits no more");
+        let &(Reverse(band), id) = key;
         // Filed ahead of a ticket of its band: it joins no line.
         if (self.arrivals.range(key..).nth(1)).is_some_and(|behind| behind.0 == key.0) {
-            return;
+            let rings = self.tenants.as_deref();
+            return rings.is_some_and(|rings| rings.later_than(band, issued));
         }
         let most = (2 * self.arrivals.len()).saturating_sub(1);
         let rings = self.tenants.as_deref();
@@ -208,7 +235,28 @@ impl Order {
             self.keep_lined();
         }
         let rings = self.tenants.get_or_insert_default();
-        rings.file(key.0 .0, key.1, tenant);
+        rings.file(band, id, tenant);
+        rings.issued(band, issued)
+    }
+
+    /// Whether the waiting ticket of `key` stands in a tenant's line: one
+    /// lookup, and none in an order that keeps no rings.
+    #[inline(always)]
+    pub(super) fn in_line(&self, key: &Key) -> bool {
+        let rings = self.tenants.as_deref();
+        rings.is_some_and(|rings| rings.lined(key.1))
+    }
+
+    /// The nearest ticket ahead of the ticket of `key` in its band that
+    /// stands in a tenant's line. It waits: the arrivals hold it. Its
+    /// issue is the latest of the tickets that wait in a line ahead of
+    /// `key`, since each of them was raised by the same rule. Read where
+    /// the rings say that such a ticket may bear a later issue
+    /// ([`Self::join_line`]): a walk back over the tickets in no line,
+    /// which a band under the word seldom holds.
+    pub(super) fn lined_ahead(&self, key: &Key) -> Option<&Key> {
+        let mut ahead = self.arrivals.range((key.0, u64::MIN)..*key).rev();
+        ahead.find(|at| self.in_line(at))
     }
 
     /// The rings drop every ticket that waits no more: one that the
@@ -391,6 +439,23 @@ impl Order {
         self.by_size.is_some()
     }
 
+    /// Whether the order keeps rings of `tenant-fair`: from the first
+    /// ticket that joined a line ([`Self::join_line`]).
+    #[inline(always)]
+    pub(super) fn keeps_lines(&self) -> bool {
+        self.tenants.is_some()
+    }
+
+    /// Whether a ticket of `band` waits by size, or a tenant's line stands
+    /// in the band's ring: a pass by size or a ring's pass asks the band's
+    /// earliest ticket for every age behind it. No other band of the
+    /// order is asked so.
+    pub(super) fn asks_first_of(&self, band: i32) -> bool {
+        let sized = self.by_size.as_deref();
+        let rings = self.tenants.as_deref();
+        sized.is_some_and(|sized| sized.keeps(band)) || rings.is_some_and(|rings| rings.holds(band))
+    }
+
     /// The tickets that wait under `smallest-first`, by band and size,
     /// where the order keeps any.
     #[inline(always)]
@@ -421,6 +486,20 @@ impl Order {
     #[inline(always)]
     pub(super) fn first(&self) -> Option<&Key> {
         self.arrivals.first()
+    }
+
+    /// The order's first ticket, where it is of `band` and no pass asked
+    /// it yet whether it holds the pass back ([`Chooses::held_back`]).
+    /// With no `behind` a pass starts, and its band's earliest ticket is
+    /// the answer. Else the pass just gave the ticket of `behind` its
+    /// turn. Where that ticket was the band's earliest, the one that
+    /// stands first now stood behind it, and is the answer. Where it was
+    /// not, the first ticket is the one that the pass asked already, and
+    /// the answer is none: two compares, and no lookup behind them.
+    #[inline(always)]
+    pub(super) fn first_behind(&self, band: i32, behind: Option<&Key>) -> Option<&Key> {
+        let first = self.arrivals.first().filter(|at| at.0 == Reverse(band));
+        first.filter(|at| behind.is_none_or(|went| *at > went))
     }
 
     /// Whether no ticket waits.
@@ -466,13 +545,32 @@ pub(super) trait Chooses: Sized {
     /// ticket's too: what the entries say of its word
     /// ([`BandTerms::every_turn`](crate::engine::framework::admission::BandTerms::every_turn)).
     /// The pass of such an order goes ahead of the earliest ticket's own
-    /// turn, and asks that ticket its age first. While it is starved the
-    /// band is `fifo`, and the order is asked nothing.
+    /// turn, and asks that ticket its age first. Once it waited half of
+    /// its queue's longest wait the band is `fifo`, and the order is asked
+    /// nothing.
     const EVERY_TURN: bool;
 
     /// Where a pass over `band` of `order` starts. It is read ahead of
     /// the pass's turns: a turn takes its key out of the order.
     fn start(order: &Order, band: i32) -> Self;
+
+    /// Whether the earliest ticket of `band` holds the order's pass back:
+    /// the order gives no turn while that ticket stands first, and the
+    /// pass is owed again behind that ticket's own turn. The pass asks at
+    /// its start, with no `behind`. It asks again behind each turn that
+    /// it gave, with the key of the ticket that took it: a turn that took
+    /// the band's earliest ticket may leave such a one first
+    /// ([`super::File::pass`], [`Order::first_behind`]). `tickets` is the
+    /// file's records. An order that knows no such ticket answers no.
+    #[inline(always)]
+    fn held_back(
+        _order: &Order,
+        _tickets: &FxHashMap<u64, Ticket>,
+        _band: i32,
+        _behind: Option<&Key>,
+    ) -> bool {
+        false
+    }
 
     /// The band's next ticket by the order: one look. The order reads the
     /// ticket in `tickets` and hands it back in hand, so a look is one

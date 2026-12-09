@@ -1776,7 +1776,7 @@
       "additionalProperties": false
     },
     "AdmissionQueue": {
-      "description": "One queue of an admission's scheduler: the tickets of a range of\nbands, and the share of the load limits that the bands under them\nleave free. A request whose band stands in the queue's range may wait\nin it. A queue that states its `size` and its `timeout_ms` alone\nreserves nothing, does not age and is `fifo`.",
+      "description": "One queue of an admission's scheduler: the tickets of a range of\nbands, and the part of every load limit that their requests may fill.\nA request whose band stands in the queue's range may wait in it. A\nqueue that states its `size` and its `timeout_ms` alone reads every\nload limit whole, does not age and is `fifo`.",
       "type": "object",
       "properties": {
         "priority": {
@@ -1810,15 +1810,15 @@
           "minimum": 1,
           "maximum": 3599999
         },
-        "reserved_share": {
-          "description": "The share of every load limit's ceiling that the bands under the\nqueue leave free, but for a starved ticket: from 0 to under 1\n(default 0). A scheduler's shares sum under 1, and a queue reserves\nonly where another queue's band lies under it.",
-          "type": "number",
-          "format": "double",
-          "minimum": 0,
-          "exclusiveMaximum": 1
+        "limit_percent": {
+          "description": "The queue's own ceiling: the percent of every load limit's ceiling\nunder which a request of the queue's bands passes, but for a\nstarved ticket: a whole number from 1 to 100 (default 100, the\nwhole ceiling). No queue states more than the queue over it, so\nwhat a queue leaves over its own ceiling stays free for the bands\nabove. A whole percent of a whole ceiling is exact: 29 percent of\n100 is 29.",
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 1,
+          "maximum": 100
         },
         "starvation_threshold_ms": {
-          "description": "The age, in milliseconds, at which the first waiting ticket of the\nqueue's bands is starved: where room opens, it is tried ahead of\nevery higher band, against each load limit's whole ceiling: no\nqueue's `reserved_share` holds it back. From 1 to under the queue's\n`timeout_ms`. Left out, the queue's tickets do not age.",
+          "description": "The age, in milliseconds, at which the first waiting ticket of the\nqueue's bands is starved: where room opens, it is tried ahead of\nevery higher band, against each load limit's whole ceiling: its\nqueue's `limit_percent` does not hold it back. From 1 to under the\nqueue's `timeout_ms`. Left out, the queue's tickets do not age:\nthat is its one job, and no order needs it.",
           "type": [
             "integer",
             "null"
@@ -1828,7 +1828,7 @@
           "maximum": 3599998
         },
         "order": {
-          "description": "The order of the waiting tickets of each of the queue's bands:\n`fifo`, or `first-fit`, `best-fit`, `smallest-first` or\n`tenant-fair`, each of which needs the queue's\n`starvation_threshold_ms`. Left out, it is `fifo`.",
+          "description": "The order of the waiting tickets of each of the queue's bands:\n`fifo`, `first-fit`, `best-fit`, `smallest-first` or\n`tenant-fair`. Left out, it is `fifo`.",
           "anyOf": [
             {
               "$ref": "#/$defs/QueueOrder"
@@ -1867,7 +1867,7 @@
       "additionalProperties": false
     },
     "QueueOrder": {
-      "description": "The order in which the waiting tickets of one band take their turns\nwhere room opens, as a queue of an admission's scheduler states it.\nBands stay strict among themselves, but for a starved ticket.",
+      "description": "The order in which the waiting tickets of one band take their turns\nwhere room opens, as a queue of an admission's scheduler states it.\nBands stay strict among themselves, but for a starved ticket. Under\nevery order but `fifo` a ticket may pass an earlier one of its band,\nuntil that one waited half of the queue's `timeout_ms`, rounded up to\na whole millisecond: from then on no ticket passes it.",
       "oneOf": [
         {
           "description": "The earliest ticket goes, and no ticket passes it.",
@@ -1875,22 +1875,22 @@
           "const": "fifo"
         },
         {
-          "description": "The earliest of the band's first 32 tickets whose part fits goes.\nNo ticket passes a starved one.",
+          "description": "The earliest of the band's first 32 tickets whose part fits goes.",
           "type": "string",
           "const": "first-fit"
         },
         {
-          "description": "Of the band's first 32 tickets whose part fits, the one that leaves\nthe least room on the tightest load limit goes, at every turn of\nthe band. A tie goes to the earliest. No ticket passes a starved\none.",
+          "description": "Of the band's first 32 tickets whose part fits, the one that leaves\nthe least room on the tightest load limit goes, at every turn of\nthe band. A tie goes to the earliest.",
           "type": "string",
           "const": "best-fit"
         },
         {
-          "description": "The smallest of the band's 32 smallest tickets whose part fits\ngoes: by its tokens left to prefill where a load limit of the\nadmission reads them, and else by its prompt's tokens. A tie goes\nto the earliest. No ticket passes a starved one.",
+          "description": "The smallest of the band's 32 smallest tickets whose part fits\ngoes: by its tokens left to prefill where a load limit of the\nadmission reads them, and else by its prompt's tokens. A tie goes\nto the earliest.",
           "type": "string",
           "const": "smallest-first"
         },
         {
-          "description": "Tenants take turns in a ring: the next tenant whose earliest ticket\nfits goes, and requests of no tenant take turns as one tenant.\nNo ticket passes a starved one.",
+          "description": "Tenants take turns in a ring: the next tenant whose earliest ticket\nfits goes, and requests of no tenant take turns as one tenant.",
           "type": "string",
           "const": "tenant-fair"
         }

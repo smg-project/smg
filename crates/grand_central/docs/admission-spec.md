@@ -20,7 +20,7 @@ It turns these words of [The spec](#the-spec), which stand below as main has the
 | `rate_limits`, whose words stand on [The rate limit](rate-limit.md#the-spec) | `by`, `mode` and the two kinds of input tokens go. A limit is each tenant's own budget. |
 | The two example specs | Their filter `not-overloaded`, their `used` maps, their ranges of bands and their `mode` are main's. |
 
-The target design also adds words that this page does not have: a block `refusal`, a queue's `limit_percent` and `preemptible`, and a table `view.priority`.
+The target design also adds words that this page does not have: a block `refusal`, a queue's `preemptible`, and a table `view.priority`.
 
 ## The spec
 

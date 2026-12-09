@@ -7,16 +7,14 @@ use super::*;
 /// The engine of the pair's document of these cases ([`pair_presets`],
 /// under a hash index with a boundary at every block and the load limits of
 /// [`pair_load_limits`]) whose admission holds the band -100 in a queue of
-/// its own, which ages and states `order`, or no order.
+/// its own, which states `order` when given.
 fn ordered(order: Option<&str>) -> &'static InProcess {
     let presets = keyed_by_block(pair_presets());
-    // The queue's own longest wait leaves its threshold far off: no
-    // ticket of a case turns starved while the case runs.
+    // The later pair arrives before half the queue's ten-minute wait.
     let mut own = json!({
         "priority": { "min": -100, "max": -100 },
         "size": 8,
         "timeout_ms": 600_000,
-        "starvation_threshold_ms": 599_999,
     });
     if let Some(order) = order {
         own["order"] = json!(order);

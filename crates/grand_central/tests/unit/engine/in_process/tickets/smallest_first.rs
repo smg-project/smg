@@ -1,35 +1,38 @@
 //! The order `smallest-first` inside a band, in the file of tickets: under
 //! a queue's entry that says the word, the smallest ticket of the order's
 //! first band that fits takes its turn, and a tie goes to the earlier one.
-//! A ticket's size is the number its load limits book it by. Nobody passes
-//! a starved ticket, and bands stay strict among themselves.
+//! A ticket's size is the number its load limits book it by. Once the
+//! band's earliest ticket has waited half its queue's longest wait, the
+//! band goes by arrival. The pass stays within the band.
 
 use super::*;
 use crate::engine::framework::admission::BandTerms;
 
-/// The age the cases' entries state: half a second.
+/// Half the one-second wait. From this age no ticket of the band passes
+/// one that waited it.
 const AGE: Duration = Duration::from_millis(500);
 
 /// The most tokens a part states and still fits the cases' rooms
 /// ([`ordering`]).
 const FITS: u32 = 8;
 
-/// One entry for the bands from `bands.0` to `bands.1`, which ages at half
-/// a second, reserves nothing and states `queue_order`.
+/// An entry for `bands` that reads the room whole and states `queue_order`.
+/// Its longest wait is one second and it states no starvation threshold.
+/// Its order reads [`AGE`] as half that wait.
 fn entry(bands: (i32, i32), queue_order: QueueOrder) -> BandTerms {
     BandTerms {
         bands,
-        queue_timeout_ms: 10_000,
-        starvation_threshold_ms: 500,
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
         queue_size: 64,
-        reserved_share: 0.0,
+        limit_percent: 100,
         queue_order,
     }
 }
 
 /// A document whose one room has no free place, takes a part of eight
 /// tokens at the most ([`FITS`]) and holds 64 tickets. It lists an entry
-/// for each range of `entries`, with the entry's order.
+/// for each range of `entries`, with the wait and order of [`entry`].
 fn ordering(entries: &[((i32, i32), QueueOrder)]) -> Spec {
     let listed = entries.iter().map(|&(bands, order)| entry(bands, order));
     let pool = Pool {
@@ -44,8 +47,8 @@ fn ordering(entries: &[((i32, i32), QueueOrder)]) -> Spec {
     Spec::default().with(ADMISSION, MODEL, pool)
 }
 
-/// The cases' document: one entry for the band -100, which says
-/// `smallest-first`.
+/// The cases' document has one [`entry`] for band -100. It goes by
+/// `smallest-first` until its earliest ticket has waited half a second.
 fn smallest_first() -> Spec {
     ordering(&[((-100, -100), QueueOrder::SmallestFirst)])
 }
@@ -380,12 +383,11 @@ fn beyond_its_32_smallest_the_bands_earliest_ticket_is_tried() {
     assert_eq!(spec.pool().booked.get(), 1, "the earliest one's part");
 }
 
-/// Nobody passes a starved ticket. At its threshold the band's earliest
-/// ticket is starved: it is tried first, and where it does not fit no pass
-/// by size runs, so the band is `fifo`. A millisecond under that age a
-/// smaller ticket passes it.
+/// At half its longest wait the band's earliest ticket goes by arrival.
+/// It does not fit, so both tickets wait and no pass by size runs.
+/// A millisecond earlier the smaller ticket passes it.
 #[test]
-fn nobody_passes_a_starved_ticket() {
+fn nobody_passes_a_ticket_that_waited_half_its_wait() {
     let spec = smallest_first();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let first = filed(&tickets, &spec, &large(-100, 1), now);
@@ -394,13 +396,17 @@ fn nobody_passes_a_starved_ticket() {
 
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, small), None, "the first one is starved");
+    assert_eq!(stands(&tickets, small), None, "half the wait");
     assert_eq!(stands(&tickets, first), None, "and it does not fit");
     assert_eq!(looks(&spec), looked, "no look is taken behind it");
 
     let under = now + AGE - Duration::from_millis(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
-    assert_eq!(stands(&tickets, small), Some(Wait::Now), "not starved yet");
+    assert_eq!(
+        stands(&tickets, small),
+        Some(Wait::Now),
+        "under half the wait"
+    );
 }
 
 /// Bands stay strict: where no ticket of the order's first band fits, no
@@ -483,18 +489,18 @@ fn a_booking_lost_behind_a_pass_is_not_tried_again_by_arrival() {
     assert_eq!(spec.pool().booked.get(), 3);
 }
 
-/// Nobody passes a starved ticket that stands behind a younger one. An
-/// older leader's number is filed ahead of the tickets that this leader
-/// minted, and its wait in this file starts at that filing: so it stands
-/// first, and the ticket behind it waited longer. It is not filed by size,
-/// and while it stands first no pass by size runs. Once it went, the band
-/// goes by size again.
+/// Nobody passes a ticket that waited half its wait and stands behind a
+/// younger one. An older leader's number is filed ahead of the tickets
+/// that this leader minted, and its wait in this file starts at that
+/// filing: so it stands first, and the ticket behind it waited longer. It
+/// is not filed by size, and while it stands first no pass by size runs.
+/// Once it went, the band goes by size again.
 #[test]
-fn nobody_passes_a_starved_ticket_behind_an_older_leaders_number() {
+fn nobody_passes_a_ticket_that_waited_half_its_wait_behind_an_older_leaders_number() {
     let spec = smallest_first();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let half = AGE / 2;
-    let starved = filed(&tickets, &spec, &under_a_term(large(-100, 1)), now);
+    let second = filed(&tickets, &spec, &under_a_term(large(-100, 1)), now);
     let came_back = Asked {
         ticket: Some(OLDER),
         ..under_a_term(large(-100, 2))
@@ -507,7 +513,7 @@ fn nobody_passes_a_starved_ticket_behind_an_older_leaders_number() {
 
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    for id in [first, starved, small] {
+    for id in [first, second, small] {
         assert_eq!(stands(&tickets, id), None, "nobody passes the second");
     }
     assert_eq!(looks(&spec), looked, "no pass by size runs");
@@ -518,7 +524,75 @@ fn nobody_passes_a_starved_ticket_behind_an_older_leaders_number() {
     let under = now + AGE - Duration::from_millis(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
     assert_eq!(stands(&tickets, small), Some(Wait::Now), "by size again");
-    assert_eq!(stands(&tickets, starved), None, "it does not fit");
+    assert_eq!(stands(&tickets, second), None, "it does not fit");
+}
+
+/// A ticket that is not filed by size holds the pass by size back while
+/// it stands first, and goes by its arrival. Behind its turn the band
+/// goes by size again, in the same turn: with room for two, the smaller
+/// of the two tickets behind it takes the place that is left. By arrival
+/// the larger one went, which came earlier.
+#[test]
+fn the_band_goes_by_size_again_behind_a_ticket_that_is_not_filed_by_size() {
+    let spec = smallest_first();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let six = filed(&tickets, &spec, &under_a_term(of_size(-100, 1, 6)), now);
+    let came_back = Asked {
+        ticket: Some(OLDER),
+        ..under_a_term(of_size(-100, 2, 4))
+    };
+    let first = filed(&tickets, &spec, &came_back, now);
+    assert_eq!(first, OLDER, "it keeps its number, ahead of the other");
+    let two = filed(&tickets, &spec, &under_a_term(of_size(-100, 3, 2)), now);
+
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now), "by its arrival");
+    assert_eq!(stands(&tickets, two), Some(Wait::Now), "the smallest");
+    assert_eq!(stands(&tickets, six), None, "the room is full");
+}
+
+/// A turn of the pass that takes the band's earliest ticket may leave one
+/// first that is not filed by size. The pass ends there, and that ticket
+/// goes by its arrival ahead of the pass's next turn: while such a ticket
+/// is the band's earliest, no pass by size runs. Here it was filed while
+/// its band's entry said another order, between two tickets filed by
+/// size, and room opens for two. The smallest ticket is the band's
+/// earliest and goes first. The one behind it goes by arrival then, ahead
+/// of the third, which is smaller.
+#[test]
+fn a_turn_of_the_pass_that_leaves_a_ticket_not_filed_by_size_first_ends_it() {
+    let (spec, plain) = (smallest_first(), ordering(&[]));
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let two = filed(&tickets, &spec, &of_size(-100, 1, 2), now);
+    let four = filed(&tickets, &plain, &of_size(-100, 2, 4), now);
+    let three = filed(&tickets, &spec, &of_size(-100, 3, 3), now);
+
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, two), Some(Wait::Now), "the smallest");
+    assert_eq!(stands(&tickets, four), Some(Wait::Now), "by its arrival");
+    assert_eq!(stands(&tickets, three), None, "the room is full");
+}
+
+/// A filing's pass by size may end at a ticket not filed by size that its
+/// own turn left first. The filing then goes on as a turn does: that
+/// ticket goes by its arrival, and the band goes by size again behind it.
+/// A ticket filed by size waits ahead of one that is not, and room for
+/// three stands open where a third request files: all three go under that
+/// filing.
+#[test]
+fn a_filings_pass_that_ends_at_a_ticket_not_filed_by_size_goes_on_as_a_turn_does() {
+    let (spec, plain) = (smallest_first(), ordering(&[]));
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let two = filed(&tickets, &spec, &of_size(-100, 1, 2), now);
+    let four = filed(&tickets, &plain, &of_size(-100, 2, 4), now);
+
+    spec.pool().free.set(3);
+    let three = filed(&tickets, &spec, &of_size(-100, 3, 3), now);
+    assert_eq!(stands(&tickets, two), Some(Wait::Now), "the smallest");
+    assert_eq!(stands(&tickets, four), Some(Wait::Now), "by its arrival");
+    assert_eq!(stands(&tickets, three), Some(Wait::Now), "by size again");
 }
 
 /// An older leader's number that comes back with no ticket of its band
@@ -546,26 +620,27 @@ fn an_older_leaders_number_with_no_ticket_behind_it_is_filed_by_size() {
 /// number that the same leader mints past the wrap stands ahead of the
 /// tickets it minted before. Such a number is not filed by size, and no
 /// ticket behind it that has one of its band behind it is: the band goes
-/// by arrival, and nobody passes the starved ticket by its size.
+/// by arrival, and nobody passes the ticket that waited half its wait by
+/// its size.
 #[test]
-fn nobody_passes_a_starved_ticket_behind_a_number_past_the_wrap() {
+fn nobody_passes_a_ticket_that_waited_half_its_wait_behind_a_wrapped_number() {
     let spec = smallest_first();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let half = AGE / 2;
     // The next number that the file mints is its term's last.
     tickets.file.lock().issued = (1 << LeaseId::MINTED_UNDER) - 2;
-    let starved = filed(&tickets, &spec, &under_a_term(large(-100, 1)), now);
+    let last = filed(&tickets, &spec, &under_a_term(large(-100, 1)), now);
     let first = under_a_term(large(-100, 2));
     let first = filed(&tickets, &spec, &first, now + half);
-    assert!(first < starved, "the count wrapped: it stands ahead");
+    assert!(first < last, "the count wrapped: it stands ahead");
     let small = under_a_term(of_size(-100, 3, 2));
     let small = filed(&tickets, &spec, &small, now + half);
-    assert!(small < starved, "it stands ahead of it too");
+    assert!(small < last, "it stands ahead of it too");
     let looked = looks(&spec);
 
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    for id in [first, starved, small] {
+    for id in [first, last, small] {
         assert_eq!(stands(&tickets, id), None, "nobody passes the last");
     }
     assert_eq!(looks(&spec), looked, "no pass by size runs");
@@ -787,8 +862,8 @@ fn a_pushed_spec_that_says_the_word_orders_the_tickets_on_file() {
 /// every age behind it. Here the first ticket was issued behind the second
 /// one: by half the age, as an older leader's number is, and by half a
 /// millisecond, as two requests that file at once are. So no pass by size
-/// runs while it stands first, and nobody passes the second one, which is
-/// starved.
+/// runs while it stands first, and nobody passes the second one, which
+/// waited half its wait.
 #[test]
 fn a_pushed_spec_files_no_ticket_by_size_ahead_of_one_that_waited_longer() {
     for behind in [AGE / 2, Duration::from_micros(500)] {
@@ -796,7 +871,7 @@ fn a_pushed_spec_files_no_ticket_by_size_ahead_of_one_that_waited_longer() {
         let (tickets, now) = (Tickets::default(), Instant::now());
         let first = large(-100, 1);
         let first = held(tickets.admit(&first, fifo.pool(), &fifo, now + behind));
-        let starved = held(tickets.admit(&large(-100, 2), fifo.pool(), &fifo, now));
+        let second = held(tickets.admit(&large(-100, 2), fifo.pool(), &fifo, now));
         let small = of_size(-100, 3, 2);
         let small = held(tickets.admit(&small, fifo.pool(), &fifo, now + behind));
 
@@ -806,7 +881,7 @@ fn a_pushed_spec_files_no_ticket_by_size_ahead_of_one_that_waited_longer() {
 
         spec.pool().free.set(1);
         wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-        for id in [first, starved, small] {
+        for id in [first, second, small] {
             assert_eq!(stands(&tickets, id), None, "nobody passes the second");
         }
         assert_eq!(looks(&spec), looked, "no pass by size runs");
@@ -818,7 +893,8 @@ fn a_pushed_spec_files_no_ticket_by_size_ahead_of_one_that_waited_longer() {
 /// under the word counts its wait from no earlier than the issue of the
 /// ticket just ahead of it in its band. So number and issue agree along
 /// the band, and the earliest ticket's age answers for every age behind
-/// it: the second ticket is starved when the first one is, and no sooner.
+/// it: the second ticket is passed no more when the first one is, and no
+/// sooner.
 #[test]
 fn a_filing_counts_its_wait_from_no_earlier_than_the_ticket_ahead() {
     let spec = smallest_first();
@@ -838,21 +914,25 @@ fn a_filing_counts_its_wait_from_no_earlier_than_the_ticket_ahead() {
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + later + AGE);
     for id in [first, second, small] {
-        assert_eq!(stands(&tickets, id), None, "both are starved together");
+        assert_eq!(stands(&tickets, id), None, "both waited half their wait");
     }
     assert_eq!(looks(&spec), looked, "no pass by size runs");
 
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
-    assert_eq!(stands(&tickets, small), Some(Wait::Now), "none is starved");
+    assert_eq!(
+        stands(&tickets, small),
+        Some(Wait::Now),
+        "under half the wait"
+    );
 }
 
 /// A request that a later document lends files ahead of that document's
 /// push, under its own entries. Here they say `fifo`, so no filing by size
 /// raises its ticket's issue: its filing does, to the issue of the ticket
 /// just ahead of it, where the order keeps tickets by size. So number and
-/// issue agree along the band here too: the second ticket is starved when
-/// the first one is, and no sooner, as a ticket filed under the word is.
-/// Its longest wait still counts from its own filing.
+/// issue agree along the band here too: the second ticket is passed no
+/// more when the first one is, and no sooner, as a ticket filed under the
+/// word is. Its longest wait still counts from its own filing.
 #[test]
 fn a_later_documents_filing_counts_its_wait_from_no_earlier_than_the_ticket_ahead() {
     let spec = smallest_first();
@@ -874,7 +954,31 @@ fn a_later_documents_filing_counts_its_wait_from_no_earlier_than_the_ticket_ahea
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + later + AGE);
     for id in [first, second, small] {
-        assert_eq!(stands(&tickets, id), None, "both are starved together");
+        assert_eq!(stands(&tickets, id), None, "both waited half their wait");
     }
     assert_eq!(looks(&spec), looked, "no pass by size runs");
+}
+
+/// A request that a later document lends files into a band none of whose
+/// tickets waits by size, while another band of its order keeps tickets by
+/// size. Its ticket bears its own clock: the raise is the band's own. Only
+/// a band whose pass asks its earliest ticket for the ages behind it
+/// raises a filing's issue.
+#[test]
+fn a_later_documents_filing_keeps_its_own_clock_in_a_band_with_no_ticket_by_size() {
+    let mixed = [
+        ((-100, -100), QueueOrder::Fifo),
+        ((-50, -50), QueueOrder::SmallestFirst),
+    ];
+    let (spec, pushed) = (ordering(&mixed), ordering(&mixed).later());
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let later = Duration::from_millis(2);
+    filed(&tickets, &spec, &large(-50, 1), now + later);
+    filed(&tickets, &spec, &large(-100, 2), now + later);
+    let second = filed(&tickets, &pushed, &large(-100, 3), now);
+    assert!(!none_by_size(&tickets), "the other band keeps its ticket");
+
+    let file = tickets.file.lock();
+    let issued = file.tickets.get(&second).map(|ticket| ticket.issued);
+    assert_eq!(issued, Some(now), "no pass asks its band's earliest ticket");
 }

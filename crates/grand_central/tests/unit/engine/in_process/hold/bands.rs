@@ -1,8 +1,8 @@
 //! A queue's own words in a host's own process, from the document to the
 //! ticket: the queue of an admission's scheduler that takes a request's
 //! band states the wait its ticket is told and the size that sheds the
-//! next, and a queue's reserve keeps its share of every load limit from
-//! the bands under it, until a ticket of theirs is starved.
+//! next, and a queue's own ceiling (`limit_percent`) keeps its bands to
+//! that part of every load limit, until a ticket of theirs is starved.
 
 use std::time::Duration;
 
@@ -123,20 +123,20 @@ fn the_count_of_an_entrys_own_cap_is_told_where_an_entry_is_listed() {
 }
 
 /// `document`, whose admission `batch` holds its bands in two queues of
-/// its one queue's size and wait: the bands from -10 to -1, which reserve
-/// half of every load limit, and the bands under them.
-fn reserving(document: PolicySpec) -> PolicySpec {
+/// its one queue's size and wait: the bands from -10 to -1, which read
+/// every load limit whole, and the bands under them, which read half.
+fn lowered(document: PolicySpec) -> PolicySpec {
     let batch = document.admissions.get("batch").expect("the admission");
     let scheduler = batch.scheduler.as_ref().expect("a scheduler");
     let (size, wait) = (scheduler.queues[0].size, scheduler.queues[0].timeout_ms);
     let queues = json!([
-        { "priority": { "max": -11 }, "size": size, "timeout_ms": wait },
         {
-            "priority": { "min": -10, "max": -1 },
+            "priority": { "max": -11 },
             "size": size,
             "timeout_ms": wait,
-            "reserved_share": 0.5,
+            "limit_percent": 50,
         },
+        { "priority": { "min": -10, "max": -1 }, "size": size, "timeout_ms": wait },
     ]);
     queued(document, queues)
 }
@@ -154,17 +154,17 @@ fn counted_in(engine: &InProcess, band: Option<i32>, result: AdmissionResult) ->
     count
 }
 
-/// A queue's reserve keeps its share of every load limit from the bands
-/// under the queue. A request of such a band takes a ticket at its band's
-/// ceiling, while the load limit's use is under its whole ceiling, and a
-/// request of the queue's own band is placed at once into the reserve. The
+/// A queue's own ceiling keeps its bands to that part of every load limit.
+/// A request of such a band takes a ticket at its band's ceiling, while the
+/// load limit's use is under its whole ceiling, and a request of a band
+/// over the queue is placed at once into the room over that ceiling. The
 /// ticket's turn comes where the use falls under its band's ceiling.
 #[tokio::test]
-async fn a_band_under_a_reserve_waits_while_the_reserve_takes_the_band_over_it() {
+async fn a_band_waits_at_its_queues_own_ceiling_while_a_band_over_it_takes_the_rest() {
     // Two workers of two sends each: the load limit's ceiling is four, and
-    // the bands under the queue read two of it.
+    // the lower queue's bands read two of it.
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
-    let engine = hosted(&reserving(holding(stock("round_robin"), 1, load_limits, 3)));
+    let engine = hosted(&lowered(holding(stock("round_robin"), 1, load_limits, 3)));
     let members = PublishedList::new(pool(2));
     let place = |priority: i32, ticket: Option<Ticket>| {
         let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
@@ -176,15 +176,15 @@ async fn a_band_under_a_reserve_waits_while_the_reserve_takes_the_band_over_it()
         panic!("the band's ceiling is two: {waits:?}");
     };
     assert_eq!(held(engine).0, [2.0], "half of the load limit stands free");
-    // The queue's own band reads the whole ceiling, past the ticket.
+    // A band over the queue reads the whole ceiling, past the ticket.
     let high: Vec<_> = (0..2)
-        .map(|_| place(-5, None).expect("the reserve"))
+        .map(|_| place(-5, None).expect("the room over the lower ceiling"))
         .collect();
     assert_eq!(held(engine).0, [4.0]);
     // The band -5 is counted with the bands that have no row of their own.
     assert_eq!(counted_in(engine, None, AdmissionResult::Passed), 2);
 
-    // The reserve empties, and the use stands at the lower band's ceiling.
+    // Those two end, and the use stands at the lower band's ceiling.
     drop(high);
     engine.sweep(Instant::now());
     assert_eq!(held(engine).0, [2.0], "no turn at its band's ceiling");
@@ -197,34 +197,28 @@ async fn a_band_under_a_reserve_waits_while_the_reserve_takes_the_band_over_it()
     drop((placed, low));
 }
 
-/// A starved ticket is tried against each load limit's whole ceiling: no
-/// reserve holds it back. A request over its band's ceiling and under the
-/// load limit's fits nowhere by its band's ceiling, so it takes a ticket
-/// while nothing uses the load limit. At its queue's threshold the
-/// upkeep's pass gives it its turn, into the reserve. The next request of
-/// the band finds the load limit crossed for its band, and its ticket
-/// takes the rest of the reserve the same way.
+/// A starved ticket is tried against each load limit's whole ceiling: its
+/// queue's own ceiling does not hold it back. A request over its band's
+/// ceiling and under the load limit's fits nowhere by its band's ceiling,
+/// so it takes a ticket while nothing uses the load limit. At its queue's
+/// threshold the upkeep's pass gives it its turn, into the room over that
+/// ceiling. The next request of the band finds the load limit crossed for
+/// its band, and its ticket takes the rest of that room the same way.
 #[tokio::test]
-async fn a_starved_ticket_takes_the_room_a_reserve_keeps_from_its_band() {
+async fn a_starved_ticket_takes_the_room_over_its_queues_own_ceiling() {
     // One worker of two sends: the load limit's ceiling is two. The bands
-    // from -10 to -1 reserve three quarters of it, so the bands under them
-    // read half a send. The band -100 ages at a tenth of a second.
+    // from -10 to -1 read it whole, and each queue under them reads a
+    // quarter of it: half a send. The band -100 ages at a tenth of a
+    // second.
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
+    let quarter = |priority: Value| json!({ "priority": priority, "size": 3, "timeout_ms": 1000, "limit_percent": 25 });
+    let mut ageing = quarter(json!({ "min": -100, "max": -100 }));
+    ageing["starvation_threshold_ms"] = json!(100);
     let queues = json!([
-        { "priority": { "max": -101 }, "size": 3, "timeout_ms": 1000 },
-        {
-            "priority": { "min": -100, "max": -100 },
-            "size": 3,
-            "timeout_ms": 1000,
-            "starvation_threshold_ms": 100,
-        },
-        { "priority": { "min": -99, "max": -11 }, "size": 3, "timeout_ms": 1000 },
-        {
-            "priority": { "min": -10, "max": -1 },
-            "size": 3,
-            "timeout_ms": 1000,
-            "reserved_share": 0.75,
-        },
+        quarter(json!({ "max": -101 })),
+        ageing,
+        quarter(json!({ "min": -99, "max": -11 })),
+        { "priority": { "min": -10, "max": -1 }, "size": 3, "timeout_ms": 1000 },
     ]);
     let document = queued(holding(stock("round_robin"), 1, load_limits, 3), queues);
     let engine = hosted(&document);
@@ -245,15 +239,15 @@ async fn a_starved_ticket_takes_the_room_a_reserve_keeps_from_its_band() {
     };
     let age = Duration::from_millis(100);
 
-    // A pass that finds the ticket under its threshold: the reserve stays
-    // free, though nothing uses the load limit.
+    // A pass that finds the ticket under its threshold: the room over its
+    // band's ceiling stays free, though nothing uses the load limit.
     let (first, ahead, behind) = issue();
     engine.sweep(ahead);
     assert_eq!(held(engine).0, [0.0], "no turn by its band's ceiling");
     // Starved, it books under the whole ceiling.
     engine.sweep(behind + age);
     assert_eq!(engine.turn(first).await, Turn::Now);
-    assert_eq!(held(engine).0, [1.0], "into the reserve");
+    assert_eq!(held(engine).0, [1.0], "over its band's ceiling");
     let placed = place(Some(first)).expect("its turn came");
 
     // The use stands over the band's ceiling now, and the next ticket's
@@ -262,31 +256,31 @@ async fn a_starved_ticket_takes_the_room_a_reserve_keeps_from_its_band() {
     assert_eq!(held(engine).0, [1.0], "crossed for its band");
     engine.sweep(later + age);
     assert_eq!(engine.turn(next).await, Turn::Now);
-    assert_eq!(held(engine).0, [2.0], "the rest of the reserve");
+    assert_eq!(held(engine).0, [2.0], "the rest of the load limit");
     let taken = place(Some(next)).expect("its turn came");
     drop((placed, taken));
 }
 
 /// The room's look says what its booking says over real load limits of
 /// each kind that the room's one dispatch tells apart
-/// ([`Room::candidate`], [`Room::book`]): with a queue's reserve over the
-/// part's band and with none, under a load limit that reads a request's
-/// whole prompt and under one that reads its tokens left to prefill. Both
-/// read the reserve: a part that fits the load limit's ceiling and not the
-/// lower band's holds for the queue's own band alone. Both read the size:
-/// a long prompt with few tokens left holds where the load limit reads
-/// those tokens.
+/// ([`Room::candidate`], [`Room::book`]): with a queue's own ceiling for
+/// the part's band and with none, under a load limit that reads a
+/// request's whole prompt and under one that reads its tokens left to
+/// prefill. Both read that ceiling: a part that fits the load limit's
+/// ceiling and not the lower band's holds for a band over that queue
+/// alone. Both read the size: a long prompt with few tokens left holds
+/// where the load limit reads those tokens.
 #[test]
 fn a_rooms_look_says_what_its_booking_says_over_each_kind_of_load_limit() {
     // One answer of a fresh room, by the look or by the booking. Two
     // workers of 1,000 tokens each: the load limit's ceiling is 2,000, and
-    // the bands under a reserve read 1,000 of it. A first request of the
-    // band -5 has the model's list asked, and books 600.
-    let answer = |term: &str, reserves: bool, part: Part, band: i32, look: bool| {
+    // the bands of a queue that states half read 1,000 of it. A first
+    // request of the band -5 has the model's list asked, and books 600.
+    let answer = |term: &str, halved: bool, part: Part, band: i32, look: bool| {
         let load_limits = json!([{ "used": { term: 1 }, "capacity_per_worker": 1000 }]);
         let mut document = holding(stock("round_robin"), 1, load_limits, 3);
-        if reserves {
-            document = reserving(document);
+        if halved {
+            document = lowered(document);
         }
         let engine = hosted(&document);
         let members = PublishedList::new(pool(2));
@@ -322,22 +316,23 @@ fn a_rooms_look_says_what_its_booking_says_over_each_kind_of_load_limit() {
         part(1500, 300),
     ];
     for term in ["sent.tokens", "sent.uncached_tokens"] {
-        for reserves in [false, true] {
+        for halved in [false, true] {
             for band in [-100, -5] {
                 for part in parts {
-                    let looked = answer(term, reserves, part, band, true);
-                    let booked = answer(term, reserves, part, band, false);
+                    let looked = answer(term, halved, part, band, true);
+                    let booked = answer(term, halved, part, band, false);
                     let (tokens, left) = (part.tokens, part.uncached);
                     assert_eq!(
                         looked, booked,
-                        "{term}, reserve {reserves}, band {band}: {tokens} with {left} left"
+                        "{term}, halved {halved}, band {band}: {tokens} with {left} left"
                     );
                 }
             }
         }
     }
     for look in [true, false] {
-        // The reserve: 600 and 500 are over the lower band's 1,000 alone.
+        // The queue's own ceiling: 600 and 500 are over the lower band's
+        // 1,000 alone.
         let whole = part(500, 500);
         assert!(!answer("sent.tokens", true, whole, -100, look), "{look}");
         assert!(answer("sent.tokens", true, whole, -5, look), "{look}");
@@ -361,22 +356,17 @@ fn a_rooms_look_says_what_its_booking_says_over_each_kind_of_load_limit() {
     }
 }
 
-/// Under `count-only` a reserve holds nothing and is counted: a request of
-/// a band under the queue that finds its band's ceiling full is placed at
-/// once and counted `would-hold`, while the load limit's use is under its
-/// whole ceiling. A request of the queue's own band passes into the
-/// reserve.
+/// Under `count-only` a queue's own ceiling holds nothing and is counted:
+/// a request of the queue's band that finds its band's ceiling full is
+/// placed at once and counted `would-hold`, while the load limit's use is
+/// under its whole ceiling. A request of a band over the queue passes into
+/// the room over that ceiling.
 #[test]
-fn a_reserve_under_count_only_counts_what_it_would_hold_and_places_it() {
+fn a_queues_own_ceiling_under_count_only_counts_what_it_would_hold_and_places_it() {
     // Two workers of two sends each: the load limit's ceiling is four, and
-    // the bands under the queue read two of it.
+    // the lower queue's bands read two of it.
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }]);
-    let engine = log_hosted(&reserving(logging(
-        stock("round_robin"),
-        1,
-        load_limits,
-        1.0,
-    )));
+    let engine = log_hosted(&lowered(logging(stock("round_robin"), 1, load_limits, 1.0)));
     let members = PublishedList::new(pool(2));
     let place = |priority: i32| {
         let request = request(priority, 0, None, WorkerLists::Single(members.lent()));
@@ -399,16 +389,16 @@ fn a_reserve_under_count_only_counts_what_it_would_hold_and_places_it() {
     drop((sent, over, high));
 }
 
-/// A request whose part is over its band's ceiling alone takes no reserved
-/// room: it waits, on an idle pool too, and a request of the queue's own
-/// band is placed into the reserve past it. Only a part over the load
+/// A request whose part is over its band's ceiling alone takes no room
+/// over that ceiling: it waits, on an idle pool too, and a request of a
+/// band over its queue is placed past it. Only a part over the load
 /// limit's whole ceiling waits for a quiet pool and passes.
 #[test]
 fn a_request_over_its_bands_ceiling_alone_waits_on_an_idle_pool() {
     // One worker of one send: the load limit's ceiling is one, and the
-    // bands under the queue read half of it, less than one request.
+    // lower queue's bands read half of it, less than one request.
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
-    let engine = hosted(&reserving(holding(stock("round_robin"), 1, load_limits, 3)));
+    let engine = hosted(&lowered(holding(stock("round_robin"), 1, load_limits, 3)));
     let members = PublishedList::new(pool(1));
     let place = |priority: i32| {
         let request = request(priority, 0, None, WorkerLists::Single(members.lent()));
@@ -418,7 +408,7 @@ fn a_request_over_its_bands_ceiling_alone_waits_on_an_idle_pool() {
     let held_at_once = matches!(waits, Err(Unplaced::Held(_)));
     assert!(held_at_once, "half a request's room: {waits:?}");
     assert_eq!(held(engine).0, [0.0], "the whole load limit stands free");
-    let high = place(-5).expect("the reserve");
+    let high = place(-5).expect("the room over the lower ceiling");
     assert_eq!(held(engine).0, [1.0]);
     drop(high);
 }
@@ -428,12 +418,7 @@ fn a_request_over_its_bands_ceiling_alone_waits_on_an_idle_pool() {
 #[test]
 fn a_request_over_its_bands_ceiling_alone_is_counted_would_hold() {
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
-    let engine = log_hosted(&reserving(logging(
-        stock("round_robin"),
-        1,
-        load_limits,
-        1.0,
-    )));
+    let engine = log_hosted(&lowered(logging(stock("round_robin"), 1, load_limits, 1.0)));
     let members = PublishedList::new(pool(1));
     let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
     let placed = engine.place(&request).expect("a placement");
@@ -449,20 +434,20 @@ fn a_request_over_its_bands_ceiling_alone_is_counted_would_hold() {
 
 /// A load limit is crossed and clears for a band by the band's own ceiling.
 /// At its whole ceiling it is crossed for every band, and it clears first
-/// for the bands over the reserve, at the reopen mark of the whole ceiling.
-/// The bands under the reserve wait on, until the use is back at the reopen
-/// mark of their own ceiling.
+/// for the bands that read it whole, at the reopen mark of the whole
+/// ceiling. The bands of the queue that states its own ceiling wait on,
+/// until the use is back at the reopen mark of that ceiling.
 #[tokio::test]
 async fn a_load_limit_clears_for_a_band_at_the_reopen_mark_of_its_own_ceiling() {
     // Four workers of two sends each: the load limit's ceiling is eight,
-    // and it reopens at four. The bands under the queue read four of it,
-    // and reopen at two.
+    // and it reopens at four. The lower queue's bands read four of it, and
+    // reopen at two.
     let load_limits = json!([{
         "used": { "sent.requests": 1 },
         "capacity_per_worker": 2,
         "reopen": 0.5,
     }]);
-    let engine = hosted(&reserving(holding(stock("round_robin"), 1, load_limits, 8)));
+    let engine = hosted(&lowered(holding(stock("round_robin"), 1, load_limits, 8)));
     let members = PublishedList::new(pool(4));
     let place = |priority: i32, ticket: Option<Ticket>| {
         let request = request(priority, 0, ticket, WorkerLists::Single(members.lent()));
@@ -481,7 +466,7 @@ async fn a_load_limit_clears_for_a_band_at_the_reopen_mark_of_its_own_ceiling() 
     let mut low: Vec<_> = (0..4).map(|_| place(-100, None).expect("room")).collect();
     let lower = waits(-100);
     let mut high: Vec<_> = (0..4)
-        .map(|_| place(-5, None).expect("the reserve"))
+        .map(|_| place(-5, None).expect("the room over the lower ceiling"))
         .collect();
     let upper = waits(-5);
     assert_eq!(held(engine).0, [8.0]);
@@ -489,7 +474,7 @@ async fn a_load_limit_clears_for_a_band_at_the_reopen_mark_of_its_own_ceiling() 
     // Over the whole ceiling's reopen mark no ticket's turn comes.
     high.truncate(1);
     assert_eq!(swept(), [5.0], "crossed for every band");
-    // At that mark the load limit clears for the band over the reserve.
+    // At that mark the load limit clears for the band that reads it whole.
     high.clear();
     assert_eq!(swept(), [5.0], "the upper ticket's turn books its part");
     assert_eq!(engine.turn(upper).await, Turn::Now);
@@ -497,7 +482,7 @@ async fn a_load_limit_clears_for_a_band_at_the_reopen_mark_of_its_own_ceiling() 
     // Under the lower band's ceiling and over its reopen mark, the lower
     // ticket waits on.
     low.truncate(2);
-    assert_eq!(swept(), [3.0], "crossed for the bands under the reserve");
+    assert_eq!(swept(), [3.0], "crossed for the lower queue's bands");
     // At its own reopen mark its turn comes.
     low.truncate(1);
     assert_eq!(swept(), [3.0], "the lower ticket's turn books its part");

@@ -5,19 +5,17 @@
 use super::*;
 
 /// The engine of a document whose admission holds the band -100 in a
-/// queue of its own, which ages and states `order`. Its one load limit
+/// queue of its own, which states `order`. Its one load limit
 /// reads the tokens sent: two workers of a hundred tokens each.
 fn ordered(order: &str) -> &'static InProcess {
     let load_limits = json!([{ "used": { "sent.tokens": 1 }, "capacity_per_worker": 100 }]);
-    // The queue's own longest wait leaves its threshold far off: no
-    // ticket of a case turns starved while the case runs.
+    // Half the queue's wait is five minutes. The case opens room before then.
     let queues = json!([
         { "priority": { "max": -101 }, "size": 3, "timeout_ms": 1000 },
         {
             "priority": { "min": -100, "max": -100 },
             "size": 3,
             "timeout_ms": 600_000,
-            "starvation_threshold_ms": 599_999,
             "order": order,
         },
         { "priority": { "min": -99, "max": -1 }, "size": 3, "timeout_ms": 1000 },

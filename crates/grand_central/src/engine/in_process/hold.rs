@@ -807,12 +807,12 @@ fn step_as<'m>(
             );
         }
     } else if ticket.is_none() && load_limits.hold().entries.banded() {
-        // An admission whose entries reserve room, or may put a request
-        // out, is never open by that word ([`LoadLimits::open`]): its
-        // request is judged here, by its band's own ceiling
-        // ([`under_reserve`]). Any other admission reads the entries' word
-        // behind a latch that is not open, and none where it is.
-        let (booked, fits) = under_reserve(load_limits, part, booked_on, keeps, facts);
+        // An admission of which a queue states a ceiling of its own, or
+        // may put a request out, is never open by that word
+        // ([`LoadLimits::open`]): its request is judged here, by its band's
+        // own ceiling ([`by_band`]). Any other admission reads the entries'
+        // word behind a latch that is not open, and none where it is.
+        let (booked, fits) = by_band(load_limits, part, booked_on, keeps, facts);
         if fits {
             return passed(
                 load_limits,
@@ -881,39 +881,40 @@ fn judged(load_limits: &LoadLimits, part: impl Booked, pools: u8, keeps: bool) -
     (booked, booked || (!keeps && load_limits.fits(part, pools)))
 }
 
-/// [`judged`] of the request of `facts` under an admission whose entries
-/// reserve room (`reserved_share`): its part is read under its band's own
-/// ceiling on every load limit ([`Under`]), behind the band's own word of
-/// the latch ([`LoadLimits::open_at`]). So a load limit that is crossed for
-/// the bands under a reserve passes a band over it. Out of line and cold:
-/// the step stands in line at each caller, and the hint lays this call's
-/// arm out of the road of a request whose admission reserves nothing, which
-/// holds no instruction of a level.
+/// [`judged`] of the request of `facts` under an admission of which a
+/// queue states a ceiling of its own (`limit_percent`): its part is read
+/// under its band's own ceiling on every load limit ([`Under`]), behind
+/// the band's own word of the latch ([`LoadLimits::open_at`]). So a load
+/// limit that is crossed at a lower ceiling alone passes a band of a
+/// higher one. Out of line and cold: the step stands in line at each
+/// caller, and the hint lays this call's arm out of the road of a request
+/// whose admission states no such ceiling, which holds no instruction of a
+/// level.
 ///
 /// The request of an admission whose entries may put a placed request out
 /// takes the same arm, and is judged apart ([`under_right`]).
 #[cold]
 #[inline(never)]
-fn under_reserve(
+fn by_band(
     load_limits: &LoadLimits,
     part: Part,
     pools: u8,
     keeps: bool,
     facts: &RequestFacts<'_>,
 ) -> (bool, bool) {
-    // The entries reserve room, or may put a request out, or both: the
-    // step read that as one word. The second kind is judged apart, and a
-    // request under a reserve alone reads its level with no second test
-    // of that word.
+    // A queue states a ceiling of its own, or may put a request out, or
+    // both: the step read that as one word. The second kind is judged
+    // apart, and a request under the first alone reads its level with no
+    // second test of that word.
     let entries = &load_limits.hold().entries;
     if entries.puts_out() {
         return under_right(load_limits, part, pools, keeps, facts);
     }
-    let level = entries.level_under(facts.priority);
+    let level = entries.lowered_level(facts.priority);
     by_level(load_limits, part, pools, keeps, level)
 }
 
-/// The judgment of [`under_reserve`] for a request whose band stands at
+/// The judgment of [`by_band`] for a request whose band stands at
 /// `level`: behind that level's word of the latch, under its ceiling.
 #[inline(always)]
 fn by_level(
@@ -934,11 +935,11 @@ fn by_level(
     }
 }
 
-/// [`under_reserve`] under entries that may put a placed request out
+/// [`by_band`] under entries that may put a placed request out
 /// (`can_preempt`): such an admission is never open by its latch's one
 /// word either. The request is judged by its band's own ceiling, at the
-/// level the entries' reserves give it, and at the highest where none
-/// reserves.
+/// level its queue's `limit_percent` gives it, and at the highest where
+/// no queue states one.
 ///
 /// A request whose part stands booked is offered to the list of the
 /// requests an arrival may put out, under its own seed

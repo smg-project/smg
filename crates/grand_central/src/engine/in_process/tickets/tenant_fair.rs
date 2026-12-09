@@ -29,6 +29,7 @@ use std::{
     cmp::Reverse,
     collections::{btree_map, hash_map, BTreeMap, VecDeque},
     ops::Bound,
+    time::Instant,
 };
 
 use rustc_hash::FxHashMap;
@@ -96,6 +97,15 @@ pub(super) struct Rings {
     tenants: FxHashMap<u64, u64>,
     /// How many times a tenant joined a ring's back.
     joined: u64,
+    /// The latest issue of a ticket that joined a line, by its band: no
+    /// ticket that waits in a line of the band bears a later one. A
+    /// filing under the word reads it to know whether a ticket ahead of
+    /// it may bear a later issue than its own ([`Self::issued`]). A
+    /// band's own: no pass asks one band's ticket for another band's
+    /// age. It goes with the last line of its band's ring
+    /// ([`Self::leave`]), so the rings keep one for no more bands than
+    /// hold a line.
+    latest: BTreeMap<i32, Instant>,
 }
 
 impl Rings {
@@ -109,6 +119,58 @@ impl Rings {
     /// pushed document ([`Order::keep_waiting`]).
     pub(super) fn is_empty(&self) -> bool {
         self.tenants.is_empty()
+    }
+
+    /// Whether the ring of `band` holds a line: one search.
+    pub(super) fn holds(&self, band: i32) -> bool {
+        Self::any_of(&self.lines, band)
+    }
+
+    /// Whether `lines` holds a line of the ring of `band`: one search.
+    fn any_of(lines: &BTreeMap<(i32, u64), Line>, band: i32) -> bool {
+        let ring = (band, u64::MIN)..=(band, u64::MAX);
+        lines.range(ring).next().is_some()
+    }
+
+    /// Whether the ticket of number `id` stands in a line: one lookup.
+    #[inline(always)]
+    pub(super) fn lined(&self, id: u64) -> bool {
+        self.tenants.contains_key(&id)
+    }
+
+    /// Whether a ticket in a line of `band` may bear a later issue than
+    /// `issued`: the band's latest is later. Two requests that file at
+    /// once read their clocks ahead of the file's lock, so the later
+    /// filing may bear the earlier instant. The answer is no more than a
+    /// leave to search: the ticket that bore the latest issue may wait
+    /// no more, and a filing is raised by a ticket that waits ahead of
+    /// it alone ([`Order::lined_ahead`]). A line of another band says
+    /// nothing.
+    #[inline(always)]
+    pub(super) fn later_than(&self, band: i32, issued: Instant) -> bool {
+        let latest = self.latest.get(&band);
+        latest.is_some_and(|&latest| latest > issued)
+    }
+
+    /// [`Self::later_than`] for a ticket of `band` that joined a line,
+    /// whose filing left it the issue `issued`. Where the band's latest
+    /// is no later, that issue is the band's latest from here, and
+    /// nothing is searched: one lookup by the band a filing. Where it is
+    /// later it stands: the ticket's own issue ends no later, raised or
+    /// not.
+    #[inline(always)]
+    pub(super) fn issued(&mut self, band: i32, issued: Instant) -> bool {
+        match self.latest.get_mut(&band) {
+            Some(latest) if *latest > issued => true,
+            Some(latest) => {
+                *latest = issued;
+                false
+            }
+            None => {
+                self.latest.insert(band, issued);
+                false
+            }
+        }
     }
 
     /// Only the tickets that `waits` names stay, each by its band and its
@@ -156,7 +218,8 @@ impl Rings {
     /// the ring's back by a turn of the ring alone ([`Self::back`]), and
     /// not where its ticket's turn came starved, its host gave the ticket
     /// up, or the ticket waited its longest. A ticket that stands in no
-    /// line leaves none: one lookup.
+    /// line leaves none: one lookup. The last line of a band's ring takes
+    /// the band's latest issue with it: one search where a line goes.
     pub(super) fn leave(&mut self, band: i32, id: u64) {
         let Some(tenant) = self.tenants.remove(&id) else {
             return;
@@ -170,6 +233,12 @@ impl Rings {
         if !line.get_mut().leave(id) {
             line.remove();
             place.remove();
+            // The band's latest issue goes with the last line of its
+            // ring: the band's next ticket files behind no ticket in a
+            // line.
+            if !Self::any_of(&self.lines, band) {
+                self.latest.remove(&band);
+            }
         }
     }
 
@@ -241,23 +310,38 @@ impl Chooses for TenantFair {
     const EVERY_TURN: bool = true;
 
     /// Nothing of the ring is read here: the first look reads its front.
-    /// The band's earliest ticket is asked whether it stands in a line.
-    /// While one that stands in none is the band's earliest, the ring
-    /// gives no turn, and the band goes by arrival: such a ticket may
-    /// have waited less than the one behind it ([`Order::join_line`]),
-    /// and the pass asks the earliest ticket alone its age.
+    /// A pass starts where the band's earliest ticket stands in a line
+    /// ([`Self::held_back`]).
     #[inline(always)]
-    fn start(order: &Order, _: i32) -> Self {
-        let rings = order.tenants.as_deref();
-        let lined = |at: &Key| rings.is_some_and(|rings| rings.tenants.contains_key(&at.1));
+    fn start(_: &Order, _: i32) -> Self {
         Self {
             ahead: [(0, 0); REACH],
             held: 0,
             at: 0,
             after: 0,
             passed: 0,
-            more: order.first().is_some_and(lined),
+            more: true,
         }
+    }
+
+    /// The band's earliest ticket is asked whether it stands in a line.
+    /// While one that stands in none is the band's earliest, the ring
+    /// gives no turn, and that ticket goes by its arrival: it may have
+    /// waited less than the one behind it ([`Order::join_line`]), and the
+    /// pass asks the earliest ticket alone its age. A turn of the ring
+    /// that took the band's earliest ticket may leave such a ticket
+    /// first: the pass ends there, and is owed again behind that ticket's
+    /// own turn. Behind any other turn the earliest ticket is the one
+    /// that was asked, and nothing is looked up.
+    #[inline(always)]
+    fn held_back(
+        order: &Order,
+        _: &FxHashMap<u64, Ticket>,
+        band: i32,
+        behind: Option<&Key>,
+    ) -> bool {
+        let first = order.first_behind(band, behind);
+        first.is_some_and(|at| !order.in_line(at))
     }
 
     /// The earliest ticket of the ring's next tenant, where its part

@@ -18,7 +18,8 @@
 //! of a ticket that waited longer, as an older leader's number does where
 //! it comes back to a new leader's file. While it stands first in its band
 //! no pass by size runs, so the band's earliest ticket answers for every
-//! age behind it, and nobody passes a starved ticket.
+//! age behind it, and nobody passes a ticket that waited half of its
+//! queue's longest wait.
 
 use std::{cmp::Reverse, collections::BTreeSet, time::Instant};
 
@@ -102,6 +103,13 @@ impl BySize {
     /// here: one search.
     pub(super) fn holds(&self, band: Reverse<i32>, part: Part, id: u64) -> bool {
         self.0.contains(&(band, size(part), id))
+    }
+
+    /// Whether a ticket of `band` waits here: one search.
+    pub(super) fn keeps(&self, band: i32) -> bool {
+        let smallest = (Reverse(band), u32::MIN, u64::MIN);
+        let first = self.0.range(smallest..).next();
+        first.is_some_and(|&(of, ..)| of == Reverse(band))
     }
 
     /// Files the tickets of `waiting` again, where a later document is put
@@ -191,6 +199,24 @@ impl Chooses for SmallestFirst {
             gave: 0,
             too_large: None,
         }
+    }
+
+    /// The band's earliest ticket is not filed by size
+    /// ([`Order::first_by_size`]): it stands ahead of one that waited
+    /// longer, so its age answers for no ticket but itself. No pass by
+    /// size runs while it stands first, and it goes by its arrival. A
+    /// turn of the pass that took the band's earliest ticket may leave
+    /// such a ticket first: the pass ends there, and is owed again behind
+    /// that ticket's own turn. Behind any other turn the earliest ticket
+    /// is the one that was asked, and nothing is searched.
+    #[inline(always)]
+    fn held_back(
+        order: &Order,
+        tickets: &FxHashMap<u64, Ticket>,
+        band: i32,
+        behind: Option<&Key>,
+    ) -> bool {
+        order.first_behind(band, behind).is_some() && !order.first_by_size(tickets)
     }
 
     /// The next ticket of the reach whose part would fit: a look at each

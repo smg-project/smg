@@ -126,10 +126,10 @@
 //!   limit's flag behind its read ([`LoadLimits::latched`]). It stores a
 //!   load limit's flag by an exchange from the value it read, and behind
 //!   its open it reads the flags once more and closes the latch where one
-//!   is set. Under queues that reserve a share, a load limit
-//!   crosses and clears for each level of bands by that level's own
-//!   ceiling: its flag and the latch keep one bit a level, and each bit is
-//!   marked, stored and opened so.
+//!   is set. Under a queue that states a ceiling of its own
+//!   (`limit_percent`), a load limit crosses and clears for each level of
+//!   bands by that level's own ceiling: its flag and the latch keep one
+//!   bit a level, and each bit is marked, stored and opened so.
 //! - *A load limit reopens, or an empty pool counts its first worker.* The
 //!   sums move first, and the pass opens the latch behind them. A
 //!   request between the two reads the latch closed.
@@ -345,8 +345,8 @@ pub(crate) use booked::{BandEntries, BandTerms, Hold, DECODES, ENCODERS, FIRST};
 
 /// The bit of a model's latch that says a load limit is crossed
 /// ([`LoadLimits::book`]): for a band of the highest level, which reads a
-/// load limit's whole ceiling. A band under an entry's reserve reads the
-/// bit of its own level ([`crossed_for`]).
+/// load limit's whole ceiling. A band of a lower level reads the bit of
+/// its own ([`crossed_for`]).
 const CROSSED: u32 = 1;
 /// The bit of a model's latch that says a ticket of the admission waits
 /// for the model ([`LoadLimits::waits`]): a request of a held band that reads
@@ -354,7 +354,7 @@ const CROSSED: u32 = 1;
 /// over the bits of the levels.
 const WAITS: u32 = 1 << BandEntries::LEVELS;
 /// The bit of a model's latch that says a queue of the admission's scheduler
-/// reserves room, or may put a placed request out
+/// states a ceiling of its own, or may put a placed request out
 /// ([`BandEntries::banded`]). It stands as long as the load limits do, over
 /// [`WAITS`]: the latch of such an admission is never zero, so its request
 /// is judged by its band behind the one word every request reads first
@@ -365,7 +365,8 @@ const BANDED: u32 = WAITS << 1;
 /// The bit that says a load limit is crossed for the bands of `level`
 /// ([`BandEntries::level_of`]), in the load limit's own flag and in its
 /// model's latch: by the level's own ceiling ([`BandEntries::ceiling_of`]).
-/// An admission that reserves nothing has the one level, of [`CROSSED`].
+/// An admission whose queues state no ceiling of their own has the one
+/// level, of [`CROSSED`].
 const fn crossed_for(level: usize) -> u32 {
     CROSSED << level
 }
@@ -461,6 +462,36 @@ impl Sums {
     fn end(&self, part: Part) {
         self.less((1, i64::from(part.tokens)));
     }
+}
+
+/// `percent` of `value`, for a load limit's three percents: the rest
+/// under a headroom, a queue's own level and the reopen mark; `percent`
+/// is 1 to 100. A result that is whole in true arithmetic is exactly
+/// that whole number, at every size. A result with a fraction is right
+/// to one step of a double. At 100 the value stands as written.
+///
+/// The product goes first while it stands under two to the 53rd, as
+/// `value * percent / 100`: a whole product that reads under it is
+/// exact, and one that reads at it can be a larger one rounded down.
+/// Past that the percent is taken in lowest terms, 50 as 1 of 2, and
+/// the division goes first: where the result is whole the divisor
+/// divides the value, so that division is exact.
+pub(crate) fn percent_of(value: f64, percent: u8) -> f64 {
+    // Two to the 53rd: every whole number under it is a double.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    if percent == 100 {
+        return value;
+    }
+    let product = value * f64::from(percent);
+    if product < EXACT {
+        return product / 100.0;
+    }
+    // The largest number that divides both 100 and the percent.
+    let (mut shared, mut rest) = (100, percent);
+    while rest != 0 {
+        (shared, rest) = (rest, shared % rest);
+    }
+    value / f64::from(100 / shared) * f64::from(percent / shared)
 }
 
 /// One load limit as its document writes it.
@@ -679,8 +710,8 @@ struct LoadLimitSums {
     /// The levels the load limit is crossed for, one bit a level
     /// ([`crossed_for`]): each while the load limit counts no worker, and
     /// from the moment its use reaches the level's ceiling until it is at
-    /// or under that ceiling's reopen mark. An admission that reserves
-    /// nothing has one level, of the whole ceiling.
+    /// or under that ceiling's reopen mark. An admission whose queues state
+    /// no ceiling of their own has one level, of the whole ceiling.
     crossed: AtomicU32,
 }
 
@@ -929,9 +960,9 @@ pub(crate) struct LoadLimits {
     /// Zero while every load limit is open: the one word a request of a held
     /// band reads first. A bit a level says that a load limit is crossed
     /// for it ([`crossed_for`]), and one over them that a ticket waits
-    /// ([`WAITS`]). Under entries that reserve room, or that may put a
-    /// request out, one more stands for good ([`BANDED`]): such an
-    /// admission is never open by this word, and its request reads the
+    /// ([`WAITS`]). Where a queue states a ceiling of its own, or an entry
+    /// may put a request out, one more stands for good ([`BANDED`]): such
+    /// an admission is never open by this word, and its request reads the
     /// bits of its own band.
     latch: AtomicU32,
     /// The bands the admission holds, both inclusive.
@@ -1010,7 +1041,8 @@ impl LoadLimits {
         counts: &Arc<Counts>,
         of: (&str, &Weak<Self>),
     ) -> Self {
-        // Crossed for every level the entries make: one where none reserves.
+        // Crossed for every level the queues make: one where no queue
+        // states a ceiling of its own.
         let every = hold.entries.every_level();
         // The latch's own word of the entries, which no pass takes down.
         let banded = if hold.entries.banded() { BANDED } else { 0 };
@@ -1198,12 +1230,13 @@ impl LoadLimits {
     /// nothing, so a mark laid behind that read stands. Behind its open it
     /// reads the flags once more, and closes the latch where one is set.
     ///
-    /// Under entries that reserve a share, each level is crossed and clears
-    /// by its own ceiling ([`BandEntries::ceiling_of`]): one bit a level in
-    /// a load limit's flag and in the latch ([`crossed_for`]). A load limit
-    /// that is crossed for a band is crossed for every band under it, whose
-    /// ceiling is the lower. An admission that reserves nothing has one
-    /// level, and the pass is the one of a single flag.
+    /// Where a queue states a ceiling of its own, each level is crossed
+    /// and clears by its own ceiling
+    /// ([`BandEntries::ceiling_of`]): one bit a level in a load limit's
+    /// flag and in the latch ([`crossed_for`]). A load limit that is
+    /// crossed for a band is crossed for every band under it, whose ceiling
+    /// is no higher. An admission whose queues state none has one level,
+    /// and the pass is the one of a single flag.
     fn latched(&self) {
         let entries = &self.hold.entries;
         let every = entries.every_level();

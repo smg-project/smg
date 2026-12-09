@@ -1826,7 +1826,10 @@ impl AdmissionRateLimit {
 
 /// The order in which the waiting tickets of one band take their turns
 /// where room opens, as a queue of an admission's scheduler states it.
-/// Bands stay strict among themselves, but for a starved ticket.
+/// Bands stay strict among themselves, but for a starved ticket. Under
+/// every order but `fifo` a ticket may pass an earlier one of its band,
+/// until that one waited half of the queue's `timeout_ms`, rounded up to
+/// a whole millisecond: from then on no ticket passes it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -1835,29 +1838,26 @@ pub enum QueueOrder {
     #[default]
     Fifo,
     /// The earliest of the band's first 32 tickets whose part fits goes.
-    /// No ticket passes a starved one.
     FirstFit,
     /// Of the band's first 32 tickets whose part fits, the one that leaves
     /// the least room on the tightest load limit goes, at every turn of
-    /// the band. A tie goes to the earliest. No ticket passes a starved
-    /// one.
+    /// the band. A tie goes to the earliest.
     BestFit,
     /// The smallest of the band's 32 smallest tickets whose part fits
     /// goes: by its tokens left to prefill where a load limit of the
     /// admission reads them, and else by its prompt's tokens. A tie goes
-    /// to the earliest. No ticket passes a starved one.
+    /// to the earliest.
     SmallestFirst,
     /// Tenants take turns in a ring: the next tenant whose earliest ticket
     /// fits goes, and requests of no tenant take turns as one tenant.
-    /// No ticket passes a starved one.
     TenantFair,
 }
 
 /// One queue of an admission's scheduler: the tickets of a range of
-/// bands, and the share of the load limits that the bands under them
-/// leave free. A request whose band stands in the queue's range may wait
-/// in it. A queue that states its `size` and its `timeout_ms` alone
-/// reserves nothing, does not age and is `fifo`.
+/// bands, and the part of every load limit that their requests may fill.
+/// A request whose band stands in the queue's range may wait in it. A
+/// queue that states its `size` and its `timeout_ms` alone reads every
+/// load limit whole, does not age and is `fifo`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -1880,25 +1880,31 @@ pub struct AdmissionQueue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
     pub timeout_ms: Option<u32>,
-    /// The share of every load limit's ceiling that the bands under the
-    /// queue leave free, but for a starved ticket: from 0 to under 1
-    /// (default 0). A scheduler's shares sum under 1, and a queue reserves
-    /// only where another queue's band lies under it.
-    #[serde(default, skip_serializing_if = "is_default")]
-    #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
-    pub reserved_share: f64,
+    /// The queue's own ceiling: the percent of every load limit's ceiling
+    /// under which a request of the queue's bands passes, but for a
+    /// starved ticket: a whole number from 1 to 100 (default 100, the
+    /// whole ceiling). No queue states more than the queue over it, so
+    /// what a queue leaves over its own ceiling stays free for the bands
+    /// above. A whole percent of a whole ceiling is exact: 29 percent of
+    /// 100 is 29.
+    #[serde(
+        default = "AdmissionQueue::whole_limit",
+        skip_serializing_if = "AdmissionQueue::reads_the_whole_limit"
+    )]
+    #[schemars(extend("minimum" = 1, "maximum" = 100))]
+    pub limit_percent: u8,
     /// The age, in milliseconds, at which the first waiting ticket of the
     /// queue's bands is starved: where room opens, it is tried ahead of
-    /// every higher band, against each load limit's whole ceiling: no
-    /// queue's `reserved_share` holds it back. From 1 to under the queue's
-    /// `timeout_ms`. Left out, the queue's tickets do not age.
+    /// every higher band, against each load limit's whole ceiling: its
+    /// queue's `limit_percent` does not hold it back. From 1 to under the
+    /// queue's `timeout_ms`. Left out, the queue's tickets do not age:
+    /// that is its one job, and no order needs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
     pub starvation_threshold_ms: Option<u32>,
     /// The order of the waiting tickets of each of the queue's bands:
-    /// `fifo`, or `first-fit`, `best-fit`, `smallest-first` or
-    /// `tenant-fair`, each of which needs the queue's
-    /// `starvation_threshold_ms`. Left out, it is `fifo`.
+    /// `fifo`, `first-fit`, `best-fit`, `smallest-first` or
+    /// `tenant-fair`. Left out, it is `fifo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<QueueOrder>,
     /// Whether a request of the queue's bands that would wait may put one
@@ -1908,6 +1914,29 @@ pub struct AdmissionQueue {
     /// could be put out. It acts under `enforce` alone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub can_preempt: bool,
+}
+
+impl AdmissionQueue {
+    /// The word of a queue's own ceiling, as a document writes it and a
+    /// refusal names it.
+    pub(crate) const LIMIT_PERCENT: &'static str = "limit_percent";
+
+    /// The ceiling of a queue that states none, in percent: the whole of
+    /// every load limit's.
+    pub(crate) const WHOLE_LIMIT: u8 = 100;
+
+    const fn whole_limit() -> u8 {
+        Self::WHOLE_LIMIT
+    }
+
+    // serde hands the field by reference.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature serde's `skip_serializing_if` calls"
+    )]
+    const fn reads_the_whole_limit(percent: &u8) -> bool {
+        *percent == Self::WHOLE_LIMIT
+    }
 }
 
 /// The scheduler of an admission's hold: whether it holds, the range of a
