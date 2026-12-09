@@ -1360,6 +1360,22 @@ fn two_matches_are_apart_where_no_request_holds_for_both() {
     };
     assert!(long(0).apart_from(&long(10_000)), "no value in common");
     assert!(!long(0).apart_from(&long(9_999)), "one value in common");
+    // The long list against a short one, each way round. A document
+    // writes its values in any order: `10` stands ahead of `9` by its
+    // bytes and behind it in the list as written.
+    let held = long(0);
+    for (value, apart) in [
+        ("0", false),
+        ("10", false),
+        ("9", false),
+        ("9999", false),
+        ("10000", true),
+        ("x", true),
+    ] {
+        let short = carrying(0, &[value]);
+        assert_eq!(held.apart_from(&short), apart, "the long list and {value}");
+        assert_eq!(short.apart_from(&held), apart, "{value} and the long list");
+    }
 }
 
 /// The profile of the `cache_aware` preset: its stages read who holds a

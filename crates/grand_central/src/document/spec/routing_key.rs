@@ -87,8 +87,9 @@ pub struct KeySources {
     sources: Arc<[Source]>,
     strip_lineage: bool,
     /// The header of the block's target source, where it names one
-    /// ([`Self::target`]): no source of a key.
-    target: Option<Box<str>>,
+    /// ([`Self::target`]): no source of a key. The bindings that read one
+    /// form of the block share the one text, as they share its list.
+    target: Option<Arc<str>>,
     /// That header's name as a map of headers finds it.
     target_kept: KeptName,
 }
@@ -449,7 +450,7 @@ impl KeySources {
         Self {
             sources,
             strip_lineage: block.strip_lineage,
-            target: target.map(Box::from),
+            target: target.map(Arc::from),
             target_kept: target.map(KeptName::of).unwrap_or_default(),
         }
     }

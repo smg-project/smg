@@ -668,12 +668,15 @@ fn the_bindings_of_one_rule_share_the_rules_sources() {
 /// block, and its sources follow one word of the binding alone: whether
 /// the rule it names issues a session id. So the block is built twice at
 /// most, and the bindings share one of the two lists, whatever rules they
-/// name: a spec of many bindings holds its sources once.
+/// name: a spec of many bindings holds its sources once. The target
+/// header's text is shared as the list is: a long name stands once a form,
+/// however many bindings read the block.
 #[test]
 fn the_bindings_share_each_form_of_the_views_block() {
     let document: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}},
-            "view":{"routing_key":{"sources":[{"header":"x-session-id"}]}},
+            "view":{"routing_key":{"sources":[{"header":"x-session-id"},
+                                              {"header":"x-target","target":true}]}},
             "sessions":{"plain":{"ttl_s":600},
                         "issuing":{"issue_session_id":true},
                         "lasting":{"issue_session_id":true,"ttl_s":7200}},
@@ -690,6 +693,10 @@ fn the_bindings_share_each_form_of_the_views_block() {
     assert!(Arc::ptr_eq(&bare.sources, &ruled.sources));
     assert!(Arc::ptr_eq(&issuing.sources, &lasting.sources));
     assert!(!Arc::ptr_eq(&bare.sources, &issuing.sources));
+    let target = |sources: &KeySources| sources.target.clone().expect("the target's header");
+    assert!(Arc::ptr_eq(&target(bare), &target(ruled)));
+    assert!(Arc::ptr_eq(&target(issuing), &target(lasting)));
+    assert_eq!(&*target(bare), "x-target");
     assert_eq!(bare.issues(), None);
     assert_eq!(issuing.issues(), Some("x-session-id"));
     // A document that writes no binding is decided under one binding of

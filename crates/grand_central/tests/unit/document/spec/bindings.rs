@@ -598,15 +598,23 @@ fn a_routing_key_block_is_checked_in_shape() {
             .err()
     };
     assert_eq!(beside(r#"{"ttl_s":600}"#), None);
-    assert_eq!(
-        beside(r#"{"sticky_header":"x-session-id"}"#),
-        Some(SpecError::BadSessions {
-            index: 0,
-            rule: "sticky".into(),
-            name: "sticky_header",
+    let spelled_twice = || {
+        Some(SpecError::BadField {
+            path: "sessions.sticky.sticky_header".into(),
+            value: "x-session-id".into(),
             reason: "left out while the spec names view.routing_key",
         })
+    };
+    assert_eq!(
+        beside(r#"{"sticky_header":"x-session-id"}"#),
+        spelled_twice()
     );
+    // A rule that no binding names is held to the same word: a check of
+    // the spec says so before a binding follows the rule.
+    let rule = r#"{"sticky_header":"x-session-id"}"#;
+    let mut unused = spec_with_session_sources(rule, r#"{"rid":true}"#);
+    unused.bindings[0].sessions = None;
+    assert_eq!(unused.validate().err(), spelled_twice());
     // A rule that lists `headers` alone is refused at the rule, whatever
     // the view names: no binding can follow it.
     assert_eq!(

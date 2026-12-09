@@ -1864,7 +1864,9 @@ fn check_overload(overload: &OverloadSpec, at: &At) -> Result<(), SpecError> {
 /// Checks the sticky rules `spec` lists under `sessions`: each name, which
 /// is written as a signal's, and each rule's own shape by its path. A rule
 /// that no binding names is checked for that shape too, and pins nothing.
-/// What a rule owes the binding that names it is checked at that binding
+/// A spec names its key's sources once: under `view.routing_key` no rule
+/// spells them itself, a binding's rule or not. What a rule owes the binding
+/// that names it under no such block is checked at that binding
 /// ([`check_sessions`]).
 fn check_session_rules(spec: &PolicySpec, denied: &[&str]) -> Result<(), SpecError> {
     for (name, rule) in &spec.sessions {
@@ -1876,6 +1878,13 @@ fn check_session_rules(spec: &PolicySpec, denied: &[&str]) -> Result<(), SpecErr
             });
         }
         let at = At::new(format!("sessions.{name}"));
+        // Under `view.routing_key` the rule's own spelling is refused by
+        // name: its sticky header, with which its `headers` stand or fall
+        // ([`check_session_headers`]).
+        if spec.view.routing_key.is_some() && !rule.sticky_header.is_empty() {
+            let reason = "left out while the spec names view.routing_key";
+            return Err(at.bad("sticky_header", &rule.sticky_header, reason));
+        }
         check_session_headers(rule, &spec.view, denied, &at)?;
         at.nonzero("ttl_s", Some(rule.ttl_s))?;
         at.nonzero("sweep_s", Some(rule.sweep_s))?;
@@ -1892,32 +1901,22 @@ fn check_session_rules(spec: &PolicySpec, denied: &[&str]) -> Result<(), SpecErr
     Ok(())
 }
 
-/// What the sticky rule `name` owes a binding that names it: a spec names
-/// its key's sources once, under `view.routing_key` (`by_routing_key`) or
-/// by its rules' own headers.
+/// What the sticky rule `name` owes a binding that names it under a spec
+/// that writes no `view.routing_key`: its sticky header, the one source of
+/// the binding's key. Under the view's block no listed rule writes one
+/// ([`check_session_rules`]).
 fn check_sessions(
     sessions: &SessionsSpec,
     name: &str,
-    by_routing_key: bool,
     cx: &BindingContext<'_>,
 ) -> Result<(), SpecError> {
-    let refused = |field, reason| SpecError::BadSessions {
-        index: cx.index,
-        rule: name.to_owned(),
-        name: field,
-        reason,
-    };
-    if by_routing_key {
-        // A spec names its key's sources once: under `view.routing_key` the
-        // rule's own spelling is refused by name: its sticky header, with
-        // which its `headers` stand or fall ([`check_session_headers`]).
-        if !sessions.sticky_header.is_empty() {
-            let reason = "left out while the spec names view.routing_key";
-            return Err(refused("sticky_header", reason));
-        }
-    } else if sessions.sticky_header.is_empty() {
-        let reason = "named while the spec names no view.routing_key";
-        return Err(refused("sticky_header", reason));
+    if cx.view.routing_key.is_none() && sessions.sticky_header.is_empty() {
+        return Err(SpecError::BadSessions {
+            index: cx.index,
+            rule: name.to_owned(),
+            name: "sticky_header",
+            reason: "named while the spec names no view.routing_key",
+        });
     }
     Ok(())
 }
@@ -2315,7 +2314,7 @@ fn check_binding_rules(
             let reason = "a rule the document lists under `sessions`";
             return Err(at.bad("sessions", format!("{name:?}"), reason));
         };
-        check_sessions(sessions, name, cx.view.routing_key.is_some(), cx)?;
+        check_sessions(sessions, name, cx)?;
         if sessions.issue_session_id {
             check_issued_id(sessions, name, cx, deferred)?;
         }

@@ -44,7 +44,6 @@
 //! document's `tenants` states it (`TenantBands`): the walk of the
 //! bindings cuts the band that it reads by that table.
 
-use std::collections::BTreeSet;
 #[cfg(feature = "in-process")]
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -118,19 +117,21 @@ impl Tenant {
 pub(crate) struct HeaderAsked {
     /// The header's place in the view's list.
     at: u8,
-    /// The values that match, each compared byte for byte.
+    /// The values that match, each compared byte for byte. They stand in
+    /// the order of their bytes ([`Self::of`]).
     values: Box<[Box<str>]>,
 }
 
 impl HeaderAsked {
     /// The header at the place `at` of the view's list, with the `values`
-    /// a document's `match.header` names.
+    /// a document's `match.header` names. The values are sorted here,
+    /// once: a reader asks whether a value is among them, and none asks
+    /// the order a document wrote them in.
     pub(crate) fn of(at: u8, values: &[String]) -> Self {
         let values = values.iter().map(|value| Box::<str>::from(value.as_str()));
-        Self {
-            at,
-            values: values.collect(),
-        }
+        let mut values: Box<[Box<str>]> = values.collect();
+        values.sort_unstable();
+        Self { at, values }
     }
 
     /// Whether the request of `facts` carries the header, with one of the
@@ -147,15 +148,20 @@ impl HeaderAsked {
 
     /// Whether no request carries what both ask: the two name one header,
     /// each with values, and share none of them. A request is read one
-    /// value of a header ([`Self::carried_by`]). One list is held as a set
-    /// and each value of the other is asked of it: two long lists cost one
-    /// pass each, and no value is held against every other.
+    /// value of a header ([`Self::carried_by`]). Each value of the shorter
+    /// list is searched in the longer, which stands sorted
+    /// ([`Self::of`]). A call builds nothing: one long list held against
+    /// many short ones costs a search for each of their values.
     fn apart_from(&self, other: &Self) -> bool {
         if self.at != other.at || self.values.is_empty() || other.values.is_empty() {
             return false;
         }
-        let own: BTreeSet<&str> = self.values.iter().map(|value| &**value).collect();
-        !other.values.iter().any(|value| own.contains(&**value))
+        let (few, many) = if self.values.len() <= other.values.len() {
+            (&self.values, &other.values)
+        } else {
+            (&other.values, &self.values)
+        };
+        !few.iter().any(|value| many.binary_search(value).is_ok())
     }
 }
 
