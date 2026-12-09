@@ -175,14 +175,15 @@ fn a_pairs_decode_decided_again_states_the_estimate_its_first_call_took() {
 ///
 /// First the hash ring picks the prefills, and the prefill's side reads the
 /// number. Then a rotation picks them and no side reads it: the pair names
-/// no worker, so a number past every worker sheds nothing. It takes no
-/// estimate all the same: the binding that decides it is the one its
-/// whole prompt finds.
+/// no worker, so a number past every worker sheds nothing, and the pair
+/// takes its estimate as one that carries no header. It is the stock
+/// binding's at both calls.
 #[test]
-fn a_pair_that_carries_its_number_takes_no_estimate_at_either_call() {
+fn a_pair_that_names_its_worker_takes_no_estimate_at_either_call() {
     let key =
         format!(r#"{{"sources":[{{"header":"x-talk"}},{{"header":"{TARGET}","target":true}}]}}"#);
-    for (prefills, number) in [("consistent_hashing", "0"), ("round_robin", "7")] {
+    let rows = [("consistent_hashing", "0", 0), ("round_robin", "7", 1)];
+    for (prefills, number, named) in rows {
         let mut document = PolicySpec::pair_presets(prefills, "least_load").expect("presets");
         document.generation = 1;
         document.plans.pd_pair.decode = DecodePick::AfterPrefill;
@@ -210,7 +211,7 @@ fn a_pair_that_carries_its_number_takes_no_estimate_at_either_call() {
         let held: Vec<u32> = (10_000..11_600).collect();
         prompt_entry::stores(engine, &index, prefill, &held);
         let numbered = [(TARGET, number)];
-        let carried: [(&dyn HeaderRead, usize); 2] = [(&(), 1), (&numbered, 0)];
+        let carried: [(&dyn HeaderRead, usize); 2] = [(&(), 1), (&numbered, named)];
         for (headers, decode) in carried {
             let mut request = asked(&lists, &classes, &held, true);
             request.headers = headers;

@@ -1432,11 +1432,13 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
         assert!(started.is_ok(), "{served}: {:?}", started.err());
     }
 
-    // A prompt over the upper bound finds no binding to read its target.
+    // A prompt over the upper bound finds no binding to read its target,
+    // under the hash ring keyed by no prefix: the profile that reads it.
     let path = "view.routing_key.sources[1].target";
     let what = "a target source chosen by a request's estimated uncached tokens";
-    let unmatched = "  - match:\n      uncached_tokens:\n        max: 1\n    profile: p\n";
-    let refused = format!("{keyed}{unmatched}");
+    let ring = "profiles:\n  ring:\n    score: [consistent-hash]\n    pick: best\n";
+    let unmatched = "  - match:\n      uncached_tokens:\n        max: 1\n    profile: ring\n";
+    let refused = format!("{}{unmatched}", keyed.replace("profiles:\n", ring));
     std::fs::write(&file, &refused).expect("the file");
     match start(SpecSource::File(file.clone())).await {
         Err(

@@ -1140,15 +1140,23 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
     let fallback = r#", { "profile": "warm" }"#;
     assert_eq!(checked("", most, keyed, "", fallback), Ok(()));
 
-    // With no fallback a prompt over the upper end may name a worker
-    // that its frame could not name. The error points into the view.
+    // A prompt over the upper end may name a worker that its frame could
+    // not name, where the binding's profile reads the number: the hash
+    // ring keyed by no prefix. The error points into the view, with no
+    // binding behind and with one that reads no number. Under a profile
+    // that reads none the key's own refusal stands.
     let target = "a target source chosen by a request's estimated uncached tokens";
     let numbered = concat!(
         r#", "routing_key": { "sources": ["#,
         r#"{ "header": "x-session" }, { "header": "x-target", "target": true }] }"#
     );
     let source = "view.routing_key.sources[1].target";
-    assert_eq!(checked("", most, numbered, "", ""), told(source, target));
+    let plain = r#""score": ["consistent-hash"],"#;
+    assert_eq!(checked(plain, most, numbered, "", ""), told(source, target));
+    let behind = checked(plain, most, numbered, "", fallback);
+    assert_eq!(behind, told(source, target));
+    let unread = checked("", most, numbered, "", "");
+    assert_eq!(unread, told("view.routing_key", key));
     assert_eq!(checked("", most, numbered, "", fallback), Ok(()));
     assert_eq!(checked("", least, numbered, "", fallback), Ok(()));
 

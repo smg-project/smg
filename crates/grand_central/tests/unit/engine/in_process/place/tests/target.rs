@@ -51,6 +51,42 @@ fn naming(name: &str) -> &'static InProcess {
     hosted(engine_of(&document))
 }
 
+/// A binding whose canary is the plain ring holds its requests to the
+/// workers they name, whichever profile decides each: which requests a
+/// canary takes is known inside the decision alone. Under the stock
+/// rotation with the ring's profile as the canary of half its requests,
+/// each number in the list names its worker, and one past the list is
+/// shed under the target's name.
+#[test]
+fn a_ring_canary_holds_its_bindings_requests_to_their_numbers() {
+    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    document.generation = 1;
+    names_target(&mut document);
+    let ring = consistent_hashing::profile();
+    document.profiles.insert("ring".to_owned(), ring);
+    let canary = r#"{"profile":"ring","percent":50}"#;
+    document.bindings[0].canary = serde_json::from_str(canary).expect("a canary");
+    let engine = hosted(engine_of(&document));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let placed = |number: &str| {
+        let headers = [(TARGET, number)];
+        let request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let placed = engine.place(&request);
+        placed.map(|placed| {
+            list.iter()
+                .position(|worker| Arc::ptr_eq(worker, &placed.worker))
+        })
+    };
+    for at in [2, 0, 3, 2, 1, 1, 0, 3] {
+        assert_eq!(placed(&at.to_string()), Ok(Some(at)), "{at}");
+    }
+    assert_eq!(placed("4"), Err(MISSED));
+}
+
 /// [`names_target`], with the plain ring's scorer in each profile of the
 /// document: the number holds a request whose profile scores by it,
 /// whatever picks behind it. The profile keeps its own picker, which
@@ -639,10 +675,11 @@ fn a_retry_that_names_its_worker_is_handed_it_again() {
 }
 
 /// The target header is read once a call, ahead of the call's decision,
-/// under a document whose binding names it: for a request that names a
-/// worker, for one that names none, and for one that is shed. Under a
-/// document that names no target source it is never read, and a request
-/// that carries it is placed as any other.
+/// under a document whose view names it and whose profile is the plain
+/// hash ring: for a request that names a worker, for one that names
+/// none, and for one that is shed. Under a document that names no target
+/// source it is never read, and a request that carries it is placed as
+/// any other.
 #[test]
 fn the_target_header_is_read_once_a_call_and_only_where_the_document_names_it() {
     let list = pool(8);

@@ -22,12 +22,14 @@
 //! the one binding that answers for its model, or, under a document one of
 //! whose bindings matches by a fact of the request, the binding the
 //! request's own facts find. A request that finds no binding reads no
-//! source and names no worker. The binding's profile says whether the
-//! number holds the request: a single request names its worker where
-//! its profile uses the plain hash ring ([`holds_under`]), and for a
-//! pair the binding's two profiles say which sides read the number. A
-//! request of any other profile carries the header for nothing. The
-//! binding's rule for workers that are all vetoed counts the number.
+//! source and names no worker. The binding's profiles say whether the
+//! number holds the request ([`holds_under`]): a single request names
+//! its worker where its binding's own profile or its canary's uses the
+//! plain hash ring, and for a pair the binding's two profiles say which
+//! sides read the number. A request of any other profile carries the
+//! header for nothing, and a pair neither of whose sides reads it does
+//! too. The binding's rule for workers that are all vetoed counts the
+//! number.
 //!
 //! Where no worker of the list can be sent to, there is no worker to
 //! count. The request then leaves its worker's hold and is placed by the
@@ -463,7 +465,7 @@ pub(super) type Named = (Option<u32>, Option<u32>);
 
 /// The number `request` names its worker by, read once from the spec's
 /// target header when a binding takes it. `None` where it names none:
-/// the number would not hold it under its binding's profile
+/// the number would not hold it under its binding's profiles
 /// ([`holds_under`]), or it carries no number ([`carried`]).
 ///
 /// # Errors
@@ -545,15 +547,21 @@ fn carried(spec: &AppliedSpec, at: u32, request: &PlaceRequest<'_>) -> Option<Op
 /// `at`. The spec states its target source once, for every binding. The
 /// number holds a single request where the profile that decides it is
 /// the hash ring keyed by no prefix
-/// ([`Engine::names_worker_alone_at`](crate::engine::framework::Engine::names_worker_alone_at)),
-/// as it holds a side of a pair: a pair's call asks its two sides behind
-/// this word ([`held_sides`]). Under any other profile the header is
-/// carried for nothing: the request names no worker, takes its estimate
-/// and is placed by its profile's pick. The engine's own call asks this
-/// ahead of the header's read, so such a request reads no header.
+/// ([`Engine::names_worker_alone_at`](crate::engine::framework::Engine::names_worker_alone_at)).
+/// It holds a pair, and an encode request's pair, where a side of the
+/// binding is that ring's
+/// ([`Engine::names_worker_at`](crate::engine::framework::Engine::names_worker_at)):
+/// a pair's word follows its sides as a single request's follows its
+/// profile. Under any other profile the header is carried for nothing:
+/// the request names no worker, takes its estimate and is placed by its
+/// profile's pick. The engine's own call asks this ahead of the header's
+/// read, so such a request reads no header.
 fn holds_under(spec: &AppliedSpec, at: u32, request: &PlaceRequest<'_>) -> bool {
-    let phase = request.phase();
-    phase != Phase::Single || spec.engine().names_worker_alone_at(at, phase)
+    let bindings = spec.engine();
+    if request.phase() == Phase::Single {
+        return bindings.names_worker_alone_at(at, Phase::Single);
+    }
+    bindings.names_worker_at(at) != [false; 2]
 }
 
 /// The number `request` names its worker by under the binding at `at`:
@@ -585,9 +593,10 @@ pub(in crate::engine::in_process) fn named_under(
 /// whole prompt finds. A request that names its worker takes no estimate
 /// behind this lookup either (`Made::held_blocks`): each statement of its
 /// call states its whole prompt, so that binding decides it. Where
-/// [`number`] answers none, the request takes its one estimate. The validator
-/// refuses the spec's target source if a binding sets a maximum on the
-/// estimate and no later binding takes every request it leaves.
+/// [`number`] answers none, the request takes its one estimate, which
+/// may give it to another binding. The validator refuses the spec's
+/// target source where that binding would read the number and the one
+/// found here reads none.
 ///
 /// Cold and out of line: a request whose model one binding takes whole
 /// never comes here.
@@ -602,38 +611,69 @@ fn taken(
 }
 
 /// What holds a pair to the workers its request names: the number
-/// ([`number`]), which sides of the pair read it, the prefill's and then
+/// ([`carried`]), which sides of the pair read it, the prefill's and then
 /// the decode's
 /// ([`Engine::names_worker_on`](crate::engine::framework::Engine::names_worker_on)),
 /// and the place of the request's binding where the request found it
 /// ([`Named`]). A request that finds no binding reads no source.
 /// It also names no worker if the spec names no target source, it brings
 /// no text under the header, or neither side uses the plain hash ring
-/// ([`held_sides`]). The sides are looked up only for a request that
-/// carries the header.
+/// ([`held_sides`]). The header is read only where a side reads the
+/// number.
 type Held = (Option<u32>, [bool; 2], Option<u32>);
 
 /// What holds the pair of `request` to the workers it names ([`Held`]):
-/// one read of the header, and one lookup of the sides that read it, off
-/// the binding the number was read under.
+/// one lookup of the sides that read the number, off the request's
+/// binding, and one read of the header where a side reads it.
 ///
 /// # Errors
 ///
-/// Those of [`number`].
+/// A fault of the lookup by the request ([`taken`]), counted as a
+/// decision's is.
 #[inline]
 fn held_sides(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'_>,
 ) -> Result<Option<Held>, DecisionRefused> {
-    let Some((named, taken)) = number(engine, request)? else {
+    let Some((at, taken)) = bound(engine, request)? else {
         return Ok(None);
     };
+    let sides = sides_reading(engine, request, taken);
+    if sides == [false; 2] {
+        return Ok(None);
+    }
+    let named = carried(&engine.document.spec, at, request);
+    Ok(named.map(|named| (named, sides, taken)))
+}
+
+/// Which sides of the pair of `request` read a number it carries, the
+/// prefill's and then the decode's: off the request's binding, the
+/// model's own where `taken` is `None`
+/// ([`Engine::names_worker_on`](crate::engine::framework::Engine::names_worker_on)).
+fn sides_reading(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    taken: Option<u32>,
+) -> [bool; 2] {
     let bindings = engine.document.spec.engine();
-    let sides = match taken {
+    match taken {
         None => bindings.names_worker_on(request.model),
         Some(at) => bindings.names_worker_at(at),
-    };
-    Ok((sides != [false; 2]).then_some((named, sides, taken)))
+    }
+}
+
+/// Whether a side of the pair of `request` reads the number the request
+/// carries ([`sides_reading`]): the host's own engine holds such a pair
+/// to the workers it names ([`held_sides`]). `taken` is the place
+/// [`stated`] answered beside the number. The call that asks a
+/// controller asks it of an encode request with items, whose frame
+/// states no number.
+pub(super) fn a_side_reads(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    taken: Option<u32>,
+) -> bool {
+    sides_reading(engine, request, taken) != [false; 2]
 }
 
 /// What a pair's count reads of one side beside its list: the places it

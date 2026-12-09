@@ -883,7 +883,11 @@ fn frame<G: Generation>(
         target::stated(own, request).map_err(|_| None::<DecisionUnavailable>)
     };
     // No frame of an encode request states the number: the host's engine
-    // holds the pair of one that names its worker to that worker.
+    // holds the pair of one that names its worker to that worker. Such a
+    // request names its worker where a side of its pair reads the number
+    // (`target::a_side_reads`): a number that neither side reads is
+    // carried for nothing, and the request is asked as one that carries
+    // none.
     let items = request.encode.filter(|_| decode_of.is_none());
     if let Some(cause) = refused {
         // The call's own rule states no cause here either, and this one is
@@ -891,7 +895,8 @@ fn frame<G: Generation>(
         // the number it names its worker by, and no other for anything.
         let by_rule = items.is_some() && {
             let document = engine.in_force();
-            names(engine.under(&document))?.is_some()
+            let own = engine.under(&document);
+            names(own)?.is_some_and(|(_, taken)| target::a_side_reads(own, request, taken))
         };
         return Err((!by_rule).then_some(cause));
     }
@@ -922,9 +927,12 @@ fn frame<G: Generation>(
     let document = engine.in_force();
     let own = engine.under(&document);
     let spec = &own.document.spec;
-    let named = names(own)?;
-    if named.is_some() && items.is_some() {
-        return Err(None);
+    let mut named = names(own)?;
+    if let (Some((_, taken)), Some(_)) = (named, items) {
+        if target::a_side_reads(own, request, taken) {
+            return Err(None);
+        }
+        named = None;
     }
     let rows = tried_rows(objects, lists.into_iter().flatten(), request.tried);
     let made = Made {

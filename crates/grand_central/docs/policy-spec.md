@@ -1353,7 +1353,7 @@ In this build a spec that states one of the five is refused where it also holds 
 
 | Beside the field | The refusal names |
 |---|---|
-| A target entry of `view.routing_key`, beside a binding whose `match.uncached_tokens` states a `max` where no later binding takes every request it leaves. The host states the estimate. | `view.routing_key.sources[M].target` |
+| A target entry where a request's `match.uncached_tokens` estimate could choose a binding that reads the number and its whole prompt finds none that does. The host states the estimate. | `view.routing_key.sources[M].target` |
 | Two bindings of the same requests that do not name one key by `sessions`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions`, the later binding's |
 | A binding whose `shadow` profile has `prefix-affinity` or `warmup-slice`. | `bindings[N].shadow` |
 | A second `consistent-hash` profile of another rule for one model's requests, in a host that lends its ring and makes its own requests. An SMG gateway is no such host. | `profiles.NAME`, the later name |
@@ -2082,6 +2082,9 @@ bindings:
 - The number holds a request only where the profile that decides it scores by `consistent-hash` with no `prefix_tokens`.
   Under any other profile the header is carried for nothing: the request names no worker, and its profile places it.
 
+- A binding with a `canary` holds its single requests to the number where its own profile or the canary's scores so.
+  Which requests a canary takes is known inside the decision alone.
+
 - For this count a worker can take the request where it is ready and under no veto.
   It also meets the hard demands its role is held to, and passes its host's rule for the route.
 
@@ -2130,6 +2133,7 @@ bindings:
   While a pair ahead can take the request, the two numbers count no pair behind.
 
 - A side that does not read the number is placed as in any pair.
+  A pair neither of whose sides reads it names no worker, and takes its estimate as any pair does.
 
 - Where no prefill is counted, the pair is placed as one that names no worker.
   Unlike a single request it keeps its key.
@@ -2234,18 +2238,21 @@ A spec that [matches on a fact of the request](#what-a-match-on-the-request-chan
 - A target entry is taken with the block.
   The number is read by the spec's one entry, whichever binding takes the request, and holds the request where that binding's profile reads it.
 
-- Where a binding of the spec matches by `match.uncached_tokens`, the number is read ahead of the request's estimate.
+- Where a binding of the spec matches by `match.uncached_tokens`, the number is read ahead of the request's estimate, under the binding that the request's whole prompt finds.
 
 - A request that names its worker by the number takes no estimate there: each of its decisions is matched by its whole prompt.
   No limit reads that estimate: a load limit of `sent.uncached_tokens` sizes such a request by its own rule, as it sizes any other.
 
 - A request that names no worker is decided by its one estimate, as under any other spec.
 
-- A target entry is refused there beside a binding whose `max` leaves requests that no later binding takes.
-  A whole prompt over that `max` finds no binding, and the estimate could still give the request to that one.
-
-- Such a request could carry a number that nobody reads.
+- A target entry is refused there where a request's estimate could choose a binding that reads the number and its whole prompt finds one that reads none.
+  Such a request could carry a number that nobody reads.
   The refusal names the entry's path, `view.routing_key.sources[M].target`.
+
+- Under `min`, a later binding of the same requests reads the number only where the matching binding reads it.
+
+- Under `max`, the matching binding reads the number only where each later binding of the same requests reads it.
+  Where no binding takes what a `max` leaves, the matching binding reads none.
 
 - The block reaches a binding under `pd-pair` or `epd` there too.
   Each of a pair's two decisions reads the key by the block, under the binding that takes its own request.

@@ -268,11 +268,11 @@ Each refusal that prints "is not in this build" has an item here.
   A side's own profile may read the ring there on a binding that names no canary: what answers for a model's place on a lent ring names no side's shadow.
   Any other shadow of a side stands there: each of a pair's decisions, an encode request's too, asks the shadows of its request's own binding.
 
-- A target source beside `match.uncached_tokens.max` where no later binding takes every request the bound leaves.
-  The host reads the target header only if the whole prompt finds a binding.
-  A request that names a worker takes no estimate.
-  Where the whole prompt finds no binding, an estimate could give the request to one without anyone reading its target header.
-  Every host that states the estimate refuses the source at `view.routing_key.sources[M].target` in that case.
+- A target source that a request's estimate could choose where its whole prompt would not find it, in a document a binding of which matches by `match.uncached_tokens`.
+  The number is read under the binding that the request's whole prompt finds, where that binding's profile reads it.
+  A request that names its worker takes no estimate, and one that names none is decided by its one estimate.
+  The validator refuses the source where the estimate can choose a binding that reads the number and the whole prompt finds one that reads none, or no binding.
+  Every host that states the estimate refuses it at `view.routing_key.sources[M].target`.
 
 - A side of a `pd-pair` or an `epd` binding whose profile reads who holds a prompt, beside a match on a fact of the request.
   The encode side is among them, and the match may stand on any binding of the document.

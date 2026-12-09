@@ -839,7 +839,8 @@ impl<'r, 'a> Made<'r, 'a> {
     /// source. This is the lookup of `place::target::number`, and the
     /// number is read by the same function (`place::target::named_under`):
     /// a single request whose profile is not the plain hash ring names no
-    /// worker. A request that names one takes no estimate.
+    /// worker, and neither does a pair with no side of that ring. A
+    /// request that names one takes no estimate.
     fn carries_number(&self, spec: &AppliedSpec) -> bool {
         let (bindings, request) = (spec.engine(), self.request);
         let found = bindings.binding_position(request.model, request.phase());

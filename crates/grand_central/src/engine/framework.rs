@@ -1462,6 +1462,17 @@ impl Profile {
             || self.picker.refuses_by_reports()
     }
 
+    /// Whether a scorer of this profile places a request by the routing
+    /// value's own text on a ring ([`Scorer::places_by_key_text`]): the
+    /// hash ring keyed by no prefix. The spec's target source holds a
+    /// request to the worker it names under such a profile alone. The
+    /// engine keeps the word as a mark of the profile, and the validator
+    /// asks it ahead of the engine's build.
+    pub(crate) fn places_by_key_text(&self) -> bool {
+        let mut scorers = self.scorers.iter();
+        scorers.any(|stage| stage.scorer.places_by_key_text())
+    }
+
     /// Opens every stage's scope over the view; the guard closes them. Out
     /// of line, so a profile without a scope keeps the engine's decision path
     /// as it was.
@@ -8468,8 +8479,7 @@ impl Marks {
         } else {
             0
         };
-        let by_key_text = |stage: &WeightedScorer| stage.scorer.places_by_key_text();
-        let key_place = if profile.scorers.iter().any(by_key_text) {
+        let key_place = if profile.places_by_key_text() {
             Self::KEY_PLACE
         } else {
             0
@@ -11550,12 +11560,28 @@ impl Engine {
     /// that is the policy that reads the header in a gateway. Under any
     /// other profile the request carries the header for nothing, and the
     /// profile's pick stands. `false` where the binding's plan has no side
-    /// for the phase. Asked for a request that carries the header alone.
+    /// for the phase.
+    ///
+    /// A request that the binding's canary takes is decided by the
+    /// canary's profile ([`Canary::takes`]), and which requests those are
+    /// is known inside the decision alone. So the number holds the
+    /// binding's requests where its own profile or its canary's is that
+    /// ring: the decision then picks the one worker the request names,
+    /// whichever profile decides it.
     #[cfg(feature = "in-process")]
     pub(crate) fn names_worker_alone_at(&self, at: u32, phase: Phase) -> bool {
-        let entry = self.bindings.get(at as usize);
-        let own = entry.and_then(|entry| profile_index(&entry.binding, phase));
-        self.plain(own.map(usize::from))
+        let Some(entry) = self.bindings.get(at as usize) else {
+            return false;
+        };
+        let Some(own) = profile_index(&entry.binding, phase) else {
+            return false;
+        };
+        let canary = entry.canary.as_ref().and_then(|canary| match phase {
+            Phase::Single | Phase::Prefill => Some(canary.profile),
+            Phase::Decode => Some(canary.sides()[1]),
+            Phase::Encode => canary.encode,
+        });
+        self.plain(Some(usize::from(own))) || self.plain(canary.map(usize::from))
     }
 
     /// [`Self::resolve`] at a pair's prefill for a request that found its

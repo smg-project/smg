@@ -582,8 +582,9 @@ thread_local! {
 /// a binding where the frame is made. The controller also looks up the
 /// binding by the whole prompt, and its profile says whether the number
 /// names the worker ([`held_alone`]). The validator refuses the target
-/// source if a binding caps the estimate and no later binding covers
-/// all the requests it leaves.
+/// source where the estimate could give a request to a binding that
+/// reads the number while its whole prompt finds one that reads none,
+/// or no binding.
 ///
 /// What was taken waits with the calling thread for the sample of this
 /// decision ([`estimate_taken`]).

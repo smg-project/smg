@@ -618,6 +618,12 @@ fn a_plain_request_says_so_and_is_answered_a_place() {
         None,
         "a missed target"
     );
+    // Nor is a request that its call holds to places of its list.
+    let held = Made {
+        places: Some(&[1]),
+        ..Made::new(&engine, &plain, &[])
+    };
+    assert_eq!(held.plain(), None, "held to a place");
     // A decode asked again is a pair's word: over one list it asks nothing.
     let again = PlaceRequest {
         decode_again: true,

@@ -1067,9 +1067,9 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// ([`matches_estimate`]) that binding is the one the request's whole
 /// prompt finds: the number is read ahead of the call's one estimate, and
 /// a request that names its worker by it takes none. A source that the
-/// estimate could choose where the whole prompt finds no binding stays
-/// refused, by its own path and in words of its own
-/// ([`check_estimated_targets`]).
+/// estimate could choose where the whole prompt finds a binding that
+/// reads no number, or no binding, stays refused, by its own path and in
+/// words of its own ([`check_estimated_targets`]).
 ///
 /// The shadow of a binding of one profile is taken: the engine asks it of
 /// a request behind the decision that finds the request's binding. One
@@ -1728,9 +1728,10 @@ fn check_estimated_alone(
 }
 
 /// What this build lacks where a request's estimated uncached tokens can
-/// choose a binding while the request's whole prompt finds none, in a spec
-/// that names a target source ([`check_estimated_targets`]): as a refusal
-/// prints it behind the source's own path.
+/// choose a binding that reads the spec's target source while the
+/// request's whole prompt finds one that reads none, or no binding
+/// ([`check_estimated_targets`]): as a refusal prints it behind the
+/// source's own path.
 const TARGET_BY_ESTIMATE: &str = "a target source chosen by a request's estimated uncached tokens";
 
 /// The target source of the spec's routing key: its place among the key's
@@ -1740,19 +1741,44 @@ fn target_of(view: &ViewSpec) -> Option<usize> {
     sources.iter().position(|source| source.target)
 }
 
-/// Holds the spec's target source to a binding that a request's whole
+/// Whether the spec's target source holds a request of `binding` to the
+/// worker it names: a profile of the binding is the hash ring keyed by no
+/// prefix (`plain`, by the profiles' places). That is the binding's one
+/// profile, or a side of its pair, as the engine says it of a request
+/// (`Engine::names_worker_alone_at`, `Engine::names_worker_at`). A
+/// canary's profile adds nothing here: beside a match by a fact of the
+/// request it reads a ring as the binding's own profile does
+/// ([`Engine::decides_a_share`]).
+fn reads_number(binding: &Binding, plain: &[bool]) -> bool {
+    let is_plain = |profile: u16| plain.get(usize::from(profile)).copied().unwrap_or(false);
+    let decode = binding
+        .decode_profile
+        .filter(|_| binding.plan != Plan::Single);
+    is_plain(binding.profile) || decode.is_some_and(is_plain)
+}
+
+/// Holds the spec's target source to the binding that a request's whole
 /// prompt finds, in a document a binding of which matches by a request's
 /// estimated uncached tokens. The number a request names its worker by is
-/// read ahead of the call's one estimate, off the key of the binding that
-/// the request's whole prompt finds: the spec's one block, whichever
-/// binding that is. A request that names its worker by it takes no
-/// estimate, and that binding decides it.
+/// read ahead of the call's one estimate, off the binding that the
+/// request's whole prompt finds, where that binding reads the number
+/// (`reads`, by a binding's place: [`reads_number`]). A request that
+/// names its worker so takes no estimate, and that binding decides it. A
+/// request whose number that binding does not read is decided by its
+/// estimate, which may give it to another binding. Were that binding to
+/// read the number, its hash ring would place a request that carries a
+/// number nobody read.
 ///
-/// Where a binding states an upper end of the estimate and no binding
-/// takes what it leaves ([`BesideAPair::leaves_to_none`]), a whole prompt
-/// may find no binding at all. The estimate would still give that binding
-/// the request, with a number that nobody read. So a spec that names a
-/// target source holds no such binding.
+/// So a binding that the estimate can give a request reads the number
+/// only where the binding that the request's whole prompt finds reads it.
+/// Two bindings stand so where the earlier matches by the estimate and one
+/// request can be taken by both ([`BesideAPair::share_a_request`]). Where
+/// the earlier states an upper end, the estimate gives it a request whose
+/// whole prompt goes on to the later. Where it states a lower end, the
+/// whole prompt finds it and the estimate goes on to the later. And where
+/// the earlier states an upper end and no binding takes what it leaves
+/// ([`BesideAPair::leaves_to_none`]), a whole prompt may find no binding
+/// at all: the earlier reads no number.
 ///
 /// The source is refused by its own path, under every host that states
 /// the estimate. `asked` holds what each binding asks of a request, place
@@ -1762,20 +1788,40 @@ fn check_estimated_targets(
     document: &PolicySpec,
     beside: &BesideAPair<'_>,
     asked: &[RequestMatch],
+    reads: impl Fn(usize) -> bool,
 ) -> Result<(), SpecError> {
     let Some(source) = target_of(&document.view) else {
         return Ok(());
     };
-    let upper = |at: usize| {
-        let asks = asked.get(at).and_then(|asks| asks.uncached);
-        asks.is_some_and(|(_, most)| most != u32::MAX)
+    // Whether the binding at `given` reads a number that the one at
+    // `found` does not read.
+    let unfound = |given: usize, found: Option<usize>| reads(given) && !found.is_some_and(&reads);
+    let refused = || SpecError::NotInBuild {
+        path: format!("view.routing_key.sources[{source}].target"),
+        what: TARGET_BY_ESTIMATE,
     };
-    let mut places = 0..document.bindings.len();
-    if places.any(|at| upper(at) && beside.leaves_to_none(at)) {
-        return Err(SpecError::NotInBuild {
-            path: format!("view.routing_key.sources[{source}].target"),
-            what: TARGET_BY_ESTIMATE,
-        });
+    let count = document.bindings.len();
+    for first in 0..count {
+        let Some((least, most)) = asked.get(first).and_then(|asks| asks.uncached) else {
+            continue;
+        };
+        let (lower, upper) = (least > 0, most != u32::MAX);
+        if upper && beside.leaves_to_none(first) && unfound(first, None) {
+            return Err(refused());
+        }
+        // No binding behind `last` shares a request with this one.
+        let last = beside.reach_of_a_request(first).min(count - 1);
+        for second in first + 1..=last {
+            // The binding that the estimate gives a request, then the one
+            // that the request's whole prompt finds: at each end stated.
+            let ends = [(upper, first, second), (lower, second, first)];
+            let lost = |&(arises, given, found): &(bool, usize, usize)| {
+                arises && unfound(given, Some(found))
+            };
+            if ends.iter().any(lost) && beside.share_a_request(first, second) {
+                return Err(refused());
+            }
+        }
     }
     Ok(())
 }
@@ -2722,6 +2768,10 @@ impl PolicySpec {
         // ring reads it there, by the same place.
         let mut holders = Vec::new();
         let mut rings = Vec::new();
+        // Whether each profile is the hash ring keyed by no prefix, by the
+        // same place and kept there too: the spec's target source holds a
+        // request to its worker under such a profile alone.
+        let mut plain = Vec::new();
         // The profiles a request of the document can be decided or asked
         // by, by name: asked of a profile that reads a ring beside such a
         // match, and read off the bindings there alone.
@@ -2771,6 +2821,7 @@ impl PolicySpec {
             }
             if matches_requests {
                 rings.push(read);
+                plain.push(built.places_by_key_text());
                 let named = || HoldersNamed::of(&built, within, by_key);
                 holders.push(reads.affinity.then(named));
             }
@@ -2953,8 +3004,13 @@ impl PolicySpec {
                 rings_apart = by_request && second().is_some();
             }
             // Refuse the spec's target source first if the estimate can
-            // find a binding where the whole prompt finds none.
-            check_estimated_targets(self, &beside, &asked)?;
+            // give a request to a binding that reads its number where the
+            // whole prompt finds one that reads none, or no binding.
+            let reads = |at: usize| {
+                let binding = bindings.get(at);
+                binding.is_some_and(|binding| reads_number(binding, &plain))
+            };
+            check_estimated_targets(self, &beside, &asked, reads)?;
             // The profiles that read a ring are asked first, ahead of the
             // rules below: a second such profile was refused where the
             // profiles are walked, ahead of them all. A host that states a

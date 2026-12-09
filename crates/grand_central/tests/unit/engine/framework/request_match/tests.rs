@@ -1172,10 +1172,23 @@ fn a_views_routing_key_is_taken_beside_a_request_match() {
     }
 }
 
-/// The view's target source stands beside an estimate wherever the whole
-/// prompt finds a binding. A whole prompt over an upper bound can find
-/// none unless another binding takes it. The view's source is then refused
-/// by its path.
+/// The view's target source beside a match by a request's estimated
+/// uncached tokens, over a catalog whose host takes the estimate. The
+/// number is read off the binding that a request's whole prompt finds,
+/// where that binding's profile is the hash ring keyed by no prefix, and
+/// a request that names its worker so takes no estimate. So the source
+/// stands where each binding that the estimate can give a request reads
+/// the number only if the binding that the whole prompt finds reads it.
+///
+/// The first binding matches by the estimate, and the second takes what it
+/// leaves. Under a lower end the whole prompt finds the first, and the
+/// estimate may go on to the second: a ring on the second alone is refused
+/// by the source's path. Under an upper end the estimate may give the
+/// first a request whose whole prompt goes on to the second: a ring on the
+/// first alone is refused. With both ends stated each of the two is
+/// refused so. Where no binding takes what the first leaves, a whole
+/// prompt over its upper end finds none: a ring there is refused too, and
+/// a profile that reads no number stands.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_target_source_beside_an_estimate_stands_where_the_whole_prompt_finds_it() {
@@ -1183,25 +1196,57 @@ fn a_target_source_beside_an_estimate_stands_where_the_whole_prompt_finds_it() {
     let placing = StageRegistry::builtin().asking_by_placing_calls();
     let numbered =
         r#"{"sources":[{"header":"x-routing-key"},{"header":"x-target","target":true}]}"#;
+    let ring = r#"{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}"#;
     let refused = SpecError::NotInBuild {
         path: "view.routing_key.sources[1].target".to_owned(),
         what: CHOSEN,
     };
-    let bounds = [
-        (r#""min":8"#, false),
-        (r#""max":8"#, true),
-        (r#""min":4,"max":8"#, true),
-    ];
-    for (bound, upper) in bounds {
+    // What refuses the document of `bindings` with the profile `ring`,
+    // the hash ring keyed by no prefix, under the view's key.
+    let checked = |bindings: &str| {
+        let mut spec = document(bindings);
+        let ring = serde_json::from_str(ring).expect("a profile");
+        spec.profiles.insert("ring".to_owned(), ring);
+        spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
+        spec.validate_in(&placing, &[]).err()
+    };
+    // The first binding, within `bound`, under `profile`.
+    let estimated = |bound: &str, profile: &str| {
         let asks = format!(r#"{{"model":"m","uncached_tokens":{{{bound}}}}}"#);
-        let estimated = format!(r#"{{"match":{asks},"profile":"first"}}"#);
-        for (behind, lacks) in [("", upper), (r#",{"profile":"second"}"#, false)] {
-            let mut spec = document(&format!("{estimated}{behind}"));
-            spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
-            let over = spec.validate_in(&placing, &[]);
-            let expected = lacks.then_some(&refused);
-            assert_eq!(over.err().as_ref(), expected, "{bound}{behind}");
-        }
+        format!(r#"{{"match":{asks},"profile":"{profile}"}}"#)
+    };
+    let (lower, upper, both) = (r#""min":8"#, r#""max":8"#, r#""min":4,"max":8"#);
+    for (bound, first, second, lacks) in [
+        // Both read the number, or neither: whichever the estimate gives.
+        (lower, "ring", "ring", false),
+        (upper, "ring", "ring", false),
+        (both, "ring", "ring", false),
+        (both, "first", "second", false),
+        // A lower end: the whole prompt finds the first.
+        (lower, "ring", "second", false),
+        (lower, "first", "ring", true),
+        // An upper end: the whole prompt goes on to the second.
+        (upper, "first", "ring", false),
+        (upper, "ring", "second", true),
+        // Both ends: each binding is the estimate's for some request.
+        (both, "ring", "second", true),
+        (both, "first", "ring", true),
+    ] {
+        let behind = format!(r#"{{"profile":"{second}"}}"#);
+        let bindings = format!("{},{behind}", estimated(bound, first));
+        let expected = lacks.then_some(&refused);
+        assert_eq!(checked(&bindings).as_ref(), expected, "{bindings}");
+    }
+    // No binding takes what the first leaves.
+    for (bound, profile, lacks) in [
+        (upper, "ring", true),
+        (both, "ring", true),
+        (lower, "ring", false),
+        (upper, "first", false),
+    ] {
+        let alone = estimated(bound, profile);
+        let expected = lacks.then_some(&refused);
+        assert_eq!(checked(&alone).as_ref(), expected, "{alone}");
     }
 }
 
