@@ -412,6 +412,29 @@ expect: [{ received: { only: 1 } }]
     assert!(refusal(behind_an_open_send).contains(
         "step 2 of the script: a send to a worker itself stands behind an open send to the gateway"
     ));
+
+    // The requests of an open send to the gateway are on their way when
+    // the script goes on. With no `until` behind the send, a worker's count
+    // and a metric would be read before they have arrived.
+    let unwaited = "
+shows: A cell.
+workers: [{ name: only }]
+script:
+  - send: { as: first }
+  - send: { as: held, count: 2, open: true }
+  - wait: { ms: 5 }
+expect: [{ received: { only: 3 } }]
+";
+    let said = "the script ends behind an open send to the gateway with no `until` behind it";
+    assert!(refusal(unwaited).contains(&format!("entry 1 of the expected answers: {said}")));
+    let metric = "[{ metric: { name: smg_worker_requests_total, min: 3 } }]";
+    assert!(refusal(&unwaited.replace("[{ received: { only: 3 } }]", metric)).contains(said));
+    // An `until` behind the send waits for them, and the answers of an
+    // earlier send are read whatever is on its way.
+    let until = "until: { gateway_reads: { worker: only, running: 2 } }";
+    parse(&unwaited.replace("wait: { ms: 5 }", until)).unwrap();
+    let answers = "[{ answers: { of: first, status: 200 } }]";
+    parse(&unwaited.replace("[{ received: { only: 3 } }]", answers)).unwrap();
 }
 
 #[test]

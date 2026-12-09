@@ -134,6 +134,8 @@ A send states `body` or `prompt_tokens`, not both.
 A send `to` a worker stands ahead of every open send to the gateway.
 A worker counts its requests in one count, which cannot tell a request of the script from a request of the gateway that is still on its way.
 An open request that ends by itself with no answer at all, or with its answer cut, fails the cell.
+The requests of an open send to the gateway are on their way when the script goes on.
+A cell that reads `received` or a metric has an `until` behind its last such send, and waits there for what it reads: with none, the cell is refused.
 
 **`wait`** pauses the script: `wait: { ms: 200 }`.
 

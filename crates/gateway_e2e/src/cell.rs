@@ -34,6 +34,10 @@ pub const CELL_FILE: &str = "cell.yaml";
 pub const SPEC_FILE: &str = "spec.yaml";
 /// The placeholder that stands for a request's number in its send, from 0.
 pub const REQUEST_NUMBER: &str = "n";
+/// Why no worker's count and no metric is read behind an open send to the
+/// gateway that no `until` follows.
+const UNWAITED: &str = "the script ends behind an open send to the gateway with no `until` \
+                        behind it: this would be read before the send's requests have arrived";
 
 /// One cell, as its file states it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -540,6 +544,11 @@ impl Cell {
         // Whether a request of the gateway may still be on its way to a
         // worker: one of an open send to the gateway.
         let mut gateway_open = false;
+        // Whether such a send stands with no `until` behind it. Its
+        // requests are on their way when the script goes on, and no step
+        // waits for them: what the script's end reads of the workers and
+        // of the metrics would race them.
+        let mut unwaited = false;
         for (index, step) in self.script.iter().enumerate() {
             let at = || format!("step {} of the script", index + 1);
             match step {
@@ -561,13 +570,17 @@ impl Cell {
                         at()
                     );
                     gateway_open |= send.open && send.to.is_none();
+                    unwaited |= send.open && send.to.is_none();
                     if send.open {
                         open.insert(name);
                     } else {
                         read.insert(name);
                     }
                 }
-                Step::Until(until) => until.gateway_reads.check(&known).with_context(at)?,
+                Step::Until(until) => {
+                    until.gateway_reads.check(&known).with_context(at)?;
+                    unwaited = false;
+                }
                 Step::Wait(_) => {}
             }
         }
@@ -620,6 +633,7 @@ impl Cell {
                     }
                 }
                 Expectation::Received(counts) => {
+                    ensure!(!unwaited, "{}: {UNWAITED}", at());
                     ensure!(!counts.is_empty(), "{}: it names no worker", at());
                     for (worker, count) in counts {
                         known(worker).with_context(at)?;
@@ -631,6 +645,7 @@ impl Cell {
                     }
                 }
                 Expectation::Metric(metric) => {
+                    ensure!(!unwaited, "{}: {UNWAITED}", at());
                     ensure!(
                         metric.is.is_some() || metric.min.is_some() || metric.max.is_some(),
                         "{}: the metric `{}` has none of `is`, `min` and `max`",
