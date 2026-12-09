@@ -1214,9 +1214,8 @@ async fn a_registration_asks_the_clients_its_rows_object_holds() {
     // No identity and no CA: the holder's own clients.
     let (store, objects, writer) = door(true);
     let jobs = jobs_over(&objects, writer, &ClientTls::default());
-    let own = objects.registration_clients(false);
-    let own = own.expect("the replica's own clients");
-    assert!(Arc::ptr_eq(&jobs.clients, own));
+    let own = objects.registration_clients(false, || panic!("the replica's own clients"));
+    assert!(Arc::ptr_eq(&jobs.clients, &own));
     let stated = WorkerFacts {
         key: URL.to_string(),
         engine: URL.to_string(),
@@ -1251,9 +1250,8 @@ async fn a_registration_asks_the_clients_its_rows_object_holds() {
     // The same CA, and a holder that was handed none: the jobs' own.
     let (_store, objects, writer) = door(true);
     let jobs = jobs_over(&objects, writer, &dial);
-    let own = objects.registration_clients(false);
-    let own = own.expect("the replica's own clients");
-    assert!(!Arc::ptr_eq(&jobs.clients, own));
+    let own = objects.registration_clients(false, || panic!("the replica's own clients"));
+    assert!(!Arc::ptr_eq(&jobs.clients, &own));
 }
 
 /// A registration dials through the connector the replica's holder builds

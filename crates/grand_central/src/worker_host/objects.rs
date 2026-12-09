@@ -894,15 +894,20 @@ impl<G: Generation> Objects<G> {
     /// one client. Under `found` they are the host's found clients
     /// ([`Self::with_found_http_clients`]): the controller's start gave an
     /// identity or a CA. Else they are the host's own
-    /// ([`Self::with_http_clients`]). `None` where the host handed none of
-    /// that kind: the registrations build their own.
+    /// ([`Self::with_http_clients`]). Where the host handed none of that
+    /// kind, they are the clients that the asker's `own` builds.
     #[cfg(feature = "discovery")]
-    pub(crate) fn registration_clients(&self, found: bool) -> Option<&Arc<WorkerHttpClientCache>> {
-        if found {
-            self.found_clients.as_ref()
+    pub(crate) fn registration_clients(
+        &self,
+        found: bool,
+        own: impl FnOnce() -> WorkerHttpClientCache,
+    ) -> Arc<WorkerHttpClientCache> {
+        let handed = if found {
+            &self.found_clients
         } else {
-            self.http_clients.as_ref()
-        }
+            &self.http_clients
+        };
+        handed.as_ref().map_or_else(|| Arc::new(own()), Arc::clone)
     }
 
     /// The connector that a registration of the stock controller reads a

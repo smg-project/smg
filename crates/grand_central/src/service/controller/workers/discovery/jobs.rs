@@ -422,10 +422,10 @@ impl Jobs {
         // found ones where the start gave an identity or a CA, else its
         // own. A holder that was handed none leaves the jobs a cache of
         // `dial`'s.
-        let held = objects.registration_clients(!dial.is_empty());
+        let held = objects.registration_clients(!dial.is_empty(), || clients(dial));
         Ok(Arc::new(Self {
             registry: Arc::clone(objects.registry()),
-            clients: held.map_or_else(|| Arc::new(clients(dial)), Arc::clone),
+            clients: held,
             settings,
             registration,
             removal,
