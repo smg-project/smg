@@ -33,7 +33,7 @@ fn packing_over(lowest: i32) -> Spec {
         starvation_threshold_ms: 500,
         queue_size: 64,
         queue_order: QueueOrder::BestFit,
-        reserved_share: 0.0,
+        limit_percent: 100.0,
     };
     let pool = Pool {
         by_tokens: Cell::new(true),

@@ -107,6 +107,10 @@ const QUEUES_LISTED: &str = "a list of 1 to 4 queues: this build holds four at t
 /// queue to the highest they make one range.
 const NO_GAP: &str = "queues whose ranges leave no band between them";
 
+/// What a queue's own ceiling is held to beside the queue above it: a
+/// lower queue passes under no more of a load limit than a higher one.
+const OVER_THE_QUEUE_ABOVE: &str = "a number at most the `limit_percent` of the queue above it";
+
 /// What a scheduler that writes no cap is held to: its queues' sizes sum
 /// to a cap that one host keeps.
 const SIZES_OVER_A_CAP: &str =
@@ -545,10 +549,11 @@ pub(super) fn bands_of(queue: &AdmissionQueue) -> (i32, i32) {
 /// each of a queue's words in its range, and an order that the queue may
 /// state ([`refused_order`]). A queue states its size and its longest
 /// wait: neither has a default. A written cap bounds each queue's size,
-/// and where none is written the sizes sum to one that a host keeps. The
-/// queues' reserves sum under 1, and a queue reserves only where another
-/// queue's band lies under it. It takes the right to put a request out
-/// there alone too ([`CAN_PREEMPT`]).
+/// and where none is written the sizes sum to one that a host keeps. A
+/// queue's own ceiling (`limit_percent`) is above 0 and at most 100, and
+/// never over that of the queue above it ([`OVER_THE_QUEUE_ABOVE`]). A
+/// queue takes the right to put a request out only where another queue's
+/// band lies under it ([`CAN_PREEMPT`]).
 fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError> {
     let listed = scheduler.queues.len();
     if listed == 0 || listed > MAX_ADMISSION_QUEUES {
@@ -587,15 +592,13 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
             Some(ms) => return Err(at.bad("timeout_ms", ms, reason)),
             None => return Err(at.bad("timeout_ms", UNSET, reason)),
         };
-        if !(0.0..1.0).contains(&queue.reserved_share) {
-            let reason = "a number from 0 to under 1";
-            return Err(at.bad("reserved_share", queue.reserved_share, reason));
-        }
-        // A reserve keeps room from the held bands under its queue: where
-        // none lies under it, no request would read it.
-        if queue.reserved_share > 0.0 && least == lowest {
-            let reason = "above 0 only where a held band lies under the queue";
-            return Err(at.bad("reserved_share", queue.reserved_share, reason));
+        // A queue's own ceiling is a part of every load limit's: at 0 no
+        // request of the queue would ever pass, and over 100 it would
+        // state more than the load limit holds.
+        let percent = queue.limit_percent;
+        if !(percent > 0.0 && percent <= AdmissionQueue::WHOLE_LIMIT) {
+            let reason = "a number above 0, at most 100";
+            return Err(at.bad(AdmissionQueue::LIMIT_PERCENT, percent, reason));
         }
         // The right puts a request of the held bands under its queue out:
         // where none lies under it, there is nobody to put out.
@@ -635,18 +638,22 @@ fn check_queues(scheduler: &AdmissionScheduler, at: &At) -> Result<(), SpecError
     if scheduler.size.is_none() && scheduler.cap() > u32::from(u16::MAX) {
         return Err(at.bad("size", UNSET, SIZES_OVER_A_CAP));
     }
-    // The lowest band keeps a part of every load limit: the reserves
-    // together stay under the whole of it. They are summed as the hold sums
-    // them, the highest queue first, so the part it keeps is above zero.
-    let shares = scheduler.queues.iter();
-    let mut shares: Vec<_> = shares
-        .map(|queue| (bands_of(queue).0, queue.reserved_share))
-        .collect();
-    shares.sort_unstable_by_key(|&(least, _)| core::cmp::Reverse(least));
-    let reserved: f64 = shares.iter().map(|&(_, share)| share).sum();
-    if reserved >= 1.0 {
-        let reason = "queues whose `reserved_share` sum under 1";
-        return Err(at.bad("queues", reserved, reason));
+    // A queue's own ceiling is never over that of the queue above it: what
+    // a queue leaves over its ceiling stays free for the bands above, so
+    // a queue under it reads no more. The ranges stand the lowest queue
+    // first, so each pair is a queue and the one just over it.
+    for pair in ranges.windows(2) {
+        let [(under, _), (over, _)] = *pair else {
+            continue;
+        };
+        let percent = |queue: usize| scheduler.queues.get(queue).map(|queue| queue.limit_percent);
+        let (Some(own), Some(above)) = (percent(under), percent(over)) else {
+            continue;
+        };
+        if own > above {
+            let at = At::new(format!("{}.queues[{under}]", at.0));
+            return Err(at.bad(AdmissionQueue::LIMIT_PERCENT, own, OVER_THE_QUEUE_ABOVE));
+        }
     }
     Ok(())
 }

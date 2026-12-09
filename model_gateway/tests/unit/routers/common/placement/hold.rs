@@ -21,10 +21,10 @@
 //! Four cases are of a band's own words, a queue of the scheduler's
 //! `queues`. The band's longest wait refuses its ticket while another
 //! band's ticket waits on. The band's cap refuses its next request while
-//! another band still takes a ticket. The queue's reserve holds the bands
-//! under it at their part of the load limit, while its own band is placed
-//! into the reserve. Past the band's threshold its starved ticket takes
-//! the next room ahead of a higher band's ticket.
+//! another band still takes a ticket. A queue's own ceiling holds its
+//! bands at their part of the load limit, while a band over it is placed
+//! into the rest. Past the band's threshold its starved ticket takes the
+//! next room ahead of a higher band's ticket.
 //!
 //! Three more are of a tenant's highest band, the spec's `tenants`. The
 //! engine cuts a request's band to it ahead of the admission, so a request
@@ -563,23 +563,31 @@ async fn a_bands_own_cap_refuses_its_next_request_while_another_band_still_takes
 }
 
 /// A gateway's two regular workers, and its policies under [`banded_spec`]
-/// whose queue reserves half of every load limit. The spec's one load
-/// limit takes one send a worker, so its ceiling is two sends. The bands
-/// under the queue's band -100 read one of them, and that band reads both.
-fn reserving() -> (Arc<WorkerRegistry>, PolicyRegistry) {
+/// whose lowest queue states half of every load limit as its own ceiling
+/// (`limit_percent`). The spec's one load limit takes one send a worker,
+/// so its ceiling is two sends. The bands under the band -100 read one of
+/// them, and that band reads both. The word is laid into the spec's text
+/// and the text is read back, so a build that does not know the word
+/// refuses the spec here.
+fn lowered() -> (Arc<WorkerRegistry>, PolicyRegistry) {
     let workers = [
         ("http://w:1", WorkerType::Regular, None),
         ("http://w:2", WorkerType::Regular, None),
     ];
     let registry = Arc::new(pd_registry(&workers));
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    let words = serde_json::json!({ "reserved_share": 0.5 });
-    policies.set_engine(engine_under(&registry, &banded_spec(words)));
+    let plain = banded_spec(serde_json::json!({}));
+    let mut text = serde_json::to_value(plain).expect("the spec's text");
+    let lowest = &mut text["admissions"]["batch"]["scheduler"]["queues"][0];
+    assert_eq!(lowest["priority"]["max"], -101, "the queue under the band");
+    lowest["limit_percent"] = 50.into();
+    let document: PolicySpec = serde_json::from_value(text).expect("a queue's own ceiling");
+    policies.set_engine(engine_under(&registry, &document));
     (registry, policies)
 }
 
-/// One ask of the gateway's engine for a request of the band -200, which
-/// lies under the queue's band, with `hold` lent.
+/// One ask of the gateway's engine for a request of the band -200, of the
+/// lowest queue, with `hold` lent.
 fn ask_under_the_queue(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -593,18 +601,17 @@ fn ask_under_the_queue(
     select_single(registry, policies, MODEL, POOL, None, inputs, stated)
 }
 
-/// A queue's reserve keeps its share of a load limit from the bands under
-/// the queue, in a gateway alone. The admission's queue of one band
-/// names the band -100 and reserves half of the load limit, which takes
-/// two sends. A request of the band -200 takes one. The next of that band
-/// finds its band's part full and takes a ticket, with one send free. A
-/// request of the queue's band is placed meanwhile: it takes the reserve's
-/// send. With the first placement given up that send still fills the lower
-/// band's part, and the ticket waits on. Once it is given up too the held
-/// request's turn comes, and it is placed.
+/// A queue's own ceiling keeps its bands to that part of a load limit, in
+/// a gateway alone. The admission's lowest queue states half of the load
+/// limit, which takes two sends. A request of the band -200 takes one. The
+/// next of that band finds its band's part full and takes a ticket, with
+/// one send free. A request of the band -100, over that queue, is placed
+/// meanwhile: it takes the other send. With the first placement given up
+/// that send still fills the lower band's part, and the ticket waits on.
+/// Once it is given up too the held request's turn comes, and it is placed.
 #[tokio::test(start_paused = true)]
-async fn a_bands_reserve_holds_the_bands_under_it_while_its_own_band_is_placed() {
-    let (registry, policies) = reserving();
+async fn a_queues_own_ceiling_holds_its_bands_while_a_band_over_it_is_placed() {
+    let (registry, policies) = lowered();
     let ask_low = |hold: Option<&RequestHold>| ask_under_the_queue(&registry, &policies, hold);
     let first = ask_low(None).expect("under its band's part");
     let hold = RequestHold::default();
@@ -612,7 +619,7 @@ async fn a_bands_reserve_holds_the_bands_under_it_while_its_own_band_is_placed()
     assert!(held, "its band's part is one send");
     assert!(hold.waits(), "the request takes a ticket");
     let mut wait = turn(hold, &policies).expect("the request waits");
-    let own = ask(&registry, &policies, None).expect("the reserve's send");
+    let own = ask(&registry, &policies, None).expect("the send over the lower ceiling");
     drop(first);
     tokio::time::sleep(Duration::from_secs(1)).await;
     let waits = futures::poll!(&mut wait).is_pending();

@@ -1862,10 +1862,10 @@ pub enum QueueOrder {
 }
 
 /// One queue of an admission's scheduler: the tickets of a range of
-/// bands, and the share of the load limits that the bands under them
-/// leave free. A request whose band stands in the queue's range may wait
-/// in it. A queue that states its `size` and its `timeout_ms` alone
-/// reserves nothing, does not age and is `fifo`.
+/// bands, and the part of every load limit that their requests may fill.
+/// A request whose band stands in the queue's range may wait in it. A
+/// queue that states its `size` and its `timeout_ms` alone reads every
+/// load limit whole, does not age and is `fifo`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -1888,18 +1888,22 @@ pub struct AdmissionQueue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
     pub timeout_ms: Option<u32>,
-    /// The share of every load limit's ceiling that the bands under the
-    /// queue leave free, but for a starved ticket: from 0 to under 1
-    /// (default 0). A scheduler's shares sum under 1, and a queue reserves
-    /// only where another queue's band lies under it.
-    #[serde(default, skip_serializing_if = "is_default")]
-    #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
-    pub reserved_share: f64,
+    /// The queue's own ceiling: the percent of every load limit's ceiling
+    /// under which a request of the queue's bands passes, but for a
+    /// starved ticket: above 0, at most 100 (default 100, the whole
+    /// ceiling). No queue states more than the queue over it, so what a
+    /// queue leaves over its own ceiling stays free for the bands above.
+    #[serde(
+        default = "AdmissionQueue::whole_limit",
+        skip_serializing_if = "AdmissionQueue::reads_the_whole_limit"
+    )]
+    #[schemars(extend("exclusiveMinimum" = 0, "maximum" = 100))]
+    pub limit_percent: f64,
     /// The age, in milliseconds, at which the first waiting ticket of the
     /// queue's bands is starved: where room opens, it is tried ahead of
-    /// every higher band, against each load limit's whole ceiling: no
-    /// queue's `reserved_share` holds it back. From 1 to under the queue's
-    /// `timeout_ms`. Left out, the queue's tickets do not age.
+    /// every higher band, against each load limit's whole ceiling: its
+    /// queue's `limit_percent` does not hold it back. From 1 to under the
+    /// queue's `timeout_ms`. Left out, the queue's tickets do not age.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
     pub starvation_threshold_ms: Option<u32>,
@@ -1916,6 +1920,29 @@ pub struct AdmissionQueue {
     /// could be put out. It acts under `enforce` alone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub can_preempt: bool,
+}
+
+impl AdmissionQueue {
+    /// The word of a queue's own ceiling, as a document writes it and a
+    /// refusal names it.
+    pub(crate) const LIMIT_PERCENT: &'static str = "limit_percent";
+
+    /// The ceiling of a queue that states none, in percent: the whole of
+    /// every load limit's.
+    pub(crate) const WHOLE_LIMIT: f64 = 100.0;
+
+    const fn whole_limit() -> f64 {
+        Self::WHOLE_LIMIT
+    }
+
+    // serde hands the field by reference.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature serde's `skip_serializing_if` calls"
+    )]
+    fn reads_the_whole_limit(percent: &f64) -> bool {
+        percent.to_bits() == Self::WHOLE_LIMIT.to_bits()
+    }
 }
 
 /// The scheduler of an admission's hold: whether it holds, the range of a

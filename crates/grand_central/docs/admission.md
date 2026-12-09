@@ -13,7 +13,7 @@ None of it is built, so this page still states the step as main has it.
 | [The values and the pool](#the-values-and-the-pool) | The words `pool`, `used`, `capacity_per_worker`, `headroom` and `reopen` go or are renamed. |
 | [The sums and the workers that count](#the-sums-and-the-workers-that-count) | One test, each worker by itself: the scheduler holds a request only while every worker of its role is overloaded. Here a load limit is summed over a pool's workers. |
 | [What a load limit is not](#what-a-load-limit-is-not) | "No threshold in a spec" ends. The two overload thresholds become two limits built into `has-capacity`, and a spec may write others. |
-| [A scheduler by band](#a-scheduler-by-band) | A scheduler has up to eight queues, each of one priority value. A queue's `limit_percent` replaces `reserved_share`, and `starvation_threshold_ms` keeps one job. |
+| [A scheduler by band](#a-scheduler-by-band) | A scheduler has up to eight queues, each of one priority value, and `starvation_threshold_ms` keeps one job. |
 | The same section, on preemption | A queue's `preemptible` says how far an eviction reaches. An evicted request whose client received nothing is put back in its queue, where main answers 503. |
 | [The order inside a band](#the-order-inside-a-band) | The five orders stand. Inside a queue the priority number plays no part, and no order needs `starvation_threshold_ms`. |
 | [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here a gateway states no count of gateways, and takes the whole. |
@@ -24,7 +24,7 @@ None of it is built, so this page still states the step as main has it.
 | The same section, row 40 | A limit `by: admission` goes with the word `by`. What caps all tenants together is an open question of the target design. |
 | [Count-only](#count-only) | The key `mode` goes from a scheduler and from a rate limit: what is written is enforced. |
 | [What can go wrong](#what-can-go-wrong) | The second wait, for a prefill slot, goes with those flags. |
-| [Decisions for the maintainer](#decisions-for-the-maintainer) | The rows above turn decisions of that list, among them 2, 12, 13, 14, 26, 29, 31, 34, 42, 43, 44 and 57. |
+| [Decisions for the maintainer](#decisions-for-the-maintainer) | The rows above turn decisions of that list, among them 2, 12, 13, 14, 26, 29, 34, 42, 43, 44 and 57. |
 
 [The spec's words](admission-spec.md) names the turned fields of an admission.
 
@@ -57,7 +57,7 @@ The plugin contract said a band is 0 without the gateway's priority scheduler: a
 [One fact, three readers](#one-fact-three-readers) makes that estimate a fact of the request, which a match can read.
 [Two labelled pools](#two-labelled-pools) notes what a spec states of two pools today, and [A word for lines](#a-word-for-lines) says why a spec writes `load_limits` and `rate_limits`.
 
-Built: both words, the fact, its match, a `single` load limit's term, a band's own queue, reserve and ageing, and a tenant's highest band, as far as [Build order](#build-order) says.
+Built: both words, the fact, its match, a `single` load limit's term, a band's own queue, ceiling and ageing, and a tenant's highest band, as far as [Build order](#build-order) says.
 Built too: that term on a `pd-pair` binding's two load limits, in a host's own process.
 Built too: a queue's word `order`, with its orders `fifo`, `first-fit`, `best-fit`, `smallest-first` and `tenant-fair`.
 Built too: the block `scheduler`, which states the hold's words beside `rate_limits` and `load_limits`.
@@ -800,13 +800,13 @@ A shed reason of the hold's own would need no kept name, but `ShedReason` is clo
 ## A scheduler by band
 
 **An admission's `scheduler` keeps the words of the gateway's priority scheduler, by band.**
-Built: the block `scheduler` and its list `queues`, a queue's `priority`, `size`, `timeout_ms`, `reserved_share` and `starvation_threshold_ms`, and the section `tenants`, as far as [Build order](#build-order) says.
+Built: the block `scheduler` and its list `queues`, a queue's `priority`, `size`, `timeout_ms`, `limit_percent` and `starvation_threshold_ms`, and the section `tenants`, as far as [Build order](#build-order) says.
 Built too: preemption, a queue's `can_preempt`, in a host's own process, for a host that takes the wait.
 Built too: an SMG gateway's own side: a handler's watch takes the wait, for a request that its own engine or its controller's answer places.
 Built too: a controller's side: it names the request's lease to the gateway that holds it.
 
 The priority scheduler has four classes, each with a reserve, a queue's size and timeout, a starvation threshold and a right to preempt, and a tenant has a highest class.
-An admission states the same in the list `scheduler.queues`, of one to four queues.
+An admission states the same in the list `scheduler.queues`, of one to four queues, but for the reserve: a queue states a ceiling of its own.
 A queue's words are a hold's words, so a scheduler and a load limit come together.
 A tenant is the caller that a request belongs to, under the gateway's own key for it: [the spec's page](policy-spec.md#the-tenant-and-the-priority-band) lists that key's four forms.
 Decisions 29 to 34 are this section's.
@@ -822,7 +822,7 @@ Decision 57 gave the block these three parts.
 | A class, by `X-SMG-Priority`. | `priority`: the queue's bands, `min` and `max`, as `match.priority` reads them. The header stays the host's. | No band stands in two queues, and none is left out between two. | Every band |
 | `queue_size` | `size`: the most tickets of the queue's bands in one host. | 1 to 65535, and at most the scheduler's `size` where one is written. | Required |
 | `queue_timeout_secs` | `timeout_ms`: the longest a ticket of those bands waits. | 1 to 3599999. | Required |
-| `reserved_floor`, `reserved_per_slot` | `reserved_share`: the share of every load limit's ceiling that lower bands leave free, but for a starved ticket. | 0 to under 1. A scheduler's shares sum under 1. Above 0 only where another queue's band lies under the queue. | 0 |
+| `reserved_floor`, `reserved_per_slot` | `limit_percent`: the percent of every load limit's ceiling under which a request of the queue's bands passes, but for a starved ticket. | Above 0, at most 100. At most the percent of the queue above it. | 100 |
 | `starvation_threshold_secs` | `starvation_threshold_ms`: the age at which the queue's first ticket is tried first. | 1 to under the queue's `timeout_ms`. | Unset: no ageing |
 | `can_preempt` | `can_preempt`: an arrival of the queue's bands that would wait may put one placed request of a lower band out. | Yes or no. Yes only where a held band lies under the queue. | No |
 | `tenant_policies`, and the default class bound | `tenants.ID.max_priority`, in a section at the spec's top: that tenant's highest band. A key is a tenant id, as `match.tenant` reads one. | A band. At most 1,024 ids. `"*"` is every other request. | Unset: no bound |
@@ -831,41 +831,42 @@ Decision 57 gave the block these three parts.
 |---|---|---|---|
 | `priority` | A table from a band to its queue, built where the spec is applied. | One lookup of its queue. | It reads the band on each ask. |
 | `size`, `timeout_ms` | A count of tickets by queue. A ticket states its wait already. | One compare where a ticket is issued. | It keeps one count for the fleet, and the wait runs on the gateway's clock. With no controller each gateway counts alone. |
-| `reserved_share` | One factor for each level of reserve, five at the most, fixed where the spec is applied. A load limit's crossing is kept by level. | One multiply at each load limit, for a band under a reserve; a band above every reserve multiplies nothing. Without the word, a passing request is tested for nothing. | A band's ceiling is one number for the fleet. With no controller each gateway takes it inside its `share`. |
+| `limit_percent` | One factor for each level, five at the most, fixed where the spec is applied. A load limit's crossing is kept by level. | One multiply at each load limit, for a band of a queue that states under 100; a band that reads the whole ceiling multiplies nothing. Without the word, a passing request is tested for nothing. | A band's ceiling is one number for the fleet. With no controller each gateway takes it inside its `share`. |
 | `starvation_threshold_ms` | Nothing more: a ticket keeps its arrival. | For each queue that ages: one read of the order and one compare of its first ticket's age, where an order is woken or a request arrives behind a ticket. | It ages a ticket by its own clock, from the ticket's filing. |
 | `max_priority` | A map from a tenant's id to its band. | One lookup by tenant where its band is cut, and one more at each walk of bindings that match by a fact. | It cuts the band of each ask, by one table for the fleet. |
 | `can_preempt` | A list, by band, of the placed requests that have sent no byte, for the bands under a queue with the right. | One listing and one un-listing for a request that may be put out. An arrival that would wait reads the counts, and looks at 32 requests at the most. | It chooses among its leases, and tells the gateway that holds the one it names. |
 
 - **A band with no queue** is never held: its request passes the step.
-  A queue that states its `size` and `timeout_ms` alone reserves nothing and does not age.
+  A queue that states its `size` and `timeout_ms` alone reads each load limit whole and does not age.
   The scheduler's cap still bounds the tickets of all its queues together.
 
 - **What the engine keeps of a queue.**
-  One queue is the hold itself: the one that reserves nothing, states no threshold, is `fifo` and has the cap as its `size`, with the longest wait among such queues.
+  One queue is the hold itself: the one that reads every load limit whole, states no threshold, is `fifo` and has the cap as its `size`, with the longest wait among such queues.
   Every other queue is an entry of the hold, with its own words.
 
 - **A scheduler of one queue** with its range, its `size` and its `timeout_ms` alone, under no larger cap, keeps no entry.
 
-- **Reserved room.**
-  A band's ceiling on a load limit is the load limit's ceiling, less the `reserved_share` of every queue above it.
+- **A queue's own ceiling.**
+  A band's ceiling on a load limit is its queue's `limit_percent` of the load limit's ceiling.
   A request fits under its band's ceiling, and a load limit is crossed and clears for a band by it.
+  No queue states more than the queue above it, so what a queue leaves over its ceiling stays free for the bands above.
   `headroom` stays what every held band leaves free.
 
-- **A band's level** is the count of queues that reserve a share and lie above it.
-  A queue that reserves nothing makes no level, and a band above every reserve reads the load limit's own ceiling.
+- **A band's level** is the count of queues at or above it that state a lower percent than every queue above them.
+  A queue that states the percent of the queue above it makes no level, and a band above every such queue reads the load limit's own ceiling.
 
 - **A crossing is kept by level.**
   A load limit that is crossed for a band is crossed for every band under it, and each level clears at `reopen` of its own ceiling.
   Under `count-only` a request at its band's ceiling is placed and counted `would-hold`.
 
-- **A part between two ceilings takes no reserved room, unless starved.**
+- **A part between two ceilings takes no room over its band's ceiling, unless starved.**
   Over its band's ceiling and at or under the load limit's, it fits no load limit by its band's ceiling.
   A part over the whole ceiling still fits a quiet load limit, at or under its band's `reopen` mark.
 
-- **A reserve is kept whole.**
+- **A queue's ceiling counts every band's use.**
   The priority scheduler holds back only a reserve's unused part: it counts each class's slots and can preempt.
   A pool's reports state no band, and only `can_preempt` puts a request out.
-  So a share stays free whoever fills the rest, but for a starved ticket.
+  So a queue's bands stop at their ceiling whoever fills the load limit, but for a starved ticket.
 
 - **Ageing.**
   A queue's first ticket in the order is starved once it has waited the queue's threshold.
@@ -998,24 +999,25 @@ Decision 57 gave the block these three parts.
   Under a spec without the word a request that is not held pays nothing.
 
 - Under a spec without the word, a host's call through the entry is the plain call behind one load, and pays 54.0 instructions more than it.
-  A request that does not fit under a reserve pays one test more on its way to a ticket.
+  A request that does not fit under a queue's own ceiling pays one test more on its way to a ticket.
 
-- Under the word a request is judged by its band's ceiling, as under a reserve.
+- Under the word a request is judged by its band's ceiling, as under a queue's own ceiling.
   One that fits is offered to the list: one read where its host takes no wait, two where nobody may put it out, and one listing for any other.
 
 - One counter, by the request's own band and by the arrival's, counts the requests put out.
 
 The queues below give three bands numbers of the priority scheduler's defaults, in a scheduler that holds every band up to 100.
 A queue for the bands 1 to 99 stands between them, since the ranges leave no band out.
+The priority scheduler's reserves, a quarter for the class at 100 and a tenth for the class at 0, stand as the percent of the queues under each: 75, 75 and 65.
 The fragment leaves out the scheduler's `mode`, `retry_after_s` and `size`, and each queue the words whose default it takes.
 
 ```yaml
     scheduler:
       queues:
-      - { priority: { min: 100, max: 100 }, size: 256, timeout_ms: 30000, reserved_share: 0.25 }
-      - { priority: { min: 1, max: 99 }, size: 512, timeout_ms: 60000 }
-      - { priority: { min: 0, max: 0 }, size: 512, timeout_ms: 60000, reserved_share: 0.1, starvation_threshold_ms: 30000 }
-      - { priority: { max: -1 }, size: 1024, timeout_ms: 300000, starvation_threshold_ms: 120000 }
+      - { priority: { min: 100, max: 100 }, size: 256, timeout_ms: 30000 }
+      - { priority: { min: 1, max: 99 }, size: 512, timeout_ms: 60000, limit_percent: 75 }
+      - { priority: { min: 0, max: 0 }, size: 512, timeout_ms: 60000, limit_percent: 75, starvation_threshold_ms: 30000 }
+      - { priority: { max: -1 }, size: 1024, timeout_ms: 300000, limit_percent: 65, starvation_threshold_ms: 120000 }
 ```
 
 ## The order inside a band
@@ -1682,8 +1684,8 @@ A spec lists at most 16, so no label is folded.
 - `model` names one pool where an admission holds many models.
   The two load limit gauges are the first series on the crate's metrics page with a model label, by decision 17.
 
-- Under an entry's reserve the ratio stays the use over the load limit's whole ceiling.
-  For a band under a reserve the load limit is crossed at that band's part of it, so under 1.
+- Under a queue's `limit_percent` the ratio stays the use over the load limit's whole ceiling.
+  For that queue's bands the load limit is crossed at their part of it, so under 1.
 
 - The ratio can stand over 1: under `count-only` no request is held, and under `enforce` a request outside the held bands is counted and not judged.
   A report's figure also counts work that ended since, until the worker's next report.
@@ -1721,7 +1723,7 @@ A spec lists at most 16, so no label is folded.
 Log lines come at an edge, and none at a request:
 
 - INFO where a load limit crosses and where it clears, with the admission, the model, the load limit, its use and its ceiling.
-  Under an entry's reserve each level has a line of its own, with its ceiling and, under a reserve, the least band of the entry above it.
+  Under a queue's `limit_percent` each level has a line of its own, with its ceiling and, as `band`, the highest band of the queue that states that ceiling.
 
 - WARN where a load limit's pool counts no worker, as where it loses its last fresh report, and INFO where it counts one again.
   An encoders' load limit with no list that holds a worker gets a WARN of its own: it closes nothing.
@@ -1744,7 +1746,7 @@ Log lines come at an edge, and none at a request:
 | Workers are replaced under held requests. | Tickets belong to the admission and the model. An empty pool sheds them at once. One engine writes the series, by admission. |
 | A worker enters a load limit's pool with sends that nothing counted. | The load limit reads it low by them until their requests end or a report states them. Under `enforce` it can pass its ceiling by as many. |
 | A higher band keeps arriving, and the lowest never gets its turn. | Not answered by the order. A queue's `timeout_ms` bounds the wait, and the counts by band show it. A `starvation_threshold_ms` in the band's queue lets its first ticket go ahead. |
-| A reserve is set too high, and a pool idles while low bands wait. | Count-only comes first. `load_limit_use_ratio` then stands under one less the reserves, while `would-hold` counts the low bands. |
+| A queue's `limit_percent` is set too low, and a pool idles while its bands wait. | Count-only comes first. `load_limit_use_ratio` then stands under that percent, while `would-hold` counts the queue's bands. |
 | Refused requests retry together. | Each refusal draws its retry hint from a range, by its request's seed. A client that ignores the hint is not held back by it. |
 | A held stream distorts first-token figures. | The wait has its own series. The gateway's first-token clock for a held request is a decision. |
 | Held requests fill a gateway. | Each takes a connection, memory and a permit. A gateway keeps them under its concurrency bound: its start checks the caps' sum, and under a controller it counts them. |
@@ -1752,7 +1754,7 @@ Log lines come at an edge, and none at a request:
 | Work that nobody marked floods the pool. | Not answered by a queue of the bands under 0: a request with no band is in band 0. A queue whose range takes band 0 holds it. |
 | A load limit is set too low or too high. | Count-only comes first. `load_limit_use_ratio` shows where the pool stands against the load limit. |
 | One request is larger than a load limit's whole ceiling. | It fits under the ceiling, at or under the `reopen` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait. |
-| One request is larger than its band's ceiling under a reserve, and no larger than the load limit's. | Under `enforce` it waits at its band's head, with those behind it, for a larger pool, its entry's threshold or its ticket's end. Under `count-only` it counts as `would-hold`. |
+| One request is larger than its queue's ceiling, and no larger than the load limit's. | Under `enforce` it waits at its band's head, with those behind it, for a larger pool, its entry's threshold or its ticket's end. Under `count-only` it counts as `would-hold`. |
 | A request waits twice: for its turn, then for a prefill slot. | Each wait has its own bound. A load limit that closes before the slots fill keeps the second wait short. |
 | A long request that was just placed still runs when pressure rises. | By design, once it has sent a byte of its answer. Before that a queue's `can_preempt` may put it out, where its host takes the wait. |
 | The controller is late, gone or replaced. | With no answer the gateway holds a held band's request, keeps an ask that is out, and asks again where none is. Other bands are placed as today. |
@@ -1908,12 +1910,12 @@ Log lines come at an edge, and none at a request:
   It walks its entry's waiting tickets, `size` of them at most, once the admission holds that many.
   No cell counts that walk.
 
-- **A band's reserve, as built.**
-  Under a spec that states `reserved_share`, a held band's request pays 52.0 to 69.6 instructions more where it passes.
+- **A queue's own ceiling, as built.**
+  Under a spec whose queue states `limit_percent` under 100, a held band's request pays 52.0 to 69.6 instructions more where it passes.
   It pays 99.9 to 104.0 more at a ticket's issue, and 308.0 across its turn by `round_robin` at 64 workers.
 
-- **A band above every reserve pays it too**: the price is the judge out of line and the band's level.
-  The multiply of a band under a reserve adds 1.8 to 2.6 where it passes, 4.0 to 4.1 at a ticket's issue and 5.0 to 7.4 across its turn.
+- **A band over every such queue pays it too**: the price is the judge out of line and the band's level.
+  The multiply of a band under such a ceiling adds 1.8 to 2.6 where it passes, 4.0 to 4.1 at a ticket's issue and 5.0 to 7.4 across its turn.
 
 - **A spec without the word**: main's six cells and a passing request under `enforce` read level.
   Under a count-only admission that holds its band a passing request reads 3.9 to 5.4 more.
@@ -2167,7 +2169,7 @@ The cells to count, head against parent:
 
 - Any other order: `--order W` lists an entry that says the order `W` and ages, so `--order first-fit` is `--bands 3`.
 
-- A band's reserve: `--reserve 1` puts the requests' band under an entry's reserve, and `--reserve 2` above every reserve, under an `--admission` that holds that band.
+- A queue's own ceiling: `--own-ceiling 1` has the queue of the requests' band state one, and `--own-ceiling 2` the queues under that band alone, under an `--admission` that holds that band.
 
 - Piece 5 of the build order changes the gateway's routes.
   It shows the gateway's decision bench with the option off, for every policy, as the design's fifth rule asks.
@@ -2299,8 +2301,8 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
     Recommended: yes.
     Each queue states the two, and the scheduler's cap bounds all queues together.
 
-31. A band's reserve, `reserved_share`.
-    Recommended: a share of every load limit's ceiling, kept free but for a starved ticket, and no floor: a load limit's ceiling is no count of slots.
+31. A queue's own ceiling, `limit_percent`.
+    Recommended: a percent of every load limit's ceiling under which the queue's requests pass, but for a starved ticket, and no floor: a load limit's ceiling is no count of slots.
     The priority scheduler holds back only a reserve's unused part: it needs requests in flight counted by band, and preemption.
 
 32. Ageing, `starvation_threshold_ms`.
@@ -2439,7 +2441,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
    Then several gateways, with a controller and without.
 
 8. **The scheduler's words.**
-   In the crate, behind enforce: the list of queues with a band's queue, its reserve and its ageing, then the section `tenants`.
+   In the crate, behind enforce: the list of queues with a band's queue, its ceiling and its ageing, then the section `tenants`.
    Each lands with its checks, the schema and its bench cells.
 
    Built so far: `queues`, with a queue's `size` and `timeout_ms`, and the section `tenants`, in the engine that a host runs in its own process and that a controller runs.
@@ -2449,7 +2451,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
    One holds it for a pair too, with no controller.
    None reads it for a pair under a controller or for an encode request.
 
-   Built too: a band's reserve, `reserved_share`, in that engine.
+   Built too: a queue's own ceiling, `limit_percent`, in that engine.
    The gateway's cases hold it under `enforce`: one with no controller, and one under a controller.
 
    Built too: ageing, `starvation_threshold_ms`, in that engine.

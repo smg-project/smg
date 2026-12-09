@@ -304,12 +304,12 @@ pub(super) fn admitted_of(
 ///
 /// The hold keeps one size and one wait of its own, which a held band
 /// reads where no entry names it. A queue that says nothing more than
-/// those two gives no entry: it reserves nothing, does not age, is `fifo`,
-/// states no right to put a request out, its size is the cap and its wait
-/// is the hold's own, the longest among such queues. So a scheduler of one
-/// such queue is kept in the forms of a hold with no entry, and a ticket of
-/// its bands reads none. Every other queue gives one entry, with its own
-/// words.
+/// those two gives no entry: it reads every load limit whole, does not
+/// age, is `fifo`, states no right to put a request out, its size is the
+/// cap and its wait is the hold's own, the longest among such queues. So a
+/// scheduler of one such queue is kept in the forms of a hold with no
+/// entry, and a ticket of its bands reads none. Every other queue gives
+/// one entry, with its own words.
 ///
 /// A queue's right to put a request out (`can_preempt`) acts where the
 /// admission holds: under `count-only` every request is placed, and nobody
@@ -328,7 +328,7 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
     let most = retry.and_then(|retry| retry.max).unwrap_or(least);
     let queue_size = u16::try_from(scheduler.cap()).unwrap_or(u16::MAX);
     let plain = |queue: &&AdmissionQueue| {
-        queue.reserved_share == 0.0
+        queue.limit_percent == AdmissionQueue::WHOLE_LIMIT
             && queue.starvation_threshold_ms.is_none()
             && queue.order.unwrap_or_default() == QueueOrder::Fifo
             && queue.size == Some(queue_size)
@@ -343,7 +343,7 @@ fn hold_of(scheduler: &AdmissionScheduler, share: f64) -> ((i32, i32), Hold) {
         starvation_threshold_ms: queue.starvation_threshold_ms.unwrap_or(0),
         queue_size: queue.size.unwrap_or(0),
         queue_order: queue.order.unwrap_or_default(),
-        reserved_share: queue.reserved_share,
+        limit_percent: queue.limit_percent,
     };
     let gives_entry = |queue: &&AdmissionQueue| !(plain(queue) && queue.timeout_ms == own);
     let enforce = scheduler.mode == AdmissionMode::Enforce;

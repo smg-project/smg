@@ -80,15 +80,15 @@ fn the_measure_is_the_tightest_load_limit_that_sizes_a_request() {
     assert_eq!(load_limits.measure(0), left);
 }
 
-/// A band reads its own ceiling: the load limit's, less the reserves of
-/// the entries over the band. Here an entry reserves half of the load
-/// limit, so a band under it has 300 of its 500 tokens left where a band
-/// of the entry has 800 of 1,000.
+/// A band reads its own ceiling: the percent of the load limit's that its
+/// entry states. Here an entry reads half of the load limit, so a band of
+/// it has 300 of its 500 tokens left where a band over the entry has 800
+/// of 1,000.
 #[test]
 fn the_measure_reads_the_bands_own_ceiling() {
     let entry = BandTerms {
-        bands: (-10, -1),
-        reserved_share: 0.5,
+        bands: (-100, -11),
+        limit_percent: 50.0,
         ..BandTerms::default()
     };
     let hold = Hold {
@@ -99,7 +99,7 @@ fn the_measure_reads_the_bands_own_ceiling() {
     let load_limits = &room.load_limits;
     assert!(load_limits.book(of(200), FIRST));
     let level = load_limits.hold().entries.level_of(-100);
-    assert_eq!(level, 1, "one reserve lies over the band");
+    assert_eq!(level, 1, "the band's entry states its own ceiling");
     assert_eq!(load_limits.measure(0).room, 800.0);
     assert_eq!(load_limits.measure(level).room, 300.0);
 }

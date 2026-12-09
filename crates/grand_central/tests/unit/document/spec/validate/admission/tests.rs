@@ -168,7 +168,7 @@ fn an_admission_that_is_off_validates_and_is_written_back_as_written() {
         "scheduler": {
             "mode": "count-only",
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000, "reserved_share": 0.0 }]
+            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000, "limit_percent": 100.0 }]
         }
     });
     assert_eq!(&listing(written).admissions["held"], held);

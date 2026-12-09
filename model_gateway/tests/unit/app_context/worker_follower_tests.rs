@@ -3458,39 +3458,41 @@ async fn a_controller_fills_a_lines_whole_room_at_a_share_under_one() {
 }
 
 /// [`holding_spec`] behind a load limit of two sends a worker, whose queue
-/// of the band zero alone reserves half of it: the band -100 reads one of
-/// the two sends. The bands under zero wait in a queue of their own, on
-/// the same ticket and for the same minute. The queues are laid into the
-/// spec's text and the text is read back, so a build that does not know
-/// the word refuses the spec here.
-fn reserving_spec() -> PolicySpec {
+/// of the bands under zero states half of it as its own ceiling
+/// (`limit_percent`): the band -100 reads one of the two sends, and the
+/// band zero both. The band zero waits in a queue of its own, on the same
+/// ticket and for the same minute. The queues are laid into the spec's
+/// text and the text is read back, so a build that does not know the word
+/// refuses the spec here.
+fn lowered_spec() -> PolicySpec {
     let mut text = serde_json::to_value(holding_spec(60_000, false)).expect("the spec's text");
     let batch = &mut text["admissions"]["batch"];
     batch["load_limits"][0]["capacity_per_worker"] = 2.into();
-    let under = serde_json::json!({ "priority": { "max": -1 }, "size": 1, "timeout_ms": 60_000 });
-    let own = serde_json::json!({
-        "priority": { "min": 0, "max": 0 },
+    let under = serde_json::json!({
+        "priority": { "max": -1 },
         "size": 1,
         "timeout_ms": 60_000,
-        "reserved_share": 0.5,
+        "limit_percent": 50,
     });
+    let own =
+        serde_json::json!({ "priority": { "min": 0, "max": 0 }, "size": 1, "timeout_ms": 60_000 });
     batch["scheduler"]["size"] = 1.into();
     batch["scheduler"]["queues"] = serde_json::json!([under, own]);
-    serde_json::from_value(text).expect("a spec with a reserve")
+    serde_json::from_value(text).expect("a spec with a queue's own ceiling")
 }
 
-/// A controller keeps a queue's reserve from the bands under the queue.
-/// Its spec holds a request behind two sends on a worker, and its queue of
-/// the band zero alone reserves half of that load limit
-/// ([`reserving_spec`]). The gateway takes that spec. A placement of the
-/// band -100 keeps one send, so a request of the class `bulk` takes a
-/// ticket and waits on it, with one of the worker's two sends free. A
-/// request of no class, the band zero, is answered by the worker
-/// meanwhile: it takes the reserve's send. Once the placement ahead is let
-/// go the held request's turn comes, and the worker answers it.
+/// A controller keeps a queue's bands to the queue's own ceiling. Its spec
+/// holds a request behind two sends on a worker, and its queue of the
+/// bands under zero states half of that load limit ([`lowered_spec`]). The
+/// gateway takes that spec. A placement of the band -100 keeps one send,
+/// so a request of the class `bulk` takes a ticket and waits on it, with
+/// one of the worker's two sends free. A request of no class, the band
+/// zero, is answered by the worker meanwhile: it takes the other send.
+/// Once the placement ahead is let go the held request's turn comes, and
+/// the worker answers it.
 #[tokio::test]
-async fn a_controller_keeps_a_bands_reserve_from_the_bands_under_it() {
-    let spec = reserving_spec();
+async fn a_controller_keeps_a_queues_bands_to_its_own_ceiling() {
+    let spec = lowered_spec();
     let pushed = spec.digest().expect("the spec's digest");
     let written = serde_json::to_vec(&spec).expect("the spec's text");
     let apart = Apart::serving(written).await;
@@ -3506,8 +3508,8 @@ async fn a_controller_keeps_a_bands_reserve_from_the_bands_under_it() {
     let ahead = kept_stating(&app, Stated::nothing().of_caller(0, -100)).await;
     let through = || Box::pin(async { generate_asking(&router, "bulk").await.status() });
     let (_, held) = until_one_waits(through).await;
-    let reserved = tokio::time::timeout(WITHIN, generate(&router)).await;
-    assert_eq!(reserved.ok(), Some(StatusCode::OK), "the reserve's send");
+    let over = tokio::time::timeout(WITHIN, generate(&router)).await;
+    assert_eq!(over.ok(), Some(StatusCode::OK), "the send over the ceiling");
     let before = sent.load(Ordering::SeqCst);
     drop(ahead);
     let answered = tokio::time::timeout(WITHIN, held).await;

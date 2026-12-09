@@ -209,14 +209,14 @@ Every other load limit refuses it.
 | `priority` | map of `min` and `max` | Signed 32-bit integers, both inclusive; no band in two queues, and none left out between two queues | Every band | The queue's bands. |
 | `size` | integer | 1 to 65535; at most the scheduler's `size` where one is written | Required | The most tickets of the queue's bands at one time, beside the scheduler's cap over every queue. |
 | `timeout_ms` | integer | 1 to 3599999 | Required | The longest that a request of the queue's bands waits. |
-| `reserved_share` | number | 0 to under 1; a scheduler's shares sum under 1; above 0 only where another queue's band lies under the queue | `0` | The share of every load limit's ceiling that the bands under the queue leave free, but for a starved ticket. |
+| `limit_percent` | number | Above 0, at most 100; at most the `limit_percent` of the queue above | `100` | The percent of every load limit's ceiling under which a request of the queue's bands passes, but for a starved ticket. |
 | `starvation_threshold_ms` | integer | 1 to under the queue's `timeout_ms` | Unset: no ageing | The age at which the first waiting request of the queue's bands is tried ahead of every higher band, against each load limit's whole ceiling. |
 | `order` | string | `fifo`, `first-fit`, `best-fit`, `smallest-first` or `tenant-fair`; each but `fifo` needs `starvation_threshold_ms` | `fifo` | Which waiting request of a band goes next: the first, the earliest that fits, the tightest fit, the smallest that fits, or the next tenant's earliest that fits. |
 | `can_preempt` | boolean | `true` only where another queue's band lies under the queue | `false` | Whether a request of the queue's bands that would wait puts one placed request of a lower band out, before that request's first data frame. |
 
 A request whose band no queue takes is never held.
 A queue that states no `priority` takes every band, so it is its scheduler's one queue.
-A queue that states its `size` and `timeout_ms` alone reserves nothing, does not age, and its order is `fifo`.
+A queue that states its `size` and `timeout_ms` alone reads every load limit whole, does not age, and its order is `fifo`.
 
 ### `admissions.<name>.rate_limits[]`
 

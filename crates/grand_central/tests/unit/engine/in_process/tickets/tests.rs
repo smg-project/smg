@@ -120,9 +120,9 @@ struct Pool {
     waits: Cell<bool>,
     floor: i32,
     terms: Terms,
-    /// What the entries of the admission's `bands` say: none, but in the
-    /// cases of a band's own words. A band books under the room that the
-    /// reserves of the entries over it leave.
+    /// What the entries of the admission's queues say: none, but in the
+    /// cases of a band's own words. A band books under the part of the
+    /// room that its entry states (`limit_percent`).
     entries: BandEntries,
     number: u64,
     ended: RefCell<Vec<(i32, TicketEnd, Duration)>>,
@@ -173,12 +173,11 @@ impl Pool {
         }
     }
 
-    /// Whether a part of `band` fits now: under the band's own ceiling,
-    /// the room less the reserves of the entries over the band, and no
-    /// larger than the largest part the room takes. A load limit that
-    /// counts tokens holds the part's own beside what is booked.
-    fn fits(&self, part: Part, band: i32) -> bool {
-        let level = self.entries.level_of(band);
+    /// Whether a part fits now under the ceiling of `level`: that level's
+    /// part of the room, and no larger than the largest part the room
+    /// takes. A load limit that counts tokens holds the part's own beside
+    /// what is booked.
+    fn fits(&self, part: Part, level: usize) -> bool {
         let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
         let room = if self.by_tokens.get() {
             f64::from(self.booked.get() + part.tokens) <= ceiling
@@ -186,6 +185,20 @@ impl Pool {
             f64::from(self.booked.get()) < ceiling
         };
         room && part.tokens <= self.largest.get()
+    }
+
+    /// Books `part` where it fits under the ceiling of `level`, but for
+    /// the bookings that a case has fail.
+    fn books(&self, part: Part, level: usize) -> bool {
+        if self.loses.get() != 0 {
+            self.loses.set(self.loses.get() - 1);
+            return false;
+        }
+        let fits = self.fits(part, level);
+        if fits {
+            self.booked.set(self.booked.get() + self.asks(part));
+        }
+        fits
     }
 }
 
@@ -195,15 +208,11 @@ impl Room for Pool {
     }
 
     fn book(&self, part: Part, _: u8, band: i32) -> bool {
-        if self.loses.get() != 0 {
-            self.loses.set(self.loses.get() - 1);
-            return false;
-        }
-        let fits = self.fits(part, band);
-        if fits {
-            self.booked.set(self.booked.get() + self.asks(part));
-        }
-        fits
+        self.books(part, self.entries.level_of(band))
+    }
+
+    fn book_whole(&self, part: Part, _: u8) -> bool {
+        self.books(part, 0)
     }
 
     fn candidate(&self, part: Part, _: u8, band: i32) -> bool {
@@ -211,7 +220,7 @@ impl Room for Pool {
             return false;
         }
         self.looks.set(self.looks.get() + 1);
-        self.fits(part, band)
+        self.fits(part, self.entries.level_of(band))
     }
 
     /// The room's one load limit: its ceiling for the band less what is

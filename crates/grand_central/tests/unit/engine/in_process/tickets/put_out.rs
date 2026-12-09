@@ -130,7 +130,7 @@ fn an_arrival_behind_a_starved_ticket_asks_nobody() {
         starvation_threshold_ms: 500,
         queue_size: 8,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100.0,
     };
     let spec = full(BandEntries::of([entry]));
     let (tickets, now) = (Tickets::default(), Instant::now());
@@ -182,7 +182,7 @@ fn a_starved_turn_tells_the_room_nothing() {
         starvation_threshold_ms: 500,
         queue_size: 8,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100.0,
     };
     let spec = full(BandEntries::of([entry]));
     let (tickets, now) = (Tickets::default(), Instant::now());

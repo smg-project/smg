@@ -258,7 +258,7 @@ A request is of band 100 only where its tenant may state `interactive`.
 A `system` request, band 200, falls in no queue: where its tenant may state it, this admission never holds it.
 
 The example leaves out the scheduler's `size`, a load limit's `pool`, `headroom` and `reopen` and each queue's `order` and `can_preempt`: they keep their defaults.
-It leaves out each queue's `starvation_threshold_ms` and `reserved_share` too, so no queue ages or reserves.
+It leaves out each queue's `starvation_threshold_ms` and `limit_percent` too, so no queue ages and each reads every load limit whole.
 
 The scheduler's own `size` bounds every queue together.
 Left out, that cap is the sum of the queues' sizes.
@@ -321,12 +321,13 @@ With `--priority-scheduler-default-max-class` at its default, a request marked `
 The scheduler's `size`, 500, bounds both queues together.
 
 This example leaves out a load limit's `pool`, `headroom` and `reopen` and each queue's `order` and `can_preempt`: they keep their defaults.
-It leaves out each queue's `starvation_threshold_ms` and `reserved_share` too, so neither queue ages or reserves.
+It leaves out each queue's `starvation_threshold_ms` and `limit_percent` too, so neither queue ages and both read every load limit whole.
 
-A queue may also state `reserved_share`, a share of every load limit that the queues under it leave free.
-A request of such a lower queue waits at its own part of a load limit, while the queue's bands and those above them are still placed.
+A queue may also state `limit_percent`: the percent of every load limit under which a request of its bands passes.
+Where a load limit's ceiling is 10, a queue with `limit_percent: 70` passes its requests while the use is under 7.
+A queue above it that leaves the word out passes its requests while the use is under 10.
+No queue states more than the queue above it, so what a queue leaves over its part stays free for the bands above.
 A starved request is the exception: it is tried against the load limit's whole ceiling.
-A queue reserves only where another queue's band lies under it: the example's second queue, `{ max: -1 }`, runs to the lowest band, so it may not.
 
 A queue may also say `can_preempt: true`.
 A request of its bands that would wait then puts out one request of a lower band that is already placed and has sent no data frame of its answer.
@@ -353,7 +354,7 @@ A request puts one request out, and only where it is the next of its queue to go
 The one put out is the lowest band's request that was placed last, among 32 looked at.
 A request that waited its queue's `starvation_threshold_ms`, and so took its turn starved, is never put out.
 
-This admission gives its upper queue every word of a queue, `can_preempt` among them:
+This admission states every word of a queue, `can_preempt` among them:
 
 <!-- a host that holds requests -->
 ```yaml
@@ -377,13 +378,13 @@ admissions:
         - priority: { min: 0, max: 100 }
           size: 300
           timeout_ms: 30000
-          reserved_share: 0.2
           starvation_threshold_ms: 10000
           order: first-fit
           can_preempt: true
         - priority: { max: -1 }
           size: 100
           timeout_ms: 600000
+          limit_percent: 80
 bindings:
   - match: { model: "*" }
     profile: default
@@ -392,7 +393,7 @@ bindings:
 
 | Field | Here | What it does |
 |---|---|---|
-| a queue's `reserved_share` | 0.2 | A fifth of every load limit stays free of the queue under it, but for a starved request. |
+| a queue's `limit_percent` | 80 | A request of the lower queue passes while a load limit's use is under four fifths of its ceiling. A fifth stays free for the bands above. |
 | a queue's `starvation_threshold_ms` | 10000 | A request that has waited ten seconds is starved: it is tried ahead of every higher band. |
 | a queue's `order` | `first-fit` | Where the queue's first waiting request does not fit, the earliest of its band's first 32 that fits goes. |
 | a queue's `can_preempt` | `true` | A request of bands 0 to 100 that would wait puts out one placed request of a band below 0. |
@@ -401,7 +402,7 @@ The first queue holds bands 0 to 100, and the second every band below 0.
 So a request of the first may put out a placed request of the second.
 
 This example leaves out the scheduler's `size` and a load limit's `pool`, `headroom` and `reopen`: they keep their defaults.
-Its lower queue leaves out `reserved_share`, `starvation_threshold_ms`, `order` and `can_preempt` too: they keep their defaults.
+Its upper queue leaves out `limit_percent`, and its lower queue `starvation_threshold_ms`, `order` and `can_preempt`: they keep their defaults.
 
 The room that a request leaves when it is put out is not kept for the request that put it out.
 That request waits in its queue as any held request does, and the room goes to the first request that waits then.
@@ -649,7 +650,7 @@ The gateway's metrics endpoint shows these series, and a controller shows the sa
 | `smg_policy_admission_tickets_total{admission,band,end}` | Tickets that ended, by how the wait ended. |
 | `smg_policy_admission_preempted_total{admission,band,by_band}` | Placed requests put out before their first data frame, by their band and by the band that put them out. Written under `can_preempt`. |
 
-Under a queue's `reserved_share` the ratio is still the use over the whole ceiling: a band under the reserve is held from its own part of it, under 1.
+Under a queue's `limit_percent` the ratio is still the use over the whole ceiling: the queue's bands are held from their own part of it, under 1.
 
 The values of `result`:
 

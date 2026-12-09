@@ -91,12 +91,13 @@
 //! keep the other bands' cap and wait. `--put-out N` has the queue of the
 //! requests' band let that band put a placed request out (`can_preempt`),
 //! or asks the call that takes a host's wait for it: the bench's `waited`
-//! file says what each `N` is. `--reserve 1` has an admission that
-//! holds the requests' band list a queue of its own over that band, which
-//! reserves a quarter of every load limit: each request is then judged
-//! under its band's own ceiling. `--reserve 2` has that entry list the
-//! band under the requests' instead: each request then reads its level
-//! and the load limit's own ceiling. `--admission shared` names one under
+//! file says what each `N` is. `--own-ceiling 1` has an admission that
+//! holds the requests' band list a queue of its own over that band, and
+//! every queue under that one state three quarters of every load limit as
+//! its own ceiling (`limit_percent`): each request is then judged under
+//! its band's own ceiling. `--own-ceiling 2` has the queues under the
+//! requests' band state it instead: each request then reads its level and
+//! the load limit's own ceiling. `--admission shared` names one under
 //! `count-only` at a `share` under 1 that holds their band: each request
 //! books its part as under `enforced`. `--admission shared-unheld` names
 //! that one where it holds no band of theirs. `--admission elsewhere` names
@@ -2355,10 +2356,11 @@ struct Run {
     /// requests (`--order`), beside the age at which its first ticket is
     /// starved: the bench's `admitted` file reads it.
     order: Option<String>,
-    /// Where the cell's admission lists a queue of its own that reserves a
-    /// share of every load limit: 1 over the band of the cell's requests,
-    /// 2 under it, 0 nowhere. The bench's `admitted` file reads it.
-    reserve: u8,
+    /// Which queues of the cell's admission state a ceiling of their own
+    /// (`limit_percent`): 1 the queue of the band of the cell's requests
+    /// and the ones under it, 2 the queues under that band alone, 0 none.
+    /// The bench's `admitted` file reads it.
+    own_ceiling: u8,
     /// Whether that other model's own list of the run's workers is asked
     /// once ahead of the run, so the workers stand in the admission's pool
     /// (`--admission elsewhere-asked`).
@@ -2490,7 +2492,7 @@ fn run() -> Run {
         ages: false,
         first_fit: false,
         order: None,
-        reserve: 0,
+        own_ceiling: 0,
         pooled: false,
         put_out: 0,
         callers: 1,
@@ -2596,6 +2598,14 @@ fn run() -> Run {
             "--other-profile" => run.other_profile = Some(value.clone()),
             "--runtimes" => RUNTIMES.store(number() as u32, Ordering::Relaxed),
             "--overloaded" => run.overloaded = number() != 0,
+            "--own-ceiling" => {
+                let stated = number();
+                assert!(
+                    stated <= 2,
+                    "--own-ceiling: 1 from the requests' band down, 2 under it"
+                );
+                run.own_ceiling = stated as u8;
+            }
             "--publish-ms" => run.publish_ms = number(),
             "--put-out" => {
                 let stated = number();
@@ -2604,14 +2614,6 @@ fn run() -> Run {
             }
             "--refusal-block" => run.block = admitted::Block::named(&value),
             "--refused" => run.refused = pair::Refused::named(&value),
-            "--reserve" => {
-                let reserve = number();
-                assert!(
-                    reserve <= 2,
-                    "--reserve: 1 over the requests' band, 2 under"
-                );
-                run.reserve = reserve as u8;
-            }
             "--room" => {
                 run.room = number() as usize;
                 assert!(run.room != 0, "--room: one request at the least");

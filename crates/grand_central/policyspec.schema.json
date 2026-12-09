@@ -1809,7 +1809,7 @@
       "additionalProperties": false
     },
     "AdmissionQueue": {
-      "description": "One queue of an admission's scheduler: the tickets of a range of\nbands, and the share of the load limits that the bands under them\nleave free. A request whose band stands in the queue's range may wait\nin it. A queue that states its `size` and its `timeout_ms` alone\nreserves nothing, does not age and is `fifo`.",
+      "description": "One queue of an admission's scheduler: the tickets of a range of\nbands, and the part of every load limit that their requests may fill.\nA request whose band stands in the queue's range may wait in it. A\nqueue that states its `size` and its `timeout_ms` alone reads every\nload limit whole, does not age and is `fifo`.",
       "type": "object",
       "properties": {
         "priority": {
@@ -1843,15 +1843,15 @@
           "minimum": 1,
           "maximum": 3599999
         },
-        "reserved_share": {
-          "description": "The share of every load limit's ceiling that the bands under the\nqueue leave free, but for a starved ticket: from 0 to under 1\n(default 0). A scheduler's shares sum under 1, and a queue reserves\nonly where another queue's band lies under it.",
+        "limit_percent": {
+          "description": "The queue's own ceiling: the percent of every load limit's ceiling\nunder which a request of the queue's bands passes, but for a\nstarved ticket: above 0, at most 100 (default 100, the whole\nceiling). No queue states more than the queue over it, so what a\nqueue leaves over its own ceiling stays free for the bands above.",
           "type": "number",
           "format": "double",
-          "minimum": 0,
-          "exclusiveMaximum": 1
+          "exclusiveMinimum": 0,
+          "maximum": 100
         },
         "starvation_threshold_ms": {
-          "description": "The age, in milliseconds, at which the first waiting ticket of the\nqueue's bands is starved: where room opens, it is tried ahead of\nevery higher band, against each load limit's whole ceiling: no\nqueue's `reserved_share` holds it back. From 1 to under the queue's\n`timeout_ms`. Left out, the queue's tickets do not age.",
+          "description": "The age, in milliseconds, at which the first waiting ticket of the\nqueue's bands is starved: where room opens, it is tried ahead of\nevery higher band, against each load limit's whole ceiling: its\nqueue's `limit_percent` does not hold it back. From 1 to under the\nqueue's `timeout_ms`. Left out, the queue's tickets do not age.",
           "type": [
             "integer",
             "null"

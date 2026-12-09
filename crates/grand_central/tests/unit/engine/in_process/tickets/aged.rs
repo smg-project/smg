@@ -1,4 +1,4 @@
-//! Ageing in the file of tickets: the first ticket of an entry of `bands`
+//! Ageing in the file of tickets: the first ticket of a queue's entry
 //! that waited the entry's `starvation_threshold_ms` is starved, and is
 //! tried ahead of the order where room opens. The ask that takes such a
 //! turn up counts the ticket as aged.
@@ -11,7 +11,7 @@ const AGE: Duration = Duration::from_millis(500);
 
 /// One entry for the bands from `bands.0` to `bands.1`, which ages at
 /// `starves_ms` milliseconds, and at zero does not. Its cap and its
-/// longest wait are the admission's own, and it reserves nothing.
+/// longest wait are the admission's own, and it reads the room whole.
 fn entry(bands: (i32, i32), starves_ms: u32) -> BandTerms {
     BandTerms {
         bands,
@@ -19,7 +19,7 @@ fn entry(bands: (i32, i32), starves_ms: u32) -> BandTerms {
         starvation_threshold_ms: starves_ms,
         queue_size: 3,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100.0,
     }
 }
 
@@ -75,6 +75,43 @@ fn a_starved_ticket_takes_the_next_room_ahead_of_a_higher_band() {
         }
     );
     assert_eq!(ended(spec.pool()), [(-100, TicketEnd::Aged, AGE)]);
+}
+
+/// A starved ticket reads the room whole, whatever its own entry's ceiling
+/// and that of the entry over it. The highest entry states three quarters
+/// of the room here, up to the highest band there is, and the starved
+/// ticket's entry half: with three places of four taken, neither band has
+/// room, and the starved ticket takes the fourth.
+#[test]
+fn a_starved_ticket_reads_the_whole_room_over_every_entrys_own_ceiling() {
+    let stating = |bands: (i32, i32), starves_ms: u32, percent: f64| BandTerms {
+        limit_percent: percent,
+        ..entry(bands, starves_ms)
+    };
+    let entries = [
+        stating((-100, -11), 500, 50.0),
+        stating((-10, i32::MAX), 0, 75.0),
+    ];
+    let pool = Pool {
+        entries: BandEntries::of(entries),
+        ..Pool::with_room(4)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    spec.pool().booked.set(3);
+    let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let high = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
+
+    // Under the threshold the one free place lies over both ceilings.
+    let under = now + AGE - Duration::from_millis(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), under);
+    assert_eq!(stands(&tickets, low), None, "not starved yet");
+    assert_eq!(stands(&tickets, high), None, "at its entry's ceiling");
+
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(stands(&tickets, low), Some(Wait::Now), "the whole room");
+    assert_eq!(stands(&tickets, high), None, "still at its ceiling");
+    assert_eq!(spec.pool().booked.get(), 4);
 }
 
 /// A band whose entry states no threshold does not age, and neither does

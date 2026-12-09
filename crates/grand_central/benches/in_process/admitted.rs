@@ -179,21 +179,23 @@
 //! size, its fit or its tenant finds them all equal: the line then says
 //! what the order costs to keep, and nothing of what it chooses.
 //!
-//! `--reserve 1`: the admission holds band 1 too, and lists a queue of
-//! its own for it that reserves a quarter of every load limit. Each request
-//! of the run, of band 0, reads its band's level and is judged under three
-//! quarters of each load limit's ceiling, which no run reaches. A run that
-//! times a ticket keeps the load limit that one request fills: its band's
-//! part of that ceiling is a request and an eighth. The count beside the
-//! same run without the switch is what an entry's reserve costs a request
-//! of a band under it. An admission that holds the requests' band takes
-//! the switch.
+//! `--own-ceiling 1`: the admission holds band 1 too, in a queue of its
+//! own, and every queue under that one states three quarters of every load
+//! limit as its own ceiling (`limit_percent`). Each request of the run, of
+//! band 0, reads its band's level and is judged under three quarters of
+//! each load limit's ceiling, which no run reaches. A run that times a
+//! ticket keeps the load limit that one request fills: its band's part of
+//! that ceiling is a request and an eighth. The count beside the same run
+//! without the switch is what a queue's own ceiling costs a request of
+//! that queue. An admission that holds the requests' band takes the
+//! switch.
 //!
-//! `--reserve 2`: the admission lists that queue for band -1, under the
-//! requests' own. Each request of the run reads its band's level, with no
-//! reserve over it, and is judged under each load limit's whole ceiling.
-//! The count beside the same run without the switch is what the entry
-//! costs a request of a band above every reserve.
+//! `--own-ceiling 2`: the admission lists a queue of its own for band -1,
+//! under the requests' own, and that queue and the one under it state the
+//! three quarters. Each request of the run reads its band's level, the
+//! highest, and is judged under each load limit's whole ceiling. The count
+//! beside the same run without the switch is what such a queue costs a
+//! request of a band over it.
 //!
 //! `--line tokens|uncached`: each load limit of the run's admission reads
 //! another term of its side's sends than their number. Under `tokens` it
@@ -428,8 +430,9 @@ fn standing(run: &Run) -> usize {
 /// second caller's turn would find it full. And one that names its
 /// admission at another model's binding anywhere but in an encode
 /// request's cell, and one that lists a queue of one band where it times
-/// no ticket of one caller, and one that reserves room where its admission
-/// does not hold the requests' band. A run of `enforced-mix` takes any
+/// no ticket of one caller, and one whose queue states its own ceiling
+/// where its admission does not hold the requests' band. A run of
+/// `enforced-mix` takes any
 /// number of callers, at the one call of a single request's cell and by
 /// the clock (`--seconds`): its load limit holds a request a caller. It
 /// takes no `--limit`: its requests state no tenant, so a limit by tenant
@@ -445,9 +448,9 @@ fn standing(run: &Run) -> usize {
 /// stand. A run of `enforced-queue` alone states sizes for its prompts
 /// (`--sizes`): no more of them than the plain prompt has tokens. Its room
 /// then counts the largest prompt, and a caller holds the mean one: the
-/// room stays under what the callers hold. And it reserves no room
-/// (`--reserve`): a band's share of room for one would not hold the
-/// largest prompt.
+/// room stays under what the callers hold. And no queue of it states its
+/// own ceiling (`--own-ceiling`): a band's part of the room for one would
+/// not hold the largest prompt.
 pub(super) fn fits(run: &Run) {
     let by_its_file = ["pair_", "encode_"]
         .iter()
@@ -474,8 +477,8 @@ pub(super) fn fits(run: &Run) {
         "--refusal-block: a run that a limit refuses (--limit-mode refused, and no --limit no-tenant), or a run of enforced-issue or enforced-full"
     );
     assert!(
-        run.ticketed != Ticketed::Full || (run.order.is_none() && !run.bands && run.reserve == 0),
-        "--admission enforced-full: its one queue of the requests' band is the bench's own: no --order, --bands or --reserve"
+        run.ticketed != Ticketed::Full || (run.order.is_none() && !run.bands && run.own_ceiling == 0),
+        "--admission enforced-full: its one queue of the requests' band is the bench's own: no --order, --bands or --own-ceiling"
     );
     assert!(
         !run.ticketed.by_many() || run.limit.is_none(),
@@ -537,12 +540,12 @@ pub(super) fn fits(run: &Run) {
         "--sizes: room for fewer of the largest prompt than the callers hold of the mean one: with more, most requests would pass"
     );
     assert!(
-        sizes == 0 || run.reserve == 0,
-        "--sizes: beside no --reserve: a band's share of room for one would not hold the largest prompt"
+        sizes == 0 || run.own_ceiling == 0,
+        "--sizes: beside no --own-ceiling: a band's part of the room for one would not hold the largest prompt"
     );
     assert!(
-        run.reserve == 0 || run.admission == Some(true),
-        "--reserve: an admission that holds the requests' band"
+        run.own_ceiling == 0 || run.admission == Some(true),
+        "--own-ceiling: an admission that holds the requests' band"
     );
 }
 
@@ -761,11 +764,11 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             8 + standing(run)
         };
         // The highest band that the scheduler holds: the band of the run's
-        // requests, zero. Under `--reserve 1` it holds the band over the
-        // requests' too: a queue reserves room there. A run whose requests
-        // are not held holds the bands under theirs.
+        // requests, zero. Under `--own-ceiling 1` it holds the band over
+        // the requests' too, in a queue that reads every load limit whole.
+        // A run whose requests are not held holds the bands under theirs.
         let most = if held {
-            i32::from(run.reserve == 1)
+            i32::from(run.own_ceiling == 1)
         } else {
             -1
         };
@@ -773,9 +776,8 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // the cap and under the wait that the other bands' queues state
         // below. Where it ages, its threshold stands under its own wait. A
         // queue that says `first-fit` ages too, as the validator asks. And
-        // one for the band over it, which reserves a quarter of every load
-        // limit: the requests' band reads the rest. Or that one for the
-        // band under it: the requests' band reads the whole.
+        // one for the band over it under `--own-ceiling 1`, or for the band
+        // under it under `--own-ceiling 2`.
         let mut own: Vec<(i32, String)> = Vec::new();
         // The queue of a run that names its order. It ages, as every order
         // but `fifo` asks. One caller's keeps the cap and the wait of
@@ -813,12 +815,26 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         if run.ticketed == Ticketed::Full {
             own.push((0, format!(r#""size":{FULL},"timeout_ms":{LONGEST_MS}"#)));
         }
-        let reserving = format!(r#""size":{waiting},"timeout_ms":1000,"reserved_share":0.25"#);
-        match run.reserve {
-            1 => own.push((1, reserving)),
-            2 => own.push((-1, reserving)),
+        let beside = format!(r#""size":{waiting},"timeout_ms":1000"#);
+        match run.own_ceiling {
+            1 => own.push((1, beside)),
+            2 => own.push((-1, beside)),
             _ => {}
         }
+        // The highest band whose queue states its own ceiling, three
+        // quarters of every load limit: the requests' band under
+        // `--own-ceiling 1`, and the band under it under `--own-ceiling 2`.
+        // Every queue under that band states it too: no queue states more
+        // than the queue above it.
+        let lowered = match run.own_ceiling {
+            1 => Some(0),
+            2 => Some(-1),
+            _ => None,
+        };
+        let percent = |last: i32| match lowered {
+            Some(top) if last <= top => r#","limit_percent":75"#,
+            _ => "",
+        };
         // Under `--put-out` the queue of the requests' band says
         // `can_preempt`: the bench's `waited` file writes it.
         own.extend(super::waited::queue(run, waiting).map(|words| (0, words)));
@@ -829,7 +845,10 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         // queue of its own names.
         let stretch = |least: Option<i32>, last: i32| {
             let least = least.map_or_else(String::new, |least| format!(r#""min":{least},"#));
-            format!(r#"{{"priority":{{{least}"max":{last}}},"size":{waiting},"timeout_ms":1000}}"#)
+            let percent = percent(last);
+            format!(
+                r#"{{"priority":{{{least}"max":{last}}},"size":{waiting},"timeout_ms":1000{percent}}}"#
+            )
         };
         let mut queues = Vec::new();
         let mut least = None;
@@ -837,8 +856,9 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
             if least.is_none_or(|least| least < *band) {
                 queues.push(stretch(least, band - 1));
             }
+            let percent = percent(*band);
             queues.push(format!(
-                r#"{{"priority":{{"min":{band},"max":{band}}},{words}}}"#
+                r#"{{"priority":{{"min":{band},"max":{band}}},{words}{percent}}}"#
             ));
             least = Some(band + 1);
         }
@@ -1300,10 +1320,10 @@ pub(super) fn word(run: &Run) -> String {
         (true, false, false) => " bands=1",
         (false, ..) => "",
     };
-    let reserve = match run.reserve {
+    let own_ceiling = match run.own_ceiling {
         0 => "",
-        1 => " reserve=1",
-        _ => " reserve=2",
+        1 => " own-ceiling=1",
+        _ => " own-ceiling=2",
     };
     let load_limit = match (run.admission, line(run)) {
         (Some(_), Term::Tokens) => " load limit=tokens",
@@ -1356,6 +1376,6 @@ pub(super) fn word(run: &Run) -> String {
         Block::Written => " refusal_block=written",
     };
     format!(
-        "{admission}{room}{sizes}{bands}{order}{reserve}{load_limit}{limit}{mode}{tokens}{kinds}{at}{hosts}{block}"
+        "{admission}{room}{sizes}{bands}{order}{own_ceiling}{load_limit}{limit}{mode}{tokens}{kinds}{at}{hosts}{block}"
     )
 }
