@@ -127,7 +127,8 @@ The record writer and its tests are 3,354 more.
 
 - A request that names its profile (`override: allowed`): built under every plan, in a document that matches on a fact of the request too, on a binding of either pair plan there, beside a pair's canary too, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`);
   one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept;
-  an SMG gateway hands the name its client states in the header `x-smg-policy-profile`, in its own process and where it asks its controller (`InProcess::place_asked_overriding`), and the stock controller decides a frame by the name it states (`DecideRequest.named_profile`, protocol 3)
+  an SMG gateway hands the name its client states in the header `x-smg-policy-profile`, in its own process and where it asks its controller (`InProcess::place_asked_overriding`), and the stock controller decides a frame by the name it states (`DecideRequest.named_profile`, protocol 3);
+  the stock controller refuses the word, as not in this build, on a binding that matches by `match.uncached_tokens` and on a later binding that can take the same request
 
 - `shadow`, `explain.sample`: the engine runs a single request's shadow, but not one that reads affinity rows of its own;
   it runs a pair's shadows by side at the pair's first decision and at an encode request's, and the decode side's at a decode decided again, in a host's own process and through a served controller;
@@ -143,14 +144,15 @@ The record writer and its tests are 3,354 more.
   A pair or an encode request whose rule takes no worker of a list, or whose prefills pair with no decode, takes no turn of a list.
   Classic asks no policy for such a request.
   Cases of the crate hold that, and no sheet's line.
-  Four corners stay under `round-robin`.
+  Three corners stay under `round-robin`.
   A ruled pair that names its worker by number is held to no rule's workers where that number is not read.
   Where its rule alone left nobody to count, its first decision takes no turn of a list, and a decision behind it that places the pair takes one, as classic does.
   Where the fleet's state did, its first decision is made over the lists whole: a pair that names its decode where no decode can be sent to takes its prefill by the list's turn, whatever its rule takes.
   A side that its binding's sessions rule or its picker's assignment places reads no word of the first decision: a keyed pair nobody can take, whose key the rule leaves to the rotation, takes that list's turn.
   A side that its binding's canary picks by another picker reads no word of the first decision either, nor does one that another pair binding of its model picks by another picker.
   A pair nobody can take takes that list's turn there, whichever profile decides it.
-  A ruled single request of a model whose first binding states a fact of the request (section 3.1) is not held to its rule's workers ahead of its decision either, a fault that stands: 600 such requests go 0, 400 and 200 over three workers with the first refused, where a document that states no such fact sends them 300 and 300
+  A ruled single request of a model whose first binding states a fact of the request (section 3.1) is held to its rule's workers too, by the word of its own binding's profile: 600 such requests go 300 and 300 over three workers with the first refused, as under a document that states no such fact.
+  A ruled single request is held where the profile of its binding's canary holds one too, on both roads: under an own profile that draws beside a canary whose picker takes turns, 600 requests the canary takes go 300 and 300.
   Under `least_load`, `power_of_two`, `cache_aware` and `prefix_hash` a single request that states a route's rule is held to its rule's workers ahead of its first decision too, by its scorers' word (`Scorer::orders_by_its_rows`, section 5.6).
   A figure such a scorer takes over the rows it is handed then counts no worker the rule refuses, as classic's candidates hold none.
   Under `power_of_two` a first attempt that states no demand and no budget is drawn among its rule's workers, over 16 workers or more with no data-parallel ranks (section 5.6).
@@ -190,11 +192,14 @@ The record writer and its tests are 3,354 more.
   the 23 lines of a pair that names its worker (`pair_named`) replay through the engine's one call for a host in process
 
 - Encode-prefill-decode on that engine: `InProcess::decide_encode_at` decides it over a host's three lists and issues the pair's lease, and `place` places it;
-  the entry declines a request held to a wire that a worker of its pair's two lists is not dialed on, places its items on the encoders dialed on a wire it states, declines a request with items where the list holds encoders and none is, and declines one that states the later decode where its decode is held to the workers that take images, or where it carries items and demands vision or a way of processing its references: a decode asked again takes no items
+  the entry declines a request held to a wire that a worker of its pair's two lists is not dialed on, places its items on the encoders dialed on a wire it states, declines a request with items where the list holds encoders and none is, and declines one that states the later decode where its decode is held to the workers that take images, or where it carries items and demands vision or a way of processing its references: a decode asked again takes no items;
+  no sessions rule places an item, so an encode profile whose picker places by the `sessions` rule is refused as not in this build;
+  [What works where](what-works-where.md) names each feature that is not yet proved on an `epd` binding
 
 - The host contract of section 8.2 (`place`, `Placement`): `Placement` is built, with its call for a pair's decode decided again, and `place` for a single request, for a pair and for an encode request, with the route's rule and the decision made again, three decisions a call at most, and the later decisions of a single request, of a pair and of an encode request held to the workers the route's rule takes;
   an encode request's header for a target holds its pair on each side that reads it, also where the decode's side alone does (section 8.2);
-  a controller's served decision holds an encode request's frame by the same count (section 10.1)
+  a controller's served decision holds an encode request's frame by the same count (section 10.1);
+  the engine's start takes no worker lists yet: a host hands them beside it (`InProcess::set_lists`)
 
 - The gateway as a host: section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a realtime session's set-up, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals);
   every classic test of the gateway with the engine on (the bar's fourth point) is not met yet;

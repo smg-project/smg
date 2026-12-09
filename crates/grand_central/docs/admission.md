@@ -21,6 +21,7 @@ None of it is built, so this page still states the step as main has it.
 | The same section, on its answers | A full queue and a wait that ran out answer 503 by default, and a block `refusal` may state another status. |
 | [The road for the gateway's flags](#the-road-for-the-gateways-flags) | Rows 42 and 43 are replaced: a load limit bounds one worker, the scheduler's queue is the one wait, and a gateway refuses the five flags beside a spec. |
 | The same section, row 44 | The block `overload` leaves a binding, and `refuse_when_all_overloaded` stands on the filter `has-capacity`. |
+| The same section, row 40 | A limit that writes `shared: true` caps all tenants together. |
 | [Count-only](#count-only) | The key `mode` goes from a scheduler: what is written is enforced. |
 | [What can go wrong](#what-can-go-wrong) | The second wait, for a prefill slot, goes with those flags. |
 | [Decisions for the maintainer](#decisions-for-the-maintainer) | The rows above turn decisions of that list, among them 2, 12, 13, 14, 26, 29, 31, 34, 42, 43, 44 and 57. |

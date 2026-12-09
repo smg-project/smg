@@ -248,10 +248,10 @@ pub(super) struct Call<'l> {
     /// [`target`]: super::place::target
     /// [`Constraints::target_worker`]: crate::engine::view::Constraints::target_worker
     pub(super) named_decode: Option<u32>,
-    /// The instant of the call's first ask, or of the hold ahead of it
-    /// ([`Call::begin`]), for a request that states a budget: the budget
-    /// is counted from it ([`Call::left`]). `None` for a request that
-    /// states no budget: no clock is read for its budget.
+    /// The instant of the call's first ask, or of what the call does
+    /// ahead of it ([`Call::begin`]), for a request that states a budget:
+    /// the budget is counted from it ([`Call::left`]). `None` for a
+    /// request that states no budget: no clock is read for its budget.
     pub(super) began: Option<Instant>,
 }
 
@@ -259,9 +259,11 @@ impl Call<'_> {
     /// Starts the count of the request's budget ahead of the call's first
     /// decision, for what the call does ahead of it: a rule asked of the
     /// list there spends the request's time (`hold_ahead`), and so does
-    /// one asked of a pair's two lists (`pair::Ahead::of`). The first
-    /// decision is then given what is left ([`Self::left`]). No clock is
-    /// read for a request that states no budget.
+    /// one asked of a pair's two lists (`pair::Ahead::of`), and the
+    /// facts that find a ruled request's binding where its model names
+    /// none (`hold_by_request`). The first decision is then given what is
+    /// left ([`Self::left`]), and a second start keeps the first one's
+    /// instant. No clock is read for a request that states no budget.
     pub(super) fn begin(&mut self, request: &PlaceRequest<'_>) {
         if request.budget_micros != 0 && self.began.is_none() {
             self.began = Some(Instant::now());

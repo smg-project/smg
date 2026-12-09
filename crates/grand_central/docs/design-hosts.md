@@ -587,6 +587,8 @@ It narrows its lists by the route's filter ahead of every judgment of a worker (
 
 A call's later decision is given what the call has left of the request's budget, and a request with none left when a decision is due is shed under `budget`.
 Where a call holds its request to its rule's workers ahead of the first decision, the budget is counted from that hold, and the first decision is given what is left.
+The budget of a ruled request whose binding its own facts find is counted from ahead of those facts, whether or not a hold follows: stating them reads its headers by the host's reader, and under a match by its estimated uncached tokens it hashes the prompt and reads the list's index.
+A panic while they are stated costs that request alone and is counted, as a panic in a decision is.
 A pair's call and an encode request's count as a single request's does: one budget a call.
 A pair's shed under `budget` names no side.
 
@@ -911,7 +913,8 @@ That is one none of whose picks can be sent to, or an encode request's whose enc
 So is the first of a pair's or of an encode request's that sheds the request for its pair, in the three cases the text above names.
 
 A picker that takes turns is one exception, and a scorer that orders by its rows is the other (`Scorer::orders_by_its_rows`).
-Under either the rule of a single request that names no worker is asked of its whole list ahead of the first decision, but for a model whose first binding states a fact of the request (section 5.6).
+Under either the rule of a single request that names no worker is asked of its whole list ahead of the first decision.
+A model whose first binding states a fact of the request has no one profile: its request is held by the word of its own binding's profile (section 5.6).
 Under a picker that takes turns, a rule that refuses a worker and takes another then costs its request one read of each worker it takes.
 Over a list every worker of which publishes its state available it costs none, where the rule takes a third of the list's workers or more.
 The pick is made among them, still on the short path.

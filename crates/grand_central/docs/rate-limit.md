@@ -5,6 +5,10 @@ A binding that names the admission enforces every limit in its list.
 [Beside the gateway's own limiter](#beside-the-gateways-own-limiter) says how the two run together.
 [Rate limit tenants](rate-limit-tenants.md) is the operator's guide to writing and watching a limit.
 
+**Target design, not built.**
+A limit that writes `shared: true` caps all tenants together: [the target design of the policy spec](design-target-spec.md#rate-limits) has it.
+On this page every limit is each tenant's own budget.
+
 The problem is one caller that takes more than its part.
 A load limit guards a pool and cannot tell callers apart.
 So one tenant's flood fills the pool, or the hold that guards it, and every other tenant waits or is refused.

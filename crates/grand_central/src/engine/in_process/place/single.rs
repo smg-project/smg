@@ -29,7 +29,7 @@ use crate::{
     engine::{
         decision::{Decision, Target, ADMITS},
         decision_engine::{AlonePick, DecisionRefused, RequestMaker},
-        framework::{admission::FIRST, AloneAsks, DRAW_FROM},
+        framework::{admission::FIRST, AloneAsks, HeldAhead, DRAW_FROM},
         in_process::{
             call::{Call, ASKED_AGAIN},
             lists::LentList,
@@ -1671,9 +1671,14 @@ pub(super) fn single<'a>(
 /// for a demand no worker meets ([`taken_by_none`]). Under a profile
 /// that holds no request so, the rule is asked of a decision's targets in
 /// their order, and of the list where none of them can be sent to
-/// ([`hold_to_rule`]). So it is, whatever its stages, for a request of a
-/// model whose first binding asks a fact of the request: the two words
-/// are read by the model alone, and no one profile is such a model's.
+/// ([`hold_to_rule`]).
+///
+/// The two words are read by the model where one binding takes the
+/// model's every request: of that binding's profile, and of its canary's
+/// where it names one, since either may decide the request. A model whose
+/// first binding asks a fact of the request has no one profile: its
+/// request is held by the words of its own binding's profiles, found by
+/// the facts a binding's match reads ([`hold_by_request`]).
 ///
 /// One request that such a scorer holds may never come here: a plain one
 /// that states no budget, over sixteen workers or more, under a document
@@ -1688,8 +1693,11 @@ pub(super) fn single<'a>(
 ///
 /// The hold is none of the call's asks ([`ASKS`]), and its time is the
 /// request's: the count of the budget starts ahead of it
-/// ([`Call::begin`]). The rule is asked of a pick all the same, and its
-/// answer there decides.
+/// ([`Call::begin`]). For a request whose own facts find its binding it
+/// starts ahead of those facts: they read its headers by the host's
+/// reader, and under a match by its estimate they hash its prompt and
+/// read its list's index ([`hold_by_request`]). The rule is asked of a
+/// pick all the same, and its answer there decides.
 ///
 /// Out of line: a request with no rule runs none of it.
 ///
@@ -1706,11 +1714,70 @@ fn ruled<'a>(
     if let Some(list) = list {
         let spec = engine.document.spec.engine();
         if call.admitted.is_none() {
-            if let Some(rotation) = spec.turns_for(request.model, request.phase()) {
-                call.begin(request);
-                hold_ahead(engine, request, list, call, rotation)?;
+            // The request's own hold is its own function's, with its own
+            // copy of the hold: this one's loop over the list is entered
+            // from the model's answer alone.
+            match spec.turns_for(request.model, request.phase()) {
+                HeldAhead::Yes(rotation) => {
+                    call.begin(request);
+                    hold_ahead(engine, request, list, call, rotation)?;
+                }
+                HeldAhead::ByRequest => hold_by_request(engine, request, list, call)?,
+                HeldAhead::No => {}
             }
         }
     }
     ask::<true, false>(engine, request, list, call)
+}
+
+/// [`hold_ahead`] for a request whose model answers that the request
+/// says ([`HeldAhead::ByRequest`]): no one binding takes the model's
+/// every request, so no one profile is the model's. The request's own
+/// binding is found by the facts a binding's match reads
+/// ([`Made::matched`]), and the request is held by the word of the
+/// profiles that may decide it
+/// ([`Engine::turns_by`](crate::engine::framework::Engine::turns_by)). No
+/// request is made for it.
+///
+/// The facts are stated as `call`'s own ([`Made::asked`]), as a pair's
+/// label states them ([`pair`](super::pair)): under a document a binding
+/// of which matches by a request's estimated uncached tokens they state
+/// the call's one count, which the decision behind the hold is made by
+/// too. So the hold reads the profile of the binding that decides the
+/// request.
+///
+/// Stating them reads the request's headers by the host's reader, and
+/// under that estimate hashes the prompt and reads the list's index.
+/// Their time is the request's: the count of the budget starts ahead of
+/// them ([`Call::begin`]), whether or not a hold follows, as the roads
+/// that find a plain request's profile by its facts take their instant
+/// at their start ([`picked_by_request`], [`drawn_ahead`]). They are
+/// stated under the engine's catch, as on those roads: a panic there
+/// costs its request alone and is counted.
+///
+/// # Errors
+///
+/// That fault ([`DecisionRefused::Faulted`]), and what [`hold_ahead`]
+/// answers for a request whose rule takes no worker of the list.
+///
+/// Cold and out of line: a request whose model answers for itself never
+/// comes here, whatever the document asks of another model's requests.
+#[cold]
+#[inline(never)]
+fn hold_by_request(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    list: LentList<'_>,
+    call: &mut Call,
+) -> Result<(), Unplaced> {
+    call.begin(request);
+    let held = engine.caught(|| {
+        let spec = &engine.document.spec;
+        let asked = Made::asked(engine, request, call);
+        Ok(spec.engine().turns_by(&asked.matched(spec)))
+    });
+    match held.map_err(Unplaced::Refused)? {
+        Some(rotation) => hold_ahead(engine, request, list, call, rotation),
+        None => Ok(()),
+    }
 }

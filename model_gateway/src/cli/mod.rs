@@ -1567,7 +1567,12 @@ struct ServingArgs {
 
     // ==================== Priority Scheduler ====================
     /// Enable the priority-aware admission scheduler. When unset (default),
-    /// the legacy concurrency-limit middleware stays wired.
+    /// the legacy concurrency-limit middleware stays wired. Refused together
+    /// with --grand-central on, where no --policy-spec and no
+    /// --grand-central-address is given and the flags make a pair wait: a
+    /// prefill cap (a pair mode, or --enable-igw), or the decode admission
+    /// (a pair over gRPC or ZMQ, or --enable-igw; not with
+    /// --disable-pd-admission, nor with --pd-admission-wait-secs 0)
     #[arg(long, help_heading = "Priority Scheduler")]
     priority_scheduler_enabled: bool,
 
