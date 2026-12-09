@@ -1663,7 +1663,9 @@ impl File {
     /// ([`Self::pass`]): that ticket goes by arrival, and the pass is
     /// asked again behind it. So the band is `fifo` while such a ticket
     /// stands first, and its order chooses again among the tickets behind
-    /// it, in the same turn.
+    /// it, in the same turn. A pass may give turns and then end at such a
+    /// ticket, which a turn of its own left first: that one goes by
+    /// arrival, and the pass is asked again behind it too.
     ///
     /// An order of one ticket runs no such pass: that ticket goes by
     /// arrival, as the pass would give it. `tenant-fair` keeps its pass
@@ -1691,25 +1693,32 @@ impl File {
         let entries = room.entries();
         // The band whose pass went: it goes once a band.
         let mut passed = None;
+        // The ticket that held its band's pass back: it goes by arrival
+        // below, and the pass is asked again behind it.
+        let mut held_back = None;
         while let Some(&(Reverse(band), id)) = order.first() {
             let by = entries.order_of(band).0;
             let every = BandTerms::every_turn(by);
-            if every && passed != Some(band) {
+            if every && passed != Some(band) && held_back != Some(id) {
                 // An order of one ticket has nothing to choose among: its
                 // ticket goes by arrival below, as the pass would give it.
                 // The rings of `tenant-fair` hear a turn from the pass
                 // alone, so that order keeps its pass.
                 let chooses = order.len() > 1 || by == QueueOrder::TenantFair;
-                // A pass that the band's earliest ticket held back is owed
-                // still: that ticket goes by arrival below, and the pass
-                // is asked again behind it.
-                if !chooses {
-                    passed = Some(band);
-                } else if Self::chosen(tickets, turned, (&mut *order, &mut *waiting), room, now) {
-                    passed = Some(band);
+                if chooses {
+                    let waiting = (&mut *order, &mut *waiting);
+                    if Self::chosen(tickets, turned, waiting, room, now) {
+                        passed = Some(band);
+                    } else {
+                        // The pass is owed still. The ticket that holds it
+                        // back stands first now: the pass may have given
+                        // turns ahead of it.
+                        held_back = order.first().map(|at| at.1);
+                    }
                     // The pass may have given the first ticket its turn.
                     continue;
                 }
+                passed = Some(band);
             }
             let Some(ticket) = tickets.get_mut(&id) else {
                 // No record: the key leaves, as in the order's own turns.
@@ -1793,10 +1802,11 @@ impl File {
     /// longer, so its age answers for the band, and the pass asks it
     /// alone. A ticket that stands ahead of one that waited longer is not
     /// filed by size ([`Self::files_by_size`]): while it stands first no
-    /// pass by size runs, and the band goes by arrival. So nobody passes
-    /// a ticket that waited half of its longest wait and stands behind a
-    /// younger one. Such a ticket holds the pass back, as one that waited
-    /// that long does: the answer is the pass's own ([`Self::pass`]).
+    /// pass by size runs, and that ticket goes by arrival. So nobody
+    /// passes a ticket that waited half of its longest wait and stands
+    /// behind a younger one. Such a ticket holds the pass back, as one
+    /// that waited that long does ([`Chooses::held_back`]): the answer is
+    /// the pass's own ([`Self::pass`]).
     ///
     /// Out of line: the pass keeps the numbers of its band's reach, and in
     /// line they stood in the frame that every order's pass shares.
@@ -1808,9 +1818,6 @@ impl File {
         room: &dyn Room,
         asks: Asks,
     ) -> bool {
-        if !waiting.0.first_by_size(tickets) {
-            return false;
-        }
         Self::pass::<SmallestFirst>(tickets, turned, waiting, room, asks)
     }
 
@@ -1836,11 +1843,16 @@ impl File {
     /// a full reach under `best-fit` read 80 instructions more in it,
     /// counted with Callgrind.
     ///
-    /// Answers whether the order was asked: `false` where the band's
-    /// earliest ticket held the pass back. It waited that long, or the
+    /// Answers whether the pass is done: `false` where the band's
+    /// earliest ticket holds it back. That ticket waited so long, or the
     /// order gives no turn while it stands first
-    /// ([`Chooses::held_back`]). Such a pass took no look, and is owed
-    /// again behind that ticket's own turn ([`Self::turns_ahead`]).
+    /// ([`Chooses::held_back`]). The second is asked again behind each
+    /// turn that the pass gave: a turn that took the band's earliest
+    /// ticket may leave such a one first, and the pass gives no turn
+    /// more. The age is not asked again: no ticket behind the one that
+    /// was asked waited longer, and the pass has one instant. A pass that
+    /// is held back is owed again behind that ticket's own turn
+    /// ([`Self::turns_ahead`]).
     ///
     /// In line in its one caller: an order's pass is that order's own
     /// rows, as if it stood there.
@@ -1860,10 +1872,10 @@ impl File {
                 return false;
             }
         }
-        let mut by = C::start(order, band);
-        if by.held_back() {
+        if C::held_back(order, tickets, band, None) {
             return false;
         }
+        let mut by = C::start(order, band);
         loop {
             let (at, ticket) = match by.next(order, tickets, room, asks) {
                 Look::Take(at, ticket) => (at, ticket),
@@ -1882,6 +1894,9 @@ impl File {
                 *waiting = waiting.saturating_sub(1);
             }
             by.went(order, at, booked);
+            if booked && C::held_back(order, tickets, band, Some(&at)) {
+                return false;
+            }
         }
         true
     }
@@ -1898,9 +1913,11 @@ impl File {
     /// of a band whose entry says another order joins none.
     ///
     /// A ticket filed under `tenant-fair` counts its wait from no earlier
-    /// than the issue of the ticket just ahead of it in its band, as one
-    /// filed by size does ([`Self::issued_behind`]): the ring's pass asks
-    /// the band's earliest ticket alone its age ([`Self::pass`]).
+    /// than the latest issue of a ticket that joined a line of its order
+    /// ahead of it, which the rings keep ([`Order::join_line`]): the
+    /// ring's pass asks the band's earliest ticket alone its age
+    /// ([`Self::pass`]). Its record is looked up again only where that
+    /// issue is later than its own.
     ///
     /// Out of line, and beside the filing's pass, not ahead of it: a
     /// filing under any other document calls [`Self::fits_behind`] as if
@@ -1920,8 +1937,11 @@ impl File {
             let held = self.held.get_mut(asked.admission);
             if let Some(order) = held.and_then(|held| held.orders.get_mut(asked.model)) {
                 let key = (Reverse(asked.band), id);
-                order.join_line(&key, asked.tenant);
-                Self::issued_behind(order, &mut self.tickets, &key, now);
+                if let Some(later) = order.join_line(&key, asked.tenant, now) {
+                    if let Some(ticket) = self.tickets.get_mut(&id) {
+                        ticket.issued = later;
+                    }
+                }
             }
         } else if by == QueueOrder::SmallestFirst {
             self.files_by_size(id, asked, now);
@@ -2001,9 +2021,10 @@ impl File {
     /// number may bear the earlier instant. Number and issue then agree
     /// along the band: where a pass asks the band's earliest ticket alone
     /// its age, that ticket answers for every one behind it
-    /// ([`Self::pass`]). A filing under `smallest-first` comes here, one
-    /// under `tenant-fair`, and one under a later document
-    /// ([`Self::files_behind`]).
+    /// ([`Self::pass`]). A filing under `smallest-first` comes here, and
+    /// one under a later document ([`Self::files_behind`]). A filing under
+    /// `tenant-fair` searches nothing: the rings keep the latest issue of
+    /// a ticket in a line ([`Order::join_line`]).
     ///
     /// One search and one lookup, and a second lookup where the issue is
     /// raised. A ticket's deadline does not read its issue, and stands.
@@ -2026,8 +2047,8 @@ impl File {
     /// filed under a later document ahead of that document's push
     /// ([`Tickets::admit`]): to the issue of the ticket just ahead of it
     /// in its band, where that is later than `now`, its filing's
-    /// ([`Self::issued_behind`]), and the order keeps tickets by size or
-    /// in rings.
+    /// ([`Self::issued_behind`]), and a ticket of its band waits by size
+    /// or in a tenant's line ([`Order::asks_first_of`]).
     ///
     /// Such a request files under its own entries. Where they say neither
     /// `smallest-first` nor `tenant-fair`, no row of its filing raises its
@@ -2037,7 +2058,8 @@ impl File {
     /// that filing's raise, for a ticket that is filed neither by size nor
     /// in a line: no ticket behind the band's earliest one waited longer,
     /// across a push too. Its deadline does not read its issue, and
-    /// stands.
+    /// stands. A band that no such pass reads keeps each ticket's own
+    /// clock: its starved tickets are found by it.
     ///
     /// Out of line and cold: a request of the document in force runs none
     /// of it. It looks the order up as a filing by size does, by the
@@ -2049,11 +2071,80 @@ impl File {
     fn files_behind(&mut self, id: u64, asked: &Asked<'_>, now: Instant) {
         let held = self.held.get_mut(asked.admission);
         let order = held.and_then(|held| held.orders.get_mut(asked.model));
-        let kept = |order: &&mut Order| order.keeps_by_size() || order.keeps_lines();
-        let Some(order) = order.filter(kept) else {
+        let Some(order) = order.filter(|order| order.asks_first_of(asked.band)) else {
             return;
         };
         Self::issued_behind(order, &mut self.tickets, &(Reverse(asked.band), id), now);
+    }
+
+    /// Raises issues in every band whose entry says `tenant-fair` under
+    /// the document that lends `rooms`, which was just put in force
+    /// ([`Tickets::applied`]): a waiting ticket counts its wait from no
+    /// earlier than the issue of any ticket that stands in a line ahead
+    /// of it in its band, as a filing under the word counts it
+    /// ([`Order::join_line`]).
+    ///
+    /// A push that brings the word to a band closes here. Ahead of this
+    /// call a request that the later document lends joins its tenant's
+    /// line, and one that the document in force lends files behind it on
+    /// its own clock, which no row of its filing raises. The two read
+    /// their clocks ahead of the file's lock, so the ticket behind may
+    /// bear the earlier instant. No ring's pass runs over that band until
+    /// this call: an order is woken on the rooms in force alone. From
+    /// here the pass asks the band's earliest ticket alone its age, where
+    /// that ticket stands in a line ([`Self::pass`]), and it answers for
+    /// every ticket behind it.
+    ///
+    /// Only an issue in a line raises another. A ticket in a line joined
+    /// as its band's last ([`Order::join_line`]), so every ticket behind
+    /// it was filed later, and the raise is to an instant no later than
+    /// that filing. A ticket in no line may have waited less than the
+    /// ones behind it, as an older leader's ticket does, and raises
+    /// nobody. A ticket's deadline does not read its issue, and stands.
+    ///
+    /// A band under `smallest-first` needs none of it: a ticket there that
+    /// stands ahead of one that waited longer is not filed by size
+    /// ([`Self::sized_again`]).
+    ///
+    /// Out of line: an order that keeps no rings is read and left.
+    #[cold]
+    #[inline(never)]
+    fn issued_again(&mut self, rooms: &impl Rooms) {
+        // On the document in force alone, as the orders are woken.
+        if rooms.number() != self.under {
+            return;
+        }
+        for (admission, model, pools) in self.orders() {
+            let held = self.held.get(&*admission);
+            let order = held.and_then(|held| held.orders.get(&*model));
+            let Some(order) = order.filter(|order| order.keeps_lines()) else {
+                continue;
+            };
+            let room = rooms.room(&admission, &model, pools);
+            let Some(entries) = room.as_ref().map(Room::entries) else {
+                continue;
+            };
+            // The latest issue among the tickets in a line that were read
+            // so far of one band: each stands ahead of the ticket read
+            // next.
+            let mut lined: Option<(i32, Instant)> = None;
+            for key in order.range(..) {
+                let &(Reverse(band), id) = key;
+                if entries.order_of(band).0 != QueueOrder::TenantFair {
+                    continue;
+                }
+                let Some(ticket) = self.tickets.get_mut(&id) else {
+                    continue;
+                };
+                let ahead = lined.and_then(|(of, at)| (of == band).then_some(at));
+                if let Some(later) = ahead.filter(|&at| at > ticket.issued) {
+                    ticket.issued = later;
+                }
+                if order.in_line(key) {
+                    lined = Some((band, ticket.issued));
+                }
+            }
+        }
     }
 
     /// Files by size the tickets on file of every band whose entry says
@@ -2745,7 +2836,9 @@ impl Tickets {
         // earliest ticket for every age behind it ([`File::pass`]). So its
         // issue is raised here, as a filing under either word raises it
         // ([`File::files_behind`]): one compare for a request of the
-        // document in force.
+        // document in force. Such a request may file behind a later
+        // document's ticket in a line: no ring's pass reads its band until
+        // the push, which raises its issue ([`File::issued_again`]).
         if rooms.number() != file.under {
             file.files_behind(id, asked, now);
         }
@@ -3320,6 +3413,7 @@ impl Tickets {
             }
         }
         file.sized_again(rooms);
+        file.issued_again(rooms);
         file.wake_all(rooms, now);
     }
 

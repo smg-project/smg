@@ -1155,6 +1155,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   Behind a first ticket filed by size, no ticket has waited longer.
 
 - Behind the turn by arrival of a ticket not filed by size, the pass by size goes again, in the same turn.
+  A turn of the pass that leaves such a ticket first ends the pass there, and that ticket goes next.
 
 - At a filing the order of arrival is searched twice: for a ticket behind the new one, and for the one just ahead, whose record is looked up.
   One insert into the second order follows where none stands behind.
@@ -1199,10 +1200,11 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   A ticket's record keeps no tenant: a ticket of any other order grows by nothing.
 
 - Its cost is one lookup of the tenant's line at a filing, and at a leave by the ticket's number.
-  A filing also reads its band's arrivals twice: to see whether a ticket stands behind the new one, and for the one just ahead, whose record is looked up.
-  A ticket counts its wait from no earlier than that one's: two requests that file at once may read their clocks the other way round.
+  A filing also reads its band's arrivals once, to see whether a ticket stands behind the new one, and the latest issue of a ticket in a line, which the ring keeps.
+  A ticket counts its wait from no earlier than that issue: two requests that file at once may read their clocks the other way round.
 
 - A pass first looks up whether the band's earliest ticket stands in a line.
+  It looks again behind a turn that took the band's earliest ticket.
   A pass's looks are its turns and 32 more at the most: a ticket that does not fit is looked at once.
 
 - Under a controller the ring is the fleet's: an ask states its tenant already.
@@ -1213,9 +1215,11 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   Nor does an older leader's ticket filed ahead of a ticket of its band.
   Such a ticket goes by its arrival, as under `fifo`.
   Behind a first ticket in a line, no ticket has waited longer.
+  A later spec that brings the word to a band raises a waiting ticket's issue to that of a ticket in a line ahead of it, where that one is later.
 
 - A band's pass goes once a turn, behind the tickets that hold it back.
   A first ticket in no line goes by arrival, and the ring gives its turns again behind it, in the same turn.
+  A turn of the ring that leaves such a ticket first ends the pass there, and that ticket goes next.
 
 - **The two ages are independent.**
   The validator accepts each order with or without `starvation_threshold_ms`.

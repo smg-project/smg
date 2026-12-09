@@ -552,6 +552,29 @@ fn the_band_goes_by_size_again_behind_a_ticket_that_is_not_filed_by_size() {
     assert_eq!(stands(&tickets, six), None, "the room is full");
 }
 
+/// A turn of the pass that takes the band's earliest ticket may leave one
+/// first that is not filed by size. The pass ends there, and that ticket
+/// goes by its arrival ahead of the pass's next turn: while such a ticket
+/// is the band's earliest, no pass by size runs. Here it was filed while
+/// its band's entry said another order, between two tickets filed by
+/// size, and room opens for two. The smallest ticket is the band's
+/// earliest and goes first. The one behind it goes by arrival then, ahead
+/// of the third, which is smaller.
+#[test]
+fn a_turn_of_the_pass_that_leaves_a_ticket_not_filed_by_size_first_ends_it() {
+    let (spec, plain) = (smallest_first(), ordering(&[]));
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let two = filed(&tickets, &spec, &of_size(-100, 1, 2), now);
+    let four = filed(&tickets, &plain, &of_size(-100, 2, 4), now);
+    let three = filed(&tickets, &spec, &of_size(-100, 3, 3), now);
+
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, two), Some(Wait::Now), "the smallest");
+    assert_eq!(stands(&tickets, four), Some(Wait::Now), "by its arrival");
+    assert_eq!(stands(&tickets, three), None, "the room is full");
+}
+
 /// An older leader's number that comes back with no ticket of its band
 /// behind it is filed by size as any other ticket: none behind it waited
 /// longer, so the band goes by size.
@@ -914,4 +937,28 @@ fn a_later_documents_filing_counts_its_wait_from_no_earlier_than_the_ticket_ahea
         assert_eq!(stands(&tickets, id), None, "both waited half their wait");
     }
     assert_eq!(looks(&spec), looked, "no pass by size runs");
+}
+
+/// A request that a later document lends files into a band none of whose
+/// tickets waits by size, while another band of its order keeps tickets by
+/// size. Its ticket bears its own clock: the raise is the band's own. Only
+/// a band whose pass asks its earliest ticket for the ages behind it
+/// raises a filing's issue.
+#[test]
+fn a_later_documents_filing_keeps_its_own_clock_in_a_band_with_no_ticket_by_size() {
+    let mixed = [
+        ((-100, -100), QueueOrder::Fifo),
+        ((-50, -50), QueueOrder::SmallestFirst),
+    ];
+    let (spec, pushed) = (ordering(&mixed), ordering(&mixed).later());
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let later = Duration::from_millis(2);
+    filed(&tickets, &spec, &large(-50, 1), now + later);
+    filed(&tickets, &spec, &large(-100, 2), now + later);
+    let second = filed(&tickets, &pushed, &large(-100, 3), now);
+    assert!(!none_by_size(&tickets), "the other band keeps its ticket");
+
+    let file = tickets.file.lock();
+    let issued = file.tickets.get(&second).map(|ticket| ticket.issued);
+    assert_eq!(issued, Some(now), "no pass asks its band's earliest ticket");
 }

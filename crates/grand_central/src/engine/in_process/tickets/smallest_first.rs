@@ -105,6 +105,13 @@ impl BySize {
         self.0.contains(&(band, size(part), id))
     }
 
+    /// Whether a ticket of `band` waits here: one search.
+    pub(super) fn keeps(&self, band: i32) -> bool {
+        let smallest = (Reverse(band), u32::MIN, u64::MIN);
+        let first = self.0.range(smallest..).next();
+        first.is_some_and(|&(of, ..)| of == Reverse(band))
+    }
+
     /// Files the tickets of `waiting` again, where a later document is put
     /// in force: every ticket that waits still, by its band and its number,
     /// from the order's last ticket back. One whose band `by_size` names
@@ -192,6 +199,24 @@ impl Chooses for SmallestFirst {
             gave: 0,
             too_large: None,
         }
+    }
+
+    /// The band's earliest ticket is not filed by size
+    /// ([`Order::first_by_size`]): it stands ahead of one that waited
+    /// longer, so its age answers for no ticket but itself. No pass by
+    /// size runs while it stands first, and it goes by its arrival. A
+    /// turn of the pass that took the band's earliest ticket may leave
+    /// such a ticket first: the pass ends there, and is owed again behind
+    /// that ticket's own turn. Behind any other turn the earliest ticket
+    /// is the one that was asked, and nothing is searched.
+    #[inline(always)]
+    fn held_back(
+        order: &Order,
+        tickets: &FxHashMap<u64, Ticket>,
+        band: i32,
+        behind: Option<&Key>,
+    ) -> bool {
+        order.first_behind(band, behind).is_some() && !order.first_by_size(tickets)
     }
 
     /// The next ticket of the reach whose part would fit: a look at each
