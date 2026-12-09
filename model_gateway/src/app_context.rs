@@ -1609,9 +1609,10 @@ impl AppContextBuilder {
     /// Starts the watch of the policy spec file a gateway alone was started
     /// with (`policy_spec_path`), behind the engine's start: the Grand
     /// Central crate's watch ([`SpecFileWatch`]), the one a controller
-    /// watches its own file by. It looks at the file once a second and
-    /// reads it whole once the file stood still for one look. No request
-    /// waits on it.
+    /// watches its own file by. The file system's change notices wake its
+    /// look, and a look comes every 30 seconds besides: each second where
+    /// the file's directory cannot be watched. It reads the file whole once
+    /// the file stood still for one look, a second. No request waits on it.
     ///
     /// An edit is held to the start's own check ([`Self::policy_in_force`])
     /// over `stages`, the table the start checked its spec over, with the

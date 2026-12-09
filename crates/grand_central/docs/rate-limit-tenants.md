@@ -326,7 +326,7 @@ Leave a limit's `mode` out, and that limit only counts:
 `rate_limit` is the limit's place in its list, from 0.
 A request that a `count-only` limit would refuse still charges every other limit that has room, so a limit under trial loosens no enforced one.
 When `would-refuse` counts the requests you mean to refuse, write `mode: enforce`.
-A gateway that runs alone watches its spec file, so each change takes force about two seconds after the file is written.
+A gateway that runs alone watches its spec file, so each change takes force about a second after the file is written.
 Under a controller, the controller pushes a changed spec, and no gateway restarts.
 
 Under a controller these series stand on the controller's metrics page, and a gateway's page counts only what that gateway decided by itself.

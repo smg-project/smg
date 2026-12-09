@@ -11,9 +11,9 @@
 //! a spec file no worker's label makes a spec, and an edit is judged over
 //! the table the start was handed, a host's own judge on it.
 //!
-//! The watch looks at the file once a second, and reads a file that moved
-//! once it stood still for one look: a case waits about two seconds for an
-//! edit, on the real clock.
+//! The file system's change notices wake the watch's look, and the watch
+//! reads a file that moved once it stood still for one look, a second: a
+//! case waits about two seconds for an edit, on the real clock.
 
 use std::path::{Path, PathBuf};
 

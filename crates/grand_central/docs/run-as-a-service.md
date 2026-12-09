@@ -203,7 +203,7 @@ A controller reads its spec from one of two sources:
 
 | Source | How you change the spec | What else |
 |---|---|---|
-| `--spec-file PATH` | Edit the file: the controller looks at it every second. | A changed file that is not valid is rejected, and the running spec stays. |
+| `--spec-file PATH` | Edit the file: a controller alone is woken by the write, and one under a shared lease looks at the file every second. | A changed file that is not valid is rejected, and the running spec stays. |
 | `--spec-store DIR` | Call `ApplyPolicySpec` on the control listener. | The store keeps the last 8 specs, and `RollbackPolicySpec` runs one of them again. |
 
 A spec store with nothing in it starts too.

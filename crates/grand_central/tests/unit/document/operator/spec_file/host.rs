@@ -351,9 +351,13 @@ fn a_file_swapped_as_a_mounted_volume_swaps_it_is_put_in_force() {
     assert_eq!(runs(mounted.engine), (1, digest_of(RANDOM)));
 }
 
-/// The watch a host starts ([`SpecFileWatch::start`]) looks a poll after
-/// a poll on its own task: an edit is in force behind the two looks that
-/// settle it, and no look is taken once the watch is dropped.
+/// The watch a host starts ([`SpecFileWatch::start`]) looks on its own
+/// task: an edit is in force behind the two looks that settle it, and no
+/// look is taken once the watch is dropped.
+///
+/// The clock is held, and the file system's notice of the edit comes by
+/// the real one. So the case waits out the slow look, which takes the edit
+/// where the notice has not: either way the edit is in force by then.
 #[tokio::test(start_paused = true)]
 async fn a_started_watch_takes_an_edit_and_ends_where_it_is_dropped() {
     let host = host(LEAST_LOAD);
@@ -364,13 +368,13 @@ async fn a_started_watch_takes_an_edit_and_ends_where_it_is_dropped() {
     assert_eq!(counted(engine), (0, 1, 0), "the start's document, read");
 
     host.replace(RANDOM.as_bytes());
-    sleep(POLL * 9 / 4).await;
+    sleep(SLOW_LOOK + POLL * 9 / 4).await;
     assert_eq!(runs(engine), (1, digest_of(RANDOM)));
 
     drop(watch);
     tokio::task::yield_now().await;
     host.replace(LEAST_LOAD.as_bytes());
-    sleep(POLL * 4).await;
+    sleep(SLOW_LOOK + POLL * 4).await;
     assert_eq!(
         runs(engine),
         (1, digest_of(RANDOM)),

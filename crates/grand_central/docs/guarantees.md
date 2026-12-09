@@ -706,7 +706,10 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The controller checks the file at startup.
 
-- The watch polls after one second and reads a changed identity after two matching looks.
+- The watch reads a changed identity after two matching looks, one second apart.
+
+- A controller that leads alone is woken by the file system's change notices, and looks every 30 seconds besides.
+  Under a shared lease, and where the file's directory cannot be watched, it looks every second.
 
 - A rejected update leaves the running generation in place.
   It is logged and counted once per settled file state for each take of the lead.
@@ -714,6 +717,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - Unchanged specs count as neither apply nor rejection.
 
 - A fast same-size edit can escape detection if the file identity does not move.
+  The limit is the identity's, with change notices or without: a notice wakes a look and adds no word of its own.
   An update that stays unstable can be rejected.
 
 ### From a spec store
