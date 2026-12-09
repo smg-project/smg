@@ -858,6 +858,35 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
     assert_eq!(decided_by(&tabled, "z", 9), None);
 }
 
+/// The bindings a model's requests can take, by their places. Under a
+/// document that states a request field they run from the first binding
+/// that matches the model to the first that asks nothing. A document
+/// that states none has no taker, whether the engine walks its bindings
+/// or holds a table of them: the lookup's own binding takes every
+/// request there, and the takers' walk asks no binding.
+#[test]
+fn a_document_that_states_a_request_field_still_takes_its_bindings() {
+    let places = |engine: &Engine, model: &str| -> Vec<usize> {
+        engine.taker_places(model, Phase::Single).collect()
+    };
+    let asking = engine_of(BY_SIZE);
+    assert_eq!(places(&asking, "chat-a"), [0, 1]);
+    assert_eq!(places(&asking, "other"), [2]);
+    let first = asking.takers("chat-a", Phase::Single).next();
+    assert!(first.is_some_and(|(_, asks)| asks.is_some()), "it asks");
+
+    let walked = engine_of(r#"{"match":{"model":"*"},"profile":"third"}"#);
+    assert!(places(&walked, "chat-a").is_empty());
+    assert_eq!(walked.binding_position("chat-a", Phase::Single), Some(0));
+
+    let ids = ["a", "b", "c", "d", "e"]
+        .map(|id| format!(r#"{{"match":{{"model":"{id}"}},"profile":"second"}}"#))
+        .join(",");
+    let tabled = engine_of(&ids);
+    assert!(places(&tabled, "d").is_empty());
+    assert_eq!(tabled.binding_position("d", Phase::Single), Some(3));
+}
+
 /// What this build lacks beside a binding that matches by a fact of the
 /// request is refused by its own path, on whichever binding states it. A
 /// profile that reads a hash ring has its own cases ([`rings`]). Each of the

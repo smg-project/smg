@@ -1071,7 +1071,9 @@ impl Engine {
         self.takers_placed(model, phase).map(|(at, ..)| at)
     }
 
-    /// [`Self::takers`], each with its place.
+    /// [`Self::takers`], each with its place. A document that states no
+    /// request field has no taker, and none of its bindings is asked
+    /// whether it matches: the walk is of an empty list there.
     fn takers_placed<'a, 'm>(
         &'a self,
         model: &'m str,
@@ -1082,10 +1084,11 @@ impl Engine {
     {
         let asked = self.by_model.as_deref();
         let asked = asked.filter(|table| table.asks_requests());
+        let bindings: &[Entry] = if asked.is_some() { &self.bindings } else { &[] };
         // Whether the walk goes on: behind a binding that asks nothing no
         // other takes a request.
-        let mut open = asked.is_some();
-        let named = self.bindings.iter().enumerate();
+        let mut open = true;
+        let named = bindings.iter().enumerate();
         named
             .filter(move |(_, entry)| entry.takes(model, phase))
             .map(move |(at, entry)| (at, entry, asked.and_then(|table| table.asks(at))))
