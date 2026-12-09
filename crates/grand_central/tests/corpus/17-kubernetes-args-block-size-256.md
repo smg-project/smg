@@ -14,9 +14,9 @@ Dialect: launcher argv (Kubernetes `args:` list).
 - --block-size
 - "256"
 - --reasoning-parser
-- <parser>
+- qwen3
 - --tool-call-parser
-- <parser>
+- qwen3
 - --model-alias
 - alias=canonical
 - --service-discovery

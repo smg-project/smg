@@ -8,6 +8,7 @@ use std::{
 use openai_protocol::event_types::{
     is_function_call_type, FunctionCallEvent, OutputItemEvent, OutputTextEvent, ResponseEvent,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use tracing::warn;
 
@@ -209,20 +210,21 @@ pub(crate) struct StreamingToolHandler {
     /// upstream output index: each as announced, the text streamed for it
     /// since laid into its parts. A turn cut or stopped there closes them
     /// (see [`Self::take_open_items`]).
-    open_items: Vec<(usize, Value)>,
+    open_items: OpenItems,
     /// The upstream output indices of the items other than function calls
-    /// that the upstream closed behind a hand-over. The loop keeps those
-    /// items for the final response, each at the output index the client
-    /// read for it (see [`Self::take_closed_items`]). A closed call for a
-    /// function the client runs is kept the same way, wherever in the turn
-    /// it closed: the loop does not render it.
+    /// that the upstream closed in this turn, ahead of its first hand-over
+    /// or behind one. Where a call of the turn runs or is stopped, the loop
+    /// keeps those items for the final response, each at the output index
+    /// the client read for it (see [`Self::take_closed_items`]). A closed
+    /// call for a function the client runs is kept the same way, wherever in
+    /// the turn it closed: the loop does not render it.
     closed_items: Vec<usize>,
     /// The names of the functions the client runs, where the request
     /// declares any (see [`Self::with_client_functions`]).
     client_functions: Option<Arc<HashSet<String>>>,
     /// The upstream output indices of the calls this turn announced for
     /// those functions.
-    client_call_indices: Vec<usize>,
+    client_call_indices: FxHashSet<usize>,
     /// The upstream output indices of the pending calls that a
     /// `function_call_arguments.done` event with no arguments named while
     /// their buffer was empty: each waits for the arguments of its closing
@@ -265,6 +267,92 @@ const OPEN_ITEM_TEXT_DELTAS: [(&str, &str, &str, &str, &str); 4] = [
     ),
 ];
 
+/// The open items of a turn ([`StreamingToolHandler::take_open_items`]),
+/// kept in the order they opened and found by upstream output index in one
+/// hash probe: an event of an item reads it, its closing event closes it.
+#[derive(Debug, Default)]
+struct OpenItems {
+    /// Each item as announced, in order; a closed item leaves its slot empty
+    /// until the list is compacted.
+    slots: Vec<Option<(usize, Value)>>,
+    /// The slots of each open output index, in the order they opened: an
+    /// event of the index reads the first, its closing event empties all.
+    slots_of: FxHashMap<usize, Vec<usize>>,
+    /// The number of slots that hold an item.
+    live: usize,
+    /// The slots read, emptied or moved so far, and the capacity of each map
+    /// a compaction drops (see [`Self::count_steps`]).
+    #[cfg(test)]
+    steps: usize,
+}
+
+impl OpenItems {
+    fn is_empty(&self) -> bool {
+        self.slots_of.is_empty()
+    }
+
+    fn open(&mut self, output_index: usize, item: Value) {
+        self.slots_of
+            .entry(output_index)
+            .or_default()
+            .push(self.slots.len());
+        self.slots.push(Some((output_index, item)));
+        self.live += 1;
+    }
+
+    fn get_mut(&mut self, output_index: usize) -> Option<&mut Value> {
+        let slot = *self.slots_of.get(&output_index)?.first()?;
+        self.count_steps(1);
+        self.slots.get_mut(slot)?.as_mut().map(|(_, item)| item)
+    }
+
+    fn close(&mut self, output_index: usize) {
+        let Some(slots) = self.slots_of.remove(&output_index) else {
+            return;
+        };
+        self.count_steps(slots.len());
+        for slot in slots {
+            if self.slots.get_mut(slot).and_then(Option::take).is_some() {
+                self.live -= 1;
+            }
+        }
+        if self.live == 0 {
+            self.slots.clear();
+        } else if self.slots.len() > 2 * self.live + 16 {
+            // Built anew at the size of the open indices: a map cleared in place
+            // keeps the capacity of its peak and would walk all of it each pass.
+            self.count_steps(self.slots.len() + self.slots_of.capacity());
+            self.slots.retain(Option::is_some);
+            self.slots_of =
+                FxHashMap::with_capacity_and_hasher(self.slots_of.len(), Default::default());
+            for (slot, (index, _)) in self.slots.iter().flatten().enumerate() {
+                self.slots_of.entry(*index).or_default().push(slot);
+            }
+        }
+    }
+
+    /// Adds the slots a step reads, empties or moves to the sum a test
+    /// reads to hold the cost of a turn; a build that is no test counts none.
+    #[cfg_attr(
+        not(test),
+        expect(
+            unused_variables,
+            clippy::unused_self,
+            reason = "only a test build keeps the sum"
+        )
+    )]
+    fn count_steps(&mut self, slots: usize) {
+        #[cfg(test)]
+        {
+            self.steps += slots;
+        }
+    }
+
+    fn into_items(self) -> impl Iterator<Item = (usize, Value)> {
+        self.slots.into_iter().flatten()
+    }
+}
+
 impl StreamingToolHandler {
     pub fn with_starting_index(start: usize) -> Self {
         Self {
@@ -274,10 +362,10 @@ impl StreamingToolHandler {
             original_response_id: None,
             native_passthrough_tool_call_indices: HashSet::new(),
             dispatched_tool_call_indices: HashSet::new(),
-            open_items: Vec::new(),
+            open_items: OpenItems::default(),
             closed_items: Vec::new(),
             client_functions: None,
-            client_call_indices: Vec::new(),
+            client_call_indices: FxHashSet::default(),
             waiting_call_indices: Vec::new(),
         }
     }
@@ -477,23 +565,23 @@ impl StreamingToolHandler {
                     // dropped above (a hosted tool call's first) leaves
                     // its item open.
                     if let Some(output_index) = done_output_index {
-                        self.open_items.retain(|(open, _)| *open != output_index);
+                        self.open_items.close(output_index);
                     }
-                    // Behind a hand-over an item that is no function call
-                    // reaches the client closed: the loop keeps it for the
-                    // final response, among its own items. The accumulator
-                    // holds the item; its index is noted here.
-                    if !self.dispatched_tool_call_indices.is_empty() {
-                        if let (Some(upstream_index), Some(item)) =
-                            (done_output_index, parsed.get("item"))
-                        {
-                            let is_function_call = item
-                                .get("type")
-                                .and_then(Value::as_str)
-                                .is_some_and(is_function_call_type);
-                            if !is_function_call {
-                                self.closed_items.push(upstream_index);
-                            }
+                    // An item that is no function call reaches the client
+                    // closed, ahead of the turn's first hand-over or behind
+                    // one: where a call of the turn runs or is stopped, the
+                    // loop keeps it for the final response, among its own
+                    // items. The accumulator holds the item; its index is
+                    // noted here.
+                    if let (Some(upstream_index), Some(item)) =
+                        (done_output_index, parsed.get("item"))
+                    {
+                        let is_function_call = item
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_function_call_type);
+                        if !is_function_call {
+                            self.closed_items.push(upstream_index);
                         }
                     }
                     // The closed call of a function the client runs is kept
@@ -530,14 +618,20 @@ impl StreamingToolHandler {
         ) else {
             return;
         };
-        let Some(parts) = self
+        let Some(item) = self
             .open_items
-            .iter_mut()
-            .find(|(open, _)| *open == output_index)
-            .and_then(|(_, item)| item.as_object_mut())
-            .map(|item| item.entry(list).or_insert_with(|| Value::Array(Vec::new())))
-            .and_then(Value::as_array_mut)
+            .get_mut(output_index)
+            .and_then(Value::as_object_mut)
         else {
+            return;
+        };
+        // Look the list up by name first: `Map::entry` takes an owned key, so
+        // it would copy `list` on every delta.
+        let parts = match item.get_mut(list) {
+            Some(parts) => parts,
+            None => item.entry(list).or_insert_with(|| Value::Array(Vec::new())),
+        };
+        let Some(parts) = parts.as_array_mut() else {
             return;
         };
         let part_index = parsed
@@ -563,9 +657,9 @@ impl StreamingToolHandler {
     }
 
     /// Takes the items other than function calls that the upstream closed
-    /// behind a hand-over, each under the output index the client read for
-    /// it and as the upstream closed it. They move out of the accumulator:
-    /// a final response built from this handler (the stop at the tool-call
+    /// in this turn, each under the output index the client read for it
+    /// and as the upstream closed it. They move out of the accumulator: a
+    /// final response built from this handler (the stop at the tool-call
     /// limit) lists each once, where the loop places it.
     pub fn take_closed_items(&mut self) -> Vec<(usize, Value)> {
         let closed_items = std::mem::take(&mut self.closed_items);
@@ -592,7 +686,7 @@ impl StreamingToolHandler {
     pub fn take_open_items(&mut self) -> Vec<(usize, Value)> {
         let open_items = std::mem::take(&mut self.open_items);
         open_items
-            .into_iter()
+            .into_items()
             .map(|(upstream_index, mut item)| {
                 if let Some(closed) = self.accumulator.take_output_item(upstream_index) {
                     item = closed;
@@ -648,7 +742,7 @@ impl StreamingToolHandler {
             // there is kept as announced until the upstream closes it.
             if !self.dispatched_tool_call_indices.is_empty() {
                 if let Some(output_index) = cached_output_index {
-                    self.open_items.push((output_index, item.clone()));
+                    self.open_items.open(output_index, item.clone());
                 }
             }
             return StreamAction::Forward;
@@ -674,8 +768,8 @@ impl StreamingToolHandler {
             // The client runs this call: it is no pending call, so no event
             // of it is held back or hands the turn to the tool loop. A turn
             // cut behind a hand-over closes it if it is still open there.
-            self.client_call_indices.push(output_index);
-            self.open_items.push((output_index, item.clone()));
+            self.client_call_indices.insert(output_index);
+            self.open_items.open(output_index, item.clone());
             return StreamAction::Forward;
         }
 
@@ -702,7 +796,7 @@ impl StreamingToolHandler {
             if let Some(call) = self.find_call_mut(output_index) {
                 call.arguments_buffer.push_str(delta);
                 if let Some(obfuscation) = parsed.get("obfuscation").and_then(|v| v.as_str()) {
-                    call.last_obfuscation = Some(obfuscation.to_string());
+                    keep_obfuscation(&mut call.last_obfuscation, obfuscation);
                 }
                 if call.assigned_output_index.is_none() {
                     call.assigned_output_index = Some(assigned_index);
@@ -723,9 +817,8 @@ impl StreamingToolHandler {
     fn client_call_arguments_mut(&mut self, output_index: usize) -> Option<&mut String> {
         let item = self
             .open_items
-            .iter_mut()
-            .find(|(open, _)| *open == output_index)
-            .and_then(|(_, item)| item.as_object_mut())?;
+            .get_mut(output_index)
+            .and_then(Value::as_object_mut)?;
         match item
             .entry("arguments")
             .or_insert_with(|| Value::String(String::new()))
@@ -829,7 +922,7 @@ impl StreamingToolHandler {
             }
 
             if let Some(obfuscation) = delta.get("obfuscation").and_then(|v| v.as_str()) {
-                call.last_obfuscation = Some(obfuscation.to_string());
+                keep_obfuscation(&mut call.last_obfuscation, obfuscation);
             }
 
             return StreamAction::Buffer;
@@ -859,7 +952,7 @@ impl StreamingToolHandler {
 
         let mut call = FunctionCallInProgress::new(call_id, output_index);
         if let Some(obfuscation) = delta.get("obfuscation").and_then(|v| v.as_str()) {
-            call.last_obfuscation = Some(obfuscation.to_string());
+            keep_obfuscation(&mut call.last_obfuscation, obfuscation);
         }
 
         self.pending_calls.push(call);
@@ -965,6 +1058,15 @@ impl StreamingToolHandler {
         self.dispatched_tool_call_indices
             .extend(self.pending_calls.iter().map(|call| call.output_index));
         std::mem::take(&mut self.pending_calls)
+    }
+}
+
+/// Writes `text` as the last obfuscation text of a call into the buffer the
+/// former text left, so a run of deltas copies no new string for it.
+fn keep_obfuscation(kept: &mut Option<String>, text: &str) {
+    match kept.as_mut() {
+        Some(buffer) => text.clone_into(buffer),
+        None => *kept = Some(text.to_owned()),
     }
 }
 

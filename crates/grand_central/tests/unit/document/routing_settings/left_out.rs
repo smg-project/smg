@@ -255,6 +255,25 @@ fn a_family_stands_under_the_last_plan_passed_over_that_binds_it() {
     );
 }
 
+/// A record as one line for a person: its families by the names a document
+/// spells their plans with, a comma between, then the settings' refusal in
+/// parentheses where the record holds one.
+#[test]
+fn a_record_reads_as_its_plans_names_then_its_refusal() {
+    let refusal = unsupported("one", true, "no document says it");
+    let said = refusal.to_string();
+    let record = LeftOut {
+        plans: vec![PlanName::PdPair, PlanName::Epd],
+        refusal: Some(refusal),
+    };
+    assert_eq!(record.to_string(), format!("pd-pair, epd ({said})"));
+    let record = LeftOut {
+        plans: vec![PlanName::Single],
+        refusal: None,
+    };
+    assert_eq!(record.to_string(), "single");
+}
+
 /// A supplied document that binds fewer families than the gateway's
 /// routers serve answers one record, with no refusal: the settings passed
 /// no plan over for it. A gateway of many routers serves three families.

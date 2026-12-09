@@ -27,11 +27,6 @@ REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "ci_rust_tests.sh"
 WORKFLOW = REPO / ".github" / "workflows" / "pr-test-rust.yml"
 
-# The deliberate splits of one package over several shards.
-SPLIT_PACKAGES = {
-    "smg": lambda shard: shard.startswith("gateway-"),
-    "smg-radix-tree": lambda shard: shard in ("kv", "radix-fuzz"),
-}
 INFRA_FILES = (
     "Cargo.toml",
     "Cargo.lock",
@@ -173,11 +168,8 @@ class ShardTableTests(unittest.TestCase):
         )
         for name in members:
             shards = owners[name]
-            if name in SPLIT_PACKAGES:
-                self.assertTrue(
-                    all(SPLIT_PACKAGES[name](s) for s in shards) and len(shards) > 1,
-                    f"{name}: {sorted(shards)}",
-                )
+            if name == "smg":
+                self.assertEqual(shards, {"gateway-unit", "gateway-integration"})
             else:
                 self.assertEqual(len(shards), 1, f"{name} is tested by {sorted(shards)}")
 
@@ -219,7 +211,6 @@ class ShardTableTests(unittest.TestCase):
 
     def test_shard_filters_exclude_unrelated_crates(self):
         filters = path_filters()
-        self.assertFalse(filter_matches(filters["rust-gateway"], "crates/radix_tree/src/lib.rs"))
         self.assertFalse(filter_matches(filters["rust-tokenizer"], "model_gateway/src/lib.rs"))
         self.assertFalse(filter_matches(filters["rust-multimodal"], "crates/tokenizer/src/lib.rs"))
         self.assertFalse(filter_matches(filters["rust-gateway"], "docs/README.md"))
@@ -235,6 +226,23 @@ class ShardTableTests(unittest.TestCase):
         self.assertTrue(filter_matches(filters["rust-kv"], path), path)
         # Only that file: the rest of the gateway changes no test of the shard.
         self.assertFalse(filter_matches(filters["rust-kv"], "model_gateway/src/lib.rs"))
+
+    def test_the_kv_filter_covers_the_gate_files_the_grand_central_crates_page_test_reads(self):
+        # Grand Central's page test holds its benchmarks page's table of
+        # gates to the gate files, read from this folder by path: a change
+        # there can change its result, so it runs the kv shard.
+        folder = ".github/bench-gates"
+        case = REPO / "crates" / "grand_central" / "tests" / "readme_cases" / "benchmarks.rs"
+        self.assertIn(f'"../../{folder}"', case.read_text())
+        filters = path_filters()
+        gates = sorted((REPO / folder).glob("*.toml"))
+        self.assertTrue(gates, folder)
+        for gate in gates:
+            path = f"{folder}/{gate.name}"
+            self.assertTrue(filter_matches(filters["rust-kv"], path), path)
+        # Only that folder: a benchmark workflow's change runs no test of the shard.
+        workflow = ".github/workflows/benchmark-policy-store.yml"
+        self.assertFalse(filter_matches(filters["rust-kv"], workflow))
 
     def test_the_gateway_filter_covers_the_sources_its_integration_tests_read(self):
         # The metrics catalogue test walks these roots for recorder and family
@@ -523,21 +531,21 @@ class ShardTableTests(unittest.TestCase):
         self.assertEqual(forced["timeout-minutes"], plain["timeout-minutes"])
         # A red case fails its shard: the step is a gate, as the plain run is.
         self.assertNotIn("continue-on-error", forced)
-        # It runs on each of the gateway's integration shards and on no
-        # other shard: the unit shard builds no context of the harness.
+        # A successful integration build enables the second run even when
+        # a test fails in the first run.
+        self.assertEqual(steps[at - 1]["id"], "build-rust-tests")
         self.assertEqual(
-            forced["if"], "startsWith(matrix.shard, 'gateway-') && matrix.shard != 'gateway-unit'"
+            forced["if"],
+            "!cancelled() && matrix.shard == 'gateway-integration'"
+            " && steps.build-rust-tests.outcome == 'success'",
         )
         gateway = [row for row in shard_table() if row["shard"].startswith("gateway-")]
-        self.assertIn("gateway-unit", [row["shard"] for row in gateway])
-        integration = [row for row in gateway if row["shard"] != "gateway-unit"]
-        self.assertTrue(integration)
-        for row in integration:
-            self.assertEqual(script("packages", row["shard"]).split(), ["smg"], row["shard"])
-            # The step sets none of the values the plain run sets where a
-            # shard installs a tool: the two runs differ in the one value
-            # only while these shards install none.
-            self.assertEqual(row["needs"], "-", row["shard"])
+        self.assertEqual([row["shard"] for row in gateway], ["gateway-unit", "gateway-integration"])
+        self.assertEqual(script("packages", "gateway-integration").split(), ["smg"])
+        # The plain run sets SMG_REQUIRE_* according to the tools the shard
+        # installs. A tool-free shard keeps both runs on the same setup,
+        # with SMG_TEST_GRAND_CENTRAL as the sole difference.
+        self.assertEqual(gateway[1]["needs"], "-")
 
     def test_matrix_maps_matched_filters_to_shards(self):
         rows = shard_table()
@@ -550,7 +558,7 @@ class ShardTableTests(unittest.TestCase):
         gateway = json.loads(script("matrix", '["rust-gateway","rust-bindings"]', "false"))
         self.assertEqual(
             [r["shard"] for r in gateway],
-            ["gateway-unit", "gateway-1", "gateway-2", "gateway-3", "bindings"],
+            ["gateway-unit", "gateway-integration", "bindings"],
         )
         multimodal = json.loads(script("matrix", '["rust-multimodal"]', "false"))
         self.assertEqual(
@@ -567,8 +575,8 @@ class ShardTableTests(unittest.TestCase):
 
     def test_commands_only_name_the_packages_of_the_shard(self):
         for row in shard_table():
-            if row["shard"].startswith("gateway-") or row["shard"] in ("kv",):
-                continue  # these expand cargo metadata; the script's `check` mode covers them
+            if row["shard"] == "gateway-integration":
+                continue  # this expands cargo metadata; the script's `check` mode covers it
             commands = script("commands", row["shard"]).splitlines()
             named = {m for c in commands for m in re.findall(r"-p (\S+)", c)}
             self.assertEqual(named, set(script("packages", row["shard"]).split()), row["shard"])
@@ -629,6 +637,118 @@ class RunModeTests(unittest.TestCase):
         done, calls = self.run_tokenizer(failing_calls=set())
         self.assertEqual(len(calls), 2, done.stderr)
         self.assertEqual(done.returncode, 0, done.stderr)
+
+
+class SetupRustParallelismTests(unittest.TestCase):
+    """`setup-rust` caps Cargo parallelism using cgroup limits as well as host RAM."""
+
+    def _run_cap_step(
+        self,
+        *,
+        meminfo_kib: int,
+        cpus: int,
+        cg_files: dict[str, str],
+        extra_env: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        action = yaml.safe_load(
+            (REPO / ".github" / "actions" / "setup-rust" / "action.yml").read_text()
+        )
+        step = next(
+            s
+            for s in action["runs"]["steps"]
+            if s.get("name") == "Bound Cargo parallelism on constrained Linux runners"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            meminfo = root / "meminfo"
+            meminfo.write_text(f"MemTotal:       {meminfo_kib} kB\n")
+            cg = root / "cgroup"
+            cg.mkdir()
+            for rel, content in cg_files.items():
+                p = cg / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content)
+            gh_env = root / "github_env"
+            gh_env.write_text("")
+            env = {
+                "PATH": os.environ["PATH"],
+                "GITHUB_ENV": str(gh_env),
+                "SMG_PROC_MEMINFO": str(meminfo),
+                "SMG_CGROUP_ROOT": str(cg),
+                "SMG_CPUS_OVERRIDE": str(cpus),
+                **(extra_env or {}),
+            }
+            done = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", step["run"]],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            result = {}
+            for line in gh_env.read_text().splitlines():
+                k, v = line.split("=", 1)
+                result[k] = v
+            return result
+
+    def test_cgroup_v2_memory_cap_bounds_parallelism_even_on_large_host(self):
+        out = self._run_cap_step(
+            meminfo_kib=256 * 1024 * 1024,
+            cpus=223,
+            cg_files={
+                "memory.max": str(16 * 1024**3) + "\n",
+                "cpu.max": "800000 100000\n",
+            },
+        )
+        self.assertEqual(
+            out,
+            {"CARGO_BUILD_JOBS": "4", "RUST_TEST_THREADS": "4"},
+            "16 GiB / 8 vCPU cgroup v2 pod on large host must cap both at 4",
+        )
+
+    def test_cgroup_v1_memory_cap_bounds_parallelism_when_v2_absent(self):
+        out = self._run_cap_step(
+            meminfo_kib=128 * 1024 * 1024,
+            cpus=64,
+            cg_files={
+                "memory/memory.limit_in_bytes": str(16 * 1024**3) + "\n",
+                "cpu/cpu.cfs_quota_us": "800000\n",
+                "cpu/cpu.cfs_period_us": "100000\n",
+            },
+        )
+        self.assertEqual(
+            out,
+            {"CARGO_BUILD_JOBS": "4", "RUST_TEST_THREADS": "4"},
+            "16 GiB / 8 vCPU cgroup v1 pod must cap both at 4",
+        )
+
+    def test_hosted_4cpu_vm_and_unconstrained_hosts_are_not_throttled(self):
+        hosted = self._run_cap_step(
+            meminfo_kib=16 * 1024 * 1024,
+            cpus=4,
+            cg_files={"memory.max": "max\n", "cpu.max": "max 100000\n"},
+        )
+        self.assertEqual(hosted, {}, "4-CPU hosted runner should keep default parallelism")
+
+        large_pod = self._run_cap_step(
+            meminfo_kib=128 * 1024 * 1024,
+            cpus=32,
+            cg_files={"memory.max": str(64 * 1024**3) + "\n", "cpu.max": "1600000 100000\n"},
+        )
+        self.assertEqual(large_pod, {}, "64 GiB runner should not be throttled")
+
+    def test_caller_cargo_overrides_are_preserved(self):
+        out = self._run_cap_step(
+            meminfo_kib=16 * 1024 * 1024,
+            cpus=8,
+            cg_files={},
+            extra_env={"CARGO_BUILD_JOBS": "2"},
+        )
+        self.assertEqual(
+            out,
+            {"RUST_TEST_THREADS": "4"},
+            "pre-set CARGO_BUILD_JOBS must not be overwritten",
+        )
 
 
 if __name__ == "__main__":

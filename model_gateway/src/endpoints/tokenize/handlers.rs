@@ -22,7 +22,7 @@ use openai_protocol::{
     tokenize::{
         AddTokenizerRequest, AddTokenizerResponse, CountResult, DetokenizeRequest,
         DetokenizeResponse, ListTokenizersResponse, RemoveTokenizerResponse, TextResult,
-        TokenizeRequest, TokenizeResponse, TokenizerInfo, TokensResult,
+        TokenizeRequest, TokenizeResponse, TokenizerInfo, TokensInput, TokensResult,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -35,7 +35,7 @@ use crate::{
     routers::{
         common::snapshot::WorkerRegistry,
         error,
-        grpc::utils::{encode_blocking_in_batch, InPlaceBudget},
+        grpc::utils::{decode_blocking_in_batch, encode_blocking_in_batch, InPlaceBudget},
     },
     workflow::{note_tokenizer_removed, Job, TokenizerConfigRequest},
 };
@@ -181,14 +181,24 @@ pub async fn detokenize(context: &Arc<AppContext>, request: DetokenizeRequest) -
         }
     };
 
-    let sequences = request.tokens.sequences();
     let is_batch = request.tokens.is_batch();
+    let sequences = match request.tokens {
+        TokensInput::Single(ids) => vec![ids],
+        TokensInput::Batch(lists) => lists,
+    };
 
-    // Detokenize each sequence
+    // Detokenize each sequence, placed as tokenize places each text
     let mut all_texts: Vec<String> = Vec::with_capacity(sequences.len());
-
-    for seq in sequences {
-        let text = match tokenizer.decode(seq, request.skip_special_tokens) {
+    let mut budget = InPlaceBudget::default();
+    for ids in sequences {
+        let decoded = decode_blocking_in_batch(
+            tokenizer.clone(),
+            ids,
+            request.skip_special_tokens,
+            &mut budget,
+        )
+        .await;
+        let text = match decoded {
             Ok(t) => t,
             Err(e) => {
                 error!("Detokenization failed: {}", e);

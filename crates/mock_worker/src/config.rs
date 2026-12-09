@@ -114,6 +114,14 @@ pub struct Config {
     /// Context length advertised to the gateway (`max_context_length`,
     /// `max_req_input_len`, `max_model_len`).
     pub context_length: u32,
+    /// Prompt tokens each image, audio or video part of an HTTP chat or
+    /// Messages request adds where the part stands among the tokens of its
+    /// text: what the prefill and the usage of a simulated or scripted answer
+    /// count for the item. The HTTP wires otherwise read a
+    /// prompt by its text alone (the gRPC wires get the prompt with its media
+    /// expanded by the gateway), so none is the default. Set, the HTTP
+    /// generate routes also take a body past axum's 2 MiB default.
+    pub media_tokens_per_item: u32,
     /// Largest gRPC message a worker decodes or encodes, in bytes. A gateway
     /// sends a prompt's token ids as one `Generate`, and a million of them are
     /// a few megabytes; tonic's own default (4 MiB) refuses that, while the
@@ -164,6 +172,16 @@ pub struct Config {
     /// workers alone or to its gRPC workers and ZMQ ranks together, the encode
     /// role to the gRPC wire's alone. `None` is a regular worker.
     pub role: Option<Role>,
+    /// How long an encode worker takes for each media reference it encodes,
+    /// in milliseconds (`--encode-ms-per-item`): an admitted request's answer
+    /// waits that long for each reference it takes, on every wire of the
+    /// encode role, so a bench of media processing holds a known engine-side
+    /// cost per item. A prefill served by gRPC workers of the TokenSpeed or
+    /// SGLang wire with no ZMQ rank, whose engine waits on the embeddings an
+    /// encode worker sends it, holds its answer that long for each media item
+    /// an encode worker encodes for the request. Zero, the default, answers
+    /// once the request is admitted.
+    pub encode_ms_per_item: u64,
     /// First bootstrap port of the prefill or encode workers
     /// (`--bootstrap-base-port`): worker `i` binds `base + i` (a ZMQ rank `I`
     /// binds `base + grpc_count + I`, after the gRPC workers), where a
@@ -269,16 +287,19 @@ impl std::str::FromStr for Role {
     }
 }
 
-/// The scheduler proto a gRPC worker serves (`--grpc-wire`): one of the
-/// three engine wires the gateway's gRPC client speaks. The canned and
-/// scripted answers, the realistic engine, the rank placement and the roles
-/// are the same behind each; the wire module shapes the messages.
+/// The scheduler proto a gRPC worker serves (`--grpc-wire`): four of the
+/// engine wires the gateway's gRPC client speaks (all but MLX). The canned and
+/// scripted answers, the realistic engine and the rank placement are the
+/// same behind each, and so are the roles but on the TensorRT-LLM wire, which
+/// takes none; the wire module shapes the messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SchedulerWire {
     #[default]
     TokenSpeed,
     Vllm,
     Sglang,
+    /// The TensorRT-LLM engine's service, served with no role.
+    Trtllm,
 }
 
 impl SchedulerWire {
@@ -297,7 +318,7 @@ impl SchedulerWire {
         match self {
             Self::TokenSpeed => "kv_bootstrap_info",
             Self::Vllm => "kv_transfer_params_json",
-            Self::Sglang => "disaggregated_params",
+            Self::Sglang | Self::Trtllm => "disaggregated_params",
         }
     }
 
@@ -317,6 +338,7 @@ impl SchedulerWire {
             Self::TokenSpeed => "tokenspeed",
             Self::Vllm => "vllm",
             Self::Sglang => "sglang",
+            Self::Trtllm => "trtllm",
         }
     }
 }
@@ -329,8 +351,9 @@ impl std::str::FromStr for SchedulerWire {
             "tokenspeed" => Ok(Self::TokenSpeed),
             "vllm" => Ok(Self::Vllm),
             "sglang" => Ok(Self::Sglang),
+            "trtllm" => Ok(Self::Trtllm),
             other => Err(format!(
-                "--grpc-wire must be tokenspeed|vllm|sglang, got {other}"
+                "--grpc-wire must be tokenspeed|vllm|sglang|trtllm, got {other}"
             )),
         }
     }
@@ -429,6 +452,7 @@ impl Default for Config {
             admin_port: None,
             drain_timeout: Duration::from_secs(5),
             context_length: 32768,
+            media_tokens_per_item: 0,
             grpc_max_message_bytes: usize::MAX,
             grpc_kv_events: true,
             kv_events_zmq_base_port: None,
@@ -440,6 +464,7 @@ impl Default for Config {
             step_reports: false,
             supports_vision: None,
             role: None,
+            encode_ms_per_item: 0,
             bootstrap_base_port: None,
             prefill_engine: false,
             pairing_protocol: None,
@@ -586,6 +611,9 @@ impl Config {
                 "--context-length" => {
                     cfg.context_length = parse(value(&mut args, &flag)?, &flag)?;
                 }
+                "--media-tokens-per-item" => {
+                    cfg.media_tokens_per_item = parse(value(&mut args, &flag)?, &flag)?;
+                }
                 "--grpc-max-message-bytes" => {
                     cfg.grpc_max_message_bytes = parse(value(&mut args, &flag)?, &flag)?;
                 }
@@ -618,6 +646,9 @@ impl Config {
                 }
                 "--admin-port" => cfg.admin_port = Some(parse(value(&mut args, &flag)?, &flag)?),
                 "--worker-type" => cfg.role = Some(value(&mut args, &flag)?.parse()?),
+                "--encode-ms-per-item" => {
+                    cfg.encode_ms_per_item = parse(value(&mut args, &flag)?, &flag)?;
+                }
                 "--bootstrap-base-port" => {
                     cfg.bootstrap_base_port = Some(parse(value(&mut args, &flag)?, &flag)?);
                 }
@@ -741,6 +772,13 @@ impl Config {
                 cfg.grpc_wire.as_str()
             ));
         }
+        if cfg.role.is_some() && cfg.grpc_count > 0 && cfg.grpc_wire == SchedulerWire::Trtllm {
+            return Err(
+                "--worker-type is not served on --grpc-wire trtllm: a worker of that wire \
+                 answers whole requests and takes no role"
+                    .to_string(),
+            );
+        }
         if cfg.role.is_some() && cfg.http_count > 0 && (cfg.grpc_count > 0 || cfg.zmq_count > 0) {
             return Err(
                 "--worker-type gives the role to the HTTP workers alone or to the gRPC workers \
@@ -760,6 +798,28 @@ impl Config {
             return Err(
                 "--worker-type encode is the gRPC wire's role: the ZMQ ranks of this mock serve \
                  prefill and decode, not encode"
+                    .to_string(),
+            );
+        }
+        let encode_waits = match cfg.role {
+            Some(Role::Encode) => true,
+            // Only a gRPC prefill answer waits: an HTTP worker or a ZMQ rank
+            // answers at once and would drop the cost.
+            Some(Role::Prefill) => {
+                cfg.grpc_count > 0
+                    && cfg.zmq_count == 0
+                    && matches!(
+                        cfg.grpc_wire,
+                        SchedulerWire::TokenSpeed | SchedulerWire::Sglang
+                    )
+            }
+            _ => false,
+        };
+        if cfg.encode_ms_per_item > 0 && !encode_waits {
+            return Err(
+                "--encode-ms-per-item prices the media an encode worker takes and the wait of a \
+                 prefill worker for it: it needs --worker-type encode, or --worker-type prefill \
+                 on gRPC workers of the tokenspeed or sglang wire and no ZMQ rank"
                     .to_string(),
             );
         }
@@ -1062,12 +1122,18 @@ impl Config {
 
     /// The KV-event publisher of worker number `index` (gRPC workers first,
     /// then ZMQ ranks), when publishing is on and the engine is realistic.
-    /// `dp_rank` is the rank the publisher stamps on the vLLM wire: 0 for a
-    /// gRPC worker, the engine index a ZMQ rank advertises.
+    /// `dp_rank` is the rank the engine advertises: 0 for a gRPC worker, the
+    /// engine index for a ZMQ rank. The publisher names it where this process
+    /// shows an engine of several ranks: a ZMQ rank past rank 0, or one of
+    /// several ZMQ ranks of this process (a gRPC worker publishes for one rank
+    /// alone). A ZMQ rank 0 alone in its process names none, also as rank 0
+    /// of a group split over processes, which it cannot tell from an engine
+    /// of one rank.
     pub(crate) fn kv_zmq_for(&self, index: u16, dp_rank: i32) -> Option<KvZmqConfig> {
         if !self.realistic {
             return None;
         }
+        let several_ranks = index >= self.grpc_count && (dp_rank > 0 || self.zmq_count > 1);
         let base = self.kv_events_zmq_base_port?;
         let port = base.checked_add(index.checked_mul(2)?)?;
         Some(KvZmqConfig {
@@ -1076,7 +1142,7 @@ impl Config {
             replay: self.kv_events_replay,
             topic: self.kv_events_topic.clone(),
             buffer_steps: self.kv_events_buffer_steps,
-            dp_rank,
+            dp_rank: several_ranks.then_some(dp_rank),
             wire: self.kv_events_wire,
         })
     }
@@ -1242,8 +1308,9 @@ pub fn usage() -> String {
                                 rank, an unpinned one on the rank with the fewest of its own requests,\n\
                                 GetLoads and the KV-event stream report per rank; no\n\
                                 --kv-events-zmq-base-port publisher (it would carry rank 0 alone)\n\
-       --grpc-wire <tokenspeed|vllm|sglang>  the scheduler proto the gRPC workers serve (default\n\
-                                tokenspeed): the same answers, engine, ranks and roles behind each;\n\
+       --grpc-wire <tokenspeed|vllm|sglang|trtllm>  the scheduler proto the gRPC workers serve\n\
+                                (default tokenspeed): the same answers, engine and ranks behind\n\
+                                each, and the roles behind each but trtllm;\n\
                                 the gateway detects the runtime from it (--capture: tokenspeed only)\n\
        --grpc-max-message-bytes <n>  largest gRPC message a worker decodes or encodes, in bytes\n\
                                 (default none, as the engine servicers; tonic's own default is 4 MiB)\n\
@@ -1327,6 +1394,9 @@ pub fn usage() -> String {
        --reserve-full-isl <bool>  admit a prompt only with KV room for all of it beyond its cached\n\
                                 blocks, head-of-line (vLLM's scheduler_reserve_full_isl; default true)\n\
        --context-length <n>     advertised context length (default 32768)\n\
+       --media-tokens-per-item <n>  prompt tokens each image, audio or video part of an HTTP chat\n\
+                                or Messages request adds where it stands; set, the generate\n\
+                                routes take a body past 2 MiB (default 0)\n\
        --kv-events-zmq-base-port <port>  vLLM-wire ZMQ KV-event publishers: worker i publishes\n\
                                 on base+2i (PUB) and replays on base+2i+1 (ROUTER) (default off)\n\
        --kv-events-replay <bool>  serve replay requests on the ROUTER port (default true)\n\
@@ -1362,6 +1432,13 @@ pub fn usage() -> String {
                                 completion, the tokenspeed and sglang wires' encoder service); each\n\
                                 advertises the role in its server info (disaggregation_mode; kv_role and\n\
                                 ec_role behind their connectors on the vllm wire)\n\
+       --encode-ms-per-item <ms>  how long an encode worker takes for each media reference it\n\
+                                encodes (default 0): an admitted request's answer waits that\n\
+                                long for each reference it takes, and a prefill worker on the\n\
+                                tokenspeed or sglang wire holds its answer that long for each\n\
+                                media item an encode worker encodes for it; a nonzero value\n\
+                                needs --worker-type encode, or prefill on gRPC workers of\n\
+                                those wires with no ZMQ rank\n\
        --bootstrap-base-port <port>  first bootstrap port of the prefill or encode workers: worker\n\
                                 i binds base+i (a ZMQ rank I binds base+grpc_count+I, after the\n\
                                 gRPC workers), accepts and closes each connection (the gateway's\n\
@@ -1958,7 +2035,7 @@ mod tests {
     /// another; a wire the gateway's client does not speak is refused, and
     /// the last flag wins, as a class's own argument after a lane's.
     #[test]
-    fn the_grpc_wire_defaults_to_tokenspeed_and_takes_the_three_names() {
+    fn the_grpc_wire_defaults_to_tokenspeed_and_takes_the_four_names() {
         let grpc = ["--grpc-base-port", "19000", "--grpc-count", "1"];
         assert_eq!(
             parse(&grpc).expect("defaults").grpc_wire,
@@ -1968,6 +2045,7 @@ mod tests {
             ("tokenspeed", SchedulerWire::TokenSpeed),
             ("vllm", SchedulerWire::Vllm),
             ("sglang", SchedulerWire::Sglang),
+            ("trtllm", SchedulerWire::Trtllm),
         ] {
             let cfg = parse(&[&grpc[..], &["--grpc-wire", name]].concat()).expect(name);
             assert_eq!(cfg.grpc_wire, wire);
@@ -1977,10 +2055,36 @@ mod tests {
             .expect("two flags");
         assert_eq!(last.grpc_wire, SchedulerWire::Sglang);
         let refused =
-            parse(&[&grpc[..], &["--grpc-wire", "trtllm"]].concat()).expect_err("an unknown wire");
+            parse(&[&grpc[..], &["--grpc-wire", "mlx"]].concat()).expect_err("an unknown wire");
         assert!(
-            refused.contains("--grpc-wire must be tokenspeed|vllm|sglang, got trtllm"),
+            refused.contains("--grpc-wire must be tokenspeed|vllm|sglang|trtllm, got mlx"),
             "{refused}"
+        );
+    }
+
+    /// A worker of the TensorRT-LLM wire takes no role: the start refuses
+    /// each role with it, and takes the wire with no role.
+    #[test]
+    fn a_role_on_the_trtllm_wire_is_refused_at_the_start() {
+        let grpc = [
+            "--grpc-base-port",
+            "19000",
+            "--grpc-count",
+            "1",
+            "--grpc-wire",
+            "trtllm",
+        ];
+        for role in ["prefill", "decode", "encode"] {
+            let refused = parse(&[&grpc[..], &["--worker-type", role]].concat())
+                .expect_err("a role on the trtllm wire");
+            assert!(
+                refused.contains("--worker-type is not served on --grpc-wire trtllm"),
+                "{role}: {refused}"
+            );
+        }
+        assert_eq!(
+            parse(&grpc).expect("no role").grpc_wire,
+            SchedulerWire::Trtllm
         );
     }
 
@@ -2086,10 +2190,10 @@ mod tests {
         let grpc = cfg
             .kv_zmq_for(1, 0)
             .expect("publisher for a realistic engine");
-        assert_eq!((grpc.port, grpc.dp_rank), (19_002, 0));
+        assert_eq!((grpc.port, grpc.dp_rank), (19_002, None));
         // A ZMQ rank publishes under the rank it advertises, not rank 0.
         let rank = cfg.kv_zmq_for(3, 2).expect("publisher for a ZMQ rank");
-        assert_eq!((rank.port, rank.dp_rank), (19_006, 2));
+        assert_eq!((rank.port, rank.dp_rank), (19_006, Some(2)));
         assert!(
             Config::default().kv_zmq_for(0, 0).is_none(),
             "no publisher for a canned worker"
@@ -2246,6 +2350,54 @@ mod tests {
         let default_wire = parse(&[&grpc[..], &["--worker-type", "encode"]].concat())
             .expect("the default wire is tokenspeed, which has an encoder");
         assert_eq!(default_wire.grpc_wire, SchedulerWire::TokenSpeed);
+    }
+
+    /// `--encode-ms-per-item` prices the media of the encode role and the
+    /// wait of a prefill worker on a wire whose engine waits for them: it is
+    /// taken beside `--worker-type encode` and beside `--worker-type prefill`
+    /// on the tokenspeed and sglang wires, 0 by default, and a nonzero value
+    /// is refused for a prefill worker on the vllm wire and for a regular
+    /// worker.
+    #[test]
+    fn encode_ms_per_item_needs_the_encode_role_or_a_waiting_prefill() {
+        let grpc = ["--grpc-base-port", "19000", "--grpc-count", "1"];
+        let encode = ["--worker-type", "encode"];
+        let prefill = ["--worker-type", "prefill"];
+        let priced = ["--encode-ms-per-item", "25"];
+        let cfg = parse(&[&grpc[..], &encode, &priced].concat()).expect("an encode worker");
+        assert_eq!(cfg.encode_ms_per_item, 25);
+        let cfg = parse(&[&grpc[..], &encode].concat()).expect("an encode worker");
+        assert_eq!(cfg.encode_ms_per_item, 0, "no cost by default");
+        for wire in ["tokenspeed", "sglang"] {
+            let cfg = parse(&[&grpc[..], &prefill, &["--grpc-wire", wire], &priced].concat())
+                .expect("a prefill worker that waits for its encode");
+            assert_eq!(cfg.encode_ms_per_item, 25, "{wire}");
+        }
+        let regular: &[&str] = &[];
+        for role in [
+            &[&prefill[..], &["--grpc-wire", "vllm"]].concat()[..],
+            regular,
+        ] {
+            let err = parse(&[&grpc[..], role, &priced].concat())
+                .expect_err("no encode role and no wait, no media to price");
+            assert!(err.contains("needs --worker-type encode"), "{err}");
+        }
+        // An HTTP prefill worker and a ZMQ rank answer at once: the cost
+        // would be dropped, so it is refused there, beside gRPC workers too.
+        let http = ["--http-base-port", "18000", "--http-count", "1"];
+        let zmq = [
+            "--zmq-count",
+            "1",
+            "--zmq-handshake",
+            "ipc://unused",
+            "--bootstrap-base-port",
+            "8998",
+        ];
+        for workers in [&http[..], &zmq[..], &[&grpc[..], &zmq].concat()[..]] {
+            let err = parse(&[workers, &prefill, &["--grpc-wire", "tokenspeed"], &priced].concat())
+                .expect_err("a prefill answer that does not wait");
+            assert!(err.contains("needs --worker-type encode"), "{err}");
+        }
     }
 
     /// `--prefill-engine true` is taken only where the process serves

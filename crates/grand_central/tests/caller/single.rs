@@ -69,7 +69,7 @@ fn sends<'a>(answers: impl IntoIterator<Item = &'a Answer>) -> BTreeMap<&'a str,
 ///
 /// The classic router rotates the list it is given the same way: its case
 /// `a_pinned_wire_under_round_robin_rotates_the_workers_on_it`
-/// (`model_gateway/src/routers/common/placement.rs`).
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`).
 #[test]
 fn plain_requests_take_each_worker_in_turn() {
     let fleet = workers(3);
@@ -108,7 +108,7 @@ fn a_single_request_of_a_program_in_turn_is_sent_once() {
 ///
 /// The classic router answers so: its case
 /// `callers_that_pick_at_once_take_each_idle_worker_once`
-/// (`model_gateway/src/routers/common/placement.rs`).
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`).
 #[test]
 fn callers_that_ask_at_once_take_each_idle_worker_once() {
     const CALLERS: usize = 4;
@@ -150,7 +150,8 @@ fn callers_that_ask_at_once_take_each_idle_worker_once() {
 /// another is left, and uses the list whole otherwise: the `untried` list of
 /// `select_pass` (`model_gateway/src/routers/common/placement.rs`). Its case
 /// is
-/// `a_retry_under_round_robin_skips_the_tried_worker_and_a_lone_worker_is_kept`.
+/// `a_retry_under_round_robin_skips_the_tried_worker_and_a_lone_worker_is_kept`
+/// (`model_gateway/tests/unit/routers/common/placement/tests.rs`).
 #[test]
 fn a_retry_names_the_worker_it_tried_and_goes_to_another() {
     let fleet = workers(2);

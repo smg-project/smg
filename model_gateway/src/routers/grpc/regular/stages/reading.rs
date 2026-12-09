@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use ::symphony::formats::json::required_calls_schema;
+use ::symphony::formats::{json::required_calls_schema, table_for, table_for_card, Table};
 use axum::response::Response;
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{
@@ -21,20 +21,17 @@ use openai_protocol::{
 use smg_worker::identity::basic::Worker;
 use tracing::{debug, error};
 
-use crate::{
-    config::ParserChoice,
-    routers::{
-        common::snapshot::{ModelLabels, WorkerRegistryExt},
-        error,
-        grpc::{
-            common::stages::helpers::TagForStart,
-            context::{RequestContext, SharedComponents},
-            regular::symphony::{
-                self, Asks, Assignment, AutoRequest, PreparedConstraint, PromptReplay, Reading,
-                ToolConstraint,
-            },
-            utils::{self, CallTurns, ForcedCalls, Names},
+use crate::routers::{
+    common::snapshot::{ModelLabels, WorkerRegistryExt},
+    error,
+    grpc::{
+        common::stages::helpers::TagForStart,
+        context::{RequestContext, SharedComponents},
+        regular::symphony::{
+            self, Asks, Assignment, AutoRequest, PreparedConstraint, PromptReplay, Reading,
+            ToolConstraint,
         },
+        utils::{self, CallTurns, ForcedCalls, Names},
     },
 };
 
@@ -42,7 +39,7 @@ use crate::{
 pub(crate) struct Prepared {
     /// The constraint for what the request asks, before its worker is known:
     /// the table's tag for a forced call, the call's JSON schema where that
-    /// tag opens with free text, else the older registry's; a JSON
+    /// table has no binding tag; a JSON
     /// answer's tag as it derives for a worker's start, or its schema itself
     /// where no table reads a Messages request's answer; or why the table
     /// cannot constrain the request. Request building decides on the selected
@@ -55,7 +52,7 @@ pub(crate) struct Prepared {
     /// kind.
     pub json_schema: bool,
     /// The decoder keeps the special tokens the reader of the response needs:
-    /// a table's markers, or a legacy reasoning parser's.
+    /// the markers of its format table.
     pub keeps_special_tokens: bool,
     /// The parser names the model's cards set, resolved here once for the request: the stage
     /// stores them (`ProcessingState::parser_names`) and request building reads them in
@@ -67,7 +64,7 @@ pub(crate) struct Prepared {
     /// same prompt.
     pub prompt_thought: PromptReplay,
     /// The table decision for the request (`regular::symphony::reading`: which table reads the
-    /// response under the parser, or why the legacy parsers do), read here once for the replay,
+    /// response), read here once for the replay,
     /// the constraint and the decoder's special tokens: the stage stores it
     /// (`ProcessingState::reading`) and request building's assignment reads it in place of a
     /// fourth decision over the same names; the whole turn's grammar and the `auto` tag still
@@ -76,42 +73,9 @@ pub(crate) struct Prepared {
     pub reading: Option<Reading>,
 }
 
-/// The constraint preparation finds for what the request asks, and whether
-/// the decoder keeps the special tokens the reader needs. When Symphony reads
-/// the response, its table gives a forced call, or a JSON `response_format`,
-/// its tag, so the output comes back in the syntax the table parses
-/// (`regular::symphony::constraint_for`, over the table decision the
-/// reader is assigned by; the answer's tag derives for the selected worker at
-/// request building); the older registry decides for every other request
-/// (`generate_tool_constraint`, over `tools`, the ones the request's choice
-/// lets the model call, and the legacy tool parser's name). A table's tag
-/// for a forced call that opens with free text gives way to the forced
-/// call's JSON schema (`forced_call_schema`), and stands where the schema
-/// cannot be built or loses what a reference in the tools' parameters
-/// points at (`regular::symphony::keeps_references`). On a thinking
-/// prompt a parser with a reasoning prefix gets its tag wrapped so a forced
-/// call follows the reasoning instead of preempting it: `switch` is the API's
-/// tokenizer-driven answer, and where a table reads the response its replay
-/// of the rendered prompt decides by the rule request building asks
-/// (`PromptThought::or_switch` over `regular::symphony::reasoning_open`): a
-/// turn the prompt leaves unopened starts inside the thought whatever the
-/// switch says, a prompt that closed the thought is past it whatever the
-/// switch says, and where the family's rule sets the switch aside the replay
-/// decides alone; so the tag reads the prompt as the engine will. The
-/// table's refusal waits for request building, which decides
-/// on the selected worker; the registry's refuses the request here (a 400,
-/// logged under `stage`). A table whose markers the decoder would drop as
-/// special tokens needs them kept whatever the request asks of the channels:
-/// without them the table reads neither the thought nor the calls
-/// (`regular::symphony::keeps_special_tokens_for`), under a JSON-schema
-/// constraint too, where the table still reads the thought ahead of the
-/// forced call's JSON (`regular::symphony::assign_for`). Where no table reads
-/// at all the legacy parsers answer for themselves: a reasoning parser that
-/// needs its control tokens, for a request that separates the reasoning.
-/// `kept` is what the prepared set of `tools` keeps for its forced calls,
-/// where the template's preparation handed it for that very list
-/// (`utils::prepared_tools`): the table's tag of a forced call is read there
-/// and kept there, and a list no template rendered has none.
+/// Prepare the format, prompt replay, and output constraint together. A
+/// forced call uses the table's tag when available, otherwise its JSON
+/// schema. The decoder keeps any special tokens that the table reads.
 #[expect(
     clippy::too_many_arguments,
     reason = "the ask, the tools and their kept set, the prompt, and what the answer is read with"
@@ -127,11 +91,6 @@ pub(crate) fn prepare(
     stage: &'static str,
 ) -> Result<Prepared, Response> {
     let model = asks.model();
-    // Only the chat and messages preparations choose a parser; a request
-    // that chose none (transcription shares the chat preparation) takes the
-    // legacy choice here and at the two sites below, whatever the enum's
-    // default: the legacy parsers, or the table a model's cards mark.
-    let parser = ctx.state.parser.unwrap_or(ParserChoice::Legacy);
     // What the model's workers say together, as the registry's membership
     // snapshot keeps it (`together`): the cards' parser names, and for a
     // forced call's tag the start and the vocabulary they name together; a
@@ -148,20 +107,25 @@ pub(crate) fn prepare(
     // read it here, the assignment at request building after them. A refusal
     // (the names ask for a response template the model cannot compile) is the
     // constraint's to carry, as before.
-    let reading = symphony::reading(parser, &names, model, &ctx.components.templates);
+    let reading = symphony::reading(&names, model, &ctx.components.templates);
     // The replay is asked whatever the thinking switch says: a template may
     // close the thought for a request that names no switch while the switch's
     // default says thinking, and a prompt that closed the thought is past it.
-    // Whether it opened the answer is asked for a JSON answer alone: only that
-    // answer's tag and its thought read it.
-    let prompt_thought = reading.as_ref().ok().and_then(|read| {
-        symphony::reasoning_open_for(read, processed_text, asks.answers_in_json(tools))
+    // Whether it opened the answer is asked for a JSON answer and for a call
+    // the request owes: only their tags and their thought read it.
+    let prompt_thought = reading.as_ref().ok().map(|read| {
+        symphony::reasoning_open_for(
+            read,
+            processed_text,
+            asks.answers_in_json(tools) || asks.owes_a_call(tools),
+        )
     });
     // The prompt closed the thought itself and wrote the template's text
     // after it (thinking switched off): the calls' tag owes none of it, and
     // no thought stands in front of the calls.
     let thought_closed = prompt_thought.is_some_and(|thought| thought.closed);
-    // The prompt opened the answer itself: a JSON answer owes no way into it.
+    // The prompt opened the answer itself: a JSON answer owes no way into it,
+    // and an owed call starts inside it.
     let answer_opened = prompt_thought.is_some_and(|thought| thought.answer_opened);
     // The one rule request building asks (`reasoning_decision`): the replay's
     // answer, with the switch only where the replay does not decide alone; the
@@ -183,8 +147,7 @@ pub(crate) fn prepare(
     let choice = asks.choice();
     // A table's tag that opens with free text does not hold the model to the
     // call, so the forced call's JSON schema goes out in its place. No
-    // parser is named for it: a parser's own tag opens the same way and is
-    // not spelled for the workers' vocabulary. A request that schema cannot
+    // parser is named for it: the worker receives the callable tools' schema. A request that schema cannot
     // spell keeps the table's tag: one that cannot be built, or one
     // that loses what a reference in the tools' parameters points at.
     let from_the_table = from_the_table.map(|found| {
@@ -213,26 +176,14 @@ pub(crate) fn prepare(
     });
     let constraint = match (from_the_table, choice.as_deref()) {
         (Ok(symphony::Prepared::None), Some(tool_choice)) if !tools.is_empty() => {
-            let constraint = ctx
-                .components
-                .tool_parser_factory
-                .registry()
-                .generate_tool_constraint(
-                    ctx.components.parser_resolver.legacy_tool(&names),
-                    tools,
-                    tool_choice,
-                    reasoning,
+            let constraint = forced_call_schema(tools, tool_choice).map_err(|e| {
+                error!(function = stage, error = %e, "Invalid tool configuration");
+                error::bad_request(
+                    "invalid_tool_configuration",
+                    format!("Invalid tool configuration: {e}"),
                 )
-                .map_err(|e| {
-                    error!(function = stage, error = %e, "Invalid tool configuration");
-                    error::bad_request(
-                        "invalid_tool_configuration",
-                        format!("Invalid tool configuration: {e}"),
-                    )
-                })?;
-            Ok(symphony::Prepared::from(
-                constraint.map(ToolConstraint::from),
-            ))
+            })?;
+            Ok(symphony::Prepared::from(constraint))
         }
         (prepared, _) => prepared,
     };
@@ -254,22 +205,9 @@ pub(crate) fn prepare(
         Ok(symphony::Prepared::Constraint { constraint, table: false, .. })
             if constraint.is_json_schema()
     );
-    let keeps_special_tokens = match reading.as_ref().ok().and_then(|read| {
+    let keeps_special_tokens = reading.as_ref().is_ok_and(|read| {
         symphony::keeps_special_tokens_for(read, model, &ctx.components.templates, tokenizer)
-    }) {
-        Some(kept) => kept,
-        None => {
-            !asks.no_reasoning()
-                && utils::reasoning_parser_requires_special_tokens(
-                    &ctx.components.reasoning_parser_factory,
-                    ctx.components
-                        .parser_resolver
-                        .reasoning_parser_for(Some(&names.labels), model)
-                        .as_deref(),
-                    model,
-                )
-        }
-    };
+    });
     Ok(Prepared {
         constraint,
         json_schema,
@@ -283,7 +221,7 @@ pub(crate) fn prepare(
 /// The JSON schema a forced call is written under where no tag holds it: the
 /// named function's parameters as they are, or the list a `required` choice
 /// asks for. `None` when the choice forces no call.
-fn forced_call_schema(
+pub(crate) fn forced_call_schema(
     tools: &[Tool],
     choice: &ToolChoice,
 ) -> Result<Option<ToolConstraint>, String> {
@@ -350,24 +288,15 @@ fn together_among<T>(
     }
 }
 
-/// What reads `model`, by the rule that reads the request ([`prepare`]): the
-/// `parser` the flag and the request's header choose (the legacy choice for a
-/// request that chose none), the names the model's workers hold together,
-/// [`symphony::reading`]. `None` where the rule refuses the names.
-fn reading_of(
-    components: &SharedComponents,
-    parser: Option<ParserChoice>,
-    model_id: &str,
-    model: &str,
-) -> Option<Reading> {
-    let parser = parser.unwrap_or(ParserChoice::Legacy);
+/// Resolve the model's format from its workers, configured names and template.
+fn reading_of(components: &SharedComponents, model_id: &str, model: &str) -> Option<Reading> {
     let labels = together_among(components, model_id, model, ModelLabels::clone);
     let names = components.parser_resolver.names_of(Names {
         table: labels.table,
         tool: labels.tool_parser,
         reasoning: labels.reasoning_parser,
     });
-    symphony::reading(parser, &names, model, &components.templates).ok()
+    symphony::reading(&names, model, &components.templates).ok()
 }
 
 /// What the table that reads `model` says of an assistant turn with calls
@@ -375,72 +304,94 @@ fn reading_of(
 /// of such a turn (`Format::thought_key_beside_calls`) and whether that
 /// template writes the first call of a message and no other
 /// (`Format::one_call_a_message`), by the rule that reads the request
-/// ([`reading_of`]). The default where the legacy parsers read the model and
-/// where its table names neither. Asked once a request at most: the chat
+/// ([`reading_of`]). The default where the table names neither. Asked once a request at most: the chat
 /// preparation asks before it renders a history that holds a thought beside
 /// calls or a turn of several calls.
-pub(crate) fn call_turns(
-    components: &SharedComponents,
-    parser: Option<ParserChoice>,
-    model_id: &str,
-    model: &str,
-) -> CallTurns {
-    match reading_of(components, parser, model_id, model) {
-        Some(Reading::Table(format, _)) => CallTurns {
+pub(crate) fn call_turns(components: &SharedComponents, model_id: &str, model: &str) -> CallTurns {
+    match reading_of(components, model_id, model) {
+        Some(Reading(format, _)) => CallTurns {
             thought_key: format.thought_key_beside_calls(),
             one_call_a_message: format.one_call_a_message(),
         },
-        Some(Reading::Legacy | Reading::Fallback(_)) | None => CallTurns::default(),
+        None => CallTurns::default(),
     }
 }
 
 /// The key under which the chat template of the table that reads `model`
 /// takes the thought of an assistant turn with calls ([`call_turns`]). `None`
-/// where the legacy parsers read the model and where its table names no key.
+/// where its table names no key.
 /// Asked by the Responses tool loop before it carries a turn's thought into
 /// its next request.
 pub(crate) fn thought_key_beside_calls(
     components: &SharedComponents,
-    parser: Option<ParserChoice>,
     model_id: &str,
     model: &str,
 ) -> Option<&'static str> {
-    call_turns(components, parser, model_id, model).thought_key
+    call_turns(components, model_id, model).thought_key
 }
 
 /// Whether the chat template of the table that reads `model` joins the
 /// description of every declared tool to a text
 /// (`Format::needs_tool_descriptions`), by the rule that reads the request
-/// ([`reading_of`]). `false` where the legacy parsers read the model. Asked
+/// ([`reading_of`]). Asked
 /// only for a request that declares a tool with no description: the chat
 /// preparation asks before it prepares the tools for the template.
 pub(crate) fn needs_tool_descriptions(
     components: &SharedComponents,
-    parser: Option<ParserChoice>,
     model_id: &str,
     model: &str,
 ) -> bool {
-    match reading_of(components, parser, model_id, model) {
-        Some(Reading::Table(format, _)) => format.needs_tool_descriptions(),
-        Some(Reading::Legacy | Reading::Fallback(_)) | None => false,
+    match reading_of(components, model_id, model) {
+        Some(Reading(format, _)) => format.needs_tool_descriptions(),
+        None => false,
     }
 }
 
-/// Whether the rendered prompt leaves the model inside its thought, as the
-/// request's grammar, the plan's reasoning state and the response spec all
-/// read it: where a Symphony table reads the response, the table's own replay
-/// of the prompt (a turn the prompt leaves unopened starts inside the thought:
-/// `regular::symphony::reasoning_open`) with the tokenizer-driven `switch`
-/// (the API's: `utils::chat_reasoning_starts_in_rendered_prefill`,
-/// `utils::messages_reasoning_starts_in_prefill`, over `model`'s tokenizer),
-/// or alone where the family's rule sets the switch aside (Gemma 4 prefills
-/// an open channel only after a tool response) or the prompt closed the
-/// thought itself, and no legacy parser is built to be asked; otherwise
-/// native Gemma4 channels follow the rendered prompt
-/// when that parser decides, and other parsers keep their tokenizer-driven
-/// preference for the engine's reasoning gate. With it, whether the prompt
-/// closed the thought itself and wrote the template's text after it
-/// (`PromptThought::closed`), which the `auto` tag then owes nothing of.
+/// Whether the chat template of the table that reads `model` takes the
+/// reasoning effort in three tiers alone, `low`, `medium` and `high`: the
+/// gpt-oss table's does ([`Table::GptOss`]), by the rule that reads the
+/// request ([`reading_of`]).
+/// Asked only for an effort outside those three tiers: the chat preparation
+/// asks before it hands the effort to the template, which then takes it
+/// clamped inward.
+///
+/// [`Table::GptOss`]: ::symphony::formats::Table::GptOss
+pub(crate) fn clamps_effort(components: &SharedComponents, model_id: &str, model: &str) -> bool {
+    reading_of(components, model_id, model)
+        .is_some_and(|Reading(format, _)| format.name() == Table::GptOss.name())
+}
+
+/// The table that reads `model` by its name alone, for a caller that holds no
+/// worker's cards (the public render functions the bindings call): the table
+/// a part of the name marks (`symphony::formats::table_for_card` with the id
+/// alone, as the gateway reads a worker's card first), else the registry's
+/// table for the name (`symphony::formats::table_for`).
+fn table_of_model(model: &str) -> Option<Table> {
+    table_for_card::<&str>(&[], None, model).or_else(|| table_for(model))
+}
+
+/// [`call_turns`] for a caller that holds no worker's cards, by the table
+/// that reads the model's name alone ([`table_of_model`]). The default for a
+/// model no table reads.
+pub(crate) fn call_turns_of_model(model: &str) -> CallTurns {
+    table_of_model(model).map_or_else(CallTurns::default, |table| {
+        let format = table.shared();
+        CallTurns {
+            thought_key: format.thought_key_beside_calls(),
+            one_call_a_message: format.one_call_a_message(),
+        }
+    })
+}
+
+/// [`needs_tool_descriptions`] for a caller that holds no worker's cards, by
+/// the table that reads the model's name alone ([`table_of_model`]). `false`
+/// for a model no table reads.
+pub(crate) fn needs_tool_descriptions_of_model(model: &str) -> bool {
+    table_of_model(model).is_some_and(|table| table.shared().needs_tool_descriptions())
+}
+
+/// Read the thought state of the rendered prompt, reusing preparation's
+/// replay. The request's thinking switch supplies the tokenizer's default.
 pub(crate) fn reasoning_decision(
     ctx: &RequestContext,
     model: &str,
@@ -451,37 +402,19 @@ pub(crate) fn reasoning_decision(
         ctx.tokenizer_arc()
             .is_some_and(|tokenizer| switch(tokenizer.as_ref()))
     };
-    let parser = ctx.state.parser.unwrap_or(ParserChoice::Legacy);
-    // Preparation's replay of the same prompt stands where a table reads the response: the
-    // names are the request's (`parser_names`), so the table is the same; where the assignment
-    // left the response to the legacy parsers, no table replays.
-    let replay = match (parser, ctx.state.prompt_thought) {
-        (ParserChoice::Symphony, Some(replayed)) => replayed,
-        _ => symphony::reasoning_open(
-            parser,
+    let replay = ctx.state.prompt_thought.unwrap_or_else(|| {
+        symphony::reasoning_open(
             &ctx.components
                 .parser_resolver
                 .names_for(ctx.state.parser_names.as_ref(), model),
             model,
             &ctx.components.templates,
             processed_text,
-        ),
-    };
+        )
+    });
     match replay {
         Some(thought) => (thought.or_switch(switch), thought.closed),
-        None => (
-            utils::rendered_prompt_reasoning_in_prefill(
-                &ctx.components.reasoning_parser_factory,
-                ctx.components
-                    .parser_resolver
-                    .reasoning_parser_for(ctx.state.parser_names.as_ref(), model)
-                    .as_deref(),
-                model,
-                processed_text,
-            )
-            .unwrap_or_else(switch),
-            false,
-        ),
+        None => (switch(), false),
     }
 }
 
@@ -515,9 +448,8 @@ pub(crate) struct Decided {
     /// its dialect has a switch for the gate behind a reasoning parser
     /// (`WorkerConstraint::first_token`).
     pub first_token: bool,
-    /// Symphony's assignment, for the response spec; `None` where the legacy
-    /// parsers read the response.
-    pub assignment: Option<Assignment>,
+    /// The output reader selected for the response.
+    pub assignment: Assignment,
     /// Whether the model itself marks the table that reads the response, by
     /// its cards or by its name in the registry
     /// (`regular::symphony::marked_by_the_model`), read for a table that names
@@ -526,25 +458,9 @@ pub(crate) struct Decided {
     pub marked_by_the_model: bool,
 }
 
-/// What constrains the output, decided on the worker selected for the
-/// request (`regular::symphony::worker_constraint`): the whole turn's grammar
-/// on a worker whose engine takes one on every turn from its first token;
-/// else what preparation found (`prepared`; a JSON answer's tag derived for
-/// the worker's start), and on a worker that takes a grammar on every turn
-/// the table's tag for the calls the request allows under `auto` (`auto`,
-/// derived for the worker's start). When the worker's
-/// policy chose the constraint, the state records the worker's decoding, so a
-/// retry re-selects only workers that decide alike
-/// (`utils::WorkerDecoding::decides_alike`); what the request asked for suits
-/// any worker. Then Symphony's assignment, taken while the rendered prompt is
-/// still here (`regular::symphony::assign`): it reads a constraint no table
-/// built by its kind, before any shaping for the worker, and the table's
-/// by its origin (`WorkerConstraint::table`), and the state records the parser
-/// that reads the response, Symphony when a table takes the request and
-/// legacy otherwise, for the response's header. `declared` is the tools the
-/// template sees (a chat request's effective tool list, a Messages request's
-/// chat tools) and `processed_text` the rendered prompt. Either refusal is
-/// the 400 the request gets.
+/// Resolve the output constraint for the selected worker and assign the
+/// same format to the response reader. A retry keeps any worker-specific
+/// constraint on the attempt stamp.
 pub(crate) fn decide(
     ctx: &mut RequestContext,
     asks: Asks<'_>,
@@ -558,14 +474,12 @@ pub(crate) fn decide(
         .components
         .parser_resolver
         .names_for(ctx.state.parser_names.as_ref(), model);
-    let parser = ctx.state.parser.unwrap_or(ParserChoice::Legacy);
     let decoding = utils::WorkerDecoding::of(ctx.state.workers.as_ref());
     let decided = symphony::worker_constraint(
         decoding,
         prepared,
         || {
             symphony::turn_constraint(
-                parser,
                 &names,
                 asks,
                 declared,
@@ -581,7 +495,6 @@ pub(crate) fn decide(
                 thought_closed,
             } = auto(ctx);
             symphony::AutoTag {
-                parser,
                 labels: names.labels.clone(),
                 flags: names.flags.clone(),
                 by_alias: ctx.components.parser_resolver.by_alias(),
@@ -598,7 +511,7 @@ pub(crate) fn decide(
     }
     // The constraint as the request carries it; Symphony's assignment below
     // reads one no table built alone (a `json_schema` pair there is a forced
-    // call's schema, the older registry's or `forced_call_schema`'s, which the
+    // call's schema from `forced_call_schema`, which the
     // table reads with its forced call), never the table's, whatever kind the
     // backend's spelling gave it.
     let tabled = decided.constraint.map(|constraint| constraint.to_tuple());
@@ -608,13 +521,12 @@ pub(crate) fn decide(
         .provider
         .unwrap_or_else(|| ProviderProfile::for_model(model));
     // The table decision preparation read for the request stands: the names
-    // are the request's and the parser is still preparation's choice until the
-    // assignment below records the response's. Where none was kept (another
+    // are the request's. Where none was kept (another
     // endpoint's preparation; a refusal the constraint carried), the assignment
     // decides itself.
     let read = match ctx.state.reading.clone() {
         Some(read) => read,
-        None => symphony::reading(parser, &names, model, &ctx.components.templates)
+        None => symphony::reading(&names, model, &ctx.components.templates)
             .map_err(|why| error::bad_request("invalid_parser_configuration", why))?,
     };
     // A forced call's reader starts where the model's workers start a grammar together, the
@@ -625,14 +537,8 @@ pub(crate) fn decide(
     });
     // Who marks a table that names stop tokens for the engine, read while the
     // names are in hand: request building asks nothing again.
-    let marked_by_the_model = assignment
-        .as_ref()
-        .is_some_and(|assignment| !assignment.format.engine_stops().is_empty())
+    let marked_by_the_model = !assignment.format.engine_stops().is_empty()
         && symphony::marked_by_the_model(&names, model);
-    ctx.state.parser = Some(match assignment {
-        Some(_) => ParserChoice::Symphony,
-        None => ParserChoice::Legacy,
-    });
     // A Messages answer the table gave this worker no tag for (a registry
     // table leaves the schema alone to the engine, as it does for a chat
     // `response_format`, whose request builder then carries the schema) is
@@ -679,22 +585,20 @@ mod tests {
     /// A model the registry has a table for, named by no label or flag.
     const MODEL: &str = "Qwen/Qwen3-8B";
     const PROMPT: &str = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n";
-    /// A model the registry has no table for, with no flag naming one: the legacy parsers read it.
+    /// A model the registry has no table for, with no flag naming one: the plain table reads it.
     const NO_TABLE_MODEL: &str = "acme/plain-7b";
 
     /// What [`decide`] said: the state's parser after, the table assigned with the prompt it
     /// replays, and the constraint.
     #[derive(Debug, PartialEq)]
     struct Outcome {
-        parser: Option<ParserChoice>,
-        assigned: Option<(String, String)>,
+        assigned: (String, String),
         constraint: Option<(String, String)>,
     }
 
     /// What [`decide`] says for `asks` on `ctx`, where preparation found nothing and the worker's
     /// policy is `requested`; no `auto` tag is derived.
     fn decided(ctx: &mut RequestContext, asks: Asks<'_>) -> Outcome {
-        ctx.state.parser = Some(ParserChoice::Symphony);
         let decided = decide(ctx, asks, &[], PROMPT, Ok(symphony::Prepared::None), |_| {
             panic!("the policy is requested: no auto tag")
         })
@@ -702,12 +606,48 @@ mod tests {
         .expect("nothing refused");
         assert!(!decided.whole_turn && decided.table_tag.is_none());
         Outcome {
-            parser: ctx.state.parser,
-            assigned: decided
-                .assignment
-                .map(|assignment| (assignment.format.name().to_string(), assignment.prompt)),
+            assigned: (
+                decided.assignment.format.name().to_string(),
+                decided.assignment.prompt,
+            ),
             constraint: decided.tool_constraints,
         }
+    }
+
+    #[test]
+    fn an_unlisted_model_reads_plain_text_and_can_be_forced_to_call_a_named_tool() {
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({"model": NO_TABLE_MODEL, "messages": []})).unwrap(),
+        );
+        let mut ctx =
+            RequestContext::for_chat(Arc::clone(&chat), None, NO_TABLE_MODEL.into(), components());
+        let plain = decided(&mut ctx, Asks::Chat(&chat));
+        assert_eq!(plain.assigned.0, "plain");
+        assert!(plain.constraint.is_none());
+
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": NO_TABLE_MODEL, "messages": [],
+                "tools": [{"type": "function", "function": {"name": "lookup",
+                    "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}],
+                "tool_choice": {"type": "function", "function": {"name": "lookup"}}
+            }))
+            .unwrap(),
+        );
+        let mut ctx =
+            RequestContext::for_chat(Arc::clone(&chat), None, NO_TABLE_MODEL.into(), components());
+        let asks = Asks::Chat(&chat);
+        let tools = chat.tools.as_deref().unwrap();
+        let prepared = prepare(&ctx, asks, tools, None, "", false, &hiding(&[]), "test")
+            .map_err(|response| response.status())
+            .unwrap();
+        let decided = decide(&mut ctx, asks, tools, "", prepared.constraint, |_| {
+            panic!("a named function does not request an auto tag")
+        })
+        .map_err(|response| response.status())
+        .unwrap();
+        assert!(decided.tool_constraints.is_some());
+        assert_eq!(decided.assignment.table(), "plain");
     }
 
     /// A Messages request's answer schema reaches the engine where the table gives the worker no
@@ -715,7 +655,7 @@ mod tests {
     /// `response_format` (whose request builder carries the schema), so the decision hands the
     /// engine the request's own JSON-schema constraint, and the table's tag stays for the stamp;
     /// Symphony's assignment read the table's constraint, not the schema (a `json_schema` pair
-    /// there is the older registry's, which the table reads without its calls whatever the
+    /// there is the forced-call schema, which the table reads without its calls whatever the
     /// request declares), so the table reads the response as the request's asks make it.
     #[test]
     fn a_messages_answer_schema_the_table_leaves_alone_is_the_engines_constraint() {
@@ -735,16 +675,11 @@ mod tests {
             MODEL.into(),
             components(),
         );
-        ctx.state.parser = Some(ParserChoice::Symphony);
+
         let asks = Asks::for_messages(&request, false);
         let names = ctx.components.parser_resolver.names_for(None, MODEL);
-        let read = symphony::reading(
-            ParserChoice::Symphony,
-            &names,
-            MODEL,
-            &ctx.components.templates,
-        )
-        .expect("a table reads the model");
+        let read = symphony::reading(&names, MODEL, &ctx.components.templates)
+            .expect("a table reads the model");
         let prepared = symphony::constraint_for(
             &read,
             asks,
@@ -770,28 +705,14 @@ mod tests {
             Some(("json_schema".to_string(), schema.to_string()))
         );
         assert!(decided.table_tag.is_some() && !decided.whole_turn);
-        assert!(
-            decided.assignment.is_some(),
-            "the table reads the response, not the legacy parsers"
-        );
         assert_eq!(
-            decided
-                .assignment
-                .as_ref()
-                .and_then(|read| read.format.call_syntax()),
+            decided.assignment.format.call_syntax(),
             None,
             "a request that declares no tools reads without the table's calls"
         );
-        assert!(matches!(ctx.state.parser, Some(ParserChoice::Symphony)));
     }
 
-    /// A constraint the table built keeps the table's own reading whatever its kind: a JSON-schema
-    /// pair from the table (a backend's spelling of the table's grammar, where a backend takes a
-    /// schema) is not the older registry's schema, which the same pair from the older registry
-    /// is. The table reads the response either way: with its calls and their markers under its
-    /// own pair, and under the registry's without them, as the JSON alone that pair holds the
-    /// output to (an answer here, where the choice forces no call). The engine gets the pair
-    /// either way.
+    /// A constraint built by the table retains its call syntax even when the wire carries JSON.
     #[test]
     fn a_constraint_the_table_built_keeps_the_table_as_the_reader_whatever_its_kind() {
         let chat: Arc<ChatCompletionRequest> = Arc::new(
@@ -805,7 +726,7 @@ mod tests {
         for (table, calls) in [(true, true), (false, false)] {
             let mut ctx =
                 RequestContext::for_chat(Arc::clone(&chat), None, MODEL.into(), components());
-            ctx.state.parser = Some(ParserChoice::Symphony);
+
             let prepared = Ok(symphony::Prepared::Constraint {
                 constraint: ToolConstraint::JsonSchema("{}".to_string()),
                 first_token: false,
@@ -821,15 +742,10 @@ mod tests {
                 Some(("json_schema".to_string(), "{}".to_string())),
                 "table {table}"
             );
-            let assignment = decided.assignment.expect("the table reads either way");
+            let assignment = decided.assignment;
             assert_eq!(
                 assignment.format.call_syntax().is_some(),
                 calls,
-                "table {table}"
-            );
-            assert_eq!(
-                ctx.state.parser,
-                Some(ParserChoice::Symphony),
                 "table {table}"
             );
         }
@@ -871,16 +787,11 @@ mod tests {
             MODEL.into(),
             components(),
         );
-        ctx.state.parser = Some(ParserChoice::Symphony);
+
         let asks = Asks::for_messages(&request, false);
         let names = ctx.components.parser_resolver.names_for(None, MODEL);
-        let read = symphony::reading(
-            ParserChoice::Symphony,
-            &names,
-            MODEL,
-            &ctx.components.templates,
-        )
-        .expect("a table reads the model");
+        let read = symphony::reading(&names, MODEL, &ctx.components.templates)
+            .expect("a table reads the model");
         let prepared = symphony::constraint_for(
             &read,
             asks,
@@ -906,17 +817,9 @@ mod tests {
             Some(("json_schema".to_string(), schema.to_string())),
             "the decision names no forced call over the declared tools either"
         );
-        assert!(decided.assignment.is_some());
     }
 
-    /// Request building's reasoning decision reads the replay preparation kept where a table reads
-    /// the response (the same prompt, replayed once per request), replays the prompt itself where
-    /// none was kept, and leaves a kept replay unread under a legacy assignment, where no table
-    /// replays and the legacy parser's reading of the prompt answers. A kept `None` under the
-    /// Symphony choice is the table's own answer that no table reads the model (the Messages
-    /// stage and the chat `auto` tag decide before [`decide`] records the assignment, so the
-    /// choice they see is preparation's): the decision reads it as it reads a fresh replay's
-    /// `None`.
+    /// The request uses the replay preparation kept, including a known empty replay.
     #[test]
     fn the_reasoning_decision_reads_the_replay_preparation_kept() {
         let chat: Arc<ChatCompletionRequest> = Arc::new(
@@ -926,7 +829,7 @@ mod tests {
             .expect("chat request"),
         );
         let mut ctx = RequestContext::for_chat(Arc::clone(&chat), None, MODEL.into(), components());
-        ctx.state.parser = Some(ParserChoice::Symphony);
+
         // Nothing kept: the decision replays the prompt, which leaves the thought open.
         assert_eq!(
             reasoning_decision(&ctx, MODEL, PROMPT, |_| false),
@@ -934,7 +837,6 @@ mod tests {
         );
         // Preparation's replay stands in place of a second one: its answer, not the prompt's.
         ctx.state.prompt_thought = Some(symphony::reasoning_open(
-            ParserChoice::Symphony,
             &ctx.components.parser_resolver.names(MODEL),
             MODEL,
             &ctx.components.templates,
@@ -950,29 +852,22 @@ mod tests {
             reasoning_decision(&ctx, MODEL, PROMPT, |_| true),
             (false, true)
         );
-        // Under a legacy assignment the kept replay is not read: no closed thought is reported.
-        ctx.state.parser = Some(ParserChoice::Legacy);
-        ctx.state.prompt_thought = Some(symphony::reasoning_open(
-            ParserChoice::Symphony,
-            &ctx.components.parser_resolver.names(MODEL),
-            MODEL,
-            &ctx.components.templates,
-            "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
-        ));
-        assert!(!reasoning_decision(&ctx, MODEL, PROMPT, |_| false).1);
         // A model no table reads, under the Symphony choice: preparation keeps the table's `None`
         // and the decision reads it as it would read a fresh replay's.
-        ctx.state.parser = Some(ParserChoice::Symphony);
+
         ctx.state.prompt_thought = None;
         let replayed = reasoning_decision(&ctx, NO_TABLE_MODEL, PROMPT, |_| false);
         ctx.state.prompt_thought = Some(symphony::reasoning_open(
-            ParserChoice::Symphony,
             &ctx.components.parser_resolver.names(NO_TABLE_MODEL),
             NO_TABLE_MODEL,
             &ctx.components.templates,
             PROMPT,
         ));
-        assert_eq!(ctx.state.prompt_thought, Some(None));
+        assert!(ctx
+            .state
+            .prompt_thought
+            .flatten()
+            .is_some_and(|thought| !thought.open && !thought.closed));
         assert_eq!(
             reasoning_decision(&ctx, NO_TABLE_MODEL, PROMPT, |_| false),
             replayed
@@ -984,15 +879,15 @@ mod tests {
     /// and whatever parser name the card carries beside it.
     #[test]
     fn the_table_the_cards_mark_reads_a_chat_and_a_messages_request_whatever_names_stand() {
-        fn read(ctx: &mut RequestContext, asks: Asks<'_>) -> Option<String> {
-            ctx.state.parser = Some(ParserChoice::Symphony);
+        fn read(ctx: &mut RequestContext, asks: Asks<'_>) -> String {
             decide(ctx, asks, &[], PROMPT, Ok(symphony::Prepared::None), |_| {
                 panic!("the policy is requested: no auto tag")
             })
             .map_err(|response| response.status())
             .expect("nothing refused")
             .assignment
-            .map(|assignment| assignment.format.name().to_string())
+            .table()
+            .to_string()
         }
         for card in [
             ModelCard::new(SERVED).with_architectures(vec!["GptOssForCausalLM".to_string()]),
@@ -1017,10 +912,7 @@ mod tests {
                 SERVED.into(),
                 Arc::clone(&components),
             );
-            assert_eq!(
-                read(&mut ctx, Asks::Chat(&chat)).as_deref(),
-                Some("gpt_oss")
-            );
+            assert_eq!(read(&mut ctx, Asks::Chat(&chat)), "gpt_oss");
             let messages: Arc<CreateMessageRequest> = Arc::new(
                 serde_json::from_value(json!({
                     "model": SERVED, "max_tokens": 16,
@@ -1035,8 +927,8 @@ mod tests {
                 components,
             );
             assert_eq!(
-                read(&mut ctx, Asks::for_messages(&messages, false)).as_deref(),
-                Some("gpt_oss")
+                read(&mut ctx, Asks::for_messages(&messages, false)),
+                "gpt_oss"
             );
         }
     }
@@ -1071,11 +963,8 @@ mod tests {
         let for_messages = decided(&mut ctx, Asks::for_messages(&messages, false));
 
         assert_eq!(for_chat, for_messages);
-        assert_eq!(for_chat.parser, Some(ParserChoice::Symphony));
-        assert_eq!(
-            for_chat.assigned.as_ref().map(|(table, _)| table.as_str()),
-            Some("qwen3")
-        );
+
+        assert_eq!(for_chat.assigned.0, "qwen3");
         assert!(for_chat.constraint.is_none());
     }
 
@@ -1098,18 +987,14 @@ mod tests {
             reasoning: None,
         });
         let outcome = decided(&mut ctx, Asks::Chat(&chat));
-        assert_eq!(outcome.parser, Some(ParserChoice::Symphony));
-        assert_eq!(
-            outcome.assigned.as_ref().map(|(table, _)| table.as_str()),
-            Some("kimi_k2")
-        );
+
+        assert_eq!(outcome.assigned.0, "kimi_k2");
     }
 
     /// Request building's assignment reads the table decision preparation kept for the request
     /// (`ProcessingState::reading`), not the names again: the decision kept names the Kimi K2
     /// table, so that table reads the response, though the names and the registry say Qwen3's; a
-    /// kept legacy decision leaves the response to the legacy parsers; with nothing kept the
-    /// assignment decides itself.
+    /// assignment without a kept decision resolves the format itself.
     #[test]
     fn the_assignment_reads_the_decision_preparation_kept() {
         let chat: Arc<ChatCompletionRequest> = Arc::new(
@@ -1119,17 +1004,9 @@ mod tests {
             .expect("chat request"),
         );
         let mut ctx = RequestContext::for_chat(Arc::clone(&chat), None, MODEL.into(), components());
-        let table = |outcome: &Outcome| {
-            outcome
-                .assigned
-                .as_ref()
-                .map(|(table, _)| table.to_string())
-        };
+        let table = |outcome: &Outcome| outcome.assigned.0.clone();
         // Nothing kept: the assignment decides itself, the registry's table for the model.
-        assert_eq!(
-            table(&decided(&mut ctx, Asks::Chat(&chat))).as_deref(),
-            Some("qwen3")
-        );
+        assert_eq!(table(&decided(&mut ctx, Asks::Chat(&chat))), "qwen3");
         // The kept decision stands in place of a fourth one over the same names.
         let kimi = Names {
             table: None,
@@ -1138,7 +1015,6 @@ mod tests {
         };
         ctx.state.reading = Some(
             symphony::reading(
-                ParserChoice::Symphony,
                 &ctx.components.parser_resolver.names_for(Some(&kimi), MODEL),
                 MODEL,
                 &ctx.components.templates,
@@ -1146,13 +1022,8 @@ mod tests {
             .expect("a table the names select"),
         );
         let outcome = decided(&mut ctx, Asks::Chat(&chat));
-        assert_eq!(outcome.parser, Some(ParserChoice::Symphony));
-        assert_eq!(table(&outcome).as_deref(), Some("kimi_k2"));
-        // A kept legacy decision: no table reads the response.
-        ctx.state.reading = Some(Reading::Legacy);
-        let outcome = decided(&mut ctx, Asks::Chat(&chat));
-        assert_eq!(outcome.parser, Some(ParserChoice::Legacy));
-        assert!(outcome.assigned.is_none());
+
+        assert_eq!(table(&outcome), "kimi_k2");
     }
 
     /// A tokenizer whose decoder drops each of `markers` as a special token.
@@ -1186,7 +1057,7 @@ mod tests {
 
     /// The gateway's components over one worker of [`SERVED`] that starts a grammar where `start`
     /// says (its label, or none), its card naming `table` as the reasoning parser and no
-    /// tool-call parser. With no tool-call name the older registry has no tag of its own for a
+    /// tool-call parser. With no tool-call name the forced-call schema is available for a
     /// forced call, so the call takes its JSON schema where the table has no tag either.
     fn pool(table: &str, start: Option<&str>) -> Arc<SharedComponents> {
         let start = start.map(|start| (WorkerGrammarStart::LABEL, start));
@@ -1206,11 +1077,8 @@ mod tests {
             worker = worker.label(*label, *value);
         }
         registry.register(Arc::new(worker.build()));
-        let mut components = components_over(
-            Arc::new(TokenizerRegistry::new()),
-            Arc::clone(&registry),
-            ParserChoice::Symphony,
-        );
+        let mut components =
+            components_over(Arc::new(TokenizerRegistry::new()), Arc::clone(&registry));
         Arc::get_mut(&mut components)
             .expect("not shared yet")
             .parser_resolver = utils::ParserResolver::with_flags(registry, None, None);
@@ -1249,13 +1117,13 @@ mod tests {
             (None, true),
         ] {
             let chat = forced(true);
-            let mut ctx = RequestContext::for_chat(
+            let ctx = RequestContext::for_chat(
                 Arc::clone(&chat),
                 None,
                 SERVED.into(),
                 pool("qwen3", start),
             );
-            ctx.state.parser = Some(ParserChoice::Symphony);
+
             let tools = chat.tools.clone().unwrap_or_default();
             let prepared = prepare(
                 &ctx,
@@ -1279,7 +1147,7 @@ mod tests {
 
     /// A forced call from an open thought on workers that name no start takes the JSON schema
     /// whatever tool-call parser the card names. Each name here is one a table answers to and
-    /// one the older registry builds a tag of its own for. The schema is built with no parser
+    /// one the table registry recognizes. The schema is built directly
     /// (`forced_call_schema`), so that tag does not go out in the table's place: it may open
     /// with free text as the table's does, and it is not spelled for workers that take the
     /// older tag vocabulary.
@@ -1287,27 +1155,20 @@ mod tests {
     fn a_forced_call_takes_the_schema_whatever_tool_call_parser_the_card_names() {
         let tokenizer = hiding(&["<think>", "</think>"]);
         let older = [(utils::TagVocabulary::LABEL, utils::TagVocabulary::OLDER)];
-        for parser in ["glm47_moe", "minimax_m3", "hy_v4", "deepseek_v41"] {
+        for parser in ["glm", "minimax_m3", "hy4", "deepseek_v4.1"] {
             for (vocabulary, labels) in [
                 (utils::TagVocabulary::Current, &[][..]),
                 (utils::TagVocabulary::Older, &older[..]),
             ] {
                 let cell = format!("{parser}, the {vocabulary:?} tag vocabulary");
                 let chat = forced(true);
-                let mut ctx = RequestContext::for_chat(
+                let ctx = RequestContext::for_chat(
                     Arc::clone(&chat),
                     None,
                     SERVED.into(),
                     pool_of(ModelCard::new(SERVED).with_tool_parser(parser), labels),
                 );
-                ctx.state.parser = Some(ParserChoice::Symphony);
-                assert!(
-                    ctx.components
-                        .tool_parser_factory
-                        .registry()
-                        .has_structural_tag(parser),
-                    "{cell}: the older registry builds a tag of its own"
-                );
+
                 let workers = ctx
                     .components
                     .worker_registry
@@ -1327,7 +1188,7 @@ mod tests {
                 .map_err(|response| response.status())
                 .expect("nothing refused");
                 assert!(
-                    matches!(prepared.reading, Some(Reading::Table(..))),
+                    matches!(prepared.reading, Some(Reading(..))),
                     "{cell}: a table reads the response"
                 );
                 assert!(
@@ -1410,13 +1271,13 @@ mod tests {
                 }))
                 .expect("chat request"),
             );
-            let mut ctx = RequestContext::for_chat(
+            let ctx = RequestContext::for_chat(
                 Arc::clone(&chat),
                 None,
                 SERVED.into(),
                 pool("qwen3", None),
             );
-            ctx.state.parser = Some(ParserChoice::Symphony);
+
             let tools = chat.tools.clone().unwrap_or_default();
             let prepared = prepare(
                 &ctx,
@@ -1467,7 +1328,7 @@ mod tests {
                 SERVED.into(),
                 pool("qwen3", start),
             );
-            ctx.state.parser = Some(ParserChoice::Symphony);
+
             let schema = ToolConstraint::JsonSchema(OBJECT.to_string());
             let decided = decide(
                 &mut ctx,
@@ -1479,7 +1340,7 @@ mod tests {
             )
             .map_err(|response| response.status())
             .expect("nothing refused");
-            let assignment = decided.assignment.expect("the table reads the forced call");
+            let assignment = decided.assignment;
             assert_eq!(assignment.table(), "qwen3", "{start:?}");
             assert_eq!(assignment.forcing.as_deref(), Some("lookup"), "{start:?}");
             assert_eq!(assignment.prompt, replayed, "{start:?}");
@@ -1487,7 +1348,7 @@ mod tests {
         }
     }
 
-    /// A forced call the table has no tag for takes the older registry's JSON schema, and the
+    /// A forced call the table has no tag for takes the forced-call JSON schema, and the
     /// table still reads the response. Where the table's markers are special tokens of the
     /// vocabulary, the decoder keeps them under the schema too, whether the request separates the
     /// reasoning or keeps it in the content, where the older reasoning parser asked for nothing.
@@ -1499,13 +1360,13 @@ mod tests {
         let tokenizer = hiding(&["<|content_thinking|>", "<|end_message|>"]);
         for separate_reasoning in [true, false] {
             let chat = forced(separate_reasoning);
-            let mut ctx = RequestContext::for_chat(
+            let ctx = RequestContext::for_chat(
                 Arc::clone(&chat),
                 None,
                 SERVED.into(),
                 Arc::clone(&components),
             );
-            ctx.state.parser = Some(ParserChoice::Symphony);
+
             let tools = chat.tools.clone().unwrap_or_default();
             let prepared = prepare(
                 &ctx,
@@ -1520,13 +1381,13 @@ mod tests {
             .map_err(|response| response.status())
             .expect("nothing refused");
             let table = match &prepared.reading {
-                Some(Reading::Table(format, _)) => Some(format.name()),
+                Some(Reading(format, _)) => Some(format.name()),
                 _ => None,
             };
             assert_eq!(table, Some("inkling"), "the table the card names reads");
             assert!(
                 prepared.json_schema,
-                "the older registry's schema, not a tag: {:?}",
+                "the forced-call schema, not a tag: {:?}",
                 prepared.constraint
             );
             assert!(
@@ -1555,7 +1416,7 @@ mod tests {
                 SERVED.into(),
                 pool("gemma4", start),
             );
-            ctx.state.parser = Some(ParserChoice::Symphony);
+
             ctx.state.tokenizer = Some(Arc::clone(&tokenizer));
             let tools = chat.tools.clone().unwrap_or_default();
             let prepared_for = |ctx: &RequestContext, prompt: &str, switch: bool| {
@@ -1603,7 +1464,7 @@ mod tests {
                 for switch in [true, false] {
                     let prepared = prepared_for(&ctx, prompt, switch);
                     let table = match &prepared.reading {
-                        Some(Reading::Table(format, _)) => Some(format.name()),
+                        Some(Reading(format, _)) => Some(format.name()),
                         _ => None,
                     };
                     assert_eq!(table, Some("gemma4"), "the table the card names reads");
@@ -1631,13 +1492,13 @@ mod tests {
         let tokenizer = hiding(&["<think>", "</think>"]);
         for start in [Some("first_token"), Some("after_reasoning"), None] {
             let chat = forced(true);
-            let mut ctx = RequestContext::for_chat(
+            let ctx = RequestContext::for_chat(
                 Arc::clone(&chat),
                 None,
                 SERVED.into(),
                 pool("qwen3", start),
             );
-            ctx.state.parser = Some(ParserChoice::Symphony);
+
             let tools = chat.tools.clone().unwrap_or_default();
             let tag = |switch: bool| {
                 let prepared = prepare(
@@ -1742,7 +1603,7 @@ mod tests {
                         components(),
                     ),
                 };
-                ctx.state.parser = Some(ParserChoice::Symphony);
+
                 ctx.state.tokenizer = Some(Arc::clone(&tokenizer));
                 let prepared =
                     prepare(&ctx, *asks, tools, None, CLOSED, switch, &tokenizer, "test")
@@ -1756,7 +1617,7 @@ mod tests {
                 })
                 .map_err(|response| response.status())
                 .expect("nothing refused");
-                let assignment = decided.assignment.expect("the table reads the response");
+                let assignment = decided.assignment;
                 assert_eq!(assignment.table(), "minimax_m3");
                 // The reasoning and the content the reader takes from `output`.
                 let read = |output: &str| {
@@ -1843,7 +1704,7 @@ mod tests {
             let worker = components.worker_registry.get_all().remove(0);
             let mut ctx =
                 RequestContext::for_chat(Arc::clone(&chat), None, SERVED.into(), components);
-            ctx.state.parser = Some(ParserChoice::Symphony);
+
             ctx.state.tokenizer = Some(Arc::clone(&tokenizer));
             ctx.state.workers = Some(WorkerSelection::Single {
                 worker: worker.into(),
@@ -1910,14 +1771,14 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// Whether the prompt opened the answer is asked for a JSON answer alone, the one request
-    /// whose tag and thought read it. A request with no JSON answer, one whose choice forces a
-    /// call in the JSON answer's place, and one whose prompt continues the assistant's message
-    /// (its tag stays with the worker's start) are not asked on the very prompt that is inside
-    /// the answer: their replay says `false` and the thinking switch decides their thought, as
-    /// before.
+    /// Whether the prompt opened the answer is asked for a JSON answer and for a call the
+    /// request owes, the requests whose tag and thought read it. A request with neither, and
+    /// one whose prompt continues the assistant's message (its tag stays with the worker's
+    /// start), a JSON answer's or an owed call's, are not asked on the very prompt that is
+    /// inside the answer: their replay says `false` and the thinking switch decides their
+    /// thought, as before.
     #[test]
-    fn only_a_json_answer_is_asked_whether_the_prompt_opened_the_answer() {
+    fn a_json_answer_and_an_owed_call_are_asked_whether_the_prompt_opened_the_answer() {
         const INSIDE: &str = "<|open|>message role=\"assistant\"<|sep|><|open|>response<|sep|>";
         const PART: &str = "{\"city\":";
         let format = json!({"type": "json_schema",
@@ -1927,8 +1788,10 @@ mod tests {
         for (ask, json_format, forced, continued, asked) in [
             ("no constraint", false, false, false, false),
             ("a JSON answer", true, false, false, true),
-            ("a forced call, a JSON format", true, true, false, false),
+            ("a forced call", false, true, false, true),
+            ("a forced call, a JSON format", true, true, false, true),
             ("a continued JSON answer", true, false, true, false),
+            ("a continued forced call", false, true, true, false),
         ] {
             let mut body =
                 json!({"model": SERVED, "messages": [{"role": "user", "content": "hi"}]});
@@ -1959,7 +1822,7 @@ mod tests {
                     SERVED.into(),
                     pool("kimi_k3", None),
                 );
-                ctx.state.parser = Some(ParserChoice::Symphony);
+
                 ctx.state.tokenizer = Some(Arc::clone(&tokenizer));
                 let asks = Asks::Chat(&chat);
                 let prepared = prepare(
@@ -1982,6 +1845,71 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A call the request owes on a prompt that opened the answer itself, through preparation
+    /// and the decision: the worker is asked one tag, the one that starts inside the answer,
+    /// from the first token and past the thought, wherever its engine starts a grammar and
+    /// whatever the thinking switch says. The other side: on the turn alone the tag of the turn
+    /// stands, another text, and a worker that does not start a grammar at the first token is
+    /// not told it does.
+    #[test]
+    fn an_owed_call_on_a_prompt_that_opened_the_answer_is_asked_from_inside_it() {
+        const TURN: &str = "<|open|>message role=\"assistant\"<|sep|>";
+        const OPENER: &str = "<|open|>response<|sep|>";
+        let chat = forced(true);
+        let tools = chat.tools.clone().unwrap_or_default();
+        let tokenizer = hiding(&[]);
+        let asked = |prompt: &str, start: Option<&str>, switch: bool| {
+            let components = pool("kimi_k3", start);
+            let worker = components.worker_registry.get_all().remove(0);
+            let mut ctx =
+                RequestContext::for_chat(Arc::clone(&chat), None, SERVED.into(), components);
+
+            ctx.state.tokenizer = Some(Arc::clone(&tokenizer));
+            ctx.state.workers = Some(WorkerSelection::Single {
+                worker: worker.into(),
+            });
+            let asks = Asks::Chat(&chat);
+            let prepared = prepare(&ctx, asks, &tools, None, prompt, switch, &tokenizer, "test")
+                .map_err(|response| response.status())
+                .expect("nothing refused");
+            ctx.state.parser_names = Some(prepared.names);
+            ctx.state.prompt_thought = Some(prepared.prompt_thought);
+            let reasoning = reasoning_decision(&ctx, SERVED, prompt, |_| switch).0;
+            let decided = decide(&mut ctx, asks, &tools, prompt, prepared.constraint, |_| {
+                panic!("a forced call: no auto tag")
+            })
+            .map_err(|response| response.status())
+            .expect("nothing refused");
+            (decided.tool_constraints, decided.first_token, reasoning)
+        };
+        let inside = format!("{TURN}{OPENER}");
+        let (mut tags, mut wrong) = (Vec::new(), Vec::new());
+        for start in [Some("first_token"), Some("after_reasoning"), None] {
+            for switch in [false, true] {
+                let (tag, first_token, reasoning) = asked(&inside, start, switch);
+                if !first_token || reasoning {
+                    wrong.push(format!(
+                        "inside the answer, a worker that starts at {start:?}, the switch \
+                         {switch}: the first token {first_token}, the thought open {reasoning}"
+                    ));
+                }
+                let (turn, at_once, _) = asked(TURN, start, switch);
+                if turn == tag || (at_once && start != Some("first_token")) {
+                    wrong.push(format!(
+                        "the turn alone, a worker that starts at {start:?}, the switch {switch}: \
+                         the first token {at_once}, the tag from inside the answer {}",
+                        turn == tag
+                    ));
+                }
+                tags.push(tag.expect("a tag from inside the answer"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        tags.dedup();
+        assert_eq!(tags.len(), 1, "one tag from inside the answer");
+        assert_eq!(tags[0].0, "structural_tag");
     }
 
     /// The assignment of a forced call under the schema starts the reader where the model's
@@ -2011,7 +1939,7 @@ mod tests {
                 SERVED.into(),
                 pool("inkling", start),
             );
-            ctx.state.parser = Some(ParserChoice::Symphony);
+
             let schema = ToolConstraint::JsonSchema(schema.to_string());
             let decided = decide(
                 &mut ctx,
@@ -2023,7 +1951,7 @@ mod tests {
             )
             .map_err(|response| response.status())
             .expect("nothing refused");
-            let assignment = decided.assignment.expect("the table reads the forced call");
+            let assignment = decided.assignment;
             assert_eq!(assignment.table(), "inkling", "{case}");
             assert_eq!(assignment.forcing.as_deref(), Some("lookup"), "{case}");
             assert_eq!(assignment.prompt, replayed, "{case}");
@@ -2043,13 +1971,13 @@ mod tests {
         let chat = forced(true);
         let tools = chat.tools.clone().unwrap_or_default();
         let names = || {
-            let mut ctx = RequestContext::for_chat(
+            let ctx = RequestContext::for_chat(
                 Arc::clone(&chat),
                 None,
                 SERVED.into(),
                 Arc::clone(&components),
             );
-            ctx.state.parser = Some(ParserChoice::Symphony);
+
             prepare(
                 &ctx,
                 Asks::Chat(&chat),
@@ -2137,13 +2065,13 @@ mod tests {
             .expect("chat request"),
         );
         let table = || {
-            let mut ctx = RequestContext::for_chat(
+            let ctx = RequestContext::for_chat(
                 Arc::clone(&chat),
                 None,
                 SERVED.into(),
                 Arc::clone(&components),
             );
-            ctx.state.parser = Some(ParserChoice::Symphony);
+
             prepare(
                 &ctx,
                 Asks::Chat(&chat),
@@ -2229,13 +2157,13 @@ mod tests {
         let tools = chat.tools.clone().unwrap_or_default();
         // What a request over `components`' workers is given.
         let asked = |components: &Arc<SharedComponents>| {
-            let mut ctx = RequestContext::for_chat(
+            let ctx = RequestContext::for_chat(
                 Arc::clone(&chat),
                 None,
                 MODEL.into(),
                 Arc::clone(components),
             );
-            ctx.state.parser = Some(ParserChoice::Symphony);
+
             let prepared = prepare(
                 &ctx,
                 Asks::Chat(&chat),
@@ -2307,7 +2235,7 @@ mod tests {
 
     /// A forced call the table has no tag for keeps nothing. On a card that names a reasoning
     /// table alone, on workers that start the grammar at the first token under an open thought,
-    /// the older registry's JSON schema holds the call, and it is decided anew for every
+    /// the forced-call JSON schema holds the call, and it is decided anew for every
     /// request: the tools' prepared set stands and stays empty, and each request reads what a
     /// gateway that keeps nothing gives it.
     #[test]
@@ -2335,13 +2263,13 @@ mod tests {
         let tools = chat.tools.clone().unwrap_or_default();
         // The schema a request over `components`' workers is given.
         let asked = |components: &Arc<SharedComponents>| {
-            let mut ctx = RequestContext::for_chat(
+            let ctx = RequestContext::for_chat(
                 Arc::clone(&chat),
                 None,
                 SERVED.into(),
                 Arc::clone(components),
             );
-            ctx.state.parser = Some(ParserChoice::Symphony);
+
             let prepared = prepare(
                 &ctx,
                 Asks::Chat(&chat),
@@ -2356,7 +2284,7 @@ mod tests {
             .expect("nothing refused");
             assert!(
                 prepared.json_schema,
-                "the older registry's schema, not a tag: {:?}",
+                "the forced-call schema, not a tag: {:?}",
                 prepared.constraint
             );
             format!("{:?}", prepared.constraint)

@@ -27,17 +27,20 @@ use crate::{
         controller::{
             config::Scope,
             decision_slots::{tests as bed, Job, TERM_MARK},
-            election::{self, ElectionObservation, LeasePlace},
             gateways::tests::PATIENT,
-            generations::{tests::LEAST_LOAD, Format, Unanswered},
+            policy::generations::{tests::LEAST_LOAD, Format, Unanswered},
             principal::{
                 gateway_id,
                 tests::{stating, told, NO_PRINCIPAL},
                 Layer,
             },
-            replication::{journaled_at, tests::journaled_from},
+            replication::{
+                election::{self, ElectionObservation, LeasePlace},
+                journaled_at,
+                standby::{Lag, LagWriter},
+                tests::journaled_from,
+            },
             spec_store::{tests::names, SpecStore},
-            standby::{Lag, LagWriter},
             wire::Checked,
             PROTOCOL_FLOOR, PROTOCOL_VERSION,
         },
@@ -56,8 +59,10 @@ mod admission;
 mod explain;
 mod policy_spec;
 mod regimes;
+mod sheds;
 mod snapshots;
 mod step_down;
+mod watches;
 
 const ID: &str = "controller-0";
 const ADDRESS: &str = "10.0.0.7:30100";
@@ -136,12 +141,28 @@ fn written_in(
     Service,
     LagWriter,
 ) {
+    written_as((ID, ADDRESS), elector, scopes, catalog)
+}
+
+/// [`written_in`]'s four, the replica under the name and at the address
+/// of `named`: a second replica of a case answers under its own.
+fn written_as(
+    (id, address): (&str, &str),
+    elector: Elector,
+    scopes: &[Scope],
+    catalog: StageRegistry,
+) -> (
+    Elector,
+    watch::Sender<ElectionObservation>,
+    Service,
+    LagWriter,
+) {
     let (standing, stood) = watch::channel(ElectionObservation::default());
     let (side, writer) = bed::written(stood);
     let shared = Arc::new(
         Shared::new(
-            ID.to_owned(),
-            ADDRESS.to_owned(),
+            id.to_owned(),
+            address.to_owned(),
             &elector,
             side,
             bed::followed(journaled_at(&LeasePlace::Process, 0, 2)),
@@ -193,10 +214,10 @@ async fn a_word_given_before_the_replicas_stops_a_debug_build() {
     let elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
     let (_standing, stood) = watch::channel(ElectionObservation::default());
     let journaled = journaled_from(&LeasePlace::Process, 0);
-    let (store, feed, objects, loads) = bed::followed(journaled);
+    let (store, log, feed, objects, loads) = bed::followed(journaled);
     store.tell_through(|_, _, _, _, _| {});
     let catalog = Arc::new(StageRegistry::builtin());
-    let state = (store, feed, objects, loads);
+    let state = (store, log, feed, objects, loads);
     let _ = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
@@ -206,6 +227,32 @@ async fn a_word_given_before_the_replicas_stops_a_debug_build() {
         (catalog, &LeasePlace::Process),
         1,
     );
+}
+
+/// The pass of the replica's trees of sent prefixes rides the service's
+/// sweep. The shared state hands that sweep the trees its holder of
+/// worker objects was handed: the ones a row that leaves is told to, and
+/// the ones the engine is lent. A sweep that kept none, or others, would
+/// leave a worker that left in the trees its decisions read.
+#[tokio::test]
+async fn the_services_sweep_keeps_the_trees_its_holder_tells() {
+    let elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
+    let (_standing, stood) = watch::channel(ElectionObservation::default());
+    let journaled = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, feed, objects, loads) = bed::followed(journaled);
+    let shared = Shared::new(
+        ID.to_owned(),
+        ADDRESS.to_owned(),
+        &elector,
+        bed::unserved(stood),
+        (store, log, feed, Arc::clone(&objects), loads),
+        (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
+        1,
+    )
+    .expect("the decider starts");
+    let told = objects.sent_trees().expect("the holder keeps trees");
+    let kept = shared.gateways.kept_trees().expect("the sweep keeps trees");
+    assert!(Arc::ptr_eq(kept, &told));
 }
 
 /// The service's own calls object writes the worker objects its
@@ -227,14 +274,14 @@ async fn the_services_calls_write_the_worker_objects_its_decisions_read() {
     let elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
     let (_standing, stood) = watch::channel(ElectionObservation::default());
     let journaled = journaled_from(&LeasePlace::Process, 0);
-    let (store, feed, objects, loads) = bed::followed(journaled);
+    let (store, log, feed, objects, loads) = bed::followed(journaled);
     store.set_term(TERM);
     let shared = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
         &elector,
         bed::unserved(stood),
-        (Arc::clone(&store), feed, Arc::clone(&objects), loads),
+        (Arc::clone(&store), log, feed, Arc::clone(&objects), loads),
         (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
         1,
     )
@@ -275,7 +322,7 @@ async fn the_services_calls_write_the_worker_objects_its_decisions_read() {
     let ids = ["w0", "w1", "w2"].map(register);
     assert_eq!(named(), BTreeSet::from(ids));
     let leave = |id: WorkerId, drain: bool| {
-        let row = store.row(id).expect("the row stands");
+        let row = objects.read_row(id).expect("the row stands");
         let request = proto::DeregisterWorkerRequest {
             worker_id: id.0,
             revision: row.revision,
@@ -304,13 +351,13 @@ async fn a_leader_at_its_terms_mark_leaves_and_decides_on_under_the_next_term() 
     };
     let elector = Elector::alone(IDENTITY, settings).expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, feed) = journaled_from(&LeasePlace::Process, 0);
     let shared = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
         &elector,
         bed::unserved(stood),
-        bed::followed((Arc::clone(&store), feed)),
+        bed::followed((Arc::clone(&store), log, feed)),
         (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
         1,
     )
@@ -391,13 +438,13 @@ async fn an_election_dropped_without_a_stop_ends_while_the_deciders_hold_its_doo
     };
     let elector = Elector::alone(IDENTITY, settings).expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, feed) = journaled_from(&LeasePlace::Process, 0);
     let shared = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
         &elector,
         bed::unserved(stood),
-        bed::followed((store, feed)),
+        bed::followed((store, log, feed)),
         (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
         1,
     )
@@ -433,13 +480,13 @@ async fn a_deferred_document_stands_a_moment_behind_the_first_term() {
     };
     let elector = Elector::alone(IDENTITY, settings).expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, feed) = journaled_from(&LeasePlace::Process, 0);
     let shared = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
         &elector,
         bed::unserved(stood),
-        bed::followed((store, feed)),
+        bed::followed((store, log, feed)),
         // The door stands under the fence, as under a lease another
         // replica can take: its start passes the document.
         (
@@ -503,13 +550,13 @@ async fn left_with_no_leader(
     }
     .expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    let (store, feed) = journaled_from(&LeasePlace::Process, 0);
+    let (store, log, feed) = journaled_from(&LeasePlace::Process, 0);
     let shared = Shared::new(
         ID.to_owned(),
         ADDRESS.to_owned(),
         &elector,
         bed::unserved(stood),
-        bed::followed((Arc::clone(&store), feed)),
+        bed::followed((Arc::clone(&store), log, feed)),
         (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
         1,
     )
@@ -613,30 +660,32 @@ async fn the_time_a_terms_mark_leaves_with_no_leader() {
 }
 
 /// The promise at the answer, over the election's own thread: the lease
-/// file goes back to this run's first record while the run leads under a
-/// later term. Nobody is named under that later term while the record
-/// stands still for its duration, then this run leads above it: no
-/// answer's term is under the one before it.
+/// goes back to this run's first record while the run leads under a later
+/// term. Nobody is named under that later term while the record stands
+/// still for its duration, then this run leads above it: no answer's term
+/// is under the one before it. The lease is the one in memory, lost and
+/// written by the case as another hand loses and writes a store: no step of
+/// the election waits on a filesystem's sync, and a sync held past this
+/// renew deadline is a closed fence for as long as the syncs run late.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_put_back_to_this_runs_older_record_never_lowers_an_answers_term() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let path = dir.path().join("lease");
+    let lease = MemoryLease::new();
     let settings = ElectionSettings {
         duration: Duration::from_millis(600),
         renew_period: Duration::from_millis(20),
         renew_deadline: Duration::from_millis(400),
     };
-    let elector = Elector::new(Box::new(FileLease::new(&path)), IDENTITY, settings)
+    let elector = Elector::new(Box::new(lease.clone()), IDENTITY, settings)
         .expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    let (store, feed) = journaled_at(&LeasePlace::Process, 0, 2);
+    let (store, log, feed) = journaled_at(&LeasePlace::Process, 0, 2);
     let shared = Arc::new(
         Shared::new(
             ID.to_owned(),
             ADDRESS.to_owned(),
             &elector,
             bed::unserved(stood),
-            bed::followed((Arc::clone(&store), feed)),
+            bed::followed((Arc::clone(&store), log, feed)),
             (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
             2,
         )
@@ -648,23 +697,20 @@ async fn a_store_put_back_to_this_runs_older_record_never_lowers_an_answers_term
 
     let first = answers_until(&service, &mut last, "the first take", |info| info.is_leader);
     assert_eq!(first, answer(ID, ADDRESS, 1, true));
-    let kept = dir.path().join("kept");
-    std::fs::copy(&path, &kept).expect("the copy");
-    // The case moves the file under the store's own lock, as a writer of
-    // the store does: no renewal stands between its compare and its
-    // rename at a move, so none puts back what the move took.
-    let lock = dir.path().join("lease.lock");
-    let locked = |moved: &dyn Fn()| {
-        let held = std::fs::File::create(&lock).expect("the lock file");
-        held.lock().expect("the store's lock");
-        moved();
-    };
+    // The case's own hand on the store: what it takes and puts back goes
+    // under the store's lock, as a renewal's compare and write do, so no
+    // renewal puts back what the hand took.
+    let mut hand = lease.clone();
+    let kept = hand
+        .read()
+        .expect("the store reads")
+        .expect("the first take's record");
 
     // The record is gone, by no release: this run waits its own lost
     // record's duration out, as a candidate that saw it does, and takes
     // again under the next term.
     let removed = Instant::now();
-    locked(&|| std::fs::remove_file(&path).expect("the removal"));
+    lease.lose();
     answers_until(&service, &mut last, "the take after the removal", |info| {
         info.is_leader && info.term == 2
     });
@@ -676,8 +722,19 @@ async fn a_store_put_back_to_this_runs_older_record_never_lowers_an_answers_term
 
     // The store goes back to the first record, whole, as a restore puts
     // it. The run's own record under an older term: nobody leads under
-    // term two, and the take that follows is above it.
-    locked(&|| std::fs::rename(&kept, &path).expect("the restore"));
+    // term two, and the take that follows is above it. A renewal that
+    // lands between the hand's read and its write turns the write away:
+    // both are made again, a hundred times at the most.
+    let restored = (0..100).any(|_| {
+        let stored = hand.read().expect("the store reads");
+        hand.write(stored.as_ref(), &kept)
+            .expect("the store writes")
+            == ConditionalWriteOutcome::Done
+    });
+    assert!(
+        restored,
+        "the first record went back in none of a hundred tries"
+    );
     let fenced = answers_until(
         &service,
         &mut last,
@@ -731,194 +788,6 @@ fn from<T>(subject: &str, message: T) -> Request<T> {
     request
 }
 
-#[tokio::test]
-async fn a_watch_past_its_principals_ceiling_is_refused_by_name() {
-    let (mut elector, _standing, service) = service_alone(&[Scope::Gateway]);
-    elector.lead_at(Instant::now());
-    service.shared.store.set_term(1);
-    let watch = |by| from(by, proto::WatchWorkersRequest::default());
-    // A request refused by its field takes no seat.
-    let needs = proto::WatchWorkersRequest {
-        with_needs: true,
-        ..Default::default()
-    };
-    let refused = service
-        .watch_workers(from("gateway-a", needs))
-        .await
-        .expect_err("refused");
-    assert_eq!(refused.code(), Code::InvalidArgument);
-    let mut held = Vec::new();
-    for _ in 0..super::watch_workers::WATCHES_MAX {
-        let opened = service.watch_workers(watch("gateway-a")).await;
-        held.push(opened.expect("a seat"));
-    }
-    let refused = service
-        .watch_workers(watch("gateway-a"))
-        .await
-        .expect_err("one watch past the ceiling");
-    assert_eq!(
-        (refused.code(), refused.message()),
-        (
-            Code::ResourceExhausted,
-            "this principal holds its ceiling of 4 open watches: end one, then watch again"
-        )
-    );
-    // Another principal's watches are its own.
-    service
-        .watch_workers(watch("gateway-b"))
-        .await
-        .expect("another principal's seat");
-}
-
-#[tokio::test]
-async fn a_watch_is_served_by_the_leader_once_its_store_stands_in_the_term() {
-    let (mut elector, _standing, service) = service_alone(&[Scope::Gateway, Scope::Control]);
-    let watch = || from("gateway-a", proto::WatchWorkersRequest::default());
-    let register = || {
-        let spec = proto::WorkerSpec {
-            url: "grpc://10.0.0.5:8000".to_owned(),
-            wire: proto::WireMode::Grpc as i32,
-            role: proto::Role::Single as i32,
-            models: vec!["model-a".to_owned()],
-            ..Default::default()
-        };
-        let request = proto::RegisterWorkerRequest {
-            spec: Some(spec),
-            ..Default::default()
-        };
-        from("operator-a", request)
-    };
-    // A replica that does not lead and applied no frame of a leader's
-    // is a standby not yet synced, with the `NotLeader` a write's
-    // refusal carries.
-    let refused = service.watch_workers(watch()).await.expect_err("refused");
-    assert_eq!(
-        (refused.code(), refused.message()),
-        (Code::Unavailable, super::NOT_SYNCED)
-    );
-    let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
-    assert_eq!(
-        (details.code, details.message.as_str()),
-        (Code::Unavailable as i32, super::NOT_SYNCED)
-    );
-    let [detail] = details.details.as_slice() else {
-        panic!("one detail: {details:?}");
-    };
-    let named = proto::NotLeader::decode(detail.value.as_slice()).expect("a NotLeader");
-    assert_eq!(named, proto::NotLeader::default());
-
-    // The lease is taken and its fence is open, at the take of a
-    // candidate alone; the store has not entered the term: no watch is
-    // cut and no write is numbered under the term before it.
-    elector.lead_at(Instant::now());
-    let early = service.watch_workers(watch()).await.expect_err("refused");
-    assert_eq!(
-        (early.code(), early.message()),
-        (Code::Unavailable, super::NOT_IN_TERM)
-    );
-    let early = service
-        .register_worker(register())
-        .await
-        .expect_err("refused");
-    assert_eq!(
-        (early.code(), early.message()),
-        (Code::Unavailable, super::NOT_IN_TERM)
-    );
-    assert_eq!(service.shared.store.epoch(), 0);
-
-    // In the term: the watch is cut at the term's start, and the answer
-    // of a registration and the watch tell one event at one place.
-    service.shared.store.set_term(1);
-    let mut stream = service
-        .watch_workers(watch())
-        .await
-        .expect("opened")
-        .into_inner();
-    let mut next = async || {
-        tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .expect("an event within five seconds")
-            .expect("the stream is open")
-            .expect("an event, not a status")
-    };
-    let page = next().await;
-    assert_eq!((page.seq, page.term, page.membership_epoch), (1, 1, 0));
-    let answered = service
-        .register_worker(register())
-        .await
-        .expect("registered")
-        .into_inner();
-    assert_eq!(
-        (answered.seq, answered.term, answered.membership_epoch),
-        (2, 1, 1)
-    );
-    assert_eq!(next().await, answered);
-
-    // A request this build cannot serve is refused by its field.
-    let needs = proto::WatchWorkersRequest {
-        with_needs: true,
-        ..Default::default()
-    };
-    let refused = service
-        .watch_workers(from("gateway-a", needs))
-        .await
-        .expect_err("refused");
-    assert_eq!(refused.code(), Code::InvalidArgument);
-    assert!(
-        refused.message().starts_with("with_needs: "),
-        "{}",
-        refused.message()
-    );
-}
-
-/// A watch hears the role's word from its open on. The word that
-/// nobody leads here, told before a take, stands until the take is
-/// told: the fence admits a watch under it, and it ends no such watch.
-/// Told again, it ends the watch whatever the fence reads.
-#[tokio::test]
-async fn a_watch_ends_at_a_role_told_after_its_open_and_at_none_before() {
-    let mut elector = Elector::alone(IDENTITY, PATIENT).expect("the settings are in order");
-    let (_standing, stood) = watch::channel(ElectionObservation::default());
-    // The role's word is the case's to tell, as the serve's one task
-    // tells it.
-    let (told, role) = watch::channel(None);
-    let (stood, stop, _untold, lag) = bed::unserved(stood);
-    let shared = Shared::new(
-        ID.to_owned(),
-        ADDRESS.to_owned(),
-        &elector,
-        (stood, stop, role, lag),
-        bed::followed(journaled_from(&LeasePlace::Process, 0)),
-        (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
-        1,
-    )
-    .expect("the decider starts");
-    let service = Service::new(vec![Scope::Gateway], Arc::new(shared));
-    told.send_replace(None);
-    elector.lead_at(Instant::now());
-    service.shared.store.set_term(1);
-    let mut stream = service
-        .watch_workers(from("gateway-a", proto::WatchWorkersRequest::default()))
-        .await
-        .expect("opened")
-        .into_inner();
-    let mut next = async || {
-        tokio::time::timeout(Duration::from_secs(5), stream.next())
-            .await
-            .expect("a word within five seconds")
-            .expect("the stream is open")
-    };
-    let page = next()
-        .await
-        .expect("a page: the word before the open ends nothing");
-    assert_eq!((page.seq, page.term, page.membership_epoch), (1, 1, 0));
-    // The same word again, while the fence reads this replica's lead.
-    told.send_replace(None);
-    let ended = next().await.expect_err("the word told after the open");
-    assert_eq!(ended.code(), Code::Aborted);
-    assert_eq!(service.shared.leading(Instant::now()), Some(1));
-}
-
 impl Follows {
     /// The reader over `lead` and `lag`, for a case of a watch that builds
     /// its stream's source itself.
@@ -929,133 +798,40 @@ impl Follows {
         Arc::new(Self { lead, lag })
     }
 
-    /// The leader's address that `refused` names; empty where it names
-    /// nobody. `refused` reads as the refusal of a watch by a replica that
-    /// does not lead and is not synced: `UNAVAILABLE` and that refusal's
-    /// words. Its details say both again beside one `NotLeader`.
+    /// The leader's address that `refused` names ([`holder`]). `refused`
+    /// reads as the refusal of a watch by a replica that does not lead and
+    /// is not synced: `UNAVAILABLE` and that refusal's words.
     pub(in crate::service::controller) fn named_by(refused: &tonic::Status) -> String {
         assert_eq!(
             (refused.code(), refused.message()),
             (Code::Unavailable, super::NOT_SYNCED)
         );
-        let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
-        assert_eq!(
-            (details.code, details.message.as_str()),
-            (Code::Unavailable as i32, super::NOT_SYNCED)
-        );
-        let [detail] = details.details.as_slice() else {
-            panic!("one detail: {details:?}");
-        };
-        let named = proto::NotLeader::decode(detail.value.as_slice()).expect("a NotLeader");
-        named.leader_address
+        holder(refused)
     }
 }
 
-/// A standby serves the watch while it is synced with its leader's log:
-/// from the frame that left it at its leader's head, until that sync is
-/// forgotten. One that is not synced refuses the open and names the
-/// leader its last sight of the lease names. A watch it opened ends by
-/// that same refusal.
-#[tokio::test]
-async fn a_standby_serves_a_watch_while_it_is_synced_with_its_leader() {
-    let (_elector, standing, service, writer) = service_written(&[Scope::Gateway]);
-    standing.send_replace(saw("controller-1@10.0.0.8:30100", 4));
-    let watch = || from("gateway-a", proto::WatchWorkersRequest::default());
-    let not_synced = async || {
-        let refused = service.watch_workers(watch()).await.expect_err("refused");
-        assert_eq!(Follows::named_by(&refused), "10.0.0.8:30100");
-        refused
-    };
-    not_synced().await;
-
-    writer.applied(Instant::now());
-    let mut stream = service
-        .watch_workers(watch())
-        .await
-        .expect("a synced standby opens the watch")
-        .into_inner();
-    let page = tokio::time::timeout(Duration::from_secs(5), stream.next())
-        .await
-        .expect("a page within five seconds")
-        .expect("the stream is open")
-        .expect("a page, not a status");
-    assert!(
-        matches!(page.event, Some(proto::worker_event::Event::Snapshot(_))),
-        "{page:?}"
-    );
-
-    // The lease names another leader's term: the standby's loop forgets
-    // the sync. The next open is refused until that leader's frame, and
-    // the open watch ends as that open is refused: one status.
-    writer.forget();
-    let refused = not_synced().await;
-    let ended = tokio::time::timeout(Duration::from_secs(5), stream.next())
-        .await
-        .expect("a last word within five seconds")
-        .expect("the stream is open")
-        .expect_err("a status ends the watch");
+/// The leader's address that the one `NotLeader` of `refused` names; empty
+/// where it names nobody. The details say the refusal's code and words
+/// again beside it.
+fn holder(refused: &tonic::Status) -> String {
+    let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
     assert_eq!(
-        (ended.code(), ended.message(), ended.details()),
-        (refused.code(), refused.message(), refused.details())
+        (details.code, details.message.as_str()),
+        (refused.code() as i32, refused.message())
     );
-}
-
-/// A watch that names two models is told the rows of both and no third
-/// model's: every name of its request reaches the watch's open.
-#[tokio::test]
-async fn a_watch_of_two_models_is_told_the_rows_of_both() {
-    let (mut elector, _standing, service) = service_alone(&[Scope::Gateway, Scope::Control]);
-    elector.lead_at(Instant::now());
-    service.shared.store.set_term(1);
-    for (port, model) in [(8000, "model-a"), (8001, "model-b"), (8002, "model-c")] {
-        let spec = proto::WorkerSpec {
-            url: format!("grpc://10.0.0.5:{port}"),
-            wire: proto::WireMode::Grpc as i32,
-            role: proto::Role::Single as i32,
-            models: vec![model.to_owned()],
-            ..Default::default()
-        };
-        let request = proto::RegisterWorkerRequest {
-            spec: Some(spec),
-            ..Default::default()
-        };
-        service
-            .register_worker(from("operator-a", request))
-            .await
-            .expect("registered");
-    }
-    let asked = proto::WatchWorkersRequest {
-        models: vec!["model-a".to_owned(), "model-b".to_owned()],
-        ..Default::default()
+    let [detail] = details.details.as_slice() else {
+        panic!("one detail: {details:?}");
     };
-    let mut stream = service
-        .watch_workers(from("gateway-a", asked))
-        .await
-        .expect("opened")
-        .into_inner();
-    let page = tokio::time::timeout(Duration::from_secs(5), stream.next())
-        .await
-        .expect("a page within five seconds")
-        .expect("the stream is open")
-        .expect("a page, not a status");
-    let Some(proto::worker_event::Event::Snapshot(rows)) = page.event else {
-        panic!("a snapshot's page: {page:?}");
-    };
-    let told: BTreeSet<&str> = rows
-        .workers
-        .iter()
-        .flat_map(|row| row.models.iter().map(String::as_str))
-        .collect();
-    assert_eq!(told, BTreeSet::from(["model-a", "model-b"]));
-    assert!(rows.last, "one page holds the two rows");
+    let named = proto::NotLeader::decode(detail.value.as_slice()).expect("a NotLeader");
+    named.leader_address
 }
 
 /// The calls a step serves, beside `Leader`, each with its refusal by a
 /// replica that never took the lease: a write is the leader's alone, as
-/// are Explain and a standby's batches. A watch of the rows is a standby's
-/// while it is synced with its leader's log, and this replica applied no
-/// frame of a leader's. The operators' snapshot and a regime stream are
-/// the leader's in this build.
+/// are Explain and a standby's batches. A watch of the rows and the
+/// operators' snapshot are a standby's while it is synced with its
+/// leader's log, and this replica applied no frame of a leader's. A regime
+/// stream is the leader's in this build.
 fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
     const NOT_LEADING: (Code, &str) = (Code::FailedPrecondition, "this replica does not lead");
     match call {
@@ -1065,8 +841,7 @@ fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
         | Call::Explain
         | Call::StepDown
         | Call::Replicate => Some(NOT_LEADING),
-        Call::WatchWorkers => Some((Code::Unavailable, super::NOT_SYNCED)),
-        Call::GetSnapshot => Some((Code::Unavailable, super::STANDBY_SNAPSHOT)),
+        Call::WatchWorkers | Call::GetSnapshot => Some((Code::Unavailable, super::NOT_SYNCED)),
         Call::WatchRegime => Some((Code::Unavailable, super::STANDBY_REGIME)),
         _ => None,
     }
@@ -1121,7 +896,7 @@ fn a_take_newer_than_the_last_look_names_nobody() {
     )
     .expect("the settings are in order");
     let (standing, stood) = watch::channel(ElectionObservation::default());
-    let (store, feed) = journaled_at(&LeasePlace::Process, 0, 2);
+    let (store, log, feed) = journaled_at(&LeasePlace::Process, 0, 2);
     let service = Service::new(
         vec![Scope::Gateway],
         Arc::new(
@@ -1130,7 +905,7 @@ fn a_take_newer_than_the_last_look_names_nobody() {
                 ADDRESS.to_owned(),
                 &elector,
                 bed::unserved(stood),
-                bed::followed((store, feed)),
+                bed::followed((store, log, feed)),
                 (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
                 2,
             )
@@ -1469,18 +1244,22 @@ fn electing(leads: bool) -> (Elector, watch::Sender<ElectionObservation>, Servic
     electing_in(leads, StageRegistry::builtin())
 }
 
+/// The settings of an election no case outlasts: an hour's deadline.
+fn outlasting() -> ElectionSettings {
+    let hour = Duration::from_secs(3600);
+    ElectionSettings {
+        duration: 2 * hour,
+        renew_period: Duration::from_secs(1),
+        renew_deadline: hour,
+    }
+}
+
 /// [`electing`]'s service, its documents naming the stages of `catalog`.
 fn electing_in(
     leads: bool,
     catalog: StageRegistry,
 ) -> (Elector, watch::Sender<ElectionObservation>, Service) {
-    let hour = Duration::from_secs(3600);
-    let settings = ElectionSettings {
-        duration: 2 * hour,
-        renew_period: Duration::from_secs(1),
-        renew_deadline: hour,
-    };
-    let elector = Elector::alone(IDENTITY, settings).expect("the settings are in order");
+    let elector = Elector::alone(IDENTITY, outlasting()).expect("the settings are in order");
     let (mut elector, standing, control) = over_in(elector, &[Scope::Control], catalog);
     if leads {
         elector.lead_at(Instant::now());
@@ -1547,13 +1326,12 @@ async fn a_take_that_started_no_term_serves_no_watch_or_membership_call() {
         };
         service
             .shared
-            .feed
             .log
             .restart(place)
             .expect("a place the log takes");
         elector.lead_at(Instant::now());
         service.shared.store.set_term(1);
-        assert_eq!(service.shared.feed.log.followed(), Some(followed));
+        assert_eq!(service.shared.log.followed(), Some(followed));
 
         let refused = |answer: Option<tonic::Status>, call: &str| {
             let Some(status) = answer else {
@@ -1578,7 +1356,7 @@ async fn a_take_that_started_no_term_serves_no_watch_or_membership_call() {
         refused(service.deregister_worker(removal).await.err(), "a removal");
         let snapshot = from("operator-a", proto::SnapshotRequest::default());
         refused(service.get_snapshot(snapshot).await.err(), "a snapshot");
-        assert_eq!(service.shared.feed.log.head(), place);
+        assert_eq!(service.shared.log.head(), place);
     }
 }
 
@@ -1590,7 +1368,6 @@ async fn a_take_that_started_no_term_serves_no_spec_call() {
     let place = Position { seq: 40, term: 1 };
     control
         .shared
-        .feed
         .log
         .restart(place)
         .expect("a place the log takes");
@@ -1627,7 +1404,6 @@ async fn a_take_that_started_no_term_serves_no_standbys_stream() {
     let place = Position { seq: 40, term: 1 };
     service
         .shared
-        .feed
         .log
         .restart(place)
         .expect("a place the log takes");

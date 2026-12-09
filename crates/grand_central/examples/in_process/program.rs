@@ -431,7 +431,8 @@ impl Lists {
 /// The program's reads of its own admission for a pair. It keeps no limit
 /// on a prefill and no rooms on a decode, so every prefill has capacity and
 /// every decode a room. A gateway answers from its prefill queue and its
-/// decode rooms here.
+/// decode rooms here. With no gate on either side the program says both
+/// sides open at once, and a decision asks it of no place.
 #[derive(Debug)]
 struct NoLimit;
 
@@ -442,6 +443,10 @@ impl PairAdmission for NoLimit {
 
     fn has_room(&self, _: usize) -> bool {
         true
+    }
+
+    fn open_sides(&self) -> (bool, bool) {
+        (true, true)
     }
 }
 
@@ -643,17 +648,29 @@ impl InFlight {
     }
 
     /// Moves the decode's load guard to the decode the placement names
-    /// now, under the routing key it held: behind a second ask that took
-    /// another decode. The request is counted there before the first
-    /// decode counts it no more. A guard that counts that decode already
-    /// stays as it is.
-    fn follow_decode(&mut self) {
-        let (Some(decode), Some(guard)) = (&self.placement.decode, &self.decode) else {
+    /// now: behind a second ask that took a decode. `key` is the routing
+    /// key that ask read where the first decision read another
+    /// ([`Placement::decode_again_keyed`]): the guard counts the request
+    /// under it from here, and under the key it held where the ask names
+    /// none. The request is counted under the new key, and on the new
+    /// decode, before the first counts it no more. A guard that counts
+    /// that decode already stays there.
+    fn follow_decode(&mut self, key: Option<&str>) {
+        let Some(decode) = &self.placement.decode else {
             return;
         };
-        if !guard.counts(decode) {
-            self.decode = Some(guard.onto(Arc::clone(decode)));
-        }
+        let Some(guard) = self.decode.take() else {
+            return;
+        };
+        let guard = match key {
+            Some(key) => guard.under_key(key),
+            None => guard,
+        };
+        self.decode = Some(if guard.counts(decode) {
+            guard
+        } else {
+            guard.onto(Arc::clone(decode))
+        });
     }
 
     /// `side` of the attempt ended with `reply`, what its send answered:
@@ -1131,8 +1148,10 @@ impl Program {
     ///
     /// That ask ends one of two ways:
     ///
-    /// - Where it takes a decode, the prefill's end is said, the guard follows
-    ///   the decode, and the decode's send is said behind it.
+    /// - Where it takes a decode, the guard follows the decode, the prefill's
+    ///   end is said, and the decode's send is said behind it. The guard
+    ///   counts the request under the key that ask read, where the first
+    ///   decision read another ([`Placement::decode_again_keyed`]).
     /// - Where it takes none, the first decision's decode is sent under the
     ///   guard it has, and its send is said ahead of the prefill's end.
     ///
@@ -1170,11 +1189,17 @@ impl Program {
             let lists = self.published(asked.model);
             let mut request = self.request(asked, lists.as_deref(), stated);
             request.counted_on_decode = true;
-            attempt.placement.decode_again(&request).is_ok()
+            // The key the ask read, where it is another than the first
+            // decision's, is read off the request: the guard follows the
+            // decode while the request stands.
+            let keyed = attempt.placement.decode_again_keyed(&request);
+            keyed.is_ok_and(|key| {
+                attempt.follow_decode(key);
+                true
+            })
         };
         if taken {
             attempt.prefill_ended(reply);
-            attempt.follow_decode();
             attempt.placement.sent(Side::Decode);
         } else {
             attempt.placement.sent(Side::Decode);

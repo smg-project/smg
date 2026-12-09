@@ -47,6 +47,7 @@ use crate::{
 };
 
 pub(in crate::engine::in_process) mod fills;
+mod left;
 
 const MODEL: &str = "model-a";
 
@@ -372,6 +373,28 @@ fn a_replacement_that_takes_a_model_tells_the_stages_the_model_left() {
     assert_eq!(held(&follow), sorted(vec![id(0), id(1)]));
 }
 
+/// A worker of three models replaced under its id by a registration of the
+/// last of them serves the first two no more: the stages are told one word
+/// that names both, so a stage that lists workers by model unlists it under
+/// each.
+#[test]
+fn a_replacement_that_takes_two_models_of_three_tells_both_in_one_word() {
+    let registry = registry(0);
+    let cards = [MODEL, "model-b", "model-c"].map(ModelCard::new).to_vec();
+    let built = <BasicWorkerBuilder>::new(url(0)).models(cards);
+    let three = Arc::new(built.health_config(no_health_check()).build()) as Arc<dyn Worker>;
+    registry.register(three).expect("a free address");
+    let (engine, heard, mut follow) = following(&registry);
+    let _ = told(&heard);
+
+    let standing = object(&registry, 0);
+    assert!(registry.replace(&standing, ready_worker(&url(0), "model-c")));
+    drain(&engine, &mut follow);
+    // The first two of the recorder's bits: the cases' model and `model-b`.
+    let words = std::mem::take(&mut *heard.lock());
+    assert_eq!(words, [("left models", id(0), 0b011)]);
+}
+
 /// A host that states ids of its own: a worker is told under the id its
 /// host states, not the fingerprint of its address. A replacement under
 /// which the host states another id is a leave of the id told and a join
@@ -403,6 +426,33 @@ fn a_replacement_that_changes_the_stated_id_is_a_leave_and_a_join() {
     drain(&engine, &mut follow);
     assert_eq!(told(&heard), [("left", WorkerId(8))]);
     assert_eq!(held(&follow), []);
+}
+
+/// A replacement under which the host states another id, by a registration
+/// of another model, is a leave of the id told and a join of the new one,
+/// and no more: the leave ends what the stages kept of the id told, and the
+/// new id never served the first model, so no word names a model it left.
+/// The same where the channel dropped the replacement and a whole read
+/// finds its object under another id than the one held.
+#[test]
+fn a_replacement_that_changes_the_id_and_the_model_tells_no_model_left() {
+    for found in [false, true] {
+        let registry = registry(1);
+        let host = Stating::over(&registry);
+        host.state(0, 7);
+        let (engine, heard, mut follow) = following(&host);
+        assert_eq!(told(&heard), [("joined", WorkerId(7))]);
+
+        host.state(0, 8);
+        let standing = object(&registry, 0);
+        assert!(registry.replace(&standing, ready_worker(&url(0), "model-b")));
+        if found {
+            flood(&registry, 0);
+        }
+        drain(&engine, &mut follow);
+        let another_life = [("left", WorkerId(7)), ("joined", WorkerId(8))];
+        assert_eq!(told(&heard), another_life, "found by a read: {found}");
+    }
 }
 
 /// A follow that fell behind reads the registry whole: the channel dropped
@@ -614,9 +664,10 @@ fn a_registration_heard_behind_the_read_that_found_its_worker_tells_nothing() {
 /// A worker the registry replaced inside the dropped events keeps its
 /// state, which a replacement inherits: the whole read finds another
 /// object under the registry id the follow holds, knows the worker by that
-/// state, and tells nothing. Its removal behind the read is its leave.
+/// state, and tells nothing, where the new object serves every model of
+/// the old one. Its removal behind the read is its leave.
 #[test]
-fn a_worker_replaced_inside_dropped_events_is_told_nothing_by_the_read() {
+fn a_replacement_inside_dropped_events_that_keeps_every_model_is_told_nothing_by_the_read() {
     let registry = registry(2);
     let (engine, heard, mut follow) = following(&registry);
     let _ = told(&heard);
@@ -928,7 +979,8 @@ fn a_whole_read_forgets_the_sent_prefixes_of_an_id_that_stands_no_more() {
 /// as at a leave. A prompt of the first model the records named it for is
 /// placed by its request's seed again. A replacement that keeps the model
 /// keeps what the worker was sent. One the channel dropped is judged the
-/// same way by the whole read that finds its object. The lists name eight
+/// same way by the whole read that finds its object, and a worker the
+/// follow keeps no models of is forgotten there. The lists name eight
 /// workers by their addresses, whatever the registry holds.
 #[test]
 fn a_replacement_that_takes_a_model_forgets_the_workers_sent_prefixes() {
@@ -1001,6 +1053,20 @@ fn a_replacement_that_takes_a_model_forgets_the_workers_sent_prefixes() {
         drain(&engine, &mut follow);
         assert_eq!(places(300) == second, kept, "found serving {model}");
     }
+
+    // A worker the follow keeps no models of, as behind a panic of its code
+    // at the ask, which the case writes itself: found replaced, it is read
+    // as one that lost a model, though the new object serves the same.
+    let third = places(350);
+    for at in 0..8 {
+        let standing = object(&registry, at);
+        let held = follow.told.get_mut(&standing);
+        held.expect("a worker held").models = None;
+        assert!(registry.replace(&standing, ready_worker(&url(at), "model-b")));
+    }
+    flood(&registry, 0);
+    drain(&engine, &mut follow);
+    assert_ne!(places(450), third, "found with no models kept");
 }
 
 /// A list keeps its record of sent prefixes under the model its first

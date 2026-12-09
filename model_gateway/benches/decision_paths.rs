@@ -79,6 +79,12 @@
 //! and a request is placed as a pair: by the classic pair placement over
 //! its two side policies, or by the engine, whose document plans the pair
 //! alone. `--not-ready` and `--ready` then hold for each side.
+//! `--route http` places a pair cell's request as the HTTP pair router
+//! does: it reads who decides the pair, and its one selection is handed
+//! the slot of a controller's answer. A pair cell's gateway is under no
+//! controller, so nobody is asked and the slot is empty: the cell counts
+//! what that costs such a request. Its fleet stays on the gRPC wire, and
+//! it takes no `--end`.
 //!
 //! `--encode-side true` makes a pair cell's gateway a three-sided one: its
 //! settings name the encode mode, so the engine's document plans an encode
@@ -112,6 +118,14 @@
 //! engine's second ask, under their own filter, places the pair. The cell
 //! counts that request on both paths. Only an encode cell takes it.
 //!
+//! `--admitted true` sends an encode cell's request through the stage's
+//! admission, as a request takes it: the stage reads who decides the request
+//! ahead of the admission, and the admission's own selection takes the
+//! prefill's load. The bench's gateway is under no controller and holds no
+//! admission queue, so nobody is asked and nothing waits. The cell counts
+//! what a request pays for the ask's arm with no address stated. Only an
+//! encode cell takes it.
+//!
 //! `--ruled true` gives every request a rule of its route's own: one that
 //! refuses the fleet's first worker and takes every other. The classic
 //! path narrows its list by the rule, and the engine is handed it as the
@@ -121,6 +135,11 @@
 //! `--keys N` gives each request one of `N` routing keys in turn, in the
 //! header `x-smg-routing-key`: a policy that places by a key places by it.
 //! `0`, the default, sends no key.
+//!
+//! `--override true` turns the sticky routing-key override on, so a request
+//! with a key is placed by the override's rule under every policy that does
+//! not read the key itself. `false`, the default, builds each path as
+//! before.
 //!
 //! `--prompts N` gives each request one of `N` prompts in turn, each of
 //! 1,024 tokens: the first 32 are the same in every prompt, as a chat
@@ -169,16 +188,27 @@
 //! load guard. Without it the route drops its guard at once and reports no
 //! outcome. `streamed` is a streamed answer: the route asks the guard a
 //! handle on the request's end, and the stream's reader reports the outcome
-//! through it while the guard stands. It is counted against `passed`, which
-//! shows the guard to an opaque reader and reports nothing. `answer` is an
-//! answer read whole: the route reports through the answer it keeps past
-//! its guard. It is counted against `kept`, which keeps that answer and
-//! reports nothing. A pair route tells each side through that side's own
-//! guard. `answer` is a pair read whole. Under `streamed` the prefill is
-//! told through its guard, and the decode's reader reports through the
-//! handle asked of the decode's guard. Both are counted against `passed`. A
-//! pair route keeps no answer, so a pair cell takes no `kept`, and none of
-//! the forms below, which are a single request's.
+//! through it while the guard stands. The route first asks the handle
+//! whether the stream is scanned for its usage: an empty handle asks for no
+//! scan, and under a full one a spec that limits no tokens asks for none.
+//! It is counted against `passed`, which shows the guard to an opaque
+//! reader and reports nothing. Where it wrote the stream's body the route
+//! also asked whether the spec limits tokens, for then the worker is asked
+//! for its usage frame and the stream is scanned whoever reads it: `passed`
+//! asks nothing there. `answer` is an answer read whole: the route
+//! reports through the answer it keeps past its guard. Behind that guard it
+//! asks the guard's handle, in the same two steps, whether the answer's
+//! usage is read for the request's end. It is counted against `kept`, which
+//! keeps that answer and reports nothing. A pair route tells each side
+//! through that side's own guard. `answer` is a pair read whole. Under
+//! `streamed` the prefill is told through its guard, and the decode's
+//! reader reports through the handle asked of the decode's guard. The pair
+//! route asks that handle the same question of its answer's usage. Both are
+//! counted against `passed`. A pair route keeps no answer, so a pair cell
+//! takes no `kept`, and none of the forms below, which are a single
+//! request's. `answer` and `kept` make the test of the stream word that a
+//! request pays where its body is written, and a pair's two forms make each
+//! of these tests as a single request's do.
 //!
 //! `told` is a single request of the gRPC execution stage, behind a
 //! dispatch that answered: the stage asks its selection whether the request
@@ -208,6 +238,14 @@
 //! same way. The bench tells no cache event, so no booked dispatch is read
 //! under a time: such a cell counts what the time costs a decision where
 //! the model's index holds no block.
+//! `--balance-uncached-credit true` sets the policy's uncached credit the
+//! same way: a pick on a holder of the prompt is booked what is left to
+//! prefill.
+//! `--cache-index hash` puts the policy under its hash index, with heads
+//! that end at 256 and at 512 tokens, as the gateway's `--cache-index hash
+//! --cache-boundaries 256,512` does. Each path then decides inside the
+//! placement map of the prompts it sent, and a prompt of 1,024 tokens
+//! reaches both heads. `tree`, the default, leaves the tree index.
 //!
 //! No Criterion harness: a cell runs a fixed count of decisions, so the same
 //! binary counts instructions under callgrind (two counts, one difference).
@@ -243,7 +281,7 @@ use openai_protocol::{
 use smg::{
     app_context::AppContextBuilder,
     config::{
-        types::{PolicyConfig, RoutingMode},
+        types::{CacheIndexKind, PolicyConfig, RoutingMode},
         RouterConfig,
     },
     observability::metrics::{start_prometheus, PrometheusConfig},
@@ -251,8 +289,9 @@ use smg::{
     routers::{
         common::{
             bench_support::{
-                attach_loads, route_classic, route_classic_ended, route_pair, route_pair_ended,
-                route_ruled, set_pair_sides, thread_allocated_bytes, Ended, Route,
+                attach_loads, route_classic, route_classic_ended, route_pair, route_pair_asked,
+                route_pair_ended, route_ruled, set_pair_sides, thread_allocated_bytes, Ended,
+                Route,
             },
             snapshot::WorkerRegistry,
         },
@@ -317,11 +356,16 @@ struct Cell {
     /// An encode cell's pair stands under a liveness doubt, beside one idle
     /// decode worker of another runtime that no encoder serves.
     doubted: bool,
+    /// An encode cell's request goes through the stage's admission, where
+    /// the stage reads who decides it.
+    admitted: bool,
     /// Every request states a rule of its route that refuses the fleet's
     /// first worker and takes every other.
     ruled: bool,
     /// The routing keys the requests carry in turn; `0` for none.
     keys: usize,
+    /// The sticky routing-key override is on.
+    sticky: bool,
     /// The prompts the requests carry in turn.
     prompts: usize,
     /// The requests hold their prompt as text and no token ids.
@@ -343,6 +387,12 @@ struct Cell {
     /// The cache-aware policy's accounting time, in milliseconds; `0` books
     /// no dispatch.
     selection_accounting_ttl_ms: u64,
+    /// The cache-aware policy's uncached credit; `false` books every pick
+    /// its whole prompt.
+    balance_uncached_credit: bool,
+    /// The cache-aware policy under its hash index, with heads that end at
+    /// 256 and at 512 tokens; `false` leaves it under its tree index.
+    hashed: bool,
 }
 
 fn cell() -> Cell {
@@ -363,8 +413,10 @@ fn cell() -> Cell {
         encode: false,
         encode_policy: None,
         doubted: false,
+        admitted: false,
         ruled: false,
         keys: 0,
+        sticky: false,
         prompts: 1,
         text: false,
         publish_ms: 0,
@@ -373,6 +425,8 @@ fn cell() -> Cell {
         selection_temperature: 0.0,
         overlap_decay: 0.0,
         selection_accounting_ttl_ms: 0,
+        balance_uncached_credit: false,
+        hashed: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -406,8 +460,10 @@ fn cell() -> Cell {
             "--encode" => cell.encode = value.parse().unwrap(),
             "--encode-policy" => cell.encode_policy = Some(value),
             "--doubted" => cell.doubted = value.parse().unwrap(),
+            "--admitted" => cell.admitted = value.parse().unwrap(),
             "--ruled" => cell.ruled = value.parse().unwrap(),
             "--keys" => cell.keys = value.parse().unwrap(),
+            "--override" => cell.sticky = value.parse().unwrap(),
             "--prompts" => cell.prompts = value.parse().unwrap(),
             "--text" => cell.text = value.parse().unwrap(),
             "--publish-ms" => cell.publish_ms = value.parse().unwrap(),
@@ -416,6 +472,14 @@ fn cell() -> Cell {
             "--overlap-decay" => cell.overlap_decay = value.parse().unwrap(),
             "--selection-accounting-ttl-ms" => {
                 cell.selection_accounting_ttl_ms = value.parse().unwrap();
+            }
+            "--balance-uncached-credit" => cell.balance_uncached_credit = value.parse().unwrap(),
+            "--cache-index" => {
+                cell.hashed = match value.as_str() {
+                    "hash" => true,
+                    "tree" => false,
+                    other => panic!("no cache index {other}"),
+                }
             }
             "--end" => {
                 cell.end = Some(match value.as_str() {
@@ -448,6 +512,10 @@ fn cell() -> Cell {
         !cell.doubted || cell.encode,
         "a doubted pair is an encode cell's"
     );
+    assert!(
+        !cell.admitted || cell.encode,
+        "an admitted request is an encode cell's"
+    );
     // A ruled cell's rule names the gRPC fleet's first worker, and the route
     // that states it takes token ids and tells no end.
     assert!(
@@ -464,19 +532,28 @@ fn cell() -> Cell {
 fn policy_config(name: &str, cell: &Cell) -> PolicyConfig {
     // The cache-aware policy has no form of one word: its thresholds are
     // the ones the command line gives it with every switch left out, and
-    // its temperature, its decay and its accounting time are the cell's.
+    // its temperature, its decay, its accounting time, its uncached credit
+    // and its index are the cell's.
     if name == "cache_aware" {
         let mut config = PolicyConfig::cache_aware(0.3, 64, 1.5, 120, 67_108_864);
         if let PolicyConfig::CacheAware {
             selection_temperature,
             overlap_decay,
             selection_accounting_ttl_ms,
+            balance_uncached_credit,
+            cache_index,
+            cache_boundaries,
             ..
         } = &mut config
         {
             *selection_temperature = cell.selection_temperature;
             *overlap_decay = cell.overlap_decay;
             *selection_accounting_ttl_ms = cell.selection_accounting_ttl_ms;
+            *balance_uncached_credit = cell.balance_uncached_credit;
+            if cell.hashed {
+                *cache_index = CacheIndexKind::Hash;
+                *cache_boundaries = vec![256, 512];
+            }
         }
         return config;
     }
@@ -1040,6 +1117,7 @@ fn build(cell: &Cell) -> Built {
         policy: policy_config(&cell.policy, cell),
         ..RouterConfig::default()
     };
+    config.routing_key_override.enabled = cell.sticky;
     assert!(
         !cell.encode_side || (cell.pair && cell.path == "engine"),
         "an encode side is planned for a pair cell on the engine's path"
@@ -1084,7 +1162,13 @@ fn build(cell: &Cell) -> Built {
     }
     let policies = match cell.path.as_str() {
         "classic" => {
-            let policies = PolicyRegistry::new(policy_config(&cell.policy, cell));
+            let policies = if cell.sticky {
+                // The registry a gateway builds with the override on.
+                let sticky = config.routing_key_override.clone();
+                PolicyRegistry::with_override(policy_config(&cell.policy, cell), sticky)
+            } else {
+                PolicyRegistry::new(policy_config(&cell.policy, cell))
+            };
             if cell.pair || cell.encode {
                 set_pair_sides(&policies, &config);
             }
@@ -1242,6 +1326,23 @@ fn build(cell: &Cell) -> Built {
         };
         let stages: Vec<SelectionBench> = models.iter().map(stage_of).collect();
         let requests = encode_requests();
+        // The same request through the stage's admission, as a closure of
+        // its own: an encode cell without `--admitted` runs the code it ran
+        // before this flag, instruction for instruction.
+        if cell.admitted {
+            let routing: Routing = Box::new(move |_tokens, turn| {
+                let stage = &stages[(turn % stages.len() as u64) as usize];
+                let images = &requests[(turn % requests.len() as u64) as usize];
+                let (prefill, encoders) = stage.admit_encode(images)?;
+                assert_eq!(encoders, images.len(), "each image has its encoder");
+                Some(Arc::as_ptr(&prefill).addr())
+            });
+            return Built {
+                routing,
+                feed,
+                runtime,
+            };
+        }
         let routing: Routing = Box::new(move |_tokens, turn| {
             let stage = &stages[(turn % stages.len() as u64) as usize];
             let images = &requests[(turn % requests.len() as u64) as usize];
@@ -1271,6 +1372,23 @@ fn build(cell: &Cell) -> Built {
                 let model = &models[(turn % models.len() as u64) as usize];
                 route_ruled(&registry, &policies, model, route, Some(tokens), None)
             }),
+            feed,
+            runtime,
+        };
+    }
+    if pair && route == Route::Http {
+        assert!(
+            end.is_none(),
+            "a pair cell on the HTTP route takes no --end"
+        );
+        // A closure of its own: a pair cell on the gRPC route runs the code
+        // it ran before this route's.
+        let routing: Routing = Box::new(move |tokens, turn| {
+            let model = &models[(turn % models.len() as u64) as usize];
+            route_pair_asked(&registry, &policies, model, Some(tokens))
+        });
+        return Built {
+            routing,
             feed,
             runtime,
         };
@@ -1489,6 +1607,10 @@ fn main() {
         let untimed = ahead + warm + CALLER_WARM * cell.models.max(1) as u64 * cell.callers as u64;
         let by_controller = controller_placed(&recorder.render());
         println!("controller_placed={by_controller} of={}", untimed + total);
+    }
+    if cell.sticky {
+        // The override where the cell turns it on, on a line of its own too.
+        println!("override=true");
     }
     println!(
         "path={} route={:?} policy={} workers={} callers={} reports={} not_ready={} ready={} overloaded={} models={} pair={} encode_side={} encode={} end={} keys={} prompts={} grow={} turns={} returned={} return_rate={:.4} publish_ms={} publications={} alloc_bytes_per_decision={:.2} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",

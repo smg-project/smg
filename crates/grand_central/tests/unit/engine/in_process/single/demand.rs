@@ -302,6 +302,43 @@ fn a_constraint_no_member_decides_alike_is_shed_under_its_own_stage() {
     assert_eq!(first.id, worker_id(list[0].as_ref()));
 }
 
+/// One worker takes a realtime session and the other states nothing.
+/// A session's set-up picks the worker that takes one, and names no other.
+/// Over a list none of whose workers takes one it is shed under `realtime`.
+#[test]
+fn a_realtime_set_up_no_member_takes_is_shed_under_its_own_stage() {
+    let engine = preset("random");
+    let list = pool(2);
+    let taking = |first: bool| {
+        PublishedList::with_facts(Arc::clone(&list), |worker| FixedFacts {
+            demands: DemandFacts {
+                realtime: first && Arc::ptr_eq(worker, &list[0]),
+                ..DemandFacts::default()
+            },
+            ..FixedFacts::default()
+        })
+    };
+    let members = taking(true);
+    let mut asks = Asks::of(request(), Some(&members));
+    asks.request.constraints.demands.realtime = true;
+    let matched = decided(&engine, &asks).decision;
+    let pick = matched.pick().expect("a worker takes a realtime session");
+    let named: Vec<_> = pick.targets.iter().map(|target| target.id).collect();
+    assert_eq!(named, [worker_id(list[0].as_ref())]);
+
+    let members = taking(false);
+    let mut asks = Asks::of(request(), Some(&members));
+    asks.request.constraints.demands.realtime = true;
+    let missed = decided(&engine, &asks).decision;
+    let Decision::Shed(shed) = missed else {
+        panic!("expected a shed for a realtime set-up, got {missed:?}");
+    };
+    assert_eq!(
+        (shed.reason, shed.emptied_by),
+        (ShedReason::NoEndpoints, "realtime")
+    );
+}
+
 /// Vision and reference demands select the workers that meet them.
 /// Each excluded worker fails at its first unmet demand.
 /// The latest of those demands names the shed when the pool empties.

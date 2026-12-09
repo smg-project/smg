@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use crate::{
-    identity::{basic::Worker, endpoint::Endpoint},
+    identity::{
+        basic::Worker,
+        endpoint::{Endpoint, Scheme},
+    },
     registry::{Generation, WorkerRegistry},
 };
 
@@ -21,10 +24,10 @@ use crate::{
 ///
 /// On a network address a trailing `@digits` is always a rank: the URL check
 /// refuses the suffix on a posted address. A socket path may end the same way
-/// by itself. There a query that writes a suffix names one path and selects
-/// only the worker whose URL writes it the same way: `w@0` and `w@00` are two
-/// sockets. A query without a suffix selects the worker at that path and the
-/// workers that carry the data-parallel rank their URL ends in.
+/// by itself. An IPC query names the socket path as written, including a
+/// numeric suffix: `w@0` and `w@00` are distinct sockets. It selects workers
+/// registered at that path and ranks whose stored base is that path. An exact
+/// logical rank URL selects that rank alone.
 ///
 /// The group is read from what is registered, never from the host's global
 /// DP setting: a rank exists in the registry or it does not, and a removal
@@ -36,6 +39,31 @@ pub fn find_workers_by_url<G: Generation>(
     registry: &WorkerRegistry<G>,
     url: &str,
 ) -> Vec<Arc<dyn Worker>> {
+    if let Some((Scheme::Ipc, path)) = Scheme::split_from(url.trim()) {
+        if path.is_empty() {
+            return Vec::new();
+        }
+        let same_path =
+            |address: &str| Scheme::split_from(address.trim()) == Some((Scheme::Ipc, path));
+        let mut group = Vec::new();
+        let mut exact_ranks = Vec::new();
+        for worker in registry.get_all() {
+            let spec = &worker.metadata().spec;
+            let ranked = spec.dp_rank.is_some() && spec.url_is_ranked();
+            let exact = same_path(worker.url());
+            if exact && ranked {
+                exact_ranks.push(worker);
+            } else if exact || ranked && spec.dp_base_url.as_deref().is_some_and(same_path) {
+                group.push(worker);
+            }
+        }
+        return if exact_ranks.is_empty() {
+            group
+        } else {
+            exact_ranks
+        };
+    }
+
     /// What follows an address's last `@`, as it is written: a rank reads
     /// `@0` and `@00` alike, a socket path does not.
     fn suffix_as_written(url: &str) -> Option<&str> {
@@ -237,6 +265,29 @@ mod tests {
         ] {
             assert_eq!(urls(&registry, query), selected, "{query}");
         }
+    }
+
+    #[test]
+    fn a_socket_base_with_digits_selects_its_ranks_and_an_exact_rank_still_selects_one() {
+        let registry = WorkerRegistry::new();
+        register(&registry, "ipc:///tmp/s@1", Some(0));
+        register(&registry, "ipc:///tmp/s@1", Some(1));
+        register(&registry, "ipc:///tmp/s@01", Some(0));
+        register(&registry, "ipc:///tmp/s@1@0", Some(0));
+
+        assert_eq!(
+            urls(&registry, "IPC:///tmp/s@1"),
+            ["ipc:///tmp/s@1@0", "ipc:///tmp/s@1@1"]
+        );
+        assert_eq!(urls(&registry, "ipc:///tmp/s@01"), ["ipc:///tmp/s@01@0"]);
+        // This address is both the first group's logical rank and a literal
+        // base for a different rank. An operation on the rank stays on it.
+        assert_eq!(urls(&registry, "ipc:///tmp/s@1@0"), ["ipc:///tmp/s@1@0"]);
+        assert_eq!(
+            urls(&registry, "ipc:///tmp/s@1@0@0"),
+            ["ipc:///tmp/s@1@0@0"]
+        );
+        assert!(urls(&registry, "ipc:///tmp/s").is_empty());
     }
 
     #[test]

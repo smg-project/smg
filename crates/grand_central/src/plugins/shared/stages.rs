@@ -29,12 +29,14 @@
 use std::sync::Arc;
 
 use super::config::Failure;
+#[cfg(feature = "controller")]
+use crate::document::spec::Digest;
 use crate::{
     document::spec::Needs,
     engine::{
         decision::{Decision, Target, Targets},
         framework::{DecisionScope, Filter, Picker, Scorer, TieBand},
-        view::{Candidate, Constraints, RequestFacts},
+        view::{Candidate, Constraints, RequestFacts, WorkerId},
     },
     stages::{
         lifecycle::Lifecycle,
@@ -147,6 +149,31 @@ pub trait Loaded: Send + Sync + 'static {
     }
 }
 
+/// What a loaded plugin shows an operator of itself: the controller's
+/// snapshot tells it, a row a plugin
+/// ([`plugins::shown`](crate::plugins::shown)). Each kind of this crate
+/// answers it off its own counters, by atomic reads alone: the read takes
+/// no lock and waits for no decision. The counts are of the decisions
+/// this process made.
+#[cfg(feature = "controller")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Shown {
+    /// The digest of the bytes the host handed at the load, and none of a
+    /// kind that is handed no bytes.
+    pub(crate) digest: Option<Digest>,
+    /// What stands of the plugin now. Each kind says what it counts.
+    pub(crate) instances: u32,
+    /// Calls that trapped.
+    pub(crate) traps: u64,
+    /// The budget hits the plugin ran out of under its own bounds: the
+    /// ones its breaker counts as failures.
+    pub(crate) budget_hits: u64,
+    /// Stages the plugin declined.
+    pub(crate) declines: u64,
+    /// Whether the plugin's breaker is open at the read.
+    pub(crate) breaker_open: bool,
+}
+
 /// One engine build's hold on a loaded plugin, as the validator asks it for
 /// the stage of a place: the adapters of this file over a binding of the
 /// place's own, with no fallback stage, under the failure word the document
@@ -216,9 +243,21 @@ impl<B: BoundPlugin> Forwards<B> {
     }
 }
 
+/// Whether the first target of `decision`'s pick names no worker. A
+/// controller lends such a pick with one issue alone: that of a pair's
+/// decode side it restored from a gateway's pages with the prefill ended
+/// there, whose record names no prefill worker.
+fn names_no_prefill(decision: &Decision) -> bool {
+    let first = decision.pick().and_then(|pick| pick.targets.first());
+    first.is_some_and(|first| first.id == WorkerId(0))
+}
+
 impl<B: BoundPlugin> Lifecycle for Forwards<B> {
+    /// An issue whose pick names no prefill worker is not forwarded
+    /// ([`names_no_prefill`]): no word of a plugin's contract reads such a
+    /// target. The plugin still hears that side's dispatch and its end.
     fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
-        if self.observes.contains(EventKind::Issued) {
+        if self.observes.contains(EventKind::Issued) && !names_no_prefill(decision) {
             self.bound.observe_issued(lease, decision);
         }
     }

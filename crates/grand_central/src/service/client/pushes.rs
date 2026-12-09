@@ -79,6 +79,12 @@ use crate::{
 /// reads the same pushes and answers each again. A reader that starts
 /// behind a push reads the last one first ([`Link::spec_pushes`]). The
 /// future is `Send` where `put` is.
+///
+/// **The engine's host is under a controller from the first poll.** Such a
+/// host hears no load report: its controller alone hears them. So a load
+/// limit of `engine` that reads a load report counts nothing there. Its
+/// series show no row of it, its log says no turn of it, and it holds no
+/// request that states no ticket.
 pub async fn apply_pushes(
     link: &Link,
     engine: &InProcess,
@@ -86,6 +92,7 @@ pub async fn apply_pushes(
     denied_headers: &[&str],
     mut put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration>,
 ) {
+    engine.asks_a_controller();
     let mut pushes = link.spec_pushes();
     while let Some(push) = pushes.next().await {
         let generation = push.generation;
@@ -118,21 +125,35 @@ fn taken(
     denied_headers: &[&str],
     put: &mut impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration>,
 ) -> Result<bool, SpecRejected> {
+    // A push its pass refuses is one document the engine was handed and
+    // refused: the engine counts it for its host's scrape. A `put` that
+    // refuses answers the engine's own apply, which counted it there.
+    let (next, document) =
+        passed(push, engine, catalog, denied_headers).inspect_err(|_| engine.spec_rejected())?;
+    let Some(spec) = next else {
+        return Ok(false);
+    };
+    put(document, spec)?;
+    Ok(true)
+}
+
+/// The pass of `push`'s document against the one `engine` runs
+/// ([`pushed_against`]): the generation it validated into, none where the
+/// engine runs that document already, and the document as read.
+fn passed(
+    push: &SpecPush,
+    engine: &InProcess,
+    catalog: &StageRegistry,
+    denied_headers: &[&str],
+) -> Result<(Option<AppliedSpec>, PolicySpec), SpecRejected> {
     let format = Format::named(&push.format).ok_or_else(|| {
         let named = &push.format;
         SpecRejected::Unreadable(format!("the format {named:?} is neither yaml nor json"))
     })?;
     // The handle is let go ahead of the apply: the standing document is the
     // engine's to free.
-    let (next, document) = {
-        let standing = engine.spec();
-        pushed_against(&standing, catalog, denied_headers, &push.document, format)?
-    };
-    let Some(spec) = next else {
-        return Ok(false);
-    };
-    put(document, spec)?;
-    Ok(true)
+    let standing = engine.spec();
+    pushed_against(&standing, catalog, denied_headers, &push.document, format)
 }
 
 /// A reader of a link's pushes on a blocking thread of its runtime: what a
@@ -166,6 +187,9 @@ impl PushReader {
         denied_headers: Vec<String>,
         put: impl FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration> + Send + 'static,
     ) -> Self {
+        // Said here, ahead of the reader's thread: the host's first
+        // request finds the word.
+        engine.asks_a_controller();
         let runtime = Handle::current();
         let (stop, stopped) = oneshot::channel::<()>();
         let (alive, gone) = oneshot::channel::<()>();

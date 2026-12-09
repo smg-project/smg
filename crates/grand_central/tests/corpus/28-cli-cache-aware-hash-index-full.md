@@ -30,7 +30,6 @@ profiles:
       - prefix-affinity:
           weight: 4
           threshold: 0
-          decay: 0.5
           temperature: 0.05
           accounting_ttl_ms: 200
           spill: { prefix_margin_tokens: 1024, uncached_credit: true }

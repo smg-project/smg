@@ -328,9 +328,9 @@ async fn the_typed_lifecycle_events_are_the_json_event_frames_byte_for_byte() {
 #[tokio::test]
 async fn the_terminal_event_keeps_its_key_order_with_the_moved_in_values() {
     let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-    emitter.set_original_request(
+    emitter.set_original_request(Arc::new(
         serde_json::from_value(json!({"model": "test-model", "input": "hi"})).unwrap(),
-    );
+    ));
     let (tx, _rx) = sse_channel();
     let (index, id) = emitter.allocate_output_index(OutputItemKind::Message);
     let item = json!({
@@ -524,7 +524,7 @@ async fn the_failed_final_object_keeps_the_items_the_error_and_the_usage() {
 #[tokio::test]
 async fn the_terminal_event_echoes_the_request_numbers_as_written() {
     let mut emitter = ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
-    emitter.set_original_request(
+    emitter.set_original_request(Arc::new(
         serde_json::from_value(json!({
             "model": "test-model",
             "input": "hi",
@@ -532,7 +532,7 @@ async fn the_terminal_event_echoes_the_request_numbers_as_written() {
             "top_p": 0.000001
         }))
         .unwrap(),
-    );
+    ));
     let (tx, mut rx) = sse_channel();
     emitter.emit_terminal(None, None, &tx).await.unwrap();
     let frame = rx
@@ -592,19 +592,19 @@ async fn signal_stream_startup_returns_sse_after_success() {
     );
 }
 
-/// A started stream's answer names the parser the barrier brought, as the
-/// chat answer it relays does; a start without one names none.
 #[tokio::test]
-async fn a_started_stream_names_the_parser_the_barrier_brought() {
-    for parser in [Some(HeaderValue::from_static("symphony")), None] {
+async fn a_started_stream_returns_the_session_id_under_the_issued_header_name() {
+    let name = http::HeaderName::from_static("x-talk");
+    let value = HeaderValue::from_static("0123");
+    for issued in [Some(IssuedHeader(name.clone(), value.clone())), None] {
+        let expected = issued.as_ref().map(|IssuedHeader(_, id)| id.clone());
         let (startup_tx, startup_rx) = stream_startup_channel();
         let (_sse_tx, sse_rx) = sse_channel();
         let mut startup = Some(startup_tx);
 
-        assert!(signal_stream_startup(&mut startup, Ok(parser.clone())));
-
+        assert!(signal_stream_startup(&mut startup, Ok(issued)));
         let response = await_stream_startup(startup_rx, sse_rx).await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers().get(symphony::HEADER), parser.as_ref());
+        assert_eq!(response.headers().get(&name), expected.as_ref());
     }
 }

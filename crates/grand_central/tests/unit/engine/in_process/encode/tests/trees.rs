@@ -52,10 +52,7 @@ impl RequestMaker for Entered<'_> {
     }
 
     fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
-        Some(TokenKey {
-            tokens: Cow::Borrowed(self.tokens),
-            marker: 0,
-        })
+        Some(TokenKey::of(Cow::Borrowed(self.tokens), 0))
     }
 }
 

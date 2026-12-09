@@ -438,6 +438,18 @@ impl PreProcessorConfig {
         })
     }
 
+    /// The (height, width) of a `size` that spells both and no shortest edge:
+    /// the exact size the reference's CLIP-style resize gives the image, the
+    /// aspect not kept. A side of zero is no size to resize to.
+    pub(crate) fn get_exact_size(&self) -> Option<(u32, u32)> {
+        let size = self.size.as_ref()?;
+        if size.contains_key("shortest_edge") {
+            return None;
+        }
+        let (height, width) = (*size.get("height")?, *size.get("width")?);
+        (height > 0 && width > 0).then_some((height, width))
+    }
+
     /// Get a scalar value from the `size` map, such as `shortest_edge` or
     /// `longest_edge`.
     pub(crate) fn get_size_value(&self, key: &str) -> Option<usize> {

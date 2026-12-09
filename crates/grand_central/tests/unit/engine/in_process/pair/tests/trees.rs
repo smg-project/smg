@@ -20,23 +20,32 @@
 
 use std::{
     borrow::Cow,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    },
 };
 
 use kv_index::TokenTree;
 
 use super::{affinity::kept_document, *};
-use crate::engine::TokenKey;
+use crate::engine::{
+    in_process::{
+        lent_trees::{tests::Host as TreesHost, EngineCaches, LentTrees},
+        membership::tests::Registry,
+    },
+    TokenKey,
+};
 
 /// What the trees of a prompt no side stored hold of it, a side.
 const NOBODY: [Vec<String>; 2] = [Vec::new(), Vec::new()];
 
 /// A host that keeps a token tree for a side of the model's pair, of the
 /// prompts it sent to that side's workers, and lends it for that side's
-/// phase alone, and none while `lends` is off. The gateway lends a tree
-/// for a single request's phase alone (`EngineCaches::token_tree`,
-/// `model_gateway/src/policies/lent_trees.rs`): a host of its own lends
-/// one a side.
+/// phase alone, and none while `lends` is off. The crate's own owner of
+/// lent trees lends a tree a side the same way, and a gateway lends
+/// through it (`EngineCaches::token_tree`,
+/// `crates/grand_central/src/engine/in_process/lent_trees.rs`).
 struct SideTrees {
     trees: [Option<Arc<TokenTree>>; 2],
     index: Option<Arc<ChainIndex>>,
@@ -68,11 +77,13 @@ impl overlap::CacheIndexes for SideTrees {
 /// A pair's request whose host names its entry in a token tree, its
 /// prompt's token ids behind a marker of `marker` ids, where `named`,
 /// and sends it to the pick's first target, where `sends`. It keeps the
-/// pages it was asked its entry by.
+/// pages it was asked its entry by. Where `unit` is above zero its ids
+/// are no token ids, and a page of them stands for that many tokens.
 struct Entered<'a> {
     asks: Asks<'a>,
     tokens: &'a [u32],
     marker: usize,
+    unit: u32,
     named: bool,
     sends: bool,
     asked: Mutex<Vec<usize>>,
@@ -89,10 +100,9 @@ impl RequestMaker for Entered<'_> {
 
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         self.asked.lock().push(page);
-        self.named.then_some(TokenKey {
-            tokens: Cow::Borrowed(self.tokens),
-            marker: self.marker,
-        })
+        let mut key = TokenKey::of(Cow::Borrowed(self.tokens), self.marker);
+        key.page_tokens = self.unit;
+        self.named.then_some(key)
     }
 
     fn sends_to(&self, _: &Target) -> bool {
@@ -195,6 +205,7 @@ impl Lent {
             asks,
             tokens,
             marker: 0,
+            unit: 0,
             named: true,
             sends: true,
             asked: Mutex::default(),
@@ -319,6 +330,37 @@ fn a_sides_match_is_counted_behind_its_keys_marker() {
     let first = stated(&keyed(4), 1);
     assert_eq!((first.blocks, first.of), (0, 4), "nobody was sent it");
     let next = stated(&keyed(8), 2);
+    assert_eq!((next.blocks, next.of), (4, 8));
+}
+
+/// A side's match is counted by the unit its key states
+/// ([`TokenKey::page_tokens`]): a host whose trees hold one page of two
+/// ids a block states the block's sixteen tokens a page. A prompt sent as
+/// four blocks behind a marker of one page is held as four blocks of its
+/// next turn's eight, and the pick states so. With no unit the same eight
+/// ids would be eight tokens, and no block.
+#[test]
+fn a_sides_match_is_counted_by_the_unit_its_key_states() {
+    let lent = Lent::of([Some(2); 2]);
+    let spec = lent.host.engine.spec();
+    // One page of a partition, then a page a block.
+    let paged = |blocks: u32| -> Vec<u32> { (9_000..9_002 + 2 * blocks).collect() };
+    let stated = |blocks: u32, seed| {
+        // The request is hashed and sized by its prompt alone.
+        let (prompt, seeds) = (tokens(1_000, blocks), HashSeeds::PLAIN);
+        let hashes = PromptHashes::under_document(&spec, Some(16), Some(&prompt), None, seeds);
+        let marked = |maker: &mut Entered<'_>| (maker.marker, maker.unit) = (2, 16);
+        let overlap = |host: &Host, maker: &Entered<'_>| {
+            let decided = host.engine.decide_without_lease(maker, Instant::now());
+            let pick = *decided.expect("a decision").0.pick().expect("a pick");
+            pick.overlap()
+        };
+        lent.asked_of(&hashes, &paged(blocks), seed, marked, overlap)
+            .0
+    };
+    let first = stated(4, 1);
+    assert_eq!((first.blocks, first.of), (0, 4), "nobody was sent it");
+    let next = stated(8, 2);
     assert_eq!((next.blocks, next.of), (4, 8));
 }
 
@@ -746,4 +788,107 @@ fn the_leasing_entries_walk_the_sides_trees_too() {
     let [(prefill, _), (decode, _)] = lent.workers(first);
     assert_eq!(lent.holders(&sent), [vec![prefill], vec![decode]]);
     assert_eq!(lent.recorded(), []);
+}
+
+/// The crate's own owner of the lent trees over a case's host.
+type Owner = LentTrees<TreesHost>;
+
+/// A host of four workers a side under `document`, whose engine reads the
+/// crate's own owner of the lent trees through the one object a host
+/// hands it ([`EngineCaches`]), with no index of cache events behind it:
+/// what a gateway's engine reads. The owner is made as a gateway makes
+/// it, by the document's own word that it reads sent prefixes
+/// ([`LentTrees::under`]). The host stands in a [`Lent`] for its asks:
+/// that one's own lender lends nothing here, and it holds no tree until a
+/// case reads the owner's.
+fn owned(document: PolicySpec) -> (Lent, Arc<Owner>, Arc<dyn overlap::CacheIndexes>) {
+    let host = host_of(document.clone(), 4, 4);
+    let spec = host.engine.spec();
+    let reads = spec.needs().sent_prefixes;
+    assert!(
+        reads,
+        "the document reads sent prefixes: its host makes the owner"
+    );
+    let cell = Arc::new(OnceLock::new());
+    let followed = Owner::under(&cell, document, reads, spec.block_size(), &Registry::new());
+    assert!(followed.is_none(), "no owner stood before");
+    let owner = Arc::clone(cell.get().expect("the owner"));
+    let caches = EngineCaches::<SideTrees, TreesHost>::of(None, cell, false);
+    let caches = Arc::new(caches.expect("the trees")) as Arc<dyn overlap::CacheIndexes>;
+    host.engine.affinity().set_indexes(Arc::clone(&caches));
+    let lender = Arc::new(SideTrees {
+        trees: [None, None],
+        index: None,
+        lends: AtomicBool::new(false),
+    });
+    let lent = Lent {
+        host,
+        trees: [None, None],
+        lender,
+    };
+    (lent, owner, caches)
+}
+
+/// The crate's own owner of the lent trees lends each side of a pair a
+/// token tree of the side's own. Under the stock pair document, whose
+/// sides alone read sent prefixes, a prompt sent to a pair is stored in
+/// the prefills' tree for the pair's prefill and in the decodes' tree for
+/// its decode, and in neither for the other's worker. The owner made a
+/// map a side for them, at the sides' asks. The entry is asked for once,
+/// by the owner's page. The tree of the model's single requests holds
+/// nothing, and the engine's own record of sent prefixes takes nothing.
+/// The prompt's next decisions read it in the sides' trees and go to that
+/// pair under any draw.
+#[test]
+fn the_crates_own_owner_lends_each_side_of_a_pair_its_tree() {
+    let (mut lent, owner, caches) = owned(aware());
+    assert_eq!(owner.side_maps(), 0, "no side asked yet");
+    let sent = tokens(1_000, 4);
+    let (first, pages) = lent.decide(&sent, 1);
+    assert_eq!(pages, [16], "asked once, by the owner's page");
+    assert_eq!(owner.side_maps(), 2, "a map a side");
+    // What the owner lends a side now is the tree the decision walked.
+    // The engine asks for a list's trees by the id its workers registered
+    // under, which no card of these workers states.
+    let registered = lent.host.prefills[0].model_id().to_owned();
+    let lends = |side| caches.token_tree(&registered, side);
+    lent.trees = [Phase::Prefill, Phase::Decode].map(lends);
+    let [(prefill, _), (decode, _)] = lent.workers(first);
+    assert_eq!(lent.holders(&sent), [vec![prefill], vec![decode]]);
+    let single = owner.token_tree(&registered);
+    assert_eq!(single.total_token_size(), 0, "no single request was sent");
+    assert_eq!(lent.recorded(), [], "a side in its tree writes no record");
+    for seed in 2..34 {
+        let (again, pages) = lent.decide(&sent, seed);
+        assert_eq!((again, pages.as_slice()), (first, &[16][..]), "seed {seed}");
+    }
+    assert_eq!(owner.side_maps(), 2, "the two maps stand");
+}
+
+/// Where no side of a pair reads sent prefixes the owner makes no side's
+/// map, so no pass goes over one. The document is the routing settings'
+/// plan of two families: a pair whose sides take turns, bound over the
+/// sides' phases, ahead of a single request's `cache_aware`. The single
+/// profile reads sent prefixes, so the owner stands. A pair's decision
+/// asks the maker for no entry and the owner for no side's tree.
+#[test]
+fn a_pair_whose_sides_read_no_sent_prefix_is_made_no_sides_map() {
+    let pair = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut document = pair.expect("the pair presets");
+    for binding in &mut document.bindings {
+        binding.matcher.phase = vec![Phase::Prefill, Phase::Decode];
+    }
+    let single = PolicySpec::preset("cache_aware").expect("a preset");
+    document.profiles.extend(single.profiles);
+    document.bindings.extend(single.bindings);
+    let (lent, owner, _) = owned(document);
+    let spec = lent.host.engine.spec();
+    for side in [Phase::Prefill, Phase::Decode] {
+        assert!(!spec.engine().side_reads_sent(MODEL, side), "{side:?}");
+    }
+    for seed in 1..9 {
+        let (_, pages) = lent.decide(&tokens(1_000, 4), seed);
+        assert!(pages.is_empty(), "no entry is asked for: {pages:?}");
+    }
+    assert_eq!(owner.side_maps(), 0, "no side asked for a tree");
 }

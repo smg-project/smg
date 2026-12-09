@@ -1,4 +1,4 @@
-//! Sticky sessions (design 4.3, 4.4 and 4.6): a binding's `sessions` rule and
+//! Sticky sessions (design 3.1 and 6): a binding's `sessions` rule and
 //! the session table it reads. A keyed request stays on the worker its key
 //! was placed on; the table is plugin state the lifecycle feeds (the pin is
 //! written at the commit, `on_dispatched`), keyed by the session's value
@@ -98,9 +98,10 @@ impl SessionSides {
 impl SessionRule {
     /// Whether a request that states no key of the rule is the rule's to
     /// place. No rule of this build places one: a rule pins a key and
-    /// counts a key's requests, and a document that asks a rule to issue a
-    /// session id is refused by that field's name. A rule that issued one
-    /// would answer yes here, on its own data. The engine asks this one
+    /// counts a key's requests. A rule that issues a session id places
+    /// none either. The id is one more source of its binding's key, so the
+    /// request it is issued to states a key, at its maker's word
+    /// (`RequestMaker::states_session_key`). The engine asks this one
     /// question where one pick decides a request with no key ahead of its
     /// making (`Engine::one_pick`): under a rule that answered yes, such a
     /// request is made and decided whole.
@@ -108,7 +109,7 @@ impl SessionRule {
     #[must_use]
     #[expect(
         clippy::unused_self,
-        reason = "the rule's own question: a rule that issues a session id answers it by its fields"
+        reason = "the rule's own question: a rule that placed such a request would answer it by its fields"
     )]
     pub(crate) const fn places_a_request_with_no_key(&self) -> bool {
         false
@@ -140,7 +141,10 @@ impl SessionRule {
 pub enum SessionVerdict {
     /// No sessions rule governed the decision, its rule placed a request of
     /// a key at its cap on another worker at the cap, or a full table gave
-    /// its key no room: its commit pins nothing.
+    /// its key no room: its commit pins nothing. The all-vetoed rule's
+    /// pick states it too: that pick pins no key. So does a shadow's
+    /// decision where a live one asks the table for a claim: a shadow
+    /// claims nothing.
     #[default]
     None,
     /// The pin was taken, or the key was placed by the rule: the commit
@@ -218,10 +222,10 @@ pub enum SessionExpiry {
     At(u64),
     /// At no instant: the key's rule has no TTL.
     Never,
-    /// No decision's read began the key's entry: a claim or a dispatch
-    /// made it where the table held none of the key. A decision's read
-    /// finds no pin there, and the first read that writes the key starts
-    /// it over.
+    /// A dispatch made the key's entry where the table held none of the
+    /// key, and gave it no end. A decision's read finds no pin there, and
+    /// the first read that writes the key starts it over. An entry a
+    /// claim makes has the end its decision's rule gives it.
     Unread,
 }
 
@@ -305,10 +309,16 @@ struct Entry {
     /// The instant the key's pins expire on the decision clock: its rule's
     /// first sweep at or after the end of its idle time, or an end another
     /// interval wrote less than one interval past that ([`Entry::touch`]).
-    /// `u64::MAX` under a rule without a TTL, and `0` until a read that
-    /// writes the key begins a life ([`SessionTable::lookup`]).
+    /// `u64::MAX` under a rule without a TTL. `0` in an entry a dispatch
+    /// made, until a read that writes the key starts it over
+    /// ([`SessionTable::lookup`]). A claim that makes the entry writes
+    /// its end ([`Entry::made_by_claim`]), and so does a gateway's stated
+    /// pin ([`SessionTable::restored`]).
     expires_at_micros: u64,
     /// The newest decision instant that set the expiry and recovery rule.
+    /// In an entry a stated pin made it is the instant of the last request
+    /// a gateway stated of the key, where no decision read the key since
+    /// ([`SessionTable::restored`]).
     touched_at_micros: u64,
     recovery: Recovery,
     /// The pin a decision's claim wrote before its commit; `WorkerId(0)`
@@ -359,12 +369,20 @@ struct Entry {
     ///
     /// The give-back reads it beside them ([`Entry::spare`]): a key gives
     /// its room back only where its oldest reader read at the caller's
-    /// instant.
+    /// instant, or where no read began its entry.
     ///
     /// `0` in an entry no read began, one a claim or a dispatch made
-    /// ([`SessionTable::slot`]). It stays `0` until a read that writes
-    /// the key begins a life ([`SessionTable::lookup`]): no word is
-    /// dropped there as an older life's.
+    /// ([`SessionTable::slot`]): no word is dropped there as an older
+    /// life's. It stays `0` until a read begins the key's life anew
+    /// ([`SessionTable::lookup`]): the first read of a dispatch's entry,
+    /// and the first read past the end of a claim's. A reader that states
+    /// no instant leaves `0` as well, so `0` alone does not say that a
+    /// claim made the entry ([`Entry::read_behind`]).
+    ///
+    /// `0` too in an entry a gateway's stated pin made
+    /// ([`SessionTable::restored`]), for that whole life: the entry has
+    /// an end, so no read begins a life in it while that end stands. No
+    /// word is ever dropped there, and the key gives no room back.
     oldest_reader_micros: u64,
     /// What the claim of record was written over, read while a claim
     /// stands. A decode call claims under the lease its pair's first
@@ -385,6 +403,13 @@ struct Entry {
     /// ([`Entry::spare`]). Calls at different instants are told by the
     /// dates. A claim call that finds pins its decision did not read is
     /// such a second call too, at any instant ([`SessionTable::claim`]).
+    /// So is a read behind the newest reader that leaves no date to tell
+    /// it by ([`Entry::read_behind`]). An entry no read began that stays
+    /// behind its claim's withdrawal is marked too
+    /// ([`Entry::outlasts_its_claim`]). So is one that stays where a walk
+    /// takes a pin of it ([`Entry::unpin`]). An entry a gateway's stated
+    /// pin made is marked from its first instant
+    /// ([`SessionTable::restored`]).
     /// One byte of the slot's padding.
     shared: bool,
 }
@@ -394,7 +419,7 @@ impl Entry {
         if now_micros < self.touched_at_micros {
             // A decision that read its clock ahead of another reads this
             // life behind it, and tells its words under its own instant.
-            self.read_under(now_micros);
+            self.read_behind(now_micros);
             return;
         }
         match rule.ttl_micros {
@@ -426,6 +451,44 @@ impl Entry {
         }
         self.touched_at_micros = now_micros;
         self.recovery = rule.recovery;
+    }
+
+    /// Takes a gateway's stated pin on `worker` by the rule of
+    /// [`SessionTable::restored`], and answers whether the key holds
+    /// `worker` behind it. `read` is the instant of the request the pin
+    /// was stated for, and `ends` the end that call counted for it.
+    #[cfg(feature = "controller")]
+    fn restored(&mut self, worker: WorkerId, read: u64, ends: u64, now_micros: u64) -> bool {
+        let stands = self.expires_at_micros > now_micros;
+        // An end of 0 is an entry a dispatch made, and no end that passed:
+        // a claim written there holds it until a read starts the key over.
+        let claimed = self.claim != WorkerId(0) && (stands || self.expires_at_micros == 0);
+        // A pin stated or read at least as late as this one. Two requests
+        // older than the clock both read at its start: the later end tells
+        // the later one.
+        let touched = self.touched_at_micros;
+        let later =
+            touched > read || (touched == read && (read != 0 || self.expires_at_micros >= ends));
+        // A life a decision began stands too.
+        let kept = stands && (self.oldest_reader_micros != 0 || later);
+        if claimed || kept {
+            return stands && self.holds(worker);
+        }
+        if stands && self.holds(worker) {
+            // The same pin, stated for a later request: its dates move.
+            self.touched_at_micros = read;
+            self.expires_at_micros = self.expires_at_micros.max(ends);
+            return true;
+        }
+        *self = Self {
+            pins: [worker, WorkerId(0)],
+            expires_at_micros: ends,
+            touched_at_micros: read,
+            // Its readers leave no date: the entry gives no room back.
+            shared: true,
+            ..Self::default()
+        };
+        true
     }
 
     /// Whether `id` is one of the key's two slots as written. The empty id
@@ -530,12 +593,56 @@ impl Entry {
         }
     }
 
+    /// The entry a claim makes where the table holds none of its key
+    /// ([`SessionTable::claim`]). It takes what a read writes under the
+    /// decision's `rule` at `at` ([`Entry::touch`]): its end, its recovery
+    /// and its newest reader's instant. So the key's pin is read to that
+    /// end, as a gateway's sticky map keeps the entry its selection wrote
+    /// for a whole idle time.
+    ///
+    /// It takes no reader's date: no read began it, and each word is
+    /// taken there in the order it comes ([`SessionTable::slot`]). A
+    /// claim that states no instant (`0`) counts the idle time from that
+    /// instant. Under a rule without a TTL the entry of such a claim
+    /// reads as one two calls read ([`Entry::shared`]).
+    fn made_by_claim(at: u64, rule: &SessionRule) -> Self {
+        let mut entry = Self::default();
+        entry.touch(at, rule);
+        entry
+    }
+
     /// A decision that tells its words under `date` read this life of the
     /// key: the oldest reader's date falls to it where it is older.
     fn read_under(&mut self, date: u64) {
         if date < self.oldest_reader_micros {
             self.oldest_reader_micros = date;
         }
+    }
+
+    /// A read at `date`, behind the entry's newest reader
+    /// ([`Entry::touch`]): the oldest reader's date falls to it
+    /// ([`Self::read_under`]). Two such reads leave no date that tells
+    /// them. One reads an entry no read began, which keeps no reader's
+    /// date. The other states no instant (`0`), and the life then reads
+    /// as one no read began. The entry itself says that a second call
+    /// read it ([`Entry::shared`]): it gives no room back behind that
+    /// read ([`Entry::spare`]).
+    ///
+    /// Written with no branch. The read that renews a pin holds this
+    /// code, and a branch here cost that read one instruction.
+    fn read_behind(&mut self, date: u64) {
+        self.shared |= self.oldest_reader_micros == 0 || date == 0;
+        self.read_under(date);
+    }
+
+    /// The entry stays behind the withdrawal of a claim that no worker
+    /// replaced ([`SessionTable::move_claim`]). An entry no read began
+    /// gives its room back at that withdrawal or at no call. A later
+    /// caller is the entry's newest reader by its own read, and the
+    /// dates say nothing of the readers before it. So the entry that
+    /// stays says it (`shared`).
+    fn outlasts_its_claim(&mut self) {
+        self.shared |= self.oldest_reader_micros == 0;
     }
 
     /// Whether a word dated `at` comes from an older life of the key: it
@@ -564,6 +671,15 @@ impl Entry {
         } else {
             id
         }
+    }
+
+    /// Whether the key holds a pin, no claim stands on it and none is tied
+    /// to another ([`Over::None`]). A dispatch on a pin of such a key
+    /// writes nothing ([`SessionTable::dispatched`]): it finds no claim to
+    /// confirm or withdraw, and the worker it names is held.
+    #[cfg(feature = "in-process")]
+    fn settled(&self) -> bool {
+        self.claim == WorkerId(0) && self.over == Over::None && self.pins != [WorkerId(0); 2]
     }
 
     /// A dispatch to `worker` confirms the claim on it: the mark goes and
@@ -804,7 +920,12 @@ impl Entry {
     /// ([`SessionTable::lookup`]). The idle keys' pass reclaims it, and so
     /// does a call that leaves it no worker where no other call read it
     /// ([`SessionTable::move_claim`], [`SessionTable::unplaced`]).
+    ///
+    /// An entry no read began that stays behind a pin this walk took is
+    /// marked ([`Entry::shared`]). A request that followed that pin left
+    /// no date there, and its dispatch may come yet.
     fn unpin(&mut self, workers: &[WorkerId]) -> bool {
+        let before = self.pins;
         let held = self.pins[0] != WorkerId(0);
         // A first claim its lease's dispatch withdrew is put back while
         // the pin that stayed stands, and on a worker the table knows.
@@ -819,6 +940,7 @@ impl Entry {
         if workers.contains(&self.pins[0]) {
             self.pins = [self.pins[1], WorkerId(0)];
         }
+        self.shared |= self.pins != before && self.oldest_reader_micros == 0;
         !held || self.pins[0] != WorkerId(0)
     }
 
@@ -836,18 +958,35 @@ impl Entry {
     /// reader both read at `at`, and no second read of it (`shared`).
     /// Such a key gives its room back ([`SessionTable::move_claim`],
     /// [`SessionTable::unplaced`]) where no life began behind the
-    /// call's read ([`SessionTable::gives_back`]). A life that another
-    /// call read stays, at another instant or at this one: that call's
-    /// claim or dispatch is written into the life it read. A call that
-    /// states no instant (`0`) gives nothing back.
-    fn spare(&self, at: u64) -> bool {
+    /// call's read: `past` says so ([`SessionTable::gives_back`]). A life
+    /// that another call read stays, at another instant or at this one:
+    /// that call's claim or dispatch is written into the life it read. A
+    /// call that states no instant (`0`) gives nothing back.
+    ///
+    /// An entry a claim made has no oldest reader's date
+    /// ([`Entry::made_by_claim`]). It passes at the withdrawal of the
+    /// claim that made it, where no other call read it. A read at a later
+    /// instant moved the newest reader's instant. A read at that instant
+    /// or behind it left the mark ([`Entry::touch`]). Where it stays
+    /// behind that withdrawal it is marked, and passes for no later
+    /// caller ([`Entry::outlasts_its_claim`]). Where a dispatch wrote a
+    /// pin there, it is left with no worker again only behind a walk
+    /// that took a pin of it, and that walk marks it ([`Entry::unpin`]).
+    /// An entry a stated pin made is marked as it is written
+    /// ([`SessionTable::restored`]): it passes for no caller.
+    ///
+    /// `past` is not asked of such an entry: the call that made it read
+    /// it, so it is no life begun behind that call's read. A life whose
+    /// date a reader at no instant left at `0` reads the same. Under a
+    /// rule without a TTL that read marked it, so it passes for no caller.
+    fn spare(&self, at: u64, past: impl FnOnce() -> bool) -> bool {
         !self.shared
             && self.pins == [WorkerId(0); 2]
             && self.claim == WorkerId(0)
             && self.expires_at_micros == u64::MAX
             && at != 0
             && self.touched_at_micros == at
-            && self.oldest_reader_micros == at
+            && ((self.oldest_reader_micros == at && past()) || self.oldest_reader_micros == 0)
     }
 }
 
@@ -911,11 +1050,16 @@ const KEYS: usize = 4_194_304;
 /// one reader asks before a key gives its room back, which writes the count.
 #[derive(Debug, Default)]
 #[repr(align(128))]
-struct Held(AtomicUsize, AtomicU64);
+struct Held {
+    /// The count of keys.
+    keys: AtomicUsize,
+    /// The table's one instant.
+    instant: AtomicU64,
+}
 
 /// How long a worker that left keeps its pins where no rule says a TTL:
 /// four hours, the TTL a rule takes where its document names none.
-pub const ABSENT_WORKER_PIN_TTL_MICROS: u64 = 14_400 * 1_000_000;
+pub(crate) const ABSENT_WORKER_PIN_TTL_MICROS: u64 = 14_400 * 1_000_000;
 
 /// The most workers a table holds as absent ([`SessionTable::left`]): past
 /// it the one that left first is forgotten at once, so the list is bounded
@@ -945,8 +1089,8 @@ pub struct SessionTable {
     /// The keys the table holds: a key is counted before its entry is made
     /// and given back behind the walk that takes it, each under its shard's
     /// mutex, so the count is never under the entries. Beside it, in the
-    /// same block, the instant at or before which no call gives room back
-    /// ([`Held`]).
+    /// same block, the instant at or before which no call gives back the
+    /// room of a life a read began ([`Held`]).
     held: Held,
     /// The decision clock at the next sweep, of the idle keys or of a
     /// worker that left: `u64::MAX` while neither is owed.
@@ -1129,26 +1273,46 @@ impl SessionTable {
     /// An entry a claim or a dispatch makes is one no read began. It has
     /// no reader's date ([`Entry::oldest_reader_micros`]): no word is
     /// dropped there as an older life's, and each is taken in the order
-    /// it comes, as a gateway's sticky map takes each write. A decision's
-    /// read finds no pin in it, and the first read that writes the key
-    /// starts it over ([`Self::lookup`], [`SessionExpiry::Unread`]). A
-    /// claim call reads its pins as they stand.
+    /// it comes, as a gateway's sticky map takes each write. A dispatch's
+    /// entry has no end: a decision's read finds no pin in it, and the
+    /// first read that writes the key starts it over ([`Self::lookup`],
+    /// [`SessionExpiry::Unread`]). A claim's entry takes its end from its
+    /// decision's rule, and a read before that end finds its pin
+    /// ([`Self::slot_laid`]). A claim call reads its pins as they stand.
+    ///
+    /// An entry a gateway's stated pin makes has no reader's date either,
+    /// and an end: a decision's read finds its pin ([`Self::restored`]).
     ///
     /// Writers of different shards that race for the last room each take
     /// it: the table can stand past [`KEYS`] by a key a shard at the most.
     /// Always inlined: it stands on the pin's path of every keyed decision.
     #[inline(always)]
     fn slot<'a>(&self, shard: &'a mut FxHashMap<u64, Entry>, key: u64) -> Option<&'a mut Entry> {
+        self.slot_laid(shard, key, Entry::default)
+    }
+
+    /// [`Self::slot`] with the entry a key new to the table takes: `laid`
+    /// is asked where the table has room for the key, and nowhere else.
+    /// A read and a dispatch lay the default entry. A claim lays one with
+    /// the end its decision's rule gives ([`Entry::made_by_claim`]).
+    /// Always inlined, as [`Self::slot`] is.
+    #[inline(always)]
+    fn slot_laid<'a>(
+        &self,
+        shard: &'a mut FxHashMap<u64, Entry>,
+        key: u64,
+        laid: impl FnOnce() -> Entry,
+    ) -> Option<&'a mut Entry> {
         match shard.entry(key) {
             hash_map::Entry::Occupied(held) => Some(held.into_mut()),
             hash_map::Entry::Vacant(free) => {
                 // A full table refuses by a read alone, and a key that
                 // enters writes the count once: no writer tries twice.
-                if self.held.0.load(Ordering::Relaxed) >= KEYS {
+                if self.held.keys.load(Ordering::Relaxed) >= KEYS {
                     return None;
                 }
-                self.held.0.fetch_add(1, Ordering::Relaxed);
-                Some(free.insert(Entry::default()))
+                self.held.keys.fetch_add(1, Ordering::Relaxed);
+                Some(free.insert(laid()))
             }
         }
     }
@@ -1174,8 +1338,8 @@ impl SessionTable {
         let Some(entry) = self.slot(&mut shard, key) else {
             // No row holds this read: a life the key begins at this
             // instant, once room is back, is another decision's.
-            if self.held.1.load(Ordering::Relaxed) < now_micros {
-                self.held.1.fetch_max(now_micros, Ordering::Relaxed);
+            if self.held.instant.load(Ordering::Relaxed) < now_micros {
+                self.held.instant.fetch_max(now_micros, Ordering::Relaxed);
             }
             return [WorkerId(0); 2];
         };
@@ -1218,6 +1382,9 @@ impl SessionTable {
     /// dispatch is then written into the life its call read. A call that
     /// states no instant (`0`) lowers nothing. An entry the call makes
     /// itself takes no reader's date: no read began it ([`Self::slot`]).
+    /// It takes its end and its recovery from `rule`, the decision's, at
+    /// `at` ([`Entry::made_by_claim`]). A read before that end finds the
+    /// pin the call wrote, or the one its decision's dispatch writes.
     ///
     /// The pin and the claim of record take the id that stands for the
     /// worker ([`Self::stands`]): the decision read its rows ahead of this
@@ -1251,13 +1418,15 @@ impl SessionTable {
         seen: SessionPins,
         target: WorkerId,
         at: u64,
+        rule: &SessionRule,
     ) -> Claim {
         let key = key.get();
         if key == 0 || target == WorkerId(0) {
             return Claim::Standing(target, seen);
         }
         let mut shard = self.shard(key).lock();
-        let Some(entry) = self.slot(&mut shard, key) else {
+        let laid = || Entry::made_by_claim(at, rule);
+        let Some(entry) = self.slot_laid(&mut shard, key, laid) else {
             return Claim::NoRoom;
         };
         // A read of the key's life as it stands, whatever the answer. A
@@ -1415,9 +1584,13 @@ impl SessionTable {
             // A key the withdrawal leaves with no worker under a rule
             // without a TTL gives its room back here, under the lock held,
             // where the claim's decision alone read it.
-            if target == WorkerId(0) && self.gives_back(entry, at) {
-                shard.remove(&key);
-                self.held.0.fetch_sub(1, Ordering::Relaxed);
+            if target == WorkerId(0) {
+                if self.gives_back(entry, at) {
+                    shard.remove(&key);
+                    self.held.keys.fetch_sub(1, Ordering::Relaxed);
+                } else {
+                    entry.outlasts_its_claim();
+                }
             }
             return SessionVerdict::Pinned;
         }
@@ -1456,7 +1629,7 @@ impl SessionTable {
             .is_some_and(|entry| self.gives_back(entry, now_micros))
         {
             shard.remove(&key);
-            self.held.0.fetch_sub(1, Ordering::Relaxed);
+            self.held.keys.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -1469,8 +1642,13 @@ impl SessionTable {
     /// writes its instant ([`Held`]), and a call at or before that
     /// instant gives nothing back. Asked under the key's shard, so a
     /// walk of that shard is read behind its store.
+    ///
+    /// An entry a claim made is not asked that instant: the claim call
+    /// read it. A decision's claim makes one behind a read a full table
+    /// refused or a row a walk took out, where the instant stands no
+    /// earlier than the claim's own.
     fn gives_back(&self, entry: &Entry, at: u64) -> bool {
-        entry.spare(at) && at > self.held.1.load(Ordering::Relaxed)
+        entry.spare(at, || at > self.held.instant.load(Ordering::Relaxed))
     }
 
     /// A decode call read `key` at `at`, its own instant, under the lease
@@ -1567,9 +1745,12 @@ impl SessionTable {
     /// lease ([`Self::told_under`]). That lease's dispatch on the call's
     /// worker withdraws the first claim, as a decision's commit elsewhere
     /// withdraws its claim: the key holds the worker the request went to,
-    /// alone. That lease's dispatch on the first claim's worker by its
-    /// first pick's own word, behind a call that was taken back, withdraws
-    /// the call's claim. Any other dispatch leaves both, and they read as
+    /// alone. The table knows that lease by the call's worker and the
+    /// claim's date: another request's dispatch there reads as its own
+    /// where it states no instant or is dated alike. That lease's
+    /// dispatch on the first claim's worker by its first pick's own word,
+    /// behind a call that was taken back, withdraws the call's claim. Any
+    /// other dispatch leaves both, and they read as
     /// any pin and claim from then on: so does one that comes between the
     /// call's claim and its dating. A request that followed the first
     /// claim's pin ahead of its withdrawal and is sent there puts the pin
@@ -1735,10 +1916,12 @@ impl SessionTable {
     /// and a dispatch names the id its lease was issued on, so the worker
     /// may have been registered again since. Each write of a worker's id
     /// asks, under its shard's lock: a claim, a pair's moved claim, a
-    /// respill's move and the commit. A moved claim, a respill's move and
-    /// the commit ask ahead of every line of their own, and a claim asks
-    /// ahead of its read of the pins against the ones its decision read
-    /// ([`Self::claim`]). The pins are read first: a worker among them
+    /// respill's move, the commit and a pin a gateway states. A moved
+    /// claim, a respill's move and the commit ask ahead of every line of
+    /// their own, and a claim asks ahead of its read of the pins against
+    /// the ones its decision read ([`Self::claim`]). A stated pin asks
+    /// behind its slot, ahead of its reads of the pins (`Self::restored`,
+    /// a served controller's). The pins are read first: a worker among them
     /// costs no read of the renames' count. A write whose target is a pin
     /// as written asks nothing here, whatever a rename's walk has yet to
     /// reach: it adds no pin. It puts the pins in another order or
@@ -1820,8 +2003,8 @@ impl SessionTable {
         if left != 0 {
             // Written under the shard's lock: a give-back of one of its
             // keys reads it behind this store.
-            self.held.1.fetch_max(left_micros, Ordering::Relaxed);
-            self.held.0.fetch_sub(left, Ordering::Relaxed);
+            self.held.instant.fetch_max(left_micros, Ordering::Relaxed);
+            self.held.keys.fetch_sub(left, Ordering::Relaxed);
             let kept = keys.len();
             if kept < keys.capacity() / 4 {
                 keys.shrink_to(2 * kept);
@@ -1975,6 +2158,118 @@ impl SessionTable {
         }
     }
 
+    /// What an operator's read tells of `key` at `now_micros`: the pins a
+    /// decision at that instant finds ([`Self::pins_at`]), and how long
+    /// ago a decision last read the key, in microseconds. Of a key a
+    /// stated pin made and no decision read since, it is how long ago its
+    /// gateway last sent a request of it ([`Self::restored`]). Where that
+    /// request is older than the table's clock it is the clock's age: a
+    /// lower bound. None where the key holds no pin there: a key the table
+    /// does not hold, one past its end, and one whose two slots are empty.
+    /// Nothing is written, as at [`Self::pins_at`]: the key's idle time is
+    /// not renewed, no entry is made and no sweep runs. One hold of the
+    /// key's shard, for one lookup.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn told_at(&self, key: Session, now_micros: u64) -> Option<(SessionPins, u64)> {
+        let key = key.get();
+        let shard = self.shard(key).lock();
+        let entry = shard.get(&key)?;
+        let pinned = entry.expires_at_micros > now_micros && entry.pins != [WorkerId(0); 2];
+        pinned.then(|| {
+            let idle = now_micros.saturating_sub(entry.touched_at_micros);
+            (entry.pins, idle)
+        })
+    }
+
+    /// A pin a gateway states for `key`: the key's requests went to
+    /// `worker`, the last one `idle_micros` ago. A controller that took
+    /// the lead hears it so, where its table took none of the key's
+    /// decisions. The key then holds `worker` as its one pin, read last
+    /// at that instant. Its end is the one `ends` gives from there: a
+    /// rule's idle time and its sweep interval. The key's own rule is not
+    /// known ahead of a decision, and the first decision that reads the
+    /// key renews it under its own ([`Self::lookup`]).
+    ///
+    /// The pin is written where no life a decision began stands at
+    /// `now_micros`: a key the table does not hold, an entry a dispatch
+    /// made ([`Self::slot`]), a life past its end that no sweep has taken yet,
+    /// which a read at this instant would start over ([`Self::lookup`]),
+    /// and a pin an earlier call wrote for an earlier request. A life a
+    /// decision began stands while it lasts, and so does a claim. Where
+    /// that read dates the life it begins, this write dates none: a late
+    /// word of the life past its end is taken in the written entry, as in
+    /// any entry no read began.
+    ///
+    /// The entry keeps no reader's date for its whole life, as one no read
+    /// began keeps none ([`Entry::oldest_reader_micros`]): its end stands,
+    /// so no read begins a life in it. No word is dropped there as an
+    /// older life's, and the key gives no room back ([`Entry::spare`]).
+    /// Its readers leave no date, so the entry is written with the mark
+    /// of one that a second call read ([`Entry::shared`]).
+    ///
+    /// A decision's read of such an entry writes its instant there and
+    /// nothing that tells it from a stated one ([`Entry::touch`]). So the
+    /// read stands as a pin stated at its instant does: over a pin stated
+    /// for a request no later. A pin stated for a later request is written
+    /// over it, where no claim stands. Where the key holds that worker
+    /// already, the entry's two dates move and nothing else, and its end
+    /// moves forward alone.
+    ///
+    /// An entry a claim made has an end and no reader's date as well
+    /// ([`Entry::made_by_claim`]). It stands as a pin stated at its
+    /// claim's instant does: over a pin stated for a request no later.
+    ///
+    /// A request older than the table's clock reads at the clock's start.
+    /// Of two such pins the one whose end is later stands: the ends tell
+    /// two requests apart that lie a sweep's interval apart, and under a
+    /// rule with no idle time the first stated stands. The ends order two
+    /// such requests only where both calls hand the same idle time and
+    /// interval, as the calls under one document do.
+    ///
+    /// `worker` is read by the id that stands for it, asked under the
+    /// key's lock as each write of a worker's id asks ([`Self::stands`]).
+    /// So a worker registered again behind its caller's test of the id is
+    /// the key's pin under its new id, and a key that holds it so keeps
+    /// its other pin.
+    ///
+    /// Answers whether the key holds `worker` behind the call, written
+    /// here or held already. It holds none of a pin past its end, the
+    /// first sweep at or after the end of its idle time, nor of a key a
+    /// full table has no room for.
+    #[cfg(feature = "controller")]
+    pub(crate) fn restored(
+        &self,
+        key: Session,
+        worker: WorkerId,
+        idle_micros: u64,
+        now_micros: u64,
+        (ttl_micros, sweep_micros): (Option<u64>, u64),
+    ) -> bool {
+        let key = key.get();
+        if key == 0 || worker == WorkerId(0) {
+            return false;
+        }
+        // The end of the idle time is counted from this instant: the clock
+        // can be younger than the time the pin idled.
+        let ends = ttl_micros.map_or(u64::MAX, |ttl| {
+            let idle_ends = now_micros.saturating_add(ttl).saturating_sub(idle_micros);
+            SessionRule::sweep_at_or_after(sweep_micros, idle_ends)
+        });
+        if ends <= now_micros {
+            return false;
+        }
+        let read = now_micros.saturating_sub(idle_micros);
+        let mut shard = self.shard(key).lock();
+        let Some(entry) = self.slot(&mut shard, key) else {
+            return false;
+        };
+        // The id that stands for the page's worker: its caller tested the
+        // page's id ahead of this lock, and the worker may have been
+        // registered again since.
+        let worker = self.stands(entry, worker);
+        entry.restored(worker, read, ends, now_micros)
+    }
+
     /// The pins of `key` for a decision at `now_micros` that follows one of
     /// them, under one lock: a key that holds a pin and is not past its end
     /// is touched as at [`Self::lookup`]. Of any other key nothing is
@@ -1997,6 +2292,64 @@ impl SessionTable {
             }
             _ => [WorkerId(0); 2],
         }
+    }
+
+    /// The pins of `key` where the key stands settled ([`Entry::settled`]),
+    /// with nothing written, as at [`Self::pins_at`]. A key that is not
+    /// settled reads as no pins. No instant is asked: a key that holds no
+    /// entry costs its reader no clock read, and one past its end is
+    /// refused by the renewal behind this read ([`Self::renew_followed`]).
+    /// A decision that follows one of these pins is issued no lease under
+    /// a document whose session table alone takes a word of one: its
+    /// dispatch is told all the same ([`Self::followed_sent`]), and writes
+    /// nothing while the key stands as this read found it.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn pins_settled(&self, key: Session) -> SessionPins {
+        let key = key.get();
+        match self.shard(key).lock().get(&key) {
+            Some(entry) if entry.settled() => entry.pins,
+            _ => [WorkerId(0); 2],
+        }
+    }
+
+    /// Renews `key` for a decision at `now_micros` that follows one of the
+    /// pins `seen`, which it read settled ([`Self::pins_settled`]): the
+    /// key is touched as [`Self::pins_renewed`] touches it. `false`, with
+    /// nothing written, where the key no longer stands settled with those
+    /// pins or is past its end: its life ended, or another call wrote it
+    /// between the two reads, and the decision is the whole pass's.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn renew_followed(
+        &self,
+        key: Session,
+        now_micros: u64,
+        rule: &SessionRule,
+        seen: SessionPins,
+    ) -> bool {
+        let key = key.get();
+        match self.shard(key).lock().get_mut(&key) {
+            Some(entry)
+                if entry.expires_at_micros > now_micros
+                    && entry.settled()
+                    && entry.pins == seen =>
+            {
+                entry.touch(now_micros, rule);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The dispatch of a request that followed a pin of `key` under no
+    /// lease ([`Self::renew_followed`]): [`Self::dispatched`] as that
+    /// request's lease would say it, under the verdict of a pin taken, on
+    /// the pin's `worker` and dated `at`, the follow's instant. It writes
+    /// nothing while the key stands as the follow read it. Where a claim
+    /// took the pin's place since, the worker joins the key's pins again
+    /// by the key's recovery: the key was served there.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn followed_sent(&self, key: Session, worker: WorkerId, at: u64) {
+        self.dispatched(key, SessionVerdict::Pinned, worker, at);
     }
 
     /// The sweep a renewing read owes where no pass of the table's host
@@ -2033,7 +2386,7 @@ impl SessionTable {
 
     /// Keys the table holds, by its count: no shard is locked.
     pub fn len(&self) -> usize {
-        self.held.0.load(Ordering::Relaxed)
+        self.held.keys.load(Ordering::Relaxed)
     }
 
     pub fn is_empty(&self) -> bool {

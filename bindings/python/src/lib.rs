@@ -559,15 +559,19 @@ struct Router {
     control_plane_auth: Option<PyControlPlaneAuthConfig>,
     cors_allowed_origins: Vec<String>,
     debug_headers: bool,
+    decode_dp_aware: bool,
+    decode_engine_count: Option<usize>,
     decode_expected_workers: Option<usize>,
     decode_min_ready_percent: Option<u8>,
     decode_min_ready_workers: Option<usize>,
     decode_policy: Option<PolicyType>,
     decode_selector: HashMap<String, String>,
     decode_urls: Option<Vec<String>>,
+    decode_zmq_engine_count: Option<usize>,
     disable_circuit_breaker: bool,
     disable_health_check: bool,
     disable_load_monitoring: bool,
+    disable_pd_admission: bool,
     disable_retries: bool,
     disable_tokenizer_autoload: bool,
     /// The `discovery` mapping, read by the same rules as
@@ -581,17 +585,22 @@ struct Router {
     drain_settle_secs: u64,
     enable_igw: bool,
     enable_mesh: bool,
+    enable_responses_websocket: bool,
     enable_rl: bool,
     enable_trace: bool,
     enable_wasm: bool,
+    encode_dp_aware: bool,
+    encode_engine_count: Option<usize>,
     encode_policy: Option<PolicyType>,
     encode_selector: HashMap<String, String>,
     encode_urls: Option<Vec<(String, Option<u16>)>>,
+    engine_count: Option<usize>,
     engine_metrics: bool,
     epd_disaggregation: bool,
     eviction_interval_secs: u64,
     grand_central: String,
     grand_central_address: Option<String>,
+    grand_central_ca_cert_path: Option<String>,
     grouped_dp_sticky: String,
     grpc_request_timeout_secs: u64,
     header_read_timeout_secs: u64,
@@ -640,6 +649,9 @@ struct Router {
     mesh_tls_key: Option<String>,
     mm_allow_private_media_hosts: bool,
     mm_allowed_media_domains: Option<Vec<String>>,
+    mm_fetch_initial_backoff_ms: Option<u64>,
+    mm_fetch_max_backoff_ms: Option<u64>,
+    mm_fetch_max_retries: Option<u32>,
     mm_fetch_timeout_ms: Option<u64>,
     mm_per_request_image_limit: Option<usize>,
     mm_pixel_cache_mb: Option<usize>,
@@ -658,14 +670,14 @@ struct Router {
     overlap_decay: f32,
     overload_token_usage_threshold: f32,
     pairing_protocol_label: String,
-    /// `symphony` (the default) or `legacy`: which parser reads a chat completion's output.
-    parser: String,
     pd_admission_wait_secs: u64,
     pd_disaggregation: bool,
     pd_pairing_mode: String,
     policy_spec: Option<String>,
     postgres_config: Option<PyPostgresConfig>,
     power_of_two_load_metric: String,
+    prefill_dp_aware: bool,
+    prefill_engine_count: Option<usize>,
     prefill_expected_workers: Option<usize>,
     prefill_max_inflight_requests_per_worker: i32,
     prefill_min_ready_percent: Option<u8>,
@@ -731,6 +743,8 @@ struct Router {
     tenant_rate_limit_config: Option<String>,
     tenant_rate_limit_enabled: bool,
     tenant_token_metrics_enabled: bool,
+    tls_client_auth: Option<String>,
+    tls_client_ca_paths: Vec<String>,
     tokenizer_cache_enable_l0: bool,
     tokenizer_cache_enable_l1: bool,
     tokenizer_cache_l0_max_entries: usize,
@@ -738,6 +752,7 @@ struct Router {
     tokenizer_cache_l1_max_memory: usize,
     tokenizer_path: Option<String>,
     tool_call_parser: Option<String>,
+    trust_remote_code: bool,
     trust_tenant_header: bool,
     upstream_http2: bool,
     upstream_pool_idle_timeout_secs: u64,
@@ -759,7 +774,6 @@ struct Router {
     worker_warmup_share: f32,
     worker_warmup_thin_ratio: f32,
     worker_wedge_secs: u64,
-    /// DP engines per startup ZMQ worker (grouped worker; None/1 = ungrouped).
     zmq_engine_count: Option<usize>,
     /// Seconds any one stage of a ZMQ engine's startup handshake may stay
     /// silent; it alone covers the engine's init between HELLO and READY.
@@ -1343,13 +1357,6 @@ impl Router {
             otlp_traces_endpoint: self.otlp_traces_endpoint.clone(),
         });
 
-        let parser = config::ParserChoice::parse(&self.parser).ok_or_else(|| {
-            config::ConfigError::InvalidValue {
-                field: "parser".to_string(),
-                value: self.parser.clone(),
-                reason: "expected legacy or symphony".to_string(),
-            }
-        })?;
         let history_backend = match self.history_backend {
             HistoryBackendType::Memory => config::HistoryBackend::Memory,
             HistoryBackendType::None => config::HistoryBackend::None,
@@ -1437,6 +1444,11 @@ impl Router {
             .connection_mode(self.connection_mode)
             .startup_worker_runtime_type(startup_worker_runtime_type)
             .zmq_engine_count(self.zmq_engine_count)
+            .decode_zmq_engine_count(self.decode_zmq_engine_count)
+            .engine_count(self.engine_count)
+            .prefill_engine_count(self.prefill_engine_count)
+            .decode_engine_count(self.decode_engine_count)
+            .encode_engine_count(self.encode_engine_count)
             .zmq_startup_timeout_secs(self.zmq_startup_timeout_secs)
             .max_payload_size(self.max_payload_size)
             .request_timeout_secs(self.request_timeout_secs)
@@ -1464,6 +1476,7 @@ impl Router {
             .load_monitor_interval_secs(self.load_monitor_interval)
             .load_monitor_interval_ms(self.load_monitor_interval_ms)
             .pd_admission_wait_secs(self.pd_admission_wait_secs)
+            .disable_pd_admission(self.disable_pd_admission)
             .max_concurrent_requests(self.max_concurrent_requests)
             .queue_size(self.queue_size)
             .queue_timeout_secs(self.queue_timeout_secs)
@@ -1511,7 +1524,6 @@ impl Router {
                 l1_max_memory: self.tokenizer_cache_l1_max_memory,
             })
             .disable_tokenizer_autoload(self.disable_tokenizer_autoload)
-            .parser(parser)
             .history_backend(history_backend)
             .memory_config(config::MemoryConfig {
                 max_responses: self.history_memory_max_responses,
@@ -1548,6 +1560,7 @@ impl Router {
             .maybe_model_path(self.model_path.as_ref())
             .maybe_tokenizer_path(self.tokenizer_path.as_ref())
             .maybe_chat_template(self.chat_template.as_ref())
+            .trust_remote_code(self.trust_remote_code)
             .model_aliases(self.model_aliases.clone())
             .maybe_oracle(oracle)
             .maybe_postgres(postgres_config)
@@ -1557,10 +1570,15 @@ impl Router {
             .maybe_mcp_config_path(self.mcp_config_path.as_ref())
             .grand_central(grand_central)
             .maybe_grand_central_address(self.grand_central_address.as_ref())
+            .maybe_grand_central_ca_cert_path(self.grand_central_ca_cert_path.as_ref())
             .maybe_policy_spec_path(self.policy_spec.as_ref())
             .maybe_storage_hook_wasm_path(self.storage_hook_wasm_path.as_deref())
+            .enable_responses_websocket(self.enable_responses_websocket)
             .enable_wasm(self.enable_wasm)
             .dp_aware(self.dp_aware)
+            .prefill_dp_aware(self.prefill_dp_aware)
+            .decode_dp_aware(self.decode_dp_aware)
+            .encode_dp_aware(self.encode_dp_aware)
             .engine_metrics(self.engine_metrics)
             .pd_pairing_mode(pd_pairing_mode)
             .grouped_dp_sticky(grouped_dp_sticky)
@@ -1585,6 +1603,9 @@ impl Router {
             .mm_turbojpeg(mm_turbojpeg)
             .mm_video_fetch_timeout_ms(self.mm_video_fetch_timeout_ms)
             .mm_fetch_timeout_ms(self.mm_fetch_timeout_ms)
+            .mm_fetch_max_retries(self.mm_fetch_max_retries)
+            .mm_fetch_initial_backoff_ms(self.mm_fetch_initial_backoff_ms)
+            .mm_fetch_max_backoff_ms(self.mm_fetch_max_backoff_ms)
             .rdma_listen_ip(self.rdma_listen_ip.clone())
             .rdma_slot_ttl_s(self.rdma_slot_ttl_s)
             .log_mm_timing(self.log_mm_timing)
@@ -1614,6 +1635,13 @@ impl Router {
             .maybe_server_cert_and_key(
                 self.server_cert_path.as_ref(),
                 self.server_key_path.as_ref(),
+            )
+            .add_server_client_ca_paths(self.tls_client_ca_paths.clone())
+            .maybe_server_client_auth(
+                self.tls_client_auth
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()?,
             )
             .dp_minimum_tokens_scheduler(self.dp_minimum_tokens_scheduler)
             .build()
@@ -1663,15 +1691,19 @@ impl Router {
         control_plane_auth = None,
         cors_allowed_origins = vec![],
         debug_headers = false,
+        decode_dp_aware = true,
+        decode_engine_count = None,
         decode_expected_workers = None,
         decode_min_ready_percent = None,
         decode_min_ready_workers = None,
         decode_policy = None,
         decode_selector = HashMap::new(),
         decode_urls = None,
+        decode_zmq_engine_count = None,
         disable_circuit_breaker = false,
         disable_health_check = false,
         disable_load_monitoring = false,
+        disable_pd_admission = false,
         disable_retries = false,
         disable_tokenizer_autoload = false,
         discovery = None,
@@ -1681,17 +1713,22 @@ impl Router {
         drain_settle_secs = 5,
         enable_igw = false,
         enable_mesh = false,
+        enable_responses_websocket = false,
         enable_rl = false,
         enable_trace = false,
         enable_wasm = false,
+        encode_dp_aware = true,
+        encode_engine_count = None,
         encode_policy = None,
         encode_selector = HashMap::new(),
         encode_urls = None,
+        engine_count = None,
         engine_metrics = false,
         epd_disaggregation = false,
         eviction_interval_secs = 120,
         grand_central = String::from("off"),
         grand_central_address = None,
+        grand_central_ca_cert_path = None,
         grouped_dp_sticky = String::from("off"),
         grpc_request_timeout_secs = 0,
         header_read_timeout_secs = 30,
@@ -1738,6 +1775,9 @@ impl Router {
         mesh_tls_key = None,
         mm_allow_private_media_hosts = false,
         mm_allowed_media_domains = None,
+        mm_fetch_initial_backoff_ms = None,
+        mm_fetch_max_backoff_ms = None,
+        mm_fetch_max_retries = None,
         mm_fetch_timeout_ms = None,
         mm_per_request_image_limit = None,
         mm_pixel_cache_mb = None,
@@ -1756,13 +1796,14 @@ impl Router {
         overlap_decay = 0.0,
         overload_token_usage_threshold = 1.0,
         pairing_protocol_label = String::from("smg.ai/pairing-protocol"),
-        parser = String::from("symphony"),
         pd_admission_wait_secs = 30,
         pd_disaggregation = false,
         pd_pairing_mode = String::from("lenient"),
         policy_spec = None,
         postgres_config = None,
         power_of_two_load_metric = String::from("expected_wait"),
+        prefill_dp_aware = true,
+        prefill_engine_count = None,
         prefill_expected_workers = None,
         prefill_max_inflight_requests_per_worker = -1,
         prefill_min_ready_percent = None,
@@ -1826,6 +1867,8 @@ impl Router {
         tenant_rate_limit_config = None,
         tenant_rate_limit_enabled = false,
         tenant_token_metrics_enabled = false,
+        tls_client_auth = None,
+        tls_client_ca_paths = vec![],
         tokenizer_cache_enable_l0 = false,
         tokenizer_cache_enable_l1 = false,
         tokenizer_cache_l0_max_entries = 10000,
@@ -1833,6 +1876,7 @@ impl Router {
         tokenizer_cache_l1_max_memory = 52428800,
         tokenizer_path = None,
         tool_call_parser = None,
+        trust_remote_code = false,
         trust_tenant_header = false,
         upstream_http2 = false,
         upstream_pool_idle_timeout_secs = 3,
@@ -1897,15 +1941,19 @@ impl Router {
         control_plane_auth: Option<PyControlPlaneAuthConfig>,
         cors_allowed_origins: Vec<String>,
         debug_headers: bool,
+        decode_dp_aware: bool,
+        decode_engine_count: Option<usize>,
         decode_expected_workers: Option<usize>,
         decode_min_ready_percent: Option<u8>,
         decode_min_ready_workers: Option<usize>,
         decode_policy: Option<PolicyType>,
         decode_selector: HashMap<String, String>,
         decode_urls: Option<Vec<String>>,
+        decode_zmq_engine_count: Option<usize>,
         disable_circuit_breaker: bool,
         disable_health_check: bool,
         disable_load_monitoring: bool,
+        disable_pd_admission: bool,
         disable_retries: bool,
         disable_tokenizer_autoload: bool,
         discovery: Option<Bound<'_, PyAny>>,
@@ -1915,17 +1963,22 @@ impl Router {
         drain_settle_secs: u64,
         enable_igw: bool,
         enable_mesh: bool,
+        enable_responses_websocket: bool,
         enable_rl: bool,
         enable_trace: bool,
         enable_wasm: bool,
+        encode_dp_aware: bool,
+        encode_engine_count: Option<usize>,
         encode_policy: Option<PolicyType>,
         encode_selector: HashMap<String, String>,
         encode_urls: Option<Vec<(String, Option<u16>)>>,
+        engine_count: Option<usize>,
         engine_metrics: bool,
         epd_disaggregation: bool,
         eviction_interval_secs: u64,
         grand_central: String,
         grand_central_address: Option<String>,
+        grand_central_ca_cert_path: Option<String>,
         grouped_dp_sticky: String,
         grpc_request_timeout_secs: u64,
         header_read_timeout_secs: u64,
@@ -1972,6 +2025,9 @@ impl Router {
         mesh_tls_key: Option<String>,
         mm_allow_private_media_hosts: bool,
         mm_allowed_media_domains: Option<Vec<String>>,
+        mm_fetch_initial_backoff_ms: Option<u64>,
+        mm_fetch_max_backoff_ms: Option<u64>,
+        mm_fetch_max_retries: Option<u32>,
         mm_fetch_timeout_ms: Option<u64>,
         mm_per_request_image_limit: Option<usize>,
         mm_pixel_cache_mb: Option<usize>,
@@ -1990,13 +2046,14 @@ impl Router {
         overlap_decay: f32,
         overload_token_usage_threshold: f32,
         pairing_protocol_label: String,
-        parser: String,
         pd_admission_wait_secs: u64,
         pd_disaggregation: bool,
         pd_pairing_mode: String,
         policy_spec: Option<String>,
         postgres_config: Option<PyPostgresConfig>,
         power_of_two_load_metric: String,
+        prefill_dp_aware: bool,
+        prefill_engine_count: Option<usize>,
         prefill_expected_workers: Option<usize>,
         prefill_max_inflight_requests_per_worker: i32,
         prefill_min_ready_percent: Option<u8>,
@@ -2060,6 +2117,8 @@ impl Router {
         tenant_rate_limit_config: Option<String>,
         tenant_rate_limit_enabled: bool,
         tenant_token_metrics_enabled: bool,
+        tls_client_auth: Option<String>,
+        tls_client_ca_paths: Vec<String>,
         tokenizer_cache_enable_l0: bool,
         tokenizer_cache_enable_l1: bool,
         tokenizer_cache_l0_max_entries: usize,
@@ -2067,6 +2126,7 @@ impl Router {
         tokenizer_cache_l1_max_memory: usize,
         tokenizer_path: Option<String>,
         tool_call_parser: Option<String>,
+        trust_remote_code: bool,
         trust_tenant_header: bool,
         upstream_http2: bool,
         upstream_pool_idle_timeout_secs: u64,
@@ -2187,15 +2247,19 @@ impl Router {
             control_plane_auth,
             cors_allowed_origins,
             debug_headers,
+            decode_dp_aware,
+            decode_engine_count,
             decode_expected_workers,
             decode_min_ready_percent,
             decode_min_ready_workers,
             decode_policy,
             decode_selector,
             decode_urls,
+            decode_zmq_engine_count,
             disable_circuit_breaker,
             disable_health_check,
             disable_load_monitoring,
+            disable_pd_admission,
             disable_retries,
             disable_tokenizer_autoload,
             discovery,
@@ -2205,17 +2269,22 @@ impl Router {
             drain_settle_secs,
             enable_igw,
             enable_mesh,
+            enable_responses_websocket,
             enable_rl,
             enable_trace,
             enable_wasm,
+            encode_dp_aware,
+            encode_engine_count,
             encode_policy,
             encode_selector,
             encode_urls,
+            engine_count,
             engine_metrics,
             epd_disaggregation,
             eviction_interval_secs,
             grand_central,
             grand_central_address,
+            grand_central_ca_cert_path,
             grouped_dp_sticky,
             grpc_request_timeout_secs,
             header_read_timeout_secs,
@@ -2262,6 +2331,9 @@ impl Router {
             mesh_tls_key,
             mm_allow_private_media_hosts,
             mm_allowed_media_domains,
+            mm_fetch_initial_backoff_ms,
+            mm_fetch_max_backoff_ms,
+            mm_fetch_max_retries,
             mm_fetch_timeout_ms,
             mm_per_request_image_limit,
             mm_pixel_cache_mb,
@@ -2280,13 +2352,14 @@ impl Router {
             overlap_decay,
             overload_token_usage_threshold,
             pairing_protocol_label,
-            parser,
             pd_admission_wait_secs,
             pd_disaggregation,
             pd_pairing_mode,
             policy_spec,
             postgres_config,
             power_of_two_load_metric,
+            prefill_dp_aware,
+            prefill_engine_count,
             prefill_expected_workers,
             prefill_max_inflight_requests_per_worker,
             prefill_min_ready_percent,
@@ -2350,6 +2423,8 @@ impl Router {
             tenant_rate_limit_config,
             tenant_rate_limit_enabled,
             tenant_token_metrics_enabled,
+            tls_client_auth,
+            tls_client_ca_paths,
             tokenizer_cache_enable_l0,
             tokenizer_cache_enable_l1,
             tokenizer_cache_l0_max_entries,
@@ -2357,6 +2432,7 @@ impl Router {
             tokenizer_cache_l1_max_memory,
             tokenizer_path,
             tool_call_parser,
+            trust_remote_code,
             trust_tenant_header,
             upstream_http2,
             upstream_pool_idle_timeout_secs,
@@ -2647,51 +2723,30 @@ fn print_banner(host: &str, port: u16, mode: &str) {
     version::print_banner(host, port, mode);
 }
 
-/// Get the list of available tool call parsers from the Rust factory.
+/// Both format selectors accept the registered tables and the tokenizer's response template.
+fn parser_names() -> Vec<String> {
+    static NAMES: OnceCell<Vec<String>> = OnceCell::new();
+    NAMES
+        .get_or_init(|| {
+            let mut names: Vec<_> = symphony::formats::Table::ALL
+                .iter()
+                .map(|table| table.name().to_owned())
+                .collect();
+            names.push(config::TEMPLATE_PARSER.to_owned());
+            names.sort_unstable();
+            names
+        })
+        .clone()
+}
+
 #[pyfunction]
 fn get_available_tool_call_parsers() -> Vec<String> {
-    static PARSERS: OnceCell<Vec<String>> = OnceCell::new();
-    PARSERS
-        .get_or_init(|| parser_choices(|tools, _| tools.list_parsers()))
-        .clone()
+    parser_names()
 }
 
-/// The choices of one parser flag: the names `legacy` picks from the two legacy registries (the
-/// flag's own kind), Symphony's tables' (`symphony::formats::Table::name`), which `--parser
-/// symphony` reads with when both flags name one, the names a table answers to (the gateway's
-/// `utils::ALIASES`: a legacy parser's name of either kind, an engine's exact parser name for a
-/// family, or a launcher's name for one whose table has no older parser, each of which the
-/// gateway takes in either flag), and `hf`,
-/// the table a model's response template compiles into, sorted, each once.
-fn parser_choices(
-    legacy: impl FnOnce(&tool_parser::ParserFactory, &reasoning_parser::ParserFactory) -> Vec<String>,
-) -> Vec<String> {
-    let tools = tool_parser::ParserFactory::new();
-    let reasoning = reasoning_parser::ParserFactory::new();
-    let mut names = legacy(&tools, &reasoning);
-    names.extend(
-        symphony::formats::Table::ALL
-            .iter()
-            .map(|table| table.name().to_string()),
-    );
-    names.extend(
-        routers::grpc::utils::ALIASES
-            .iter()
-            .map(|(alias, _)| (*alias).to_string()),
-    );
-    names.push(config::TEMPLATE_PARSER.to_string());
-    names.sort();
-    names.dedup();
-    names
-}
-
-/// Get the list of available reasoning parsers from the Rust factory.
 #[pyfunction]
 fn get_available_reasoning_parsers() -> Vec<String> {
-    static PARSERS: OnceCell<Vec<String>> = OnceCell::new();
-    PARSERS
-        .get_or_init(|| parser_choices(|_, reasoning| reasoning.list_parsers()))
-        .clone()
+    parser_names()
 }
 
 #[pymodule]

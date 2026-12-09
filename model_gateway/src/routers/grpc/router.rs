@@ -41,7 +41,8 @@ use super::{
     multimodal::{mm_settings, MultimodalComponents},
     pipeline::{Endpoint, PipelineDeps, RequestPipeline},
     regular::{
-        responses, stages::decisions::supports_worker as supports_decisions_worker,
+        responses,
+        stages::{decisions::supports_worker as supports_decisions_worker, reading},
         streaming::StreamingProcessor,
     },
     spec::MessagesTools,
@@ -54,11 +55,14 @@ use crate::{
     observability::metrics::metrics_labels,
     routers::{
         common::{
-            json_response,
+            json_response, placement,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
         grpc::regular::symphony::template::Templates,
+        inference_pool::{
+            backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
+        },
         RouterTrait,
     },
     tenant::storage_tenant,
@@ -100,51 +104,37 @@ impl GrpcRouter {
         // Get tokenizer registry (no longer requires pre-loaded tokenizer)
         let tokenizer_registry = ctx.tokenizer_registry.clone();
 
-        let reasoning_parser_factory = ctx
-            .reasoning_parser_factory
-            .as_ref()
-            .ok_or_else(|| "gRPC router requires reasoning parser factory".to_string())?
-            .clone();
-        let tool_parser_factory = ctx
-            .tool_parser_factory
-            .as_ref()
-            .ok_or_else(|| "gRPC router requires tool parser factory".to_string())?
-            .clone();
-
         let worker_registry = ctx.worker_registry.clone();
         let policy_registry = ctx.policy_registry.clone();
 
         // What can fail here is the operator's own setting, so the router
         // stops rather than coming up with media handling quietly switched
         // off and every media request failing later for no stated reason.
-        let mut multimodal = MultimodalComponents::new(
+        let mut multimodal = MultimodalComponents::with_shared_connector(
             ctx.multimodal_config_registry.clone(),
             ctx.router_config.mm_per_request_image_limit,
             ctx.router_config.multimodal_max_inflight_bytes,
             mm_settings(),
+            &ctx.media_connector,
         )
         .map_err(|e| format!("multimodal components: {e:#}"))?;
         multimodal.pixels_go_to = mode.pixels_go_to();
+        multimodal.policy_registry = Some(policy_registry.clone());
         let multimodal = Some(Arc::new(multimodal));
 
         // Create shared components for pipeline
         let shared_components = Arc::new(SharedComponents {
             tokenizer_registry: tokenizer_registry.clone(),
             worker_registry: worker_registry.clone(),
-            tool_parser_factory: tool_parser_factory.clone(),
-            reasoning_parser_factory: reasoning_parser_factory.clone(),
             parser_resolver: ParserResolver::new(
                 worker_registry.clone(),
                 ctx.configured_tool_parser.clone(),
                 ctx.configured_reasoning_parser.clone(),
-                &tool_parser_factory,
-                &reasoning_parser_factory,
             )
             .reading_by_alias(Arc::clone(&ctx.by_alias)),
             multimodal,
             tokenizer_autoload: !ctx.router_config.disable_tokenizer_autoload,
             tokenizer_load_failures: ctx.tokenizer_load_failures.clone(),
-            parser: ctx.router_config.parser,
             templates: Arc::new(Templates::new(tokenizer_registry.clone())),
         });
 
@@ -174,24 +164,7 @@ impl GrpcRouter {
                 Mode::EncodePrefillDecode => {}
             }
         }
-        // Deps for the parser-consuming endpoints (chat/messages).
-        let configured_deps = PipelineDeps::new(
-            worker_registry.clone(),
-            policy_registry.clone(),
-            ctx.prefill_admission.clone(),
-            tool_parser_factory.clone(),
-            reasoning_parser_factory.clone(),
-            ctx.configured_tool_parser.clone(),
-            ctx.configured_reasoning_parser.clone(),
-            ctx.rate_limit_manager.clone(),
-            queue_timeout,
-        )
-        .with_request_timeout(request_timeout)
-        .with_grouped_dp_sticky(grouped_dp_sticky)
-        .with_prepared_input(ctx.router_config.is_sglang_epd());
-        // Deps for the parser-free endpoints (completion/embeddings/classify/
-        // decisions/transcription).
-        let pair_deps = PipelineDeps::pair(
+        let deps = PipelineDeps::new(
             worker_registry.clone(),
             policy_registry.clone(),
             ctx.prefill_admission.clone(),
@@ -203,19 +176,18 @@ impl GrpcRouter {
         .with_prepared_input(ctx.router_config.is_sglang_epd());
 
         // Present in every mode: chat/generate, messages, completion.
-        let pipeline = RequestPipeline::build(Endpoint::Chat, mode, &configured_deps)
+        let pipeline = RequestPipeline::build(Endpoint::Chat, mode, &deps)
             .ok_or_else(|| format!("gRPC router: no chat pipeline for mode {mode:?}"))?;
-        let messages_pipeline = RequestPipeline::build(Endpoint::Messages, mode, &configured_deps)
+        let messages_pipeline = RequestPipeline::build(Endpoint::Messages, mode, &deps)
             .ok_or_else(|| format!("gRPC router: no messages pipeline for mode {mode:?}"))?;
-        let completion_pipeline = RequestPipeline::build(Endpoint::Completion, mode, &pair_deps)
+        let completion_pipeline = RequestPipeline::build(Endpoint::Completion, mode, &deps)
             .ok_or_else(|| format!("gRPC router: no completion pipeline for mode {mode:?}"))?;
 
         // `None` when the (endpoint, mode) combo is unsupported; those endpoints 501.
-        let embedding_pipeline = RequestPipeline::build(Endpoint::Embeddings, mode, &pair_deps);
-        let classify_pipeline = RequestPipeline::build(Endpoint::Classify, mode, &pair_deps);
-        let decisions_pipeline = RequestPipeline::build(Endpoint::Decisions, mode, &pair_deps);
-        let transcription_pipeline =
-            RequestPipeline::build(Endpoint::Transcription, mode, &pair_deps);
+        let embedding_pipeline = RequestPipeline::build(Endpoint::Embeddings, mode, &deps);
+        let classify_pipeline = RequestPipeline::build(Endpoint::Classify, mode, &deps);
+        let decisions_pipeline = RequestPipeline::build(Endpoint::Decisions, mode, &deps);
+        let transcription_pipeline = RequestPipeline::build(Endpoint::Transcription, mode, &deps);
 
         // The responses context is the sole consumer of the MCP orchestrator; EPD
         // builds none (it doesn't serve /v1/responses).
@@ -533,6 +505,9 @@ impl GrpcRouter {
         request: ResponsesRequest,
         model_id: &str,
     ) -> Response {
+        // The work runs on behind the answer, so a queue's `can_preempt`
+        // lists no placing call of a background response.
+        placement::committed();
         let id = format!("resp_{}", Uuid::now_v7());
         let Some(slot) = ctx.background.admit(&id) else {
             warn!(
@@ -672,6 +647,39 @@ impl GrpcRouter {
         (body, model_id_cloned, tools)
     }
 
+    /// Fail closed for Gateway API `InferencePool`-scoped requests on local
+    /// tokenizer-only gRPC paths (`max_tokens == 0` and
+    /// `/v1/messages/count_tokens`) that do not enter `WorkerSelectionStage`.
+    fn check_inference_pool_scope(
+        &self,
+        tenant_meta: &TenantRequestMeta,
+        canonical_model_id: &str,
+    ) -> Result<(), Response> {
+        let Some(scope) = scope_of_meta(Some(tenant_meta)) else {
+            return Ok(());
+        };
+        if self.mode != Mode::Regular {
+            return Err(pool_unsupported_mode(format!(
+                "InferencePool {scope} is not supported in disaggregated gRPC mode ({})",
+                self.mode.router_type()
+            )));
+        }
+        if scope.has_tls() {
+            return Err(backend_tls_unsupported(format!(
+                "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
+            )));
+        }
+        let drawn = self
+            .worker_registry
+            .get_routing_pool(canonical_model_id, RoutingPool::GrpcPipelineRegular);
+        if !drawn.iter().any(|w| scope.accepts(w.as_ref())) {
+            return Err(pool_unavailable(format!(
+                "No eligible workers in InferencePool {scope} for model '{canonical_model_id}'"
+            )));
+        }
+        Ok(())
+    }
+
     /// Main route_messages implementation, over the request
     /// [`Self::messages_request_for_pipeline`] prepared.
     async fn route_messages_impl(
@@ -695,9 +703,18 @@ impl GrpcRouter {
                 &model_id_cloned,
                 canonical_body.stream.unwrap_or(false),
             );
-            let response = self
-                .empty_message_response(tenant_meta, canonical_body, &model_id_cloned, &tools)
-                .await;
+            let response = match self.check_inference_pool_scope(tenant_meta, &model_id_cloned) {
+                Ok(()) => {
+                    self.empty_message_response(
+                        tenant_meta,
+                        canonical_body,
+                        &model_id_cloned,
+                        &tools,
+                    )
+                    .await
+                }
+                Err(refusal) => refusal,
+            };
             if !response.status().is_success() {
                 self.messages_pipeline
                     .record_error(Some(ENDPOINT), &model_id_cloned, &response);
@@ -741,6 +758,7 @@ impl GrpcRouter {
         match self
             .count_prompt_tokens(
                 &model_id,
+                &body.model,
                 message_utils::MessagesPrompt::from(body),
                 &body.chat_tools(),
                 body.tool_choice.as_ref(),
@@ -773,6 +791,7 @@ impl GrpcRouter {
     async fn count_prompt_tokens(
         &self,
         model_id: &str,
+        model: &str,
         prompt: message_utils::MessagesPrompt<'_>,
         chat_tools: &[ChatTool],
         tool_choice: Option<&ToolChoice>,
@@ -811,6 +830,8 @@ impl GrpcRouter {
             &tools,
             media.placeholders(),
             media.media_order,
+            &|| reading::call_turns(&self.shared_components, model_id, model),
+            &|| reading::needs_tool_descriptions(&self.shared_components, model_id, model),
         )
         .await
         .map_err(|e| match e {
@@ -861,6 +882,7 @@ impl GrpcRouter {
         let input_tokens = match self
             .count_prompt_tokens(
                 model_id,
+                &body.model,
                 message_utils::MessagesPrompt::from(&*body),
                 &tools.chat_tools,
                 body.tool_choice.as_ref(),
@@ -1255,11 +1277,16 @@ impl RouterTrait for GrpcRouter {
     async fn route_messages_count_tokens(
         &self,
         _headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
-        self.route_messages_count_tokens_impl(&body, model_id).await
+        let canonical_model_id = self.resolve_canonical_model_id(model_id);
+        if let Err(refusal) = self.check_inference_pool_scope(tenant_meta, &canonical_model_id) {
+            return refusal;
+        }
+        self.route_messages_count_tokens_impl(&body, &canonical_model_id)
+            .await
     }
 
     fn router_type(&self) -> &'static str {

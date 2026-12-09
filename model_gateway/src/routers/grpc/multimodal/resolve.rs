@@ -108,7 +108,8 @@ pub(crate) async fn resolve_media(
             plan.count(Modality::Image),
         );
     };
-    if tokenizer.renderer_capabilities().media_handling == MediaHandling::TemplateText {
+    let media_handling = tokenizer.renderer_capabilities().media_handling;
+    if media_handling == MediaHandling::TemplateText {
         // A template that writes media as text takes no plan; a request
         // that is recorded builds one for the count alone, a token count
         // builds none.
@@ -123,6 +124,12 @@ pub(crate) async fn resolve_media(
     let plan = plan();
     if record_media {
         record(&plan);
+    }
+    if media_handling == MediaHandling::TextOnly && !plan.is_empty() {
+        return Err(error::bad_request(
+            "multimodal_not_supported",
+            "The Python chat renderer supports text messages only",
+        ));
     }
     // No images or video to a pool whose every worker is language model only (the engine admits
     // such a request and never schedules it), and no modality to a pool whose engines take none of

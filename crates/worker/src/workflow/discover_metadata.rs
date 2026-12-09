@@ -4,12 +4,12 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use tracing::{debug, warn};
-use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
+use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use super::{
     data::{WorkerKind, WorkerRegistrationWorkflowData},
-    host::{require_host, WorkflowHost},
-    metadata::{discover_engine_labels, fetch_grpc_metadata},
+    host::{is_pool_tls_superseded, require_host, WorkflowHost, POOL_TLS_SUPERSEDED},
+    metadata::{discover_engine_labels_guarded, fetch_grpc_metadata_guarded},
     registration::DISCOVER_METADATA_STEP,
     runtimes::DEFAULT_RUNTIME,
 };
@@ -46,7 +46,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
             connection_mode
         );
 
-        let (discovered_labels, detected_runtime) = match connection_mode {
+        let fetch_result = match connection_mode {
             ConnectionMode::Http => {
                 let runtime = context
                     .data
@@ -60,20 +60,25 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                         );
                         DEFAULT_RUNTIME.as_str()
                     });
-                let client = context.data.http_client(DISCOVER_METADATA_STEP)?;
+                let (client, request_base_url, policy_guard) = context
+                    .data
+                    .http_target_with_guard(DISCOVER_METADATA_STEP)?;
+                let request_url = request_base_url.as_deref().unwrap_or(&config.url);
                 let connector = require_host(context.data.host.as_ref())?.engine_connector();
-                discover_engine_labels(
+                discover_engine_labels_guarded(
                     &client,
                     connector.as_ref(),
-                    &config.url,
+                    request_url,
                     ConnectionMode::Http,
                     runtime,
                     config.api_key.as_deref(),
                     false,
+                    policy_guard.as_ref(),
                 )
                 .await
             }
             ConnectionMode::Grpc => {
+                let policy_guard = context.data.check_pool_tls_guard(DISCOVER_METADATA_STEP)?;
                 let config_runtime = config.runtime_type.to_string();
                 let runtime_type = context
                     .data
@@ -81,22 +86,37 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                     .as_deref()
                     .unwrap_or(&config_runtime);
                 let connector = require_host(context.data.host.as_ref())?.engine_connector();
-                fetch_grpc_metadata(connector.as_ref(), &config.url, runtime_type, false)
-                    .await
-                    .map(|(labels, rt)| (labels, Some(rt)))
+                fetch_grpc_metadata_guarded(
+                    connector.as_ref(),
+                    &config.url,
+                    runtime_type,
+                    false,
+                    policy_guard.as_ref(),
+                )
+                .await
+                .map(|(labels, rt)| (labels, Some(rt)))
             }
             // A ZMQ engine reports its metadata at the handshake, which runs
             // after this step: nothing is read here.
             ConnectionMode::Zmq => return Ok(StepResult::Success),
-        }
-        .unwrap_or_else(|e| {
-            warn!(
-                "Failed to fetch metadata for {}: {}",
-                Endpoint::redacted_str(&config.url),
-                e
-            );
-            (HashMap::new(), None)
-        });
+        };
+        let (discovered_labels, detected_runtime) = match fetch_result {
+            Ok(result) => result,
+            Err(e) if e.contains(POOL_TLS_SUPERSEDED) => {
+                return Err(WorkflowError::StepFailed {
+                    step_id: StepId::new(DISCOVER_METADATA_STEP),
+                    message: e,
+                });
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to fetch metadata for {}: {}",
+                    Endpoint::redacted_str(&config.url),
+                    e
+                );
+                (HashMap::new(), None)
+            }
+        };
 
         debug!(
             "Discovered {} labels for {}",
@@ -111,8 +131,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
         Ok(StepResult::Success)
     }
 
-    fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        true
+    fn is_retryable(&self, error: &WorkflowError) -> bool {
+        !is_pool_tls_superseded(error)
     }
 }
 

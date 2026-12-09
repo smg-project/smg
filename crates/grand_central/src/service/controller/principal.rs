@@ -1,7 +1,7 @@
-//! Who a call is from (design 5.2): the principal is transport metadata,
-//! never a field a peer fills in. A listener's layer places a [`Principal`]
-//! on the call and [`principal`] is its one reader: a call body acts for
-//! the peer that function hands it and for no other.
+//! Who a call is from (the contract's header): the principal is transport
+//! metadata, never a field a peer fills in. A listener's layer places a
+//! [`Principal`] on the call and [`principal`] is its one reader: a call body
+//! acts for the peer that function hands it and for no other.
 //!
 //! A listener has one [`Layer`]. One exists, [`as_told`], on a listener the
 //! operator named
@@ -15,11 +15,13 @@
 
 use tonic::{Request, Status};
 
+// The store's key for a gateway's subject stands there too: a host that
+// follows a controller derives its own by it.
+pub(super) use crate::service::protocol::gateway_id;
 // The entry stands in `service::protocol`: the reference client states
 // its name in it, in a build that holds no controller.
 pub use crate::service::protocol::PRINCIPAL_ENTRY as ENTRY;
 use crate::{
-    engine::view,
     service::proto::principal::Method,
     store::{token, GatewayId},
 };
@@ -62,11 +64,6 @@ impl Principal {
             method: Method::Unspecified,
         }
     }
-}
-
-/// The store's key for a gateway's subject.
-pub(super) fn gateway_id(subject: &str) -> GatewayId {
-    GatewayId(view::fingerprint(subject.as_bytes()))
 }
 
 /// The layer of a listener that takes identities as told: the name the call

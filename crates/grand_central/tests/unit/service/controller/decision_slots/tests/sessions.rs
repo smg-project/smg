@@ -65,9 +65,9 @@ async fn the_service_tells_no_stage_the_issue_of_a_request_its_rule_keeps() {
 }
 
 /// A gateway's release takes back the claim its lease's decision made
-/// for a new key under two of the wire's six reasons, a late decision
+/// for a new key under two of the wire's seven reasons, a late decision
 /// and a failed commit: the key holds no pin behind it. Under each of
-/// the four others the claim stays. A gateway's sticky map keeps the pin
+/// the five others the claim stays. A gateway's sticky map keeps the pin
 /// of a request it selected for and never sent.
 #[tokio::test]
 async fn a_gateways_release_takes_a_claim_back_for_a_late_decision_and_a_failed_commit_alone() {
@@ -85,6 +85,7 @@ async fn a_gateways_release_takes_a_claim_back_for_a_late_decision_and_a_failed_
         (4, Stated::ClientGone, true),
         (5, Stated::Expired, true),
         (6, Stated::WorkerRemoved, true),
+        (7, Stated::Preempted, true),
     ];
     for (key, reason, stays) in rows {
         let answer = bed.ask(keyed(key, 1_000 + key)).await;
@@ -110,7 +111,7 @@ async fn a_gateways_release_takes_a_claim_back_for_a_late_decision_and_a_failed_
 
 /// A pinned request is none of the requests its policy sent, through
 /// the service as in a gateway's own process: the case of the same name
-/// in `tests/classic/sticky_override.rs`, asked by frames, with its
+/// in `tests/classic/sticky_override/sends.rs`, asked by frames, with its
 /// counts. Two workers each hold one request, a lease on file, and the
 /// second reports 5,000 tokens waiting. A key's first request of 1,000
 /// tokens goes to the first worker, placed by the policy, and its next
@@ -319,7 +320,7 @@ async fn the_session_table_lists_a_worker_the_store_removed_until_it_returns() {
     };
     let pinned = picked(&bed.ask(keyed(1, 1_001)).await);
     assert_eq!(absent(&bed), 0, "every worker stands");
-    let row = bed.store.row(pinned).expect("the row");
+    let row = bed.reads.objects.read_row(pinned).expect("the row");
     let objects = &bed.reads.objects;
     let removed = objects.remove(&bed.store, pinned, row.revision);
     assert!(removed.is_some(), "the store took the worker out");

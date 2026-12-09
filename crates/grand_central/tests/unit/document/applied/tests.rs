@@ -15,7 +15,8 @@ use crate::tracking::dispatch_credit::DispatchCredit;
 use crate::{
     document::spec::{
         tests::{doc, spec_with_score, spec_with_view},
-        AffinitySource, OverloadSpec, ScoreSpec, ScoreStage, ViewListPositions, PRESETS,
+        AffinitySource, OverloadSpec, OverloadWord, ScoreSpec, ScoreStage, ViewListPositions,
+        PRESETS,
     },
     engine::{Candidate, Constraints, Filter, Picker, RequestFacts, Scorer, Targets, TieBand},
     stages::Lifecycle,
@@ -251,7 +252,7 @@ fn the_lists_read_a_worker_by_position_and_by_bit() {
         pairs.iter().map(owned).collect()
     };
     let spec = spec_with_view(
-        r#"{"labels":["tier","tier=gold","note=a=b"],"zones":["east","west"],"engines":["alpha","beta"]}"#,
+        r#"{"labels":["tier","tier=gold","note=a=b"],"zones":["east","west"],"runtimes":["alpha","beta"]}"#,
     );
     let applied = AppliedSpec::validate(&spec).expect("the document validates");
     let lists = applied.lists();
@@ -310,10 +311,11 @@ fn the_lists_read_a_worker_by_position_and_by_bit() {
 
 /// A later spec keeps the stage objects of each profile whose name and
 /// text did not change, and builds every other profile's anew. A count
-/// of sends stands where a profile that reads it is kept, whichever of
-/// its other readers changed, left or came. A spec that changes
-/// `signals` builds every profile anew, and so does one that changes
-/// the view's age limit of load reports.
+/// of sends stands wherever the standing spec holds one under its
+/// settings: whichever of its readers changed, left or came, and where
+/// every profile is built anew. A spec that changes `signals` builds
+/// every profile anew, and so does one that changes the view's age
+/// limit of load reports.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_later_spec_keeps_the_stages_of_a_profile_whose_text_did_not_change() {
@@ -365,8 +367,8 @@ fn a_later_spec_keeps_the_stages_of_a_profile_whose_text_did_not_change() {
         (without_p, [false, true, true], true),
         (without_q, [true, false, true], true),
         (with_s, [true; 3], true),
-        (view, [false; 3], false),
-        (signals, [false; 3], false),
+        (view, [false; 3], true),
+        (signals, [false; 3], true),
     ];
     for (at, (edit, profiles, count)) in cases.into_iter().enumerate() {
         let mut later = doc(KEPT);
@@ -426,8 +428,9 @@ fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
             edit(&mut other.view);
             let mut next = applied(&other);
             next.keep_from(&standing);
-            let none = ([false; 3], false);
-            assert_eq!(kept(&next, &standing), none, "field {at} beside {later:?}");
+            // Every profile anew: the count of sends goes on.
+            let anew = ([false; 3], true);
+            assert_eq!(kept(&next, &standing), anew, "field {at} beside {later:?}");
         }
     }
     // A list that keeps its count and changes a name builds anew too: each
@@ -451,7 +454,7 @@ fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
     for (at, swap) in swaps.into_iter().enumerate() {
         let mut next = applied(&full(swap));
         next.keep_from(&standing);
-        assert_eq!(kept(&next, &standing), ([false; 3], false), "swap {at}");
+        assert_eq!(kept(&next, &standing), ([false; 3], true), "swap {at}");
     }
 }
 
@@ -480,8 +483,9 @@ fn kept(next: &AppliedSpec, standing: &AppliedSpec) -> ([bool; 3], bool) {
 
 /// The keep stands between two specs validated over the stock table,
 /// or over one table of a host's own as it stood at both validations.
-/// Two tables of a host that hold the same names keep nothing, and
-/// neither does one table that took a stage between the two.
+/// Two tables of a host that hold the same names keep no stage, and
+/// neither does one table that took a stage between the two. The count
+/// of sends goes on across each: no stage builds it.
 #[cfg(feature = "in-process")]
 #[test]
 fn stages_are_kept_over_the_stock_table_or_one_table_as_it_stood() {
@@ -496,7 +500,7 @@ fn stages_are_kept_over_the_stock_table_or_one_table_as_it_stood() {
         spec.expect("a valid document")
     };
     let all = ([true; 3], true);
-    let none = ([false; 3], false);
+    let none = ([false; 3], true);
     let keeps = |standing: &AppliedSpec, stages: &StageRegistry| {
         let mut next = over(stages);
         next.keep_from(standing);
@@ -517,6 +521,29 @@ fn stages_are_kept_over_the_stock_table_or_one_table_as_it_stood() {
     let added = table.filter("late", || Box::new(ReadsHashes("late")));
     added.expect("a free name");
     assert_eq!(keeps(&hosted, &table), none);
+}
+
+/// A decision that an in-process front makes stamps the age of a row's
+/// report where a stage of its document may read it
+/// ([`Engine::reads_report_age`]). Nothing reads one over the stock table,
+/// with a host's judge or with none: the stock stages read the sample's
+/// instant. A table that holds a stage of a host's own may show it a row
+/// whole, so every engine validated over it stamps the age, whether or
+/// not its document names that stage.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_reports_age_is_stamped_under_a_table_that_holds_a_hosts_stage() {
+    let over = |stages: &StageRegistry| {
+        let spec = AppliedSpec::validate_in(&doc(KEPT), stages, &[]);
+        spec.expect("a valid document")
+    };
+    assert!(!over(&StageRegistry::builtin()).engine().reads_report_age());
+    let judged = StageRegistry::builtin().judged_by(|_| Ok(()));
+    assert!(!over(&judged).engine().reads_report_age());
+    let mut own = StageRegistry::builtin();
+    let added = own.filter("guest", || Box::new(ReadsHashes("guest")));
+    added.expect("a free name");
+    assert!(over(&own).engine().reads_report_age());
 }
 
 /// A host's judge takes no number ([`StageRegistry::judged_by`]): it
@@ -551,9 +578,10 @@ fn a_judge_leaves_a_table_under_the_number_it_had() {
 }
 
 /// Each of a table's six adders puts the table under a number of its
-/// own. So a table that took a stage by any of them keeps nothing
+/// own. So a table that took a stage by any of them keeps no stage
 /// behind the stock table, behind another table under the same names,
-/// or behind itself as it stood before a later stage.
+/// or behind itself as it stood before a later stage. The count of
+/// sends goes on.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_table_goes_under_a_number_of_its_own_by_each_of_its_six_adders() {
@@ -588,7 +616,7 @@ fn a_table_goes_under_a_number_of_its_own_by_each_of_its_six_adders() {
         let spec = AppliedSpec::validate_in(&doc(KEPT), stages, &[]);
         spec.expect("a valid document")
     };
-    let (all, none) = (([true; 3], true), ([false; 3], false));
+    let (all, none) = (([true; 3], true), ([false; 3], true));
     let keeps = |standing: &AppliedSpec, stages: &StageRegistry| {
         let mut next = over(stages);
         next.keep_from(standing);
@@ -1210,9 +1238,12 @@ fn the_applied_document_answers_a_bindings_key_sources() {
 /// document that states no request field the two questions answer alike,
 /// for every model and phase. Under one a binding of which matches by a
 /// fact of the request, the question asked of a model alone answers none
-/// for a model whose first binding asks such a fact. The question asked of
-/// a request answers by the binding that takes it: here by the prompt's
-/// size, read of facts that hold no key.
+/// for a model whose first binding asks such a fact, where the model's
+/// bindings name two keys. The question asked of a request answers by the
+/// binding that takes it: here by the prompt's size, read of facts that
+/// hold no key. A pair's request and an encode request are answered so at
+/// each of their phases, under a routing key on each of their model's
+/// bindings.
 #[test]
 fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     /// The headers `sources` read, in order.
@@ -1245,9 +1276,10 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     let of_code = plain.key_sources_for("code/a", Phase::Single);
     assert_eq!(headers(of_code), Some(vec!["x-talk"]));
 
-    // A rule beside the match: taken over a catalog that says its host keys
-    // a request by the request's own binding, and refused over the stock
-    // table, which does not say so.
+    // Rules of two keys beside the match: taken over a catalog that says its
+    // host keys a request by the request's own binding, and refused over
+    // the stock table, which does not say so: by the later binding's rule,
+    // with the place of the earlier one.
     let sized = doc(
         r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk","x-chat"]},"profiles":{"p":{"pick":"best"}},"bindings":[
                 {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":{"sticky_header":"x-talk"}},
@@ -1257,7 +1289,7 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     let refused = AppliedSpec::validate(&sized).err();
     let at = refused.as_ref().map(ToString::to_string);
     assert!(
-        matches!(refused, Some(SpecError::NotInBuild { .. })),
+        matches!(refused, Some(SpecError::NotAlikeInBuild { other: 0, .. })),
         "{at:?}"
     );
     let by_binding = StageRegistry::builtin().keying_by_binding();
@@ -1271,6 +1303,107 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     // A model whose first binding asks nothing is answered alike by both.
     assert_eq!(of_model("other"), None);
     assert_eq!(of_request("other", 8), None);
+
+    // A routing key on each of two bindings of a plan of several sides
+    // beside the match: refused over the stock table and taken over the
+    // word. A pair's request and an encode request are answered their own
+    // binding's sources at each of their phases.
+    let pair = [Phase::Prefill, Phase::Decode];
+    let three = [Phase::Encode, Phase::Prefill, Phase::Decode];
+    let plans = [
+        ("pd-pair", r#"{"prefill":"p","decode":"p"}"#, &pair[..]),
+        (
+            "epd",
+            r#"{"encode":"p","prefill":"p","decode":"p"}"#,
+            &three[..],
+        ),
+    ];
+    for (plan, sides, phases) in plans {
+        let keyed = doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk","x-chat"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+                {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"plan":"{plan}","profiles":{sides},
+                 "routing_key":{{"sources":[{{"header":"x-talk"}}]}}}},
+                {{"match":{{"model":"code/*"}},"plan":"{plan}","profiles":{sides},
+                 "routing_key":{{"sources":[{{"header":"x-chat"}}]}}}}]}}"#
+        ));
+        let refused = AppliedSpec::validate(&keyed).err();
+        assert!(
+            matches!(refused, Some(SpecError::NotInBuild { .. })),
+            "{plan}: {refused:?}"
+        );
+        let keyed = AppliedSpec::validate_in(&keyed, &by_binding, &[]);
+        let keyed = keyed.expect("the document validates over the word");
+        for &phase in phases {
+            let of_request = |tokens| keyed.key_sources_of(&facts("code/a", phase, tokens));
+            let at = format!("{plan} {phase:?}");
+            assert_eq!(headers(of_request(8)), Some(vec!["x-talk"]), "{at}");
+            assert_eq!(headers(of_request(7)), Some(vec!["x-chat"]), "{at}");
+        }
+    }
+}
+
+/// Under a document a binding of which matches by a fact of the request,
+/// the question asked of a model alone answers the sources that every
+/// binding the model's requests can take names alike. Two bindings of the
+/// `code/` models state rules of one header: the stock table takes the
+/// document, and the read by the model answers that header at each phase,
+/// as the read by each request does. Where the later of the two states no
+/// rule the stock table refuses the document, and over a catalog that
+/// says its host keys by the binding the read by the model answers none.
+/// Two bindings that state no rule name no key: the stock table takes
+/// them, and the read answers none, as before.
+#[test]
+fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
+    const TALK: &str = r#","sessions":{"sticky_header":"x-talk"}"#;
+    /// The headers `sources` read, in order.
+    fn headers(sources: Option<&KeySources>) -> Option<Vec<&str>> {
+        sources.map(|sources| sources.headers().collect())
+    }
+
+    let facts = |phase, tokens| crate::engine::RequestFacts {
+        model: "code/a",
+        phase,
+        prompt_tokens: tokens,
+        ..Default::default()
+    };
+    let spec = |long: &str, rest: &str| {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+                {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"profile":"p"{long}}},
+                {{"match":{{"model":"code/*"}},"profile":"p"{rest}}},
+                {{"profile":"p"}}]}}"#
+        ))
+    };
+    let one = AppliedSpec::validate(&spec(TALK, TALK)).expect("the stock table takes one key");
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        let by_model = one.key_sources_for("code/a", phase);
+        assert_eq!(headers(by_model), Some(vec!["x-talk"]), "{phase:?}");
+        for tokens in [7, 8] {
+            let by_request = one.key_sources_of(&facts(phase, tokens));
+            assert_eq!(by_request, by_model, "{phase:?} {tokens}");
+        }
+    }
+    assert_eq!(one.key_sources_for("other", Phase::Single), None);
+
+    let alone = spec(TALK, "");
+    let refused = AppliedSpec::validate(&alone).err();
+    let at = refused.as_ref().map(ToString::to_string);
+    let rule = concat!(
+        "bindings[1].sessions: a sessions key chosen by a fact of the request is not in ",
+        "this build: it differs from that of bindings[0], which takes requests of the ",
+        "same model"
+    );
+    assert_eq!(at.as_deref(), Some(rule));
+    let by_binding = StageRegistry::builtin().keying_by_binding();
+    let alone = AppliedSpec::validate_in(&alone, &by_binding, &[]);
+    let alone = alone.expect("the document validates over the word");
+    assert_eq!(alone.key_sources_for("code/a", Phase::Single), None);
+    let long = alone.key_sources_of(&facts(Phase::Single, 8));
+    assert_eq!(headers(long), Some(vec!["x-talk"]));
+    assert_eq!(alone.key_sources_of(&facts(Phase::Single, 7)), None);
+
+    let none = AppliedSpec::validate(&spec("", "")).expect("no rule, as before");
+    assert_eq!(none.key_sources_for("code/a", Phase::Single), None);
 }
 
 /// Whether a binding names a key source at all is decided when the
@@ -1327,6 +1460,67 @@ fn the_applied_document_says_whether_a_binding_names_a_target() {
         "no key's source"
     );
     assert!(!AppliedSpec::unbound().names_target());
+}
+
+/// A generation limits tokens where an admission that is on writes a limit
+/// of `tokens_per_minute`, or of one kind of token. A limit of requests
+/// alone is none, and neither is a limit of an admission that no binding
+/// names: it is off. A preset's generation says no, as the generation no
+/// document was applied to does.
+#[test]
+fn a_generation_limits_tokens_where_an_admission_that_is_on_writes_such_a_limit() {
+    // Each admission beside whether a binding names it: one that a binding
+    // names is on.
+    let limits = |admissions: &[(&str, bool)]| {
+        let (mut listed, mut bindings) = (Vec::new(), Vec::new());
+        for (at, (text, named)) in admissions.iter().enumerate() {
+            listed.push(format!(r#""a{at}":{text}"#));
+            if *named {
+                bindings.push(format!(
+                    r#"{{"match":{{"model":"m{at}/*"}},"profile":"p","admission":"a{at}"}}"#
+                ));
+            }
+        }
+        let (listed, bindings) = (listed.join(","), bindings.join(","));
+        limits_tokens(&doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},
+                "admissions":{{{listed}}},"bindings":[{bindings}]}}"#
+        )))
+    };
+    let of_tokens = r#"{"rate_limits":[{"requests_per_minute":5},{"tokens_per_minute":9000}]}"#;
+    let of_requests = r#"{"rate_limits":[{"requests_per_minute":5}]}"#;
+    let off = (r#"{"rate_limits":[{"tokens_per_minute":9000}]}"#, false);
+    assert!(limits(&[(of_tokens, true)]));
+    assert!(limits(&[(of_requests, true), off, (of_tokens, true)]));
+    for kind in ["uncached", "cached", "output"] {
+        let of_a_kind = format!(r#"{{"rate_limits":[{{"{kind}_tokens_per_minute":9000}}]}}"#);
+        assert!(limits(&[(of_requests, true), (&of_a_kind, true)]), "{kind}");
+    }
+    assert!(!limits(&[(of_requests, true), off, ("{}", true)]));
+    assert!(!limits(&[]));
+
+    let mut preset = PolicySpec::preset("random").expect("a preset of this build");
+    preset.generation = 1;
+    let applied = AppliedSpec::validate(&preset).expect("the document validates");
+    assert!(!applied.limits_tokens());
+    assert!(!AppliedSpec::unbound().limits_tokens());
+}
+
+/// The word is stored where a generation is made: this one is made of a
+/// preset's engine, with the limit written behind the validation.
+#[test]
+fn a_generation_stores_its_limits_word_where_it_is_made() {
+    let mut limited = PolicySpec::preset("random").expect("a preset of this build");
+    limited.generation = 1;
+    let built = limited.built(&STOCK, &[]).expect("the document validates");
+    let digest = limited.digest().expect("the document has a digest");
+    let of_tokens = r#"{"rate_limits":[{"tokens_per_minute":9000}]}"#;
+    let budget = serde_json::from_str(of_tokens).expect("an admission");
+    limited.admissions.insert("budget".to_owned(), budget);
+    // A binding names the admission, so it is on.
+    let named = serde_json::from_str(r#""budget""#).expect("a binding's word");
+    limited.bindings[0].admission = named;
+    assert!(AppliedSpec::of(&limited, digest, built).limits_tokens());
 }
 
 /// What the bindings say of the overload switch, taken together, is
@@ -1463,6 +1657,134 @@ fn a_document_says_its_bindings_shed_word_or_the_first_binding_that_differs() {
     let unbound = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}}}"#);
     let stock = OverloadSpec::default().shed_when_all_vetoed;
     assert_eq!(unbound.shed_word(), Ok(stock), "no binding");
+}
+
+/// The two words of a document's `overload` blocks that a host reads once
+/// for its process, in the block's own order: the switch, then the shed
+/// word, by the first binding's block or the block's defaults. One walk
+/// reads both and names the first binding that says another word than the
+/// first one does. So a binding that differs on the shed word alone, ahead
+/// of one that differs on the switch, is the one named: the two words'
+/// own walks asked in turn would name the later one. A binding that
+/// differs on both words is named by its switch. Each word's name is the
+/// block's field, as a document spells it.
+#[test]
+fn a_document_says_its_two_overload_words_or_the_first_binding_that_differs() {
+    let heads = [
+        r#"{"match":{"model":"chat/*"},"profile":"p""#,
+        r#"{"match":{"model":"code/*"},"profile":"p""#,
+        r#"{"profile":"p""#,
+    ];
+    let document = |blocks: [&str; 3]| {
+        let bindings = heads.iter().zip(blocks).map(|(head, block)| {
+            let block = match block {
+                "" => String::new(),
+                written => format!(r#","overload":{{{written}}}"#),
+            };
+            format!("{head}{block}}}")
+        });
+        let bindings: Vec<_> = bindings.collect();
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},"bindings":[{}]}}"#,
+            bindings.join(",")
+        ))
+    };
+    let (sheds, off) = (r#""shed_when_all_vetoed":true"#, r#""enabled":false"#);
+    let both = r#""enabled":false,"shed_when_all_vetoed":true"#;
+    let stock = OverloadSpec::default();
+    let stock = (stock.enabled, stock.shed_when_all_vetoed);
+    assert_eq!(stock, (true, false), "the block's defaults");
+    let (switch, shed) = (OverloadWord::Enabled, OverloadWord::ShedWhenAllVetoed);
+    assert_eq!(switch.name(), "enabled");
+    assert_eq!(shed.name(), "shed_when_all_vetoed");
+    let cases = [
+        (["", "", ""], Ok(stock)),
+        ([off, off, off], Ok((false, false))),
+        ([both, both, both], Ok((false, true))),
+        // The shed word alone ahead of the switch: the earlier is named.
+        (["", sheds, off], Err((1, shed, true))),
+        (["", off, sheds], Err((1, switch, false))),
+        // Both words in one binding: by its switch.
+        (["", "", both], Err((2, switch, false))),
+        ([both, "", sheds], Err((1, switch, true))),
+    ];
+    for (blocks, said) in cases {
+        let words = document(blocks).overload_words();
+        let words = words.map_err(|differs| (differs.at, differs.field, differs.word));
+        assert_eq!(words, said, "{blocks:?}");
+    }
+    let unbound = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}}}"#);
+    assert_eq!(unbound.overload_words(), Ok(stock), "no binding");
+}
+
+/// A shadow that one profile names stands outside the single phase where
+/// its binding's phase list is not empty and leaves `single` out. A host
+/// that asks a lone request at the `single` phase alone would load it and
+/// never run it, and [`PolicySpec::shadows_run`] refuses it for that host
+/// by the shadow's path. The crate's own check takes the document: the
+/// engine asks such a shadow at whichever phase a lone request is asked
+/// in. A shadow under no phase list, one under a list that holds `single`
+/// and a pair's shadows by side are no refusal.
+#[test]
+fn a_shadow_outside_the_single_phase_is_refused_for_a_host_of_single_alone() {
+    use crate::{
+        document::{ShadowSpec, SpecError},
+        engine::view::Phase,
+    };
+
+    // One model's single binding with a shadow, ahead of a pair's binding.
+    let pairs = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut document = pairs.expect("the presets of a pair");
+    let random = PolicySpec::preset("random").expect("a preset of this build");
+    document.profiles.extend(random.profiles);
+    let mut single = PolicySpec::preset("round_robin").expect("a preset of this build");
+    document.profiles.append(&mut single.profiles);
+    let mut ahead = single.bindings.pop().expect("the single binding");
+    ahead.matcher.model = "one-model".to_owned();
+    ahead.shadow = Some(ShadowSpec::Profile("random".to_owned()));
+    document.bindings.insert(0, ahead);
+    assert_eq!(document.shadows_run(), Ok(()), "under no phase list");
+    document.bindings[0].matcher.phase = vec![Phase::Single, Phase::Decode];
+    assert_eq!(document.shadows_run(), Ok(()), "a list that holds `single`");
+    let by_side = ["prefill", "decode"].map(|side| (side.to_owned(), "random".to_owned()));
+    let pair = document.bindings.last_mut().expect("the pair's binding");
+    pair.shadow = Some(ShadowSpec::Sides(by_side.into()));
+    assert_eq!(document.shadows_run(), Ok(()), "a pair's shadows by side");
+
+    document.bindings[0].matcher.phase = vec![Phase::Decode];
+    AppliedSpec::validate(&document).expect("the crate's check takes the document");
+    let refused = document
+        .shadows_run()
+        .expect_err("outside the single phase");
+    let path = "bindings[0].shadow".to_owned();
+    let what = "a shadow outside the single phase";
+    assert_eq!(refused, SpecError::NotInBuild { path, what });
+    let said = "bindings[0].shadow: a shadow outside the single phase is not in this build";
+    assert_eq!(refused.to_string(), said);
+
+    document.bindings[0].shadow = None;
+    assert_eq!(document.shadows_run(), Ok(()), "no shadow by one profile");
+}
+
+/// The view's boundaries that lie past the blocks a request is hashed to,
+/// ascending, as the view states them. A boundary is keyed by its whole
+/// blocks at the document's block size, and it is past where they are more
+/// than the view's hashes: with four hashes of 32 tokens, a boundary of
+/// 159 tokens holds four whole blocks and is not past, and one of 160
+/// holds five and is. A view whose boundaries all lie within names none.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_boundary_is_past_where_its_whole_blocks_are_more_than_the_views_hashes() {
+    let mut document = PolicySpec::preset("cache_aware").expect("a preset of this build");
+    document.generation = 1;
+    document.view.block_size = Some(32);
+    document.view.max_block_hashes = 4;
+    document.view.boundaries = vec![64, 128, 159, 160, 4096];
+    let applied = AppliedSpec::validate(&document).expect("the document validates");
+    assert_eq!(applied.boundaries_past_hashes(), [160, 4096]);
+    document.view.boundaries = vec![64, 128, 159];
+    let applied = AppliedSpec::validate(&document).expect("the document validates");
+    assert_eq!(applied.boundaries_past_hashes(), [0_u32; 0]);
 }
 
 /// A validated generation carries its document's digest; the unbound

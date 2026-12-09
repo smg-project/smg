@@ -1,4 +1,4 @@
-use super::super::*;
+use super::{super::*, limited_video_budget};
 use crate::{error::MediaFault, test_support::video_tools_available};
 
 fn cfg() -> VideoFetchConfig {
@@ -98,6 +98,40 @@ fn up_to_then_rate_cfg(sample_fps: f64) -> VideoFetchConfig {
         },
         ..VideoFetchConfig::default()
     }
+}
+
+#[test]
+fn budgeted_up_to_then_rate_admits_both_lists_before_sampling() {
+    let cfg = VideoFetchConfig {
+        sampling: FrameSampling::UpToThenRate {
+            max_frames: usize::MAX,
+            rate_max_frames: 4,
+        },
+        ..up_to_then_rate_cfg(2.0)
+    };
+    let large = metadata(Some(30.0), Some(1_000_000));
+    let limited = limited_video_budget(4096);
+    assert!(matches!(
+        ensure_probed_video_picks_fit(large, cfg, Some(&limited)),
+        Err(MediaConnectorError::InputBudgetExhausted(_))
+    ));
+
+    // Four resampled picks need room for the temporary fifth pick that
+    // establishes the spread. The 90 loader picks still own their buffer.
+    let probed = metadata(Some(30.0), Some(90));
+    let bytes = (90 + 5) * PICK_RECORD_BYTES;
+    let limited = limited_video_budget(bytes - 1);
+    assert!(matches!(
+        ensure_probed_video_picks_fit(probed, cfg, Some(&limited)),
+        Err(MediaConnectorError::InputBudgetExhausted(_))
+    ));
+    let budget = limited_video_budget(bytes);
+    ensure_probed_video_picks_fit(probed, cfg, Some(&budget)).unwrap();
+    assert_eq!(budget.usage.lock().unwrap().pick_records, bytes);
+    let expected = vec![0, 29, 59, 89];
+    let selection = FrameSelection::from_metadata(probed, cfg).expect("loader selection");
+    assert_eq!(selection.frame_indices, expected);
+    assert_eq!(sampled_frame_indices(90, 30.0, cfg), expected);
 }
 
 /// A rate binary32 cannot hold (0.3, 0.7, 0.9 or 3.3 frames a second, from
@@ -427,6 +461,53 @@ fn a_rate_without_a_frame_count_names_the_missing_count() {
     );
 }
 
+/// Rounded spreads charge their picks for both stated and assumed frame rates.
+#[test]
+fn managed_rounded_spread_reserves_pick_records_with_or_without_a_rate() {
+    let cfg = VideoFetchConfig {
+        min_frames: 1,
+        max_frames: 32,
+        sample_fps: 2.0,
+        sampling: FrameSampling::EvenRounded,
+        ..VideoFetchConfig::default()
+    };
+    for (source_fps, picks) in [(Some(30.0), 8), (None, 10)] {
+        let probed = VideoMetadata {
+            width: 64,
+            height: 48,
+            duration_seconds: None,
+            source_fps,
+            total_frames: Some(120),
+            container_frames: Some(122),
+            from_container: false,
+        };
+        assert_eq!(
+            FrameSelection::from_metadata(probed, cfg)
+                .unwrap()
+                .frame_indices
+                .len(),
+            picks
+        );
+        let bytes = picks * PICK_RECORD_BYTES;
+        let limited = limited_video_budget(bytes - 1);
+        assert!(matches!(
+            ensure_probed_video_picks_fit(probed, cfg, Some(&limited)),
+            Err(MediaConnectorError::InputBudgetExhausted(_))
+        ));
+        let exact = limited_video_budget(bytes);
+        ensure_probed_video_picks_fit(probed, cfg, Some(&exact)).unwrap();
+
+        let empty = VideoMetadata {
+            total_frames: Some(0),
+            ..probed
+        };
+        assert!(FrameSelection::from_metadata(empty, cfg).is_none());
+        let refusal = refused_by_the_familys_rule(empty, cfg);
+        assert_eq!(refusal.is_some(), source_fps.is_some());
+        ensure_probed_video_picks_fit(empty, cfg, Some(&limited_video_budget(0))).unwrap();
+    }
+}
+
 /// Under the rounded even spread a container that states a rate and a
 /// stream count but no claim its loader would read (a format duration under
 /// one frame) is refused before any decode, as the engine's loader, holding
@@ -574,11 +655,37 @@ fn a_stated_loader_rate_leaves_a_clip_of_unknown_rate_its_first_frame() {
     }
 }
 
+#[test]
+fn budgeted_probe_charges_loader_picks_at_an_unknown_rate() {
+    let probed = VideoMetadata {
+        container_frames: Some(300),
+        ..metadata(None, Some(12))
+    };
+    for (loader_fps, picks) in [(Some(1.0), 1), (None, 12)] {
+        let config = VideoFetchConfig {
+            loader_fps,
+            ..up_to_cfg(32)
+        };
+        let bytes = picks * PICK_RECORD_BYTES;
+        let limited = limited_video_budget(bytes - 1);
+        assert!(matches!(
+            ensure_probed_video_picks_fit(probed, config, Some(&limited)),
+            Err(MediaConnectorError::InputBudgetExhausted(_))
+        ));
+        let budget = limited_video_budget(bytes);
+        ensure_probed_video_picks_fit(probed, config, Some(&budget)).unwrap();
+        assert_eq!(budget.usage.lock().unwrap().pick_records, bytes);
+        let selection = FrameSelection::from_metadata(probed, config).expect("loader selection");
+        assert_eq!(selection.frame_indices.len(), picks);
+    }
+}
+
 /// A probe that states no frame rate: the budget rule reads the clip as the
 /// engine's loader does, zero seconds long, so a stated loader rate leaves
 /// its first frame alone and the bare budget spreads as over a clip that
-/// states a rate; every other rule builds no selection of it, the other
-/// loader rules included, and the clip takes the generic filter as before.
+/// states a rate; every other rule but the rounded even spread builds no
+/// selection of it, the other loader rules included, and the clip takes the
+/// generic filter as before.
 #[test]
 fn a_probe_that_states_no_rate_is_sampled_by_the_budget_rule_alone() {
     let no_rate = metadata(None, Some(300));
@@ -609,7 +716,6 @@ fn a_probe_that_states_no_rate_is_sampled_by_the_budget_rule_alone() {
             temporal_patch_size: 2,
             max_frames: 32,
         },
-        FrameSampling::EvenRounded,
         FrameSampling::TemporalGroups {
             frame_factor: 2,
             max_frames: 32,
@@ -627,6 +733,29 @@ fn a_probe_that_states_no_rate_is_sampled_by_the_budget_rule_alone() {
             "{sampling:?}"
         );
     }
+}
+
+/// A probe that states a frame count and no rate under the rounded even
+/// spread: the family's loader reads such a clip at 24 frames a second, so
+/// the selection is the one of a clip that states 24, picks and rate of the
+/// prompt's times alike; a probe that states neither builds no selection and
+/// the clip takes the generic filter as before.
+#[test]
+fn a_counted_clip_of_unknown_rate_is_spread_at_24_frames_a_second() {
+    let cfg = VideoFetchConfig {
+        sampling: FrameSampling::EvenRounded,
+        ..VideoFetchConfig::default()
+    };
+    let no_rate = FrameSelection::from_metadata(metadata(None, Some(240)), cfg)
+        .expect("the rounded spread reads a counted clip of unknown rate");
+    let at_24 = FrameSelection::from_metadata(metadata(Some(24.0), Some(240)), cfg)
+        .expect("a stated rate builds a selection");
+    assert_eq!(no_rate.frame_indices.len(), 20);
+    assert_eq!(no_rate.sampling_info(), at_24.sampling_info());
+    assert_eq!(
+        FrameSelection::from_metadata(metadata(None, None), cfg),
+        None
+    );
 }
 
 /// The loader reads a rate only above zero: a rate of zero or below, or one
@@ -738,6 +867,82 @@ fn up_to_sampling_takes_every_frame_or_spreads_the_budget() {
     assert_eq!(sampled_frame_indices(5, 30.0, up_to_cfg(0)), vec![0]);
     // The loader reads the first frame of a clip whose count it does not know.
     assert_eq!(sampled_frame_indices(0, 30.0, up_to_cfg(32)), vec![0]);
+}
+
+/// A budget under the clip's length is spread with numpy's two roundings
+/// (`i x step`, then truncation), not the exact quotient: at 31 frames and
+/// 23 picks, `11 x (30 / 22)` falls just short of 15 in float64, so the
+/// loader's position 11 is frame 14.
+#[test]
+fn a_short_budget_is_spread_with_numpys_roundings() {
+    let picks = vec![
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 19, 20, 21, 23, 24, 25, 27, 28, 30,
+    ];
+    assert_eq!(sampled_frame_indices(31, 30.0, up_to_cfg(23)), picks);
+    assert_eq!(loader_frames(31, 31, 30.0, up_to_cfg(23)), (31, picks));
+    // A stated rate lowers the budget the same way: 741 frames at 8 a second
+    // under a rate of 0.25 are 23 picks, position 11 frame 369.
+    let stated = VideoFetchConfig {
+        loader_fps: Some(0.25),
+        ..up_to_cfg(32)
+    };
+    let picks = sampled_frame_indices(741, 8.0, stated);
+    assert_eq!(
+        (picks.len(), picks[10], picks[11], picks[12]),
+        (23, 336, 369, 403)
+    );
+}
+
+/// Past the list cutoff those picks are described, not listed: 403 frames
+/// under a budget of 201 are `i x (402 / 200)` truncated (position 100 is
+/// frame 200, not 201), and the last step falls just short of frame 402,
+/// which numpy takes all the same.
+#[test]
+fn a_budget_past_the_list_cutoff_is_described_with_numpys_roundings() {
+    let selection = FrameSelection::from_metadata(metadata(Some(30.0), Some(403)), up_to_cfg(201))
+        .expect("frame rate and count are known");
+    assert!(selection.unique_count() > FFMPEG_MAX_SELECT_TERMS);
+    assert_eq!(
+        selection.select_filter().expect("described"),
+        r"select='eq(n\,max(floor(ceil(n*200/402)*(402/200))\,eq(ceil(n*200/402)\,200)*402))'"
+    );
+    // The frames that expression picks, read as ffmpeg reads it, are the picks.
+    let picked: Vec<usize> = (0..403_usize)
+        .filter(|index| {
+            let step = (*index as f64 * 200.0 / 402.0).ceil();
+            let pinned = usize::from(step as usize == 200) * 402;
+            ((step * (402.0 / 200.0)).floor() as usize).max(pinned) == *index
+        })
+        .collect();
+    let listed: Vec<usize> = selection
+        .unique_frames
+        .iter()
+        .map(|(index, _)| *index)
+        .collect();
+    assert_eq!((listed[100], listed.last()), (200, Some(&402)));
+    assert_eq!(picked, listed);
+}
+
+/// Every budget past the list cutoff is described, also where the stride is
+/// under 2: there a pick truncation moved one frame down sits more than half
+/// a step below its own, so the truncated spread finds its step by `ceil`
+/// (295 frames under a budget of 162, 337 under 185).
+#[test]
+fn every_budget_past_the_list_cutoff_is_described() {
+    for total in 102..=340 {
+        for max_frames in FFMPEG_MAX_SELECT_TERMS + 1..total {
+            let selection = FrameSelection::from_metadata(
+                metadata(Some(30.0), Some(total)),
+                up_to_cfg(max_frames),
+            )
+            .expect("frame rate and count are known");
+            let filter = selection.select_filter().expect("described");
+            assert!(
+                filter.matches("eq(n\\,").count() <= FFMPEG_SPREAD_EXTRA_TERMS + 1,
+                "total={total} max_frames={max_frames}: listed, not described"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1465,12 +1670,12 @@ async fn a_rotated_clip_decodes_through_both_runners() {
     let config = up_to_cfg(4);
     let selection =
         FrameSelection::from_metadata(metadata, config).expect("frame rate and count are known");
-    let headed = decode_video_with_ffmpeg_ppm(&path, config, metadata, Some(&selection))
+    let headed = decode_video_with_ffmpeg_ppm(&path, config, metadata, Some(&selection), None)
         .await
         .expect("the headed decode accepts the transposed frames");
     assert_eq!(headed.frames.len(), selection.frame_indices.len());
     assert_eq!((headed.frames[0].width, headed.frames[0].height), (48, 64));
-    let raw = decode_video_with_ffmpeg_raw(&path, config, metadata, Some(&selection))
+    let raw = decode_video_with_ffmpeg_raw(&path, config, metadata, Some(&selection), None)
         .await
         .expect("the raw decode frames the coded size");
     assert_eq!(raw.frames.len(), selection.frame_indices.len());
@@ -1499,12 +1704,30 @@ async fn a_container_size_the_decoder_disagrees_with_is_re_read_from_the_probe()
     let selection =
         FrameSelection::from_metadata(metadata, config).expect("frame rate and count are known");
     let input_bytes = std::fs::metadata(&path).expect("clip size").len() as usize;
+    let planned = selection.unique_count() * (32 * 48 * 3 + 64);
+    let budget = limited_video_budget(planned);
+    let refused = decode_video_with_ffmpeg_runners(
+        &path,
+        input_bytes,
+        config,
+        Some(metadata),
+        Some(&selection),
+        Some(&budget),
+    )
+    .await;
+    assert!(matches!(
+        refused,
+        Err(MediaConnectorError::InputBudgetExhausted(_))
+    ));
+    assert_eq!(budget.usage.lock().unwrap().peak, planned);
+
     let decoded = decode_video_with_ffmpeg_runners(
         &path,
         input_bytes,
         config,
         Some(metadata),
         Some(&selection),
+        None,
     )
     .await
     .expect("the retry on the probe's size succeeds");
@@ -1531,6 +1754,8 @@ async fn a_container_size_mismatch_with_no_probe_ends_in_the_headed_png_runner()
     let selection =
         FrameSelection::from_metadata(metadata, config).expect("frame rate and count are known");
     let input_bytes = std::fs::metadata(&path).expect("clip size").len() as usize;
+    let limit = 256 * 1024;
+    let budget = limited_video_budget(limit);
     probe_switch::UNAVAILABLE.with(|off| off.set(true));
     let decoded = decode_video_with_ffmpeg_runners(
         &path,
@@ -1538,6 +1763,7 @@ async fn a_container_size_mismatch_with_no_probe_ends_in_the_headed_png_runner()
         config,
         Some(metadata),
         Some(&selection),
+        Some(&budget),
     )
     .await;
     probe_switch::UNAVAILABLE.with(|off| off.set(false));
@@ -1546,6 +1772,12 @@ async fn a_container_size_mismatch_with_no_probe_ends_in_the_headed_png_runner()
     };
     assert_eq!(frames.len(), selection.frame_indices.len());
     assert_eq!((frames[0].width(), frames[0].height()), (64, 48));
+    let pixels: usize = frames.iter().map(|frame| frame.as_bytes().len()).sum();
+    let peak = budget.usage.lock().unwrap().peak;
+    assert!(
+        peak > pixels && peak <= limit,
+        "charged {peak} bytes for {pixels} bytes of pixels"
+    );
 }
 
 #[test]
@@ -1992,7 +2224,7 @@ fn a_short_selection_is_told_from_a_refused_run() {
         "video decode error: ffmpeg produced 9 selected frames, expected 10"
     );
     assert!(!is_short_selection(&MediaConnectorError::VideoDecode(
-        "ffmpeg failed: Unrecognized option 'vsync'.".to_string()
+        external_decode_failed("ffmpeg")
     )));
 }
 
@@ -2123,7 +2355,7 @@ async fn unsized_clip_decodes(probed_frames: usize, expected: usize) {
             container_frames: Some(probed_frames),
         }));
     });
-    let decoded = decode_video_with_ffmpeg(&path, input_bytes, up_to_cfg(expected)).await;
+    let decoded = decode_video_with_ffmpeg(&path, input_bytes, up_to_cfg(expected), None).await;
     probe_switch::ANSWER.with(|answer| answer.set(None));
     let DecodedVideoFrames::Images {
         frames, sampling, ..
@@ -2147,6 +2379,248 @@ async fn unsized_clip_decodes(probed_frames: usize, expected: usize) {
     assert_eq!((frames[0].width(), frames[0].height()), (64, 48));
 }
 
+/// A clip that states a frame count and no rate, under the rounded even
+/// spread, whose selection a budget refuses: the probe states the small
+/// clip's size and length and `claimed` frames. With a stated rate of 24 the
+/// budget `refused` tells ends the decode before a decoder starts, which
+/// needs no tools and no clip. With no rate the same picks are an
+/// assumption: the driver then decodes the clip without a selection and
+/// answers with those frames, four of them at this length. That decode is
+/// skipped where the tools are not installed.
+async fn a_refused_selection_of_an_assumed_rate_is_decoded_without_one(
+    claimed: usize,
+    cfg: VideoFetchConfig,
+    refused: fn(&MediaConnectorError) -> bool,
+) {
+    let stated = |source_fps| ProbedVideoInfo {
+        width: Some(64),
+        height: Some(48),
+        duration_seconds: Some(1.0),
+        source_fps,
+        total_frames: Some(claimed),
+        container_frames: Some(claimed),
+    };
+    let probed = video_metadata_from(stated(None), false).expect("the probe states a size");
+    assert!(
+        FrameSelection::from_metadata(probed, cfg).is_some(),
+        "the rounded spread reads a counted clip of unknown rate"
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    probe_switch::ANSWER.with(|answer| answer.set(Some(stated(Some(24.0)))));
+    let refusal = decode_video_with_ffmpeg(&dir.path().join("counted.avi"), 0, cfg, None).await;
+    probe_switch::ANSWER.with(|answer| answer.set(None));
+    let Err(refusal) = refusal else {
+        panic!("the budget refuses the selection of a stated rate");
+    };
+    assert!(refused(&refusal), "{refusal}");
+
+    // Not an MP4 whose tables are read: the probe answers for the clip.
+    let Some(path) = small_clip(dir.path(), "counted.avi") else {
+        return;
+    };
+    let input_bytes = std::fs::metadata(&path).expect("clip size").len() as usize;
+    probe_switch::ANSWER.with(|answer| answer.set(Some(stated(None))));
+    let decoded = decode_video_with_ffmpeg(&path, input_bytes, cfg, None).await;
+    probe_switch::ANSWER.with(|answer| answer.set(None));
+    let (frames, sampling) =
+        frames_and_sampling(decoded.expect("the clip is decoded without a selection"));
+    let unselected =
+        decode_video_with_ffmpeg_runners(&path, input_bytes, cfg, Some(probed), None, None)
+            .await
+            .expect("the decode without a selection");
+    let (unselected, no_sampling) = frames_and_sampling(unselected);
+    assert_eq!(sampling, None);
+    assert_eq!(no_sampling, None);
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames, unselected);
+}
+
+/// The work cap refuses, before a decoder starts, the selection of a clip
+/// that states no rate and more frames than the cap lets a decode run
+/// through; the clip is then decoded without a selection.
+#[tokio::test]
+async fn a_counted_clip_of_unknown_rate_over_the_work_cap_is_decoded_without_a_selection() {
+    // A quarter more frames of 64x48 than the cap holds (406,901,040 at the
+    // default of 10^12 pixels); the last of the eight picks ends the clip.
+    let claimed = (video_max_decode_pixels() / (64 * 48)) as usize / 4 * 5;
+    a_refused_selection_of_an_assumed_rate_is_decoded_without_one(
+        claimed,
+        VideoFetchConfig {
+            sampling: FrameSampling::EvenRounded,
+            ..cfg()
+        },
+        |refusal| {
+            matches!(refusal, MediaConnectorError::VideoDecode(message)
+                if message.contains(VIDEO_MAX_DECODE_PIXELS_KNOB))
+        },
+    )
+    .await;
+}
+
+/// The decoded bytes refuse the selection of a clip that states no rate and
+/// frames for more picks at 24 frames a second than the cap holds; the clip
+/// is then decoded without a selection, whose count follows its length.
+#[tokio::test]
+async fn a_counted_clip_of_unknown_rate_over_the_decoded_bytes_is_decoded_without_a_selection() {
+    // One 64x48 frame more than the cap holds (116,509 at the default of
+    // 1 GiB), a pick every twelfth frame.
+    let picks = video_max_decoded_bytes() / (64 * 48 * 3) + 1;
+    a_refused_selection_of_an_assumed_rate_is_decoded_without_one(
+        picks * 12,
+        VideoFetchConfig {
+            max_frames: picks,
+            sampling: FrameSampling::EvenRounded,
+            ..cfg()
+        },
+        |refusal| matches!(refusal, MediaConnectorError::DecodedTooLarge { .. }),
+    )
+    .await;
+}
+
+/// The decode of a clip that is not there and states `frames` frames and no
+/// rate, under the rounded even spread, where the pass without a selection
+/// answers `refusal` by the switch: what the decode answers, and the passes
+/// without a selection that ran.
+async fn an_absent_clip_decoded_at_an_assumed_rate(
+    frames: usize,
+    refusal: fn() -> MediaConnectorError,
+) -> (Result<DecodedVideoFrames, MediaConnectorError>, usize) {
+    an_absent_clip_decoded_within_a_budget(frames, refusal, None).await
+}
+
+/// [`an_absent_clip_decoded_at_an_assumed_rate`] with the decode held to
+/// `budget`.
+async fn an_absent_clip_decoded_within_a_budget(
+    frames: usize,
+    refusal: fn() -> MediaConnectorError,
+    budget: Option<&VideoByteBudget>,
+) -> (Result<DecodedVideoFrames, MediaConnectorError>, usize) {
+    let stated = ProbedVideoInfo {
+        width: Some(64),
+        height: Some(48),
+        duration_seconds: Some(1.0),
+        source_fps: None,
+        total_frames: Some(frames),
+        container_frames: Some(frames),
+    };
+    let cfg = VideoFetchConfig {
+        sampling: FrameSampling::EvenRounded,
+        ..cfg()
+    };
+    let probed = video_metadata_from(stated, false).expect("the probe states a size");
+    assert!(
+        FrameSelection::from_metadata(probed, cfg).is_some_and(|selection| selection.rate_assumed),
+        "the rounded spread reads the clip at an assumed rate"
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    probe_switch::ANSWER.with(|answer| answer.set(Some(stated)));
+    unselected_switch::PASSES.with(|passes| passes.set(0));
+    unselected_switch::REFUSAL.with(|switch| switch.set(Some(refusal)));
+    let decoded = decode_video_with_ffmpeg(&dir.path().join("absent.avi"), 0, cfg, budget).await;
+    probe_switch::ANSWER.with(|answer| answer.set(None));
+    unselected_switch::REFUSAL.with(|switch| switch.set(None));
+    let passes = unselected_switch::PASSES.with(|passes| passes.get());
+    (decoded, passes)
+}
+
+/// A clip that states a frame count and no rate, whose selection fails for no
+/// budget and whose decode without a selection a budget then refuses: that
+/// decode ran once, and its refusal ends the clip. The clip is not there, so
+/// the selection fails with or without the tools; the pass without a
+/// selection answers by the switch.
+#[tokio::test]
+async fn a_budget_that_refuses_the_decode_without_a_selection_ends_the_clip_after_one_pass() {
+    let (decoded, passes) =
+        an_absent_clip_decoded_at_an_assumed_rate(24, || MediaConnectorError::DecodedTooLarge {
+            media: "video RGB",
+            bytes: 2,
+            limit: 1,
+            knob: VIDEO_DECODED_BYTES_KNOB,
+        })
+        .await;
+    let Err(refusal) = decoded else {
+        panic!("the budget refuses the decode without a selection");
+    };
+    assert!(
+        matches!(refusal, MediaConnectorError::DecodedTooLarge { .. }),
+        "{refusal}"
+    );
+    assert_eq!(passes, 1, "the passes without a selection");
+}
+
+/// A clip that states a frame count and no rate, whose selection the work cap
+/// refuses before a decoder starts: the decode without a selection then runs
+/// once, and what it answers ends the clip. The clip is not there, so no tool
+/// is needed; the pass without a selection answers by the switch, and the
+/// refusal read is that pass's, not the cap's.
+#[tokio::test]
+async fn a_work_cap_refusal_at_an_assumed_rate_runs_one_pass_without_a_selection() {
+    // A quarter more frames of 64x48 than the cap holds, as in the case of
+    // the work cap above.
+    let claimed = (video_max_decode_pixels() / (64 * 48)) as usize / 4 * 5;
+    // The pass behind a refusal of the cap hands back what it answers as it
+    // comes; the resampling fallback behind a selection that failed for no
+    // budget would wrap a decode error in its own message. So the exact text
+    // tells which of the two ran.
+    let (decoded, passes) = an_absent_clip_decoded_at_an_assumed_rate(claimed, || {
+        MediaConnectorError::VideoDecode("the pass without a selection".to_string())
+    })
+    .await;
+    let Err(refusal) = decoded else {
+        panic!("the switch refuses the decode without a selection");
+    };
+    assert!(
+        matches!(&refusal, MediaConnectorError::VideoDecode(message)
+            if message == "the pass without a selection"),
+        "{refusal}"
+    );
+    assert_eq!(passes, 1, "the passes without a selection");
+}
+
+/// The budget rule reads a clip that states no rate at the rate 0 and
+/// assumes none, so a refusal of a budget stands for its selection.
+#[test]
+fn the_budget_rule_assumes_no_rate_for_a_clip_that_states_none() {
+    let stated = ProbedVideoInfo {
+        width: Some(64),
+        height: Some(48),
+        duration_seconds: Some(1.0),
+        source_fps: None,
+        total_frames: Some(24),
+        container_frames: Some(24),
+    };
+    let probed = video_metadata_from(stated, false).expect("the probe states a size");
+    assert!(
+        FrameSelection::from_metadata(probed, up_to_cfg(cfg().max_frames))
+            .is_some_and(|selection| !selection.rate_assumed)
+    );
+}
+
+/// A clip that states a frame count and no rate, whose selection a byte
+/// budget refuses: a refusal by memory ends the decode by rule, at an assumed
+/// rate too, so no pass without a selection runs and the refusal read is the
+/// budget's. The clip is not there, so no tool is needed; a pass without a
+/// selection would answer by the switch and be counted.
+#[tokio::test]
+async fn a_memory_refusal_at_an_assumed_rate_runs_no_pass_without_a_selection() {
+    // Room for the pick records of the selection and for no frame.
+    let budget = limited_video_budget(cfg().max_frames * PICK_RECORD_BYTES);
+    let (decoded, passes) = an_absent_clip_decoded_within_a_budget(
+        24,
+        || MediaConnectorError::VideoDecode("the pass without a selection".to_string()),
+        Some(&budget),
+    )
+    .await;
+    assert_eq!(passes, 0, "the passes without a selection");
+    let Err(refusal) = decoded else {
+        panic!("a budget with no room for a frame refuses the decode");
+    };
+    assert!(
+        matches!(&refusal, MediaConnectorError::InputBudgetExhausted(_)),
+        "{refusal}"
+    );
+}
+
 /// Skipped when ffmpeg or ffprobe is not on PATH.
 #[tokio::test]
 async fn ffmpeg_path_decodes_exactly_the_sampled_source_frames() {
@@ -2167,7 +2641,7 @@ async fn ffmpeg_path_decodes_exactly_the_sampled_source_frames() {
     assert_eq!(metadata.source_fps, Some(30.0));
 
     let input_bytes = fs::read(&path).await.expect("generated clip").len();
-    let decoded = decode_video_with_ffmpeg(&path, input_bytes, cfg())
+    let decoded = decode_video_with_ffmpeg(&path, input_bytes, cfg(), None)
         .await
         .expect("ffmpeg decode");
     let (frames, sampling) = frames_and_sampling(decoded);
@@ -2195,7 +2669,7 @@ async fn ffmpeg_path_decodes_exactly_the_sampled_source_frames() {
     };
     let selection = FrameSelection::from_metadata(overshoot, cfg()).expect("frame rate and count");
     assert_eq!(selection.frame_indices, vec![0, 20, 40, 60]);
-    let error = decode_video_with_ffmpeg_ppm(&path, cfg(), overshoot, Some(&selection))
+    let error = decode_video_with_ffmpeg_ppm(&path, cfg(), overshoot, Some(&selection), None)
         .await
         .expect_err("frame 60 does not exist");
     assert!(error.to_string().contains("expected 4"), "{error}");
@@ -2258,13 +2732,13 @@ async fn ffmpeg_path_converts_frames_like_the_engine_loader() {
     assert_eq!(selection.frame_indices, vec![0, 9, 19, 29]);
 
     let input_bytes = fs::read(&path).await.expect("generated clip").len();
-    let decoded = decode_video_with_ffmpeg(&path, input_bytes, cfg())
+    let decoded = decode_video_with_ffmpeg(&path, input_bytes, cfg(), None)
         .await
         .expect("ffmpeg decode");
     let (frames, sampling) = frames_and_sampling(decoded);
     let sampling = sampling.expect("ffprobe reports the frame rate and count");
     assert_eq!(sampling.frame_indices, selection.frame_indices);
-    let raw = decode_video_with_ffmpeg_raw(&path, cfg(), metadata, Some(&selection))
+    let raw = decode_video_with_ffmpeg_raw(&path, cfg(), metadata, Some(&selection), None)
         .await
         .expect("rawvideo decode");
     let raw: Vec<Vec<u8>> = raw
@@ -2273,9 +2747,10 @@ async fn ffmpeg_path_converts_frames_like_the_engine_loader() {
         .iter()
         .map(|frame| frame.data.to_vec())
         .collect();
-    let (png, _) = decode_video_with_ffmpeg_png(&path, cfg(), Some(metadata), Some(&selection))
-        .await
-        .expect("png decode");
+    let (png, _) =
+        decode_video_with_ffmpeg_png(&path, cfg(), Some(metadata), Some(&selection), None)
+            .await
+            .expect("png decode");
     let png: Vec<Vec<u8>> = png.iter().map(|frame| frame.to_rgb8().into_raw()).collect();
 
     for (runner, frames) in [("ppm", &frames), ("rawvideo", &raw), ("png", &png)] {
@@ -2322,7 +2797,7 @@ async fn up_to_sampling_without_frame_metadata_follows_the_engine_loader() {
         (None, None)
     );
     let input_bytes = fs::read(&live).await.expect("generated clip").len();
-    let decoded = decode_video_with_ffmpeg(&live, input_bytes, cfg)
+    let decoded = decode_video_with_ffmpeg(&live, input_bytes, cfg, None)
         .await
         .expect("ffmpeg decode");
     let (frames, sampling) = frames_and_sampling(decoded);
@@ -2360,7 +2835,7 @@ async fn up_to_sampling_without_frame_metadata_follows_the_engine_loader() {
     assert_eq!(metadata.source_fps, Some(30.0));
     assert_eq!(metadata.container_frames, Some(60));
     let input_bytes = fs::read(&fragmented).await.expect("generated clip").len();
-    let decoded = decode_video_with_ffmpeg(&fragmented, input_bytes, cfg)
+    let decoded = decode_video_with_ffmpeg(&fragmented, input_bytes, cfg, None)
         .await
         .expect("ffmpeg decode");
     let (frames, sampling) = frames_and_sampling(decoded);
@@ -2391,7 +2866,7 @@ async fn up_to_sampling_without_frame_metadata_follows_the_engine_loader() {
         .expect("duration at the nominal rate");
     assert!(claimed > 41, "{claimed}");
     let input_bytes = fs::read(&variable).await.expect("generated clip").len();
-    let decoded = decode_video_with_ffmpeg(&variable, input_bytes, cfg)
+    let decoded = decode_video_with_ffmpeg(&variable, input_bytes, cfg, None)
         .await
         .expect("ffmpeg decode");
     let (frames, sampling) = frames_and_sampling(decoded);
@@ -2427,7 +2902,18 @@ fn opencv_path_reports_the_source_fps_and_one_index_per_frame() {
     }
     writer.release().expect("release writer");
 
-    let decoded = decode_video_with_opencv_file(&path, cfg()).expect("opencv decode");
+    let planned = 5 * 64 * 48 * 3;
+    let budget = VideoByteBudget {
+        reserve: Arc::new(move |bytes| {
+            (bytes <= planned)
+                .then_some(())
+                .ok_or_else(|| "OpenCV plan exceeds the request budget".to_string())
+        }),
+        usage: Mutex::default(),
+    };
+    let decoded =
+        decode_video_with_opencv_file(&path, cfg(), Some(&budget)).expect("opencv decode");
+    assert_eq!(budget.usage.lock().unwrap().peak, planned);
     let DecodedVideoFrames::Rgb {
         video, sampling, ..
     } = decoded
@@ -2442,4 +2928,46 @@ fn opencv_path_reports_the_source_fps_and_one_index_per_frame() {
     );
     assert_eq!(sampling.frame_indices.len(), video.frames.len());
     assert_eq!(sampling.frame_indices, vec![0, 19, 39, 59]);
+}
+
+#[cfg(feature = "opencv-video")]
+#[test]
+fn opencv_admits_a_larger_bgr_frame_even_when_the_rgb_output_fits() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (index, width) in [100, 140, 60, 60].into_iter().enumerate() {
+        image::RgbImage::new(width, 100)
+            .save(dir.path().join(format!("frame-{index}.png")))
+            .expect("write frame");
+    }
+    let pattern = dir.path().join("frame-%d.png");
+    let open = || {
+        videoio::VideoCapture::from_file(pattern.to_str().unwrap(), videoio::CAP_IMAGES)
+            .expect("read images at their own dimensions")
+    };
+    let config = VideoFetchConfig {
+        min_frames: 4,
+        max_frames: 4,
+        ..cfg()
+    };
+    let initial = 5 * 100 * 100 * 3;
+    let pick_bytes = config.max_frames * PICK_RECORD_BYTES;
+    let budget = limited_video_budget(initial + pick_bytes);
+    assert!(matches!(
+        decode_video_from_opencv_capture(open(), config, Some(&budget)),
+        Err(MediaConnectorError::InputBudgetExhausted(_))
+    ));
+    assert_eq!(budget.usage.lock().unwrap().peak, initial);
+
+    let peak = initial + 40 * 100 * 3;
+    let budget = limited_video_budget(peak + pick_bytes);
+    let decoded = decode_video_from_opencv_capture(open(), config, Some(&budget))
+        .expect("the wider BGR frame fits");
+    let DecodedVideoFrames::Rgb { video, .. } = decoded else {
+        panic!("expected RGB");
+    };
+    assert_eq!(video.frames[1].width, 140);
+    assert!(video.data.len() < 4 * 100 * 100 * 3);
+    let usage = budget.usage.lock().unwrap();
+    assert_eq!(usage.peak, peak);
+    assert_eq!(usage.pick_records, pick_bytes);
 }

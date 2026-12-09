@@ -555,3 +555,37 @@ fn the_registry_is_a_table_by_worker_id() {
     assert!(views.read().view(2).is_none());
     assert!(views.read().view(300).is_some(), "the far view stays");
 }
+
+/// Keys whose product with the multiplier of the unkeyed hash is small share every bit of the
+/// hash a bucket takes, so they would share one bucket of a map of any size. Under each of a
+/// fixed set of map words the keyed hash of the group view's maps spreads them over the
+/// buckets, and a map keyed so holds and finds every one.
+#[test]
+fn a_bucket_of_the_group_maps_does_not_follow_from_the_key_alone() {
+    use std::hash::BuildHasher;
+
+    use crate::keyed::cases;
+
+    let inv = cases::inverse(0xF135_7AEA_2E62_A9C5);
+    let keys: Vec<SequenceHash> = (1..=512u64)
+        .map(|j| SequenceHash(j.wrapping_mul(inv)))
+        .collect();
+    for word in cases::words(16) {
+        let hash = KeyedHash(word);
+        let buckets: std::collections::HashSet<u64> =
+            keys.iter().map(|key| hash.hash_one(key) & 1023).collect();
+        assert!(
+            buckets.len() * 2 > keys.len(),
+            "{} buckets of 1024 for {} keys",
+            buckets.len(),
+            keys.len()
+        );
+        let mut map: KeyedMap<SequenceHash, u16> = HashMap::with_hasher(hash);
+        for (at, &key) in keys.iter().enumerate() {
+            assert_eq!(map.insert(key, at as u16), None);
+        }
+        for (at, key) in keys.iter().enumerate() {
+            assert_eq!(map.get(key), Some(&(at as u16)));
+        }
+    }
+}

@@ -15,6 +15,7 @@ fn sample() -> RlWorkerInfo {
         dp_size: None,
         labels: HashMap::new(),
         control_url: None,
+        control_dial_url: None,
         control_client: Err("no client".to_string()),
         control_calls: None,
     }

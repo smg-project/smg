@@ -476,12 +476,21 @@ fn stream_ended(error: impl fmt::Display) -> Unwritten {
     Unwritten::Stream
 }
 
+/// How much of the body's first data goes to h2 with no wait for send
+/// capacity: one DATA frame of the protocol's default size. h2 grants a
+/// stream no capacity before it has written the stream's HEADERS, so a
+/// wait there lets the connection write the HEADERS alone and the data in
+/// a second write; data handed over first goes out with the HEADERS in one
+/// write, still under the stream's window.
+const FIRST_DATA: usize = 16 * 1024;
+
 /// The request body's write to its stream, under the stream's send window:
 /// one DATA frame per message, the one the body ends with flagged as the
 /// stream's end (so a one-message body is one frame), the trailers last when
 /// the body has them. A future the call polls with the response head, and
 /// the response body after it when the head came first; it holds no
-/// reference, so it moves between the two.
+/// reference, so it moves between the two. Past its first [`FIRST_DATA`]
+/// bytes, the body waits for capacity.
 #[derive(Debug)]
 struct BodyWrite {
     stream: SendStream<Bytes>,
@@ -491,6 +500,8 @@ struct BodyWrite {
     next: Option<Option<Result<Frame<Bytes>, tonic::Status>>>,
     /// The data waiting for the window, and whether it ends the stream.
     pending: Option<(Bytes, bool)>,
+    /// Whether the body's first data went to h2 (with no wait).
+    started: bool,
 }
 
 impl BodyWrite {
@@ -500,6 +511,7 @@ impl BodyWrite {
             body,
             next: None,
             pending: None,
+            started: false,
         }
     }
 
@@ -527,18 +539,25 @@ impl Future for BodyWrite {
                         .send_data(Bytes::new(), *end)
                         .map_err(stream_ended)?;
                 } else {
-                    this.stream.reserve_capacity(data.len());
-                    let granted = match ready!(this.stream.poll_capacity(cx)) {
-                        Some(granted) => granted.map_err(stream_ended)?,
-                        // The send side closed under the write: the peer
-                        // reset the stream, or the connection failed. The
-                        // response says how.
-                        None => {
-                            return Poll::Ready(Err(match ready!(this.stream.poll_reset(cx)) {
-                                Ok(reason) => stream_ended(h2::Error::from(reason)),
-                                Err(e) => stream_ended(e),
-                            }));
+                    let granted = if this.started {
+                        this.stream.reserve_capacity(data.len());
+                        match ready!(this.stream.poll_capacity(cx)) {
+                            Some(granted) => granted.map_err(stream_ended)?,
+                            // The send side closed under the write: the peer
+                            // reset the stream, or the connection failed. The
+                            // response says how.
+                            None => {
+                                return Poll::Ready(Err(
+                                    match ready!(this.stream.poll_reset(cx)) {
+                                        Ok(reason) => stream_ended(h2::Error::from(reason)),
+                                        Err(e) => stream_ended(e),
+                                    },
+                                ));
+                            }
                         }
+                    } else {
+                        this.started = true;
+                        FIRST_DATA
                     };
                     let piece = data.split_to(granted.min(data.len()));
                     let finished = data.is_empty();

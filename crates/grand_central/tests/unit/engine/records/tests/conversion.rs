@@ -76,7 +76,7 @@ fn a_lists_reports_are_converted_once_a_snapshot_by_the_decision_that_holds_it()
 /// both counts. Where not, no stage reads either.
 fn by_signals(read: bool) -> AppliedSpec {
     let room = r#",{"has-room":{"used":{"signal.kv_tokens_used":1},
-                    "capacity":"signal.kv_tokens_capacity"}}"#;
+                    "capacity_per_worker":"signal.kv_tokens_capacity"}}"#;
     let document = format!(
         r#"{{"apiVersion":"smg.policy/v1",
             "signals":{{"kv_tokens_capacity":{{"unit":"tokens"}},

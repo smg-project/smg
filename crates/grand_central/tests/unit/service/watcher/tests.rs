@@ -4,26 +4,38 @@
 
 use std::{
     collections::BTreeMap,
+    iter,
+    pin::pin,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use smg_worker::registry::WorkerRegistry;
+use smg_worker::{
+    health::circuit_breaker::CircuitState,
+    identity::basic::Worker,
+    load::inflight::WorkerLoadGuard,
+    registry::{event::WorkerEvent as RegistryEvent, WorkerRegistry},
+};
+use tokio_stream::StreamExt as _;
 
-use super::{WatchPositionLost, Watcher};
+use super::{WatchPositionLost, Watcher, Wrote};
 use crate::{
-    engine::view::WorkerId,
+    engine::view::{fingerprint, WorkerId},
     service::{
-        controller::worker_wire,
-        proto::{self, worker_event::Event},
+        client::{
+            tests::{key_of, poll, Peer},
+            Link,
+        },
+        controller::workers::worker_wire,
+        proto::{self, gateway_frame, gateway_veto, worker_event::Event},
         replication::Log,
     },
     store::{
         GatewayId, LeaseRecord, LeaseState, MembershipChange, MemoryStore, PickRecord, Position,
-        WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
+        Reachability, WorkerFacts, WorkerPatch, WorkerRow, WorkerStatus,
     },
     tracking::lease::{Lease, LeaseId},
-    worker_host::{Members, Objects},
+    worker_host::{wire_number, Members, Objects},
 };
 
 const TERM: u64 = 1;
@@ -106,16 +118,35 @@ impl Told {
     }
 }
 
-/// What two stores must agree on: the epoch, and each row's id, facts,
-/// status and revision. An admission instant crosses as an age.
-fn held(store: &MemoryStore) -> (u64, Vec<(WorkerId, WorkerFacts, WorkerStatus, u64)>) {
-    let (epoch, mut rows) = store.all_rows();
+/// What a controller's side and a watcher must agree on: the epoch,
+/// and each row's id, facts, status and revision. An admission instant
+/// crosses as an age.
+type Held = (u64, Vec<(WorkerId, WorkerFacts, WorkerStatus, u64)>);
+
+fn plain((epoch, mut rows): (u64, Vec<WorkerRow>)) -> Held {
     rows.sort_by_key(|row| row.id.0);
-    let rows = rows
-        .into_iter()
-        .map(|row| (row.id, row.facts, row.status, row.revision))
-        .collect();
+    let rows = rows.into_iter();
+    let rows = rows.map(|row| (row.id, row.facts, row.status, row.revision));
+    (epoch, rows.collect())
+}
+
+/// What the controller's side of these cases holds, as its watch tells
+/// it. Its rows are written through its store's own entries, which keep
+/// them. Each bears the controller's number of its runtime over its
+/// transport: the store's row keeps none, the watch tells it, and a
+/// followed row keeps what it was told.
+fn held(store: &MemoryStore) -> Held {
+    let (epoch, mut rows) = plain(store.all_rows());
+    for (_, facts, _, _) in &mut rows {
+        facts.wire_number = wire_number(&facts.engine_kind, facts.wire_modes);
+    }
     (epoch, rows)
+}
+
+/// What a watcher holds. Its store keeps no row the watch told: the
+/// holder the watcher writes through states each.
+fn watched(watcher: &Watcher<Members>) -> Held {
+    plain(watcher.objects().all_rows(watcher.store()))
 }
 
 /// A watcher of `store` over a holder of its own, which copies no
@@ -125,12 +156,13 @@ fn over(store: Arc<MemoryStore>) -> Watcher<Members> {
     Watcher::new(store, Arc::new(objects))
 }
 
-/// The watcher's worker objects state the rows its store holds, each
-/// read back from its object, and no other object stands. Nothing
-/// follows the store here: the watcher's own writes laid them.
+/// The watcher's worker objects state the rows its holder cuts, each
+/// read back from its object in the status the watch told, and no
+/// other object stands. Nothing follows the store here: the watcher's
+/// own writes laid them.
 #[track_caller]
 fn laid(watcher: &Watcher<Members>) {
-    let (_, mut rows) = watcher.store().all_rows();
+    let (_, mut rows) = watcher.objects().all_rows(watcher.store());
     rows.sort_by_key(|row| row.id.0);
     let objects = watcher.objects();
     let read = |row: &WorkerRow| {
@@ -152,7 +184,7 @@ fn watching(told: &Told, rows: usize) -> Watcher<Members> {
     for page in told.pages(rows) {
         assert_eq!(watcher.take(&page, Instant::now()), Ok(()));
     }
-    assert_eq!(held(watcher.store()), held(&told.store));
+    assert_eq!(watched(&watcher), held(&told.store));
     laid(&watcher);
     watcher
 }
@@ -171,7 +203,7 @@ fn a_watcher_follows_a_fleet_from_a_snapshot_through_every_kind_of_change() {
     let mut follows = |told: &mut Told, change: MembershipChange, before: Option<&WorkerRow>| {
         let event = told.event(change, before);
         assert_eq!(watcher.take(&event, now), Ok(()), "{change:?}");
-        assert_eq!(held(watcher.store()), held(&told.store), "{change:?}");
+        assert_eq!(watched(&watcher), held(&told.store), "{change:?}");
         laid(&watcher);
     };
 
@@ -205,12 +237,56 @@ fn a_watcher_follows_a_fleet_from_a_snapshot_through_every_kind_of_change() {
     let needs = Event::Needs(proto::NeedsSummary::default());
     let needs = worker_wire::event(needs, told.seq, MemoryStore::epoch(&told.store), TERM);
     assert_eq!(watcher.take(&needs, now), Ok(()));
-    assert_eq!(held(watcher.store()), held(&told.store));
+    assert_eq!(watched(&watcher), held(&told.store));
 
     assert_eq!(watcher.snapshots(), 1, "the tail alone behind one snapshot");
     let request = watcher.request();
     assert_eq!((request.resume_seq, request.resume_term), (told.seq, TERM));
     assert!(request.models.is_empty(), "every model");
+}
+
+/// A watcher lays a told next life in the place of the object that stands
+/// at its address. A gateway counts a request on its worker's object, by a
+/// guard, from the request's placing to its end. Its controller tells the
+/// worker's next life while the request runs. The object that stands for
+/// the address behind the event reads that request, under the id the
+/// registry gave the address: the registry replaced one object and removed
+/// none. The guard's drop frees the request there.
+#[test]
+fn a_told_next_life_takes_the_place_of_the_object_a_request_runs_on() {
+    const URL: &str = "grpc://10.0.0.1:8000";
+    let mut told = Told::new();
+    let first = told.store.upsert(facts(URL, 1)).id();
+    let mut watcher = watching(&told, 1);
+    let registry = Arc::clone(watcher.objects().registry());
+    let before = registry.get_by_url(URL).expect("an object");
+    let named = registry.get_id_by_url_or_reservation(URL);
+    let in_flight = WorkerLoadGuard::with_key(Arc::clone(&before), None);
+    assert_eq!(before.load(), 1, "the request the guard counts");
+    let mut events = registry.subscribe_events();
+    let old = told.row(first);
+    let change = told.store.upsert(facts(URL, 2));
+    assert!(matches!(change, MembershipChange::Replaced { .. }));
+    let event = told.event(change, Some(&old));
+    assert_eq!(watcher.take(&event, Instant::now()), Ok(()));
+    assert_eq!(watched(&watcher), held(&told.store));
+    laid(&watcher);
+    let after = registry.get_by_url(URL).expect("an object");
+    assert!(!Arc::ptr_eq(&before, &after), "another object");
+    let renamed = registry.get_id_by_url_or_reservation(URL);
+    assert_eq!(renamed, named, "the registry's id of the address");
+    assert_eq!(after.load(), 1, "the request in flight");
+    let heard: Vec<&str> = iter::from_fn(|| events.try_recv().ok())
+        .map(|event| match event {
+            RegistryEvent::Registered { .. } => "registered",
+            RegistryEvent::Replaced { .. } => "replaced",
+            RegistryEvent::Removed { .. } => "removed",
+            RegistryEvent::StatusChanged { .. } => "status",
+        })
+        .collect();
+    assert_eq!(heard, ["replaced"]);
+    drop(in_flight);
+    assert_eq!((after.load(), before.load()), (0, 0), "its end");
 }
 
 /// An event that does not land where the store stands loses the
@@ -241,7 +317,7 @@ fn a_change_that_does_not_land_loses_the_place_and_a_snapshot_restores_it() {
     for page in told.pages(2) {
         assert_eq!(watcher.take(&page, now), Ok(()));
     }
-    assert_eq!(held(watcher.store()), held(&told.store));
+    assert_eq!(watched(&watcher), held(&told.store));
     laid(&watcher);
     assert!(
         Arc::ptr_eq(&stood, &object(&watcher)),
@@ -374,7 +450,7 @@ fn the_controllers_word_and_an_event_out_of_its_order_lose_the_place() {
     let word = worker_wire::start_again(Position::default());
     assert_eq!(watcher.take(&word, now), Err(WatchPositionLost::Required));
     assert_eq!(watcher.at(), None);
-    assert_eq!(held(watcher.store()), held(&told.store), "the rows stand");
+    assert_eq!(watched(&watcher), held(&told.store), "the rows stand");
 }
 
 /// A stream cut inside a snapshot starts the snapshot again, and a row
@@ -393,7 +469,7 @@ fn a_cut_snapshot_starts_again_and_a_refused_row_loses_the_place() {
     for page in told.pages(2) {
         assert_eq!(watcher.take(&page, now), Ok(()));
     }
-    assert_eq!(held(watcher.store()), held(&told.store));
+    assert_eq!(watched(&watcher), held(&told.store));
 
     let blank = proto::WorkerSnapshot {
         workers: vec![proto::WorkerRow::default()],
@@ -409,7 +485,7 @@ fn a_cut_snapshot_starts_again_and_a_refused_row_loses_the_place() {
         matches!(lost, Err(WatchPositionLost::Unread { .. })),
         "{lost:?}"
     );
-    assert_eq!(held(watcher.store()), held(&told.store), "the rows stand");
+    assert_eq!(watched(&watcher), held(&told.store), "the rows stand");
     let later = told.pages(8);
     assert_eq!(
         watcher.take(&later[0], now),
@@ -426,7 +502,7 @@ fn a_cut_snapshot_starts_again_and_a_refused_row_loses_the_place() {
         "{lost:?}"
     );
     assert_eq!(watcher.at(), None);
-    assert_eq!(held(watcher.store()), held(&told.store), "the rows stand");
+    assert_eq!(watched(&watcher), held(&told.store), "the rows stand");
 }
 
 /// A stream that lost the place is let go: the pages it goes on to
@@ -442,7 +518,7 @@ fn a_stream_that_lost_the_place_tells_nothing_more() {
     let now = Instant::now();
     let mut watcher = over(Arc::new(MemoryStore::new()));
     told.store.upsert(facts("grpc://10.0.0.4:8000", 1));
-    let before = held(watcher.store());
+    let before = watched(&watcher);
     let pages = told.pages(1);
     let blank = proto::WorkerSnapshot {
         workers: vec![proto::WorkerRow::default()],
@@ -460,13 +536,13 @@ fn a_stream_that_lost_the_place_tells_nothing_more() {
         assert_eq!(watcher.take(page, now), Err(WatchPositionLost::Order));
     }
     assert_eq!(watcher.at(), None);
-    assert_eq!(held(watcher.store()), before, "the rows stand");
+    assert_eq!(watched(&watcher), before, "the rows stand");
 
     assert_eq!(watcher.request().resume_seq, 0);
     for page in &pages {
         assert_eq!(watcher.take(page, now), Ok(()));
     }
-    assert_eq!(held(watcher.store()), held(&told.store));
+    assert_eq!(watched(&watcher), held(&told.store));
 }
 
 /// The watcher loses its place when the store's journal refuses a
@@ -485,7 +561,7 @@ fn a_snapshot_a_stores_journal_refuses_loses_the_place() {
         Err(WatchPositionLost::Apart)
     );
     assert_eq!(watcher.at(), None);
-    assert_eq!(held(&store).1, Vec::new(), "the store stays empty");
+    assert_eq!(watched(&watcher).1, Vec::new(), "no row stands");
     assert!(watcher.objects().is_empty(), "and no object is laid");
 }
 
@@ -511,10 +587,10 @@ fn a_place_not_past_the_last_and_an_epoch_held_already_lose_the_place() {
     let now = Instant::now();
     let lost =
         |watcher: &mut Watcher<Members>, event: &proto::WorkerEvent, by: WatchPositionLost| {
-            let rows = held(watcher.store());
+            let rows = watched(watcher);
             assert_eq!(watcher.take(event, now), Err(by));
             assert_eq!(watcher.at(), None);
-            assert_eq!(held(watcher.store()), rows, "the rows stand");
+            assert_eq!(watched(watcher), rows, "the rows stand");
             laid(watcher);
             assert_eq!(watcher.request().resume_seq, 0);
         };
@@ -538,4 +614,529 @@ fn a_place_not_past_the_last_and_an_epoch_held_already_lose_the_place() {
     let mut again = event;
     again.seq += 1;
     lost(&mut watcher, &again, WatchPositionLost::Apart);
+}
+
+/// The gateway the hosts of the cases below are at their controller, and
+/// another gateway of that controller.
+const OWN: GatewayId = GatewayId(9);
+const ANOTHER: GatewayId = GatewayId(7);
+/// A worker that another gateway alone reaches, and one every gateway
+/// reaches, in the order a sort of their addresses leaves them.
+const THEIRS: &str = "grpc://10.0.0.1:8000";
+const ANYONES: &str = "grpc://10.0.0.2:8000";
+
+/// `facts` as a row that `only` alone reaches.
+fn reached_by(only: GatewayId, facts: WorkerFacts) -> WorkerFacts {
+    WorkerFacts {
+        reachable_from: Reachability::Gateway(only),
+        ..facts
+    }
+}
+
+/// [`watching`] for a host that is the gateway `own` at its controller:
+/// its holder is told so ahead of the snapshot, as a watcher that opens
+/// on a link tells it.
+fn watching_as(told: &Told, rows: usize, own: GatewayId) -> Watcher<Members> {
+    let mut watcher = over(Arc::new(MemoryStore::new()));
+    watcher.objects().follow_as(own);
+    for page in told.pages(rows) {
+        assert_eq!(watcher.take(&page, Instant::now()), Ok(()));
+    }
+    assert_eq!(watched(&watcher), held(&told.store));
+    laid(&watcher);
+    watcher
+}
+
+/// The addresses of the workers the watcher's host holds an object of
+/// for the cases' model, sorted: the list a route of that host reads.
+fn dialed(watcher: &Watcher<Members>) -> Vec<String> {
+    let list = watcher.objects().registry().get_by_model("m");
+    let mut urls: Vec<_> = list.iter().map(|worker| worker.url().to_owned()).collect();
+    urls.sort_unstable();
+    urls
+}
+
+/// A row that one gateway alone reaches is a place for that gateway and
+/// for no other. A watch tells the row to every host, and the controller
+/// answers that worker to its own gateway alone. A host that is another
+/// gateway keeps the row in its copy and holds no object of it. So its
+/// own engine, which decides a request where the controller gave no
+/// answer, sends none there: the socket is another gateway's.
+#[test]
+fn a_hosts_own_engine_places_no_request_on_a_row_another_gateway_alone_reaches() {
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::{
+            in_process::{lists::PublishedList, WorkerLists},
+            InProcess, PlaceRequest,
+        },
+    };
+
+    let told = Told::new();
+    let mut theirs = None;
+    for facts in [reached_by(ANOTHER, facts(THEIRS, 1)), facts(ANYONES, 1)] {
+        let id = told.store.upsert(facts).id();
+        let revision = told.row(id).revision;
+        let ready = told.store.set_status(id, WorkerStatus::Ready, revision);
+        ready.expect("a status change");
+        theirs.get_or_insert(id);
+    }
+    let watcher = watching_as(&told, 2, OWN);
+
+    // The row stands in the copy under the id the registry reserved for
+    // its address, and the registry holds no worker under that id.
+    let objects = watcher.objects();
+    let reserved = objects.object(theirs.expect("the first row"));
+    let reserved = reserved.expect("the row's entry stands");
+    assert!(objects.registry().get(&reserved).is_none(), "no object");
+    assert_eq!(dialed(&watcher), [ANYONES]);
+
+    // The list a host's route reads for the model: the one worker its
+    // host dials, told ready.
+    let list = objects.registry().get_by_model("m");
+    assert!(list.iter().all(|worker| worker.is_healthy()), "told ready");
+    let mut document = PolicySpec::preset("random").expect("a built-in preset");
+    document.generation = 1;
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    let members = PublishedList::new(list);
+    let request = PlaceRequest::of("m", WorkerLists::Single(members.lent()));
+    for _ in 0..64 {
+        let placed = engine.place(&request);
+        let placed = placed.expect("a worker every gateway reaches is ready");
+        assert_eq!(
+            placed.worker.url(),
+            ANYONES,
+            "the one worker this host dials"
+        );
+    }
+}
+
+/// The row of a worker another gateway alone reaches follows its
+/// controller's word as every row does. A status, a change in place, a
+/// next life and a removal each land, and the copy holds what the
+/// controller holds. No object of the worker stands at any of them, and
+/// its removal leaves no id reserved for its address.
+#[test]
+fn a_row_another_gateway_alone_reaches_follows_each_change_with_no_object() {
+    let mut told = Told::new();
+    let theirs = told.store.upsert(reached_by(ANOTHER, facts(THEIRS, 1)));
+    let theirs = theirs.id();
+    told.store.upsert(facts(ANYONES, 1));
+    let mut watcher = watching_as(&told, 2, OWN);
+    let now = Instant::now();
+    let mut follows = |told: &mut Told, change: MembershipChange, before: Option<&WorkerRow>| {
+        let event = told.event(change, before);
+        assert_eq!(watcher.take(&event, now), Ok(()), "{change:?}");
+        assert_eq!(watched(&watcher), held(&told.store), "{change:?}");
+        laid(&watcher);
+        assert_eq!(dialed(&watcher), [ANYONES], "{change:?}");
+    };
+
+    let revision = told.row(theirs).revision;
+    let change = told.store.set_status(theirs, WorkerStatus::Ready, revision);
+    follows(&mut told, change.expect("a status change"), None);
+
+    let patch = WorkerPatch {
+        labels: Some(BTreeMap::from([("zone".to_owned(), "a".to_owned())])),
+        priority: None,
+        overload: None,
+    };
+    let revision = told.row(theirs).revision;
+    let change = told.store.patch(theirs, patch, revision);
+    follows(&mut told, change.expect("a patch"), None);
+
+    let old = told.row(theirs);
+    let change = told.store.upsert(reached_by(ANOTHER, facts(THEIRS, 2)));
+    let MembershipChange::Replaced { new: theirs, .. } = change else {
+        panic!("a next life replaces the row: {change:?}");
+    };
+    follows(&mut told, change, Some(&old));
+
+    let last = told.row(theirs);
+    let change = told.store.remove(theirs, last.revision);
+    follows(&mut told, change.expect("a removal"), Some(&last));
+    let registry = watcher.objects().registry();
+    let reserved = registry.get_id_by_url_or_reservation(THEIRS);
+    assert_eq!(reserved, None, "the removal leaves no id reserved");
+}
+
+/// A row's reach turns with its next life. One that turns to name its
+/// host, or every gateway, takes its object there and stands in the
+/// host's lists. One that turns to name another gateway loses its object
+/// there, and its row stays in the copy.
+#[test]
+fn a_row_that_turns_to_its_host_takes_its_object_and_one_that_turns_away_loses_it() {
+    let mut told = Told::new();
+    let theirs = told.store.upsert(reached_by(ANOTHER, facts(THEIRS, 1)));
+    let anyones = told.store.upsert(facts(ANYONES, 1)).id();
+    let mut watcher = watching_as(&told, 2, OWN);
+    let now = Instant::now();
+    let mut turns = |told: &mut Told, old: WorkerId, next: WorkerFacts, dials: &[&str]| {
+        let old = told.row(old);
+        let change = told.store.upsert(next);
+        let MembershipChange::Replaced { new, .. } = change else {
+            panic!("a next life replaces the row: {change:?}");
+        };
+        let event = told.event(change, Some(&old));
+        assert_eq!(watcher.take(&event, now), Ok(()), "{change:?}");
+        assert_eq!(watched(&watcher), held(&told.store), "{change:?}");
+        laid(&watcher);
+        assert_eq!(dialed(&watcher), dials, "{change:?}");
+        new
+    };
+
+    let own = reached_by(OWN, facts(THEIRS, 2));
+    let theirs = turns(&mut told, theirs.id(), own, &[THEIRS, ANYONES]);
+    let away = reached_by(ANOTHER, facts(ANYONES, 2));
+    let anyones = turns(&mut told, anyones, away, &[THEIRS]);
+    let away = reached_by(ANOTHER, facts(THEIRS, 3));
+    turns(&mut told, theirs, away, &[]);
+    turns(&mut told, anyones, facts(ANYONES, 3), &[ANYONES]);
+}
+
+/// The gateway a row names holds the row's object, and so does a host
+/// whose holder was told no gateway: a watcher that opened on no link.
+/// A snapshot behind a lost place keeps the entry of a row another
+/// gateway reaches as it stood, with no object.
+#[test]
+fn a_row_that_names_its_host_gets_its_object_and_a_snapshot_keeps_an_entry_alone() {
+    let mut told = Told::new();
+    told.store.upsert(reached_by(ANOTHER, facts(THEIRS, 1)));
+    told.store.upsert(facts(ANYONES, 1));
+    assert_eq!(dialed(&watching_as(&told, 2, ANOTHER)), [THEIRS, ANYONES]);
+    assert_eq!(dialed(&watching(&told, 2)), [THEIRS, ANYONES]);
+
+    let mut watcher = watching_as(&told, 2, OWN);
+    let now = Instant::now();
+    // The watcher is not told the first of two changes: the second does
+    // not land, and the next stream starts from a snapshot.
+    const THIRD: &str = "grpc://10.0.0.3:8000";
+    const FOURTH: &str = "grpc://10.0.0.4:8000";
+    let change = told.store.upsert(facts(THIRD, 1));
+    let _untold = told.event(change, None);
+    let change = told.store.upsert(facts(FOURTH, 1));
+    let event = told.event(change, None);
+    assert_eq!(watcher.take(&event, now), Err(WatchPositionLost::Apart));
+    assert_eq!(watcher.request().resume_seq, 0);
+    for page in told.pages(8) {
+        assert_eq!(watcher.take(&page, now), Ok(()));
+    }
+    assert_eq!(watched(&watcher), held(&told.store));
+    laid(&watcher);
+    assert_eq!(dialed(&watcher), [ANYONES, THIRD, FOURTH]);
+}
+
+const WAIT: Duration = Duration::from_secs(5);
+const BREAKER: gateway_veto::Kind = gateway_veto::Kind::Breaker;
+const HALF_MINUTE: Duration = Duration::from_secs(30);
+
+/// A watcher over two workers the controller told ready, the link its
+/// keeper would hold, and that link's peer behind its hello. The host
+/// turned the saying of its breaker vetoes on where `says`.
+async fn lifting(says: bool) -> (Told, Watcher<Members>, Peer, [WorkerId; 2]) {
+    let told = Told::new();
+    let rows = ["grpc://10.0.0.1:8000", "grpc://10.0.0.2:8000"].map(|key| {
+        let id = told.store.upsert(facts(key, 1)).id();
+        let ready = told
+            .store
+            .set_status(id, WorkerStatus::Ready, told.row(id).revision);
+        ready.expect("the row turns ready");
+        id
+    });
+    let watcher = watching(&told, 8);
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    if says {
+        peer.link.say_breaker_vetoes();
+    }
+    (told, watcher, peer, rows)
+}
+
+/// The object the watcher holds for `row`.
+fn object_of(watcher: &Watcher<Members>, row: WorkerId) -> Arc<dyn Worker> {
+    watcher.objects().object_of(row).expect("the row's object")
+}
+
+/// Fails the object the watcher holds for `row` until its breaker opens:
+/// five failures in a row, by the worker crate's default.
+fn opens(watcher: &Watcher<Members>, row: WorkerId) {
+    let object = object_of(watcher, row);
+    for _ in 0..5 {
+        object.record_circuit_breaker_outcome(false);
+    }
+    assert_eq!(object.circuit_breaker_state(), CircuitState::Open);
+}
+
+/// The controller writes `status` on `row`, the watcher lays the event
+/// that tells it, and the lift is said behind that lay over `link`: what
+/// a keeper's loop does with each event of its watch.
+fn tells(
+    told: &mut Told,
+    watcher: &mut Watcher<Members>,
+    link: &Link,
+    row: WorkerId,
+    status: WorkerStatus,
+) {
+    let revision = told.row(row).revision;
+    let change = told.store.set_status(row, status, revision);
+    let event = told.event(change.expect("a status change"), None);
+    let wrote = watcher.lay(&event, Instant::now());
+    assert_eq!(wrote, Ok(Wrote::Row(row)));
+    watcher.lift(link, Wrote::Row(row));
+}
+
+/// A veto frame of the breaker's kind on `row`, as the link says it: a
+/// length of zero is a lift.
+fn veto_of(row: WorkerId, for_micros: u32) -> gateway_frame::Frame {
+    gateway_frame::Frame::Veto(proto::GatewayVeto {
+        worker_id: row.0,
+        kind: BREAKER.into(),
+        for_micros,
+        clear: for_micros == 0,
+    })
+}
+
+/// The next frame the link said, inside the wait.
+async fn said(peer: &mut Peer) -> gateway_frame::Frame {
+    let next = tokio::time::timeout(WAIT, peer.reports.next()).await;
+    let said = next.expect("a frame in time").expect("a frame");
+    said.frame.expect("the frame's body")
+}
+
+/// Whether the link said nothing more.
+fn silent(peer: &mut Peer) -> bool {
+    poll(pin!(peer.reports.next())).is_pending()
+}
+
+/// A status the watch tells lifts the link's veto of the breaker's kind
+/// where it puts the worker's breaker on trial. The breaker of the host's
+/// own object opens, and its window's veto is said. A status that turns
+/// away leaves the breaker open: nothing is said, and the veto stands. The
+/// status that turns ready puts the breaker on trial, and the lift is said
+/// behind that lay. A trial that fails opens the breaker again, and the
+/// veto of its new window is said again.
+#[tokio::test]
+async fn a_told_status_that_puts_the_breaker_on_trial_lifts_the_links_veto() {
+    let (mut told, mut watcher, mut peer, [refused, other]) = lifting(true).await;
+    let link = peer.link.clone();
+    let (session, _) = link.standing_session().expect("a session stands");
+    opens(&watcher, refused);
+    link.veto_window(refused, HALF_MINUTE, &[other], session);
+    assert_eq!(said(&mut peer).await, veto_of(refused, 30_000_000));
+
+    tells(
+        &mut told,
+        &mut watcher,
+        &link,
+        refused,
+        WorkerStatus::NotReady,
+    );
+    let object = object_of(&watcher, refused);
+    assert_eq!(object.circuit_breaker_state(), CircuitState::Open);
+    assert!(silent(&mut peer) && link.breaker_vetoes().contains(&refused));
+
+    tells(&mut told, &mut watcher, &link, refused, WorkerStatus::Ready);
+    let object = object_of(&watcher, refused);
+    assert_eq!(object.circuit_breaker_state(), CircuitState::HalfOpen);
+    assert_eq!(said(&mut peer).await, veto_of(refused, 0));
+    assert!(silent(&mut peer) && !link.breaker_vetoes().contains(&refused));
+
+    object.record_circuit_breaker_outcome(false);
+    assert_eq!(object.circuit_breaker_state(), CircuitState::Open);
+    link.veto_window(refused, HALF_MINUTE, &[other], session);
+    assert_eq!(said(&mut peer).await, veto_of(refused, 30_000_000));
+}
+
+/// A lay lifts the veto of the worker whose status it wrote and of no
+/// other, and says no frame where the link holds none. Both workers'
+/// breakers open, and the link holds the second worker's veto alone. The
+/// second worker's breaker is then closed by its host's hand, with
+/// nothing told of that worker. The first worker's status turns away and
+/// back: its breaker goes on trial, nothing is said, and the second
+/// worker's veto stands. A status told of the second worker, whichever
+/// way it turns, lifts that veto behind its lay.
+#[tokio::test]
+async fn a_lay_lifts_no_veto_of_another_worker_and_says_none_the_link_does_not_hold() {
+    let (mut told, mut watcher, mut peer, [first, second]) = lifting(true).await;
+    let link = peer.link.clone();
+    let (session, _) = link.standing_session().expect("a session stands");
+    opens(&watcher, first);
+    opens(&watcher, second);
+    link.veto_window(second, HALF_MINUTE, &[first], session);
+    assert_eq!(said(&mut peer).await, veto_of(second, 30_000_000));
+    object_of(&watcher, second).reset_circuit_breaker();
+
+    tells(
+        &mut told,
+        &mut watcher,
+        &link,
+        first,
+        WorkerStatus::NotReady,
+    );
+    tells(&mut told, &mut watcher, &link, first, WorkerStatus::Ready);
+    let trial = object_of(&watcher, first).circuit_breaker_state();
+    let closed = object_of(&watcher, second).circuit_breaker_state();
+    assert_eq!(
+        (trial, closed),
+        (CircuitState::HalfOpen, CircuitState::Closed)
+    );
+    assert!(silent(&mut peer) && link.breaker_vetoes().contains(&second));
+
+    tells(
+        &mut told,
+        &mut watcher,
+        &link,
+        second,
+        WorkerStatus::NotReady,
+    );
+    assert_eq!(said(&mut peer).await, veto_of(second, 0));
+    assert!(silent(&mut peer) && !link.breaker_vetoes().contains(&second));
+}
+
+/// A link whose host did not turn the saying on lifts nothing. The veto is
+/// the host's own, said by `Link::veto`, and it stands where the worker's
+/// breaker goes on trial.
+#[tokio::test]
+async fn a_link_that_was_not_told_lifts_no_veto() {
+    let (mut told, mut watcher, mut peer, [refused, _]) = lifting(false).await;
+    let link = peer.link.clone();
+    opens(&watcher, refused);
+    link.veto(refused, BREAKER, HALF_MINUTE).expect("a veto");
+    assert_eq!(said(&mut peer).await, veto_of(refused, 30_000_000));
+
+    tells(
+        &mut told,
+        &mut watcher,
+        &link,
+        refused,
+        WorkerStatus::NotReady,
+    );
+    tells(&mut told, &mut watcher, &link, refused, WorkerStatus::Ready);
+    let trial = object_of(&watcher, refused).circuit_breaker_state();
+    assert_eq!(trial, CircuitState::HalfOpen);
+    assert!(silent(&mut peer) && link.breaker_vetoes().contains(&refused));
+}
+
+/// A snapshot's last page lays every worker's status, and lifts the veto
+/// of a worker whose breaker it puts on trial. The watcher is told the
+/// worker away and loses its place, and the controller turns the worker
+/// ready where no event reaches the watcher. Of the next snapshot's two
+/// pages the first writes no status and says nothing, and the last says
+/// the lift.
+#[tokio::test]
+async fn a_snapshots_last_page_lifts_the_veto_of_a_worker_it_puts_on_trial() {
+    let (mut told, mut watcher, mut peer, [refused, other]) = lifting(true).await;
+    let link = peer.link.clone();
+    let (session, _) = link.standing_session().expect("a session stands");
+    opens(&watcher, refused);
+    link.veto_window(refused, HALF_MINUTE, &[other], session);
+    assert_eq!(said(&mut peer).await, veto_of(refused, 30_000_000));
+    tells(
+        &mut told,
+        &mut watcher,
+        &link,
+        refused,
+        WorkerStatus::NotReady,
+    );
+
+    let now = Instant::now();
+    let word = worker_wire::start_again(Position::default());
+    assert_eq!(watcher.lay(&word, now), Err(WatchPositionLost::Required));
+    let revision = told.row(refused).revision;
+    let back = told
+        .store
+        .set_status(refused, WorkerStatus::Ready, revision);
+    back.expect("the row turns ready");
+    told.seq += 3;
+    assert_eq!(watcher.request().resume_seq, 0);
+    let pages = told.pages(1);
+    let [first, last] = pages.as_slice() else {
+        panic!("two pages of one row each");
+    };
+    assert_eq!(watcher.lay(first, now), Ok(Wrote::Nothing));
+    watcher.lift(&link, Wrote::Nothing);
+    assert!(silent(&mut peer) && link.breaker_vetoes().contains(&refused));
+
+    assert_eq!(watcher.lay(last, now), Ok(Wrote::Every));
+    watcher.lift(&link, Wrote::Every);
+    let trial = object_of(&watcher, refused).circuit_breaker_state();
+    assert_eq!(trial, CircuitState::HalfOpen);
+    assert_eq!(said(&mut peer).await, veto_of(refused, 0));
+    assert!(silent(&mut peer) && !link.breaker_vetoes().contains(&refused));
+}
+
+/// Behind each lay the link is told the key of the row that entered the
+/// list, by the fingerprint of the key that row states, and the row that
+/// left it: what a keeper's loop does with each event of its watch. A
+/// registration tells its row's key. A replacement tells the new row's,
+/// and the old row keeps its own, as a removed row does: a lease or a pin
+/// can name either still. A status tells nothing. A snapshot tells the
+/// list whole at its last page, and nothing at a page before it.
+#[tokio::test]
+async fn a_lay_tells_the_link_the_key_of_each_row_that_enters_the_list_or_leaves_it() {
+    let (mut told, mut watcher, peer, [first, second]) = lifting(false).await;
+    let link = peer.link.clone();
+    let key = |key: &str| fingerprint(key.as_bytes());
+    let stated = |rows: &[WorkerId]| {
+        rows.iter()
+            .map(|row| key_of(&link, *row))
+            .collect::<Vec<_>>()
+    };
+    let now = Instant::now();
+    let lays = |watcher: &mut Watcher<Members>, event: &proto::WorkerEvent| {
+        let wrote = watcher.lay(event, now).expect("the event lands");
+        watcher.key(&link, event, wrote);
+        wrote
+    };
+    // The snapshot behind `lifting` was laid with no link in hand.
+    assert_eq!(stated(&[first, second]), [0, 0]);
+
+    let third = "grpc://10.0.0.3:8000";
+    let change = told.store.upsert(facts(third, 1));
+    let registered = change.id();
+    lays(&mut watcher, &told.event(change, None));
+    assert_eq!(stated(&[registered, first]), [key(third), 0]);
+
+    let revision = told.row(first).revision;
+    let away = told
+        .store
+        .set_status(first, WorkerStatus::NotReady, revision);
+    lays(
+        &mut watcher,
+        &told.event(away.expect("a status change"), None),
+    );
+    assert_eq!(stated(&[first]), [0], "a status tells no key");
+
+    let old = told.row(registered);
+    let change = told.store.upsert(facts(third, 2));
+    let replaced = change.id();
+    assert!(matches!(change, MembershipChange::Replaced { .. }) && replaced != registered);
+    lays(&mut watcher, &told.event(change, Some(&old)));
+    assert_eq!(stated(&[registered, replaced]), [key(third); 2]);
+
+    let last = told.row(replaced);
+    let change = told.store.remove(replaced, last.revision);
+    lays(
+        &mut watcher,
+        &told.event(change.expect("a removal"), Some(&last)),
+    );
+    assert_eq!(stated(&[registered, replaced]), [key(third); 2]);
+
+    // The watcher loses its place, and the next snapshot comes in two
+    // pages of one row each.
+    let word = worker_wire::start_again(Position::default());
+    assert_eq!(watcher.lay(&word, now), Err(WatchPositionLost::Required));
+    told.seq += 3;
+    assert_eq!(watcher.request().resume_seq, 0);
+    let pages = told.pages(1);
+    let [page, last] = pages.as_slice() else {
+        panic!("two pages of one row each");
+    };
+    assert_eq!(lays(&mut watcher, page), Wrote::Nothing);
+    assert_eq!(stated(&[first, second]), [0, 0], "ahead of the last page");
+    assert_eq!(lays(&mut watcher, last), Wrote::Every);
+    let keys = ["grpc://10.0.0.1:8000", "grpc://10.0.0.2:8000"].map(key);
+    assert_eq!(stated(&[first, second]), keys);
+    assert_eq!(stated(&[registered, replaced]), [key(third); 2]);
 }

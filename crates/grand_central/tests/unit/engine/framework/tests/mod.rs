@@ -28,13 +28,16 @@ use crate::{
 
 #[cfg(feature = "in-process")]
 mod binding_rest;
+#[path = "pair/class_tables.rs"]
 mod class_tables;
 mod columns_and_named_rows;
+#[path = "pair/decode_again.rs"]
 mod decode_again;
 mod draws;
 mod epd_plan;
 mod folded_filters;
 mod pair_sessions;
+#[path = "pair/pairs.rs"]
 mod pairs;
 mod profile_run;
 mod ranks;
@@ -42,6 +45,7 @@ mod sessions;
 mod shadow_decisions;
 mod shadow_reads;
 mod sheds;
+#[path = "pair/side_traces.rs"]
 mod side_traces;
 
 impl Binding {

@@ -4,11 +4,21 @@
 use std::{future::Future, time::Duration};
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use reqwest::Client;
+use reqwest::{
+    header::{HeaderMap, CONTENT_TYPE},
+    Client,
+};
 
-use super::runtimes::{listed, GRPC_RUNTIMES};
+use super::{
+    host::POOL_TLS_SUPERSEDED,
+    runtimes::{listed, GRPC_RUNTIMES},
+};
 use crate::{
-    connection::engine::{EngineConnector, HealthAnswer},
+    connection::{
+        backend_tls::PoolTlsPolicyGuard,
+        engine::{EngineConnector, HealthAnswer},
+        http_client::STALE_POOL_TLS_POLICY,
+    },
     identity::{
         basic::RuntimeType,
         endpoint::{strip_protocol, strip_scheme, Endpoint},
@@ -77,21 +87,73 @@ pub fn grpc_reachable_url(url: &str) -> Result<String, String> {
     }
 }
 
-/// Try HTTP health check (2xx response required).
+/// The content type every gRPC answer starts with, whatever codec it names
+/// behind it (`application/grpc+proto`, say).
+const GRPC_CONTENT_TYPE: &[u8] = b"application/grpc";
+
+/// The header a gRPC server states its own status in.
+const GRPC_STATUS: &str = "grpc-status";
+
+/// What the HTTP probe says of a 2xx answer that is a gRPC server's.
+const GRPC_ANSWER: &str = "Health check failed: the answer is a gRPC server's, by its headers";
+
+/// Whether an answer under `headers` is a gRPC server's: its content type
+/// is a gRPC one, in any case, or it states a gRPC status. A gRPC server
+/// answers a path it does not serve with the HTTP status 200 and states its
+/// refusal in those headers, so the HTTP status alone reads its port as an
+/// HTTP worker's.
+fn answers_grpc(headers: &HeaderMap) -> bool {
+    let grpc_content = headers.get(CONTENT_TYPE).is_some_and(|content| {
+        let head = content.as_bytes().get(..GRPC_CONTENT_TYPE.len());
+        head.is_some_and(|head| head.eq_ignore_ascii_case(GRPC_CONTENT_TYPE))
+    });
+    grpc_content || headers.contains_key(GRPC_STATUS)
+}
+
+/// Try HTTP health check (2xx response required). A 2xx answer that is a
+/// gRPC server's by its headers, its content type or its own status, is
+/// refused: the port is no HTTP worker's. It sends no API key: a
+/// registration that holds the worker's key sends it on its own probes.
 pub async fn try_http_reachable(
     url: &str,
     timeout_secs: u64,
     client: &Client,
 ) -> Result<(), String> {
-    let health_url = http_health_url(url)?;
+    http_reachable_with(url, timeout_secs, client, None).await
+}
 
-    client
-        .get(&health_url)
-        .timeout(Duration::from_secs(timeout_secs))
+/// [`try_http_reachable`] with the worker's API key, where its registration
+/// states one. The key is sent as a bearer token, as on every later request
+/// to the worker, so an engine whose health route asks for the key answers
+/// the check. The error names the status and no part of the request.
+pub(super) async fn http_reachable_with(
+    url: &str,
+    timeout_secs: u64,
+    client: &Client,
+    api_key: Option<&str>,
+) -> Result<(), String> {
+    let health_url = http_health_url(url)?;
+    let timeout = Duration::from_secs(timeout_secs);
+    let mut request = client.get(&health_url).timeout(timeout);
+    if let Some(key) = api_key {
+        request = request.bearer_auth(key);
+    }
+
+    let answer = request
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|e| format!("Health check failed: {}", e.without_url()))?;
+    // The client follows no redirect: a redirect answer is no health answer.
+    if !answer.status().is_success() {
+        return Err(format!(
+            "Health check failed: HTTP status {}",
+            answer.status()
+        ));
+    }
+    if answers_grpc(answer.headers()) {
+        return Err(GRPC_ANSWER.to_string());
+    }
 
     Ok(())
 }
@@ -107,11 +169,27 @@ pub async fn grpc_health_answer(
     timeout_secs: u64,
     runtime: RuntimeType,
 ) -> Result<HealthAnswer, String> {
+    grpc_health_answer_guarded(connector, grpc_url, timeout_secs, runtime, None).await
+}
+
+pub(super) async fn grpc_health_answer_guarded(
+    connector: &dyn EngineConnector,
+    grpc_url: &str,
+    timeout_secs: u64,
+    runtime: RuntimeType,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
+) -> Result<HealthAnswer, String> {
+    if policy_guard.is_some_and(|guard| !guard.is_current()) {
+        return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
+    }
     let connect_future = connector.connect_grpc(grpc_url, runtime);
     let connection = tokio::time::timeout(Duration::from_secs(timeout_secs), connect_future)
         .await
         .map_err(|_| "gRPC connection timeout".to_string())?
         .map_err(|e| format!("gRPC connection failed: {e}"))?;
+    if policy_guard.is_some_and(|guard| !guard.is_current()) {
+        return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
+    }
 
     let health_future = connection.health_answer();
     tokio::time::timeout(Duration::from_secs(timeout_secs), health_future)
@@ -134,8 +212,11 @@ async fn do_grpc_health_check(
     grpc_url: &str,
     timeout_secs: u64,
     runtime: RuntimeType,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<(), String> {
-    let response = grpc_health_answer(connector, grpc_url, timeout_secs, runtime).await?;
+    let response =
+        grpc_health_answer_guarded(connector, grpc_url, timeout_secs, runtime, policy_guard)
+            .await?;
     if !response.healthy {
         return Err(not_healthy_error(&response.message));
     }
@@ -229,11 +310,26 @@ pub async fn try_grpc_reachable(
     url: &str,
     timeout_secs: u64,
 ) -> Result<(), String> {
+    try_grpc_reachable_guarded(connector, url, timeout_secs, None).await
+}
+
+pub(super) async fn try_grpc_reachable_guarded(
+    connector: &dyn EngineConnector,
+    url: &str,
+    timeout_secs: u64,
+    policy_guard: Option<&PoolTlsPolicyGuard>,
+) -> Result<(), String> {
     let grpc_url = grpc_reachable_url(url)?;
     let timeout = Duration::from_secs(timeout_secs);
 
     let reachability = Box::pin(async {
+        if policy_guard.is_some_and(|guard| !guard.is_current()) {
+            return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
+        }
         grpc_transport_reachable(connector, &grpc_url, timeout_secs).await?;
+        if policy_guard.is_some_and(|guard| !guard.is_current()) {
+            return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
+        }
 
         let checks = FuturesUnordered::new();
         for (index, runtime) in GRPC_RUNTIMES.iter().copied().enumerate() {
@@ -241,7 +337,8 @@ pub async fn try_grpc_reachable(
             checks.push(async move {
                 (
                     index,
-                    do_grpc_health_check(connector, grpc_url, timeout_secs, runtime).await,
+                    do_grpc_health_check(connector, grpc_url, timeout_secs, runtime, policy_guard)
+                        .await,
                 )
             });
         }

@@ -828,6 +828,14 @@ impl RowTests {
         self.0 & !(Self::HEALTHY | Self::NOT_OVERLOADED | held.0) == 0
     }
 
+    /// Whether the set holds the test of the workers a retry tried. A
+    /// profile that does not list that filter keeps those workers, so a
+    /// pass that leaves them itself does not stand for its decision.
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn tests_tried(self) -> bool {
+        self.0 & Self::NOT_TRIED != 0
+    }
+
     /// The test of a row's health bits the set leaves out, by its filter's
     /// name. A caller that tests a worker as the worker tests itself for
     /// routing asks both, so it would add the one left out.

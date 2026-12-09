@@ -38,9 +38,10 @@ use crate::{
         marks, PromptSegment, RendererProfile, TemplateAnswers,
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
-    factory::{discover_chat_template_in_dir, processor_chat_template},
+    factory::{discover_chat_template_in_dir, processor_chat_template, Readings},
     kimi_k2_tokenizer,
     native::{Added, AddedTokens, NativeEncoder},
+    python_chat::PythonChatRenderer,
     tekken,
     traits::{
         past_emitted, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob, Encoder, Encoding,
@@ -547,8 +548,17 @@ impl TiktokenTokenizer {
         dir: &Path,
         chat_template_path: Option<&str>,
     ) -> Result<Self> {
+        Self::from_dir_reading(dir, chat_template_path, Readings::Current)
+    }
+
+    /// [`Self::from_dir_with_chat_template`] with the readings of the load.
+    pub(crate) fn from_dir_reading(
+        dir: &Path,
+        chat_template_path: Option<&str>,
+        readings: Readings,
+    ) -> Result<Self> {
         let tiktoken_path = find_tiktoken_file(dir)?;
-        Self::load_from_path(&tiktoken_path, chat_template_path)
+        Self::load_from_path(&tiktoken_path, chat_template_path, readings)
     }
 
     /// Create from an exact tiktoken file path (`.tiktoken` or `tiktoken.model`).
@@ -562,11 +572,15 @@ impl TiktokenTokenizer {
         tiktoken_path: &Path,
         chat_template_path: Option<&str>,
     ) -> Result<Self> {
-        Self::load_from_path(tiktoken_path, chat_template_path)
+        Self::load_from_path(tiktoken_path, chat_template_path, Readings::Current)
     }
 
     /// Core loading logic shared by `from_dir` and `from_file` constructors.
-    fn load_from_path(tiktoken_path: &Path, chat_template_path: Option<&str>) -> Result<Self> {
+    pub(crate) fn load_from_path(
+        tiktoken_path: &Path,
+        chat_template_path: Option<&str>,
+        readings: Readings,
+    ) -> Result<Self> {
         // 1. Load BPE encoder from the exact file
         let tiktoken_path_str = tiktoken_path
             .to_str()
@@ -581,20 +595,26 @@ impl TiktokenTokenizer {
         let (mut config, tokenizer_config_value) = load_tiktoken_config_from_dir(dir)?;
 
         // Kimi-K2/K2.5/K2.6 specialize the regex and pre-fill 256 reserved
-        // special-token slots starting at `len(mergeable_ranks)`; all other
-        // tiktoken models use the cl100k pattern unchanged. Reuse the
-        // already-parsed tokenizer_config.json so we don't re-read it.
+        // special-token slots starting at `len(mergeable_ranks)`. Other
+        // checkpoints can record their BPE split pattern in tokenizer_config.json.
         let kimi = kimi_k2_tokenizer::matches(tokenizer_config_value.as_ref(), dir);
         let pattern = if kimi {
             kimi_k2_tokenizer::apply_reserved_special_tokens(&mut config.added_tokens, ranks.len());
-            kimi_k2_tokenizer::KIMI_K2_PATTERN
+            Cow::Borrowed(kimi_k2_tokenizer::KIMI_K2_PATTERN)
         } else {
-            CL100K_BASE_PATTERN
+            tokenizer_config_value
+                .as_ref()
+                .filter(|_| readings == Readings::Current)
+                .and_then(|config| config.get("pretokenize_regex"))
+                .and_then(serde_json::Value::as_str)
+                .map_or(Cow::Borrowed(CL100K_BASE_PATTERN), |pattern| {
+                    Cow::Owned(pattern.to_string())
+                })
         };
         Self::from_vocabulary(
             FileVocabulary {
                 ranks,
-                pattern: Cow::Borrowed(pattern),
+                pattern,
                 specials: config.added_tokens,
                 skip_token_ids: config.skip_token_ids,
                 special_tokens: config.special_tokens,
@@ -607,6 +627,7 @@ impl TiktokenTokenizer {
             dir,
             chat_template_path,
             config.chat_template,
+            readings,
         )
     }
 
@@ -628,6 +649,15 @@ impl TiktokenTokenizer {
     pub fn from_tekken_file_with_chat_template(
         path: &Path,
         chat_template_path: Option<&str>,
+    ) -> Result<Self> {
+        Self::from_tekken_file_reading(path, chat_template_path, Readings::Current)
+    }
+
+    /// [`Self::from_tekken_file_with_chat_template`] with the readings of the load.
+    pub(crate) fn from_tekken_file_reading(
+        path: &Path,
+        chat_template_path: Option<&str>,
+        readings: Readings,
     ) -> Result<Self> {
         let file = tekken::read(path)?;
         let dir = path
@@ -665,6 +695,7 @@ impl TiktokenTokenizer {
             dir,
             chat_template_path,
             config.chat_template,
+            readings,
         )
     }
 
@@ -678,6 +709,7 @@ impl TiktokenTokenizer {
         dir: &Path,
         chat_template_path: Option<&str>,
         config_chat_template: ConfigChatTemplates,
+        readings: Readings,
     ) -> Result<Self> {
         let FileVocabulary {
             ranks,
@@ -821,9 +853,8 @@ impl TiktokenTokenizer {
             tracing::info!(path = %EncodePath::Native, "tiktoken encode path");
         }
 
-        // Load chat template — propagate errors for explicit paths,
-        // silently fall back for auto-discovery
-        // A template file stands alone (no `tool_use` beside it).
+        // A template file stands alone (no `tool_use` beside it). A discovered
+        // file that fails to load is still a checkpoint template.
         let chat_template = if let Some(p) = chat_template_path {
             ConfigChatTemplates {
                 default: load_chat_template_from_file(p)?,
@@ -834,7 +865,13 @@ impl TiktokenTokenizer {
         } else {
             ConfigChatTemplates {
                 default: discover_chat_template_in_dir(dir)
-                    .and_then(|p| load_chat_template_from_file(&p).ok().flatten()),
+                    .map(|path| load_chat_template_from_file(&path))
+                    .transpose()
+                    .or_else(|error| match readings {
+                        Readings::Current => Err(error),
+                        Readings::Released => Ok(None),
+                    })?
+                    .flatten(),
                 tool_use: None,
             }
         };
@@ -1567,20 +1604,20 @@ fn encode_piece(
             Err(fallback) => encode_path::note_fallback(fallback),
         }
     }
-    if allow_special {
-        let (ids_of_piece, _) = bpe
-            .get()?
-            .encode(piece, allowed)
-            .map_err(|e| Error::msg(format!("tiktoken encode failed: {e}")))?;
-        ids.extend(ids_of_piece);
-    } else {
-        ids.extend(bpe.get()?.encode_ordinary(piece));
-    }
+    let none = HashSet::new();
+    let recognized = if allow_special { allowed } else { &none };
+    let (ids_of_piece, _) = bpe
+        .get()?
+        .encode(piece, recognized)
+        .map_err(|e| Error::msg(format!("tiktoken encode failed: {e}")))?;
+    ids.extend(ids_of_piece);
     Ok(())
 }
 
 /// The ids of one piece with the special tokens recognized: on the direct
-/// encoder when the vocabulary has one, else through the file's.
+/// encoder when the vocabulary has one, else through the file's, by its
+/// fallible encode over the set the library's own wrapper builds, so a
+/// limit of its pattern engine answers an error as on [`encode_piece`].
 fn encode_with_special_tokens(
     bpe: &OwnEncoder,
     native: Option<&NativeEncoder>,
@@ -1592,7 +1629,11 @@ fn encode_with_special_tokens(
             Err(fallback) => encode_path::note_fallback(fallback),
         }
     }
-    Ok(bpe.get()?.encode_with_special_tokens(piece))
+    let bpe = bpe.get()?;
+    let (ids, _) = bpe
+        .encode(piece, &bpe.special_tokens())
+        .map_err(|e| Error::msg(format!("tiktoken encode failed: {e}")))?;
+    Ok(ids)
 }
 
 impl Encoder for TiktokenTokenizer {
@@ -1796,6 +1837,11 @@ impl TiktokenTokenizer {
             template: &self.chat_template,
         }
     }
+
+    pub(crate) fn missing_chat_renderer(&self) -> Option<&ChatTemplateState> {
+        (matches!(self.renderer, Renderer::Jinja) && !self.chat_template.has_jinja())
+            .then_some(&self.chat_template)
+    }
 }
 
 impl TokenizerTrait for TiktokenTokenizer {
@@ -1860,6 +1906,14 @@ impl TokenizerTrait for TiktokenTokenizer {
     ) -> Result<String> {
         self.apply_with_continuation(messages, params)
             .map(|(text, _)| text)
+    }
+
+    fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
+        self.chat_template.python_chat_renderer()
+    }
+
+    fn python_chat_startup_failed(&self) -> bool {
+        self.chat_template.python_chat_startup_failed()
     }
 
     fn apply_chat_template_with_encoding(
@@ -2089,6 +2143,42 @@ mod tests {
         sequence::Sequence,
         traits::{Decoder, Encoder, Tokenizer},
     };
+
+    /// A limit of the file's own pattern engine met on a text piece answers
+    /// the encode error, as it does on a control piece.
+    #[test]
+    fn a_limit_of_the_own_pattern_engine_answers_an_error() {
+        let ranks: FxHashMap<Vec<u8>, Rank> =
+            (0u8..=255).map(|b| (vec![b], Rank::from(b))).collect();
+        let core = CoreBPE::new(
+            ranks,
+            FxHashMap::default(),
+            r"\d{1,3}(?=(?:\d{3})*\b)|[a-z]+|\s",
+        )
+        .unwrap();
+        let bpe = OwnEncoder::built(core);
+        let piece = "7".repeat(10_000) + "x";
+        let mut ids = Vec::new();
+        let encoded = encode_piece(&bpe, None, &HashSet::new(), &piece, false, &mut ids);
+        assert!(encoded.is_err());
+    }
+
+    /// The same limit met through `Encoder::encode`, the path a request
+    /// takes, answers the encode error too.
+    #[test]
+    fn a_limit_of_the_own_pattern_engine_answers_an_error_through_encode() {
+        let model: String = (0u8..=255)
+            .map(|b| format!("{} {b}\n", STANDARD.encode([b])))
+            .collect();
+        let dir = write_tiktoken_dir(
+            &model,
+            r#"{"pretokenize_regex": "\\d{1,3}(?=(?:\\d{3})*\\b)|[a-z]+|\\s"}"#,
+            None,
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let text = "7".repeat(10_000) + "x";
+        assert!(tokenizer.encode(&text, false).is_err());
+    }
 
     const MINIMAL_TIKTOKEN_MODEL: &str = "YQ== 0\nYg== 1\n";
 

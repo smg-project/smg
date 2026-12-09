@@ -65,13 +65,14 @@ See [`values.yaml`](values.yaml) for the full list of configurable parameters.
 |---------|-------------|
 | `global` | Image registry, pull secrets |
 | `router` | Router deployment, routing policy, networking, observability |
+| `router.gatewayApi` | Opt-in Gateway API `GatewayClass` and least-privilege RBAC resources (off by default; pair with a `--features gateway-api` image and `router.extraArgs`) |
 | `workers` | Worker (inference engine) deployments |
 | `grandCentral` | The standalone Grand Central: its Deployment and Service, off by default |
 | `huggingface` | HuggingFace token for gated model downloads |
 | `auth` | API key authentication, control-plane keys, rate limiting |
 | `history` | Storage backend (none/memory/postgres/redis/oracle) and the Secret its connection URL or credentials come from |
 | `serviceAccount` | Service account creation and annotations |
-| `rbac` | RBAC for reading pods through the Kubernetes API (Kubernetes discovery, mesh peer discovery) |
+| `rbac` | RBAC for reading pods through the Kubernetes API (Kubernetes discovery, mesh peer discovery); Gateway API RBAC is managed separately under `router.gatewayApi` |
 
 ### Routing Policies
 
@@ -80,6 +81,8 @@ The chart's `router.policy` takes `cache_aware` (default), `round_robin`, `power
 Under a disaggregation mode, a decode role with no `decodePolicy` runs under `router.policy`. The gateway refuses `bucket` for the decode role under `epd`, and under `pd` with `router.enableIgw`: set `router.disaggregation.decodePolicy` beside `router.policy: bucket` there.
 
 ### Disaggregated Serving
+
+To keep a four-rank prefill endpoint grouped while routing to the individual ranks of a sixteen-rank decode endpoint, set `router.disaggregation.prefillDpAware: false`. The gateway discovers the ranks a worker advertises. For startup endpoints that need an explicit count, set `prefillEngineCount: 4` and `decodeEngineCount: 16` under `router.disaggregation`. The count tells the gateway how many engines share each endpoint of that role, even when it routes to them as a group.
 
 `router.disaggregation.mode` selects the gateway's `--pd-disaggregation` (`pd`) or `--epd-disaggregation` (`epd`); empty, the default, is a regular fleet. The role policies `prefillPolicy`, `decodePolicy` and `encodePolicy` are the launcher's `--prefill-policy`, `--decode-policy` and `--encode-policy` choices, which the schema lists (`bucket` is a prefill-side choice). A prefill or decode role with no policy of its own runs under the fleet's policy, and an encode role with none under `consistent_hashing`; on the decode pool a load policy (`decodePolicy: power_of_two`, the launcher's own example) is the lighter choice for the gateway, because a `cache_aware` decode pool also ingests the decode workers' cache events. The role workers are either static URLs, `prefill`, `decode` and `encode` lists of `{url, bootstrapPort}` rendered as `--prefill URL [BOOTSTRAP_PORT]`, `--decode URL` and `--encode URL [BOOTSTRAP_PORT]`, or, under Kubernetes discovery, the pods matching `router.discovery.kubernetes.prefillSelector`, `decodeSelector` and `encodeSelector`. A role given without its mode, or the encode role outside `epd`, is refused at render rather than ignored by the gateway at start-up; a typo in a role key is refused by the schema. A prefill-decode fleet found by label:
 
@@ -175,27 +178,11 @@ setting is ignored there.
 
 #### Parser
 
-`router.parser` picks the parser that reads a chat completion's reasoning and
-tool calls: `symphony` (one table per model family, the gateway's default from
-the release after 1.13.0 on) or `legacy` (the older per-model parsers; a model
-whose cards mark a table is read by that table under either choice). Empty,
-the default, renders no `--parser`, so the image's own default applies and the
-value is safe on every image. A set value needs a gateway image of 1.13.0 or
-later: the flag arrived in 1.13.0 (with `legacy` as its default there), and an
-earlier image rejects it and exits at startup. The choice applies to gRPC and
-ZMQ workers; an HTTP worker's engine parses its own output, so the value changes
-nothing there. A deployment that set `--parser` through `router.extraArgs` removes
-it there when it sets this value: the gateway refuses the flag twice and exits at
-startup. A request's `X-SMG-Parser` header overrides the flag for that
-request. `router.toolCallParser` and `router.reasoningParser` are read
-differently by each parser: under Symphony, the flags read every model ahead of
-the registry's table, a worker's own labels still deciding first, except a
-`reasoningParser` set alone that names a table, which leaves a model the
-registry knows to its own table; under
-`legacy`, each flag takes only a legacy parser's name of its own kind: `hf`
-and a Symphony-only name (`muse`, for one) are refused at startup, while a
-name a legacy parser of that kind also has (`qwen` as `toolCallParser`, for
-one) keeps that parser.
+Symphony reads reasoning and tool calls with one table for gRPC and ZMQ workers. Set
+`router.toolCallParser` to a registered Symphony table such as `qwen3_tagged` to
+select it explicitly. A fleet-wide `router.reasoningParser` supplies a default for
+unregistered checkpoints. Worker parser labels take precedence over these settings.
+Use `hf` alone or on both settings for a tokenizer that provides a `response_template`. HTTP workers parse their output in the engine. When upgrading a deployment that explicitly selected a parser engine, remove `router.parser` and any `--parser` entry in `router.extraArgs`.
 
 #### Worker Discovery
 
@@ -251,21 +238,21 @@ An older gateway image does not know `--api-key-file`; a chart of this version w
 
 #### Control Plane
 
-`router.adminPort` starts the admin listener (`--admin-port`): the control-plane routes (the admin routes, `/workers` and `/v1/rl`) are served on that container port, with the probes, and the data port answers 404 for them. The chart renders a second Service, `<fullname>-router-admin` (`router.adminService`, ClusterIP by default), so the control plane has a name of its own inside the cluster; the ingress never names it. `router.adminHost` binds the listener on another address. A loopback `router.adminHost` (`127.0.0.1`, `::1`) leaves the admin Service with nowhere to send traffic: Service traffic reaches the pod IP. A host without `router.adminPort`, or an admin port equal to another listener's, is refused at render.
+`router.adminPort` starts the admin listener (`--admin-port`): the control-plane routes (the admin routes, `/workers` and `/v1/rl`) are served on that container port, with the probes, and the data port answers 404 for them. The chart renders a second Service, `<fullname>-router-admin` (`router.adminService`, ClusterIP by default), so the control plane has a name of its own inside the cluster; the ingress never names it. `router.adminHost` binds the listener on another address. A loopback `router.adminHost` (`127.0.0.1`, `::1`) leaves the admin Service with nowhere to send traffic: Service traffic reaches the pod IP. An admin port equal to another listener's is refused at render; a host without `router.adminPort` is dropped.
 
 The control-plane API keys (`auth.controlPlane`) reach the gateway as a file, like the shared key: `auth.controlPlane.apiKeys` (one `id:name:role:key` entry per line, role `admin` or `user`) is written into a chart-managed Secret, or `auth.controlPlane.existingSecret` names one, mounted at `/etc/smg/control-plane` and read with `--control-plane-api-keys-file`. A rotated `auth.controlPlane.apiKeys` rolls the router pods (`checksum/control-plane`); a rotated existing Secret needs the rollout restart described above. [`examples/with-admin-plane.yaml`](examples/with-admin-plane.yaml) sets both.
 
 ```bash
-kubectl create secret generic smg-control-plane \
+kubectl create secret generic smg-control-plane-keys \
   --from-file=control-plane-api-keys=./control-plane-keys.txt
 helm install smg deploy/helm/smg \
   --set router.adminPort=9001 \
-  --set auth.controlPlane.existingSecret=smg-control-plane
+  --set auth.controlPlane.existingSecret=smg-control-plane-keys
 ```
 
 #### Admission Config
 
-`router.tenantRateLimit` and `router.priorityScheduler` carry the admission configuration the gateway reads from files: `enabled` renders the feature's flag (`--tenant-rate-limit-enabled`, `--priority-scheduler-enabled`), and `configMap.name` names a ConfigMap of yours, mounted whole at `/etc/smg/rate-limit` or `/etc/smg/scheduler` and read through `--tenant-rate-limit-config` or `--priority-scheduler-config` (`configMap.key` names the file: `rate-limit.yaml` and `scheduler.yaml` by default). The chart refuses what the gateway would refuse or ignore: the rate limit enabled without its ConfigMap, and a rate-limit or scheduler ConfigMap without its feature enabled.
+`router.tenantRateLimit` and `router.priorityScheduler` carry the admission configuration the gateway reads from files: `enabled` renders the feature's flag (`--tenant-rate-limit-enabled`, `--priority-scheduler-enabled`), and `configMap.name` names a ConfigMap of yours, mounted whole at `/etc/smg/rate-limit` or `/etc/smg/scheduler` and read through `--tenant-rate-limit-config` or `--priority-scheduler-config` (`configMap.key` names the file: `rate-limit.yaml` and `scheduler.yaml` by default). The chart refuses what the gateway would refuse or ignore: the rate limit enabled without its ConfigMap, and a scheduler ConfigMap without the scheduler enabled. A rate-limit ConfigMap without the rate limit enabled renders its file flag alone, and the gateway leaves the file unread.
 
 ```bash
 kubectl create configmap smg-rate-limit --from-file=rate-limit.yaml=./rate-limit.yaml
@@ -431,7 +418,9 @@ With `router.metrics.serviceMonitor.enabled`, a third ServiceMonitor scrapes the
 
 **Identities as told.** Nothing is verified on a listener named in `grandCentral.identityAsTold`: whoever reaches its port acts as any principal of its scopes. None is named by default, and a listener that is not named refuses every call of its scopes but `Leader` as unauthenticated. The Service carries the gateways' and the operators' ports and a pod's address reaches all three listeners, so the standbys' listener is not out of reach for having no Service: name a listener only behind a mesh that verifies its callers, or a network policy that admits them alone. The value is a set, passed in the listeners' own order. An `--identity-as-told` flag in `grandCentral.extraArgs` adds to it: a listener named in both places is named once more, which the controller takes.
 
-**A router under the controller.** `router.grandCentralAddress` names the gateway listener of a controller as `host:port`. This release's own is `<fullname>-grand-central:<grandCentral.ports.gateway>`. The chart then passes the router `--grand-central on` and `--grand-central-address`. The arguments of `router.extraArgs` stand behind the chart's own, and the launcher takes a flag's last value: a `--grand-central off` there beats the chart's switch, and the gateway then refuses the address at its start. The gateway follows the controller's worker list and runs the policy spec the controller pushes. The controller decides a request's worker on the routes that ask it, which the Grand Central service page lists (`crates/grand_central/docs/service.md`). The gateway's own engine places every other request. On those routes it also decides a request when it has no session with the controller, no answer in time or no target it can send to. It registers, discovers and health-checks no worker of its own. So it refuses the address at its start beside worker URLs (`router.workerUrls`, the role workers, the chart's `workers`), a discovery provider or the mesh. The controller supplies the workers. The chart has no value for the controller's own discovery: they reach it through its `RegisterWorker` call, or through flags of `grandCentral.extraArgs`. The gateway dials the listener with no TLS and states its name. The controller takes that session where `grandCentral.identityAsTold` names `gateway`, and refuses it otherwise.
+**A router under the controller.** `router.grandCentralAddress` names the gateway listener of a controller as `host:port`. This release's own is `<fullname>-grand-central:<grandCentral.ports.gateway>`. The chart then passes the router `--grand-central on` and `--grand-central-address`. The arguments of `router.extraArgs` stand behind the chart's own, and the launcher takes a flag's last value: a `--grand-central off` there beats the chart's switch, and the gateway then refuses the address at its start. The gateway follows the controller's worker list and runs the policy spec the controller pushes. The controller decides a request's worker on the routes that ask it, which the Grand Central service page lists (`crates/grand_central/docs/service.md`). The gateway's own engine places every other request. On those routes it also decides a request when it has no session with the controller, no answer in time or no target it can send to. A request that an admission of the policy spec holds waits on a ticket where no answer comes, and the gateway asks again. It registers, discovers and health-checks no worker of its own. So it refuses the address at its start beside worker URLs (`router.workerUrls`, the role workers, the chart's `workers`), a discovery provider or the mesh. The controller supplies the workers. The chart has no value for the controller's own discovery: they reach it through its `RegisterWorker` call, or through flags of `grandCentral.extraArgs`. The gateway states its name, and dials the listener with no TLS by default. The controller takes that session where `grandCentral.identityAsTold` names `gateway`, and refuses it otherwise.
+
+**The root of the controller's certificate.** `router.grandCentralCaCert.existingSecret` names an existing Secret, and `router.grandCentralCaCert.secretKey` (default `ca.crt`) its key that holds the root as a PEM file. The chart mounts that one key read-only at `/etc/smg/grand-central-ca/ca.crt` and passes the router `--grand-central-ca-cert-path`. The gateway then dials its controller under TLS, trusts that root alone and holds the certificate to the host of `router.grandCentralAddress`. It presents no certificate of its own. A root with no address is refused at render, as the gateway refuses it at its start. So are an empty key, and a key of the block that the chart does not know: a misspelled one would leave the dial in clear. The key is `ca.crt` also where an upgrade reuses an older release's values and names the Secret alone. A file with a block that does not decode, or one that holds no certificate, ends the router's start with the flag's name and the path. This release's own controller serves TLS only where `grandCentral.extraArgs` hands it `--tls-cert`: the root is for a controller that does.
 
 **Spec document.** `grandCentral.spec` holds the policy spec document (`apiVersion: smg.policy/v1`) as a map. With the controller on it is required, unless a spec store's claim is named (see below): the controller refuses a start that names no source of its spec, and the chart refuses an empty document at render, by name. The chart writes it as the one key `spec.yaml` of a ConfigMap, `<fullname>-grand-central`, mounts that ConfigMap whole and read-only at `/etc/smg/policy-spec` and passes `--spec-file /etc/smg/policy-spec/spec.yaml`: the controller reads the file at its start and watches it from then on. The chart reads no line of the document and writes none: whether a document runs is the controller's word, and a `generation` line is the document's own. A document kept in a file of its own is handed through the values: a values file that holds it under `grandCentral.spec`, passed with `-f`. Helm reads the document before the chart does, by its own rules. It joins maps key by key, so a document given over reused values, or in a second values file, keeps every key the new one leaves out: give the document whole, in one place. It reads a plain `yes`, `no`, `on` or `off` as a boolean, as a key too, and `010` as 8: quote what is text. It reads a number of a values file as a 64-bit float: a whole number above 2^53 reaches the file rounded.
 
@@ -463,6 +452,66 @@ The standbys' listener has no Service: a standby dials the leader's pod. Its cal
 
 Naming `replication` on a running elected release whose listeners serve no TLS does not roll out. The old leader's listener takes no stated name and refuses the new pod, which stays not ready: `/readiness` answers 503 with the reason `syncing`, and the pod logs `this standby does not follow its leader` with the leader's refusal (`Unauthenticated`). The rollout waits until its progress deadline, an upgrade that waits for it times out, and nothing is down: the old pods serve as before. Two ways lead out: roll back, or scale the controller to zero (`grandCentral.enabled=false`, or the Deployment by hand), wait until no controller pod remains, and upgrade with the controller on again: reused values keep `enabled=false`. Deleting a pod is not one: the old ReplicaSet makes that pod again, and it or another old pod may take the Lease. Either way the first leader under the new values starts with no worker and no load, for no pod could follow the old one. `enabled=false` takes the Lease away too, so the election's term starts again, where by hand the Lease stays. Behind a server certificate none of this arises: the new pod follows nobody, reads ready at once and rolls out.
 
+#### Gateway API
+
+`router.gatewayApi.enabled` (off by default) provisions the opt-in Kubernetes Gateway API `GatewayClass` and least-privilege RBAC resources for SMG.
+
+**Prerequisites:**
+
+1. **Gateway API and Inference Extension CRDs.** The chart does not ship or install the CRDs. The controller always watches `InferencePool` (`inference.networking.k8s.io/v1`) and publishes no routing state until every watch completes its initial list, so **both** the Gateway API standard CRDs and the Gateway API Inference Extension (GAIE) CRDs must be installed and Established even when serving only `Service` backends:
+
+```bash
+kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.5.0/standard-install.yaml
+kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api-inference-extension/releases/download/v1.5.0/manifests.yaml
+kubectl wait --for=condition=Established --timeout=120s \
+  crd/gatewayclasses.gateway.networking.k8s.io \
+  crd/gateways.gateway.networking.k8s.io \
+  crd/httproutes.gateway.networking.k8s.io \
+  crd/referencegrants.gateway.networking.k8s.io \
+  crd/backendtlspolicies.gateway.networking.k8s.io \
+  crd/inferencepools.inference.networking.k8s.io
+```
+
+On clusters where the CRDs are managed separately or not yet installed, set `router.gatewayApi.createGatewayClass: false` until the CRDs are present.
+
+2. **Rust-binary image with the `gateway-api` Cargo feature.** Gateway API support is opt-in at compile time (`cargo build --release -p smg --bin smg --features gateway-api`) and requires a container image whose entrypoint is `/usr/local/bin/smg` directly (such as `e2e_test/discovery/kind/Dockerfile.smg`; the default Python launcher image `python3 -m smg.launch_router` does not parse `--gateway-*` flags). If the minimal image omits `libturbojpeg`, also set `router.mmTurbojpeg: prefer`.
+3. **Runtime CLI flags and admin port.** The chart renders the `GatewayClass` and RBAC manifests; pass the router's Gateway API flags via `router.extraArgs` and set `router.adminPort` so admin/control-plane routes and probes stay isolated from the data listeners (required by `--gateway-api`):
+   - `--gateway-api` — enable Gateway API mode
+   - `--gateway-name <namespace>/<name>` — target `Gateway` resource (required; must equal `router.gatewayApi.gatewayNamespace`/`router.gatewayApi.gatewayName`, which scope the `Role` and its `gateways/status` grant)
+   - `--gateway-class-name <name>` — `GatewayClass` name (default `smg`; must equal `router.gatewayApi.gatewayClassName`, the only class granted `gatewayclasses/status`)
+   - `--gateway-controller-name <name>` — `spec.controllerName` (default `smg.ai/gateway-controller`; keep the default with `createGatewayClass: true`, since the chart's `GatewayClass` hardcodes it)
+   - `--gateway-lease-name <name>` — status-writer election `Lease` name (required with this chart: the `Role` grants only `router.gatewayApi.leaseName`, or `<release-namespace>.<fullname>-gateway-api` when that is empty; the binary's own default `smg-gateway-<namespace>.<name>` is not granted)
+   - `--gateway-watch-secrets` — opt in to watching `Secret`s for HTTPS listener certs / Gateway mTLS client identities (requires `router.gatewayApi.allowAllSecrets: true`, since the controller runs a namespace-wide `Secret` watch in `gatewayNamespace`)
+   - `--gateway-watch-backend-tls` — opt in to watching `BackendTLSPolicy` and `ConfigMap` CA bundles (required for both `BackendTLSPolicy` and frontend client-certificate validation under `Gateway.spec.tls.frontend`)
+   - `--gateway-endpoint-picker <[namespace/]service[:port]>` — SMG's own router `Service` (e.g. `<fullname>-router:<router.service.port>`, default port `80`) accepted as `InferencePool.spec.endpointPickerRef` (GAIE <=v1.5 pools must set `endpointPickerRef: {name: <smg-router-svc>, port: {number: <port>}}` matching this flag; `namespace` restricts acceptance to pools in that namespace, while omitting it accepts the Service name from pools in any namespace since `endpointPickerRef` always resolves in the pool's own namespace; GAIE >=v1.6 pools can omit `endpointPickerRef`; external EPPs remain rejected fail-closed)
+   - `--gateway-address <address>` — external IP or lowercase RFC 1123 DNS hostname to publish in `Gateway.status.addresses` (repeatable; optional `IPAddress:` or `Hostname:` prefix; wildcard `*.` hostnames are not accepted; when omitted, existing status addresses are left untouched, including ones this controller published previously — wait until all replicas using the old flag have stopped, inspect `status.addresses` with `kubectl get gateway <name> -n <ns> -o jsonpath='{.status.addresses}'`, and remove only the obsolete SMG entries with a conditional JSON patch so addresses published by other controllers are preserved, e.g. `kubectl patch gateway <name> -n <ns> --subresource=status --type=json -p '[{"op":"test","path":"/status/addresses/<idx>/value","value":"<old-addr>"},{"op":"remove","path":"/status/addresses/<idx>"}]'`)
+4. **Expose Gateway listener ports.** The runtime binds each `Gateway.spec.listeners[].port` inside the router pod, while the chart's router `Service` (`templates/service-router.yaml`) exposes only `http` (`router.port`) and `metrics`. Create a `Service` (for example `LoadBalancer` or `ClusterIP`) targeting each listener port and selecting the router pods (`app.kubernetes.io/name: smg`, `app.kubernetes.io/instance: <release>`, `app.kubernetes.io/component: router`).
+
+See [`with-gateway-api.yaml`](examples/with-gateway-api.yaml) for a values example (including a sample listener `Service` manifest). If deploying without LLM workers (e.g. pure `Service` backend proxying), set `router.readinessProbe.path: /liveness` so readiness does not wait for healthy inference workers.
+
+> **Current scope:** `Service` backends (dynamic HTTP/HTTPS SNI listeners, inbound client-certificate mTLS via `Gateway.spec.tls.frontend` with `mode: AllowValidOnly`, `HTTPRoute` matching, filters, redirects, rewrites, mirrors, retries, and `BackendTLSPolicy`) work end-to-end. `InferencePool` backends currently fail closed with `503` until production worker-placement integration lands (the GAIE `InferencePool` CRD is still required at startup so the controller's watch can complete its initial list), `Gateway.status.addresses` is published from explicit `--gateway-address` flags (not yet synced automatically from a LoadBalancer `Service`), and watches are scoped to the target Gateway's namespace.
+
+| Value | Default | What it sets |
+|-------|---------|--------------|
+| `router.gatewayApi.enabled` | `false` | Enables rendering of the Gateway API `GatewayClass` and RBAC resources |
+| `router.gatewayApi.gatewayClassName` | `"smg"` | Name of the `GatewayClass` (and `resourceNames` scope on `gatewayclasses/status`) |
+| `router.gatewayApi.createGatewayClass` | `true` | Renders the cluster-scoped `GatewayClass` with `controllerName: smg.ai/gateway-controller` (defaults to `true` even when omitted on upgrades with `--reuse-values`; set explicitly to `false` to skip) |
+| `router.gatewayApi.gatewayName` | `""` | When set, restricts `gateways/status` writes in the namespace `Role` to this `Gateway` name via `resourceNames` |
+| `router.gatewayApi.gatewayNamespace` | `""` | Namespace where the `Role` and `RoleBinding` are created; defaults to the release namespace |
+| `router.gatewayApi.leaseName` | `""` | Name of the single `coordination.k8s.io` `Lease` the router may `get`, `update`, and `patch`; defaults to `<release-namespace>.<fullname>-gateway-api` |
+| `router.gatewayApi.allowAllSecrets` | `false` | Explicit opt-in to grant namespace-wide `secrets` `get`/`list`/`watch` in `gatewayNamespace` when `secretResourceNames` is empty (no Secret access is granted by default) |
+| `router.gatewayApi.secretResourceNames` | `[]` | When non-empty, grants `secrets` read access in the namespace `Role` scoped strictly to these names via `resourceNames` |
+
+**RBAC boundaries:**
+
+- **Dedicated ServiceAccount required.** Because Gateway API mode grants Gateway status and Lease write permissions (plus optional Secret reads), rendering fails if the resolved ServiceAccount is `"default"` (`serviceAccount.create: false` without a non-default `serviceAccount.name`).
+- **No Secret access by default.** When `secretResourceNames` is empty and `allowAllSecrets` is `false` (the default), the `Role` omits `secrets` entirely. Prefer listing explicit names in `secretResourceNames`; enable `allowAllSecrets: true` only when the controller must watch arbitrary Secrets in `gatewayNamespace`.
+- **Namespace-qualified names.** The `ClusterRole`, `ClusterRoleBinding`, `Role`, `RoleBinding` and default `leaseName` are all named `<release-namespace>.<fullname>-gateway-api` (dot-separated so releases whose names and namespaces share hyphens cannot collide either), even when they share one `gatewayNamespace`. The cluster-scoped `GatewayClass` is the exception: only one release per cluster can create it, so set `createGatewayClass: false` on every other release that uses the same `gatewayClassName`. The `ClusterRole` grants only `gatewayclasses` reads plus `gatewayclasses/status` updates for `gatewayClassName`.
+- **Single-Lease isolation.** `coordination.k8s.io/leases` is split into an unrestricted `create` rule (as Kubernetes requires for `create`) and a `resourceNames`-scoped `get`/`update`/`patch` rule on `leaseName` alone. Because `resourceNames` restricts access by Lease name rather than ownership, operators overriding either component's default Lease name must reserve distinct names so the router's `leaseName` does not match another component's election Lease (such as Grand Central's).
+- **Secret `resourceNames` contract.** Under Kubernetes RBAC, when `secretResourceNames` sets `resourceNames` on `secrets`, the controller must `get` or `watch` each Secret by name (`fieldSelector=metadata.name=<name>`); a namespace-wide `list` or `watch` returns `403 Forbidden`.
+
+The render and schema tests live under `tests/gateway-api/run.sh` and run in `.github/workflows/pr-helm.yml`.
+
 ## Examples
 
 | File | Scenario |
@@ -472,12 +521,16 @@ Naming `replication` on a running elected release whose listeners serve no TLS d
 | [`with-vllm-grpc.yaml`](examples/with-vllm-grpc.yaml) | Router + vLLM worker (gRPC) |
 | [`with-sglang.yaml`](examples/with-sglang.yaml) | Router + SGLang worker |
 | [`with-multi-model.yaml`](examples/with-multi-model.yaml) | Multiple models on different engines |
+| [`with-mesh-ha.yaml`](examples/with-mesh-ha.yaml) | Mesh HA: two router replicas + vLLM worker |
 | [`with-postgres.yaml`](examples/with-postgres.yaml) | PostgreSQL history backend, its URL in a Secret |
 | [`with-service-discovery.yaml`](examples/with-service-discovery.yaml) | K8s auto-discovery |
 | [`with-file-discovery.yaml`](examples/with-file-discovery.yaml) | Workers from a manifest in a ConfigMap |
 | [`with-consul-discovery.yaml`](examples/with-consul-discovery.yaml) | Workers from Consul, token and CA from Secrets |
 | [`with-slurm-discovery.yaml`](examples/with-slurm-discovery.yaml) | Workers on Slurm job nodes (custom image) |
 | [`with-ingress.yaml`](examples/with-ingress.yaml) | Ingress with TLS |
+| [`with-gateway-api.yaml`](examples/with-gateway-api.yaml) | Native Kubernetes Gateway API controller with RBAC and runtime flags |
+| [`with-admin-plane.yaml`](examples/with-admin-plane.yaml) | Admin listener on its own port and Service, control-plane API keys |
+| [`with-admission-config.yaml`](examples/with-admission-config.yaml) | Per-tenant rate limits and the priority scheduler from ConfigMaps |
 | [`with-monitoring.yaml`](examples/with-monitoring.yaml) | ServiceMonitor + Grafana dashboard + PrometheusRule |
 | [`with-grand-central.yaml`](examples/with-grand-central.yaml) | The standalone Grand Central beside the router |
 | [`with-grand-central-standby.yaml`](examples/with-grand-central-standby.yaml) | Grand Central elected, its standby following the leader |

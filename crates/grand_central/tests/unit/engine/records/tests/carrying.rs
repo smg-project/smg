@@ -20,6 +20,10 @@ fn carrying(at: usize, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
 /// caller's list: a request held to none borrows the cut and writes
 /// nothing. A mask no binding holds names no place. Under a document none
 /// of whose bindings lists a label, a list cuts nothing.
+///
+/// A cut is read by its mask's place among the document's masks too,
+/// ascending, with the rotation key of the set of its rows: the key a
+/// whole decision that kept every one of them turns by.
 #[test]
 fn a_list_cuts_the_places_of_the_rows_that_carry_each_bindings_labels() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -62,6 +66,12 @@ fn a_list_cuts_the_places_of_the_rows_that_carry_each_bindings_labels() {
     assert_eq!(pool.carrying_among(gold, Some(&none), &mut kept), none);
     // The mask of `zone` alone is no binding's.
     assert_eq!(pool.carrying_among(0b010, None, &mut kept), none);
+
+    let key = |places: &[u32]| RoundRobin::set_key(pool.fixed(), places);
+    assert_eq!(pool.cut_at(0), Some((&[0, 1, 4][..], key(&[0, 1, 4]))));
+    assert_eq!(pool.cut_at(1), Some((&[0, 4][..], key(&[0, 4]))));
+    assert_eq!(pool.cut_at(2), Some((&none[..], RoundRobin::KEY_OF_NONE)));
+    assert_eq!(pool.cut_at(3), None);
 
     let plain = PoolRecords::new(&workers, &applied("round_robin"), &clock);
     assert!(plain.carrying.is_empty());

@@ -842,9 +842,18 @@ fn write_policy<'a>(
                 IndexKind::Hash => 0.0,
                 IndexKind::Tree => *cache_threshold,
             };
+            // The classic hash index reads no overlap decay: among the
+            // holders of a request's deepest boundary it picks by the
+            // least expected wait, whatever backlog each reports. The
+            // stage ranks a prefix's holders by their backlog under a
+            // decay, so the settings write none beside that index.
+            let decay = match cache_index {
+                IndexKind::Hash => 0.0,
+                IndexKind::Tree => *overlap_decay,
+            };
             let affinity = PrefixAffinityParams {
                 threshold: unless(match_threshold, DEFAULT_THRESHOLD),
-                decay: unless(*overlap_decay, 0.0),
+                decay: unless(decay, 0.0),
                 // The classic policy draws under its temperature among the
                 // workers that hold the prefix: the stage's own draw.
                 temperature: unless(*selection_temperature, 0.0),

@@ -415,7 +415,7 @@ fn rows_a_trees_match_named_are_scored_by_the_matchs_share() {
 }
 
 /// A tree's match is priced at its whole blocks of the tree's unit, a
-/// text's chars at four a token: the one count of a tree's match that
+/// text's UTF-8 bytes at four a token: the one count of a tree's match that
 /// is rounded, as the classic policy prices it
 /// (`select_matched_candidate` and `tree_request` in
 /// `model_gateway/src/policies/cache_aware.rs`). So a loaded holder of

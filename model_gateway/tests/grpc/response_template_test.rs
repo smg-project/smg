@@ -1,5 +1,5 @@
 //! A model read through the table its tokenizer's `response_template` compiles into, end to end
-//! through the gRPC router and a scripted worker: the parser name `hf` under `--parser symphony`.
+//! through the gRPC router and a scripted worker: the `hf` response-template format.
 //! The tokenizer ships transformers' `serve` template for Qwen 3.5 and the Qwen3.5-9B chat
 //! template, so the table has a layout and writes structural tags. Every `<|...|>` chunk is a
 //! special token and `<|im_end|>` is the EOS token, which the stop decoder removes.
@@ -24,7 +24,7 @@ use scripted_tokenizer::ScriptedTokenizer;
 use serde_json::{json, Value};
 use smg::{
     app_context::AppContext,
-    config::{AccessLogField, ParserChoice, RouterConfig, RoutingMode},
+    config::{AccessLogField, RouterConfig, RoutingMode},
     middleware::TenantRequestMeta,
     observability::log_format::{JsonLine, SpanFields},
     routers::{grpc::backend_client::BasicWorkerBuilder, RouterFactory, RouterTrait},
@@ -86,7 +86,6 @@ struct Setup {
     prompt_tail: &'static str,
     output: &'static str,
     finish: &'static str,
-    parser: ParserChoice,
     reasoning_parser: Option<&'static str>,
     tool_parser: Option<&'static str>,
     /// The worker's constrained-decoding policy, set on its spec.
@@ -111,7 +110,6 @@ impl Default for Setup {
             prompt_tail: THINKING,
             output: OUTPUT,
             finish: "stop",
-            parser: ParserChoice::Symphony,
             reasoning_parser: Some("hf"),
             tool_parser: Some("hf"),
             constrained_decoding: None,
@@ -248,7 +246,6 @@ async fn serve_engines(setup: Setup, engines: Vec<Engine>) -> Gateway {
         .max_payload_size(1024 * 1024)
         .build_unchecked();
     config.health_check.disable_health_check = true;
-    config.parser = setup.parser;
     config.reasoning_parser = setup.reasoning_parser.map(str::to_string);
     config.tool_call_parser = setup.tool_parser.map(str::to_string);
     config.access_log_fields = setup.access_log_fields;
@@ -733,7 +730,7 @@ async fn always_constrains_the_calls_a_request_allows_under_auto() {
     // (`a_registry_tables_json_answer_follows_the_thought_the_prompt_leaves_open`).
     let registry = serve(Setup {
         constrained_decoding: Some(ConstrainedDecoding::Always),
-        tool_parser: Some("qwen"),
+        tool_parser: Some("qwen3"),
         reasoning_parser: None,
         ..Setup::default()
     })
@@ -769,7 +766,7 @@ async fn a_registry_tables_json_answer_follows_the_thought_the_prompt_leaves_ope
     let answer = json!({"tools": tools(), "response_format": {"type": "json_object"}});
     let registry = |labels: Vec<(&'static str, &'static str)>| Setup {
         constrained_decoding: Some(ConstrainedDecoding::Always),
-        tool_parser: Some("qwen"),
+        tool_parser: Some("qwen3"),
         reasoning_parser: None,
         labels,
         ..Setup::default()
@@ -865,7 +862,7 @@ async fn a_retry_takes_the_auto_tag_in_the_shape_its_own_workers_start_needs() {
             chat_template: false,
             prompt_tail: THINKING,
             think_in_prefill: true,
-            tool_parser: Some("qwen_coder"),
+            tool_parser: Some("qwen3_tagged"),
             reasoning_parser: None,
             constrained_decoding: Some(ConstrainedDecoding::Always),
             ..Setup::default()
@@ -941,7 +938,7 @@ async fn a_mixed_pools_json_answer_takes_the_shape_of_the_worker_each_request_re
     assert!(rendered(&answer).ends_with(THINKING));
     let gateway = serve_engines(
         Setup {
-            tool_parser: Some("qwen"),
+            tool_parser: Some("qwen3"),
             reasoning_parser: None,
             round_robin: true,
             ..Setup::default()
@@ -1001,7 +998,7 @@ async fn a_mixed_pools_json_answer_takes_the_shape_of_the_worker_each_request_re
 async fn a_retry_takes_the_json_answers_tag_in_the_shape_its_own_workers_start_needs() {
     let gateway = serve_engines(
         Setup {
-            tool_parser: Some("qwen"),
+            tool_parser: Some("qwen3"),
             reasoning_parser: None,
             ..Setup::default()
         },
@@ -1143,28 +1140,6 @@ async fn hf_reads_messages_and_responses_through_the_templates_table() {
         assert_eq!(call["status"], "completed");
         assert_eq!(response["status"], "completed");
     }
-}
-
-#[tokio::test]
-async fn the_legacy_parser_refuses_hf_at_startup() {
-    // Under --parser legacy the hf name is no parser: the gateway refuses it when it starts.
-    let mut config = RouterConfig::builder()
-        .mode(RoutingMode::Regular {
-            worker_urls: vec![],
-        })
-        .grpc_connection()
-        .random_policy()
-        .host("127.0.0.1")
-        .port(0)
-        .max_payload_size(1024 * 1024)
-        .build_unchecked();
-    config.health_check.disable_health_check = true;
-    config.parser = ParserChoice::Legacy;
-    config.tool_call_parser = Some("hf".to_string());
-    let why = AppContext::from_config(config, 30, None, None)
-        .await
-        .expect_err("refused");
-    assert!(why.contains("--parser symphony"), "{why}");
 }
 
 /// A response template whose calls spell a whole turn (Beam's shape): a call's header names the
@@ -1387,8 +1362,8 @@ async fn a_structural_tag_response_format_is_the_engines_constraint_as_sent() {
     assert_eq!(sent_tag(&gateway), tag);
 }
 
-/// A `structural_tag` response format beside a forced call under the legacy parsers (no table sets
-/// the format aside), on an engine whose builder lets the body's format outrank the forced call's
+/// A client-provided `structural_tag` beside a forced call, on an engine
+/// whose builder lets the body's format outrank the forced call's
 /// grammar (TokenSpeed's, as TensorRT-LLM's and SGLang's; vLLM's lets the call win): every worker
 /// receives the client's tag, on the first attempt and on the retries alike, never the grammar the
 /// builder dropped. Each worker refuses its first `Generate`, so the request crosses to the other
@@ -1404,9 +1379,8 @@ async fn a_retry_keeps_the_clients_structural_tag_over_the_forced_calls() {
         Setup {
             template: None,
             chat_template: false,
-            parser: ParserChoice::Legacy,
             reasoning_parser: None,
-            tool_parser: Some("kimik2"),
+            tool_parser: Some("kimi_k2"),
             round_robin: true,
             ..Setup::default()
         },

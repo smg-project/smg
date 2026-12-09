@@ -3,10 +3,14 @@
 //! that called a tool.
 
 use axum::http::StatusCode;
+use llm_tokenizer::MockTokenizer;
+use openai_protocol::{chat::ChatCompletionRequest, messages::CreateMessageRequest};
 use serde_json::{json, Value};
+use smg::routers::grpc::utils::{process_chat_messages, process_messages_with_encoding};
 
 use super::gpt_oss_loop_harness::{
-    serve_chat, serve_request, token_ids, End, Served, Setup, Turn, ANSWER,
+    count_messages, serve_chat, serve_messages, serve_request, token_ids, End, Served, Setup, Turn,
+    ANSWER,
 };
 
 /// A template that reads what the family's own reads, in its manner: it joins the description
@@ -128,7 +132,6 @@ async fn another_models_tool_keeps_no_description() {
         model: "another-model",
         template: Some(DUMPS),
         tools: &tools,
-        parser: None,
     };
     let served = serve_request(&[turn("Plain text.")], false, json!("Hello"), &setup).await;
     let first = prompt(&served, 0);
@@ -147,20 +150,12 @@ async fn another_models_tool_keeps_no_description() {
 /// call, under the key the family's template reads, in the plain loop and in the streamed
 /// one: the model reads what it thought when it reads the tool's result. The response and the
 /// stored object hold that thought alike and the stored input is the request's own: the
-/// item that carries it to the next request is not stored. The family's table reads the
-/// model whichever parser the request chooses.
+/// item that carries it to the next request is not stored.
 #[tokio::test]
 async fn the_thought_of_a_turn_reaches_the_next_prompt_beside_its_call() {
     let turns = [turn(&format!("{THOUGHT}{CALL}")), turn(ANSWER)];
-    let rows = [
-        (None, false),
-        (None, true),
-        (Some("legacy"), false),
-        (Some("symphony"), false),
-        (Some("symphony"), true),
-    ];
-    for (parser, stream) in rows {
-        let setup = Setup { parser, ..family() };
+    for stream in [false, true] {
+        let setup = family();
         let served = serve_request(&turns, stream, json!("Hello"), &setup).await;
         assert_eq!(
             (served.generations, served.tool_calls),
@@ -337,44 +332,29 @@ async fn a_thought_that_spells_a_channel_tag_is_refused_as_the_template_refuses_
     assert_eq!(chat.generations, 0);
 }
 
-/// The loop of another model carries its calls alone, as before: the legacy parsers read no
-/// table and the model's own table names no key for the thought of a turn with calls. The
-/// next prompt holds the call and its result and no thought, whichever parser the request
-/// chooses. The streamed loop under the legacy parsers is no row: they read no call from the
-/// scripted stream, so that pair holds no next prompt.
+/// Another model's tool loop carries its calls and tool results without replaying its thoughts.
 #[tokio::test]
 async fn another_models_loop_carries_no_thought() {
     const OTHER: &str = "<think>\nTHOUGHT-TWO\n</think>\n\n<tool_call>\n{\"name\": \"brave_web_search\", \"arguments\": {\"query\": \"usage\"}}\n</tool_call>";
     let turns = [turn(OTHER), turn("The answer.")];
-    let rows = [
-        (None, false),
-        (None, true),
-        (Some("legacy"), false),
-        (Some("symphony"), false),
-        (Some("symphony"), true),
-    ];
-    for (parser, stream) in rows {
+    for stream in [false, true] {
         let setup = Setup {
             model: "qwen3-8b",
             template: Some(JOINS),
             tools: &[],
-            parser,
         };
         let served = serve_request(&turns, stream, json!("Hello"), &setup).await;
         assert_eq!(
             (served.generations, served.tool_calls),
             (2, 1),
-            "{parser:?}, stream {stream}"
+            "stream {stream}"
         );
         let next = served.prompts.last().map_or("", String::as_str);
         assert!(
             next.contains("<assistant>[call brave_web_search]\n<tool>"),
-            "{parser:?}, stream {stream}: {next}"
+            "stream {stream}: {next}"
         );
-        assert!(
-            !next.contains("THOUGHT-TWO"),
-            "{parser:?}, stream {stream}: {next}"
-        );
+        assert!(!next.contains("THOUGHT-TWO"), "stream {stream}: {next}");
     }
 }
 
@@ -418,23 +398,17 @@ fn two_calls(model: &str) -> Value {
 
 /// Every call of a client-sent turn reaches the prompt, each followed by its own result: the
 /// family's template writes the first call of a message alone, so the chat route hands it the
-/// turn as one message a call, whichever parser the request chooses.
+/// turn as one message a call, through the chat template.
 #[tokio::test]
 async fn every_call_of_a_client_sent_turn_reaches_the_prompt_before_its_result() {
-    for parser in [None, Some("legacy"), Some("symphony")] {
-        let setup = Setup {
-            template: Some(FIRST_CALL),
-            parser,
-            ..Setup::default()
-        };
-        let chat = serve_chat(&[turn(ANSWER)], two_calls(setup.model), &setup).await;
-        assert_eq!(chat.status, StatusCode::OK, "{parser:?}: {}", chat.body);
-        let first = chat.prompts.first().map_or("", String::as_str);
-        assert!(
-            first.contains(ONE_CALL_A_MESSAGE),
-            "{parser:?}, THE PROMPT: {first:?}"
-        );
-    }
+    let setup = Setup {
+        template: Some(FIRST_CALL),
+        ..Setup::default()
+    };
+    let chat = serve_chat(&[turn(ANSWER)], two_calls(setup.model), &setup).await;
+    assert_eq!(chat.status, StatusCode::OK, "{}", chat.body);
+    let first = chat.prompts.first().map_or("", String::as_str);
+    assert!(first.contains(ONE_CALL_A_MESSAGE), "THE PROMPT: {first:?}");
 }
 
 /// The Responses route hands such a turn the same way, plain and streamed: two calls the
@@ -472,29 +446,225 @@ async fn every_call_of_a_client_sent_responses_turn_reaches_the_prompt_before_it
 }
 
 /// A turn of several calls reaches the template of another model as one message, as before:
-/// the model's own table does not say its template writes the first call alone, and the
-/// legacy parsers read no table. The thought stays under the key every template is handed,
-/// whichever parser the request chooses.
+/// its template receives the full list of calls and the usual reasoning field.
 #[tokio::test]
 async fn another_models_turn_keeps_every_call_in_one_message() {
-    for parser in [None, Some("legacy"), Some("symphony")] {
-        let setup = Setup {
-            model: "qwen3-8b",
-            template: Some(JOINS),
-            tools: &[],
-            parser,
-        };
-        let chat = serve_chat(&[turn("The answer.")], two_calls(setup.model), &setup).await;
-        assert_eq!(chat.status, StatusCode::OK, "{parser:?}: {}", chat.body);
-        let first = chat.prompts.first().map_or("", String::as_str);
+    let setup = Setup {
+        model: "qwen3-8b",
+        template: Some(JOINS),
+        tools: &[],
+    };
+    let chat = serve_chat(&[turn("The answer.")], two_calls(setup.model), &setup).await;
+    assert_eq!(chat.status, StatusCode::OK, "{}", chat.body);
+    let first = chat.prompts.first().map_or("", String::as_str);
+    assert!(
+        first.contains(
+            "<assistant>[reasoning_content CLIENT-THOUGHT][call lookup][call fetch]\n<tool>[content]\n<tool>[content]\n"
+        ),
+        "THE PROMPT: {first:?}"
+    );
+}
+
+/// A Messages request whose history holds one assistant turn with a thought and two calls,
+/// `lookup` then `fetch`, and then both results in one user turn.
+fn two_calls_messages(model: &str) -> Value {
+    let call =
+        |id: &str, name: &str| json!({"type": "tool_use", "id": id, "name": name, "input": {}});
+    let result =
+        |id: &str, text: &str| json!({"type": "tool_result", "tool_use_id": id, "content": text});
+    let tool = |name: &str| {
+        json!({"name": name, "description": "Reads.",
+               "input_schema": {"type": "object", "properties": {}}})
+    };
+    json!({
+        "model": model,
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "CLIENT-THOUGHT", "signature": ""},
+                call("call_1", "lookup"),
+                call("call_2", "fetch"),
+            ]},
+            {"role": "user", "content": [result("call_1", "found"), result("call_2", "fetched")]},
+        ],
+        "tools": [tool("lookup"), tool("fetch")],
+    })
+}
+
+/// The Messages route hands such a turn as the chat route does: every call a message of its
+/// own, followed by its own result, the thought under the key the family's template reads.
+#[tokio::test]
+async fn every_call_of_a_client_sent_messages_turn_reaches_the_prompt_before_its_result() {
+    let setup = Setup {
+        template: Some(FIRST_CALL),
+        ..Setup::default()
+    };
+    let body = two_calls_messages(setup.model);
+    let served = serve_messages(&[turn(ANSWER)], body, &setup).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    let first = served.prompts.first().map_or("", String::as_str);
+    assert!(first.contains(ONE_CALL_A_MESSAGE), "{first:?}");
+}
+
+/// The Messages route hands the family's template a tool declared with no description with
+/// the empty one, as the chat route does.
+#[tokio::test]
+async fn a_tool_with_no_description_renders_through_the_messages_route() {
+    let setup = family();
+    let body = json!({
+        "model": setup.model,
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "tools": [{"name": "echo", "input_schema": {"type": "object", "properties": {}}}],
+    });
+    let served = serve_messages(&[turn(ANSWER)], body, &setup).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    let first = served.prompts.first().map_or("", String::as_str);
+    assert!(first.contains("// \ntype echo\n"), "{first}");
+}
+
+/// The count route of the Messages route counts the prompt that route renders: a tool
+/// declared with no description is counted with the empty one.
+#[tokio::test]
+async fn the_count_route_counts_a_tool_with_no_description_as_the_messages_route_renders_it() {
+    let setup = family();
+    let body = json!({
+        "model": setup.model,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "tools": [{"name": "echo", "input_schema": {"type": "object", "properties": {}}}],
+    });
+    let counted = count_messages(body, &setup).await;
+    assert_eq!(counted.status, StatusCode::OK, "{}", counted.body);
+    let first = counted.prompts.first().map_or("", String::as_str);
+    assert!(first.contains("// \ntype echo\n"), "{first}");
+}
+
+/// The count route of the Messages route counts a client-sent turn of several calls as that
+/// route renders it: every call a message of its own, followed by its own result.
+#[tokio::test]
+async fn the_count_route_counts_a_turn_of_several_calls_as_the_messages_route_renders_it() {
+    let setup = Setup {
+        template: Some(FIRST_CALL),
+        ..Setup::default()
+    };
+    let mut body = two_calls_messages(setup.model);
+    body.as_object_mut()
+        .expect("a Messages body")
+        .remove("max_tokens");
+    let counted = count_messages(body, &setup).await;
+    assert_eq!(counted.status, StatusCode::OK, "{}", counted.body);
+    let first = counted.prompts.first().map_or("", String::as_str);
+    assert!(first.contains(ONE_CALL_A_MESSAGE), "THE PROMPT: {first:?}");
+}
+
+/// A turn of several calls reaches another model's template through the Messages route as
+/// one message, as before, the thought under the key every template is handed.
+#[tokio::test]
+async fn another_models_messages_turn_keeps_every_call_in_one_message() {
+    let setup = Setup {
+        model: "qwen3-8b",
+        template: Some(JOINS),
+        tools: &[],
+    };
+    let body = two_calls_messages(setup.model);
+    let served = serve_messages(&[turn("The answer.")], body, &setup).await;
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    let first = served.prompts.first().map_or("", String::as_str);
+    assert!(
+        first.contains(
+            "<assistant>[reasoning_content CLIENT-THOUGHT][call lookup][call fetch]\n<tool>[content]\n<tool>[content]\n"
+        ),
+        "{first:?}"
+    );
+}
+
+/// A caller outside the pipeline (the bindings) renders the same turns through the public
+/// render functions of both routes: the table that reads the model's name says how, so the
+/// family gets one message a call and the thought under its key, and another model every
+/// call in one message, as before.
+#[test]
+fn the_public_render_functions_read_the_table_of_the_models_name() {
+    let tokenizer = MockTokenizer::new()
+        .with_chat_template(FIRST_CALL)
+        .expect("chat template");
+    let one_message = "<assistant>[call lookup]\n<tool>[result call_1]\n<tool>[result call_2]\n";
+    for (model, expected) in [
+        ("openai/gpt-oss-20b", ONE_CALL_A_MESSAGE),
+        ("Qwen/Qwen3-8B", one_message),
+    ] {
+        let chat: ChatCompletionRequest =
+            serde_json::from_value(two_calls(model)).expect("chat request");
+        let rendered = process_chat_messages(&chat, &tokenizer, None).expect("chat render");
         assert!(
-            first.contains(
-                "<assistant>[reasoning_content CLIENT-THOUGHT][call lookup][call fetch]\n<tool>[content]\n<tool>[content]\n"
-            ),
-            "{parser:?}, THE PROMPT: {first:?}"
+            rendered.text.contains(expected),
+            "{model}, CHAT: {:?}",
+            rendered.text
+        );
+        let messages: CreateMessageRequest =
+            serde_json::from_value(two_calls_messages(model)).expect("Messages request");
+        let tools = messages.chat_tools();
+        let (rendered, _) = process_messages_with_encoding(&messages, &tokenizer, Some(&*tools))
+            .expect("Messages render");
+        assert!(
+            rendered.text.contains(expected),
+            "{model}, MESSAGES: {:?}",
+            rendered.text
         );
     }
 }
+
+/// A caller outside the pipeline renders a tool declared with no description through the
+/// public render function of the Messages route as that route does: the table of the
+/// model's name hands the family's template the empty description.
+#[test]
+fn the_public_messages_render_hands_a_tool_with_no_description_the_empty_one() {
+    let tokenizer = MockTokenizer::new()
+        .with_chat_template(JOINS)
+        .expect("chat template");
+    let messages: CreateMessageRequest = serde_json::from_value(json!({
+        "model": "openai/gpt-oss-20b",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "tools": [{"name": "echo", "input_schema": {"type": "object", "properties": {}}}],
+    }))
+    .expect("Messages request");
+    let tools = messages.chat_tools();
+    let (rendered, _) = process_messages_with_encoding(&messages, &tokenizer, Some(&*tools))
+        .expect("Messages render");
+    assert!(
+        rendered.text.contains("// \ntype echo\n"),
+        "{:?}",
+        rendered.text
+    );
+}
+
+/// Another model's whole prompt reads byte for byte as before through the public render
+/// functions of both routes: the table of the model's name moves the family alone.
+#[test]
+fn another_models_whole_prompt_reads_as_before_on_both_routes() {
+    let tokenizer = MockTokenizer::new()
+        .with_chat_template(FIRST_CALL)
+        .expect("chat template");
+    let model = "Qwen/Qwen3-8B";
+    let chat: ChatCompletionRequest =
+        serde_json::from_value(two_calls(model)).expect("chat request");
+    let chat = process_chat_messages(&chat, &tokenizer, None).expect("chat render");
+    let messages: CreateMessageRequest =
+        serde_json::from_value(two_calls_messages(model)).expect("Messages request");
+    let tools = messages.chat_tools();
+    let (messages, _) = process_messages_with_encoding(&messages, &tokenizer, Some(&*tools))
+        .expect("Messages render");
+    assert_eq!(
+        (chat.text.as_str(), messages.text.as_str()),
+        (OTHER_MODEL_PROMPT, OTHER_MODEL_PROMPT)
+    );
+}
+
+/// The prompt of [`another_models_whole_prompt_reads_as_before_on_both_routes`] on both
+/// routes, as main renders it.
+const OTHER_MODEL_PROMPT: &str =
+    "<user>\n<assistant>[call lookup]\n<tool>[result call_1]\n<tool>[result call_2]\n";
 
 /// A turn of the family's loop holds one call: a generation ends at the end of its first call,
 /// so a second call written behind it is never read, and the next prompt holds the thought
@@ -543,26 +713,20 @@ fn stops_of_the_format() -> Vec<u32> {
 /// A request of the family carries the two stop tokens of its format to the worker as stop
 /// token ids, resolved by the tokenizer the worker serves, so the engine ends a turn at a
 /// call whatever end ids the checkpoint's files list. The chat route and the Responses
-/// route, plain and streamed, send the same two under every parser choice: the family's
-/// table reads its requests under either.
+/// route, plain and streamed, send the same two for this family.
 #[tokio::test]
 async fn a_request_of_the_family_sends_the_worker_the_stop_ids_of_its_format() {
     let stops = [stops_of_the_format()];
-    for parser in [None, Some("legacy"), Some("symphony")] {
-        let setup = Setup {
-            parser,
-            ..Setup::default()
-        };
-        let chat = serve_chat(&[turn(ANSWER)], hello(setup.model, false), &setup).await;
-        assert_eq!(chat.status, StatusCode::OK, "{parser:?}: {}", chat.body);
-        assert_eq!(chat.stop_token_ids, stops, "{parser:?}, the chat route");
-        for stream in [false, true] {
-            let served = serve_request(&[turn(ANSWER)], stream, json!("Hello"), &setup).await;
-            assert_eq!(
-                served.stop_token_ids, stops,
-                "{parser:?}, the Responses route, stream {stream}"
-            );
-        }
+    let setup = Setup::default();
+    let chat = serve_chat(&[turn(ANSWER)], hello(setup.model, false), &setup).await;
+    assert_eq!(chat.status, StatusCode::OK, "{}", chat.body);
+    assert_eq!(chat.stop_token_ids, stops, "the chat route");
+    for stream in [false, true] {
+        let served = serve_request(&[turn(ANSWER)], stream, json!("Hello"), &setup).await;
+        assert_eq!(
+            served.stop_token_ids, stops,
+            "the Responses route, stream {stream}"
+        );
     }
 }
 
@@ -580,22 +744,19 @@ async fn a_request_of_the_family_under_ignore_eos_sends_no_stop_id() {
 /// stop tokens for the engine.
 #[tokio::test]
 async fn another_models_request_sends_no_stop_id() {
-    for parser in [None, Some("legacy"), Some("symphony")] {
-        let setup = Setup {
-            model: "qwen3-8b",
-            template: Some(JOINS),
-            tools: &[],
-            parser,
-        };
-        let turns = [turn("The answer.")];
-        let chat = serve_chat(&turns, hello(setup.model, false), &setup).await;
-        assert_eq!(chat.status, StatusCode::OK, "{parser:?}: {}", chat.body);
-        assert_eq!(chat.stop_token_ids, [Vec::<u32>::new()], "{parser:?}");
-        let served = serve_request(&turns, false, json!("Hello"), &setup).await;
-        assert_eq!(
-            served.stop_token_ids,
-            [Vec::<u32>::new()],
-            "{parser:?}, the Responses route"
-        );
-    }
+    let setup = Setup {
+        model: "qwen3-8b",
+        template: Some(JOINS),
+        tools: &[],
+    };
+    let turns = [turn("The answer.")];
+    let chat = serve_chat(&turns, hello(setup.model, false), &setup).await;
+    assert_eq!(chat.status, StatusCode::OK, "{}", chat.body);
+    assert_eq!(chat.stop_token_ids, [Vec::<u32>::new()]);
+    let served = serve_request(&turns, false, json!("Hello"), &setup).await;
+    assert_eq!(
+        served.stop_token_ids,
+        [Vec::<u32>::new()],
+        "the Responses route"
+    );
 }

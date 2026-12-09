@@ -8,9 +8,12 @@ use super::*;
 use crate::engine::{
     decision_engine::Decides,
     framework::AloneAsks,
-    in_process::single::{
-        self,
-        tests::{request, Asks},
+    in_process::{
+        hold::NoAsker,
+        single::{
+            self,
+            tests::{request, Asks},
+        },
     },
 };
 
@@ -123,6 +126,14 @@ pub(super) fn stated<'a>(members: &'a PublishedList, prompt: Prompt<'a>) -> Plac
     }
 }
 
+/// A prompt of `tokens`.
+pub(super) fn of_tokens(tokens: &[u32]) -> Prompt<'_> {
+    Prompt {
+        tokens: Some(tokens),
+        ..Prompt::NONE
+    }
+}
+
 /// A plain request of a place whose stages say they read of a request its
 /// seed and the instant alone is decided with no request made: its stages
 /// are handed the bare facts, in which a fact the request states stands at
@@ -171,7 +182,9 @@ fn a_plain_request_of_a_place_that_reads_none_is_decided_with_none_made() {
 /// decision is issued the made request's lease but for its id, due at the
 /// same instant, and the stage hears the same lease of both. Under the
 /// preset's own scorer a count of sends is all that takes a lease's word:
-/// the bare decision is issued none, and the made request's is.
+/// the bare decision is issued none. The made request's is issued one
+/// here, by the issue of a host's own decision: the placing call issues
+/// the request it made as it issues the bare decision.
 #[test]
 fn the_bare_decision_is_the_made_requests_at_one_seed() {
     let tokens: Vec<u32> = (0..300).collect();
@@ -207,11 +220,19 @@ fn the_bare_decision_is_the_made_requests_at_one_seed() {
                 let (bare, later) = whole.expect("the decision");
                 assert!(!later, "a single request states no later decode");
 
-                let mut whole = loaded.made(&made);
+                let mut whole = loaded.made(&made, true, true);
                 whole.facts.seed = seed;
                 let mut said = None;
-                let decision =
-                    loaded.decide_made(&made, Some(&made), &mut whole, own, now, &mut said);
+                let decision = loaded.decide_made(
+                    &made,
+                    Some(&made),
+                    NoAsker,
+                    &mut whole,
+                    own,
+                    now,
+                    &mut said,
+                    None,
+                );
                 assert!(said.is_none(), "no shadow");
                 let whole = single::issued(loaded, decision, &whole, now);
 

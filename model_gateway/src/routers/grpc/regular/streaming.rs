@@ -20,10 +20,7 @@ use llm_tokenizer::{
 };
 use openai_protocol::{
     chat::ChatStreamChoice,
-    common::{
-        ChatLogProbs, FunctionCallDelta, StringOrArray, Tool, ToolCallDelta, ToolChoice,
-        ToolChoiceValue, Usage,
-    },
+    common::{StringOrArray, Usage},
     completion::{CompletionStreamChoice, CompletionStreamResponse},
     generate::GenerateFinishReason,
     messages::{
@@ -31,19 +28,15 @@ use openai_protocol::{
         MessageStreamEvent,
     },
 };
-use reasoning_parser::{ParserFactory as ReasoningParserFactory, ParserResult, ReasoningParser};
 use serde::Serialize;
 use serde_json::{json, Value};
 use symphony::{adapt, EngineFinish, Event, Events};
 use tokio::sync::mpsc::error::TrySendError;
-use tool_parser::{ParserFactory as ToolParserFactory, StreamingParseResult, ToolParser};
-use tracing::{debug, error, warn, Instrument, Span};
+use tracing::{error, warn, Instrument, Span};
 
 use super::{
     processor::generation_start,
-    symphony::{
-        engine_finish, finished, reasoning_text_tokens, telemetry::Who, Assignment, Delta, Reader,
-    },
+    symphony::{engine_finish, finished, reasoning_text_tokens, telemetry::Who, Delta, Reader},
 };
 use crate::{
     observability::metrics::{metrics_labels, LocalStopAbort, Metrics, StreamingMetricsParams},
@@ -72,7 +65,7 @@ use crate::{
                 MessagesResponseSpec,
             },
             utils,
-            utils::{isolation::isolated, message_utils},
+            utils::isolation::isolated,
             wire::StreamShape,
         },
     },
@@ -85,7 +78,7 @@ use self::{
     completion::{CompletionStream, CompletionStreamOutcome, CompletionStreamUnit},
     frames::{
         assistant_choice, forces_tool_call, opening_choice, push_json, text_delta, ChatChunkFrame,
-        CompletionChunkFrame, EscapedText, FrameSink, TextDelta, CHAT_BURST_MARK, CHAT_BURST_ROOM,
+        CompletionChunkFrame, EscapedText, FrameSink, CHAT_BURST_MARK, CHAT_BURST_ROOM,
         CHUNK_FLUSH_BYTES, FRAME_ROOM,
     },
 };
@@ -100,9 +93,14 @@ struct ChatStreamUsage {
     /// The gateway's reasoning parser runs for this request and counts the
     /// tokens it routes to reasoning (reported even when zero).
     reasoning_parsed: bool,
+    /// The choices' counts as a snapshot reports them, moved by every record
+    /// so that a snapshot walks no choice.
+    totals: TokenCounts,
+    /// The sum of the choices' parsed reasoning tokens.
+    reasoning_parsed_total: u32,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct ChatStreamTokenCounts {
     prompt: u32,
     completion: u32,
@@ -119,67 +117,106 @@ impl ChatStreamUsage {
             choices: (0..expected_choices)
                 .map(|index| (index, ChatStreamTokenCounts::default()))
                 .collect(),
-            reasoning_parsed: false,
+            ..Self::default()
         }
     }
 
     fn record_chunk(&mut self, chunk: &ProtoGenerateStreamChunk) {
-        let counts = self.choices.entry(chunk.index()).or_default();
-        counts.prompt = chunk.prompt_tokens();
-        counts.cached = chunk.cached_tokens();
-        counts.reasoning = chunk.reasoning_tokens();
-        if chunk.chunk_semantics().is_delta() {
-            counts.completion += chunk.token_ids().len() as u32;
-        } else {
-            counts.completion = chunk.completion_tokens();
-        }
+        self.record(chunk.index(), |counts| {
+            counts.prompt = chunk.prompt_tokens();
+            counts.cached = chunk.cached_tokens();
+            counts.reasoning = chunk.reasoning_tokens();
+            if chunk.chunk_semantics().is_delta() {
+                counts.completion += chunk.token_ids().len() as u32;
+            } else {
+                counts.completion = chunk.completion_tokens();
+            }
+        });
     }
 
     fn record_complete(&mut self, complete: &ProtoGenerateComplete) {
-        let counts = self.choices.entry(complete.index()).or_default();
-        counts.prompt = complete.prompt_tokens();
-        counts.cached = complete.cached_tokens();
-        counts.reasoning = complete.reasoning_tokens();
-        counts.spec_accepted = complete.spec_accepted_tokens();
-        counts.spec_drafted = complete.spec_draft_tokens();
-        // Match CompletionTokenTracker: delta streams retain their observed
-        // token count, including when a local stop suppresses subsequent output.
-        if !complete.chunk_semantics().is_delta() {
-            counts.completion = complete.completion_tokens();
-        }
+        self.record(complete.index(), |counts| {
+            counts.prompt = complete.prompt_tokens();
+            counts.cached = complete.cached_tokens();
+            counts.reasoning = complete.reasoning_tokens();
+            counts.spec_accepted = complete.spec_accepted_tokens();
+            counts.spec_drafted = complete.spec_draft_tokens();
+            // Match CompletionTokenTracker: delta streams retain their observed
+            // token count, including when a local stop suppresses subsequent output.
+            if !complete.chunk_semantics().is_delta() {
+                counts.completion = complete.completion_tokens();
+            }
+        });
     }
 
     /// Tokens of a chunk the reasoning parser attributed to reasoning.
     fn record_reasoning(&mut self, index: u32, tokens: u32) {
-        self.choices.entry(index).or_default().reasoning_parsed += tokens;
+        self.record(index, |counts| counts.reasoning_parsed += tokens);
+    }
+
+    /// Applies `update` to the counts of choice `index` (a choice first seen
+    /// here starts at zero) and moves the totals by what it changed. Only two
+    /// changes walk the choices: a choice that held the greatest prompt or
+    /// cache hit reporting less, and a choice joining or changing its
+    /// speculative counts, which sets the proposal sum again.
+    fn record(&mut self, index: u32, update: impl FnOnce(&mut ChatStreamTokenCounts)) {
+        let known = self.choices.len();
+        let counts = self.choices.entry(index).or_default();
+        let old = *counts;
+        update(counts);
+        let new = *counts;
+        let joined = self.choices.len() > known;
+
+        let totals = &mut self.totals;
+        totals.completion = totals.completion - old.completion + new.completion;
+        totals.reasoning = totals.reasoning - old.reasoning + new.reasoning;
+        totals.spec_accepted = totals.spec_accepted - old.spec_accepted + new.spec_accepted;
+        self.reasoning_parsed_total =
+            self.reasoning_parsed_total - old.reasoning_parsed + new.reasoning_parsed;
+        // Choices share one prompt/cache but each generates its own output.
+        self.totals.prompt = if new.prompt < old.prompt && old.prompt == self.totals.prompt {
+            self.walk().map(|c| c.prompt).max().unwrap_or(0)
+        } else {
+            self.totals.prompt.max(new.prompt)
+        };
+        self.totals.cached = if new.cached < old.cached && old.cached == self.totals.cached {
+            self.walk().map(|c| c.cached).max().unwrap_or(0)
+        } else {
+            self.totals.cached.max(new.cached)
+        };
+        if joined || (old.spec_accepted, old.spec_drafted) != (new.spec_accepted, new.spec_drafted)
+        {
+            // Expected but unseen choices retain the proto's unknown zero
+            // sentinel: they invalidate a measured partial proposal sum while
+            // preserving legacy all-zero/no-speculation usage defaults.
+            self.totals.spec_drafted =
+                known_spec_drafted(self.walk().map(|c| (c.spec_accepted, c.spec_drafted)));
+        }
+    }
+
+    /// Every choice's counts, for a total that is walked again.
+    fn walk(&self) -> impl Iterator<Item = &ChatStreamTokenCounts> {
+        #[cfg(test)]
+        CHOICES_WALKED.set(CHOICES_WALKED.get() + self.choices.len());
+        self.choices.values()
     }
 
     /// The usage so far, in the shape of the request's final usage.
     fn snapshot(&self, unbilled_prompt_tokens: u32, image_tokens: Option<u32>) -> Usage {
-        // Choices share one prompt/cache but each generates its own output.
-        let counts = TokenCounts {
-            prompt: self.choices.values().map(|c| c.prompt).max().unwrap_or(0),
-            completion: self.choices.values().map(|c| c.completion).sum(),
-            cached: self.choices.values().map(|c| c.cached).max().unwrap_or(0),
-            reasoning: self.choices.values().map(|c| c.reasoning).sum(),
-            spec_accepted: self.choices.values().map(|c| c.spec_accepted).sum(),
-            // Expected but unseen choices retain the proto's unknown zero
-            // sentinel: they invalidate a measured partial proposal sum while
-            // preserving legacy all-zero/no-speculation usage defaults.
-            spec_drafted: known_spec_drafted(
-                self.choices
-                    .values()
-                    .map(|c| (c.spec_accepted, c.spec_drafted)),
-            ),
-        };
         chat_usage(
-            counts.usage(),
-            self.reasoning_parsed
-                .then(|| self.choices.values().map(|c| c.reasoning_parsed).sum()),
+            self.totals.usage(),
+            self.reasoning_parsed.then_some(self.reasoning_parsed_total),
             unbilled_prompt_tokens,
             image_tokens,
         )
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The choices the usage walks on this thread read. A test reads it to
+    /// pin which records walk the choices.
+    static CHOICES_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The generate stream's usage, tallied the same way by its two loops (with
@@ -499,13 +536,28 @@ fn prompt_logprobs_text(rows: Option<&[Vec<Option<f64>>]>) -> BytesMut {
 /// A choice's output logprob rows as the JSON text an event writes for them:
 /// the list serde writes for the rows, kept whole. A chunk's rows go in ahead
 /// of the closing bracket, each through the call an event made for it, so the
-/// text is extended in step and never rewritten (a cumulative chunk starts it
-/// over), as [`EscapedText`] keeps the text of the same event.
-struct LogprobRowsText(BytesMut);
+/// text is extended in step and never rewritten, as [`EscapedText`] keeps the
+/// text of the same event. A cumulative chunk repeats the rows before its own:
+/// [`Self::replace`] reads them against the kept ones and writes the rest.
+struct LogprobRowsText {
+    text: BytesMut,
+    /// The rows of `text` as cumulative chunks brought them, each the bits of
+    /// its logprob and its token id: what the next such chunk is read
+    /// against, 8 bytes a row.
+    kept: Vec<(u32, u32)>,
+    /// The length of `text` when `kept` last held its rows: rows a delta
+    /// chunk appends since are not in `kept`.
+    kept_text_len: usize,
+}
 
 impl Default for LogprobRowsText {
     fn default() -> Self {
-        Self(BytesMut::from(&b"[]"[..]))
+        let text = BytesMut::from(&b"[]"[..]);
+        Self {
+            kept_text_len: text.len(),
+            text,
+            kept: Vec::new(),
+        }
     }
 }
 
@@ -515,34 +567,74 @@ impl LogprobRowsText {
         #[cfg(test)]
         LOGPROB_ROWS_WRITTEN.with(|written| written.set(written.get() + rows.len()));
         // The text ends in the list's closing bracket: the rows take its place.
-        self.0.truncate(self.0.len().saturating_sub(1));
+        self.text.truncate(self.text.len().saturating_sub(1));
         for row in rows {
-            if self.0.len() > 1 {
-                self.0.extend_from_slice(b",");
+            if self.text.len() > 1 {
+                self.text.extend_from_slice(b",");
             }
-            push_json(FrameSink(&mut self.0), row);
+            push_json(FrameSink(&mut self.text), row);
         }
-        self.0.extend_from_slice(b"]");
+        self.text.extend_from_slice(b"]");
+    }
+
+    /// Make the list the rows of `chunk`, a cumulative chunk: every row of
+    /// its choice so far. The rows the list holds are compared with the
+    /// chunk's first rows, which allocates nothing and writes no number, and
+    /// only the rows behind them are written, each in the shape
+    /// [`utils::convert_generate_output_logprobs`] gives a row. A chunk that
+    /// is shorter than the list or differs from it in a row starts the list
+    /// over, so the text is always the one a rewrite of every row gives.
+    fn replace(&mut self, chunk: ProtoOutputLogProbs<'_>) {
+        let mut rows = chunk.positions();
+        let repeated = self.text.len() == self.kept_text_len
+            && self.kept.iter().all(|kept| {
+                rows.next()
+                    .is_some_and(|row| (row.logprob.to_bits(), row.token_id) == *kept)
+            });
+        if !repeated {
+            self.clear();
+            rows = chunk.positions();
+        }
+        #[cfg(test)]
+        let kept_before = self.kept.len();
+        // The text ends in the list's closing bracket: the rows take its place.
+        self.text.truncate(self.text.len().saturating_sub(1));
+        for row in rows {
+            self.push_row(&[Some(f64::from(row.logprob)), Some(f64::from(row.token_id))]);
+            self.kept.push((row.logprob.to_bits(), row.token_id));
+        }
+        self.text.extend_from_slice(b"]");
+        self.kept_text_len = self.text.len();
+        #[cfg(test)]
+        LOGPROB_ROWS_WRITTEN
+            .with(|written| written.set(written.get() + self.kept.len() - kept_before));
+    }
+
+    /// Write `row` behind the rows of the open list, through the call an
+    /// event made for it.
+    fn push_row<R: Serialize + ?Sized>(&mut self, row: &R) {
+        if self.text.len() > 1 {
+            self.text.extend_from_slice(b",");
+        }
+        push_json(FrameSink(&mut self.text), row);
     }
 
     /// Start the list over, its room kept.
     fn clear(&mut self) {
-        self.0.clear();
-        self.0.extend_from_slice(b"[]");
+        self.text.clear();
+        self.text.extend_from_slice(b"[]");
+        self.kept.clear();
+        self.kept_text_len = self.text.len();
     }
 
     fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.text
     }
 }
 
 /// Shared streaming processor for both single and prefill/decode dispatch modes
 #[derive(Clone)]
 pub(crate) struct StreamingProcessor {
-    tool_parser_factory: ToolParserFactory,
-    reasoning_parser_factory: ReasoningParserFactory,
-    /// Per-request parser-name resolution (model-card override → configured).
-    parser_resolver: utils::ParserResolver,
     backend_type: &'static str,
 }
 
@@ -583,18 +675,8 @@ const MESSAGES_DELTA_ROOM: usize = 192;
 const MESSAGES_EVENT_ROOM: usize = 512;
 
 impl StreamingProcessor {
-    pub fn new(
-        tool_parser_factory: ToolParserFactory,
-        reasoning_parser_factory: ReasoningParserFactory,
-        parser_resolver: utils::ParserResolver,
-        backend_type: &'static str,
-    ) -> Self {
-        Self {
-            tool_parser_factory,
-            reasoning_parser_factory,
-            parser_resolver,
-            backend_type,
-        }
+    pub fn new(backend_type: &'static str) -> Self {
+        Self { backend_type }
     }
 
     /// Process streaming chat response and return SSE response
@@ -628,14 +710,6 @@ impl StreamingProcessor {
         let guards = body_guards(load_guards, reservation.as_ref());
         use bytes::Bytes;
 
-        let stop_params = (
-            chat_request.stop.clone(),
-            chat_request.stop_token_ids.clone(),
-            skip_special_tokens,
-            chat_request.no_stop_trim,
-            chat_request.ignore_eos,
-        );
-
         // A wire that bounds its events' delta sizes (MiniMax's) has the
         // channel re-chunked on its way out by its own numbers: the HTTP
         // relay re-slices the upstream body, here the gateway encodes the
@@ -663,7 +737,7 @@ impl StreamingProcessor {
             } => {
                 let processor = self.clone();
                 let tokenizer_clone = tokenizer.clone();
-                let table = chat_request.symphony.as_ref().map(Assignment::table);
+                let table = Some(chat_request.symphony.table());
                 // The request's span, for the line a failure writes: the
                 // reading runs outside it.
                 let span = Span::current();
@@ -677,7 +751,7 @@ impl StreamingProcessor {
                         stream,
                         &dispatch,
                         tokenizer_clone,
-                        stop_params,
+                        skip_special_tokens,
                         &mut chat_request,
                         &tx,
                         None,
@@ -706,7 +780,7 @@ impl StreamingProcessor {
             } => {
                 let processor = self.clone();
                 let tokenizer_clone = tokenizer.clone();
-                let table = chat_request.symphony.as_ref().map(Assignment::table);
+                let table = Some(chat_request.symphony.table());
                 let span = Span::current();
                 Box::pin(async move {
                     let result = isolated(processor.process_prefill_decode_streaming_chunks(
@@ -714,7 +788,7 @@ impl StreamingProcessor {
                         *decode,
                         &dispatch,
                         tokenizer_clone,
-                        stop_params,
+                        skip_special_tokens,
                         &mut chat_request,
                         &tx,
                         pd_timing,
@@ -782,13 +856,19 @@ impl StreamingProcessor {
         tx: &SseSender,
         reservation: Option<Arc<SharedReservationHandle>>,
     ) -> Result<(), utils::StreamFailure> {
+        // The stream reads its stop rules from the spec.
+        let (stop, stop_token_ids, skip_special_tokens, no_stop_trim, ignore_eos) = stop_params;
+        original_request.stop = stop;
+        original_request.stop_token_ids = stop_token_ids;
+        original_request.no_stop_trim = no_stop_trim;
+        original_request.ignore_eos = ignore_eos;
         self.process_streaming_chunks_inner(
             Instant::now(),
             None,
             grpc_stream,
             &dispatch,
             tokenizer,
-            stop_params,
+            skip_special_tokens,
             &mut original_request,
             tx,
             None,
@@ -819,7 +899,7 @@ impl StreamingProcessor {
         mut grpc_stream: ProtoStream,
         dispatch: &context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
-        stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
+        skip_special_tokens: bool,
         original_request: &mut ChatResponseSpec,
         tx: &SseSender,
         pd_timing: Option<context::PdTiming>,
@@ -832,7 +912,7 @@ impl StreamingProcessor {
             self,
             dispatch,
             tokenizer,
-            stop_params,
+            skip_special_tokens,
             original_request,
             tx,
             pd_timing,
@@ -840,7 +920,16 @@ impl StreamingProcessor {
             dispatch_wait,
             prompt_text,
         );
-        stream.read_engine(&mut grpc_stream).await?;
+        if let Err(failure) = stream.read_engine(&mut grpc_stream).await {
+            // The engine may have completed before the final content delta
+            // or block close reached the client. Settle from the same counts
+            // as a disconnect during the terminal sends.
+            drop(grpc_stream);
+            if tx.is_closed() {
+                stream.settle_and_record(reservation, true).await;
+            }
+            return Err(failure);
+        }
         // The stream's verdict, before the engine side is released.
         let client_left = grpc_stream.client_left();
         stream.release_engine(grpc_stream, metrics_labels::ENDPOINT_CHAT);
@@ -854,7 +943,6 @@ impl StreamingProcessor {
         } else {
             async {
                 let usage = stream.usage_snapshot();
-                stream.flush_parsers(usage.as_ref()).await?;
                 let final_usage = stream.final_usage();
                 stream
                     .send_finish_chunks(final_usage.as_ref(), usage.as_ref())
@@ -885,7 +973,7 @@ impl StreamingProcessor {
         decode_stream: ProtoStream,
         dispatch: &context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
-        stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
+        skip_special_tokens: bool,
         original_request: &mut ChatResponseSpec,
         tx: &SseSender,
         pd_timing: context::PdTiming,
@@ -917,7 +1005,7 @@ impl StreamingProcessor {
                 decode_stream,
                 dispatch,
                 tokenizer,
-                stop_params,
+                skip_special_tokens,
                 original_request,
                 tx,
                 Some(pd_timing),
@@ -1329,7 +1417,7 @@ impl StreamingProcessor {
         ctx: GenerateStreamContext,
         tx: &SseSender,
         pd_timing: context::PdTiming,
-        prefill_input_logprobs: Option<ProtoInputLogProbs>,
+        prefill_input_logprobs: Option<ProtoInputLogProbs<'static>>,
         prefill_guards: Vec<Option<PrefillLoadGuard>>,
         reservation: Option<Arc<SharedReservationHandle>>,
     ) -> Result<(), utils::StreamFailure> {
@@ -1494,15 +1582,16 @@ impl StreamingProcessor {
                         // Handle output logprobs by the stream's chunk semantics:
                         // cumulative chunks replace, delta chunks accumulate.
                         if let Some(output_logprobs) = chunk.output_logprobs() {
-                            let converted =
-                                utils::convert_generate_output_logprobs(output_logprobs);
                             let rows = accumulated_output_logprobs.entry(index).or_default();
-                            if !chunk.chunk_semantics().is_delta() {
+                            if chunk.chunk_semantics().is_delta() {
+                                // Delta - extend existing logprobs
+                                rows.extend(&utils::convert_generate_output_logprobs(
+                                    output_logprobs,
+                                ));
+                            } else {
                                 // Cumulative - replace
-                                rows.clear();
+                                rows.replace(output_logprobs);
                             }
-                            // Delta - extend existing logprobs
-                            rows.extend(&converted);
                         }
 
                         // The streaming response chunk with the accumulated logprobs
@@ -1722,272 +1811,6 @@ impl StreamingProcessor {
         Ok((chunk_text, false))
     }
 
-    /// Helper: Process reasoning content in streaming mode
-    /// `None` marks EOF and releases the parser's held text.
-    /// Returns the normal text, the choice carrying the reasoning delta (if any),
-    /// whether the parser is still inside reasoning, and how many of the chunk's
-    /// `chunk_tokens` are reasoning tokens.
-    #[expect(clippy::too_many_arguments)]
-    fn process_reasoning_stream(
-        &self,
-        delta: Option<&str>,
-        chunk_tokens: u32,
-        index: u32,
-        reasoning_parser: &mut Option<Box<dyn ReasoningParser>>,
-        thinking_override: bool,
-        think_in_prefill: bool,
-        // A structured JSON response: a typed parser keeps its framing
-        // spellings inside JSON strings.
-        json_mode: bool,
-        // Resolved once per request by the caller: re-resolving here could
-        // disagree with the upfront availability check if the worker registry
-        // changed mid-stream, turning the `expect` below into a panic.
-        reasoning_parser_name: Option<&str>,
-        model: &str,
-    ) -> (String, Option<ChatStreamChoice>, bool, u32) {
-        // Create fresh parser for this index (not pooled, to avoid state pollution)
-        #[expect(
-            clippy::expect_used,
-            reason = "parser availability is checked upfront before streaming begins"
-        )]
-        let parser = reasoning_parser.get_or_insert_with(|| {
-            let mut parser = utils::create_reasoning_parser(
-                &self.reasoning_parser_factory,
-                reasoning_parser_name,
-                model,
-            )
-            .expect("Parser should be available - checked upfront");
-            parser.set_json_mode(json_mode);
-            if thinking_override {
-                parser.mark_reasoning_started();
-                if think_in_prefill {
-                    parser.mark_think_start_stripped();
-                }
-            }
-            parser
-        });
-
-        {
-            let (parse_result, was_in_reasoning, in_reasoning) = {
-                let was_in_reasoning = parser.is_in_reasoning();
-                let result = match delta {
-                    Some(text) => parser.parse_reasoning_streaming_incremental(text),
-                    None => parser.flush(),
-                };
-                let in_reasoning = parser.is_in_reasoning();
-                (result, was_in_reasoning, in_reasoning)
-            };
-
-            match parse_result {
-                Ok(ParserResult {
-                    reasoning_text,
-                    normal_text,
-                }) => {
-                    // The chunk's tokens are reasoning when its text came out
-                    // as reasoning or it stayed inside the block (text held
-                    // back); the delimiters opening or closing the block are
-                    // not, like the engines' own counts. A chunk that carries
-                    // both reasoning and content splits by text share.
-                    let reasoning_tokens = if reasoning_text.is_empty() {
-                        if was_in_reasoning && in_reasoning {
-                            chunk_tokens
-                        } else {
-                            0
-                        }
-                    } else {
-                        // The reasoning text's share of the chunk's text: the
-                        // whole chunk when it is all reasoning, less when the
-                        // chunk also carries a delimiter or content. An
-                        // approximation: the stream has the chunk's token count
-                        // and its decoded text, not the offset of each token,
-                        // which the non-streaming count attributes by.
-                        let chunk_len = delta.map_or(0, str::len).max(1) as f64;
-                        let share = reasoning_text.len() as f64 / chunk_len;
-                        (f64::from(chunk_tokens) * share.min(1.0)).round() as u32
-                    };
-                    let choice = if reasoning_text.is_empty() {
-                        None
-                    } else {
-                        Some(assistant_choice(index, None, Some(reasoning_text), None))
-                    };
-                    return (normal_text, choice, in_reasoning, reasoning_tokens);
-                }
-                Err(e) => {
-                    warn!("Reasoning parsing error: {}", e);
-                }
-            }
-        }
-
-        (delta.unwrap_or_default().to_string(), None, false, 0)
-    }
-
-    /// Helper: Process specific function case - emit tool call deltas with arguments
-    fn process_specific_function_stream(
-        delta: &str,
-        index: u32,
-        has_tool_calls: &mut bool,
-        tool_choice: Option<&ToolChoice>,
-        model: &str,
-        history_tool_calls_count: usize,
-    ) -> Vec<ChatStreamChoice> {
-        let mut chunks = Vec::new();
-
-        if let Some(ToolChoice::Function { function, .. }) = tool_choice {
-            let is_first_call = !*has_tool_calls;
-
-            if is_first_call {
-                // First chunk: send name and id
-                *has_tool_calls = true;
-
-                let tool_call_id = utils::generate_tool_call_id(
-                    model,
-                    &function.name,
-                    0,
-                    history_tool_calls_count,
-                );
-
-                chunks.push(assistant_choice(
-                    index,
-                    None,
-                    None,
-                    Some(vec![ToolCallDelta {
-                        index: 0,
-                        id: Some(tool_call_id),
-                        tool_type: Some("function".to_string()),
-                        function: Some(FunctionCallDelta {
-                            name: Some(function.name.clone()),
-                            arguments: None,
-                        }),
-                    }]),
-                ));
-            }
-
-            // Emit arguments delta
-            if !delta.is_empty() {
-                chunks.push(assistant_choice(
-                    index,
-                    None,
-                    None,
-                    Some(vec![ToolCallDelta {
-                        index: 0,
-                        id: None,
-                        tool_type: None,
-                        function: Some(FunctionCallDelta {
-                            name: None,
-                            arguments: Some(delta.to_string()),
-                        }),
-                    }]),
-                ));
-            }
-        }
-
-        chunks
-    }
-
-    /// Helper: Process tool calls in streaming mode
-    #[expect(clippy::too_many_arguments)]
-    async fn process_tool_calls_stream(
-        &self,
-        delta: &str,
-        index: u32,
-        tool_parser: &mut Option<Box<dyn ToolParser>>,
-        has_tool_calls: &mut bool,
-        tools: &[Tool],
-        // Resolved once per request by the caller (see process_reasoning_stream).
-        tool_parser_name: Option<&str>,
-        model: &str,
-        history_tool_calls_count: usize,
-        use_json_parser: bool,
-        first_tool_call_only: bool,
-        // A structured JSON response: a typed parser keeps its framing
-        // spellings inside JSON strings.
-        json_mode: bool,
-    ) -> Vec<ChatStreamChoice> {
-        let mut chunks = Vec::new();
-
-        // Create fresh parser for this index (not pooled, to avoid state pollution)
-        #[expect(
-            clippy::expect_used,
-            reason = "parser availability is checked upfront before streaming begins"
-        )]
-        let parser = tool_parser.get_or_insert_with(|| {
-            let mut parser = if use_json_parser {
-                utils::create_tool_parser(&self.tool_parser_factory, Some("json"), model)
-                    .expect("JSON parser should be available")
-            } else {
-                utils::create_tool_parser(&self.tool_parser_factory, tool_parser_name, model)
-                    .expect("Parser should be available - checked upfront")
-            };
-            parser.set_json_mode(json_mode);
-            parser
-        });
-
-        {
-            match parser.parse_incremental(delta, tools).await {
-                Ok(StreamingParseResult {
-                    normal_text,
-                    mut calls,
-                }) => {
-                    if first_tool_call_only {
-                        utils::keep_first_tool_call_items(&mut calls);
-                    }
-                    // Emit normal text if present
-                    if !normal_text.is_empty() {
-                        chunks.push(assistant_choice(index, Some(normal_text), None, None));
-                    }
-
-                    // Emit tool call chunks
-                    for tool_call_item in calls {
-                        *has_tool_calls = true;
-
-                        let tool_call_id = if let Some(ref name) = tool_call_item.name {
-                            Some(utils::generate_tool_call_id(
-                                model,
-                                name,
-                                tool_call_item.tool_index,
-                                history_tool_calls_count,
-                            ))
-                        } else {
-                            None
-                        };
-
-                        let tool_call_delta = ToolCallDelta {
-                            index: tool_call_item.tool_index as u32,
-                            id: tool_call_id,
-                            tool_type: if tool_call_item.name.is_some() {
-                                Some("function".to_string())
-                            } else {
-                                None
-                            },
-                            function: Some(FunctionCallDelta {
-                                name: tool_call_item.name,
-                                arguments: if tool_call_item.parameters.is_empty() {
-                                    None
-                                } else {
-                                    Some(tool_call_item.parameters)
-                                },
-                            }),
-                        };
-
-                        chunks.push(assistant_choice(
-                            index,
-                            None,
-                            None,
-                            Some(vec![tool_call_delta]),
-                        ));
-                    }
-
-                    return chunks;
-                }
-                Err(e) => {
-                    error!("Tool call parsing error: {}", e);
-                }
-            }
-        }
-
-        chunks
-    }
-
     /// Write one chat chunk carrying `choice` into `buffer`. The buffer goes
     /// to the channel as one frame, without a copy, by [`Self::flush_chunks`]
     /// once the engine has nothing more ready (the chat loop's
@@ -2115,8 +1938,8 @@ impl StreamingProcessor {
     /// alone, a call's end), as the engine's own server sends them. The
     /// `Finish` event writes nothing here: the finish chunk is the loop's, with
     /// the matched stop. The opening chunk carried the role, so the deltas do
-    /// not repeat it, as the older path's do not (and are built without it, one
-    /// allocation per delta saved). The step's events are consumed
+    /// not repeat it. Building each delta without the role saves an allocation.
+    /// The step's events are consumed
     /// out of the buffer, which keeps its room for the next step: what an event
     /// owns moves into its chunk, and a text the event borrows from the delta
     /// is written from there, with no copy of its own. A bare text delta, the
@@ -2584,114 +2407,7 @@ impl StreamingProcessor {
             .map_err(|()| "Client disconnected".to_string())
     }
 
-    /// Stop the open text or `tool_use` block, if any, so the next block gets
-    /// the next index: reasoning, text and tool calls can alternate. A
-    /// thinking block closes through [`ContentBlocks::stop_open`], with its
-    /// signature.
-    async fn stop_open_block(
-        tx: &SseSender,
-        buffer: &mut BytesMut,
-        index: &mut u32,
-        open: [&mut bool; 2],
-    ) -> Result<(), String> {
-        if open
-            .into_iter()
-            .fold(false, |any, open| std::mem::take(open) | any)
-        {
-            let stop = MessageStreamEvent::ContentBlockStop { index: *index };
-            Self::write_messages_event(tx, buffer, &stop).await?;
-            *index += 1;
-        }
-        Ok(())
-    }
-
-    /// Send tool call arguments to the open `tool_use` block. Reasoning can
-    /// stop that block in the middle of a call, and the arguments after it
-    /// have no block to go to, so they are dropped.
-    async fn send_tool_arguments(
-        tx: &SseSender,
-        buffer: &mut BytesMut,
-        index: u32,
-        tool_block_open: bool,
-        partial_json: String,
-    ) -> Result<(), String> {
-        if partial_json.is_empty() {
-            return Ok(());
-        }
-        if !tool_block_open {
-            debug!("Dropping tool arguments without an open tool_use block");
-            return Ok(());
-        }
-        let delta = MessageStreamEvent::ContentBlockDelta {
-            index,
-            delta: ContentBlockDelta::InputJsonDelta { partial_json },
-        };
-        Self::write_messages_event(tx, buffer, &delta).await
-    }
-
-    /// Process reasoning content in Messages streaming mode (n=1 only).
-    ///
-    /// Returns `(normal_text, reasoning_text, in_reasoning)`.
-    /// `None` marks EOF and releases the parser's held text.
-    /// Caller handles SSE event emission.
-    fn process_messages_reasoning(
-        &self,
-        delta: Option<&str>,
-        reasoning_parser: &mut Option<Box<dyn ReasoningParser>>,
-        thinking_override: bool,
-        think_in_prefill: bool,
-        // Resolved once per request by the caller (see process_reasoning_stream).
-        reasoning_parser_name: Option<&str>,
-        model: &str,
-    ) -> (String, String, bool) {
-        // Lazily create parser
-        if reasoning_parser.is_none() {
-            if let Some(mut parser) = utils::create_reasoning_parser(
-                &self.reasoning_parser_factory,
-                reasoning_parser_name,
-                model,
-            ) {
-                if thinking_override {
-                    parser.mark_reasoning_started();
-                    if think_in_prefill {
-                        parser.mark_think_start_stripped();
-                    }
-                }
-                *reasoning_parser = Some(parser);
-            }
-        }
-
-        if let Some(parser) = reasoning_parser {
-            let (parse_result, in_reasoning) = {
-                let result = match delta {
-                    Some(text) => parser.parse_reasoning_streaming_incremental(text),
-                    None => parser.flush(),
-                };
-                let in_reasoning = parser.is_in_reasoning();
-                (result, in_reasoning)
-            };
-            match parse_result {
-                Ok(ParserResult {
-                    reasoning_text,
-                    normal_text,
-                }) => {
-                    return (normal_text, reasoning_text, in_reasoning);
-                }
-                Err(e) => {
-                    warn!("Reasoning parsing error in messages streaming: {}", e);
-                }
-            }
-        }
-
-        (delta.unwrap_or_default().to_string(), String::new(), false)
-    }
-
-    /// Process streaming Messages API response and return SSE response.
-    ///
-    /// Parallel to [`Self::process_streaming_response`] for chat, but emits
-    /// Anthropic SSE format (`event: {type}\ndata: {json}\n\n`). The
-    /// `load_guards` (and the reservation's safety net) ride in the response
-    /// body, released when it is dropped.
+    /// Stream the Messages response through its content-block event machine.
     #[expect(clippy::too_many_arguments)]
     #[expect(
         clippy::unused_async,
@@ -2739,7 +2455,7 @@ impl StreamingProcessor {
             } => {
                 let processor = self.clone();
                 let tokenizer_clone = tokenizer.clone();
-                let table = messages_request.symphony.as_ref().map(Assignment::table);
+                let table = Some(messages_request.symphony.table());
                 // The request's span, for the line a failure writes: the
                 // reading runs outside it.
                 let span = Span::current();
@@ -2786,7 +2502,7 @@ impl StreamingProcessor {
             } => {
                 let processor = self.clone();
                 let tokenizer_clone = tokenizer.clone();
-                let table = messages_request.symphony.as_ref().map(Assignment::table);
+                let table = Some(messages_request.symphony.table());
                 let span = Span::current();
                 Box::pin(async move {
                     let result =
@@ -2917,7 +2633,16 @@ impl StreamingProcessor {
             dispatch_wait,
         )?;
         stream.send_message_start().await?;
-        stream.read_engine(&mut grpc_stream).await?;
+        if let Err(failure) = stream.read_engine(&mut grpc_stream).await {
+            // The engine may have completed before the final content delta
+            // or block close reached the client. Settle from the same counts
+            // as a disconnect during the terminal sends.
+            drop(grpc_stream);
+            if tx.is_closed() {
+                stream.settle_and_record(reservation, true).await;
+            }
+            return Err(failure);
+        }
         // The stream's verdict, before the engine side is released.
         let client_left = grpc_stream.client_left();
         stream.release_engine(grpc_stream);
@@ -2929,8 +2654,6 @@ impl StreamingProcessor {
             // The tail's events leave whole, ahead of a tail failure's event
             // as ahead of the stop: the flush runs either way.
             let tail = async {
-                stream.flush_parsers().await?;
-                stream.close_open_blocks().await?;
                 stream.send_message_delta().await?;
                 stream.send_message_stop().await
             }
@@ -3223,7 +2946,9 @@ impl StreamingProcessor {
                         }
                     }
 
-                    if include_usage {
+                    // A clean EOF may preserve partial text without completing
+                    // every choice; its counters are not final request usage.
+                    if include_usage && all_saw_complete {
                         let usage_chunk = CompletionStreamResponse {
                             id: dispatch.request_id.clone(),
                             object: "text_completion".to_string(),
@@ -3551,23 +3276,6 @@ impl StreamingProcessor {
     }
 }
 
-/// Text a choice's decoder released for one engine message, on its way to
-/// the parsers and the client: the choice index, the text, the logprobs that
-/// ride with it (the engine message's view, read in place: the plain text
-/// delta writes them straight from it, every other chunk shape converts them
-/// where it takes them), and the tokens it stands for (held ones included).
-type PendingText<'a> = (u32, String, Option<ProtoOutputLogProbs<'a>>, u32);
-
-/// What one pass of the loop over the engine's end yields.
-enum StreamEnd {
-    /// Every choice's decoder and parsers have had their turn; the loop ends.
-    Finished,
-    /// This pass released nothing to emit.
-    Nothing,
-    /// Text to emit, and whether it is the parsers' EOF turn for its choice.
-    Text(PendingText<'static>, bool),
-}
-
 /// The failure of a choice's decoder: where Symphony reads the choice and its output is not over,
 /// the reader's failed output, counted as such; the error's text either way. A reader whose output
 /// ended already has its outcome: a decoder finished a second time (the Messages stream's end after
@@ -3618,13 +3326,8 @@ struct ChoiceState {
     /// of chunks that decoded to no text yet (counted with the chunk that
     /// releases their text).
     parsed_reasoning_tokens: u32,
-    held_tokens: u32,
     spec_accepted: u32,
     spec_drafted: u32,
-    /// The parsers, made on the choice's first text (not pooled: streaming
-    /// parsers keep state); this stream's own, nothing else reaches them.
-    reasoning_parser: Option<Box<dyn ReasoningParser>>,
-    tool_parser: Option<Box<dyn ToolParser>>,
     has_tool_calls: bool,
     /// The choice's stop decoder, made on its first chunk.
     stop_decoder: Option<StopSequenceDecoder>,
@@ -3667,24 +3370,6 @@ struct ChatStream<'a> {
     /// `shape.usage_null_placeholder`, read as every chunk is written.
     emit_usage_null: bool,
     continuous_usage: Option<ChatStreamUsage>,
-
-    /// Per-request effective parser names (model-card override -> configured),
-    /// and whether each parser is there (checked once upfront, so the warning
-    /// is logged once per request).
-    reasoning_parser_name: Option<String>,
-    tool_parser_name: Option<String>,
-    reasoning_parser_available: bool,
-    tool_parser_available: bool,
-    /// Request building decided whether the rendered prompt ends inside the
-    /// model's thinking block; the parsers then start in reasoning mode.
-    thinking_override: bool,
-    think_in_prefill: bool,
-    /// Whether a JSON schema constraint was used (specific function or
-    /// required mode), and whether it is the specific-function case (the
-    /// model generates the parameters only, no name field; native formats
-    /// include framing tokens the parser must handle).
-    used_json_schema: bool,
-    is_specific_function: bool,
     /// The first delta's shape: a forced tool call opens as the public API
     /// opens a tool-call stream; anything else as a text stream.
     opens_tool_call: bool,
@@ -3709,9 +3394,6 @@ struct ChatStream<'a> {
     /// stream that ended.
     delta: Delta,
     spare: Events<'static>,
-    /// After the engine's end: the (index, parser-EOF) turns still to take,
-    /// one per pass of the loop.
-    final_indices: Option<Vec<(u32, bool)>>,
 
     /// The per-chunk SSE frames: the invariant head of every chunk of this
     /// stream is serialized once; per chunk only its choice (and usage) is
@@ -3741,7 +3423,7 @@ impl<'a> ChatStream<'a> {
         processor: &'a StreamingProcessor,
         dispatch: &'a context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
-        stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
+        skip_special_tokens: bool,
         spec: &'a ChatResponseSpec,
         tx: &'a SseSender,
         pd_timing: Option<context::PdTiming>,
@@ -3750,13 +3432,14 @@ impl<'a> ChatStream<'a> {
         prompt_text: Option<String>,
     ) -> Self {
         let model = &dispatch.model;
-        let (stop, stop_token_ids, skip_special_tokens, no_stop_trim, ignore_eos) = stop_params;
+        // The stop rules are read from the spec the stream borrows: the
+        // request's stop strings and ids are copied once, into the rules.
         let stop_rules = utils::stop_rules(
             &tokenizer,
-            stop.as_ref(),
-            stop_token_ids.as_ref(),
-            no_stop_trim,
-            ignore_eos,
+            spec.stop.as_ref(),
+            spec.stop_token_ids.as_ref(),
+            spec.no_stop_trim,
+            spec.ignore_eos,
         );
 
         // The wire's rules for this stream, decided once here.
@@ -3765,63 +3448,9 @@ impl<'a> ChatStream<'a> {
             .continuous_usage
             .then(|| ChatStreamUsage::new(spec.expected_choices));
 
-        let reasoning_parser_name = processor
-            .parser_resolver
-            .reasoning_parser_for(spec.parser_names.as_ref(), model);
-        let tool_parser_name = processor
-            .parser_resolver
-            .tool_parser_for(spec.parser_names.as_ref(), model);
-
-        // Where a Symphony table reads the response its reader takes the thought, and no
-        // legacy parser is built to be asked whether one is available.
-        let reasoning_parser_available = spec.separate_reasoning
-            && spec.symphony.is_none()
-            && utils::check_reasoning_parser_availability(
-                &processor.reasoning_parser_factory,
-                reasoning_parser_name.as_deref(),
-                model,
-            );
-
         if let Some(usage) = &mut continuous_usage {
-            usage.reasoning_parsed = reasoning_parser_available || spec.symphony.is_some();
+            usage.reasoning_parsed = true;
         }
-
-        let native_tool_format = processor
-            .tool_parser_factory
-            .registry()
-            .uses_native_tool_format(tool_parser_name.as_deref());
-        let used_json_schema = if native_tool_format {
-            false
-        } else {
-            spec.tool_choice
-                .as_ref()
-                .is_some_and(ToolChoice::forces_call)
-        };
-        let is_specific_function =
-            used_json_schema && matches!(spec.tool_choice, Some(ToolChoice::Function { .. }));
-
-        let tool_parser_available = spec.tools.is_some()
-            && spec.symphony.is_none()
-            && utils::check_tool_parser_availability(
-                &processor.tool_parser_factory,
-                tool_parser_name.as_deref(),
-                model,
-            );
-
-        if spec.separate_reasoning && spec.symphony.is_none() && !reasoning_parser_available {
-            debug!(
-                "No reasoning parser found for model '{}', skipping reasoning parsing",
-                model
-            );
-        }
-
-        if spec.tools.is_some() && spec.symphony.is_none() && !tool_parser_available {
-            debug!(
-                "No tool parser found for model '{}', skipping tool call parsing",
-                model
-            );
-        }
-
         let chunk_frame = ChatChunkFrame::new(
             &dispatch.request_id,
             model,
@@ -3834,7 +3463,6 @@ impl<'a> ChatStream<'a> {
             spec,
             dispatch,
             tx,
-            think_in_prefill: tokenizer.think_in_prefill(),
             tokenizer,
             stop_rules,
             skip_special_tokens,
@@ -3845,13 +3473,6 @@ impl<'a> ChatStream<'a> {
             shape,
             emit_usage_null: shape.usage_null_placeholder,
             continuous_usage,
-            reasoning_parser_name,
-            tool_parser_name,
-            reasoning_parser_available,
-            tool_parser_available,
-            thinking_override: spec.reasoning_in_prefill,
-            used_json_schema,
-            is_specific_function,
             opens_tool_call: forces_tool_call(spec),
             choices: std::iter::repeat_with(ChoiceState::default)
                 .take(spec.expected_choices as usize)
@@ -3861,7 +3482,6 @@ impl<'a> ChatStream<'a> {
             completion_tokens: CompletionTokenTracker::new(),
             delta: Delta::default(),
             spare: Events::new(),
-            final_indices: None,
             chunk_frame,
             sse_buffer: BytesMut::new(),
             first_token_out: false,
@@ -3974,48 +3594,6 @@ impl<'a> ChatStream<'a> {
         self.choices[index as usize].opened
     }
 
-    /// The logprobs of an engine chunk whose text made no delta (a marker a
-    /// parser consumed, text a tool parser holds, tokens that decoded to
-    /// nothing) go out on a chunk with an empty delta, as the engine's own
-    /// server sends a step whose text made none: every generated token's
-    /// entry reaches the client once, in order. Nothing without entries.
-    async fn push_bare_logprobs(
-        &mut self,
-        index: u32,
-        logprobs: Option<ChatLogProbs>,
-        usage: Option<&Usage>,
-    ) -> Result<(), String> {
-        if !utils::has_entries(logprobs.as_ref()) {
-            return Ok(());
-        }
-        let mut choice = assistant_choice(index, None, None, None);
-        choice.logprobs = logprobs;
-        StreamingProcessor::push_chunk(
-            self.tx,
-            &mut self.sse_buffer,
-            &self.chunk_frame,
-            &choice,
-            usage,
-            self.emit_usage_null,
-        )
-        .await
-        .map_err(|()| "Failed to send logprobs chunk".to_string())
-    }
-
-    /// A chunk's logprobs view converted to the public API's shape, for the
-    /// chunk shapes that carry them inside a serialized choice (a reasoning
-    /// delta, a tool-call delta, a chunk with an empty delta); the plain text
-    /// delta writes them straight from the view instead.
-    fn logprobs_from(&self, view: Option<ProtoOutputLogProbs<'_>>) -> Option<ChatLogProbs> {
-        view.map(|proto_logprobs| {
-            utils::convert_proto_to_openai_logprobs(
-                proto_logprobs,
-                &self.tokenizer,
-                self.spec.top_logprobs,
-            )
-        })
-    }
-
     /// Phase 2: the main loop. The engine stream is polled once in place
     /// before the chunks written so far leave as a frame, so the messages
     /// ready at one poll leave as one frame, after the first token's, which
@@ -4032,10 +3610,12 @@ impl<'a> ChatStream<'a> {
             // closed, a locally stopped one streaming on past its stop) is
             // not polled again: the loop ends as it does at the engine's
             // end, and the driver aborts the engine stream.
-            if self.final_indices.is_none() && !self.engine_outlived && self.engine_outlived_now() {
+            if !self.engine_outlived && self.engine_outlived_now() {
                 self.engine_outlived = true;
             }
-            let response = if self.final_indices.is_none() && !self.engine_outlived {
+            let response = if self.engine_outlived {
+                None
+            } else {
                 // The packed read, kept inline here: the Messages and
                 // completion loops read through
                 // `StreamingProcessor::next_packed`, the same read as a
@@ -4145,37 +3725,23 @@ impl<'a> ChatStream<'a> {
                         ));
                     }
                 }
-            } else {
-                None
             };
-            let mut final_chunk = response.is_none();
 
             // The variant stays in this frame and the readers borrow it:
             // moving it into a reader's future by value would memmove the
             // whole variant once per message.
             let response = response.map(|response| response.into_response());
-            // Text the stop decoder produced for this response, if any. Per-chunk
-            // text and the end-of-stream flush both funnel into the shared emission
-            // below, so neither can reach the client without being parsed.
-            let pending = match &response {
+            match &response {
                 Some(ProtoResponseVariant::Chunk(chunk)) => self.read_chunk(chunk).await?,
                 Some(ProtoResponseVariant::Complete(complete)) => {
-                    self.read_complete(complete).await?
+                    self.read_complete(complete).await?;
                 }
                 Some(ProtoResponseVariant::None) => continue,
-                None => match self.read_end().await? {
-                    StreamEnd::Finished => break,
-                    StreamEnd::Nothing => continue,
-                    StreamEnd::Text(pending, parser_eof) => {
-                        final_chunk = parser_eof;
-                        Some(pending)
-                    }
-                },
-            };
-            let Some(pending) = pending else {
-                continue;
-            };
-            self.emit(pending, final_chunk).await?;
+                None => {
+                    self.read_end().await?;
+                    break;
+                }
+            }
         }
 
         StreamingProcessor::flush_chunks(self.tx, &mut self.sse_buffer).await?;
@@ -4186,10 +3752,10 @@ impl<'a> ChatStream<'a> {
     /// Symphony's reader, which emits its events here) into the text the
     /// emission parses, with the tokens of chunks that decoded to nothing
     /// yet counted with it.
-    async fn read_chunk<'c>(
+    async fn read_chunk(
         &mut self,
-        chunk: &'c ProtoGenerateStreamChunk,
-    ) -> Result<Option<PendingText<'c>>, utils::StreamFailure> {
+        chunk: &ProtoGenerateStreamChunk,
+    ) -> Result<(), utils::StreamFailure> {
         // Track TTFT immediately on first chunk received from backend
         self.note_first_token();
 
@@ -4204,7 +3770,7 @@ impl<'a> ChatStream<'a> {
         if choice.stopped {
             self.tail_tokens += chunk.token_ids().len() as u64;
             choice.tailed = true;
-            return Ok(None);
+            return Ok(());
         }
 
         self.completion_tokens.record_chunk(chunk);
@@ -4240,35 +3806,25 @@ impl<'a> ChatStream<'a> {
         });
 
         // Process tokens through stop decoder: Symphony's reader takes
-        // them with their spans and gives events, the older path the text.
+        // them with their spans and emits the events for the choice.
         // The step's events borrow the delta, so both leave the stream's
         // state for the step and come back once the chunks are out.
         let mut delta = std::mem::take(&mut self.delta);
-        let symphony_events = match self.spec.symphony.as_ref() {
-            Some(assignment) => {
-                let mut events: Events<'_> = std::mem::take(&mut self.spare);
-                let reader = match reader {
-                    Some(reader) => reader,
-                    None => reader.insert(
-                        Reader::new(
-                            assignment,
-                            self.spec.tools.clone().unwrap_or_default(),
-                            &mut events,
-                        )?
-                        .first_call_only(self.spec.first_tool_call_only)
-                        .starts_calls_at_name(),
-                    ),
-                };
-                let stopped =
-                    reader.read(stop_decoder, chunk.token_ids(), &mut delta, &mut events)?;
-                Some((events, stopped))
-            }
-            None => None,
+        let assignment = &self.spec.symphony;
+        let mut events: Events<'_> = std::mem::take(&mut self.spare);
+        let reader = match reader {
+            Some(reader) => reader,
+            None => reader.insert(
+                Reader::new(
+                    assignment,
+                    self.spec.tools.clone().unwrap_or_default(),
+                    &mut events,
+                )?
+                .first_call_only(self.spec.first_tool_call_only)
+                .starts_calls_at_name(),
+            ),
         };
-        let (chunk_text, should_stop) = match &symphony_events {
-            Some((_, stopped)) => (String::new(), *stopped),
-            None => StreamingProcessor::process_chunk_tokens(stop_decoder, chunk.token_ids())?,
-        };
+        let should_stop = reader.read(stop_decoder, chunk.token_ids(), &mut delta, &mut events)?;
 
         if should_stop {
             // Stop-decoder match takes precedence: pin "stop" even if
@@ -4295,68 +3851,44 @@ impl<'a> ChatStream<'a> {
             self.completion_tokens.record_local_stop(index);
         }
 
-        if let Some((mut events, _)) = symphony_events {
-            // Recorded before the usage is snapshotted, so a continuous
-            // usage counts the reasoning text it rides with.
-            let chunk_reasoning_tokens = reasoning_text_tokens(events.as_slice());
-            if chunk_reasoning_tokens > 0 {
-                *parsed_reasoning_tokens += chunk_reasoning_tokens;
-                if let Some(tracker) = &mut self.continuous_usage {
-                    tracker.record_reasoning(index, chunk_reasoning_tokens);
-                }
+        // Recorded before the usage is snapshotted, so a continuous
+        // usage counts the reasoning text it rides with.
+        let chunk_reasoning_tokens = reasoning_text_tokens(events.as_slice());
+        if chunk_reasoning_tokens > 0 {
+            *parsed_reasoning_tokens += chunk_reasoning_tokens;
+            if let Some(tracker) = &mut self.continuous_usage {
+                tracker.record_reasoning(index, chunk_reasoning_tokens);
             }
-            let usage = self.usage_snapshot();
-            let mut choice_logprobs = chunk.output_logprobs();
-            let mut pending = events.consume();
-            while StreamingProcessor::write_events(
-                &mut self.sse_buffer,
-                &self.chunk_frame,
-                index,
-                &mut pending,
-                &mut choice_logprobs,
-                &self.tokenizer,
-                self.spec.top_logprobs,
-                usage.as_ref(),
-                self.emit_usage_null,
-            ) {
-                StreamingProcessor::flush_when_full(self.tx, &mut self.sse_buffer)
-                    .await
-                    .map_err(|()| "Failed to send chunk".to_string())?;
-            }
-            drop(pending);
-            self.spare = events.recycle();
-            self.delta = delta;
-            // The stop ended the choice's output: the reader ends it now,
-            // with the finish "stop", as its Complete would have (the
-            // decoder holds no tail past a stop).
-            if should_stop {
-                self.end_reader(index, None).await?;
-            }
-            return Ok(None);
         }
+        let usage = self.usage_snapshot();
+        let mut choice_logprobs = chunk.output_logprobs();
+        let mut pending = events.consume();
+        while StreamingProcessor::write_events(
+            &mut self.sse_buffer,
+            &self.chunk_frame,
+            index,
+            &mut pending,
+            &mut choice_logprobs,
+            &self.tokenizer,
+            self.spec.top_logprobs,
+            usage.as_ref(),
+            self.emit_usage_null,
+        ) {
+            StreamingProcessor::flush_when_full(self.tx, &mut self.sse_buffer)
+                .await
+                .map_err(|()| "Failed to send chunk".to_string())?;
+        }
+        drop(pending);
+        self.spare = events.recycle();
         self.delta = delta;
-
-        if chunk_text.is_empty() {
-            self.choices[index as usize].held_tokens += chunk.token_ids().len() as u32;
-            // The chunk's logprobs still reach the client, on a chunk with
-            // an empty delta, as the engine's own server sends a step whose
-            // text made no delta: every generated token's entry goes out once.
-            let logprobs = self.logprobs_from(chunk.output_logprobs());
-            if utils::has_entries(logprobs.as_ref()) {
-                let usage = self.usage_snapshot();
-                self.push_bare_logprobs(index, logprobs, usage.as_ref())
-                    .await?;
-            }
-            return Ok(None);
+        // The stop ended the choice's output: the reader ends it now,
+        // with the finish "stop", as its Complete would have (the
+        // decoder holds no tail past a stop).
+        if should_stop {
+            self.end_reader(index, None).await?;
         }
-
-        let choice_logprobs = chunk.output_logprobs();
-
-        let chunk_tokens = chunk.token_ids().len() as u32
-            + std::mem::take(&mut self.choices[index as usize].held_tokens);
-        Ok(Some((index, chunk_text, choice_logprobs, chunk_tokens)))
+        Ok(())
     }
-
     /// A choice's Complete: its decoder finished, its counts and finish
     /// reason recorded (a local stop match keeps precedence), and, for a
     /// choice Symphony reads, its output ended here; otherwise the text the
@@ -4365,7 +3897,7 @@ impl<'a> ChatStream<'a> {
     async fn read_complete(
         &mut self,
         complete: &ProtoGenerateComplete,
-    ) -> Result<Option<PendingText<'static>>, utils::StreamFailure> {
+    ) -> Result<(), utils::StreamFailure> {
         let index = complete.index();
         let request_id = &self.dispatch.request_id;
 
@@ -4378,7 +3910,7 @@ impl<'a> ChatStream<'a> {
             choice.completed = true;
             choice.spec_accepted = complete.spec_accepted_tokens();
             choice.spec_drafted = complete.spec_draft_tokens();
-            return Ok(None);
+            return Ok(());
         }
 
         // Complete byte decoding before routing held text through the
@@ -4457,53 +3989,40 @@ impl<'a> ChatStream<'a> {
         // the usage the reasoning tokens. A choice whose first engine output
         // is its Complete has no reader yet: it gets one for its end, so an
         // output of no tokens is recorded as every output is.
-        if self.spec.symphony.is_some() {
-            if !choice.reader.as_ref().is_some_and(|reader| reader.ended()) {
-                self.end_reader(index, flushed).await?;
-            }
-            return Ok(None);
+        if !choice.reader.as_ref().is_some_and(|reader| reader.ended()) {
+            self.end_reader(index, flushed).await?;
         }
-
-        // Don't break - continue reading all Complete messages for n>1
-        // Text the decoder held for a partial stop match: the
-        // tokens that produced it were counted as held.
-        Ok(flushed.map(|text| {
-            (
-                index,
-                text,
-                None,
-                std::mem::take(&mut self.choices[index as usize].held_tokens),
-            )
-        }))
+        Ok(())
     }
 
     /// A choice Symphony reads ends: the decoder's last text (`flushed`) is
     /// the reader's, then its output ends with the choice's finish reason
-    /// (the engine's, or the "stop" a local stop pinned). The `Finish` event
-    /// says what the Complete frame would have: the calls made, for the
-    /// finish reason, and the reasoning tokens, for the usage. A choice
-    /// without a reader yet (its first engine output is its Complete) gets
-    /// one for its end, so an output of no tokens is recorded as every
-    /// output is.
+    /// (the engine's, or the "stop" a local stop pinned), a stop sequence's
+    /// as another finish than the model's stop ([`engine_finish`]). The
+    /// `Finish` event says what the Complete frame would have: the calls
+    /// made, for the finish reason, and the reasoning tokens, for the usage.
+    /// A choice without a reader yet (its first engine output is its
+    /// Complete) gets one for its end, so an output of no tokens is recorded
+    /// as every output is.
     async fn end_reader(
         &mut self,
         index: u32,
         flushed: Option<String>,
     ) -> Result<(), utils::StreamFailure> {
-        let Some(assignment) = self.spec.symphony.as_ref() else {
-            return Ok(());
-        };
+        let assignment = &self.spec.symphony;
         let request_id = &self.dispatch.request_id;
         let mut delta = std::mem::take(&mut self.delta);
         let mut events: Events<'_> = std::mem::take(&mut self.spare);
         let ChoiceState {
             finish_reason,
+            matched_stop,
             reader,
             has_tool_calls,
             parsed_reasoning_tokens,
             ..
         } = &mut self.choices[index as usize];
         let reason = finish_reason.as_deref().unwrap_or("stop");
+        let finish = engine_finish(reason, matched_stop.as_ref());
         let reader = match reader {
             Some(reader) => reader,
             None => reader.insert(
@@ -4524,7 +4043,7 @@ impl<'a> ChatStream<'a> {
             model: &self.dispatch.model,
             choice: index,
         };
-        reader.end(engine_finish(reason), who, &mut events)?;
+        reader.end(finish, who, &mut events)?;
         if let Some(finished) = finished(events.as_slice()) {
             *has_tool_calls = finished.tool_calls > 0;
             *parsed_reasoning_tokens = finished.reasoning_tokens;
@@ -4582,8 +4101,10 @@ impl<'a> ChatStream<'a> {
     /// the stream un-marked is the abort path a client disconnect takes (the
     /// abort RPC or frame, and the worker's end of the stream drained off
     /// this task), so the slot goes back to the engine's batch within a step
-    /// instead of running to `max_tokens` for nobody. An engine that ended
-    /// on its own is marked completed, so that its drop sends no abort.
+    /// instead of running to `max_tokens` for nobody. Its end states this
+    /// reader's three counts ([`ProtoStream::abort_past_stop`]). An engine
+    /// that ended on its own is marked completed, so that its drop sends no
+    /// abort.
     fn release_engine(&self, mut grpc_stream: ProtoStream, endpoint: &'static str) {
         if !self.engine_outlived {
             grpc_stream.mark_completed();
@@ -4596,19 +4117,22 @@ impl<'a> ChatStream<'a> {
             endpoint,
             tail_tokens: self.tail_tokens,
         });
-        grpc_stream.abort_past_stop();
+        grpc_stream.abort_past_stop(|| {
+            let counts = self.counts();
+            (counts.prompt, counts.completion, counts.cached)
+        });
     }
 
     /// The engine's end, one pass per call: first the choices Symphony reads
     /// whose Complete never came are ended as aborts, then every remaining
     /// choice's decoder and parsers get their turn, one (index, EOF) turn
     /// per pass, until none is left.
-    async fn read_end(&mut self) -> Result<StreamEnd, utils::StreamFailure> {
+    async fn read_end(&mut self) -> Result<(), utils::StreamFailure> {
         let request_id = &self.dispatch.request_id;
 
         // A choice Symphony reads whose Complete never came: the decoder's
         // last text is the reader's, then the output ends as an abort so
-        // what the engine holds goes out, as the older parsers' flush
+        // what the reader holds is flushed before the finish.
         // below sends theirs. Those indices are not the loop's below.
         let unended: Vec<u32> = (0..self.choices.len() as u32)
             .filter(|index| {
@@ -4685,318 +4209,9 @@ impl<'a> ChatStream<'a> {
         }
 
         // Finish decoder text before sending EOF to the parsers. A
-        // clean transport EOF does not supply Complete metadata.
-        let choices = &self.choices;
-        let indices = self.final_indices.get_or_insert_with(|| {
-            (0..choices.len() as u32)
-                .filter(|index| {
-                    let choice = &choices[*index as usize];
-                    (choice.stop_decoder.is_some() || choice.reasoning_parser.is_some())
-                        && choice.reader.is_none()
-                })
-                .flat_map(|index| [(index, true), (index, false)])
-                .collect()
-        });
-        let Some((index, parser_eof)) = indices.pop() else {
-            return Ok(StreamEnd::Finished);
-        };
-        let text = if parser_eof {
-            String::new()
-        } else {
-            let ChoiceState {
-                stop_decoder,
-                stopped,
-                finish_reason,
-                matched_stop,
-                ..
-            } = &mut self.choices[index as usize];
-            match stop_decoder {
-                Some(decoder) => {
-                    let tail = decoder.finish().map_err(|e| e.to_string())?;
-                    utils::warn_detokenize_recoveries(request_id, index, decoder);
-                    if decoder.is_stopped() {
-                        *stopped = true;
-                        *finish_reason = Some("stop".to_string());
-                        *matched_stop =
-                            decoder.matched_stop().map(|s| Value::String(s.to_string()));
-                    }
-                    match tail {
-                        SequenceDecoderOutput::Text(text)
-                        | SequenceDecoderOutput::StoppedWithText(text) => text,
-                        _ => String::new(),
-                    }
-                }
-                None => String::new(),
-            }
-        };
-        if !parser_eof && text.is_empty() {
-            return Ok(StreamEnd::Nothing);
-        }
-        Ok(StreamEnd::Text(
-            (
-                index,
-                text,
-                None,
-                std::mem::take(&mut self.choices[index as usize].held_tokens),
-            ),
-            parser_eof,
-        ))
-    }
-
-    /// The one emission: text a message released goes through the reasoning
-    /// parser, then the tool parsers, then out as content, each as the chunks
-    /// the public API streams; `final_chunk` is the parsers' EOF turn.
-    async fn emit(
-        &mut self,
-        pending: PendingText<'_>,
-        final_chunk: bool,
-    ) -> Result<(), utils::StreamFailure> {
-        let (index, text, mut choice_logprobs, chunk_tokens) = pending;
-        let model = &self.dispatch.model;
-        let mut usage = self.usage_snapshot();
-
-        // Text that reaches here without an engine chunk before it (a
-        // decoder flush on the terminal frame) still opens its choice.
-        if !self.is_open(index) {
-            self.open_choice(index).await?;
-        }
-
-        // Calculate delta
-        let mut delta = text;
-
-        // Reasoning content handling
-        let in_reasoning = if self.spec.separate_reasoning && self.reasoning_parser_available {
-            let (normal_text, reasoning_choice, in_reasoning, chunk_reasoning_tokens) =
-                self.processor.process_reasoning_stream(
-                    (!final_chunk).then_some(delta.as_str()),
-                    chunk_tokens,
-                    index,
-                    &mut self.choices[index as usize].reasoning_parser,
-                    self.thinking_override,
-                    self.think_in_prefill,
-                    self.spec.json_mode,
-                    self.reasoning_parser_name.as_deref(),
-                    model,
-                );
-            // Recorded before this frame's usage is snapshotted again, so
-            // a continuous usage counts the reasoning text it rides with,
-            // and the content or tool chunks that follow in the frame
-            // agree with it.
-            if chunk_reasoning_tokens > 0 {
-                self.choices[index as usize].parsed_reasoning_tokens += chunk_reasoning_tokens;
-                if let Some(tracker) = &mut self.continuous_usage {
-                    tracker.record_reasoning(index, chunk_reasoning_tokens);
-                    usage = Some(
-                        tracker.snapshot(self.spec.unbilled_prompt_tokens, self.spec.image_tokens),
-                    );
-                }
-            }
-            if let Some(mut choice) = reasoning_choice {
-                // The chunk's token logprobs ride on its reasoning delta when
-                // none of its text is content, as on a content delta.
-                if normal_text.is_empty() {
-                    choice.logprobs = self.logprobs_from(choice_logprobs.take());
-                }
-                StreamingProcessor::push_chunk(
-                    self.tx,
-                    &mut self.sse_buffer,
-                    &self.chunk_frame,
-                    &choice,
-                    usage.as_ref(),
-                    self.emit_usage_null,
-                )
-                .await
-                .map_err(|()| "Failed to send reasoning chunk".to_string())?;
-            }
-            delta = normal_text;
-            in_reasoning
-        } else {
-            false
-        };
-
-        if final_chunk && delta.is_empty() {
-            return Ok(());
-        }
-
-        // Tool call handling
-        let tool_choice_enabled = !matches!(
-            self.spec.tool_choice,
-            Some(ToolChoice::Value(ToolChoiceValue::None))
-        );
-
-        if let Some(tools_ref) = self.spec.tools.as_ref() {
-            if !in_reasoning
-                && tool_choice_enabled
-                && (self.tool_parser_available || self.used_json_schema)
-            {
-                let ChoiceState {
-                    tool_parser,
-                    has_tool_calls,
-                    ..
-                } = &mut self.choices[index as usize];
-                let mut tool_choices = if self.is_specific_function {
-                    // Handle specific function case - emit tool call deltas with arguments
-                    StreamingProcessor::process_specific_function_stream(
-                        &delta,
-                        index,
-                        has_tool_calls,
-                        self.spec.tool_choice.as_ref(),
-                        model,
-                        self.spec.history_tool_calls_count,
-                    )
-                } else {
-                    // Use incremental parser for regular/required modes
-                    self.processor
-                        .process_tool_calls_stream(
-                            &delta,
-                            index,
-                            tool_parser,
-                            has_tool_calls,
-                            tools_ref,
-                            self.tool_parser_name.as_deref(),
-                            model,
-                            self.spec.history_tool_calls_count,
-                            self.used_json_schema,
-                            self.spec.first_tool_call_only,
-                            self.spec.json_mode,
-                        )
-                        .await
-                };
-
-                // The chunk's logprobs ride on the first of its tool-call
-                // deltas, as on a content delta; a chunk the parser holds
-                // whole goes out as an empty delta with them.
-                if let Some(first) = tool_choices.first_mut() {
-                    first.logprobs = self.logprobs_from(choice_logprobs.take());
-                }
-                for choice in &tool_choices {
-                    StreamingProcessor::push_chunk(
-                        self.tx,
-                        &mut self.sse_buffer,
-                        &self.chunk_frame,
-                        choice,
-                        usage.as_ref(),
-                        self.emit_usage_null,
-                    )
-                    .await
-                    .map_err(|()| "Failed to send tool call chunk".to_string())?;
-                }
-                let leftover = self.logprobs_from(choice_logprobs);
-                self.push_bare_logprobs(index, leftover, usage.as_ref())
-                    .await?;
-
-                // Always skip regular content when tool parsing is active
-                // Parser either emitted chunks or buffered content
-                return Ok(());
-            }
-        }
-
-        // Regular content emission: a delta carrying the token's logprobs (the
-        // common chunk of a logprobs stream) is written in one pass from the
-        // engine message's view.
-        if !delta.is_empty() {
-            if let Some(view) = choice_logprobs.take() {
-                self.chunk_frame.write_text_delta_logprobs_view(
-                    &mut self.sse_buffer,
-                    index,
-                    TextDelta::Content,
-                    &delta,
-                    view,
-                    utils::requested_alternatives(self.spec.top_logprobs),
-                    utils::token_decoder(&self.tokenizer),
-                    usage.as_ref(),
-                    self.emit_usage_null,
-                );
-                StreamingProcessor::flush_when_full(self.tx, &mut self.sse_buffer)
-                    .await
-                    .map_err(|()| "Failed to send content chunk".to_string())?;
-            } else {
-                let choice = assistant_choice(index, Some(delta), None, None);
-                StreamingProcessor::push_chunk(
-                    self.tx,
-                    &mut self.sse_buffer,
-                    &self.chunk_frame,
-                    &choice,
-                    usage.as_ref(),
-                    self.emit_usage_null,
-                )
-                .await
-                .map_err(|()| "Failed to send content chunk".to_string())?;
-            }
-        }
-        // A chunk whose text made no delta (a marker the reasoning parser
-        // consumed) still carries its logprobs, on a chunk with an empty delta.
-        let leftover = self.logprobs_from(choice_logprobs);
-        self.push_bare_logprobs(index, leftover, usage.as_ref())
-            .await?;
         Ok(())
     }
 
-    /// Phase 3: the end-of-stream parser flush: first any text still buffered
-    /// as a prospective tool call that never materialized (dropping it
-    /// produced fully-empty streams), then any parsed-but-unstreamed tool
-    /// arguments.
-    async fn flush_parsers(&mut self, usage: Option<&Usage>) -> Result<(), utils::StreamFailure> {
-        for (index, choice) in self.choices.iter_mut().enumerate() {
-            let Some(parser_guard) = &mut choice.tool_parser else {
-                continue;
-            };
-            debug_assert!(
-                choice.opened,
-                "a tool parser for a choice that never opened"
-            );
-            let index = index as u32;
-            let leftover_text = parser_guard.take_unstreamed_normal_text();
-            if !leftover_text.is_empty() {
-                StreamingProcessor::push_chunk(
-                    self.tx,
-                    &mut self.sse_buffer,
-                    &self.chunk_frame,
-                    &assistant_choice(index, Some(leftover_text), None, None),
-                    usage,
-                    self.emit_usage_null,
-                )
-                .await
-                .map_err(|()| "Failed to send flushed content chunk".to_string())?;
-            }
-
-            if let Some(mut unstreamed_items) = parser_guard.get_unstreamed_tool_args() {
-                if self.spec.first_tool_call_only {
-                    utils::keep_first_tool_call_items(&mut unstreamed_items);
-                }
-                for tool_call_item in unstreamed_items {
-                    let tool_call_delta = ToolCallDelta {
-                        index: tool_call_item.tool_index as u32,
-                        id: None,
-                        tool_type: None,
-                        function: Some(FunctionCallDelta {
-                            name: None,
-                            arguments: if tool_call_item.parameters.is_empty() {
-                                None
-                            } else {
-                                Some(tool_call_item.parameters)
-                            },
-                        }),
-                    };
-
-                    StreamingProcessor::push_chunk(
-                        self.tx,
-                        &mut self.sse_buffer,
-                        &self.chunk_frame,
-                        &assistant_choice(index, None, None, Some(vec![tool_call_delta])),
-                        usage,
-                        self.emit_usage_null,
-                    )
-                    .await
-                    .map_err(|()| "Failed to send unstreamed tool args".to_string())?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// How many choices have closed: each has the prompt count its close
-    /// reported, from its `Complete` or from the chunk the gateway's own stop
     /// matched in.
     fn closed_choices(&self) -> u32 {
         self.choices
@@ -5039,7 +4254,7 @@ impl<'a> ChatStream<'a> {
         self.shape.reports_usage.then(|| {
             chat_usage(
                 self.counts().usage(),
-                (self.reasoning_parser_available || self.spec.symphony.is_some()).then(|| {
+                Some({
                     self.choices
                         .iter()
                         .map(|choice| choice.parsed_reasoning_tokens)
@@ -5171,29 +4386,9 @@ impl<'a> ChatStream<'a> {
     }
 }
 
-/// The Messages content-block machine: the index of the block being
-/// written and which kind of block is open (at most one at a time), with
-/// the events that open and stop them. Reasoning, text and tool calls can
-/// alternate; every stop gives the next block the next index.
-#[derive(Default)]
-struct ContentBlocks {
-    index: u32,
-    thinking_open: bool,
-    text_open: bool,
-    tool_open: bool,
-    /// The open `tool_use` block's object rule: whether its arguments were
-    /// seen to open an object, and its id for the log line when not.
-    tool_input: ToolInput,
-    /// The request's `thinking.display` withholds the thinking text
-    /// (`omitted`): a thinking block closes with one empty `thinking_delta`
-    /// before its signature.
-    thinking_text_withheld: bool,
-}
-
 /// The object rule of a streamed `tool_use` block's `input`, kept per open
-/// block by both machines of the Messages stream (the parsers'
-/// [`ContentBlocks`], and Symphony's, whose events
-/// [`StreamingProcessor::send_symphony_blocks`] writes): the block's
+/// block by the Messages stream as [`StreamingProcessor::send_symphony_blocks`]
+/// writes its events. The block's
 /// `input_json_delta`s go out once the arguments' first non-blank byte has
 /// opened an object; arguments that open with anything else are not
 /// written, so the block keeps the empty object it started with, as the
@@ -5271,164 +4466,6 @@ fn argument_kind(first: char) -> &'static str {
     }
 }
 
-impl ContentBlocks {
-    /// The machine of a stream whose display withholds the thinking text
-    /// when `thinking_text_withheld`.
-    fn new(thinking_text_withheld: bool) -> Self {
-        Self {
-            thinking_text_withheld,
-            ..Self::default()
-        }
-    }
-
-    /// Stop the open content block, if any, so the next block gets the next
-    /// index. The one exit of a thinking block: it closes as the public API
-    /// closes one ([`MessageStreamEvent::thinking_block_close`]), the
-    /// signature just before the stop, and one empty `thinking_delta` first
-    /// when the display withheld the text.
-    async fn stop_open(&mut self, tx: &SseSender, buffer: &mut BytesMut) -> Result<(), String> {
-        if std::mem::take(&mut self.thinking_open) {
-            for event in
-                MessageStreamEvent::thinking_block_close(self.index, self.thinking_text_withheld)
-            {
-                StreamingProcessor::write_messages_event(tx, buffer, &event).await?;
-            }
-            self.index += 1;
-            Ok(())
-        } else {
-            StreamingProcessor::stop_open_block(
-                tx,
-                buffer,
-                &mut self.index,
-                [&mut self.text_open, &mut self.tool_open],
-            )
-            .await
-        }
-    }
-
-    /// Start `content_block` at the current index, after stopping the open
-    /// block.
-    async fn start(
-        &mut self,
-        tx: &SseSender,
-        buffer: &mut BytesMut,
-        content_block: ContentBlock,
-    ) -> Result<(), String> {
-        self.stop_open(tx, buffer).await?;
-        StreamingProcessor::write_messages_event(
-            tx,
-            buffer,
-            &MessageStreamEvent::ContentBlockStart {
-                index: self.index,
-                content_block,
-            },
-        )
-        .await
-    }
-
-    /// A thinking block opens.
-    async fn open_thinking(&mut self, tx: &SseSender, buffer: &mut BytesMut) -> Result<(), String> {
-        self.start(
-            tx,
-            buffer,
-            ContentBlock::Thinking {
-                thinking: String::new(),
-                signature: String::new(),
-            },
-        )
-        .await?;
-        self.thinking_open = true;
-        Ok(())
-    }
-
-    /// A `tool_use` block opens for the call `tool_call_id` of `name`.
-    async fn open_tool(
-        &mut self,
-        tx: &SseSender,
-        buffer: &mut BytesMut,
-        tool_call_id: &str,
-        name: String,
-    ) -> Result<(), String> {
-        let id = message_utils::anthropic_tool_use_id(tool_call_id);
-        self.tool_input.opened(&id);
-        self.start(
-            tx,
-            buffer,
-            ContentBlock::ToolUse {
-                id,
-                name,
-                input: Value::Object(serde_json::Map::new()),
-                caller: messages::ToolUseCaller::Direct,
-            },
-        )
-        .await?;
-        self.tool_open = true;
-        Ok(())
-    }
-
-    /// `text` goes out as a text delta, in the open text block or in one
-    /// that opens for it.
-    async fn text_delta(
-        &mut self,
-        tx: &SseSender,
-        buffer: &mut BytesMut,
-        text: String,
-    ) -> Result<(), String> {
-        if !self.text_open {
-            self.start(
-                tx,
-                buffer,
-                ContentBlock::Text {
-                    text: String::new(),
-                    citations: None,
-                },
-            )
-            .await?;
-            self.text_open = true;
-        }
-        StreamingProcessor::write_messages_event(
-            tx,
-            buffer,
-            &MessageStreamEvent::ContentBlockDelta {
-                index: self.index,
-                delta: ContentBlockDelta::TextDelta { text },
-            },
-        )
-        .await
-    }
-
-    /// Tool call arguments go to the open `tool_use` block (see
-    /// [`StreamingProcessor::send_tool_arguments`]) under the stream's
-    /// object rule ([`ToolInput::takes`]): once their first non-blank byte
-    /// has opened an object, and not at all when it opened anything else.
-    async fn tool_arguments(
-        &mut self,
-        tx: &SseSender,
-        buffer: &mut BytesMut,
-        partial_json: String,
-    ) -> Result<(), String> {
-        if !self
-            .tool_input
-            .takes("ContentBlocks::tool_arguments", &partial_json)
-        {
-            return Ok(());
-        }
-        StreamingProcessor::send_tool_arguments(
-            tx,
-            buffer,
-            self.index,
-            self.tool_open,
-            partial_json,
-        )
-        .await
-    }
-}
-
-/// Text an engine message released for the emission, with the tokens it
-/// counts for (its own and those of the chunks that decoded to nothing
-/// before it).
-type MessagesPendingText = (String, u32);
-
 /// One Messages response's SSE stream being read off the engine: what the
 /// spec and the dispatch decide for the whole stream, the content-block
 /// machine, the stop decoder, the parsers (or Symphony's reader), the token
@@ -5459,20 +4496,9 @@ struct MessagesStream<'a> {
     /// the events ready at one poll leave as one frame.
     sse_buffer: BytesMut,
 
-    blocks: ContentBlocks,
-    has_tool_calls: bool,
-
-    /// Parser state (simple fields: Messages is always n=1); the parsers are
-    /// this stream's own, nothing else reaches them. The tool parser is a
-    /// fresh streaming parser (not pooled: streaming parsers maintain state).
-    reasoning_parser: Option<Box<dyn ReasoningParser>>,
-    streaming_tool_parser: Option<Box<dyn ToolParser>>,
     stop_decoder: StopSequenceDecoder,
-    /// Symphony's reader and the content-block machine, when a table reads
-    /// the message (see `regular::symphony`): the engine's tokens go through
-    /// the reader, its events through the machine, and the parsers above are
-    /// not run. The `Finish` event gives the stop reason.
-    symphony: Option<(Reader, adapt::messages::Stream)>,
+    /// The reader and block machine for this message. The finish event gives its stop reason.
+    symphony: (Reader, adapt::messages::Stream),
     symphony_stop: Option<messages::StopReason>,
     /// The step's delta and the stream's event buffer, as the chat stream
     /// keeps them; the prompt's events wait in the buffer for the first step's.
@@ -5521,27 +4547,6 @@ struct MessagesStream<'a> {
     /// the prompt count: the settlement's cached count and the final
     /// `message_delta` usage's `cache_read_input_tokens`.
     cached_tokens: u32,
-    was_in_reasoning: bool,
-    held_tokens: u32,
-
-    /// Per-request effective reasoning parser name (model-card override ->
-    /// configured) and whether the parser is there, checked once upfront:
-    /// it runs when the user explicitly enabled thinking, or when the
-    /// selected parser needs structural special tokens.
-    reasoning_parser_name: Option<String>,
-    reasoning_parser_available: bool,
-    /// Request building decided whether the rendered prompt ends inside the
-    /// model's thinking block; the parser then starts in reasoning mode.
-    thinking_override: bool,
-    think_in_prefill: bool,
-    /// Whether the model output is arguments-only for a specific function
-    /// (`ToolChoice::Tool`); only when a JSON schema is used, native formats
-    /// include framing tokens.
-    is_specific_function: bool,
-
-    /// After the engine's end without a `Complete`: the decoder flushed,
-    /// the parsers' EOF turn still to take.
-    decoder_finished_at_eof: bool,
 }
 
 impl<'a> MessagesStream<'a> {
@@ -5560,9 +4565,6 @@ impl<'a> MessagesStream<'a> {
         start_time: Instant,
         dispatch_wait: context::DispatchWait,
     ) -> Result<Self, utils::StreamFailure> {
-        let model = &dispatch.model;
-        let has_tools = spec.has_tools;
-
         // Stop decoder
         let stop_decoder = {
             let (ref stop, ref stop_token_ids, skip_special_tokens, no_stop_trim, ignore_eos) =
@@ -5577,101 +4579,17 @@ impl<'a> MessagesStream<'a> {
             )
         };
 
-        // The request's parser names as its preparation resolved them (the spec carries
-        // them); resolved here only where the spec carries none.
-        let reasoning_parser_name = processor
-            .parser_resolver
-            .reasoning_parser_for(spec.parser_names.as_ref(), model);
-        let tool_parser_name = processor
-            .parser_resolver
-            .tool_parser_for(spec.parser_names.as_ref(), model);
-
-        // Check parser availability once upfront. Run parser when the user explicitly
-        // enabled thinking, or when the selected parser needs structural special tokens.
-        // Where a Symphony table reads the message its reader takes the thought, and no
-        // legacy parser is built to be asked.
-        let legacy_reads = spec.symphony.is_none();
-        let reasoning_requires_special_tokens = legacy_reads
-            && utils::reasoning_parser_requires_special_tokens(
-                &processor.reasoning_parser_factory,
-                reasoning_parser_name.as_deref(),
-                model,
-            );
-        let separate_reasoning = reasoning_requires_special_tokens || spec.thinking_requested;
-        let reasoning_parser_available = separate_reasoning
-            && legacy_reads
-            && utils::check_reasoning_parser_availability(
-                &processor.reasoning_parser_factory,
-                reasoning_parser_name.as_deref(),
-                model,
-            );
-
-        let thinking_override = spec.reasoning_in_prefill;
-        let think_in_prefill = tokenizer.think_in_prefill();
-
-        let tool_choice_enabled = !matches!(&spec.tool_choice, Some(messages::ToolChoice::None));
-
-        let tool_parser_available = has_tools
-            && tool_choice_enabled
-            && legacy_reads
-            && utils::check_tool_parser_availability(
-                &processor.tool_parser_factory,
-                tool_parser_name.as_deref(),
-                model,
-            );
-
-        let native_tool_format = processor
-            .tool_parser_factory
-            .registry()
-            .uses_native_tool_format(tool_parser_name.as_deref());
-        let used_json_schema = !native_tool_format
-            && matches!(
-                &spec.tool_choice,
-                Some(messages::ToolChoice::Tool { .. } | messages::ToolChoice::Any { .. })
-            );
-
-        // Check if model output is arguments-only for a specific function (ToolChoice::Tool).
-        // Only applies when json_schema is used — native formats include framing tokens.
-        let is_specific_function = used_json_schema
-            && matches!(&spec.tool_choice, Some(messages::ToolChoice::Tool { .. }));
-
-        // Create fresh streaming tool parser (not pooled — streaming parsers maintain state)
-        let streaming_tool_parser: Option<Box<dyn ToolParser>> = if has_tools
-            && tool_choice_enabled
-            && spec.symphony.is_none()
-            && (tool_parser_available || used_json_schema)
-        {
-            let parser_name = if used_json_schema {
-                Some("json")
-            } else {
-                tool_parser_name.as_deref()
-            };
-            utils::create_tool_parser(&processor.tool_parser_factory, parser_name, model)
-        } else {
-            None
-        };
         let mut spare = Events::new();
-        let symphony = spec
-            .symphony
-            .as_ref()
-            .map(|assignment| {
-                Reader::new(assignment, Arc::clone(&spec.chat_tools), &mut spare).map(|reader| {
-                    reader
-                        .first_call_only(spec.first_tool_call_only)
-                        .starts_calls_at_name()
-                })
-            })
-            .transpose()?
-            .map(|reader| {
-                let machine = adapt::messages::Stream::new();
-                let machine = if spec.thinking_text_returned {
-                    machine
-                } else {
-                    machine.withholding_thinking_text()
-                };
-                (reader, machine)
-            });
-        let blocks = ContentBlocks::new(!spec.thinking_text_returned);
+        let assignment = &spec.symphony;
+        let reader = Reader::new(assignment, Arc::clone(&spec.chat_tools), &mut spare)?
+            .first_call_only(spec.first_tool_call_only)
+            .starts_calls_at_name();
+        let machine = adapt::messages::Stream::new();
+        let machine = if spec.thinking_text_returned {
+            machine
+        } else {
+            machine.withholding_thinking_text()
+        };
 
         Ok(Self {
             processor,
@@ -5684,12 +4602,8 @@ impl<'a> MessagesStream<'a> {
             first_token_time: None,
             first_token_out: false,
             sse_buffer: BytesMut::with_capacity(MESSAGES_FIRST_BLOCK),
-            blocks,
-            has_tool_calls: false,
-            reasoning_parser: None,
-            streaming_tool_parser,
             stop_decoder,
-            symphony,
+            symphony: (reader, machine),
             symphony_stop: None,
             machine_blocks: Vec::new(),
             machine_input: ToolInput::default(),
@@ -5708,14 +4622,6 @@ impl<'a> MessagesStream<'a> {
             parsed_thinking_tokens: 0,
             engine_thinking_tokens: 0,
             cached_tokens: 0,
-            was_in_reasoning: false,
-            held_tokens: 0,
-            reasoning_parser_name,
-            reasoning_parser_available,
-            thinking_override,
-            think_in_prefill,
-            is_specific_function,
-            decoder_finished_at_eof: false,
         })
     }
 
@@ -5749,8 +4655,9 @@ impl<'a> MessagesStream<'a> {
     /// An engine the gateway's own stop outlived is aborted now: dropping
     /// the stream un-marked is the abort path a client disconnect takes, so
     /// the slot goes back to the engine's batch within a step instead of
-    /// running to `max_tokens` for nobody. An engine that ended on its own
-    /// is marked completed, so that its drop sends no abort.
+    /// running to `max_tokens` for nobody. Its end states this reader's
+    /// three counts ([`ProtoStream::abort_past_stop`]). An engine that ended
+    /// on its own is marked completed, so that its drop sends no abort.
     fn release_engine(&self, mut grpc_stream: ProtoStream) {
         if !self.engine_outlived {
             grpc_stream.mark_completed();
@@ -5763,7 +4670,10 @@ impl<'a> MessagesStream<'a> {
             endpoint: metrics_labels::ENDPOINT_MESSAGES,
             tail_tokens: self.tail_tokens,
         });
-        grpc_stream.abort_past_stop();
+        grpc_stream.abort_past_stop(|| {
+            let completion = self.completion_tokens.total();
+            (self.prompt_tokens, completion, self.cached_tokens)
+        });
     }
 
     /// Phase 1: the `message_start` with the skeleton message.
@@ -5800,16 +4710,15 @@ impl<'a> MessagesStream<'a> {
         &mut self,
         grpc_stream: &mut ProtoStream,
     ) -> Result<(), utils::StreamFailure> {
-        let mut final_chunk = false;
-        while !final_chunk {
+        loop {
             // An engine that outlived the message (the local stop closed
             // it, and the engine streamed on instead of sending its
             // Complete) is not polled again: the loop ends as it does at
             // the engine's end, and the driver aborts the engine stream.
-            if !self.decoder_finished_at_eof && self.stopped && !self.saw_complete && self.tailed {
+            if self.stopped && !self.saw_complete && self.tailed {
                 self.engine_outlived = true;
             }
-            let response = if self.decoder_finished_at_eof || self.engine_outlived {
+            let response = if self.engine_outlived {
                 None
             } else {
                 // The packed read, as the chat loop's
@@ -5848,30 +4757,23 @@ impl<'a> MessagesStream<'a> {
                     }
                 }
             };
-            final_chunk = response.is_none() && self.decoder_finished_at_eof;
 
             // As on the chat path: the variant stays here, the readers borrow it.
             let response = response.map(|response| response.into_response());
-            let pending = match &response {
+            let ended = response.is_none();
+            let read = match &response {
                 Some(ProtoResponseVariant::Chunk(chunk)) => self.read_chunk(chunk).await,
                 Some(ProtoResponseVariant::Complete(complete)) => {
                     self.read_complete(complete).await
                 }
                 Some(ProtoResponseVariant::None) => continue,
-                None if !self.decoder_finished_at_eof => self.read_end().await,
-                None if self.reasoning_parser.is_some() => Ok(Some((String::new(), 0))),
-                None => break,
+                None => self.read_end().await,
             };
-            let pending = match pending {
-                Ok(pending) => pending,
-                Err(failure) => return self.fail_after_flush(failure).await,
-            };
-
-            let Some((chunk_text, chunk_tokens)) = pending else {
-                continue;
-            };
-            if let Err(failure) = self.emit(chunk_text, chunk_tokens, final_chunk).await {
+            if let Err(failure) = read {
                 return self.fail_after_flush(failure).await;
+            }
+            if ended {
+                break;
             }
         }
         StreamingProcessor::flush_chunks(self.tx, &mut self.sse_buffer).await?;
@@ -5900,7 +4802,7 @@ impl<'a> MessagesStream<'a> {
     async fn read_chunk(
         &mut self,
         chunk: &ProtoGenerateStreamChunk,
-    ) -> Result<Option<MessagesPendingText>, utils::StreamFailure> {
+    ) -> Result<(), utils::StreamFailure> {
         if self.first_token_time.is_none() {
             self.first_token_time = Some(Instant::now());
             if let Some(timing) = &self.pd_timing {
@@ -5915,70 +4817,47 @@ impl<'a> MessagesStream<'a> {
         if self.stopped {
             self.tail_tokens += chunk.token_ids().len() as u64;
             self.tailed = true;
-            return Ok(None);
+            return Ok(());
         }
 
         self.completion_tokens.record_chunk(chunk);
-        let mut chunk_tokens = chunk.token_ids().len() as u32;
-
-        if let Some((reader, machine)) = self.symphony.as_mut() {
-            let mut events: Events<'_> = std::mem::take(&mut self.spare);
-            let should_stop = reader.read(
-                &mut self.stop_decoder,
-                chunk.token_ids(),
-                &mut self.delta,
-                &mut events,
-            )?;
-            // One text delta into the open text block is the steady state of a streamed answer:
-            // it goes from the borrowed text into the buffer, with no owned event, no `String`
-            // and no pass through the machine, when the machine would send exactly that.
-            let direct = match events.as_slice() {
-                [Event::Content(text)] => machine
-                    .direct_text_index(&text.text)
-                    .map(|index| (index, &*text.text)),
-                _ => None,
-            };
-            if let Some((index, text)) = direct {
-                StreamingProcessor::write_text_delta(self.tx, &mut self.sse_buffer, index, text)
-                    .await?;
-            } else {
-                self.parsed_thinking_tokens += reasoning_text_tokens(events.as_slice());
-                self.symphony_stop = StreamingProcessor::send_symphony_blocks(
-                    self.tx,
-                    &mut self.sse_buffer,
-                    (machine, &mut self.machine_blocks, &mut self.machine_input),
-                    events.as_slice(),
-                )
-                .await?
-                .or_else(|| self.symphony_stop.take());
-            }
-            self.spare = events.recycle();
-            if should_stop {
-                self.note_local_stop();
-                self.close_on_local_stop(chunk);
-            }
-            return Ok(None);
+        let (reader, machine) = &mut self.symphony;
+        let mut events: Events<'_> = std::mem::take(&mut self.spare);
+        let should_stop = reader.read(
+            &mut self.stop_decoder,
+            chunk.token_ids(),
+            &mut self.delta,
+            &mut events,
+        )?;
+        // One text delta into the open text block is the steady state of a streamed answer:
+        // it goes from the borrowed text into the buffer, with no owned event, no `String`
+        // and no pass through the machine, when the machine would send exactly that.
+        let direct = match events.as_slice() {
+            [Event::Content(text)] => machine
+                .direct_text_index(&text.text)
+                .map(|index| (index, &*text.text)),
+            _ => None,
+        };
+        if let Some((index, text)) = direct {
+            StreamingProcessor::write_text_delta(self.tx, &mut self.sse_buffer, index, text)
+                .await?;
+        } else {
+            self.parsed_thinking_tokens += reasoning_text_tokens(events.as_slice());
+            self.symphony_stop = StreamingProcessor::send_symphony_blocks(
+                self.tx,
+                &mut self.sse_buffer,
+                (machine, &mut self.machine_blocks, &mut self.machine_input),
+                events.as_slice(),
+            )
+            .await?
+            .or_else(|| self.symphony_stop.take());
         }
-
-        let (chunk_text, should_stop) =
-            StreamingProcessor::process_chunk_tokens(&mut self.stop_decoder, chunk.token_ids())?;
-
+        self.spare = events.recycle();
         if should_stop {
-            // Stop-decoder match takes precedence over the engine's
-            // eventual finish reason (the local stop sequence fired
-            // first). Pre-stop text in `chunk_text` is still emitted
-            // below; Phase 4 derives StopSequence from `matched_stop`.
             self.note_local_stop();
             self.close_on_local_stop(chunk);
         }
-
-        if chunk_text.is_empty() {
-            self.held_tokens += chunk_tokens;
-            return Ok(None);
-        }
-
-        chunk_tokens += std::mem::take(&mut self.held_tokens);
-        Ok(Some((chunk_text, chunk_tokens)))
+        Ok(())
     }
 
     /// The engine's `Complete`: the decoder's tail, the authoritative usage
@@ -5987,11 +4866,11 @@ impl<'a> MessagesStream<'a> {
     async fn read_complete(
         &mut self,
         complete: &ProtoGenerateComplete,
-    ) -> Result<Option<MessagesPendingText>, utils::StreamFailure> {
+    ) -> Result<(), utils::StreamFailure> {
         let tail = self
             .stop_decoder
             .finish()
-            .map_err(|e| decoding_failed(self.symphony.as_mut().map(|(reader, _)| reader), e))?;
+            .map_err(|e| decoding_failed(Some(&mut self.symphony.0), e))?;
         utils::warn_detokenize_recoveries(&self.dispatch.request_id, 0, &self.stop_decoder);
         if self.stop_decoder.is_stopped() {
             self.note_local_stop();
@@ -6016,357 +4895,83 @@ impl<'a> MessagesStream<'a> {
             self.finish_reason_str = complete.finish_reason().to_string();
             self.matched_stop = complete.matched_stop_json();
         }
-        let mut chunk_tokens = 0;
-        if flushed.is_some() {
-            chunk_tokens = std::mem::take(&mut self.held_tokens);
-        }
-        if let Some((reader, machine)) = self.symphony.as_mut() {
-            self.symphony_stop = StreamingProcessor::end_symphony_message(
-                self.tx,
-                &mut self.sse_buffer,
-                (reader, machine),
-                (
-                    &mut self.delta,
-                    &mut self.spare,
-                    &mut self.machine_blocks,
-                    &mut self.machine_input,
-                ),
-                flushed,
-                engine_finish(&self.finish_reason_str),
-                Who {
-                    request_id: &self.dispatch.request_id,
-                    model: &self.dispatch.model,
-                    choice: 0,
-                },
-                &mut self.parsed_thinking_tokens,
-            )
-            .await?
-            .or_else(|| self.symphony_stop.take());
-            return Ok(None);
-        }
-        Ok(flushed.map(|text| (text, chunk_tokens)))
+        let (reader, machine) = &mut self.symphony;
+        self.symphony_stop = StreamingProcessor::end_symphony_message(
+            self.tx,
+            &mut self.sse_buffer,
+            (reader, machine),
+            (
+                &mut self.delta,
+                &mut self.spare,
+                &mut self.machine_blocks,
+                &mut self.machine_input,
+            ),
+            flushed,
+            engine_finish(&self.finish_reason_str, self.matched_stop.as_ref()),
+            Who {
+                request_id: &self.dispatch.request_id,
+                model: &self.dispatch.model,
+                choice: 0,
+            },
+            &mut self.parsed_thinking_tokens,
+        )
+        .await?
+        .or_else(|| self.symphony_stop.take());
+        Ok(())
     }
 
     /// The engine's end without a `Complete`: the pending byte text goes
     /// out, then the parser flushes on the next pass without pretending the
     /// engine sent `Complete`.
-    async fn read_end(&mut self) -> Result<Option<MessagesPendingText>, utils::StreamFailure> {
-        self.decoder_finished_at_eof = true;
+    async fn read_end(&mut self) -> Result<(), utils::StreamFailure> {
         let tail = self
             .stop_decoder
             .finish()
-            .map_err(|e| decoding_failed(self.symphony.as_mut().map(|(reader, _)| reader), e))?;
+            .map_err(|e| decoding_failed(Some(&mut self.symphony.0), e))?;
         utils::warn_detokenize_recoveries(&self.dispatch.request_id, 0, &self.stop_decoder);
         if self.stop_decoder.is_stopped() {
             self.note_local_stop();
         }
-        let mut chunk_tokens = 0;
         let flushed = match tail {
             SequenceDecoderOutput::Text(text) | SequenceDecoderOutput::StoppedWithText(text)
                 if !text.is_empty() =>
             {
-                chunk_tokens = std::mem::take(&mut self.held_tokens);
                 Some(text)
             }
             _ => None,
         };
-        if let Some((reader, machine)) = self.symphony.as_mut() {
-            // A stream that ends without Complete is cut: the reader ends on an
-            // abort, which leaves an open call cut, as the message says.
-            if reader.ended() {
-                return Ok(None);
-            }
-            let finish = if self.finish_reason_str.is_empty() {
-                EngineFinish::Abort
-            } else {
-                engine_finish(&self.finish_reason_str)
-            };
-            self.symphony_stop = StreamingProcessor::end_symphony_message(
-                self.tx,
-                &mut self.sse_buffer,
-                (reader, machine),
-                (
-                    &mut self.delta,
-                    &mut self.spare,
-                    &mut self.machine_blocks,
-                    &mut self.machine_input,
-                ),
-                flushed,
-                finish,
-                Who {
-                    request_id: &self.dispatch.request_id,
-                    model: &self.dispatch.model,
-                    choice: 0,
-                },
-                &mut self.parsed_thinking_tokens,
-            )
-            .await?
-            .or_else(|| self.symphony_stop.take());
-            return Ok(None);
+        let (reader, machine) = &mut self.symphony;
+        // A stream that ends without Complete is cut: the reader ends on an
+        // abort, which leaves an open call cut, as the message says.
+        if reader.ended() {
+            return Ok(());
         }
-        Ok(flushed.map(|text| (text, chunk_tokens)))
-    }
-
-    /// The one emission: the text a message released goes through the
-    /// reasoning parser, then the tool parser, then out as content-block
-    /// events; `final_chunk` is the parsers' EOF turn.
-    async fn emit(
-        &mut self,
-        chunk_text: String,
-        chunk_tokens: u32,
-        final_chunk: bool,
-    ) -> Result<(), utils::StreamFailure> {
-        let chunk_text_len = chunk_text.len();
-
-        // Apply reasoning parser
-        let (normal_text, reasoning_chunk_text, in_reasoning) = if self.reasoning_parser_available {
-            self.processor.process_messages_reasoning(
-                (!final_chunk).then_some(chunk_text.as_str()),
-                &mut self.reasoning_parser,
-                self.thinking_override,
-                self.think_in_prefill,
-                self.reasoning_parser_name.as_deref(),
-                &self.dispatch.model,
-            )
+        let finish = if self.finish_reason_str.is_empty() {
+            EngineFinish::Abort
         } else {
-            (chunk_text, String::new(), false)
+            engine_finish(&self.finish_reason_str, self.matched_stop.as_ref())
         };
-        // The chunk's tokens are thinking when its text came out as
-        // thinking or it stayed inside the block (text held back); a
-        // chunk carrying both thinking and content splits by text share,
-        // as the chat stream counts its reasoning tokens.
-        if self.reasoning_parser_available {
-            self.parsed_thinking_tokens += if !reasoning_chunk_text.is_empty() {
-                let share = reasoning_chunk_text.len() as f64 / chunk_text_len.max(1) as f64;
-                (f64::from(chunk_tokens) * share.min(1.0)).round() as u32
-            } else if self.was_in_reasoning && in_reasoning {
-                chunk_tokens
-            } else {
-                0
-            };
-            self.was_in_reasoning = in_reasoning;
-        }
-
-        // Emit thinking content block deltas
-        if !reasoning_chunk_text.is_empty() {
-            if !self.blocks.thinking_open {
-                self.blocks
-                    .open_thinking(self.tx, &mut self.sse_buffer)
-                    .await?;
-            }
-            if self.spec.thinking_text_returned {
-                StreamingProcessor::write_messages_event(
-                    self.tx,
-                    &mut self.sse_buffer,
-                    &MessageStreamEvent::ContentBlockDelta {
-                        index: self.blocks.index,
-                        delta: ContentBlockDelta::ThinkingDelta {
-                            thinking: reasoning_chunk_text,
-                        },
-                    },
-                )
-                .await?;
-            }
-        }
-
-        if final_chunk && normal_text.is_empty() {
-            return Ok(());
-        }
-
-        // Transition: reasoning ended, close thinking block
-        if self.blocks.thinking_open && !in_reasoning && !normal_text.is_empty() {
-            self.blocks.stop_open(self.tx, &mut self.sse_buffer).await?;
-        }
-
-        // Tool call handling: incremental streaming parser
-        if !in_reasoning && self.streaming_tool_parser.is_some() {
-            if self.is_specific_function {
-                self.emit_specific_function_arguments(normal_text).await?;
-            } else {
-                self.emit_parsed_tool_calls(normal_text).await?;
-            }
-            return Ok(());
-        }
-
-        // Regular text emission (no tools active)
-        if !normal_text.is_empty() {
-            self.blocks
-                .text_delta(self.tx, &mut self.sse_buffer, normal_text)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Specific function: the entire output is the arguments of one tool,
-    /// whose `tool_use` block opens on the first text.
-    async fn emit_specific_function_arguments(
-        &mut self,
-        arguments: String,
-    ) -> Result<(), utils::StreamFailure> {
-        if !self.has_tool_calls {
-            self.has_tool_calls = true;
-            let tool_name = match &self.spec.tool_choice {
-                Some(messages::ToolChoice::Tool { name, .. }) => name.clone(),
-                _ => String::new(),
-            };
-            let tool_call_id = utils::generate_tool_call_id(
-                &self.dispatch.model,
-                &tool_name,
-                0,
-                self.spec.history_tool_calls_count,
-            );
-            // Close the open block before starting the tool block.
-            self.blocks
-                .open_tool(self.tx, &mut self.sse_buffer, &tool_call_id, tool_name)
-                .await?;
-        }
-        // Emit arguments delta, unless reasoning stopped the block
-        self.blocks
-            .tool_arguments(self.tx, &mut self.sse_buffer, arguments)
-            .await?;
-        Ok(())
-    }
-
-    /// Regular/required tool choice: `text` through the incremental tool
-    /// parser; arguments that finish the open call come before the text
-    /// after it in the same chunk, then the calls that open.
-    async fn emit_parsed_tool_calls(&mut self, text: String) -> Result<(), utils::StreamFailure> {
-        let Some(parser) = self.streaming_tool_parser.as_mut() else {
-            return Ok(());
-        };
-        match parser.parse_incremental(&text, &self.spec.chat_tools).await {
-            Ok(StreamingParseResult {
-                normal_text: text,
-                mut calls,
-            }) => {
-                if self.spec.first_tool_call_only {
-                    utils::keep_first_tool_call_items(&mut calls);
-                }
-                // Arguments that finish the open call come before
-                // the text after it in the same chunk.
-                let finishing = if self.blocks.tool_open {
-                    calls
-                        .iter()
-                        .position(|call| call.name.is_some())
-                        .unwrap_or(calls.len())
-                } else {
-                    0
-                };
-                for tool_call_item in calls.drain(..finishing) {
-                    self.blocks
-                        .tool_arguments(self.tx, &mut self.sse_buffer, tool_call_item.parameters)
-                        .await?;
-                }
-
-                // Emit normal text from parser as text content blocks
-                if !text.is_empty() {
-                    self.blocks
-                        .text_delta(self.tx, &mut self.sse_buffer, text)
-                        .await?;
-                }
-
-                // Emit tool call events
-                for tool_call_item in calls {
-                    self.has_tool_calls = true;
-
-                    if let Some(ref name) = tool_call_item.name {
-                        // New tool call: close previous blocks, emit start
-                        let tool_call_id = utils::generate_tool_call_id(
-                            &self.dispatch.model,
-                            name,
-                            tool_call_item.tool_index,
-                            self.spec.history_tool_calls_count,
-                        );
-                        self.blocks
-                            .open_tool(self.tx, &mut self.sse_buffer, &tool_call_id, name.clone())
-                            .await?;
-                    }
-
-                    // Emit incremental arguments
-                    self.blocks
-                        .tool_arguments(self.tx, &mut self.sse_buffer, tool_call_item.parameters)
-                        .await?;
-                }
-            }
-            Err(e) => {
-                error!("Tool call parsing error in messages streaming: {}", e);
-            }
-        }
-        Ok(())
-    }
-
-    /// Phase 3: the end-of-stream parser flush: first any text still
-    /// buffered as a prospective tool call that never materialized (dropping
-    /// it produced fully-empty streams), then any parsed-but-unstreamed tool
-    /// arguments.
-    async fn flush_parsers(&mut self) -> Result<(), utils::StreamFailure> {
-        if let Some(parser) = self.streaming_tool_parser.as_mut() {
-            let leftover_text = parser.take_unstreamed_normal_text();
-            if !leftover_text.is_empty() {
-                self.blocks
-                    .text_delta(self.tx, &mut self.sse_buffer, leftover_text)
-                    .await?;
-            }
-        }
-
-        if let Some(parser) = self.streaming_tool_parser.as_ref() {
-            if let Some(mut unstreamed_items) = parser.get_unstreamed_tool_args() {
-                if self.spec.first_tool_call_only {
-                    utils::keep_first_tool_call_items(&mut unstreamed_items);
-                }
-                for tool_call_item in unstreamed_items {
-                    self.has_tool_calls = true;
-
-                    if let Some(ref name) = tool_call_item.name {
-                        // Close the open block before starting the tool block.
-                        let tool_call_id = utils::generate_tool_call_id(
-                            &self.dispatch.model,
-                            name,
-                            tool_call_item.tool_index,
-                            self.spec.history_tool_calls_count,
-                        );
-                        self.blocks
-                            .open_tool(self.tx, &mut self.sse_buffer, &tool_call_id, name.clone())
-                            .await?;
-                    }
-
-                    self.blocks
-                        .tool_arguments(self.tx, &mut self.sse_buffer, tool_call_item.parameters)
-                        .await?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Phase 3.5: close any open content blocks.
-    async fn close_open_blocks(&mut self) -> Result<(), utils::StreamFailure> {
-        if self.blocks.thinking_open {
-            self.blocks.stop_open(self.tx, &mut self.sse_buffer).await?;
-        }
-
-        if self.blocks.text_open {
-            StreamingProcessor::write_messages_event(
-                self.tx,
-                &mut self.sse_buffer,
-                &MessageStreamEvent::ContentBlockStop {
-                    index: self.blocks.index,
-                },
-            )
-            .await?;
-            self.blocks.index += 1;
-        }
-
-        if self.blocks.tool_open {
-            StreamingProcessor::write_messages_event(
-                self.tx,
-                &mut self.sse_buffer,
-                &MessageStreamEvent::ContentBlockStop {
-                    index: self.blocks.index,
-                },
-            )
-            .await?;
-        }
+        self.symphony_stop = StreamingProcessor::end_symphony_message(
+            self.tx,
+            &mut self.sse_buffer,
+            (reader, machine),
+            (
+                &mut self.delta,
+                &mut self.spare,
+                &mut self.machine_blocks,
+                &mut self.machine_input,
+            ),
+            flushed,
+            finish,
+            Who {
+                request_id: &self.dispatch.request_id,
+                model: &self.dispatch.model,
+                choice: 0,
+            },
+            &mut self.parsed_thinking_tokens,
+        )
+        .await?
+        .or_else(|| self.symphony_stop.take());
         Ok(())
     }
 
@@ -6381,7 +4986,7 @@ impl<'a> MessagesStream<'a> {
             .length_stop_reason(self.prompt_tokens, self.completion_tokens.total());
         let stop_reason = if self.finish_reason_str == "length" {
             Some(truncation.clone())
-        } else if self.has_tool_calls || self.finish_reason_str == "tool_calls" {
+        } else if self.finish_reason_str == "tool_calls" {
             Some(messages::StopReason::ToolUse)
         } else if self.matched_stop.as_ref().is_some_and(Value::is_string) {
             // A stop sequence of the request's (the matched string) is `stop_sequence`; the

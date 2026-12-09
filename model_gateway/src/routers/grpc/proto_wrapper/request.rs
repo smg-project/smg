@@ -253,6 +253,33 @@ impl ProtoGenerateRequest {
         clone
     }
 
+    /// [`Self::clone_without_mm_pixels`] that also leaves out the prompt of
+    /// a prepared SGLang request: its decode side never sends the ids or the
+    /// text ([`Self::split_prepared`] clears both), so they are detached for
+    /// the clone and reattached to `self`, not copied. Any other request's
+    /// clone is [`Self::clone_without_mm_pixels`].
+    pub fn clone_without_mm_pixels_or_prepared_prompt(&mut self) -> Self {
+        let prompt = match self {
+            Self::Sglang(req) if !req.prepared_control.is_empty() => {
+                req.tokenized.as_mut().map(|tokens| {
+                    (
+                        std::mem::take(&mut tokens.input_ids),
+                        std::mem::take(&mut tokens.original_text),
+                    )
+                })
+            }
+            _ => None,
+        };
+        let clone = self.clone_without_mm_pixels();
+        if let (Self::Sglang(req), Some((input_ids, original_text))) = (self, prompt) {
+            if let Some(tokens) = req.tokenized.as_mut() {
+                tokens.input_ids = input_ids;
+                tokens.original_text = original_text;
+            }
+        }
+        clone
+    }
+
     /// Clone for a PD side that carries no multimodal pixels (see
     /// `clear_mm_pixel_values`), without ever duplicating them: detach,
     /// clone, reattach to `self`. vLLM keeps `mm_hashes`/placeholders and the
@@ -568,8 +595,9 @@ impl ProtoGenerateRequest {
     /// per-modality inputs, in the shape a router-preprocessed decode side has.
     /// Applied whole or not at all: an identity without ids, or a side whose
     /// input is not tokenized, leaves the side as it is (`false`), so it
-    /// reprocesses the references rather than run an empty prompt.
-    pub fn apply_media_identity(&mut self, identity: &vllm::MediaIdentity) -> bool {
+    /// reprocesses the references rather than run an empty prompt. The
+    /// identity is moved in, not copied.
+    pub fn apply_media_identity(&mut self, identity: vllm::MediaIdentity) -> bool {
         let Self::Vllm(req) = self else {
             return false;
         };
@@ -579,9 +607,9 @@ impl ProtoGenerateRequest {
         if identity.prompt_token_ids.is_empty() {
             return false;
         }
-        tokenized.input_ids.clone_from(&identity.prompt_token_ids);
-        req.mm_inputs.clone_from(&identity.mm_inputs);
-        req.extra_mm_inputs.clone_from(&identity.extra_mm_inputs);
+        tokenized.input_ids = identity.prompt_token_ids;
+        req.mm_inputs = identity.mm_inputs;
+        req.extra_mm_inputs = identity.extra_mm_inputs;
         req.media_refs = None;
         true
     }
@@ -677,14 +705,27 @@ impl ProtoGenerateRequest {
     /// Say whether the request's grammar starts at the first generated token
     /// whatever reasoning parser the engine runs: the gateway led it with the
     /// model's thought and its close for a worker whose grammar starts there
-    /// (`SamplingParams.grammar_from_first_token`). Only the dialect with a
-    /// request-side switch for the gate behind its parser carries it; the
-    /// others start every grammar where their engine does.
-    pub(crate) fn set_grammar_from_first_token(&mut self, first_token: bool) {
-        if let Self::Vllm(req) = self {
-            if let Some(params) = req.sampling_params.as_mut() {
-                params.grammar_from_first_token = first_token;
+    /// (`SamplingParams.grammar_from_first_token` for vLLM; setting SGLang's
+    /// `require_reasoning` to `require_reasoning && !first_token` so
+    /// `ReasonerGrammarBackend` does not defer a first-token grammar behind its
+    /// reasoning gate, while restoring `require_reasoning` when a retry moves
+    /// back onto an `after_reasoning` worker). Other dialects start every
+    /// grammar where their engine does.
+    pub(crate) fn set_grammar_from_first_token(
+        &mut self,
+        first_token: bool,
+        require_reasoning: bool,
+    ) {
+        match self {
+            Self::Vllm(req) => {
+                if let Some(params) = req.sampling_params.as_mut() {
+                    params.grammar_from_first_token = first_token;
+                }
             }
+            Self::Sglang(req) => {
+                req.require_reasoning = require_reasoning && !first_token;
+            }
+            _ => {}
         }
     }
 

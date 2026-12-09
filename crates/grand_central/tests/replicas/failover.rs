@@ -13,9 +13,10 @@
 //! the fleet has registered, each to another document. The standby follows
 //! its leader's and looks at no file while it follows. Promoted, it reads
 //! its own file as a leader does, and applies it as the generation after
-//! its leader's. No session's pin and no lease crosses a take in this build,
-//! so the case asks keys the ring places and gives each lease up as it
-//! goes.
+//! its leader's. The reference client's handle lists no lease and no pin,
+//! so the first case asks keys the ring places and gives each lease up as
+//! it goes. A link's single leases and its sessions' pins cross a take by
+//! the pages of its hello: the last two cases.
 //!
 //! The traffic runs until the standby reads synced and has applied, on two
 //! readings a poll apart, a frame younger than the fleet's last
@@ -32,6 +33,12 @@
 //! port is one of the pairs' own numbers ([`pair::ports`]): the leader's
 //! own bind takes it, where nothing holds it on the standby's address
 //! ([`pair::free`]).
+//!
+//! Each pair's lease file stands in a folder of its own, in memory where
+//! the host has a place for one (`replicas::lease_dir`). A renewal and a
+//! take are synced writes, and a sync that the host's disk holds counts on
+//! the election's clock: these cases hold what crosses a take, not a
+//! disk's speed.
 #![cfg(target_os = "linux")]
 #![expect(
     clippy::expect_used,
@@ -68,15 +75,19 @@ use engines::{eventually, mock_engine};
 use openai_protocol::worker::RuntimeType;
 use replicas::{Lease, Replica, ROOM};
 use smg_grand_central::service::{
-    client::{self, Answer, Client},
+    client::{self, Answer, Client, Link},
     elector::ElectionSettings,
     proto::{
-        self, decision::Outcome, grand_central_client::GrandCentralClient, identity::Form,
-        register_worker_request::Mode, released, worker_event::Event, DecideRequest, Decision,
-        Identity, Released, RequestFacts,
+        self, decision::Outcome, gateway_frame, grand_central_client::GrandCentralClient,
+        identity::Form, register_worker_request::Mode, released, snapshot_request::Slice,
+        worker_event::Event, DecideRequest, Decision, Identity, Released, RequestFacts,
     },
 };
-use tonic::{metadata::AsciiMetadataValue, transport::Channel, Code, Request, Status, Streaming};
+use tonic::{
+    metadata::AsciiMetadataValue,
+    transport::{Channel, Endpoint},
+    Code, Request, Status, Streaming,
+};
 
 /// The one model the fleet serves.
 const MODEL: &str = "fleet-model";
@@ -150,22 +161,35 @@ async fn through_the_door(
     door: &mut GrandCentralClient<Channel>,
     engine: SocketAddr,
 ) -> Result<u64, String> {
-    let ask = proto::RegisterWorkerRequest {
-        spec: Some(proto::WorkerSpec {
-            url: format!("http://{engine}"),
-            wire: proto::WireMode::Grpc.into(),
-            role: proto::Role::Single.into(),
-            runtime: RuntimeType::Vllm.as_str().to_owned(),
-            models: vec![MODEL.to_owned()],
-            health_policy: Some(proto::HealthPolicy {
-                disabled: true,
-                ..proto::HealthPolicy::default()
-            }),
-            ..proto::WorkerSpec::default()
-        }),
-        mode: Mode::Add.into(),
-        wait_ready: false,
-    };
+    through_the_door_as(door, engine, proto::Role::Single).await
+}
+
+/// [`through_the_door`], for a worker of the role `role`: one side of a
+/// pair, or a single.
+async fn through_the_door_as(
+    door: &mut GrandCentralClient<Channel>,
+    engine: SocketAddr,
+    role: proto::Role,
+) -> Result<u64, String> {
+    let mut ask = proto::RegisterWorkerRequest::default();
+    ask.spec = Some({
+        let mut worker_spec = proto::WorkerSpec::default();
+        worker_spec.url = format!("http://{engine}");
+        worker_spec.wire = proto::WireMode::Grpc.into();
+        worker_spec.role = role.into();
+        RuntimeType::Vllm
+            .as_str()
+            .clone_into(&mut worker_spec.runtime);
+        worker_spec.models = vec![MODEL.to_owned()];
+        worker_spec.health_policy = Some({
+            let mut health_policy = proto::HealthPolicy::default();
+            health_policy.disabled = true;
+            health_policy
+        });
+        worker_spec
+    });
+    ask.mode = Mode::Add.into();
+    ask.wait_ready = false;
     let asked = Instant::now();
     loop {
         match door.register_worker(stating(ask.clone())).await {
@@ -210,19 +234,55 @@ async fn document(
 /// dial that is refused, or told another leader, is made again inside the
 /// room.
 async fn session_at(replica: &Replica) -> Result<Client, String> {
+    session_within(replica, ROOM).await
+}
+
+/// [`session_at`] behind the kill of the leader of a pair that runs
+/// `timings`. A standby takes a dead leader's lease once the record stood
+/// unchanged for the lease's duration by the standby's own clock, and no
+/// sooner. That time is the lease's own: it is waited ahead of the room.
+async fn session_behind_a_kill(
+    replica: &Replica,
+    timings: ElectionSettings,
+) -> Result<Client, String> {
+    session_within(replica, timings.duration + ROOM).await
+}
+
+/// The gateway's session at `replica`, opened once the replica leads: a
+/// dial that is refused, or told another leader, is made again inside
+/// `wait`. A refusal past it carries the replica's log, which says when it
+/// took the lease, or that it took none.
+async fn session_within(replica: &Replica, wait: Duration) -> Result<Client, String> {
     let asked = Instant::now();
     loop {
         match Client::connect(&format!("http://{}", replica.gateway), GATEWAY).await {
             Ok(client) => return Ok(client),
-            Err(_) if asked.elapsed() < ROOM => tokio::time::sleep(PACE).await,
+            Err(_) if asked.elapsed() < wait => tokio::time::sleep(PACE).await,
             Err(refused) => {
                 return Err(format!(
-                    "{} does not lead inside the room: {refused}",
-                    replica.id
+                    "{} does not lead inside the wait of {wait:?}: {refused}: {}",
+                    replica.id,
+                    replica.log()
                 ))
             }
         }
     }
+}
+
+/// Where a gateway's link dials `replica`.
+fn dialed(replica: &Replica) -> Endpoint {
+    Endpoint::from_shared(format!("http://{}", replica.gateway)).expect("a URI")
+}
+
+/// The single leases the leader behind `door` holds, as its operator reads
+/// them.
+async fn leases(door: &mut GrandCentralClient<Channel>) -> Result<Vec<proto::LeaseRow>, String> {
+    let mut asked = proto::SnapshotRequest::default();
+    asked.slices = vec![Slice::Leases.into()];
+    door.get_snapshot(stating(asked))
+        .await
+        .map(|told| told.into_inner().leases)
+        .map_err(|status| format!("the door answered no snapshot: {status}"))
 }
 
 /// Whether `error` is a session its controller ended because it stopped
@@ -242,21 +302,22 @@ fn ended(error: &client::Error) -> bool {
 /// which a gateway hears at its next report: it opens its session again
 /// and says the report there. The case does both, inside the room.
 async fn placed(gateway: &mut Client, replica: &Replica, key: u64, n: u64) -> Result<u64, String> {
-    let ask = DecideRequest {
-        request_id: format!("ask-{n}").into_bytes(),
-        facts: Some(RequestFacts {
-            model: MODEL.to_owned(),
-            seed: n,
-            budget_micros: 5_000_000,
-            session_key: Some(Identity {
-                form: Some(Form::Hash(key)),
-            }),
-            ..RequestFacts::default()
-        }),
-        constraints: None,
-        again: false,
-        ..Default::default()
-    };
+    let mut ask = DecideRequest::default();
+    ask.request_id = format!("ask-{n}").into_bytes();
+    ask.facts = Some({
+        let mut request_facts = RequestFacts::default();
+        MODEL.clone_into(&mut request_facts.model);
+        request_facts.seed = n;
+        request_facts.budget_micros = 5_000_000;
+        request_facts.session_key = Some({
+            let mut identity = Identity::default();
+            identity.form = Some(Form::Hash(key));
+            identity
+        });
+        request_facts
+    });
+    ask.constraints = None;
+    ask.again = false;
     let began = Instant::now();
     let answer = loop {
         match gateway.decide(ask.clone()).await {
@@ -281,10 +342,11 @@ async fn placed(gateway: &mut Client, replica: &Replica, key: u64, n: u64) -> Re
     };
     let worker = pick.targets.first().ok_or("a pick with no target")?.id;
     for lease in leases {
-        let released = Released {
-            what: Some(released::What::LeaseId(lease.id)),
-            reason: released::Reason::ClientGone.into(),
-            ..Released::default()
+        let released = {
+            let mut built = Released::default();
+            built.what = Some(released::What::LeaseId(lease.id));
+            built.reason = released::Reason::ClientGone.into();
+            built
         };
         let reported = match gateway.released(released).await {
             Err(error) if ended(&error) => {
@@ -361,13 +423,38 @@ const NUMBERS: usize = 16;
 /// the next, and so does one whose number is held on the standby's address,
 /// by a standby that outlived its leader.
 fn first_of_the_pair(lease: &Path, flags: &[&OsStr; 6]) -> (Replica, u16) {
+    first_under(ElectionSettings::default(), lease, flags)
+}
+
+/// The slower timing the controller's own help names for a lease file on
+/// a busy volume. It is a lease of 15 s, a renew deadline of 10 s and a
+/// renewal every 2 s. A pair runs it where its case asks the first
+/// replica a call that a leader alone answers, or follows that replica
+/// through a change of its file. Under the default deadline, one renewal
+/// whose durable write a busy host holds for two seconds closes that
+/// replica's fence: the call finds no leader, and nobody replicates the
+/// change.
+///
+/// The pair's first lead opens one renew deadline after its take. A
+/// planned hand-over waits on none of the three numbers: a standby takes
+/// a leader's release at its next look.
+fn slower() -> ElectionSettings {
+    let mut timings = ElectionSettings::default();
+    timings.duration = Duration::from_secs(15);
+    timings.renew_deadline = Duration::from_secs(10);
+    timings.renew_period = Duration::from_secs(2);
+    timings
+}
+
+/// [`first_of_the_pair`] under `timings`.
+fn first_under(timings: ElectionSettings, lease: &Path, flags: &[&OsStr; 6]) -> (Replica, u16) {
     let mut started = Err("no number was tried".to_owned());
     for port in pair::ports(LEADER).take(NUMBERS) {
         started = Replica::start_on(
             "fleet-leader",
             (LEADER, port),
             Lease::File(lease),
-            ElectionSettings::default(),
+            timings,
             flags,
         )
         .and_then(|leader| {
@@ -391,7 +478,8 @@ const CASE: Duration = Duration::from_secs(180);
 async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let lease = dir.path().join("lease");
+        let folder = replicas::lease_dir();
+        let lease = folder.path().join("lease");
         let spec = dir.path().join("policy.yaml");
         std::fs::write(&spec, DOCUMENT).expect("the leader's file");
         let flags = flags(&spec);
@@ -401,14 +489,17 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
 
         // The first replica leads alone; the second starts at an address of
         // its own on the same port, finds the lease held and follows the
-        // leader's log.
-        let (mut leader, port) = first_of_the_pair(&lease, &flags);
+        // leader's log. The pair runs under the slower timing ([`slower`]):
+        // the traffic asks the first replica while it leads. Under the
+        // default timing one renewal that a busy host holds past the lease
+        // hands the lead to the standby, and the traffic finds no leader.
+        let (mut leader, port) = first_under(slower(), &lease, &flags);
         let mut gateway = session_at(&leader).await.expect("the first replica leads");
         let mut standby = Replica::start_on(
             "fleet-standby",
             (STANDBY, port),
             Lease::File(&lease),
-            ElectionSettings::default(),
+            slower(),
             &following,
         )
         .expect("the standby starts");
@@ -551,10 +642,11 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
         // A watch from the start, or from the place of the last event its
         // watcher took.
         let watch_after = |(resume_seq, resume_term): (u64, u64)| {
-            let mut watch = Request::new(proto::WatchWorkersRequest {
-                resume_seq,
-                resume_term,
-                ..Default::default()
+            let mut watch = Request::new({
+                let mut watch_workers_request = proto::WatchWorkersRequest::default();
+                watch_workers_request.resume_seq = resume_seq;
+                watch_workers_request.resume_term = resume_term;
+                watch_workers_request
             });
             watch
                 .metadata_mut()
@@ -590,7 +682,9 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
 
         // The standby takes the lease when the dead leader's hold of it
         // runs out, and the gateway that turns to it is welcomed there.
-        let mut gateway = session_at(&standby)
+        // That hold is the slower timing's lease of 15 s: the wait counts
+        // it ahead of the room.
+        let mut gateway = session_behind_a_kill(&standby, slower())
             .await
             .expect("the standby leads once the dead leader's hold runs out");
         assert_eq!(gateway.welcome().controller_id, "fleet-standby");
@@ -743,7 +837,8 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
 async fn a_replica_that_starts_over_another_document_follows_its_leader() {
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let lease = dir.path().join("lease");
+        let folder = replicas::lease_dir();
+        let lease = folder.path().join("lease");
         let spec = dir.path().join("policy.yaml");
         std::fs::write(&spec, DOCUMENT).expect("the leader's file");
         let own = dir.path().join("standby.yaml");
@@ -848,22 +943,27 @@ async fn a_replica_that_starts_over_another_document_follows_its_leader() {
 /// it followed: its file's document stood on it since the file took it,
 /// and its leader replaced it, so the take brings nothing older back. The
 /// file is left for its next move.
+///
+/// The pair runs under the slower timing ([`slower`]): the standby follows
+/// two changes of its leader's file, and a leader whose fence closed
+/// replicates no change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_promoted_standby_whose_file_lags_keeps_the_document_it_followed() {
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let lease = dir.path().join("lease");
+        let folder = replicas::lease_dir();
+        let lease = folder.path().join("lease");
         let spec = dir.path().join("policy.yaml");
         std::fs::write(&spec, DOCUMENT).expect("the leader's file");
         let own = dir.path().join("standby.yaml");
         std::fs::write(&own, DOCUMENT).expect("the standby's file");
-        let (mut leader, port) = first_of_the_pair(&lease, &flags(&spec));
+        let (mut leader, port) = first_under(slower(), &lease, &flags(&spec));
         let gateway = session_at(&leader).await.expect("the first replica leads");
         let mut standby = Replica::start_on(
             "fleet-standby",
             (STANDBY, port),
             Lease::File(&lease),
-            ElectionSettings::default(),
+            slower(),
             &flags(&own),
         )
         .expect("the standby starts");
@@ -910,9 +1010,9 @@ async fn a_promoted_standby_whose_file_lags_keeps_the_document_it_followed() {
         drop(gateway);
         leader.kill().expect("the kill");
         leader.exited().expect("a killed leader is gone");
-        let gateway = session_at(&standby)
+        let gateway = session_behind_a_kill(&standby, slower())
             .await
-            .expect("the standby leads inside the room");
+            .expect("the standby leads inside the room behind the dead leader's hold");
         tokio::time::sleep(3 * POLL).await;
         let held = document(&mut door)
             .await
@@ -938,11 +1038,15 @@ async fn a_promoted_standby_whose_file_lags_keeps_the_document_it_followed() {
 /// met well inside its bound. The leader lets the lease go and answers once
 /// it leads no more, and the standby takes the lease under a higher term.
 /// The replica that stepped down then refuses the call: it does not lead.
+///
+/// The pair runs under the slower timing ([`slower`]): the call asks the
+/// first replica while it leads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head() {
     let case = async {
         let dir = tempfile::tempdir().expect("a temp dir");
-        let lease = dir.path().join("lease");
+        let folder = replicas::lease_dir();
+        let lease = folder.path().join("lease");
         let spec = dir.path().join("policy.yaml");
         std::fs::write(&spec, DOCUMENT).expect("the leader's file");
         let flags = flags(&spec);
@@ -950,7 +1054,7 @@ async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head()
         std::fs::write(&own, DOCUMENT).expect("the standby's file");
         let following = self::flags(&own);
 
-        let (mut leader, port) = first_of_the_pair(&lease, &flags);
+        let (mut leader, port) = first_under(slower(), &lease, &flags);
         let gateway = session_at(&leader).await.expect("the first replica leads");
         let led = gateway.term_floor();
         drop(gateway);
@@ -958,7 +1062,7 @@ async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head()
             "fleet-standby",
             (STANDBY, port),
             Lease::File(&lease),
-            ElectionSettings::default(),
+            slower(),
             &following,
         )
         .expect("the standby starts");
@@ -997,10 +1101,9 @@ async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head()
         // at the head.
         let wait = Duration::from_secs(30);
         let asked = Instant::now();
-        let down = proto::StepDownRequest {
-            successor: String::new(),
-            wait_ms: 30_000,
-        };
+        let mut down = proto::StepDownRequest::default();
+        down.successor = String::new();
+        down.wait_ms = 30_000;
         let answered = door.step_down(stating(down)).await;
         let answered = answered.expect("the leader steps down");
         assert_eq!(answered.into_inner(), proto::Ack::default());
@@ -1023,6 +1126,553 @@ async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head()
         assert_eq!(refused.code(), Code::FailedPrecondition);
 
         drop(promoted);
+        for replica in [&mut leader, &mut standby] {
+            replica.terminate().expect("the stop's signal");
+            let stopped = replica.exited().expect("the replica stops");
+            assert!(stopped.success(), "a clean stop: {stopped}");
+        }
+    };
+    tokio::time::timeout(CASE, Box::pin(case))
+        .await
+        .expect("the case ends inside its outer bound");
+}
+
+/// A request in flight crosses a change of leader. The gateway's link took
+/// a single's lease at the leader and reported its dispatch. The leader is
+/// told to step down, and the link dials the standby: the pages behind its
+/// hello list the lease. The standby that took the lead restores it. Its
+/// welcome counts one, its operator reads the lease dispatched on the
+/// worker the pick named, and the report of the request's end ends it
+/// there.
+///
+/// The pair runs under the slower timing ([`slower`]): the case asks the
+/// first replica while it leads. The link stands at that replica before
+/// the second one starts, so the second finds the lease held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_in_flight_keeps_its_lease_at_the_standby_that_takes_the_lead() {
+    let case = async {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let folder = replicas::lease_dir();
+        let lease = folder.path().join("lease");
+        let spec = dir.path().join("policy.yaml");
+        std::fs::write(&spec, DOCUMENT).expect("the leader's file");
+        let flags = flags(&spec);
+        let own = dir.path().join("standby.yaml");
+        std::fs::write(&own, DOCUMENT).expect("the standby's file");
+        let following = self::flags(&own);
+
+        // The first replica leads alone, and the gateway's link stands at
+        // it. The second then starts at an address of its own, finds the
+        // lease held and follows the leader's log.
+        let (mut leader, port) = first_under(slower(), &lease, &flags);
+        let asked = Instant::now();
+        let link = loop {
+            match Link::connect(dialed(&leader), GATEWAY).await {
+                Ok(link) => break link,
+                Err(refused) => assert!(
+                    asked.elapsed() < ROOM,
+                    "the first replica leads inside the room: {refused}"
+                ),
+            }
+            tokio::time::sleep(PACE).await;
+        };
+        let led = link.term_floor();
+        let mut standby = Replica::start_on(
+            "fleet-standby",
+            (STANDBY, port),
+            Lease::File(&lease),
+            slower(),
+            &following,
+        )
+        .expect("the standby starts");
+        assert!(
+            standby.logs(|replica| replica.logged(FOLLOWING)).await,
+            "the standby follows its leader's log: {}",
+            standby.log()
+        );
+        let (engine, _served) = mock_engine(1).await.expect("a mock engine");
+        let channel = Channel::from_shared(format!("http://{}", leader.control))
+            .expect("a uri")
+            .connect()
+            .await
+            .expect("the control listener accepts");
+        let mut door = GrandCentralClient::new(channel);
+        let worker = through_the_door(&mut door, engine)
+            .await
+            .expect("the door takes a worker");
+        let registered = Instant::now();
+        while !applied_since(&standby, registered)
+            .await
+            .expect("the standby's metrics page")
+        {
+            assert!(
+                registered.elapsed() < ROOM,
+                "the standby applies a frame behind the registration inside the room: {}",
+                standby.log()
+            );
+            tokio::time::sleep(PACE).await;
+        }
+
+        // A request takes its lease at the leader, and its dispatch is
+        // reported.
+        let mut ask = DecideRequest::default();
+        ask.request_id = b"in-flight".to_vec();
+        ask.facts = Some({
+            let mut request_facts = RequestFacts::default();
+            request_facts.model = MODEL.to_owned();
+            request_facts.budget_micros = 5_000_000;
+            request_facts
+        });
+        let (decision, _) = link.ask(ask, ROOM).await.expect("the leader answers");
+        let (Some(Outcome::Pick(_)), [held]) = (&decision.outcome, decision.leases.as_slice())
+        else {
+            panic!("a single's pick under one lease: {decision:?}");
+        };
+        link.queue_frame(gateway_frame::Frame::Dispatched({
+            let mut dispatched = proto::Dispatched::default();
+            dispatched.lease_id = held.id;
+            dispatched.target_index = held.target_index;
+            dispatched.side = held.side;
+            dispatched.since_decision_micros = 0;
+            dispatched
+        }));
+
+        // The leader lets its lease go. The link dials the standby until
+        // it leads: the pages behind its hello list the request's lease.
+        let mut down = proto::StepDownRequest::default();
+        down.successor = String::new();
+        down.wait_ms = 30_000;
+        let answered = door.step_down(stating(down)).await;
+        answered.expect("the leader steps down");
+        let asked = Instant::now();
+        while let Err(refused) = link.redial(dialed(&standby), GATEWAY).await {
+            assert!(
+                asked.elapsed() < ROOM,
+                "the standby leads inside the room: {refused}"
+            );
+            tokio::time::sleep(PACE).await;
+        }
+        assert!(link.term_floor() > led, "a take above term {led}");
+        assert_eq!(link.welcome().leases_restored, 1);
+
+        // The new leader holds the lease as its gateway does: dispatched,
+        // on the worker the pick named.
+        let channel = Channel::from_shared(format!("http://{}", standby.control))
+            .expect("a uri")
+            .connect()
+            .await
+            .expect("the control listener accepts");
+        let mut promoted = GrandCentralClient::new(channel);
+        let rows = leases(&mut promoted)
+            .await
+            .expect("the new leader's leases");
+        let [row] = rows.as_slice() else {
+            panic!("one lease: {rows:?}");
+        };
+        assert_eq!(
+            (row.gateway_id.as_str(), row.worker_id, row.dispatched),
+            (GATEWAY, worker, true),
+            "{row:?}"
+        );
+        assert_eq!(row.lease.map(|lease| lease.id), Some(held.id), "{row:?}");
+
+        // The request ends: its report ends the lease at the new leader,
+        // over the session that stands. A report that states no class is
+        // refused: its session ends, and the lease leaves a grace period
+        // behind that.
+        link.queue_frame(gateway_frame::Frame::Completed({
+            let mut built = proto::Completed::default();
+            built.lease_id = held.id;
+            built.side = held.side;
+            built.class = proto::completed::Class::Ok.into();
+            built
+        }));
+        let ended = Instant::now();
+        while !leases(&mut promoted)
+            .await
+            .expect("the new leader's leases")
+            .is_empty()
+        {
+            assert!(
+                ended.elapsed() < ROOM,
+                "the report ends the lease inside the room"
+            );
+            tokio::time::sleep(PACE).await;
+        }
+        let closed = link.ended();
+        assert!(closed.is_none(), "the session took the report: {closed:?}");
+
+        drop(link);
+        for replica in [&mut leader, &mut standby] {
+            replica.terminate().expect("the stop's signal");
+            let stopped = replica.exited().expect("the replica stops");
+            assert!(stopped.success(), "a clean stop: {stopped}");
+        }
+    };
+    tokio::time::timeout(CASE, Box::pin(case))
+        .await
+        .expect("the case ends inside its outer bound");
+}
+
+/// A document whose one binding decides a request at either phase of a
+/// pair under the pair plan, each side in its turn.
+const PAIRED: &str = "apiVersion: smg.policy/v1\nprofiles:\n  side:\n    filter: [healthy]\n    score: []\n    pick: round-robin\nbindings:\n  - match: { phase: [prefill, decode] }\n    plan: pd-pair\n    profiles: { prefill: side, decode: side }\n";
+
+/// A pair in flight crosses a change of leader. The gateway's link took a
+/// pair's lease at the leader, a side for its prefill and one for its
+/// decode, and reported both dispatches. The leader is told to step down,
+/// and the link dials the standby: the pages behind its hello list both
+/// sides. The standby that took the lead restores the pair. Its welcome
+/// counts two, its operator reads each side dispatched on the worker the
+/// pick named, and the reports of the two ends end the lease there.
+///
+/// The pair runs under the slower timing ([`slower`]), as the single's
+/// case does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pair_in_flight_keeps_both_sides_at_the_standby_that_takes_the_lead() {
+    let case = async {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let folder = replicas::lease_dir();
+        let lease = folder.path().join("lease");
+        let spec = dir.path().join("policy.yaml");
+        std::fs::write(&spec, PAIRED).expect("the leader's file");
+        let flags = flags(&spec);
+        let own = dir.path().join("standby.yaml");
+        std::fs::write(&own, PAIRED).expect("the standby's file");
+        let following = self::flags(&own);
+
+        let (mut leader, port) = first_under(slower(), &lease, &flags);
+        let asked = Instant::now();
+        let link = loop {
+            match Link::connect(dialed(&leader), GATEWAY).await {
+                Ok(link) => break link,
+                Err(refused) => assert!(
+                    asked.elapsed() < ROOM,
+                    "the first replica leads inside the room: {refused}"
+                ),
+            }
+            tokio::time::sleep(PACE).await;
+        };
+        let led = link.term_floor();
+        let mut standby = Replica::start_on(
+            "fleet-standby",
+            (STANDBY, port),
+            Lease::File(&lease),
+            slower(),
+            &following,
+        )
+        .expect("the standby starts");
+        assert!(
+            standby.logs(|replica| replica.logged(FOLLOWING)).await,
+            "the standby follows its leader's log: {}",
+            standby.log()
+        );
+        let channel = Channel::from_shared(format!("http://{}", leader.control))
+            .expect("a uri")
+            .connect()
+            .await
+            .expect("the control listener accepts");
+        let mut door = GrandCentralClient::new(channel);
+        // The pair's two workers: one that prefills and one that decodes.
+        let (prefills, _prefilling) = mock_engine(1).await.expect("a mock engine");
+        let (decodes, _decoding) = mock_engine(1).await.expect("a mock engine");
+        let mut workers = Vec::new();
+        let roles = [proto::Role::Prefill, proto::Role::Decode];
+        for (engine, role) in [prefills, decodes].into_iter().zip(roles) {
+            let worker = through_the_door_as(&mut door, engine, role).await;
+            workers.push(worker.expect("the door takes a worker"));
+        }
+        let registered = Instant::now();
+        while !applied_since(&standby, registered)
+            .await
+            .expect("the standby's metrics page")
+        {
+            assert!(
+                registered.elapsed() < ROOM,
+                "the standby applies a frame behind the registrations inside the room: {}",
+                standby.log()
+            );
+            tokio::time::sleep(PACE).await;
+        }
+
+        // A request takes its pair's lease at the leader, a side each, and
+        // both dispatches are reported.
+        let mut ask = DecideRequest::default();
+        ask.request_id = b"pair-in-flight".to_vec();
+        ask.facts = Some({
+            let mut request_facts = RequestFacts::default();
+            request_facts.model = MODEL.to_owned();
+            request_facts.budget_micros = 5_000_000;
+            request_facts.phase = proto::Phase::Prefill.into();
+            request_facts
+        });
+        let (decision, _) = link.ask(ask, ROOM).await.expect("the leader answers");
+        let (Some(Outcome::Pick(_)), [prefill, decode]) =
+            (&decision.outcome, decision.leases.as_slice())
+        else {
+            panic!("a pair's pick under a lease a side: {decision:?}");
+        };
+        assert_eq!(prefill.id, decode.id, "one id: {decision:?}");
+        for side in [prefill, decode] {
+            link.queue_frame(gateway_frame::Frame::Dispatched({
+                let mut dispatched = proto::Dispatched::default();
+                dispatched.lease_id = side.id;
+                dispatched.target_index = side.target_index;
+                dispatched.side = side.side;
+                dispatched.since_decision_micros = 0;
+                dispatched
+            }));
+        }
+
+        // The leader lets its lease go. The link dials the standby until
+        // it leads: the pages behind its hello list the pair's two sides.
+        let mut down = proto::StepDownRequest::default();
+        down.successor = String::new();
+        down.wait_ms = 30_000;
+        let answered = door.step_down(stating(down)).await;
+        answered.expect("the leader steps down");
+        let asked = Instant::now();
+        while let Err(refused) = link.redial(dialed(&standby), GATEWAY).await {
+            assert!(
+                asked.elapsed() < ROOM,
+                "the standby leads inside the room: {refused}"
+            );
+            tokio::time::sleep(PACE).await;
+        }
+        assert!(link.term_floor() > led, "a take above term {led}");
+        assert_eq!(link.welcome().leases_restored, 2);
+
+        // The new leader holds the pair as its gateway does: each side
+        // dispatched, on the worker the pick named for it.
+        let channel = Channel::from_shared(format!("http://{}", standby.control))
+            .expect("a uri")
+            .connect()
+            .await
+            .expect("the control listener accepts");
+        let mut promoted = GrandCentralClient::new(channel);
+        let mut rows = leases(&mut promoted)
+            .await
+            .expect("the new leader's leases");
+        rows.sort_by_key(|row| row.lease.map(|lease| lease.side));
+        let stand = |row: &proto::LeaseRow| {
+            let lease = row.lease.map(|lease| (lease.id, lease.side));
+            (lease, row.worker_id, row.dispatched)
+        };
+        let held = [prefill, decode].map(|side| Some((side.id, side.side)));
+        assert_eq!(
+            rows.iter().map(stand).collect::<Vec<_>>(),
+            [(held[0], workers[0], true), (held[1], workers[1], true)],
+            "{rows:?}"
+        );
+
+        // Each side ends: its report ends that side at the new leader,
+        // over the session that stands, and the lease leaves with the last.
+        for side in [prefill, decode] {
+            link.queue_frame(gateway_frame::Frame::Completed({
+                let mut built = proto::Completed::default();
+                built.lease_id = side.id;
+                built.side = side.side;
+                built.class = proto::completed::Class::Ok.into();
+                built
+            }));
+        }
+        let ended = Instant::now();
+        while !leases(&mut promoted)
+            .await
+            .expect("the new leader's leases")
+            .is_empty()
+        {
+            assert!(
+                ended.elapsed() < ROOM,
+                "the reports end the lease inside the room"
+            );
+            tokio::time::sleep(PACE).await;
+        }
+        let closed = link.ended();
+        assert!(closed.is_none(), "the session took the reports: {closed:?}");
+
+        drop(link);
+        for replica in [&mut leader, &mut standby] {
+            replica.terminate().expect("the stop's signal");
+            let stopped = replica.exited().expect("the replica stops");
+            assert!(stopped.success(), "a clean stop: {stopped}");
+        }
+    };
+    tokio::time::timeout(CASE, Box::pin(case))
+        .await
+        .expect("the case ends inside its outer bound");
+}
+
+/// A document whose one binding keeps a session's requests on the worker
+/// its first one took, drawn at random: the `manual` preset's rule.
+const KEYED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-smg-routing-key]\nprofiles:\n  manual:\n    filter: [healthy, not-overloaded, not-tried]\n    pick: manual\nbindings:\n  - match: { model: \"*\" }\n    profile: manual\n    sessions:\n      sticky_header: x-smg-routing-key\n      assignment: random\n      ttl_s: 14400\n      sweep_s: 60\n      inflight_cap: 65535\n";
+
+/// The sessions of the pins' case.
+const SESSIONS: u64 = 8;
+
+/// Asks `link` for a single request of the session `key` under `id`,
+/// reports its dispatch and its end, and returns the worker it was sent to.
+/// An ask with no decision tells why the link's session ended, where it
+/// did.
+async fn sent_to(link: &Link, id: String, key: u64) -> Result<u64, String> {
+    let mut ask = DecideRequest::default();
+    ask.request_id = id.into_bytes();
+    ask.facts = Some({
+        let mut request_facts = RequestFacts::default();
+        MODEL.clone_into(&mut request_facts.model);
+        request_facts.budget_micros = 5_000_000;
+        request_facts.session_key = Some({
+            let mut identity = Identity::default();
+            identity.form = Some(Form::Hash(key));
+            identity
+        });
+        request_facts
+    });
+    let answered = link.ask(ask, ROOM).await;
+    let (decision, _) = answered
+        .map_err(|none| format!("no decision: {none:?}; the session: {:?}", link.ended()))?;
+    let (Some(Outcome::Pick(pick)), [held]) = (&decision.outcome, decision.leases.as_slice())
+    else {
+        return Err(format!("no single's pick under one lease: {decision:?}"));
+    };
+    let at = usize::try_from(held.target_index).map_err(|_| "an index past the host's")?;
+    let worker = pick
+        .targets
+        .get(at)
+        .ok_or("a lease on no target of its pick")?
+        .id;
+    link.queue_frame(gateway_frame::Frame::Dispatched({
+        let mut dispatched = proto::Dispatched::default();
+        dispatched.lease_id = held.id;
+        dispatched.target_index = held.target_index;
+        dispatched.side = held.side;
+        dispatched.since_decision_micros = 0;
+        dispatched
+    }));
+    link.queue_frame(gateway_frame::Frame::Completed({
+        let mut built = proto::Completed::default();
+        built.lease_id = held.id;
+        built.side = held.side;
+        built.class = proto::completed::Class::Ok.into();
+        built
+    }));
+    Ok(worker)
+}
+
+/// A session's pin crosses a change of leader. The gateway's link sent a
+/// request of each of eight sessions at the leader, which drew each one's
+/// worker at random among three. The leader is told to step down, and the
+/// link dials the standby: the pages behind its hello list the pins. The
+/// standby that took the lead restores them, its welcome counts eight, and
+/// each session's next request goes to the worker its last one went to.
+///
+/// The pair runs under the slower timing ([`slower`]), and the link stands
+/// at the first replica before the second one starts, as in the case of
+/// the request in flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sessions_pin_follows_its_gateway_to_the_standby_that_takes_the_lead() {
+    let case = async {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let folder = replicas::lease_dir();
+        let lease = folder.path().join("lease");
+        let spec = dir.path().join("policy.yaml");
+        std::fs::write(&spec, KEYED).expect("the leader's file");
+        let flags = flags(&spec);
+        let own = dir.path().join("standby.yaml");
+        std::fs::write(&own, KEYED).expect("the standby's file");
+        let following = self::flags(&own);
+
+        // The first replica leads alone, and the gateway's link stands at
+        // it before the second starts.
+        let (mut leader, port) = first_under(slower(), &lease, &flags);
+        let asked = Instant::now();
+        let link = loop {
+            match Link::connect(dialed(&leader), GATEWAY).await {
+                Ok(link) => break link,
+                Err(refused) => assert!(
+                    asked.elapsed() < ROOM,
+                    "the first replica leads inside the room: {refused}"
+                ),
+            }
+            tokio::time::sleep(PACE).await;
+        };
+        let led = link.term_floor();
+        let mut standby = Replica::start_on(
+            "fleet-standby",
+            (STANDBY, port),
+            Lease::File(&lease),
+            slower(),
+            &following,
+        )
+        .expect("the standby starts");
+        assert!(
+            standby.logs(|replica| replica.logged(FOLLOWING)).await,
+            "the standby follows its leader's log: {}",
+            standby.log()
+        );
+        let channel = Channel::from_shared(format!("http://{}", leader.control))
+            .expect("a uri")
+            .connect()
+            .await
+            .expect("the control listener accepts");
+        let mut door = GrandCentralClient::new(channel);
+        let mut served = Vec::with_capacity(ENGINES);
+        for _ in 0..ENGINES {
+            let (engine, stop) = mock_engine(1).await.expect("a mock engine");
+            through_the_door(&mut door, engine)
+                .await
+                .expect("the door takes a worker");
+            served.push(stop);
+        }
+        let registered = Instant::now();
+        while !applied_since(&standby, registered)
+            .await
+            .expect("the standby's metrics page")
+        {
+            assert!(
+                registered.elapsed() < ROOM,
+                "the standby applies a frame behind the registrations inside the room: {}",
+                standby.log()
+            );
+            tokio::time::sleep(PACE).await;
+        }
+
+        // One request a session at the leader.
+        let mut pinned = Vec::new();
+        for key in 1..=SESSIONS {
+            let sent = sent_to(&link, format!("first-{key}"), key).await;
+            pinned.push(sent.expect("the leader places a session's request"));
+        }
+
+        // The leader lets its lease go. The link dials the standby until
+        // it leads: the pages behind its hello list each session's pin.
+        let mut down = proto::StepDownRequest::default();
+        down.successor = String::new();
+        down.wait_ms = 30_000;
+        let answered = door.step_down(stating(down)).await;
+        answered.expect("the leader steps down");
+        let asked = Instant::now();
+        while let Err(refused) = link.redial(dialed(&standby), GATEWAY).await {
+            assert!(
+                asked.elapsed() < ROOM,
+                "the standby leads inside the room: {refused}"
+            );
+            tokio::time::sleep(PACE).await;
+        }
+        assert!(link.term_floor() > led, "a take above term {led}");
+        let restored = u64::from(link.welcome().pins_restored);
+        assert_eq!(restored, SESSIONS, "{:?}", link.welcome());
+
+        // Each session's next request follows its pin at the new leader.
+        let mut followed = Vec::new();
+        for key in 1..=SESSIONS {
+            let sent = sent_to(&link, format!("next-{key}"), key).await;
+            followed.push(sent.expect("the new leader places a session's request"));
+        }
+        assert_eq!(followed, pinned, "each session on its last worker");
+
+        drop(link);
+        drop(served);
         for replica in [&mut leader, &mut standby] {
             replica.terminate().expect("the stop's signal");
             let stopped = replica.exited().expect("the replica stops");

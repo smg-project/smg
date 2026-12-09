@@ -15,12 +15,17 @@ use tower::ServiceExt;
 use super::{router, Admin, VERSION};
 use crate::{
     document::{AppliedSpec, PolicySpec},
-    engine::view::Role,
+    engine::{decision::ShadowKind, view::Role},
     service::controller::{
-        decision_slots::tests::holder,
-        metrics::{LoadTotals, Metrics},
+        decision_slots::tests::{admitted::admitting, holder},
+        metrics::{
+            tests::{count_shadows, shadowed},
+            LoadTotals, Metrics,
+        },
         readiness::{tests::fenced, Phase},
+        Controller,
     },
+    stages::registry::StageRegistry,
     store::{MemoryStore, Registrant, WorkerFacts},
 };
 
@@ -190,4 +195,113 @@ async fn the_scrape_reads_the_stores_counts_at_each_render() {
     flips.store(3, Ordering::Relaxed);
     let (_, _, body) = get(app, "/metrics").await;
     assert!(body.contains("smg_grand_central_overload_flips_total 3"));
+}
+
+/// The scrape hands the render the store whose engine counts the shadow
+/// decisions. Under a document whose binding names a shadow the endpoint
+/// shows the binding's series at zero, by the text a gateway's endpoint
+/// shows them under. A shadow a deciding thread counts is on the next
+/// scrape.
+#[tokio::test]
+async fn the_scrape_shows_the_shadow_decisions_the_stores_engine_counted() {
+    let (_elector, _phase, _steps, reader) = fenced();
+    let store = Arc::new(MemoryStore::new());
+    store.apply(shadowed(1)).expect("above the unbound start");
+    let app = router(Admin {
+        readiness: reader,
+        metrics: Arc::new(Metrics::new()),
+        loads: Arc::new(LoadTotals::default),
+        decides: Arc::default(),
+        store: Arc::clone(&store),
+        outside: Arc::new(|| [0; 2]),
+    });
+    let agreed = "smg_policy_shadow_decisions_total{binding=\"0\",side=\"single\",kind=\"agreed\"}";
+    let (_, _, scrape) = get(app.clone(), "/metrics").await;
+    assert!(scrape.contains(&format!("{agreed} 0\n")), "{scrape}");
+    count_shadows(&store, ShadowKind::Agreed, 3);
+    let (_, _, scrape) = get(app, "/metrics").await;
+    assert!(scrape.contains(&format!("{agreed} 3\n")), "{scrape}");
+}
+
+/// The page ends with the series the store's engine keeps itself. Under a
+/// document that turns an admission on those are the admission's
+/// families, by the text a gateway's endpoint shows them under, each
+/// count at zero from the first scrape. Under a document that turns none
+/// on the page holds none of them.
+#[tokio::test]
+async fn the_scrape_shows_the_families_of_an_admission_that_is_on() {
+    let (_elector, _phase, _steps, reader) = fenced();
+    let store = Arc::new(MemoryStore::new());
+    let app = router(Admin {
+        readiness: reader,
+        metrics: Arc::new(Metrics::new()),
+        loads: Arc::new(LoadTotals::default),
+        decides: Arc::default(),
+        store: Arc::clone(&store),
+        outside: Arc::new(|| [0; 2]),
+    });
+    let (_, _, scrape) = get(app.clone(), "/metrics").await;
+    assert!(!scrape.contains("smg_policy_admission_"), "{scrape}");
+
+    let load_limit = r#"{ "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
+    let spec = admitting(load_limit, r#"{ "profile": "p", "admission": "batch" }"#);
+    store.apply(spec).expect("above the unbound start");
+    let (_, _, scrape) = get(app, "/metrics").await;
+    // The spec's two names are the recorder's on a controller's page, of
+    // the spec its source keeps: the store's engine appends neither. No
+    // source is bound here, so the page holds neither name.
+    assert!(!scrape.contains("smg_policy_spec_"), "{scrape}");
+    for row in [
+        "# TYPE smg_policy_admission_requests_total counter",
+        r#"smg_policy_admission_requests_total{admission="batch",band="0",result="passed"} 0"#,
+        r#"smg_policy_admission_requests_total{admission="batch",band="0",result="would-hold"} 0"#,
+        r#"smg_policy_admission_held{admission="batch"} 0"#,
+    ] {
+        assert!(scrape.contains(row), "{row}: {scrape}");
+    }
+}
+
+/// The scrape appends what the store's engine keeps of its admissions, by
+/// the text a gateway's endpoint shows it under. Under a document whose
+/// admission states a limit the endpoint shows the limit's two families
+/// from the first scrape. A document with no admission adds no row.
+#[tokio::test]
+async fn the_scrape_shows_the_limits_the_stores_engine_counts() {
+    let (_elector, _phase, _steps, reader) = fenced();
+    let store = Arc::new(MemoryStore::new());
+    let app = router(Admin {
+        readiness: reader,
+        metrics: Arc::new(Metrics::new()),
+        loads: Arc::new(LoadTotals::default),
+        decides: Arc::default(),
+        store: Arc::clone(&store),
+        outside: Arc::new(|| [0; 2]),
+    });
+    let family = "smg_policy_admission_rate_limit_requests_total";
+    let (_, _, scrape) = get(app.clone(), "/metrics").await;
+    assert!(!scrape.contains(family), "no admission, no row: {scrape}");
+
+    let written = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "turns": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": { "batch": {
+            "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }]
+        } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "turns", "admission": "batch" }]
+    }"#;
+    let document: PolicySpec = serde_json::from_str(written).expect("a well-formed document");
+    let digest = document.digest().expect("the document digests");
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let limited = AppliedSpec::validate_digested(&document, digest, &catalog, &[]);
+    let applied = store.apply(limited.expect("a controller takes limits alone"));
+    applied.expect("above the unbound start");
+    let (_, _, scrape) = get(app, "/metrics").await;
+    let kind = format!("# TYPE {family} counter\n");
+    assert!(scrape.contains(&kind), "{scrape}");
+    let passed = format!("{family}{{admission=\"batch\",rate_limit=\"0\",result=\"passed\"}} 0\n");
+    assert!(scrape.contains(&passed), "{scrape}");
+    let counters =
+        "smg_policy_admission_rate_limit_counters{admission=\"batch\",rate_limit=\"0\"} 1\n";
+    assert!(scrape.contains(counters), "{scrape}");
 }

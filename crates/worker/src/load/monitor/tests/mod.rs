@@ -4583,6 +4583,29 @@ fn the_sentinel_walks_a_rank_once_however_often_the_ended_row_names_it() {
     assert_eq!(asks(2), asks(0), "rank 2, named three times: {asked:?}");
 }
 
+/// A grouped HTTP prefill may report a routing width above the telemetry
+/// bound. Cleanup only visits publishable ranks and any actual older rows.
+#[test]
+fn a_grouped_http_workers_sentinel_uses_its_telemetry_width() {
+    let limit = i32::try_from(value_bounds::MAX_RANKS).unwrap();
+    let mut spec = crate::worker::WorkerSpec::new("http://w:1");
+    spec.dp_size = Some(value_bounds::MAX_RANKS * 2);
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::from_spec(spec).build());
+    let ended = WorkerLoadResponse {
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: limit + 2,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let asked = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    write_sentinel(&worker, Some(&ended), |_, rank, _| {
+        asked.borrow_mut().insert(rank);
+        true
+    });
+    assert_eq!(asked.into_inner(), (0..limit).chain([limit + 2]).collect());
+}
+
 /// A poll's series and its rows go out under one hold of the lock of the
 /// reports, where a record and the sentinel write theirs: nothing runs
 /// between a tick's series and its row.

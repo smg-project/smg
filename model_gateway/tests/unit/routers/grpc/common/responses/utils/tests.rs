@@ -140,7 +140,7 @@ async fn an_unstored_background_response_finishes_in_its_record_and_the_history_
         conversation_storage.clone(),
         item_storage.clone(),
         response_storage.clone(),
-        &completed_response("resp_u", &request),
+        Cow::Borrowed(&completed_response("resp_u", &request)),
         &request,
         None,
         None,
@@ -185,7 +185,7 @@ async fn an_unstored_background_response_finishes_in_its_record_and_the_history_
         conversation_storage,
         item_storage,
         response_storage.clone(),
-        &completed_response("resp_f", &foreground),
+        Cow::Borrowed(&completed_response("resp_f", &foreground)),
         &foreground,
         None,
         None,
@@ -272,7 +272,7 @@ async fn a_foreground_stored_response_whose_record_was_not_written_is_reported()
         conversation_storage.clone(),
         item_storage.clone(),
         down.clone(),
-        &completed_response("resp_s", &request),
+        Cow::Borrowed(&completed_response("resp_s", &request)),
         &request,
         None,
         None,
@@ -305,7 +305,7 @@ async fn a_foreground_stored_response_whose_record_was_not_written_is_reported()
         conversation_storage,
         item_storage,
         down,
-        &completed_response("resp_n", &unstored),
+        Cow::Borrowed(&completed_response("resp_n", &unstored)),
         &unstored,
         None,
         None,
@@ -344,7 +344,7 @@ async fn a_get_of_a_stored_response_reads_the_sampling_numbers_unwidened() {
         Arc::new(MemoryConversationStorage::new()),
         Arc::new(MemoryConversationItemStorage::new()),
         storage.clone(),
-        &completed_response("resp_g", &stored),
+        Cow::Borrowed(&completed_response("resp_g", &stored)),
         &stored,
         None,
         None,
@@ -370,7 +370,7 @@ async fn a_get_of_a_stored_response_reads_the_sampling_numbers_unwidened() {
         Arc::new(MemoryConversationStorage::new()),
         Arc::new(MemoryConversationItemStorage::new()),
         storage.clone(),
-        &completed_response("resp_q", &unstored),
+        Cow::Borrowed(&completed_response("resp_q", &unstored)),
         &unstored,
         None,
         None,
@@ -420,7 +420,7 @@ async fn a_background_result_whose_record_was_deleted_is_not_stored() {
         conversation_storage,
         item_storage.clone(),
         response_storage.clone(),
-        &completed_response("resp_d", &request),
+        Cow::Borrowed(&completed_response("resp_d", &request)),
         &request,
         None,
         None,
@@ -523,7 +523,7 @@ async fn a_retried_terminal_persist_whose_first_write_landed_links_its_items() {
         conversation_storage,
         item_storage.clone(),
         response_storage.clone(),
-        &completed_response("resp_r", &request),
+        Cow::Borrowed(&completed_response("resp_r", &request)),
         &request,
         None,
         None,
@@ -869,4 +869,57 @@ fn custom_tool_input_extracts_input_or_preserves_raw_arguments() {
     );
     assert_eq!(custom_tool_input("*** Begin Patch"), "*** Begin Patch");
     assert_eq!(custom_tool_input(""), "");
+}
+
+/// The ask for one name answers as the set of custom names does: a top-level
+/// custom tool by its own name, a custom member by its namespaced name, and
+/// no other name.
+#[test]
+fn one_custom_tool_name_is_asked_as_the_set_of_names_answers() {
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "input": "run it",
+        "tools": [
+            {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}},
+            {"type": "custom", "name": "emit"},
+            {"type": "custom", "name": "shell.literal"},
+            {"type": "namespace", "name": "shell", "description": "Shell tools", "tools": [
+                {"type": "custom", "name": "run"},
+                {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
+            ]},
+            {"type": "namespace", "name": "shell.deep", "description": "Dotted name", "tools": [
+                {"type": "custom", "name": "run"}
+            ]}
+        ]
+    }))
+    .unwrap();
+    let tools = request.tools.as_deref();
+    let names = custom_tool_names(tools);
+    assert_eq!(names.len(), 4, "{names:?}");
+
+    for name in [
+        "emit",
+        "shell.literal",
+        "shell.run",
+        "shell.deep.run",
+        "shell.lookup",
+        "shell.deep.lookup",
+        "lookup",
+        "run",
+        "shell",
+        "shell.",
+        "shell.deep",
+        ".run",
+        "shellrun",
+        "shell.run.",
+        "emit.run",
+        "",
+    ] {
+        assert_eq!(
+            is_custom_tool_name(tools, name),
+            names.contains(name),
+            "{name:?}"
+        );
+    }
+    assert!(!is_custom_tool_name(None, "emit"));
 }

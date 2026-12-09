@@ -11,7 +11,7 @@ use std::{
 
 use openai_protocol::{worker::TagVocabulary, UNKNOWN_MODEL_ID};
 use smg_grand_central::{
-    engine::{EncodeClasses, EncodeMember, EncoderFacts, LentList, PublishedList},
+    engine::{EncodeClasses, EncodeMember, EncoderFacts, LentList, PublishedList, RuleCell},
     store::{EncodeHandoff, EncodeOffer},
 };
 use smg_worker::{
@@ -237,9 +237,13 @@ pub struct ModelWorkerSnapshot {
     /// `routers::grpc::multimodal`, so this module depends on that one.
     media: OnceLock<MediaFacts>,
     /// What an encode request's decision reads of the encoders and the
-    /// prefills beside their lists (see [`Self::encode_columns`]): the
-    /// plain set, and the set of a request whose references carry hints.
-    encode_columns: [OnceLock<EncodeColumns>; 2],
+    /// prefills beside their lists (see [`Self::encode_columns`]): indexed by
+    /// `(hints, detail)` capability requirements.
+    encode_columns: [OnceLock<EncodeColumns>; 4],
+    /// What the encode route's rule takes of this generation's prefills
+    /// and decodes, as Grand Central keeps it: a cell a cache partition
+    /// demand (see [`Self::encode_rule`]).
+    encode_rules: [RuleCell; 4],
     /// The consistent-hash ring over the URLs of this generation's members
     /// (see [`Self::hash_ring`]).
     hash_ring: OnceLock<Arc<HashRing>>,
@@ -249,6 +253,8 @@ pub struct ModelWorkerSnapshot {
 }
 
 impl ModelWorkerSnapshot {
+    /// Wrap a `WorkerSnapshot` with empty lazy caches for pools, PD pairs,
+    /// capability summaries, and per-hint/detail encode columns.
     fn new(all: WorkerSnapshot) -> Self {
         Self {
             all,
@@ -258,7 +264,8 @@ impl ModelWorkerSnapshot {
             window_floors: std::array::from_fn(|_| OnceLock::new()),
             labels: OnceLock::new(),
             media: OnceLock::new(),
-            encode_columns: [OnceLock::new(), OnceLock::new()],
+            encode_columns: std::array::from_fn(|_| OnceLock::new()),
+            encode_rules: std::array::from_fn(|_| RuleCell::new()),
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
         }
@@ -372,9 +379,11 @@ impl ModelWorkerSnapshot {
     pub(crate) fn encode_columns(
         &self,
         hinted: bool,
+        detailed: bool,
         offer: impl Fn(&dyn Worker) -> EncodeOffer,
     ) -> &EncodeColumns {
-        self.encode_columns[usize::from(hinted)].get_or_init(|| {
+        let slot = usize::from(hinted) | (usize::from(detailed) << 1);
+        self.encode_columns[slot].get_or_init(|| {
             let encoders = self.pool(RoutingPool::GrpcEncode);
             let prefills = self.pool(RoutingPool::GrpcPrefill);
             let offers = |pool: &WorkerSnapshot| -> Vec<EncodeOffer> {
@@ -396,6 +405,18 @@ impl ModelWorkerSnapshot {
                     .any(|offer| offer.handoff == EncodeHandoff::Push),
             }
         })
+    }
+
+    /// The cell the encode route lends Grand Central beside the rule it
+    /// states for a request with items, under the cache partition demand
+    /// of number `demand`. The rule reads what a worker holds from its
+    /// construction and that demand alone, so its word of this
+    /// generation's prefills and decodes is one a demand: the engine asks
+    /// it at the first such request and keeps it here. A gateway that
+    /// starts no engine fills none. A number that has no cell lends none:
+    /// the engine then asks the rule ahead at every such request.
+    pub(crate) fn encode_rule(&self, demand: usize) -> Option<&RuleCell> {
+        self.encode_rules.get(demand)
     }
 
     /// The consistent-hash ring over the URLs of this generation's members,

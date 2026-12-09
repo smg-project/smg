@@ -20,7 +20,6 @@ from .constants import (
     DEFAULT_HOST,
     DEFAULT_ROUTER_TIMEOUT,
     ENV_SHOW_ROUTER_LOGS,
-    get_parser,
     get_zmq_engine_count,
     host_port,
     trtllm_runs_engines_own_servicer,
@@ -315,7 +314,7 @@ class Gateway:
             # worker launched (see get_zmq_engine_count).
             engine_count = get_zmq_engine_count()
             if engine_count > 1:
-                mode_args += ["--zmq-engine-count", str(engine_count)]
+                mode_args += ["--engine-count", str(engine_count)]
             self._launch(
                 mode_args=mode_args,
                 timeout=timeout,
@@ -556,10 +555,6 @@ class Gateway:
         ]
         if self.log_dir:
             cmd.extend(["--log-dir", self.log_dir])
-        # The lane's parser (E2E_PARSER); unset, the gateway keeps its default.
-        parser = get_parser()
-        if parser:
-            cmd.extend(["--parser", parser])
         return cmd
 
     def _build_cloud_args(self, cloud_backend: str, history_backend: str) -> list[str]:

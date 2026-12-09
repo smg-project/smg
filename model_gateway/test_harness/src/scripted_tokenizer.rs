@@ -1,8 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use llm_tokenizer::{
-    chat_template::ChatTemplateParams, traits::Tokenizer, Decoder, Encoder, Encoding,
-    MockTokenizer, SpecialTokens,
+    chat_template::ChatTemplateParams,
+    traits::{MediaHandling, RendererCapabilities, Tokenizer},
+    Decoder, Encoder, Encoding, MockTokenizer, SpecialTokens,
 };
 
 /// Decode the canned worker's generated tokens starting at 100 as chosen chunks.
@@ -25,6 +26,8 @@ pub struct ScriptedTokenizer {
     think_in_prefill: bool,
     /// A text that is one chunk encodes to that chunk's id ([`Self::encoding_chunks`]).
     encodes_chunks: bool,
+    /// The template writes media as text ([`Self::rendering_media_as_text`]).
+    media_as_text: bool,
 }
 
 impl ScriptedTokenizer {
@@ -46,6 +49,7 @@ impl ScriptedTokenizer {
             prompt_tail: String::new(),
             think_in_prefill: false,
             encodes_chunks: false,
+            media_as_text: false,
         }
     }
 
@@ -110,6 +114,14 @@ impl ScriptedTokenizer {
         self
     }
 
+    /// Report a template that writes media as plain text: the gateway hands a request's media
+    /// parts to the template as authored and preprocesses none of them, which a scripted model,
+    /// with no vision configuration, could not take.
+    pub fn rendering_media_as_text(mut self) -> Self {
+        self.media_as_text = true;
+        self
+    }
+
     fn ids_where(&self, pick: impl Fn(&str) -> bool) -> Vec<u32> {
         (0..self.chunks.len())
             .filter(|&index| pick(&self.chunks[index]))
@@ -160,6 +172,14 @@ impl Decoder for ScriptedTokenizer {
 impl Tokenizer for ScriptedTokenizer {
     fn think_in_prefill(&self) -> bool {
         self.think_in_prefill
+    }
+
+    fn renderer_capabilities(&self) -> RendererCapabilities {
+        let mut capabilities = RendererCapabilities::default();
+        if self.media_as_text {
+            capabilities.media_handling = MediaHandling::TemplateText;
+        }
+        capabilities
     }
 
     fn vocab_size(&self) -> usize {

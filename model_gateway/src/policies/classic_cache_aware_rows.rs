@@ -82,8 +82,8 @@ enum Matcher {
 
 /// The policy's configuration, each field in the spelling of the gateway's
 /// configuration file. A row writes a selection temperature, an overlap
-/// decay and an accounting time only where it sets one, and the policy's
-/// default stands elsewhere: zero.
+/// decay, an accounting time and the uncached credit only where it sets
+/// one, and the policy's default stands elsewhere: zero, and no credit.
 #[derive(Clone, Copy, Serialize)]
 struct Config {
     cache_threshold: f32,
@@ -98,6 +98,8 @@ struct Config {
     overlap_decay: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     selection_accounting_ttl_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balance_uncached_credit: Option<bool>,
 }
 
 /// What the router holds of a worker besides its requests and its report.
@@ -555,6 +557,7 @@ const PLAIN: Config = Config {
     selection_temperature: None,
     overlap_decay: None,
     selection_accounting_ttl_ms: None,
+    balance_uncached_credit: None,
 };
 
 /// The gateway's command line defaults where the policy's own differ: a
@@ -649,6 +652,14 @@ const MOST: [[u32; 2]; 1] = [[1000, 48]];
 /// Prompts of four blocks that share its first three and its first two.
 const THREE: [[u32; 2]; 2] = [[1000, 48], [5000, 16]];
 const TWO: [[u32; 2]; 2] = [[1000, 32], [6000, 32]];
+/// A prompt of 256 blocks, four times the load scorer's mean prefill, and
+/// its first half alone.
+const LONG: [[u32; 2]; 1] = [[1000, 4096]];
+const LONG_HEAD: [[u32; 2]; 1] = [[1000, 2048]];
+/// Prompts of 32, 128 and 192 blocks that share nothing with it.
+const OTHER_SHORT: [[u32; 2]; 1] = [[9000, 512]];
+const OTHER_HALF: [[u32; 2]; 1] = [[9000, 2048]];
+const OTHER_MOST: [[u32; 2]; 1] = [[9000, 3072]];
 /// Prompts that share nothing with it.
 const OTHER: [[u32; 2]; 1] = [[9000, 64]];
 const ANOTHER: [[u32; 2]; 1] = [[8000, 64]];
@@ -1302,6 +1313,108 @@ fn rows() -> Vec<Row> {
                 Some(usage(100)),
             ]),
             pick(&WHOLE),
+        ],
+    ));
+
+    // Under the uncached credit a pick on a holder is booked the prompt
+    // its worker still has to prefill: the prompt less the tokens the
+    // worker holds, at the load scorer's mean prefill of 1,024 tokens at
+    // the least. Any other pick is booked the whole prompt. Every worker
+    // reports an empty queue, so the bookings alone order a miss: it goes
+    // to the worker booked the least. The index names the holders, and a
+    // row with no credit stands beside each credited one.
+    let credited = Config {
+        balance_uncached_credit: Some(true),
+        ..PLAIN
+    };
+    let idle = |workers: usize| reporting(&vec![(0, 0); workers]);
+    // The holder of the whole prompt is booked the mean prefill under the
+    // credit, and the whole prompt without. The second request is a miss
+    // and goes to the other worker, booked its 2,048 tokens. The third is
+    // a miss too: it goes back to the holder under the credit alone.
+    let whole_held = vec![
+        stored(0, &LONG),
+        pick(&LONG),
+        pick(&OTHER_HALF),
+        pick(&ASIDE),
+    ];
+    rows.push(sequence_row(
+        "events-under-the-uncached-credit-a-holder-of-the-whole-prompt-is-booked-the-mean-prefill",
+        Events,
+        credited,
+        idle(2),
+        whole_held.clone(),
+    ));
+    rows.push(sequence_row(
+        "events-with-no-uncached-credit-a-holder-of-the-whole-prompt-is-booked-the-prompt",
+        Events,
+        PLAIN,
+        idle(2),
+        whole_held,
+    ));
+    // The holder of the prompt's first half is booked the other half under
+    // the credit: 2,048 tokens, under the 3,072 of the miss behind it.
+    let half_held = vec![
+        stored(0, &LONG_HEAD),
+        pick(&LONG),
+        pick(&OTHER_MOST),
+        pick(&ASIDE),
+    ];
+    rows.push(sequence_row(
+        "events-under-the-uncached-credit-a-holder-of-half-the-prompt-is-booked-the-other-half",
+        Events,
+        credited,
+        idle(2),
+        half_held.clone(),
+    ));
+    rows.push(sequence_row(
+        "events-with-no-uncached-credit-a-holder-of-half-the-prompt-is-booked-the-prompt",
+        Events,
+        PLAIN,
+        idle(2),
+        half_held,
+    ));
+    // The credit is never under the mean prefill: the holder of a whole
+    // prompt of 2,048 tokens is booked 1,024, over the 512 of the miss
+    // behind it, which takes the third request too.
+    rows.push(sequence_row(
+        "events-under-the-uncached-credit-a-booking-is-never-under-the-mean-prefill",
+        Events,
+        credited,
+        idle(2),
+        vec![
+            stored(0, &LONG_HEAD),
+            pick(&LONG_HEAD),
+            pick(&OTHER_SHORT),
+            pick(&ASIDE),
+        ],
+    ));
+    // A spill gives no prefix up: the deepest holder stands over the count
+    // gate, and the request goes to the worker that holds the prompt's
+    // first half, booked the whole prompt. The third worker reports 3,072
+    // waiting tokens and takes the miss behind it.
+    rows.push(sequence_row(
+        "events-under-the-uncached-credit-a-spill-is-booked-the-whole-prompt",
+        Events,
+        Config {
+            balance_uncached_credit: Some(true),
+            ..UNDER_THE_FLOOR
+        },
+        idle(3),
+        vec![
+            stored(0, &LONG),
+            stored(1, &LONG_HEAD),
+            Step::Loads(vec![9, 0, 0]),
+            Step::Reports(vec![
+                Some(usage(0)),
+                Some(usage(0)),
+                Some(Report {
+                    waiting_tokens: 3_072,
+                    ..usage(0)
+                }),
+            ]),
+            pick(&LONG),
+            pick(&ASIDE),
         ],
     ));
 

@@ -1518,7 +1518,7 @@ class TestServeOrchestrator:
             assert result.backend == backend
             assert result.worker_urls == [_zmq_ipc_url(31000)]
 
-    def test_build_router_args_zmq_engine_count_from_engine_dp(self):
+    def test_build_router_args_engine_count_from_engine_dp(self):
         """Engine-level --data-parallel-size groups N engines on one socket set
         for both ZMQ runtimes, so the router must await N engines."""
         from types import SimpleNamespace
@@ -1530,7 +1530,7 @@ class TestServeOrchestrator:
 
             router_args = SimpleNamespace(
                 backend="sglang",
-                zmq_engine_count=None,
+                engine_count=None,
                 disable_retries=True,
                 disable_circuit_breaker=True,
                 policy="passthrough",
@@ -1538,10 +1538,10 @@ class TestServeOrchestrator:
             with patch("smg.serve.RouterArgs.from_cli_args", return_value=router_args):
                 result = orch._build_router_args()
 
-            assert result.zmq_engine_count == 2, backend
+            assert result.engine_count == 2, backend
 
-    def test_build_router_args_zmq_engine_count_unset_without_engine_dp(self):
-        """An ungrouped ZMQ launch leaves zmq_engine_count alone (defaults to 1)."""
+    def test_build_router_args_engine_count_unset_without_engine_dp(self):
+        """An ungrouped ZMQ launch leaves engine_count alone (defaults to 1)."""
         from types import SimpleNamespace
 
         args = _make_args(backend="tokenspeed", data_parallel_size=1, connection_mode="zmq")
@@ -1550,7 +1550,7 @@ class TestServeOrchestrator:
 
         router_args = SimpleNamespace(
             backend="sglang",
-            zmq_engine_count=None,
+            engine_count=None,
             disable_retries=True,
             disable_circuit_breaker=True,
             policy="passthrough",
@@ -1558,7 +1558,7 @@ class TestServeOrchestrator:
         with patch("smg.serve.RouterArgs.from_cli_args", return_value=router_args):
             result = orch._build_router_args()
 
-        assert result.zmq_engine_count is None
+        assert result.engine_count is None
 
     def test_build_router_args_grpc_keeps_router_backend(self):
         """Off the ZMQ path the router backend stays whatever --router-backend

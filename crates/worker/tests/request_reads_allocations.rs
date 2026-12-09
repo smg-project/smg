@@ -19,7 +19,7 @@ use smg_worker::{
     identity::basic::Worker,
     load::inflight::WorkerLoadGuard,
     metrics::{handles, series},
-    test_support::{ready_worker, WorkerRegistry},
+    test_support::{ready_worker, BasicWorkerBuilder, WorkerRegistry},
 };
 
 thread_local! {
@@ -175,4 +175,25 @@ fn what_a_request_reads_does_not_grow_with_the_count_of_workers() {
         (0, 0),
         "the guard and the outcome, handles kept"
     );
+}
+
+/// The endpoint a request is sent on is joined in one allocation, and a
+/// plain, a data-parallel rank's and a trailing-slash registration all join
+/// to the same bytes.
+#[test]
+fn an_endpoint_url_is_joined_in_one_allocation() {
+    const ENDPOINT: &str = "http://127.0.0.1:20000/generate";
+    let registrations = [
+        BasicWorkerBuilder::new("http://127.0.0.1:20000").build(),
+        BasicWorkerBuilder::new("http://127.0.0.1:20000")
+            .dp_config(1, 4)
+            .build(),
+        BasicWorkerBuilder::new("http://127.0.0.1:20000/").build(),
+    ];
+    for worker in &registrations {
+        let mut endpoint = String::new();
+        let calls = calls_of(|| endpoint = worker.endpoint_url(black_box("/generate")));
+        assert_eq!(endpoint, ENDPOINT, "{}", worker.url());
+        assert_eq!(calls, 1, "the allocation calls of {}", worker.url());
+    }
 }

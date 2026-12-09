@@ -85,11 +85,19 @@
 //! under the preset and under the preset with a scorer behind its picker,
 //! share for share and rotation for rotation, each rotation from a start
 //! of its own.
+//! A ruled-pair-turn row holds such a round of pairs, placed over a prefill
+//! pool and a decode pool: the pairs the first rounds went to, and each
+//! request's share of every worker of each pool. Its replay is its own:
+//! through that one call on three roads, as a pair and as an encode
+//! request with no item and with one, share for share and rotation for
+//! rotation, a pool at a time.
 //! No row is decided differently but where its module names it. The prefix
 //! hash module holds a recorded row that a key of whole blocks cannot
 //! decide as recorded to the outcome its entry gives. The sticky rank
 //! module holds a row on which the gateway sets no rank to a rank of the
-//! worker for every request.
+//! worker for every request. The bucket module holds a row on which a
+//! worker serves its model again behind a registration it missed to the
+//! outcome its entry gives: the worker is listed at once here.
 //! The overload module replays a row of several ranks a second time with
 //! one worker object for each rank, where the load monitor judges each
 //! object by its own rank's figures, and holds the rows that answer apart
@@ -132,6 +140,7 @@ mod classic {
     pub mod power_of_two;
     pub mod prefix_hash;
     pub mod retry_wire;
+    pub mod ruled_pair_turns;
     pub mod ruled_turns;
     pub mod sticky_families;
     pub mod sticky_override;
@@ -311,7 +320,8 @@ const fn module<R: Recorded>(inline: &'static str) -> Module {
 /// rows ([`replay_sheets`]): a module added here has both. The pair
 /// index's rows pick nothing, so its module brings its own replay and its
 /// own rule for a copied row. The prefix hash module brings its own replay
-/// too, which holds the rows it names apart to its entries. A rank row
+/// too, which holds the rows it names apart to its entries, and so does
+/// the bucket module. A rank row
 /// names a rank or none, so the sticky rank module brings its own replay
 /// as well, and holds a copied row whole ([`whole_row_defects`]), as the
 /// pair-select module does.
@@ -340,9 +350,17 @@ const fn module<R: Recorded>(inline: &'static str) -> Module {
 /// A ruled-turn row is a round of requests placed over and over: its
 /// module brings its own replay, through that call on two roads, and
 /// holds a copied row whole.
-const MODULES: [Module; 22] = [
+/// A ruled-pair-turn row is such a round of pairs: its module brings its
+/// own replay, through that call on three roads, and holds a copied row
+/// whole.
+const MODULES: [Module; 23] = [
     module::<classic::all_vetoed::Row>(classic::all_vetoed::INLINE),
-    module::<classic::bucket::Row>(classic::bucket::INLINE),
+    Module {
+        policy: classic::bucket::POLICY,
+        inline: classic::bucket::INLINE,
+        replay: classic::bucket::replay_rows,
+        copied: copied_row_defects,
+    },
     module::<classic::cache_aware::Row>(classic::cache_aware::INLINE),
     Module {
         policy: classic::context_window::POLICY,
@@ -423,6 +441,12 @@ const MODULES: [Module; 22] = [
         inline: classic::retry_wire::INLINE,
         replay: classic::retry_wire::replay_rows,
         copied: classic::pair_index::copied_row_defects,
+    },
+    Module {
+        policy: classic::ruled_pair_turns::POLICY,
+        inline: classic::ruled_pair_turns::INLINE,
+        replay: classic::ruled_pair_turns::replay_rows,
+        copied: whole_row_defects,
     },
     Module {
         policy: classic::ruled_turns::POLICY,
@@ -874,6 +898,24 @@ fn the_classic_media_rows_replay_answer_for_answer() {
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
+/// The media rows replay answer for answer a second way: over workers
+/// built as worker objects, each of the runtime and on the wire its row
+/// records, under the labels the row records. Each states the three facts
+/// the crate's own reading takes of it, as a controller states a worker it
+/// finds: whether it takes images, whether it processes media by
+/// reference, and whether by the gateway's own pipeline. Each fact is the
+/// one the row records. The recorded sheet replays so, whole: a row's
+/// runtime is read as the sheet spells it, and the inline rows spell
+/// tokens.
+#[test]
+fn the_classic_media_rows_replay_over_workers_a_controller_finds() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/classic/sheets");
+    let sheet = fs::read_to_string(dir.join("media_refs.json")).expect("the sheet is readable");
+    let (rows, defects) = classic::media_refs::replay_rows_found(&sheet, "the sheet");
+    assert_eq!(rows, 12, "the rows replayed over found workers");
+    assert!(defects.is_empty(), "{defects:#?}");
+}
+
 /// A replayed rule states one answer for each worker of its list. The bed
 /// refuses a rule of another length, a shorter one and a longer one, and
 /// answers a rule of the list's length by its places.
@@ -927,6 +969,14 @@ fn the_classic_context_window_rows_replay_over_workers_a_controller_finds() {
 fn the_classic_retry_wire_rows_replay_answer_for_answer() {
     let (rows, defects) = replay_sheet(classic::retry_wire::INLINE, "the inline rows");
     assert!(rows >= 8, "{rows} inline rows");
+    assert!(defects.is_empty(), "{defects:#?}");
+}
+
+#[test]
+fn the_classic_ruled_pair_turn_rows_replay_share_for_share_and_rotation_for_rotation() {
+    let inline = classic::ruled_pair_turns::INLINE;
+    let (rows, defects) = replay_sheet(inline, "the inline rows");
+    assert!(rows >= 15, "{rows} inline rows");
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
@@ -1653,6 +1703,7 @@ fn every_json_file_of_the_directory_is_a_sheet_to_answer_for() {
             "power_of_two.json",
             "prefix_hash.json",
             "retry-wire.json",
+            "ruled-pair-turns.json",
             "ruled-turns.json",
             "sticky-families.json",
             "sticky_override.json",

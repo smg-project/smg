@@ -27,11 +27,25 @@ use crate::{
 mod carrying;
 mod claims;
 mod conversion;
+mod counted;
 mod draws;
+mod kinds;
+mod retries;
 mod standing_rows;
+mod taken_up;
 mod turns;
 
 const MODEL: &str = "model-a";
+
+/// What the crate's cases read of a thread's kept rows.
+#[cfg(feature = "in-process")]
+impl KeptRows {
+    /// The rows as the last write left them: a case reads what a decision
+    /// wrote.
+    pub(crate) fn rows(&self) -> &[Candidate] {
+        &self.rows
+    }
+}
 
 fn url(at: usize) -> String {
     format!("http://worker-{at}:8000")
@@ -53,11 +67,11 @@ fn applied(preset: &str) -> AppliedSpec {
 }
 
 /// Whether a decision under `spec` may write its rows at rest, by the
-/// engine's word for the binding of [`MODEL`]
+/// engine's word for the binding a request of [`MODEL`] takes
 /// ([`Engine::rows_stand_under`]): the document's own word where it
 /// stands whole.
 fn stands_of(spec: &AppliedSpec) -> bool {
-    spec.engine().rows_stand_under(MODEL, || false)
+    spec.engine().rows_stand_under(&single(), || false)
 }
 
 /// A snapshot that holds one report a worker of `queued`, by position:
@@ -1099,4 +1113,57 @@ fn two_ranks_are_each_aged_from_their_own_sample() {
         ages_at(second_at + Duration::from_millis(5), reports),
         [Some(25), Some(5)]
     );
+}
+
+/// A list's records answer a demand that every worker of the list meets
+/// by the list's own entry, with no walk of its rows
+/// ([`PoolRecords::all_meet`]). Of three workers two state a window, the
+/// narrower of 4,096 tokens: an input of that size is met by every one,
+/// as the walk answers too, and a token more is not. The workers state
+/// two runtimes, so the entry answers for no runtime, and the walk judges
+/// each row: it keeps the two that state the number. A list that states
+/// nothing meets a demand for no fact, and none for a runtime.
+#[test]
+fn a_lists_records_answer_a_demand_every_worker_meets_with_no_walk() {
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let mut stated = [(7, 8_192), (7, 4_096), (8, 0)].into_iter();
+    let pool = PoolRecords::with_fixed_facts(&fleet(3), &spec, &clock, |_| {
+        let (runtime, window) = stated.next().expect("three workers");
+        FixedFacts {
+            demands: DemandFacts {
+                runtime,
+                window,
+                ..DemandFacts::default()
+            },
+            ..FixedFacts::default()
+        }
+    });
+    let none = Demands::default();
+    let mut kept = Vec::new();
+    let fits = Demands {
+        input_window: 4_096,
+        ..none
+    };
+    assert!(pool.all_meet(fits), "the narrowest window stated");
+    assert_eq!(pool.meeting(fits, None, &mut kept), None);
+
+    let over = Demands {
+        input_window: 4_097,
+        ..none
+    };
+    assert!(!pool.all_meet(over));
+    let unmet = pool.meeting(over, None, &mut kept);
+    assert_eq!((unmet, &kept[..]), (Some(UnmetDemand::Window), &[0, 2][..]));
+
+    let stays = Demands { runtime: 7, ..none };
+    assert!(!pool.all_meet(stays), "two runtimes: the entry states none");
+    let unmet = pool.meeting(stays, None, &mut kept);
+    assert_eq!(
+        (unmet, &kept[..]),
+        (Some(UnmetDemand::Runtime), &[0, 1][..])
+    );
+
+    let plain = PoolRecords::new(&fleet(2), &spec, &clock);
+    assert!(plain.all_meet(fits) && !plain.all_meet(stays));
 }

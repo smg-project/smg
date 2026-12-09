@@ -310,6 +310,30 @@ mod tests {
     }
 
     #[test]
+    fn text_between_two_calls_is_content_and_both_calls_are_read() {
+        let output = concat!(
+            "The first song.\n",
+            "<function name=\"spotify_play\"><param name=\"artist\">Taylor Swift</param>",
+            "<param name=\"duration\">20</param></function>\n",
+            "Then the second.\n",
+            "<function name=\"spotify_play\"><param name=\"artist\">Maroon 5</param>",
+            "<param name=\"duration\">15</param></function>"
+        );
+        let events = run(PROMPT, &[output]);
+        assert_eq!(bytes(&events), output);
+        assert_eq!(content(&events), "The first song.\n\nThen the second.\n");
+        assert_eq!(
+            arguments_of(&events, 0),
+            r#"{"artist": "Taylor Swift", "duration": 20}"#
+        );
+        assert_eq!(
+            arguments_of(&events, 1),
+            r#"{"artist": "Maroon 5", "duration": 15}"#
+        );
+        assert!(malformed(&events).is_empty());
+    }
+
+    #[test]
     fn the_table_validates() {
         minicpm5().validate().expect("a valid table");
     }

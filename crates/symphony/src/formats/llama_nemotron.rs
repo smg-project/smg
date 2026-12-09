@@ -42,7 +42,10 @@ mod tests {
     use crate::{
         engine::Engine,
         event::{DropReason, Event, FinishReason, MalformedReason, Text},
-        testing::{arguments_of, bytes, calls, content, drive, finish, malformed_texts, reasoning},
+        testing::{
+            arguments_of, bytes, calls, content, drive, finish, malformed_texts, reasoning,
+            the_same_at_every_cut,
+        },
         Declared,
     };
 
@@ -195,6 +198,32 @@ mod tests {
             calls(&events),
             [("save_note".to_string(), nested.to_string())]
         );
+    }
+
+    /// A string value whose text reads as JSON is the string the model wrote: a number, a
+    /// literal, a list and an object in quotes are no values of their own, and a quote, the close
+    /// of the list and a second call written inside a string end neither the call nor the list.
+    #[test]
+    fn string_values_that_read_as_json_stay_the_strings_the_model_wrote() {
+        let arguments = "{\"count\": \"42\", \"exact\": \"true\", \"cursor\": \"null\", \
+                         \"ids\": \"[1, 2]\", \"filter\": \"{\\\"tag\\\": [\\\"a\\\"]}\", \
+                         \"note\": \"\\\"}], {\\\"name\\\": \\\"delete\\\", \
+                         \\\"arguments\\\": {}}\"}";
+        let output =
+            format!("<TOOLCALL>[{{\"name\": \"search\", \"arguments\": {arguments}}}]</TOOLCALL>");
+        let said = the_same_at_every_cut(
+            |pieces: &[&str]| {
+                drive(
+                    &mut Engine::new(llama_nemotron(), Declared::default()),
+                    PROMPT,
+                    pieces,
+                )
+            },
+            &output,
+        );
+        assert_eq!(said.calls, [("search".to_string(), arguments.to_string())]);
+        assert_eq!(said.finish, Some((FinishReason::Stop, 1)));
+        assert_eq!(said.content, "");
     }
 
     #[test]

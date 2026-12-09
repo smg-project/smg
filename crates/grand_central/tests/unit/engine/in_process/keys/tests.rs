@@ -119,6 +119,7 @@ fn served(worker: WorkerId) -> Outcome {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     }
 }
 
@@ -475,6 +476,95 @@ fn a_sessions_pin_is_made_at_the_dispatch_and_followed_with_no_pass_over_the_lis
         "the whole pass places the key anew"
     );
     assert!(pick.targets.iter().all(|target| target.id != pinned.id));
+}
+
+/// A maker that reads a request's key sources by its model is answered
+/// the one key the model's bindings name, under a document that matches on
+/// a prompt's size: the stock table takes two bindings of the model that
+/// state rules of one header. A session's long request is placed by the
+/// whole pass and pinned at its dispatch. Its short request takes the
+/// model's other binding and follows that pin, as its next long one does:
+/// a pin is its key's within its model. Another session holds no pin.
+#[test]
+fn a_maker_that_reads_by_the_model_keeps_a_session_on_its_worker_under_two_bindings() {
+    /// A request whose maker reads its key by the model's sources.
+    struct ByModel<'a> {
+        talk: &'a [u8],
+        tokens: u32,
+        members: &'a PublishedList,
+    }
+
+    impl RequestMaker for ByModel<'_> {
+        fn model(&self) -> &str {
+            MODEL
+        }
+
+        fn make<'w>(&'w self, spec: &'w AppliedSpec) -> Request<'w> {
+            let sources = spec.key_sources_for(MODEL, Phase::Single);
+            let header = |name: &str| (name == "x-talk").then_some(self.talk);
+            let sources = sources.expect("the model's one key");
+            let keys = sources.derive_keys(header, None, None);
+            Request {
+                id: b"request",
+                facts: RequestFacts {
+                    model: MODEL,
+                    prompt_tokens: self.tokens,
+                    session_key: keys.session.map_or(Identity::NONE, |key| key.key),
+                    ..RequestFacts::default()
+                },
+                constraints: Constraints::default(),
+            }
+        }
+    }
+
+    impl LendsLists for ByModel<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::Single(self.members.lent())
+        }
+    }
+
+    let document: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},
+            "profiles":{"p":{"filter":["healthy"],"pick":"random"}},
+            "bindings":[
+                {"match":{"model":"model-a","prompt_tokens":{"min":8}},"profile":"p",
+                 "sessions":{"sticky_header":"x-talk"}},
+                {"match":{"model":"model-a"},"profile":"p",
+                 "sessions":{"sticky_header":"x-talk"}}]}"#,
+    )
+    .expect("a well-formed document");
+    let applied = AppliedSpec::validate(&document);
+    let engine = InProcess::new(applied.expect("the stock table takes one key"));
+    let list = pool(16);
+    let members = PublishedList::new(Arc::clone(&list));
+    let asks = |talk: &'static [u8], tokens| ByModel {
+        talk,
+        tokens,
+        members: &members,
+    };
+    let now = Instant::now();
+    let long = asks(b"s-1", 8);
+    let mut first =
+        DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &long, now).expect("a decision");
+    let placed = *first.decision().pick().expect("a pick");
+    assert!(matches!(placed.session_verdict, SessionVerdict::Claimed(_)));
+    let pinned = first.take(0).expect("the first target");
+    first.dispatched(now);
+    first.completed(&served(pinned.id), now);
+    drop(first);
+
+    let verdict = |talk: &'static [u8], tokens| {
+        let decided = engine.decide_under(GatewayId::LOCAL, &asks(talk, tokens), Instant::now());
+        let whole = decided.expect("an answer").whole().expect("whole").0;
+        let pick = *whole.decision.pick().expect("a pick");
+        (pick.session_verdict, targets(&whole.decision))
+    };
+    for tokens in [4, 8] {
+        let followed = (SessionVerdict::Pinned, vec![(pinned.position, pinned.id)]);
+        assert_eq!(verdict(b"s-1", tokens), followed, "{tokens} tokens");
+    }
+    let (other, _) = verdict(b"s-2", 4);
+    assert!(matches!(other, SessionVerdict::Claimed(_)), "{other:?}");
 }
 
 /// A session's pin stands across a new document: the session table is the
