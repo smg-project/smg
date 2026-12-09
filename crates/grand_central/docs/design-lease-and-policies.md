@@ -285,7 +285,9 @@ The settings still refuse three pairs:
 
 - `manual` on both sides under settings that differ as written: the two sides name two values, and the document holds one for every side;
 
-- `manual` or `consistent_hashing` on one side with `prefix_hash` on the other, where the override's header list leaves the routing key header out: the two sides then read two lists of key sources, and a binding names one.
+- `manual` or `consistent_hashing` beside `prefix_hash` where the configured list omits the routing key header.
+  The two sides read two lists of key sources and a spec names one.
+  The same limit holds across bindings.
 
 The session table takes no new key once it holds 4,194,304 keys ([the session table's size](metrics.md#the-session-tables-size) names the series that shows its count).
 A request of such a key is placed with no pin, until keys leave the table.

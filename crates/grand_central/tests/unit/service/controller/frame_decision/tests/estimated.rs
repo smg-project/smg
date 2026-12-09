@@ -45,13 +45,11 @@ fn by_estimate(held: bool) -> AppliedSpec {
     estimating(held, "")
 }
 
-/// A routing key with a target source, as a binding states it behind its
-/// profile: the three bindings of [`estimating`] name it alike.
+/// A routing key with a target source for the view of [`estimating`].
 const NUMBERED: &str = r#", "routing_key": { "sources": [
     { "header": "x-routing-key" }, { "header": "x-target", "target": true }] }"#;
 
-/// [`by_estimate`] where each of the three bindings states `key` behind
-/// its profile.
+/// [`by_estimate`] with `key` in the view.
 fn estimating(held: bool, key: &str) -> AppliedSpec {
     let (admissions, admission) = if held {
         let admissions = r#""admissions": { "batch": {
@@ -67,15 +65,15 @@ fn estimating(held: bool, key: &str) -> AppliedSpec {
         r#"{{
           "apiVersion": "smg.policy/v1",
           "generation": 1,
-          "view": {{ "max_block_hashes": 512 }},
+          "view": {{ "max_block_hashes": 512{key} }},
           "profiles": {{ "cold": {pick}, "part": {pick}, "warm": {pick} }},
           {admissions}
           "bindings": [
             {{ "match": {{ "model": "{BOOKED}", "uncached_tokens": {{ "min": 6144 }} }},
-              "profile": "cold"{key} }},
+              "profile": "cold" }},
             {{ "match": {{ "model": "{BOOKED}", "uncached_tokens": {{ "min": 2048 }} }},
-              "profile": "part"{admission}{key} }},
-            {{ "profile": "warm"{key} }}
+              "profile": "part"{admission} }},
+            {{ "profile": "warm" }}
           ]
         }}"#
     );
@@ -165,7 +163,7 @@ fn a_frame_is_decided_by_the_binding_its_estimate_finds() {
 
 /// A frame that names its worker takes no estimate: it is decided under
 /// the binding that its whole prompt finds, where its gateway read the
-/// number. Here each binding names one routing key with a target source,
+/// number. Here the view names one routing key with a target source,
 /// and the controller's index says that its one worker holds 256 blocks. A
 /// prompt of 512 blocks whose first 256 are those is estimated at 4,096
 /// tokens and goes by `part`. The same prompt with a number counts whole,

@@ -31,8 +31,9 @@ pub const MANUAL_SESSION_HEADER: &str = "x-smg-routing-key";
 /// The routing key sources of a preset whose ring places by the key, as
 /// the gateway's policy of that name reads them at its defaults: the
 /// routing key header, and for the hash ring, behind it, the two headers
-/// that tell one client from another, as client sources. `None` for every
-/// other preset: `manual` names its one header in its sessions rule, and no
+/// that tell one client from another, as client sources. The preset's
+/// document writes them under `view.routing_key`. `None` for every other
+/// preset: `manual` names its one header in its sessions rule, and no
 /// other preset's stage reads a key.
 fn preset_routing_key(name: &str) -> Option<RoutingKeySpec> {
     let header = |name: &str, client| KeySourceSpec {
@@ -81,6 +82,7 @@ impl PolicySpec {
             } else {
                 vec![]
             },
+            routing_key: preset_routing_key(name),
             ..ViewSpec::default()
         };
         let mut profiles = BTreeMap::new();
@@ -100,7 +102,6 @@ impl PolicySpec {
             plans: PlansSpec::default(),
             bindings: vec![BindingSpec {
                 profile: Some(ProfileNames::One(name.to_string())),
-                routing_key: preset_routing_key(name),
                 sessions: manual.then(|| name.to_string()),
                 ..BindingSpec::default()
             }],
@@ -133,14 +134,14 @@ impl PolicySpec {
         spec.bindings = vec![BindingSpec {
             plan: Some(PlanName::PdPair),
             profile: Some(ProfileNames::Sides(sides)),
-            // One request, one key: the sides' session sources are the one
-            // header, and the hash ring's side adds its client sources.
-            routing_key: [prefill, decode]
-                .into_iter()
-                .filter_map(preset_routing_key)
-                .max_by_key(|key| key.sources.len()),
             ..BindingSpec::default()
         }];
+        // One request, one key: the sides' session sources are the one
+        // header, and the hash ring's side adds its client sources.
+        spec.view.routing_key = [prefill, decode]
+            .into_iter()
+            .filter_map(preset_routing_key)
+            .max_by_key(|key| key.sources.len());
         Ok(spec)
     }
 

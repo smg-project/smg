@@ -308,10 +308,7 @@ fn estimate_field(at: usize) -> String {
 /// A match by the estimate is refused by the field's own path where no
 /// estimate is taken: over a catalog that does not say so, the stock one
 /// among them. Over one that says so a binding of any plan takes the
-/// field: a pair's and an encode request's, as a single's does. A field so
-/// refused makes its document no matching one: the refusal read is the
-/// field's own, ahead of a rule of an earlier binding that stands beside a
-/// match alone. Its bounds are held as a prompt size's are.
+/// field. Its bounds are held as a prompt size's are.
 #[test]
 fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
     let estimated = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first"}"#;
@@ -340,24 +337,6 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
     for plan in [pair, epd] {
         assert_eq!(lacks_in(&document(&sided(plan)), &estimating()), None);
     }
-    // A field that is refused is no match of its document. So an earlier
-    // binding's rule that stands beside a match is not asked, and the
-    // refusal read is the field's own. Beside the field where it is taken,
-    // that rule is asked as beside any match.
-    let keyed = r#"{"match":{"model":"other"},"profile":"second",
-        "routing_key":{"sources":[{"header":"x-key"}]}}"#;
-    let behind = format!("{keyed},{estimated}");
-    assert_eq!(
-        lacks_in(&document(&behind), &stock),
-        Some((estimate_field(1), "the uncached-tokens matcher"))
-    );
-    assert_eq!(
-        lacks_in(&document(&behind), &estimating()),
-        Some((
-            "bindings[0].routing_key".to_owned(),
-            "a routing key in a document that matches by a fact of the request"
-        ))
-    );
     // Bounds that cross are refused as a prompt size's are, over either
     // catalog: the field's own check stands ahead of the build's word.
     let crossed = |field: &str| {
@@ -860,10 +839,9 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
 
 /// What this build lacks beside a binding that matches by a fact of the
 /// request is refused by its own path, on whichever binding states it. A
-/// profile that reads a hash ring has its own cases ([`rings`]). Each of the
-/// four request fields is such a match, a tenant and a band under a host
-/// that states them. A canary is taken beside such a match. A pair's
-/// canary must name its profiles by side.
+/// profile that reads a hash ring has its own cases ([`rings`]). A canary
+/// is taken beside such a match. A pair's canary must name its profiles
+/// by side.
 /// A pair's that names its sides is taken beside such a match over a
 /// catalog that says a later decode's word, and refused by the canary's
 /// own word over any other. A sessions rule is taken
@@ -954,28 +932,6 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
             "a canary under the pd-pair plan"
         )
     );
-    // By whichever of the four fields the document matches: here a routing
-    // key, over a catalog that states a tenant and a band and does not say
-    // that its host keys a request by the request's own binding.
-    let keyed = r#"{"profile":"second","routing_key":{"sources":[{"rid":true}]}}"#;
-    for matcher in [
-        r#""tenant":"acme""#,
-        r#""priority":{"max":-1}"#,
-        r#""header":{"name":"x-session-id"}"#,
-    ] {
-        let asking = format!(r#"{{"match":{{{matcher}}},"profile":"first"}},{keyed}"#);
-        let mut document = document(&asking);
-        document.view.headers = vec!["x-session-id".to_owned()];
-        assert_eq!(
-            document.validate_in(&stating(), &[]).err(),
-            Some(SpecError::NotInBuild {
-                path: "bindings[1].routing_key".to_owned(),
-                what: "a routing key in a document that matches by a fact of the request",
-            }),
-            "{matcher}"
-        );
-    }
-
     let ruled = |bindings: &str| {
         let mut document = document(bindings);
         document.view.headers = vec!["x-session-id".to_owned()];
@@ -1145,157 +1101,65 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
     }
 }
 
-/// A routing key is taken beside a match on the request over a catalog
-/// that says its host keys a request by the request's own binding, on a
-/// binding that asks nothing and on the one that asks. A host that does
-/// not say the word may key a request by its model alone, and this build
-/// holds such a host's bindings to one key by their rules alone. So the
-/// stock catalog refuses the key, by the path of the binding that states
-/// it. It takes the key in a document that states no request field.
-///
-/// A target source of a key that is taken is taken with it. Beside a match
-/// by a request's estimated uncached tokens it has cases of its own
-/// ([`a_target_source_beside_an_estimate_stands_where_the_whole_prompt_finds_it`]).
+/// The view's routing key and its target source are taken under a match
+/// by prompt size and under a match by model alone. A host that keys by
+/// model reads the same block as one that keys by binding.
 #[test]
-fn a_routing_key_beside_a_request_match_is_taken_where_its_host_keys_by_the_binding() {
-    const KEY: &str = "a routing key in a document that matches by a fact of the request";
-    let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first"}"#;
-    let keyed = r#"{"profile":"second","routing_key":{"sources":[{"header":"x-routing-key"}]}}"#;
-    let asking = concat!(
-        r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first","#,
-        r#""routing_key":{"sources":[{"rid":true}]}},{"profile":"second"}"#
-    );
+fn a_views_routing_key_is_taken_beside_a_request_match() {
+    let stock = StageRegistry::builtin();
     let by_binding = StageRegistry::builtin().keying_by_binding();
-    for (bindings, path) in [
-        (format!("{sized},{keyed}"), "bindings[1].routing_key"),
-        (asking.to_owned(), "bindings[0].routing_key"),
-    ] {
-        let over = document(&bindings).validate_in(&by_binding, &[]);
-        assert!(over.is_ok(), "{bindings}: {:?}", over.err());
-        assert_eq!(
-            document(&bindings).validate().err(),
-            Some(SpecError::NotInBuild {
-                path: path.to_owned(),
-                what: KEY,
-            }),
-            "{bindings}"
-        );
-    }
-    assert!(document(keyed).validate().is_ok());
-    // A host that asks by the placing calls alone says the word in their
-    // sum: the key is taken there.
-    #[cfg(feature = "in-process")]
-    {
-        let placing = StageRegistry::builtin().asking_by_placing_calls();
-        let over = document(asking).validate_in(&placing, &[]);
-        assert!(over.is_ok(), "{:?}", over.err());
-    }
-    // A target source is taken with a key that is taken: the number a
-    // request names its worker by is read off the binding that takes the
-    // request. Where the key is refused, its refusal stands ahead of the
-    // source's. The same key validates under a match by the model alone.
-    let named = concat!(
-        r#"{"profile":"second","routing_key":{"sources":["#,
-        r#"{"header":"x-routing-key"},{"header":"x-target","target":true}]}}"#
-    );
-    let beside = format!("{sized},{named}");
-    let over = document(&beside).validate_in(&by_binding, &[]);
-    assert!(over.is_ok(), "{beside}: {:?}", over.err());
-    assert_eq!(
-        document(&beside).validate().err(),
-        Some(SpecError::NotInBuild {
-            path: "bindings[1].routing_key".to_owned(),
-            what: KEY,
-        })
-    );
-    for catalog in [&by_binding, &StageRegistry::builtin()] {
-        let alone = document(named).validate_in(catalog, &[]);
-        assert!(alone.is_ok(), "{:?}", alone.err());
-    }
-    // A host of the placing calls takes the source beside a match by the
-    // prompt's size too.
-    #[cfg(feature = "in-process")]
-    {
-        let placing = StageRegistry::builtin().asking_by_placing_calls();
-        let sized = document(&beside).validate_in(&placing, &[]);
-        assert!(sized.is_ok(), "{beside}: {:?}", sized.err());
+    for bindings in [BY_SIZE, r#"{"profile":"second"}"#] {
+        let mut document = document(bindings);
+        for key in [
+            r#"{"sources":[{"header":"x-routing-key"}]}"#,
+            r#"{"sources":[{"rid":true}]}"#,
+            r#"{"sources":[{"header":"x-routing-key"},{"header":"x-target","target":true}]}"#,
+        ] {
+            document.view.routing_key = Some(serde_json::from_str(key).expect("a routing key"));
+            for catalog in [&stock, &by_binding] {
+                let over = document.validate_in(catalog, &[]);
+                assert!(over.is_ok(), "{bindings}: {key}: {:?}", over.err());
+            }
+            #[cfg(feature = "in-process")]
+            {
+                let placing = StageRegistry::builtin().asking_by_placing_calls();
+                let over = document.validate_in(&placing, &[]);
+                assert!(over.is_ok(), "{bindings}: {key}: {:?}", over.err());
+            }
+        }
     }
 }
 
-/// A target source beside a match by a request's estimated uncached
-/// tokens, over a catalog whose host takes the estimate. The number is
-/// read off the key of the binding that a request's whole prompt finds,
-/// and a request that carries it takes no estimate. So the source is taken
-/// where each binding that the estimate can give a request names the
-/// source of the binding that the request's whole prompt finds, or none.
-///
-/// The first binding matches by the estimate, and the second takes what it
-/// leaves. Under a lower end the whole prompt finds the first, and the
-/// estimate may go on to the second: a source on the second alone, or one
-/// of another header there, is refused by its own path. Under an upper end
-/// the estimate may give the first a request whose whole prompt goes on to
-/// the second: a source on the first alone is refused. With both ends
-/// stated each of the two is refused so. Where no binding takes what the
-/// first leaves, a whole prompt over its upper end finds none: its source
-/// is refused too.
+/// The view's target source stands beside an estimate wherever the whole
+/// prompt finds a binding. A whole prompt over an upper bound can find
+/// none unless another binding takes it. The view's source is then refused
+/// by its path.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_target_source_beside_an_estimate_stands_where_the_whole_prompt_finds_it() {
     const CHOSEN: &str = "a target source chosen by a request's estimated uncached tokens";
     let placing = StageRegistry::builtin().asking_by_placing_calls();
-    // A key that reads its request's number in `header`.
-    let numbered = |header: &str| {
-        let key = r#"{"header":"x-routing-key"}"#;
-        format!(r#","routing_key":{{"sources":[{key},{{"header":"{header}","target":true}}]}}"#)
+    let numbered =
+        r#"{"sources":[{"header":"x-routing-key"},{"header":"x-target","target":true}]}"#;
+    let refused = SpecError::NotInBuild {
+        path: "view.routing_key.sources[1].target".to_owned(),
+        what: CHOSEN,
     };
-    let (target, other) = (numbered("x-target"), numbered("x-other"));
-    let (target, other) = (target.as_str(), other.as_str());
-    let plain = r#","routing_key":{"sources":[{"header":"x-routing-key"}]}"#;
-    // The first binding, within `bound`, with the text of its key.
-    let estimated = |bound: &str, key: &str| {
+    let bounds = [
+        (r#""min":8"#, false),
+        (r#""max":8"#, true),
+        (r#""min":4,"max":8"#, true),
+    ];
+    for (bound, upper) in bounds {
         let asks = format!(r#"{{"model":"m","uncached_tokens":{{{bound}}}}}"#);
-        format!(r#"{{"match":{asks},"profile":"first"{key}}}"#)
-    };
-    let refused = |at: usize| {
-        Some(SpecError::NotInBuild {
-            path: format!("bindings[{at}].routing_key.sources[1].target"),
-            what: CHOSEN,
-        })
-    };
-    let (lower, upper, both) = (r#""min":8"#, r#""max":8"#, r#""min":4,"max":8"#);
-    for (bound, first, second, lacks) in [
-        // One source on both: whichever the estimate gives the request.
-        (lower, target, target, None),
-        (upper, target, target, None),
-        (both, target, target, None),
-        // A lower end: the whole prompt finds the first.
-        (lower, target, plain, None),
-        (lower, target, "", None),
-        (lower, plain, target, refused(1)),
-        (lower, "", target, refused(1)),
-        (lower, target, other, refused(1)),
-        // An upper end: the whole prompt goes on to the second.
-        (upper, plain, target, None),
-        (upper, "", target, None),
-        (upper, target, plain, refused(0)),
-        (upper, target, "", refused(0)),
-        (upper, target, other, refused(0)),
-        // Both ends: each binding is the estimate's for some request.
-        (both, target, plain, refused(0)),
-        (both, plain, target, refused(1)),
-    ] {
-        let bindings = format!(
-            r#"{},{{"profile":"second"{second}}}"#,
-            estimated(bound, first)
-        );
-        let over = document(&bindings).validate_in(&placing, &[]);
-        assert_eq!(over.err(), lacks, "{bindings}");
-    }
-    // No binding takes what the first leaves.
-    for (bound, lacks) in [(upper, refused(0)), (both, refused(0)), (lower, None)] {
-        let alone = estimated(bound, target);
-        let over = document(&alone).validate_in(&placing, &[]);
-        assert_eq!(over.err(), lacks, "{alone}");
+        let estimated = format!(r#"{{"match":{asks},"profile":"first"}}"#);
+        for (behind, lacks) in [("", upper), (r#",{"profile":"second"}"#, false)] {
+            let mut spec = document(&format!("{estimated}{behind}"));
+            spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
+            let over = spec.validate_in(&placing, &[]);
+            let expected = lacks.then_some(&refused);
+            assert_eq!(over.err().as_ref(), expected, "{bound}{behind}");
+        }
     }
 }
 

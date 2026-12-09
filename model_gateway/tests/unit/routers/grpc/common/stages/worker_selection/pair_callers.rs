@@ -8,8 +8,8 @@
 //! labels of its own beside a match on the prompt's size, a shadow for each
 //! side beside such a match, such a shadow under a sessions rule, a
 //! canary's decode profile chosen by the prompt's size, a ring on its
-//! decode side beside such a match, a routing key of its own beside such a
-//! match, and a match on the estimate of a prompt's uncached tokens. Each
+//! decode side beside such a match, a sessions rule keyed by its own header,
+//! and a match on the estimate of a prompt's uncached tokens. Each
 //! spec is checked by the gateway's own check over its own table, and
 //! pairs are placed under it.
 
@@ -747,7 +747,7 @@ async fn a_long_prompts_pair_is_decoded_where_its_key_stands_on_the_ring() {
 
 /// A pair stage over two prefills and two decodes of [`MODEL`], under a
 /// spec whose two `pd-pair` bindings are told apart by the prompt's size
-/// and state a routing key each. A prompt of eight token ids or more is
+/// and state a sessions rule each. A prompt of eight token ids or more is
 /// keyed by the header `x-talk`, and every other pair by `x-chat`. Both
 /// bindings decode by the hash ring, from where the pair's key stands, and
 /// take their prefills in turn.
@@ -758,7 +758,7 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let sides = |header: &str| {
         format!(
             r#""plan":"pd-pair","profile":{{"prefill":"first","decode":"ring"}},
-               "routing_key":{{"sources":[{{"header":"{header}"}}]}}"#
+               "sessions":{{"sticky_header":"{header}","sides":["decode"]}}"#
         )
     };
     let text = format!(
@@ -776,12 +776,10 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (stage, registry)
 }
 
-/// A routing key that a `pd-pair` binding states beside a match on the
-/// request is read off the pair's own binding, through the stage. Each
-/// pair here carries a value under both bindings' headers. A prompt of
-/// eight token ids is decoded where the value of `x-talk` stands on the
-/// gateway's own ring of the model, and a shorter prompt where the value
-/// of `x-chat` stands: the other binding's header is no key of the pair.
+/// The stage reads the key from the sessions rule of the binding that
+/// takes the pair. Each pair here carries a value under both bindings'
+/// headers. A prompt of eight token ids is decoded where `x-talk` stands
+/// on the gateway's ring. A shorter prompt uses the value of `x-chat`.
 /// The sixteen keys of each binding take both decodes.
 #[tokio::test]
 async fn a_pair_is_decoded_where_the_key_of_its_own_binding_stands_on_the_ring() {

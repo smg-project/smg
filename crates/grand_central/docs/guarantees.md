@@ -1129,8 +1129,8 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - A profile keeps its stages where its name and its block are the same in both specs, and so are the spec's `signals` and its `view`.
 
-- One difference of the `view` keeps them too: another header list.
-  No stage is built from that list.
+- Changes confined to `view.headers` and `view.routing_key` keep the stages too.
+  The host reads both for the request.
 
 - A stage that reads a header by a place its host wrote is kept as it stands: it reads that place of the new list.
 

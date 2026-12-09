@@ -31,7 +31,7 @@ The record writer and its tests are 3,354 more.
 
 | Part | Mark | What is missing |
 |---|---|---|
-| The policy document: profiles, bindings by model, plans, a binding's shed word (`overload.shed_when_all_vetoed`) and its refusal of an overload number, routing key, sessions | **[built]** | |
+| The policy document: profiles, bindings by model, plans, a binding's shed word (`overload.shed_when_all_vetoed`) and its refusal of an overload number, `view.routing_key`, sessions | **[built]** | |
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
 | Bindings by a fact of the request: its prompt size, its estimated uncached tokens, tenant, priority or a header (`match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | [below](#what-is-missing-part-by-part) |
 | A binding that holds its workers to its `labels` | **[partly]** | [below](#what-is-missing-part-by-part) |
@@ -63,7 +63,13 @@ The record writer and its tests are 3,354 more.
 
 ### What is missing, part by part
 
-- Bindings by a fact of the request: its prompt size, its estimated uncached tokens, tenant, priority or a header (`match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority`, `match.header`): built where no second profile that reads a ring stands unnamed by every binding and by every request, no shadow names a profile that reads who holds a prompt, no routing key names a target source that an estimate its host states could choose for a request whose whole prompt finds no binding that names the same one, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
+- Bindings can match a request's `match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority` or `match.header`.
+  A second profile that reads a ring must be named by a binding or a request.
+  No shadow may name a profile that reads who holds a prompt.
+  A target source beside `match.uncached_tokens.max` requires a later binding that takes every request the bound leaves.
+  Every host that states the estimate refuses the source at `view.routing_key.sources[M].target` if a whole prompt could find no binding there.
+  Profiles that read who holds a prompt for one model's requests must read the same rows.
+  A host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`) can instead keep each profile's own table of holders.
   two bindings one model's requests can take may read a hash ring by two rules, a prompt's heads at two depths or its heads beside the routing key, and so may a binding's shadow and a profile a request names, under a host whose requests are stated the places of their own binding's profile: one that lends no ring, one that asks by the placing calls, as an SMG gateway does, and a controller, whose frame states one list by the profile that decides its request;
   what makes such a request asks its places on a lent ring of the request's own binding, a gateway keeps a frame's places by the profile that decides its request, a controller reads them by that profile too, and a shadow of another rule than its live profile is lent no ring;
   a frame states the one list that the deciding profile's word reads, the routing key's own place or the places of the prompt's heads: that profile is the request's own binding's, or the one the request names;
@@ -78,10 +84,15 @@ The record writer and its tests are 3,354 more.
   a `pd-pair` binding's shadow and an `epd` binding's stand there by side, in a host's own process and through a served controller, where no side's shadow reads who holds a prompt or a hash ring: each of a pair's decisions, an encode request's too, asks the shadows of its request's own binding;
   a document that states such a field beside what is not built there is refused as not in this build, by the path of what stands beside it;
   a sessions rule stands beside such a field on a binding of one profile, on one of the `pd-pair` plan and on one of the `epd` plan;
-  over a catalog that says its host keys a request by the request's own binding (`StageRegistry::keying_by_binding`) the bindings one request can be taken by may name two keys, and a binding of any plan may state a routing key, where the key is read off the binding that takes the request, and a decode decided after its prefill and an encode request's pass find that binding too;
-  over any other catalog they name one key, which the read by the model answers (`AppliedSpec::key_sources_for`), two of them that name two keys are refused by the later binding's `sessions` path, with the earlier binding's place, and a routing key by its own path;
-  a shadow stands there on a binding of one profile, under every catalog, and decides behind the binding the request's decision finds;
-  the gateway says the word in the sum of the placing calls (`StageRegistry::asking_by_placing_calls`), and the stock controller says it by its clients' word: a decision takes the key a client's frame states, and a client that reads a key's sources by the model states none for a model whose bindings name two keys and whose first binding asks such a fact, so no request of that model is pinned;
+  Every catalog takes `view.routing_key` beside a request match under any plan.
+  A later decode and an encode request's pass read the key sources of the binding that takes each request.
+  With `StageRegistry::keying_by_binding`, sessions rules can give different sources to bindings that can take the same request.
+  Other catalogs require the sources to agree, so `AppliedSpec::key_sources_for` can answer by model.
+  The validator refuses a difference at `bindings[N].sessions` on the later binding and names the earlier one.
+  The gateway says `keying_by_binding` through `StageRegistry::asking_by_placing_calls`, and the stock controller takes the key its client's frame states.
+  A client that reads by model states no key if the first binding asks a request fact and the bindings read different sources.
+  The controller then pins no request of that model.
+  A shadow stands there on a binding of one profile under every catalog and runs behind the binding the request finds.
   `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact: the stock controller says both, over what each client's frame states, and the gateway says the tenant and the band, with its priority scheduler on or off, of a single request, of a pair and of an encode request
 
 - A binding that holds its workers to its `labels`: built for a binding of every plan, in a host that decides through the engine over worker lists and whose catalog says so (`StageRegistry::holding_labels`): the stock controller says it;

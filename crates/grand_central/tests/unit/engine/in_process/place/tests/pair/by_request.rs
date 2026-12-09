@@ -2,8 +2,8 @@
 //! fact of the request. The call makes the request, and the binding the
 //! request takes decides the pair's first decision and names its kept
 //! record. A decode decided again on the placement finds the binding of
-//! the request it is handed, and reads that binding's sessions rule and
-//! its routing key. Where that call reads another key than the first call
+//! the request it is handed, and reads the key from the view or that
+//! binding's sessions rule. Where that call reads another key than the first call
 //! read, the request's count follows the key.
 
 use smg_worker::identity::basic::WorkerLoadGuard;
@@ -820,26 +820,23 @@ fn a_spec_put_in_force_between_a_pairs_two_calls_moves_the_count_with_the_key() 
     assert_eq!(counted, [(1, 0), (1, 1)]);
 }
 
-/// [`sized_pairs`] with a routing key on each binding, read by the headers
-/// `x-talk` and `x-chat`, in a host that keys a request by its own
-/// binding. A long prompt's key is the value of `x-talk`. Every other
-/// request's is the value of `x-chat`, else the request's own id. With a
-/// `rule`, the short prompts' binding states it beside its key: a sessions
-/// rule that names no header pins the binding's key.
+/// [`sized_pairs`] in a host that keys by the request's binding.
+/// With a short-prompt rule, the view reads `x-chat` and then the request's
+/// id. Otherwise the two sessions rules read `x-talk` and `x-chat`.
 fn keyed_pairs(rule: Option<&str>) -> &'static InProcess {
     let mut document = sized_pairs();
     document.view.headers = vec!["x-talk".to_owned(), "x-chat".to_owned()];
-    let blocks = [
-        r#"{"sources":[{"header":"x-talk"}]}"#,
-        r#"{"sources":[{"header":"x-chat"},{"rid":true}]}"#,
-    ];
-    for (binding, block) in document.bindings.iter_mut().zip(blocks) {
-        let block = serde_json::from_str(block).expect("a routing key");
-        binding.routing_key = Some(block);
-    }
     if let Some(rule) = rule {
+        let key = r#"{"sources":[{"header":"x-chat"},{"rid":true}]}"#;
+        document.view.routing_key = Some(serde_json::from_str(key).expect("a routing key"));
         let rule = serde_json::from_str(rule).expect("a sessions rule");
         document.set_rule(1, Some(rule));
+    } else {
+        for (at, header) in ["x-talk", "x-chat"].into_iter().enumerate() {
+            let rule = format!(r#"{{"sticky_header":"{header}"}}"#);
+            let rule = serde_json::from_str(&rule).expect("a sessions rule");
+            document.set_rule(at, Some(rule));
+        }
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
@@ -851,15 +848,11 @@ const BOTH: [(&str, &str); 2] = [("x-talk", "t-1"), ("x-chat", "c-1")];
 const TALK_ALONE: [(&str, &str); 1] = [("x-talk", "t-1")];
 const CHAT_ALONE: [(&str, &str); 1] = [("x-chat", "c-1")];
 
-/// A pair's routing key is read off the sources of the binding that takes
-/// its request, at each of its two calls. The first decision names the key
-/// its own binding's sources read, in their order. The other binding's
-/// header is no key of the request, and a short prompt with no `x-chat` is
-/// keyed by its own id. A decode decided again reads by the binding its
-/// own call's request takes. A call that states the request as the first
-/// call did reads the same key, and names none. A call that states a
-/// prompt of the other binding names that binding's key, where the first
-/// call read another or none.
+/// Each call reads the key from the sessions rule of the binding that
+/// takes its request. A request that carries only the other rule's header
+/// has no key. A decode call that states the same request reads the same key
+/// and names none. A call that states a prompt of the other binding names
+/// the key its rule reads, where the first call read another or none.
 #[test]
 fn a_pairs_two_calls_read_the_routing_key_of_the_binding_each_request_takes() {
     // The request's id and its headers, the prompt each call states, the
@@ -889,14 +882,7 @@ fn a_pairs_two_calls_read_the_routing_key_of_the_binding_each_request_takes() {
         ("long", &BOTH, [LONG, LONG], Some("t-1"), 0, None),
         ("short", &BOTH, [SHORT, SHORT], Some("c-1"), 1, None),
         ("plain", &CHAT_ALONE, [LONG, LONG], None, 0, None),
-        (
-            "own-id",
-            &TALK_ALONE,
-            [SHORT, SHORT],
-            Some("own-id"),
-            1,
-            None,
-        ),
+        ("other-header", &TALK_ALONE, [SHORT, SHORT], None, 1, None),
         ("cut", &BOTH, [LONG, SHORT], Some("t-1"), 0, Some("c-1")),
         ("grown", &BOTH, [SHORT, LONG], Some("c-1"), 1, Some("t-1")),
         (
@@ -921,17 +907,11 @@ fn a_pairs_two_calls_read_the_routing_key_of_the_binding_each_request_takes() {
     }
 }
 
-/// A sessions rule pins the key a pair's binding reads by its routing key,
-/// at each of the pair's two calls. Here the short prompts' binding states
-/// a rule that names no header beside its key, and the long prompts'
-/// binding states none. A session's first short request is sent on both
-/// sides, and pins its key there. Its second one asks its decode again
-/// behind the prefill's send, when the other decode holds the fewest
-/// requests: the key's pin answers the call, and the decode stays. A short
-/// request that carries the session's value under the long prompts' header
-/// alone is no request of the session, and neither is a long request of
-/// the session's headers. The decode call of each takes the decode that
-/// holds the fewest requests.
+/// The short prompts' rule pins the view's key at both calls. Its first
+/// request pins the key on both sides. Behind the second prefill's send
+/// the other decode holds fewer requests, but the pin keeps the decode.
+/// A short request with only `x-talk` carries no key. A long request
+/// takes the binding with no rule. Each takes the least loaded decode.
 #[test]
 fn a_rule_pins_a_pairs_routing_key_at_both_of_its_calls() {
     const MISNAMED: [(&str, &str); 1] = [("x-talk", "c-1")];

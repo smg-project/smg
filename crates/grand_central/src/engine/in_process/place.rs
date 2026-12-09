@@ -8,7 +8,7 @@
 //! ([`Made`]), under the document that decides:
 //!
 //! - the routing value and the client's value come from the sources the
-//!   document's binding names, read in the caller's headers and in the
+//!   request's binding reads, in the caller's headers and in the
 //!   request's own id ([`AppliedSpec::key_sources_for`]), with where the
 //!   value stands on the hash ring the caller lends
 //!   ([`PlaceRequest::ring`]). Under a document a binding of which matches
@@ -383,9 +383,9 @@ impl RequestMaker for Made<'_, '_> {
         plain_of(self.request, self.missed, self.places)
     }
 
-    // By the sources its binding names in the decision's document, read
+    // By the sources its binding reads in the decision's document, read
     // as the making reads them ([`Self::keys`]): a request its call makes
-    // with no key states none, and neither does one whose binding names no
+    // with no key states none, and neither does one whose binding reads no
     // source. What is derived here is kept for that making.
     fn states_session_key(&self, spec: &AppliedSpec) -> bool {
         let request = self.request;
@@ -401,10 +401,10 @@ impl RequestMaker for Made<'_, '_> {
         session.is_some()
     }
 
-    // By the client sources its binding names in the decision's document,
+    // By the client sources its binding reads in the decision's document,
     // read as the making reads them ([`Self::keys`]): a request its call
     // makes with no key states none, and neither does one whose binding
-    // names no source. The engine asks behind a first word that found no
+    // reads no source. The engine asks behind a first word that found no
     // routing value, under the same document, and what is found here is
     // kept for that making.
     //
@@ -1422,8 +1422,8 @@ impl InProcess {
     /// request that states a hard demand, as under every document. For
     /// a held request that decision judged the rule's workers alone.
     ///
-    /// A single request may name its worker. Under a document whose
-    /// binding names a target source
+    /// A single request may name its worker. Under a document that names
+    /// a target source
     /// ([`KeySourceSpec::target`](crate::document::spec::KeySourceSpec::target)),
     /// the header's number counts, from 0 and in the list's order, the
     /// workers of the request's list it can be sent to when the call reads
@@ -1445,9 +1445,9 @@ impl InProcess {
     /// which a named worker outranks. A header that is absent, empty or
     /// not text names no worker.
     ///
-    /// A pair may name its worker too, a side at a time. A pair's binding
-    /// names one list of sources for its two sides, and its target source
-    /// is the side's whose profile is the hash ring keyed by no prefix.
+    /// A pair may name its worker too, a side at a time. Both sides
+    /// share the spec's target header. A side reads the number where its
+    /// profile uses the hash ring keyed by no prefix.
     /// The prefill's number counts, in the prefill list's order, the
     /// prefills that can be sent to and have a partner that can, at the
     /// places the caller states for each side: those with such a partner
@@ -1491,14 +1491,13 @@ impl InProcess {
     ///
     /// An encode request may name its worker too: the number names the
     /// workers of its pair, on each side that reads it, and no encoder.
-    /// One that names no worker is placed as under any other document: a
-    /// target source its binding names costs it one lookup of that
-    /// header. One that names a worker and that the encode pass is not
-    /// laid for, with no item and its decode held to no images, is
-    /// answered as a pair that names that worker is, by the pair's own
-    /// entry. For any other the pair is counted
-    /// as a pair's is, by the same lines, and the call then asks as an
-    /// encode request's does, lent its three lists with the pair held to
+    /// One that names no worker is placed as under any other document.
+    /// A bound request reads the spec's target header once where the
+    /// view names one. One that names a worker and that the encode pass
+    /// is not laid for, with no item and its decode held to no images,
+    /// is answered by the pair's own entry. For any other the pair is
+    /// counted by the same lines, and the call asks as an encode
+    /// request's does, lent its three lists with the pair held to
     /// the places the number reached. Each side is counted among the
     /// workers that meet its part of the request's hard demands: where
     /// the request carries an item, the media's part is its encoders' to
@@ -1775,9 +1774,9 @@ fn placed_under<'a>(
         return placed_cut(own, request);
     }
     match request.lists {
-        // Whether a binding names a target source was decided when the
-        // document was applied: under one that names none, a request
-        // pays this test and no read of a header.
+        // Applying the document records whether it names a target source.
+        // Where it names none, a request pays this test and reads no
+        // header for a target.
         WorkerLists::Pair(ref lists) if own.document.spec.names_target() => {
             target::pair(own, request, lists, None)
         }

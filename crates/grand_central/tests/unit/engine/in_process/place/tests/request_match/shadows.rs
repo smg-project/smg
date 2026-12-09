@@ -188,10 +188,10 @@ fn a_request_beside_a_shadowed_binding_is_named_its_holders_by_its_own_word() {
     assert_eq!((shadowed(0), shadowed(1)), (1, 1));
 }
 
-/// A shadow stands beside a routing key and a sessions rule on a binding
-/// that asks. Here a long prompt's binding keys its requests by `x-talk`,
-/// pins the key and names a shadow, and a short prompt's names nothing. A
-/// keyed session keeps its worker turn after turn, as it does with no
+/// A shadow stands beside a sessions rule on a binding that asks.
+/// A long prompt's rule reads `x-talk` and pins the key. Its binding
+/// names a shadow. A short prompt's binding has neither rule nor shadow.
+/// A keyed session keeps its worker turn after turn, as it does with no
 /// shadow, and the shadow is counted once for each of its requests, under
 /// the binding's position. A short prompt carries no key, takes the list's
 /// turns and counts none.
@@ -202,10 +202,10 @@ fn a_shadow_beside_a_key_and_a_rule_is_counted_for_each_request_of_its_binding()
         "profiles":{
           "turns":{"filter":["healthy"],"pick":"round-robin"},
           "twin":{"filter":["healthy"],"pick":"round-robin"}},
-        "sessions":{"sticky":{"ttl_s":600}},
+        "sessions":{"sticky":{"sticky_header":"x-talk","ttl_s":600}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
-           "routing_key":{"sources":[{"header":"x-talk"}]},"sessions":"sticky",
+           "sessions":"sticky",
            "shadow":"twin"},
           {"match":{"model":"*"},"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");

@@ -273,7 +273,7 @@ fn sticky(policy: &str) -> RoutingSettings {
 }
 
 #[test]
-fn the_sides_of_a_plan_share_one_list_of_key_sources() {
+fn the_sides_of_a_spec_share_one_list_of_key_sources() {
     let pair = |prefill: &str, decode: &str| RoutingSettings {
         mode: ModeSettings::PrefillDecode {
             prefill_policy: Some(at_flag_defaults(prefill)),
@@ -283,7 +283,7 @@ fn the_sides_of_a_plan_share_one_list_of_key_sources() {
         ..config(PolicySettings::RoundRobin)
     };
 
-    // One keyed side names the binding's sources, whichever side it is.
+    // A keyed side supplies the view's sources, whichever side it is.
     for (prefill, decode) in [
         ("consistent_hashing", "least_load"),
         ("least_load", "consistent_hashing"),
@@ -304,17 +304,34 @@ fn the_sides_of_a_plan_share_one_list_of_key_sources() {
     // still reads the routing key header.
     let mut bare = pair("prefix_hash", "consistent_hashing");
     bare.routing_key_override.headers = Vec::new();
+    let clash = unsupported(
+        "policy",
+        "prefix_hash and consistent_hashing",
+        "the two sides read two lists of key sources and a spec names one",
+    );
+    assert_eq!(bare.policy_document().expect_err("two lists"), clash);
+
+    // The same two lists on separate bindings cost the plan its single
+    // binding. The pair's own plan stands, with no configured header.
+    let mut apart = pair("prefix_hash", "least_load");
+    apart.policy = PolicySettings::ConsistentHashing;
+    apart.routing_key_override.headers.clear();
+    let alone = pair_alone(&apart).expect("the pair's own document");
+    assert_eq!(apart.policy_document().as_ref(), Ok(&alone));
     assert_eq!(
-        refusal(&bare),
-        ("policy", "prefix_hash and consistent_hashing".to_string())
+        apart.left_out(&alone),
+        Ok(vec![LeftOut {
+            plans: vec![PlanName::Single],
+            refusal: Some(clash),
+        }])
     );
 
     // A manual side beside the hash ring: the two read one list of a
-    // session's sources, and the binding names the ring's whole list in
+    // session's sources, and the view names the ring's whole list in
     // its block, its client sources and its target source behind them.
     // The manual policy's rule names its side and no header, and the view
     // lists the session's header alone.
-    let ring = preset("consistent_hashing").bindings[0].routing_key.clone();
+    let ring = preset("consistent_hashing").view.routing_key;
     assert!(ring.is_some(), "the hash ring's block");
     for (prefill, decode, side) in [
         ("manual", "consistent_hashing", "prefill"),
@@ -326,7 +343,7 @@ fn the_sides_of_a_plan_share_one_list_of_key_sources() {
         let rule = document.rule(0).expect("the manual policy's rule");
         assert_eq!(rule.sides, Some(vec![side.to_string()]), "{side}");
         assert!(rule.sticky_header.is_empty() && rule.headers.is_empty());
-        assert_eq!(binding.routing_key, ring, "{side}");
+        assert_eq!(document.view.routing_key, ring, "{side}");
         assert_eq!(document.view.headers, ["x-smg-routing-key"], "{side}");
         assert_eq!(validated(&document).err(), None, "{side}");
 
@@ -353,7 +370,7 @@ fn the_sides_of_a_plan_share_one_list_of_key_sources() {
     let rule = rule.expect("the manual policy's rule");
     assert_eq!(rule.sides, Some(vec!["prefill".to_string()]));
     assert_eq!(rule.sticky_header, "x-smg-routing-key");
-    assert_eq!(document.bindings[0].routing_key, None);
+    assert_eq!(document.view.routing_key, None);
     assert_eq!(validated(&document).err(), None);
     let mut bare = pair("manual", "prefix_hash");
     bare.routing_key_override.headers = Vec::new();
@@ -763,7 +780,7 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
 
     // Under the sticky override both keep the plan and their own rule:
     // the override places no manual side. The rule names no header of
-    // its own there: its key is read from the binding's sources. Behind
+    // its own there: its key is read from the view's sources. Behind
     // the named pair the main policy's single binding takes the
     // override's rule, and behind the unnamed one it keeps the manual
     // rule. The override's header list holds the routing key header, or

@@ -4879,7 +4879,7 @@ fn the_engines_routing_value_counts_the_request_on_its_worker() {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a stock preset");
     let mut source = KeySourceSpec::default();
     source.rid = true;
-    document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
     let spec = AppliedSpec::validate(&document);
     engine_on(&policies, spec.expect("a valid document"));
     let keyed = PlacementInputs {
@@ -8145,7 +8145,7 @@ pub(crate) fn keyed_pairs_on(policies: &PolicyRegistry) {
     document.generation = 1;
     let mut source = KeySourceSpec::default();
     source.rid = true;
-    document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
+    document.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
     let spec = AppliedSpec::validate(&document);
     engine_on(policies, spec.expect("a valid document"));
 }

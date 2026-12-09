@@ -959,7 +959,7 @@ fn a_frame_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_
         let (store, objects, _) = fleet(preset("random", 1), stated);
         let [ahead, behind] = [proto::Phase::Prefill, proto::Phase::Decode]
             .map(|phase| served_alone(&store, &objects, wide(alone_at(4, phase)), asking, None));
-        // Under the stock hash ring document, whose binding names a target
+        // Under the stock hash ring document, whose view names a target
         // source: a frame that names its worker.
         let (store, objects, _) = fleet(preset("consistent_hashing", 1), stated);
         let mut frame = wide(frame_for(PAIRED, 5, 5));

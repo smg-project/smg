@@ -1298,7 +1298,7 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// [`Self::asked`] for a request that may name its worker. `named` is
-    /// what the target source of the request's binding answered for it
+    /// what the spec's target source answered for the request
     /// ([`KeySources::target`](crate::document::KeySources::target)), which
     /// its host reads once, where it derives the request's keys: the
     /// number, `Some(None)` for a text that is no number, and `None` for a
@@ -1404,8 +1404,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     }
 
     /// [`Self::asked_encode`] for an encode request that may name its
-    /// worker. `named` is what the target source of the request's binding
-    /// answered for it, as [`Self::asked_naming`] takes it. A request that
+    /// worker. `named` is what the spec's target source answered for the
+    /// request, as [`Self::asked_naming`] takes it. A request that
     /// names none is asked as [`Self::asked_encode`] asks it.
     ///
     /// The frame states the one number for its pair

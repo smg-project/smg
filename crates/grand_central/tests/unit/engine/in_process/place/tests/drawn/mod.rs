@@ -188,7 +188,7 @@ fn a_document_whose_every_single_place_is_drawn_asks_the_draw_first() {
     );
 
     let mut keyed = stock();
-    keyed.bindings[0].routing_key = Some(RoutingKeySpec {
+    keyed.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             header: Some("x-conversation".to_owned()),
             ..KeySourceSpec::default()

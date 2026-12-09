@@ -28,10 +28,8 @@ pub(super) const fn missed_on(side: PairSide) -> Unplaced {
     }
 }
 
-/// Adds the hash ring's target source to the one binding of `document`,
-/// as its block's last source. A binding that named no block is given the
-/// routing key header as its one source of a key first: a target source
-/// is no block alone.
+/// Adds the hash ring's target source to the view's block. A view with no
+/// block gets the routing key header first. A target alone hands no key.
 pub(super) fn names_target(document: &mut PolicySpec) {
     let keyed = || RoutingKeySpec {
         sources: vec![KeySourceSpec {
@@ -40,11 +38,11 @@ pub(super) fn names_target(document: &mut PolicySpec) {
         }],
         strip_lineage: false,
     };
-    let block = document.bindings[0].routing_key.get_or_insert_with(keyed);
+    let block = document.view.routing_key.get_or_insert_with(keyed);
     block.sources.push(target_source());
 }
 
-/// The preset `name` with the target source in its binding.
+/// The preset `name` with the target source in its view.
 fn naming(name: &str) -> &'static InProcess {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;

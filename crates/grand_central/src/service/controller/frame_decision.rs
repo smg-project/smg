@@ -45,9 +45,9 @@
 //! ([`decide_alone`]).
 //!
 //! A frame decided over one list may name its request's worker by a number
-//! (`DecideRequest.named_worker`), under a binding that names a target
-//! source: its decision is held to the place of the worker that number
-//! reaches, counted as the one call counts it in a host's own process
+//! (`DecideRequest.named_worker`) if the spec names a target source and
+//! a binding takes the request. Its decision is held to the worker the
+//! number reaches. The count is the same as in a host's own process
 //! ([`decide_named`]). A pair's frame may state the number too, one for
 //! its two sides: its decision is held to the places the pair's count
 //! reaches, or counts the decode's number itself ([`decide_named_pair`]).
@@ -572,10 +572,11 @@ thread_local! {
 ///
 /// A frame over no list takes no estimate, and neither does one that
 /// names its worker: each is matched by its whole prompt. A worker's
-/// number is read off the key of the binding that the request's whole
-/// prompt finds, where the frame is made and here, and the frame is
-/// decided under that binding. The validator refuses a target source that
-/// the estimate could choose where the whole prompt finds another binding.
+/// number comes from the spec's target source if the whole prompt finds
+/// a binding where the frame is made. The controller also looks up the
+/// binding by the whole prompt. The validator refuses the target source
+/// if a binding caps the estimate and no later binding covers all the
+/// requests it leaves.
 ///
 /// What was taken waits with the calling thread for the sample of this
 /// decision ([`estimate_taken`]).
@@ -958,8 +959,8 @@ fn booked(
 struct Named<'a> {
     /// The number the frame states (`DecideRequest.named_worker`).
     number: u32,
-    /// The phase the frame is decided at: its binding's target source is
-    /// the one the number was read under.
+    /// The phase at which to look up the frame's binding and count the
+    /// workers its request can reach.
     phase: Phase,
     /// The workers of the one list the frame is decided over, in the
     /// list's order.
@@ -1014,12 +1015,11 @@ struct Named<'a> {
 ///   key ([`FrameRequest::unkeyed`]), and its pick's lease counts for no
 ///   session.
 ///
-/// Under a spec whose binding for the frame names no target source the
-/// number is not read, and the frame is decided as one that names no
-/// worker: its host read the number under another document. The frame's
-/// binding is the one that takes its request ([`taker_sources`]): the one
-/// binding of its model, or, under a spec that matches by a fact of the
-/// request, the binding the frame's own facts find.
+/// If the spec names no target source or no binding takes the frame, the
+/// controller decides it as a frame that names no worker. Its host may
+/// have read the number under another spec. The frame finds its binding
+/// by its model or, where a binding matches by a fact of the request,
+/// by the frame's own facts ([`taker_sources`]).
 ///
 /// Out of line and cold: a frame that names no worker holds no part of it.
 ///
@@ -1822,12 +1822,11 @@ fn decided<const NAMES: bool>(
 /// names its worker by under `spec`, the prefill's and then the decode's:
 /// those whose profile is the plain hash ring
 /// ([`Engine::names_worker_on`](crate::engine::framework::Engine::names_worker_on)).
-/// Neither under a spec whose binding for the frame names no target
-/// source: the frame's host read the number under another document. The
-/// binding is the one that takes the frame's request ([`taker_sources`]):
-/// its place stands beside the sides where the frame's own facts found it,
-/// for what the pair's count asks of that binding later. `find` is that
-/// lookup's.
+/// Neither if the spec names no target source or no binding takes the
+/// frame. Its host may have read the number under another spec. The
+/// pair's count also needs the binding's place when the frame's own
+/// facts find it. [`taker_sources`] returns that place beside the sources.
+/// `find` supplies the lookup.
 #[cold]
 fn sides_named(
     spec: &AppliedSpec,
@@ -1853,10 +1852,9 @@ fn sides_named(
 /// Where it finds no one binding, under a document a binding of which
 /// matches by a fact of the request, the frame's own facts find the
 /// binding ([`found_by`], which `find` asks), and its place is answered
-/// beside its sources. Under a spec no binding of which names a target
-/// source nothing is found: the frame pays one test there. No estimate is
-/// stated for that find: a worker's number is read off the key of the
-/// binding that the request's whole prompt finds.
+/// beside its sources. That lookup by the frame runs only if the spec
+/// names a target source. It uses the whole prompt. A request that finds
+/// no binding reads no source.
 fn taker_sources<'s>(
     spec: &'s AppliedSpec,
     frame: &Checked,
@@ -1909,13 +1907,12 @@ fn found_by(
 /// any pair's decode.
 ///
 /// The binding is the one that takes the call's own request under that
-/// spec ([`sides_named`]): a decode call is a request of its own, held to
-/// the number only where the binding its own facts find names a target
-/// source. A call whose facts find a binding that names none is decided
-/// again, as a call that leaves the number out is, though its pair's
-/// first frame named its worker. A host's own asking call sends no such
-/// call: under a spec that matches by a fact of the request, its frame of
-/// a pair that names its decode states no later decode
+/// spec ([`sides_named`]). A call that finds no binding reads no source.
+/// If its spec names no target or its decode side does not use the plain
+/// hash ring, it is decided again as a call that leaves the number out.
+/// Its pair's first frame may have named a worker. Under a spec that
+/// matches by a fact of the request, a host's own asking call sends no
+/// later decode when its pair names the decode
 /// ([`InProcess::place_asked`](crate::engine::in_process::InProcess::place_asked)).
 /// The frame's lists are read onto `buffers` for that find alone: a call
 /// whose model one binding answers for reads none of them here.

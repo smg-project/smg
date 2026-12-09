@@ -1,7 +1,7 @@
 # Presets
 
 A *preset* is a complete policy spec under a name.
-This page shows the spec each preset builds, and the key sources its binding names.
+This page shows the spec each preset builds and where it reads a request's key.
 
 [The built-in stages](stages.md) has the stages' rules and parameters.
 [The policy spec's page](policy-spec.md) has a spec's fields outside its stages.
@@ -68,15 +68,15 @@ The [preset constructors](../src/document/spec/presets.rs) build them.
 - The plan is `pd-pair`, or `epd` with an encode side.
 
 - The binding is built anew and names no sessions rule.
-  Its routing key is the prefill's preset's or the decode's, whichever names more sources.
-  It names none where neither preset names one.
+  The view takes `routing_key` from the prefill or decode preset with more sources.
+  It omits the block where neither preset names sources for the view.
 
 - [The host's two bits](stages.md#the-hosts-two-bits) says what the two filters read.
   [Plans](policy-spec.md#plans) says how a pair is picked.
 
 ## Each preset's spec
 
-A binding's key sources say what a host reads.
+The ring presets list their sources under `view.routing_key`, and `manual` names its header in its sessions rule.
 The host resolves a key from them and supplies it: a header in a `DecideRequest` alone creates no key.
 [Keys and shadows](embedding.md#keys-and-shadows-a-hosts-calls) has the calls.
 
@@ -178,7 +178,7 @@ bindings:
 
 The scorer favors the key's owner on a hash ring, then the ring's next members.
 
-- The binding names four sources.
+- The view names four sources.
   [The request's key](policy-spec.md#the-requests-key) has the rules for each kind.
 
 - The last source names a worker by a number, under `x-smg-target-worker`.
@@ -197,6 +197,16 @@ The scorer favors the key's owner on a hash ring, then the ring's next members.
 <!-- preset: consistent_hashing -->
 ```yaml
 apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
+      - header: x-forwarded-for
+        client: true
+      - header: cookie
+        client: true
+      - header: x-smg-target-worker
+        target: true
 profiles:
   consistent_hashing:
     filter: [healthy, not-overloaded, not-tried]
@@ -205,22 +215,13 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: consistent_hashing
-    routing_key:
-      sources:
-        - header: x-smg-routing-key
-        - header: x-forwarded-for
-          client: true
-        - header: cookie
-          client: true
-        - header: x-smg-target-worker
-          target: true
 ```
 
 ### `prefix_hash`
 
 The ring places a request by its routing key, or by its prompt's prefix where it has none.
 
-- The binding names one key source: the header `x-smg-routing-key`.
+- The view names one key source, the header `x-smg-routing-key`.
 
 - A request with no such key is keyed by its prompt's prefix.
   The spec shown states no `view.boundaries`, so the depth is the stage's `prefix_tokens`: 256 tokens.
@@ -250,6 +251,10 @@ The ring places a request by its routing key, or by its prompt's prefix where it
 <!-- preset: prefix_hash -->
 ```yaml
 apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
 profiles:
   prefix_hash:
     filter: [healthy, not-overloaded, not-tried]
@@ -263,9 +268,6 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: prefix_hash
-    routing_key:
-      sources:
-        - header: x-smg-routing-key
 ```
 
 ### `manual`

@@ -6,7 +6,7 @@
 //!
 //! The cases of the module `under_controller` state a typed request's
 //! headers to a served controller. Under a spec whose two bindings state a
-//! routing key each, the controller places a chat by the key of the binding
+//! sessions rule each, the controller places a chat by the key of the binding
 //! that takes it. Under a spec that binds the bands over `default` alone,
 //! it places a chat in such a band, and a chat of another band is bound to
 //! nothing.
@@ -339,7 +339,7 @@ mod under_controller {
     /// than a busy machine needs.
     const WITHIN: Duration = Duration::from_secs(20);
 
-    /// A spec whose two `single` bindings state a routing key each, told
+    /// A spec whose two `single` bindings state a sessions rule each, told
     /// apart by a header of the request. A chat under `x-tier: talk` is
     /// keyed by the header `x-talk`, and every other chat by `x-chat`. Each
     /// binding places by the hash ring over its key.
@@ -348,9 +348,9 @@ mod under_controller {
         "profiles":{"ring":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}},
         "bindings":[
             {"match":{"model":"*","header":{"name":"x-tier","values":["talk"]}},
-             "profile":"ring","routing_key":{"sources":[{"header":"x-talk"}]}},
+             "profile":"ring","sessions":{"sticky_header":"x-talk","inflight_cap":65535}},
             {"match":{"model":"*"},
-             "profile":"ring","routing_key":{"sources":[{"header":"x-chat"}]}}]}"#;
+             "profile":"ring","sessions":{"sticky_header":"x-chat","inflight_cap":65535}}]}"#;
 
     /// The headers of the chat `n` of a row: the row's value of `x-tier`
     /// where it has one, one value under the header `kept`, the same for
@@ -427,7 +427,7 @@ mod under_controller {
         })
     }
 
-    /// Under a controller whose spec states a routing key on each of two
+    /// Under a controller whose spec states a sessions rule on each of two
     /// `single` bindings, beside a match on a header of the request, the
     /// controller places a chat of the regular route by the key of the
     /// chat's own binding. The gateway's ask states that key, read under

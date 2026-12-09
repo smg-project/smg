@@ -1,7 +1,7 @@
 //! The cases of a frame whose request names its worker by a number
 //! (`DecideRequest.named_worker`): its ask [`decide`](super::decide) as a
 //! deciding thread asks it, under the stock hash ring document, whose
-//! binding names a target source, and
+//! view names a target source, and
 //! [`decide_alone`](super::decide_alone) for a frame that stands alone. A
 //! pair's frame has its cases in a file of their own.
 
@@ -52,7 +52,7 @@ fn store_under(name: &str) -> Arc<MemoryStore> {
     store
 }
 
-/// A store under the stock hash ring document, whose one binding names a
+/// A store under the stock hash ring document, whose view names a
 /// target source.
 fn ring_store() -> Arc<MemoryStore> {
     store_under("consistent_hashing")
@@ -350,11 +350,11 @@ fn a_named_worker_its_decision_refuses_is_shed_under_target_worker() {
     assert_ne!(unnamed, order[1]);
 }
 
-/// Under a document whose binding names no target source the number is not
+/// Under a document whose view names no target source the number is not
 /// read: its host read it under another document. Sixteen frames that name
 /// one place rotate over the list, as sixteen that name none do.
 #[test]
-fn a_number_is_not_read_under_a_binding_that_names_no_target_source() {
+fn a_number_is_not_read_under_a_view_that_names_no_target_source() {
     let store = store_under("round_robin");
     let objects = holder(&store);
     for name in ["s0", "s1", "s2", "s3"] {
@@ -378,21 +378,17 @@ fn a_number_is_not_read_under_a_binding_that_names_no_target_source() {
     assert_eq!(named(None).len(), 4);
 }
 
-/// Under a spec one of whose bindings matches by a fact of the request, a
-/// frame's number is read off the binding its own facts find. A long
-/// prompt's binding names a target source and a short prompt's names none,
-/// and both place by turns. Each long prompt's frame goes to the worker at
-/// its number, and a number past the workers sheds it under
-/// `target-worker`. Sixteen short prompts' frames that name one place
-/// rotate over the list, and a number past the workers sheds none.
+/// Long and short frames take different bindings and read the same
+/// target from the view. Each goes to the worker at its number. A number
+/// past the workers sheds it under `target-worker`.
 #[test]
-fn a_frames_number_is_read_off_the_binding_its_own_facts_find() {
+fn a_frames_number_is_read_under_either_binding_its_own_facts_find() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"routing_key":{"sources":[{"header":"x-talk"},
+          {"header":"x-smg-target-worker","target":true}]}},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
-           "routing_key":{"sources":[{"header":"x-talk"},
-             {"header":"x-smg-target-worker","target":true}]}},
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns"},
           {"match":{"model":"*"},"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let catalog = StageRegistry::builtin().keying_by_binding();
@@ -421,20 +417,16 @@ fn a_frames_number_is_read_off_the_binding_its_own_facts_find() {
         });
         turns.collect()
     };
-    for (place, &worker) in (0..).zip(&order) {
-        let long = sixteen(8, place);
-        let held = long.iter().all(|answer| first(answer) == Some(worker));
-        assert!(held, "a long prompt that names {place}");
+    for tokens in [8, 7] {
+        for (place, &worker) in (0..).zip(&order) {
+            let frames = sixteen(tokens, place);
+            let held = frames.iter().all(|answer| first(answer) == Some(worker));
+            assert!(held, "{tokens} tokens, names {place}");
+        }
+        let past = sixteen(tokens, 4);
+        let missed = past.iter().all(|answer| shed_of(answer) == MISSED);
+        assert!(missed, "{tokens} tokens, past the workers");
     }
-    let past = sixteen(8, 4);
-    let missed = past.iter().all(|answer| shed_of(answer) == MISSED);
-    assert!(missed, "a long prompt past the workers");
-    let turns = |number: u32| -> BTreeSet<WorkerId> {
-        let picked = |answer: &Decision| first(answer).expect("a pick");
-        sixteen(7, number).iter().map(picked).collect()
-    };
-    assert_eq!(turns(2).len(), 4, "the number holds no short prompt");
-    assert_eq!(turns(u32::MAX).len(), 4, "and sheds none");
 }
 
 /// A frame that stands alone at a side's phase counts over the list of its

@@ -1426,31 +1426,23 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
     }
 }
 
-/// A routing key on a pair's binding stands beside a match on the request
-/// under a host that keys a request by the request's own binding: on the
-/// pair's binding that asks, and on one that asks nothing. Over the stock
-/// catalog it stays refused, by its path and in the words of every plan.
-/// A target source in a key that stands is taken with it, as on a binding
-/// of one profile, and the key's refusal stands ahead of the source's.
+/// The view's key stands beside a request match, with a target source or
+/// without one, under both the stock catalog and a host that keys by binding.
 ///
 /// A shadow on a pair's binding stands there by side, over both catalogs:
 /// on the pair's binding that asks, and on one that asks nothing. Two
 /// stay refused, each by the side's own path under the shadow: a side's
 /// shadow whose profile reads who holds a prompt, and one whose profile
-/// reads a hash ring. A pair's binding states a key and a shadow under no
+/// reads a hash ring. The view's key and the binding's shadow stand under no
 /// match, as before.
 #[test]
-fn a_pairs_routing_key_beside_a_match_stands_by_binding_and_its_shadows_by_side() {
-    const EVERY_PLAN: &str = "a routing key in a document that matches by a fact of the request";
+fn a_pair_takes_the_views_key_and_its_sides_shadows_beside_a_match() {
     const HELD: &str = "a pair's side whose shadow reads who holds a prompt in a document that matches by a fact of the request";
     const RINGED: &str = "a pair's side whose shadow reads a hash ring in a document that matches by a fact of the request";
-    const KEY: &str = r#""routing_key":{"sources":[{"rid":true}]}"#;
-    const NUMBERED: &str = r#""routing_key":{"sources":[{"rid":true},{"header":"x-smg-target-worker","target":true}]}"#;
+    const KEY: &str = r#"{"sources":[{"rid":true}]}"#;
+    const NUMBERED: &str =
+        r#"{"sources":[{"rid":true},{"header":"x-smg-target-worker","target":true}]}"#;
     const SHADOW: &str = r#""shadow":{"prefill":"first"}"#;
-    let lacks = |refused: SpecError| match refused {
-        SpecError::NotInBuild { path, what } => (path, what),
-        other => panic!("refused as {other:?}"),
-    };
     let stock = StageRegistry::builtin();
     let by_binding = StageRegistry::builtin().keying_by_binding();
     // On the pair's binding that asks, and on one that asks nothing.
@@ -1460,27 +1452,14 @@ fn a_pairs_routing_key_beside_a_match_stands_by_binding_and_its_shadows_by_side(
             format!(r#"{{{SIZED},{PAIR}}},{{"match":{{"model":"m"}},{PAIR},{stated}}}"#),
         ]
     };
-    for (at, bindings) in on_each(KEY).iter().enumerate() {
-        let validated = document(bindings).validate_in(&by_binding, &[]);
-        assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
-        let path = format!("bindings[{at}].routing_key");
-        assert_eq!(
-            lacks(refusal(bindings, &stock)),
-            (path, EVERY_PLAN),
-            "{bindings}"
-        );
-    }
-    // A key that stands names its target too. Over the stock catalog the
-    // key's own refusal stands ahead of the source's.
-    for (at, bindings) in on_each(NUMBERED).iter().enumerate() {
-        let validated = document(bindings).validate_in(&by_binding, &[]);
-        assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
-        let path = format!("bindings[{at}].routing_key");
-        assert_eq!(
-            lacks(refusal(bindings, &stock)),
-            (path, EVERY_PLAN),
-            "{bindings}"
-        );
+    let bindings = format!(r#"{{{SIZED},{PAIR}}},{{"match":{{"model":"m"}},{PAIR}}}"#);
+    for key in [KEY, NUMBERED] {
+        let mut spec = document(&bindings);
+        spec.view.routing_key = Some(serde_json::from_str(key).expect("a routing key"));
+        for catalog in [&stock, &by_binding] {
+            let validated = spec.validate_in(catalog, &[]);
+            assert!(validated.is_ok(), "{key}: {:?}", validated.err());
+        }
     }
     // A side's shadow stands on either binding, over both catalogs.
     for bindings in on_each(SHADOW) {
@@ -1505,12 +1484,14 @@ fn a_pairs_routing_key_beside_a_match_stands_by_binding_and_its_shadows_by_side(
             }
         }
     }
-    // Under no match a pair's binding states each, as before.
-    for stated in [KEY, SHADOW] {
-        let plain = format!(r#"{{"match":{{"model":"m"}},{PAIR},{stated}}}"#);
+    // A pair also takes the key alone or a shadow alone under a model match.
+    let mut keyed = document(&format!(r#"{{"match":{{"model":"m"}},{PAIR}}}"#));
+    keyed.view.routing_key = Some(serde_json::from_str(KEY).expect("a routing key"));
+    let shadowed = document(&format!(r#"{{"match":{{"model":"m"}},{PAIR},{SHADOW}}}"#));
+    for spec in [keyed, shadowed] {
         for catalog in [&stock, &by_binding] {
-            let validated = document(&plain).validate_in(catalog, &[]);
-            assert!(validated.is_ok(), "{plain}: {:?}", validated.err());
+            let validated = spec.validate_in(catalog, &[]);
+            assert!(validated.is_ok(), "{:?}", validated.err());
         }
     }
 }
@@ -1587,21 +1568,14 @@ fn a_pairs_shadow_word_is_its_requests_bindings() {
     }
 }
 
-/// The stock presets a pair's side takes beside a match on the request, by
-/// name: seven of the ten, on either side and in any two. The pair is
-/// [`PolicySpec::pair_presets`]'s, its binding stated twice: ahead for the
-/// long prompts, then for every other request. A preset whose ring
-/// places by the routing key or by a prompt's heads stands on no side
-/// there: its pair's binding names a routing key, which this catalog
-/// refuses by the key's path, whether one side names such a preset or
-/// both. A side names each of the two profiles, so the profiles' walk
-/// refuses neither, and the side itself is taken where its binding names
-/// no canary. The preset that reads who holds a prompt is refused by the
-/// side that names it. The `manual` preset's profile stands, and so does
-/// its sessions rule: the binding stated twice names one key.
+/// Nine stock presets stand on either side of a pair beside a match.
+/// The two rings may pair with themselves or a profile that reads no ring.
+/// Each side reads the same list of places, so the two ring forms cannot
+/// pair with each other. A side that reads who holds a prompt is refused.
+/// The manual preset's sessions rule stands when both bindings name it.
 #[test]
-fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
-    const KEY: &str = "a routing key in a document that matches by a fact of the request";
+fn nine_stock_presets_stand_on_a_pairs_side_beside_a_match() {
+    const RING: &str = "a pair's side whose profile reads a hash ring by another rule than its other side's in a document that matches by a fact of the request";
     const HELD: &str = "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request";
     let stock = StageRegistry::builtin();
     // What the document lacks with its first binding stated twice, ahead
@@ -1628,17 +1602,11 @@ fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
         for decode in PRESETS {
             let spec = PolicySpec::pair_presets(prefill, decode).expect("two presets");
             let document = serde_json::to_value(&spec).expect("the spec serializes");
-            // The check walks the profiles by their names, the decode
-            // side's first, and then the bindings, each by its sides in
-            // the same order. Two profiles that read a ring are each
-            // named by a side, so the walk refuses neither. A binding's
-            // routing key is noted ahead of its sides, and the pair of
-            // either ring names one: one such side or two, the key's path
-            // is refused first. Then the sides: two that read who holds a
-            // prompt are refused by the decode side.
-            let ring = |preset: &str| by_key(preset) || by_heads(preset);
-            let expected = if ring(decode) || ring(prefill) {
-                Some(("bindings[0].routing_key", KEY))
+            // Decode is checked first. A prefill that reads the ring by
+            // another rule is refused by its own path.
+            let mixed = by_key(decode) && by_heads(prefill) || by_heads(decode) && by_key(prefill);
+            let expected = if mixed {
+                Some(("bindings[0].profiles.prefill", RING))
             } else if holds(decode) {
                 Some(("bindings[0].profile.decode", HELD))
             } else if holds(prefill) {
@@ -1653,7 +1621,7 @@ fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
             taken += usize::from(expected.is_none());
         }
     }
-    assert_eq!(taken, 7 * 7);
+    assert_eq!(taken, 9 * 9 - 2);
 
     // The `manual` preset names its sessions rule in its binding. The
     // binding stated twice names one key, so the stock table takes it.

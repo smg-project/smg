@@ -387,9 +387,8 @@ async fn a_named_requests_frame_is_asked_by_its_own_binding_under_two_ring_rules
 /// host keys a request by the request's own binding and hands the engine
 /// the profile a request names. `ring` is the plain hash ring and `turns`
 /// the rotation. A prompt of eight token ids or more pairs under the first
-/// binding, which names the ring's target source, runs `own` on both sides
-/// and lets a request name its profile. Every other request pairs under
-/// the second, which is locked and whose key names no target source.
+/// binding, which runs `own` on both sides and lets a request name its
+/// profile. Every other request pairs under the locked second binding.
 fn named_by_size(own: &str) -> InProcess {
     let ring = "consistent_hashing";
     let mut document = PolicySpec::pair_presets(ring, ring).expect("presets");
@@ -403,9 +402,7 @@ fn named_by_size(own: &str) -> InProcess {
     }
     let sides = ["prefill", "decode"].map(|side| (side.to_owned(), own.to_owned()));
     document.bindings[0].profile = Some(ProfileNames::Sides(sides.into()));
-    let mut rest = document.bindings[0].clone();
-    let key = rest.routing_key.as_mut().expect("the ring's key");
-    key.sources.retain(|source| !source.target);
+    let rest = document.bindings[0].clone();
     let first = &mut document.bindings[0];
     first.matcher.prompt_tokens = Some(Bounds {
         min: Some(8),

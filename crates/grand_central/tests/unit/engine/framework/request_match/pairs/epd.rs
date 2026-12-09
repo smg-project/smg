@@ -428,26 +428,22 @@ fn an_epd_bindings_canary_stands_beside_a_match_on_the_request() {
     }
 }
 
-/// A routing key on an `epd` binding stands beside a match on the request
-/// under a host that keys a request by the request's own binding, as a
-/// pair's does: on the binding that asks, and on one that asks nothing.
-/// Over the stock catalog it stays refused, by its path and in the words
-/// of every plan. A target source in a key that stands is taken with it,
-/// and the key's refusal stands ahead of the source's.
+/// The view's key stands beside a request match, with a target source or
+/// without one, under both the stock catalog and a host that keys by binding.
 ///
 /// A shadow on an `epd` binding stands there by side, over both catalogs:
 /// on the binding that asks, and on one that asks nothing. Two stay
 /// refused, each by the side's own path under the shadow and in words
 /// that name the plan: a side's shadow whose profile reads who holds a
-/// prompt, and one whose profile reads a hash ring. An `epd` binding
-/// states a key and a shadow under no match, as before.
+/// prompt, and one whose profile reads a hash ring. The view's key and the
+/// binding's shadow also stand under no match, as before.
 #[test]
-fn an_epd_bindings_routing_key_beside_a_match_stands_by_binding_and_its_shadows_by_side() {
-    const EVERY_PLAN: &str = "a routing key in a document that matches by a fact of the request";
+fn an_epd_request_takes_the_views_key_and_its_sides_shadows_beside_a_match() {
     const HELD: &str = "a side of the epd plan whose shadow reads who holds a prompt in a document that matches by a fact of the request";
     const RINGED: &str = "a side of the epd plan whose shadow reads a hash ring in a document that matches by a fact of the request";
-    const KEY: &str = r#","routing_key":{"sources":[{"rid":true}]}"#;
-    const NUMBERED: &str = r#","routing_key":{"sources":[{"rid":true},{"header":"x-smg-target-worker","target":true}]}"#;
+    const KEY: &str = r#"{"sources":[{"rid":true}]}"#;
+    const NUMBERED: &str =
+        r#"{"sources":[{"rid":true},{"header":"x-smg-target-worker","target":true}]}"#;
     const SHADOW: &str = r#","shadow":{"prefill":"third"}"#;
     let stock = StageRegistry::builtin();
     let by_binding = StageRegistry::builtin().keying_by_binding();
@@ -462,27 +458,14 @@ fn an_epd_bindings_routing_key_beside_a_match_stands_by_binding_and_its_shadows_
             format!("{},{}", asks(""), rest(profiles, stated)),
         ]
     };
-    for (at, bindings) in on_each(KEY).iter().enumerate() {
-        let validated = document(bindings).validate_in(&by_binding, &[]);
-        assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
-        let path = format!("bindings[{at}].routing_key");
-        assert_eq!(
-            lacks(refusal(bindings, &stock)),
-            (path, EVERY_PLAN),
-            "{bindings}"
-        );
-    }
-    // A key that stands names its target too. Over the stock catalog the
-    // key's own refusal stands ahead of the source's.
-    for (at, bindings) in on_each(NUMBERED).iter().enumerate() {
-        let validated = document(bindings).validate_in(&by_binding, &[]);
-        assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
-        let path = format!("bindings[{at}].routing_key");
-        assert_eq!(
-            lacks(refusal(bindings, &stock)),
-            (path, EVERY_PLAN),
-            "{bindings}"
-        );
+    let bindings = format!("{},{}", asks(""), rest(profiles, ""));
+    for key in [KEY, NUMBERED] {
+        let mut spec = document(&bindings);
+        spec.view.routing_key = Some(serde_json::from_str(key).expect("a routing key"));
+        for catalog in [&stock, &by_binding] {
+            let validated = spec.validate_in(catalog, &[]);
+            assert!(validated.is_ok(), "{key}: {:?}", validated.err());
+        }
     }
     // A side's shadow stands on either binding, over both catalogs.
     for bindings in on_each(SHADOW) {
@@ -507,12 +490,14 @@ fn an_epd_bindings_routing_key_beside_a_match_stands_by_binding_and_its_shadows_
             }
         }
     }
-    // Under no match an `epd` binding states each, as before.
-    for stated in [KEY, SHADOW] {
-        let plain = rest(profiles, stated);
+    // An encode request also takes the key alone or a shadow alone under a model match.
+    let mut keyed = document(&rest(profiles, ""));
+    keyed.view.routing_key = Some(serde_json::from_str(KEY).expect("a routing key"));
+    let shadowed = document(&rest(profiles, SHADOW));
+    for spec in [keyed, shadowed] {
         for catalog in [&stock, &by_binding] {
-            let validated = document(&plain).validate_in(catalog, &[]);
-            assert!(validated.is_ok(), "{plain}: {:?}", validated.err());
+            let validated = spec.validate_in(catalog, &[]);
+            assert!(validated.is_ok(), "{:?}", validated.err());
         }
     }
 }

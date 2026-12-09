@@ -463,7 +463,7 @@ enum Second<'a> {
 /// its whole decision reads beside its bare facts ([`Made::bare`]), at a
 /// place whose stages and binding read no other
 /// ([`AloneAsks::Bare`]). The stages' word and the binding's are the
-/// engine's. Two things more are the document's. The binding names no
+/// engine's. Two things more are the document's. The binding reads no
 /// source of a routing value, so a request made states no key: none is
 /// counted, leased or named by its placement. And no single decision of
 /// the document reads who holds a prompt, so the lookup that names a

@@ -175,7 +175,7 @@ fn a_request_states_its_id_with_no_making() {
 fn an_explain_id_is_no_id_of_the_request_made() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.generation = 1;
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             rid: true,
             ..KeySourceSpec::default()
@@ -1059,7 +1059,7 @@ fn the_picker_is_told_the_budget_a_request_states() {
 /// What a request's maker says of its routing value ahead of its making
 /// ([`RequestMaker::states_session_key`]) is the making's own word: a value
 /// where the request made states one, and none where it states none. So
-/// for each source a document can name: a header of its `routing_key`
+/// for each source a document can name: a header of its `view.routing_key`
 /// block, the request's own id and a sessions rule's own header; for a
 /// value a source cannot hand, which is empty, past its cap or no text;
 /// and for a client's source, which hands no routing value. A request
@@ -1179,7 +1179,7 @@ fn a_making_behind_the_makers_word_reads_the_values_sources_once() {
     // A document of another generation, whose one source is another header.
     let mut other = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     other.generation = spec.generation() + 1;
-    other.bindings[0].routing_key = Some(RoutingKeySpec {
+    other.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             header: Some("x-other".to_owned()),
             ..KeySourceSpec::default()
@@ -1197,7 +1197,7 @@ fn a_making_behind_the_makers_word_reads_the_values_sources_once() {
     );
 }
 
-/// A document whose binding reads a routing value from a header and a
+/// A document that reads a routing value from a header and a
 /// client's value from two more, in order.
 fn two_clients() -> PolicySpec {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
@@ -1206,7 +1206,7 @@ fn two_clients() -> PolicySpec {
         client,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![
             header("x-conversation", false),
             header("x-client", true),
@@ -1356,7 +1356,7 @@ fn a_making_behind_the_makers_words_reads_the_clients_sources_once() {
         client,
         ..KeySourceSpec::default()
     };
-    other.bindings[0].routing_key = Some(RoutingKeySpec {
+    other.view.routing_key = Some(RoutingKeySpec {
         sources: vec![header("x-conversation", false), header("x-proxy", true)],
         strip_lineage: false,
     });

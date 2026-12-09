@@ -333,7 +333,7 @@ impl InProcess {
 /// No one binding takes its model's every request, so its model names no
 /// place, and each of those asks hands such a request on to its decision.
 ///
-/// A request that carries a number under its binding's target source
+/// A request that carries a number under the spec's target source
 /// ([`target::number`](super::target::number)) is [`placed_under`]'s,
 /// which reads a named worker first. The lookup of its name took no
 /// estimate of it, and no statement of its call takes one

@@ -1076,7 +1076,7 @@ fn a_request_that_names_its_worker_is_judged_once() {
         header: Some("x-session".to_owned()),
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![keyed, target_source()],
         strip_lineage: false,
     });

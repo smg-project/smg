@@ -20,20 +20,18 @@ const ISSUES: &str =
 /// The same rule, which issues none.
 const SILENT: &str = r#"{ "sticky_header": "x-session-id", "inflight_cap": 65535 }"#;
 
-/// A block of sources: [`HEADER`], and
-/// behind it the request's own id.
-const BEHIND_AN_ID: &str =
-    r#", "routing_key": { "sources": [{ "header": "x-session-id" }, { "rid": true }] }"#;
+/// The view reads [`HEADER`] and then the request's own id.
+const BEHIND_AN_ID: &str = r#"{ "sources": [{ "header": "x-session-id" }, { "rid": true }] }"#;
 
-/// A block whose target's header hands a
-/// session's key too. [`HEADER`] stands behind it.
-const BESIDE_A_TARGET: &str = r#", "routing_key": { "sources": [{ "header": "x-worker" },
+/// The target header also supplies a session key. [`HEADER`] stands behind it.
+const BESIDE_A_TARGET: &str = r#"{ "sources": [{ "header": "x-worker" },
     { "header": "x-worker", "target": true }, { "header": "x-session-id" }] }"#;
 
 const ISSUES_BY_KEY: &str = r#"{ "inflight_cap": 65535, "issue_session_id": true }"#;
 
-/// A spec of one binding over a rotation, with its sessions rule and key sources.
-fn spec(rule: &str, key: &str) -> PolicySpec {
+/// A spec of one binding over a rotation, which names the sessions rule
+/// `rule`.
+fn spec(rule: &str) -> PolicySpec {
     let text = format!(
         r#"{{
             "apiVersion": "smg.policy/v1",
@@ -41,7 +39,7 @@ fn spec(rule: &str, key: &str) -> PolicySpec {
             "view": {{ "headers": ["x-session-id"] }},
             "profiles": {{ "turns": {{ "filter": ["healthy"], "pick": "round-robin" }} }},
             "sessions": {{ "sticky": {rule} }},
-            "bindings": [{{ "profile": "turns", "sessions": "sticky"{key} }}]
+            "bindings": [{{ "profile": "turns", "sessions": "sticky" }}]
         }}"#
     );
     serde_json::from_str(&text).expect("the spec parses")
@@ -54,6 +52,13 @@ fn issuing(document: &PolicySpec) -> &'static InProcess {
     let catalog = StageRegistry::builtin().issuing_session_ids();
     let spec = AppliedSpec::validate_in(document, &catalog, &[]);
     hosted(InProcess::new(spec.expect("the document validates")))
+}
+
+/// A host that issues an id behind the sources of the view's key.
+fn issuing_by(key: &str) -> &'static InProcess {
+    let mut document = spec(ISSUES_BY_KEY);
+    document.view.routing_key = Some(serde_json::from_str(key).expect("the routing key parses"));
+    issuing(&document)
 }
 
 /// A request over a list, as its host states it for [`went`].
@@ -160,7 +165,7 @@ fn a_request_that_brings_no_key_is_issued_one_and_the_id_follows_its_pin() {
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
     let stated = Stated {
-        engine: issuing(&spec(ISSUES, "")),
+        engine: issuing(&spec(ISSUES)),
         list: &list,
         members: &members,
         request_id: None,
@@ -203,8 +208,8 @@ fn a_request_that_brings_no_key_is_issued_one_and_the_id_follows_its_pin() {
 fn no_id_is_issued_where_the_rule_the_host_or_the_request_hands_none() {
     let own = [(OWN, "request-1")];
     let empty = [(OWN, "")];
-    let silent = hosted(engine_of(&spec(SILENT, "")));
-    let issues = || issuing(&spec(ISSUES, ""));
+    let silent = hosted(engine_of(&spec(SILENT)));
+    let issues = || issuing(&spec(ISSUES));
     let rows: [(&'static InProcess, &dyn HeaderRead, bool); 4] = [
         (silent, &own, true),
         (issues(), &own, false),
@@ -248,7 +253,7 @@ fn one_own_id_is_one_session_id_at_every_call() {
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
     let stated = Stated {
-        engine: issuing(&spec(ISSUES, "")),
+        engine: issuing(&spec(ISSUES)),
         list: &list,
         members: &members,
         request_id: None,
@@ -287,7 +292,7 @@ fn one_own_id_is_one_session_id_at_every_call() {
     assert_eq!(pins(stated.engine), 2, "a pin an own id");
 }
 
-/// The id is read behind every source of the binding's key. Under a block
+/// The id is read behind every source of the view's key. Under a block
 /// that reads the request's own id behind its header, a request that
 /// states an id of its own keys by it and is issued nothing. The same
 /// request that states none is issued one, of the own id its host holds
@@ -296,7 +301,7 @@ fn one_own_id_is_one_session_id_at_every_call() {
 fn an_id_is_issued_behind_every_source_of_the_key() {
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
-    let engine = issuing(&spec(ISSUES_BY_KEY, BEHIND_AN_ID));
+    let engine = issuing_by(BEHIND_AN_ID);
     let held = [(OWN, "request-7")];
     let own = Stated {
         engine,
@@ -335,7 +340,7 @@ fn an_issued_id_comes_back_under_no_header_that_names_a_worker() {
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
     let stated = Stated {
-        engine: issuing(&spec(ISSUES_BY_KEY, BESIDE_A_TARGET)),
+        engine: issuing_by(BESIDE_A_TARGET),
         list: &list,
         members: &members,
         request_id: None,
@@ -520,7 +525,7 @@ fn a_request_lent_no_value_keeps_its_one_pick_under_a_rule_that_issues() {
 fn the_engine_says_whether_its_document_issues_ids() {
     let catalog = StageRegistry::builtin().issuing_session_ids();
     let under = |rules: &str, generation: u64| {
-        let mut document = spec(rules, "");
+        let mut document = spec(rules);
         document.generation = generation;
         AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates")
     };
@@ -544,7 +549,7 @@ const LONG_HEADER: &str = "x-long-session";
 /// of eight token ids or more keys by [`LONG_HEADER`], and every other
 /// request by [`HEADER`].
 fn two_headers() -> PolicySpec {
-    let mut document = spec(ISSUES, "");
+    let mut document = spec(ISSUES);
     document.view.headers.push(LONG_HEADER.to_owned());
     let mut long = document.bindings[0].clone();
     long.matcher.prompt_tokens = Some(Bounds {
@@ -592,7 +597,7 @@ fn an_answer_says_the_id_its_request_was_issued_under_the_taking_bindings_header
         assert_eq!(answer.issued_session_header(), Some(header));
         answers.push((answer, header));
     }
-    let mut silent = self::spec(SILENT, "");
+    let mut silent = self::spec(SILENT);
     silent.generation = 2;
     let silent = AppliedSpec::validate_in(&silent, &catalog, &[]);
     let applied = engine.apply(silent.expect("the document validates"));
@@ -613,7 +618,7 @@ fn an_answer_says_the_id_its_request_was_issued_under_the_taking_bindings_header
 /// host's own pick stays one, and tells the engine nothing.
 #[test]
 fn an_answer_whose_request_was_issued_no_id_stands_as_it_was() {
-    let engine = issuing(&spec(ISSUES, ""));
+    let engine = issuing(&spec(ISSUES));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let brought = [(HEADER, "conv-1"), (OWN, "request-1")];
@@ -635,28 +640,6 @@ fn an_answer_whose_request_was_issued_no_id_stands_as_it_was() {
     let picked = Placed::from(Arc::clone(&list[0])).issuing(&unasked);
     assert!(!picked.tells_end(), "an answer of the host's own pick");
     assert_eq!(picked.issued_session(), None);
-}
-
-/// A spec of two bindings that each issue an id under a block of sources,
-/// one header each. A prompt of eight token ids or more keys by
-/// [`LONG_HEADER`], and every other request by [`HEADER`].
-fn two_blocks() -> PolicySpec {
-    let text = r#"{
-        "apiVersion": "smg.policy/v1",
-        "generation": 1,
-        "view": { "headers": ["x-session-id", "x-long-session"] },
-        "profiles": { "turns": { "filter": ["healthy"], "pick": "round-robin" } },
-        "sessions": { "sticky": { "inflight_cap": 65535, "issue_session_id": true } },
-        "bindings": [
-            { "match": { "prompt_tokens": { "min": 8 } }, "profile": "turns",
-              "routing_key": { "sources": [{ "header": "x-long-session" }] },
-              "sessions": "sticky" },
-            { "profile": "turns",
-              "routing_key": { "sources": [{ "header": "x-session-id" }] },
-              "sessions": "sticky" }
-        ]
-    }"#;
-    serde_json::from_str(text).expect("the spec parses")
 }
 
 /// Where a request of `tokens` with `headers` went, the routing key its
@@ -688,7 +671,7 @@ fn went_by_size(
 }
 
 /// An id is issued beside a match on a fact of the request too, under the
-/// block of sources of the binding that takes the request. A host that
+/// sessions rule of the binding that takes the request. A host that
 /// keys a request by the request's own binding and issues ids takes such a
 /// spec: two bindings that each issue an id behind one header of their
 /// own, the first for the long prompts. A long request that brings no key
@@ -698,11 +681,11 @@ fn went_by_size(
 /// and is issued nothing. Under the other binding's header it is no key of
 /// the request, which is issued an id of its own.
 #[test]
-fn an_id_is_issued_under_the_block_of_the_binding_that_takes_the_request() {
+fn an_id_is_issued_under_the_rule_of_the_binding_that_takes_the_request() {
     let catalog = StageRegistry::builtin()
         .keying_by_binding()
         .issuing_session_ids();
-    let spec = AppliedSpec::validate_in(&two_blocks(), &catalog, &[]);
+    let spec = AppliedSpec::validate_in(&two_headers(), &catalog, &[]);
     let engine = hosted(InProcess::new(spec.expect("the document validates")));
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));

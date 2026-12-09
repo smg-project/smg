@@ -16,10 +16,21 @@ Both read the request's key, so this page explains the key first.
 
 ## The request's key
 
-A binding says where its requests' key comes from, under `routing_key`:
+The spec lists the key sources once under `view.routing_key`.
+Every binding reads its requests' keys from that list.
 
 ```yaml
 apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
+      - rid: true
+      - header: x-forwarded-for
+        client: true
+      - header: cookie
+        client: true
+    strip_lineage: true
 profiles:
   consistent_hashing:
     filter: [healthy, not-overloaded, not-tried]
@@ -28,15 +39,6 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: consistent_hashing
-    routing_key:
-      sources:
-        - header: x-smg-routing-key
-        - rid: true
-        - header: x-forwarded-for
-          client: true
-        - header: cookie
-          client: true
-      strip_lineage: true
 ```
 
 The sources are read in order, and the first one that has a value is the key.
@@ -107,7 +109,7 @@ A request goes elsewhere when its worker is at the rule's cap, when a filter ref
 
 | `sessions.<name>` field | Default | What it does |
 |---|---|---|
-| `sticky_header` | Required if a binding uses the rule without `routing_key` | The header that has the key; list it in `view.headers`. |
+| `sticky_header` | Required without `view.routing_key` | The header that has the key; list it in `view.headers`. |
 | `headers` | The sticky header alone | The headers the key is read from, in order. The list must include the sticky header, and each name must appear once and be listed in `view.headers`. |
 | `assignment` | `delegate` | How a key seen for the first time finds its worker. |
 | `ttl_s` | 14400 | How many seconds an idle key stays pinned; 4294967295 means never expire. |
@@ -118,8 +120,8 @@ A request goes elsewhere when its worker is at the rule's cap, when a filter ref
 | `sides` | Both sides | On a [prefill-decode pair](policy-spec.md#prefill-and-decode), the side or sides the rule covers. |
 | `issue_session_id` | `false` | Whether a request with no key is given one; see below. |
 
-A binding gives its key's sources once, under `routing_key` or through the sessions rule it names.
-With a `routing_key`, the rule sets neither `sticky_header` nor `headers`, and the rule pins that key.
+With `view.routing_key`, a rule pins the key from the view and must leave out both `sticky_header` and `headers`.
+Without that block, each rule names its own headers, and a binding that names no rule gives its requests no key.
 
 ### The first request of a key
 
@@ -192,7 +194,8 @@ With `assignment: delegate`, `manual` places a new key by `min_load`.
 
 ## Give a session id to a client that has none
 
-With `issue_session_id: true`, a request that brings no key is given one.
+With `issue_session_id: true`, the issued id is one more key source for that rule's binding alone.
+A request that brings no key is given one.
 
 - The id is 32 lowercase hex digits, and it is the request's key from then on.
 - It is derived from the gateway's own id of the request, so it is no secret.
@@ -211,11 +214,16 @@ The id is a key, not a credential: a client that sends another session's id join
 
 ## From the gateway's flags
 
+The gateway writes one list of key sources for the spec.
+The rings and the sticky override put the list under `view.routing_key`.
+The `manual` policy names plain headers in its sessions rules when no other policy's side reads them.
+Two keyed policies that need different lists cannot share a spec.
+
 | Gateway flag | What it writes |
 |---|---|
 | `--policy manual` | The `manual` preset, with `sweep_s` from `--eviction-interval`: 120 by default, where the preset says 60. |
 | `--policy consistent_hashing` | The `consistent_hashing` preset. |
-| `--routing-key-override`, with `manual` or `consistent_hashing` | No new sessions rule: the key's sources gain the request's own id after its headers, with `strip_lineage: true`. |
+| `--routing-key-override`, with `manual` or `consistent_hashing` | The override adds the request's id after the headers in the view, with `strip_lineage: true`, and adds no sessions rule. |
 | `--routing-key-override`, with any other policy | Sticky sessions: the key is the header or the request's own id, pinned by a sessions rule with `rule_placed: untold`. |
 | `--routing-key-headers` | The headers the key is read from, in order: `x-smg-routing-key` alone by default. |
 | `--routing-key-headers`, with `manual` or `consistent_hashing` | A list that leaves `x-smg-routing-key` out gets it added at the end. With `--routing-key-override` as well, the gateway refuses such a list when it starts. |

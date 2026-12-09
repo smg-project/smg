@@ -188,11 +188,10 @@ fn both_sides_of_a_pair_walk_the_lent_ring_beside_a_request_match() {
     assert!(walks(&ring) > 0, "the two sides walk the ring");
 }
 
-/// The profile may place by the routing key's own text. Over the stock
-/// catalog a pair's binding states no routing key beside a match on the
-/// request, so the key is a sessions rule's, stated alike on the model's
-/// bindings. A long prompt's decode is the first decode the ring's walk
-/// reaches from where its key stands, and the keys spread over the decodes.
+/// The profile may place by the routing key's own text. Here the view
+/// leaves the key to the sessions rules. Both read the same header.
+/// A long prompt's decode is the first the ring's walk reaches from its
+/// key. The keys spread over the decodes.
 #[test]
 fn a_pairs_decode_side_takes_its_keys_place_on_the_lent_ring_beside_a_request_match() {
     let sides = r#""prefill":"turns","decode":"ring""#;
@@ -212,26 +211,23 @@ fn a_pairs_decode_side_takes_its_keys_place_on_the_lent_ring_beside_a_request_ma
     assert!(homes.len() > 1, "eight keys on one decode: {homes:?}");
 }
 
-/// A routing key that a pair's binding states beside a match on the
-/// request places the binding's ring side, under a host that keys a
-/// request by the request's own binding. Here the decode side of both
-/// bindings reads the ring by the key's own text. A long prompt's key is
-/// the value of `x-talk`, and every other request's the value of `x-chat`.
+/// Each binding's sessions rule reads a header and pins the prefill side.
+/// The decode side reads the ring by that key. A long prompt's key is the
+/// value of `x-talk`, and every other request's the value of `x-chat`.
 /// A pair's decode is the first decode the ring's walk reaches from where
 /// its own binding's key stands, at its first decision and where its
 /// decode is decided again. A decode call that states a prompt of the
 /// other binding walks from that binding's key. The keys spread over the
 /// decodes.
 #[test]
-fn a_pairs_decode_side_walks_the_lent_ring_from_its_own_bindings_routing_key() {
+fn a_pairs_decode_side_walks_the_lent_ring_from_its_sessions_key() {
     let sides = r#""prefill":"turns","decode":"ring""#;
     let mut document = by_ring("pd-pair", BY_KEY, [sides, sides], "");
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document.view.headers.push("x-chat".to_owned());
     for (binding, header) in document.bindings.iter_mut().zip(["x-talk", "x-chat"]) {
-        let block = format!(r#"{{"sources":[{{"header":"{header}"}}]}}"#);
-        let block = serde_json::from_str(&block).expect("a routing key");
-        binding.routing_key = Some(block);
+        let rule = format!(r#"{{"sticky_header":"{header}","sides":["prefill"]}}"#);
+        binding.sessions = Some(serde_json::from_str(&rule).expect("a sessions rule"));
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);

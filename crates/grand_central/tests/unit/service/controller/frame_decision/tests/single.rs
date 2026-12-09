@@ -69,10 +69,8 @@ fn a_served_key_under_a_capped_rule_keeps_an_owner_over_its_thresholds_below_its
     rule.inflight_cap = 2;
     document.generation = 1;
     document.view.headers = manual.view.headers.clone();
-    let binding = document.bindings.first_mut().expect("the preset's binding");
-    // The rule names the key's header, so the ring's own sources go: a
-    // binding names them once.
-    binding.routing_key = None;
+    // The rule names the key's header, so the view leaves out the ring's block.
+    document.view.routing_key = None;
     document.set_rule(0, Some(rule));
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
@@ -999,8 +997,7 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
     // first two bindings take one model's requests: the first by the
     // estimate with `first` beside it, the second with `second`. Its two
     // last bindings take another model's, the first of them by the
-    // prompt's size, with a key each. Its view lists the header that a
-    // case's sessions rule names.
+    // prompt's size. The view lists the headers of their sessions rules.
     let shaped = |rings: [&str; 2], first: &str, second: &str| {
         let profile =
             |score: &str| format!(r#"{{ "filter": ["healthy"], {score} "pick": "best" }}"#);
@@ -1008,16 +1005,20 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
         let text = format!(
             r#"{{
               "apiVersion": "smg.policy/v1",
-              "view": {{ "headers": ["x-session"] }},
+              "view": {{ "headers": ["x-long", "x-short", "x-session", "x-user"] }},
               "profiles": {{ "cold": {cold}, "warm": {warm} }},
-              "sessions": {{ "sticky": {{ "sticky_header": "x-session" }} }},
+              "sessions": {{
+                "long": {{ "sticky_header": "x-long" }},
+                "short": {{ "sticky_header": "x-short" }},
+                "session": {{ "sticky_header": "x-session" }},
+                "user": {{ "sticky_header": "x-user" }}
+              }},
               "bindings": [
                 {{ "match": {{ "model": "m", "uncached_tokens": {{ "min": 4096 }} }}, {first} }},
                 {{ "match": {{ "model": "m" }}, {second} }},
                 {{ "match": {{ "model": "n", "prompt_tokens": {{ "min": 4096 }} }},
-                  "profile": "cold", "routing_key": {{ "sources": [{{ "header": "x-long" }}] }} }},
-                {{ "match": {{ "model": "n" }},
-                  "profile": "cold", "routing_key": {{ "sources": [{{ "header": "x-short" }}] }} }}
+                  "profile": "cold", "sessions": "long" }},
+                {{ "match": {{ "model": "n" }}, "profile": "cold", "sessions": "short" }}
               ]
             }}"#
         );
@@ -1035,21 +1036,17 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
     let (cold, warm) = (r#""profile": "cold""#, r#""profile": "warm""#);
     assert_eq!(checked(plain, cold, warm), Ok(()));
 
-    // One key: the same sources on both, or none on either.
+    // The estimate cannot choose between different sessions headers.
     let key = "a key chosen by a request's estimated uncached tokens";
-    let keyed =
-        |header: &str| format!(r#""routing_key": {{ "sources": [{{ "header": "{header}" }}] }}"#);
-    let with = |profile: &str, rest: &str| format!("{profile}, {rest}");
-    let (one, other) = (keyed("x-session"), keyed("x-user"));
+    let keyed = |rule: &str| format!(r#""sessions": "{rule}""#);
+    let with = |profile: &str, rule: &str| format!("{profile}, {rule}");
+    let (one, other) = (keyed("session"), keyed("user"));
     assert_eq!(checked(plain, &with(cold, &one), &with(warm, &one)), Ok(()));
-    let told = |field: &str| Err((format!("bindings[1].{field}"), key, 0));
-    let apart = checked(plain, &with(cold, &one), &with(warm, &other));
-    assert_eq!(apart, told("routing_key"));
-    assert_eq!(checked(plain, &with(cold, &one), warm), told("routing_key"));
-    let sticky = r#""sessions": "sticky""#;
-    assert_eq!(checked(plain, cold, &with(warm, sticky)), told("sessions"));
-    let both = checked(plain, &with(cold, sticky), &with(warm, sticky));
-    assert_eq!(both, Ok(()));
+    let apart = || Err(("bindings[1].sessions".to_owned(), key, 0));
+    let different = checked(plain, &with(cold, &one), &with(warm, &other));
+    assert_eq!(different, apart());
+    assert_eq!(checked(plain, &with(cold, &one), warm), apart());
+    assert_eq!(checked(plain, cold, &with(warm, &one)), apart());
 
     // One reading of the ring: the same rule on both, one profile on both,
     // or no ring on either.
@@ -1070,12 +1067,10 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
 /// A request's whole prompt may find no binding where its frame is made: a
 /// binding states an upper end of the estimate, and no binding takes what
 /// it leaves. That frame states no key and no place on a ring, and the
-/// estimate may still give the request to the binding. So a controller
-/// refuses a key on such a binding, and a profile that reads a hash ring,
-/// each by the binding's own field. A lower end alone leaves no such
-/// request, and neither does a binding behind it that takes every request.
-/// A target source that the estimate could choose where the whole prompt
-/// finds no binding that names it is refused first, by the source's path.
+/// estimate may still give the request to the binding. The controller
+/// refuses the key or ring that such a frame could omit. A lower end
+/// alone leaves no such request, and neither does a fallback binding.
+/// A target source is refused first, by its path in the view.
 ///
 /// A request names its profile on neither of two bindings that share a
 /// request: the later one is refused by the word's path too.
@@ -1085,11 +1080,11 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
     // `ring` says. Its first binding takes a model's requests by the
     // estimate's `range`, with `rest` beside its profile. `behind` is the
     // binding behind it, or nothing. Its view lists the header of a key.
-    let shaped = |ring: &str, range: &str, rest: &str, behind: &str| {
+    let shaped = |ring: &str, range: &str, key: &str, rest: &str, behind: &str| {
         let text = format!(
             r#"{{
               "apiVersion": "smg.policy/v1",
-              "view": {{ "headers": ["x-session"] }},
+              "view": {{ "headers": ["x-session"]{key} }},
               "profiles": {{
                 "cold": {{ "filter": ["healthy"], {ring} "pick": "best" }},
                 "warm": {{ "filter": ["healthy"], "pick": "best" }}
@@ -1105,8 +1100,8 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
         serde_json::from_str::<PolicySpec>(&text).expect("a policy document")
     };
     let served = Controller::served_catalog(StageRegistry::builtin());
-    let checked = |ring, range, rest: &str, behind: &str| {
-        let checked = shaped(ring, range, rest, behind).validate_in(&served, &[]);
+    let checked = |ring, range, key: &str, rest: &str, behind: &str| {
+        let checked = shaped(ring, range, key, rest, behind).validate_in(&served, &[]);
         checked.map(|_| ()).map_err(|refusal| match refusal {
             SpecError::NotInBuild { path, what } => (path, what),
             other => panic!("not refused as lacking: {other:?}"),
@@ -1121,54 +1116,48 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
     // no key.
     let key = "a key chosen by a request's estimated uncached tokens";
     assert_eq!(
-        checked("", most, keyed, ""),
-        told("bindings[0].routing_key", key)
+        checked("", most, keyed, "", ""),
+        told("view.routing_key", key)
     );
     assert_eq!(
-        checked("", most, sticky, ""),
+        checked("", most, "", sticky, ""),
         told("bindings[0].sessions", key)
     );
-    assert_eq!(checked("", most, "", ""), Ok(()));
+    assert_eq!(checked("", most, "", "", ""), Ok(()));
     // And no place on a ring.
     let hashed = r#""score": [{ "consistent-hash": { "prefix_tokens": 256 } }],"#;
     let ring = "a reading of a hash ring chosen by a request's estimated uncached tokens";
     assert_eq!(
-        checked(hashed, most, "", ""),
+        checked(hashed, most, "", "", ""),
         told("bindings[0].profile", ring)
     );
     // A lower end alone: the whole prompt finds the binding wherever the
     // estimate does.
-    assert_eq!(checked("", least, keyed, ""), Ok(()));
-    assert_eq!(checked(hashed, least, "", ""), Ok(()));
+    assert_eq!(checked("", least, keyed, "", ""), Ok(()));
+    assert_eq!(checked(hashed, least, "", "", ""), Ok(()));
     // A binding behind it takes every request, under the same key: a
     // frame states that key at either end.
-    let same = format!(r#", {{ "profile": "warm"{keyed} }}"#);
-    assert_eq!(checked("", most, keyed, &same), Ok(()));
+    let fallback = r#", { "profile": "warm" }"#;
+    assert_eq!(checked("", most, keyed, "", fallback), Ok(()));
 
-    // A target source on a binding that states an upper end is refused
-    // first, by the source's own path: a request over that end could carry
-    // a number that no binding reads. One that the binding behind names
-    // too stands. Under a lower end the whole prompt finds the binding, so
-    // a source on the binding behind alone is the one refused.
+    // With no fallback a prompt over the upper end may name a worker
+    // that its frame could not name. The error points into the view.
     let target = "a target source chosen by a request's estimated uncached tokens";
     let numbered = concat!(
         r#", "routing_key": { "sources": ["#,
         r#"{ "header": "x-session" }, { "header": "x-target", "target": true }] }"#
     );
-    let source = |at: usize| format!("bindings[{at}].routing_key.sources[1].target");
-    assert_eq!(checked("", most, numbered, ""), told(&source(0), target));
-    assert_eq!(checked("", most, numbered, &same), told(&source(0), target));
-    let alike = format!(r#", {{ "profile": "warm"{numbered} }}"#);
-    assert_eq!(checked("", most, numbered, &alike), Ok(()));
-    assert_eq!(checked("", least, numbered, &alike), Ok(()));
-    assert_eq!(checked("", least, keyed, &alike), told(&source(1), target));
+    let source = "view.routing_key.sources[1].target";
+    assert_eq!(checked("", most, numbered, "", ""), told(source, target));
+    assert_eq!(checked("", most, numbered, "", fallback), Ok(()));
+    assert_eq!(checked("", least, numbered, "", fallback), Ok(()));
 
     // No request names its profile on the later of two that share one.
     let named = r#", { "match": { "model": "m" }, "profile": "warm", "override": "allowed" }"#;
     let name =
         "a profile that a request names where its estimated uncached tokens choose its binding";
     assert_eq!(
-        checked("", least, "", named),
+        checked("", least, "", "", named),
         told("bindings[1].override", name)
     );
 }

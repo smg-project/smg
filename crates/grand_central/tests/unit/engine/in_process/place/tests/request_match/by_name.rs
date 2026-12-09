@@ -20,10 +20,10 @@ const ALLOWED: &str = r#","override":"allowed""#;
 /// shows one header, which no binding reads. Every decision is kept as a
 /// sample. The engine is that of a host of the placing calls that hands a
 /// request's name, over an index of cache events its host hands.
-fn named_by_estimate(cold: &str, warm: &str) -> (&'static InProcess, Arc<ChainIndex>) {
+fn named_by_estimate(cold: &str, warm: &str, key: &str) -> (&'static InProcess, Arc<ChainIndex>) {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,"explain":{{"sample":1}},
-        "view":{{"headers":["x-tier"]}},
+        "view":{{"headers":["x-tier"]{key}}},
         "profiles":{{
           "cold":{{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"}},
           "warm":{{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
@@ -83,7 +83,7 @@ fn a_named_request_is_decided_under_the_binding_its_estimate_names() {
         (("", ALLOWED), ("cold", Some(0)), ("turns", Some(1))),
     ];
     for ((cold, warm), unheld, held) in cases {
-        let (engine, index) = named_by_estimate(cold, warm);
+        let (engine, index) = named_by_estimate(cold, warm, "");
         let list = pool(4);
         let members = PublishedList::new(Arc::clone(&list));
         let named = |tokens: &[u32], id: &str| named(engine, &members, None, tokens, id);
@@ -110,7 +110,7 @@ fn a_named_request_is_decided_under_the_binding_its_estimate_names() {
 /// stands for its second.
 #[test]
 fn one_estimate_stands_for_a_named_requests_call() {
-    let (engine, index) = named_by_estimate(ALLOWED, "");
+    let (engine, index) = named_by_estimate(ALLOWED, "", "");
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let other: Vec<u32> = (50_000..50_160).collect();
@@ -153,7 +153,7 @@ impl HeaderRead for StoresAtItsSecondNumber<'_> {
 }
 
 /// One estimate stands for a named request's call under a document that
-/// names a target source too. Here both bindings name one, and the request
+/// names a target source too. Here the view names one, and the request
 /// carries no number. The lookup of the binding whose word counts reads
 /// the target header once and takes the estimate. A worker's events store
 /// the prompt at the second read of that header, ahead of the placing. The
@@ -163,7 +163,7 @@ impl HeaderRead for StoresAtItsSecondNumber<'_> {
 /// as held and decide under the locked binding, as the next call does.
 #[test]
 fn one_estimate_stands_for_a_named_requests_call_beside_a_target_source() {
-    let (engine, index) = named_by_estimate(&format!("{ALLOWED}{NUMBERED}"), NUMBERED);
+    let (engine, index) = named_by_estimate(ALLOWED, "", NUMBERED);
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let other: Vec<u32> = (50_000..50_160).collect();
@@ -191,15 +191,14 @@ fn one_estimate_stands_for_a_named_requests_call_beside_a_target_source() {
 
 /// A request that names its profile and its worker takes no estimate. The
 /// binding that its whole prompt finds says whether its name counts, and
-/// that binding's key answers its number. Here both bindings name one
-/// target source, the binding of cold prompts lets a request name its
-/// profile, and a worker's events store the prompt whole. With no number
+/// the view supplies its number. Here the binding of cold prompts lets a
+/// request name its profile, and a worker's events store the prompt whole. With no number
 /// the request is estimated at nothing: it is the locked binding's,
 /// whatever it names. With a number it is decided by the profile it names,
 /// under the first binding, on the worker its number counts.
 #[test]
 fn a_named_request_that_names_its_worker_is_matched_by_its_whole_prompt() {
-    let (engine, index) = named_by_estimate(&format!("{ALLOWED}{NUMBERED}"), NUMBERED);
+    let (engine, index) = named_by_estimate(ALLOWED, "", NUMBERED);
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
     let long: Vec<u32> = (0..1_600).collect();

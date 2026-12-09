@@ -1,5 +1,5 @@
 //! The cases of a pair that names its worker: a side at a time, by the
-//! number its request carries under the binding's target source.
+//! number its request carries under the view's target source.
 //!
 //! Every case names the lines of the classic router's pair selection it
 //! answers as (`model_gateway/src/routers/common/placement.rs`, `P` below)
@@ -16,7 +16,7 @@ mod by_request;
 mod decode_alone;
 
 /// The stock pair of the presets `prefill` and `decode`. A side that is
-/// the hash ring brings the binding its target source.
+/// the hash ring sets the view's target source.
 fn stock(prefill: &str, decode: &str) -> &'static InProcess {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets");
     document.generation = 1;
@@ -151,7 +151,7 @@ fn a_pair_that_names_its_worker_goes_to_that_worker_on_each_side() {
 /// prefill beside a ring decode the prefill takes its turns and the decode
 /// is the one named, whatever the request's routing value
 /// ([`decode_alone`]). A pair none of whose sides is the ring is read for
-/// no target, though its binding names a target source. Under a document
+/// no target, though the view names a target source. Under a document
 /// that names no target source the header is never read.
 ///
 /// The classic router holds the side whose own policy reads the header and
@@ -1340,7 +1340,7 @@ fn a_pair_that_names_its_worker_under_a_capped_sessions_rule_goes_there_or_nowhe
         PolicySpec::pair_presets("consistent_hashing", "consistent_hashing").expect("presets");
     document.generation = 1;
     // The stock rule with a cap of one request a session on a worker. Its
-    // own header names are left out: the binding's sources name the key.
+    // own header names are left out: the view's sources name the key.
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
     let mut rule = stock.rule(0).cloned().expect("the stock rule");
     rule.sticky_header.clear();

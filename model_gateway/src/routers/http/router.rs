@@ -10950,7 +10950,7 @@ mod tests {
         let mut document = PolicySpec::preset("consistent_hashing").expect("a stock preset");
         let mut source = KeySourceSpec::default();
         source.rid = true;
-        document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
+        document.view.routing_key = Some(RoutingKeySpec::of(vec![source]));
         let spec = AppliedSpec::validate(&document).expect("a valid document");
         engine_on(&router.policy_registry, spec);
 

@@ -1,5 +1,5 @@
 //! Cases of a label, the policy a model's workers name for it. They hold
-//! a label's own key and rule, where it adds no binding, its index, and
+//! a label's session rule, where it adds no binding, its index, and
 //! what it changes in the view. Refusals stand here too: the settings'
 //! own under a label, a label that cannot stand beside the settings, and
 //! a parting of the presets, which is no label's refusal.
@@ -10,20 +10,19 @@
 
 use super::*;
 
-/// The session rule and the key sources are each policy's own, either
-/// way round. Under a main policy of `manual` a round robin label's
-/// binding names no rule and no key, so its model's keyed requests take
+/// Each policy keeps its own session rule. Under a main policy of
+/// `manual` a round robin label has no rule, so its requests take
 /// turns. In a gateway of many routers under the sticky override that
 /// main policy keeps its bindings, and the label takes the override's
 /// rule. Under round robin a `manual` label brings the manual rule and
-/// its header to the view, and a hash ring label its own sources.
+/// its header to the view. A hash ring label puts its sources in the view.
 #[test]
-fn a_label_reads_its_own_key_and_rule_and_not_the_main_bindings() {
+fn a_label_keeps_its_own_rule_and_shares_the_views_key() {
     let manual = config(at_flag_defaults("manual"));
     let own = manual.policy_document().expect("the manual document");
     let document = with_labels(&manual, &[("m", "round_robin")]).expect("a labelled one");
     assert_eq!(document.bindings[0].sessions, None);
-    assert_eq!(document.bindings[0].routing_key, None);
+    assert_eq!(document.view.routing_key, None);
     assert!(own.bindings[0].sessions.is_some());
     assert_eq!(document.bindings[1], own.bindings[0]);
     assert_eq!(document.view, own.view);
@@ -31,8 +30,8 @@ fn a_label_reads_its_own_key_and_rule_and_not_the_main_bindings() {
     // A gateway of many routers under the sticky override, the same way
     // round. The manual main keeps its two bindings and its own rule: the
     // override places no manual side. The round robin label takes the
-    // rule and the key its policy gets as the main policy there, which
-    // are the override's. A label changes no family the document binds.
+    // rule its policy gets as the main policy there. Both rules read
+    // the view's key. A label changes no family the document binds.
     let mut sticky = many_routers(manual);
     sticky.routing_key_override.enabled = true;
     let own = sticky.policy_document().expect("the manual document");
@@ -49,12 +48,12 @@ fn a_label_reads_its_own_key_and_rule_and_not_the_main_bindings() {
         ..sticky.clone()
     };
     let as_main = as_main.policy_document().expect("the round robin document");
+    assert_eq!(document.view.routing_key, as_main.view.routing_key);
     let single_at = as_main.bindings.len() - 1;
     let label = &document.bindings[1];
     assert_eq!(label.matcher.model, "m");
     assert!(document.rule(1).is_some());
     assert_eq!(document.rule(1), as_main.rule(single_at));
-    assert_eq!(label.routing_key, as_main.bindings[single_at].routing_key);
     assert_ne!(document.rule(1), own.rule(1));
     assert_eq!(sticky.left_out(&document), Ok(Vec::new()));
 
@@ -66,12 +65,10 @@ fn a_label_reads_its_own_key_and_rule_and_not_the_main_bindings() {
     assert_eq!(document.view.headers, ["x-smg-routing-key"]);
     assert_eq!(document.bindings[1], own.bindings[0]);
     let document = with_labels(&turns, &[("m", "consistent_hashing")]).expect("a labelled one");
-    assert_eq!(
-        document.bindings[0].routing_key,
-        preset("consistent_hashing").bindings[0].routing_key
-    );
+    let mut view = own.view;
+    view.routing_key = preset("consistent_hashing").view.routing_key;
+    assert_eq!(document.view, view);
     assert_eq!(document.bindings[0].sessions, None);
-    assert_eq!(document.view, own.view);
 }
 
 /// Where the settings' document binds no single request, no label is
@@ -205,7 +202,8 @@ fn a_parting_of_the_presets_is_no_labels_refusal() {
 /// sentence. The settings' document keeps its families: the refusal is
 /// the label's, and no family is left out for it. A prefix ring keeps
 /// the depth its key ends at, which blocks of 48 would cut short, and
-/// the builder holds one list of cache boundaries for the document.
+/// the builder holds one list of cache boundaries and one list of key
+/// sources for the document.
 ///
 /// A label's ring is held to the document's block size in a gateway of
 /// many routers too, where the settings' own document stands as it
@@ -214,6 +212,17 @@ fn a_parting_of_the_presets_is_no_labels_refusal() {
 /// with no label named.
 #[test]
 fn a_label_that_cannot_stand_beside_the_settings_is_refused_by_name() {
+    let mut bare = config(at_flag_defaults("prefix_hash"));
+    bare.routing_key_override.headers.clear();
+    assert_eq!(
+        with_labels(&bare, &[("m", "consistent_hashing")]),
+        Err(label_error(
+            "m",
+            "consistent_hashing",
+            "policy = prefix_hash and consistent_hashing: the two sides read two lists of key sources and a spec names one"
+        )),
+    );
+
     let blocks = config(cache_aware_over(48));
     assert_eq!(
             with_labels(&blocks, &[("m", "prefix_hash")]),
@@ -337,14 +346,14 @@ fn a_labels_index_stands_under_its_models_id() {
 }
 
 /// What a label changes outside its own profile and binding. Under
-/// settings that set nothing, `manual` alone changes the view, by its
-/// header. `cache_aware` alone writes the index block: its model's own
-/// entry, at the size and sweep a label builds it with. No label writes
-/// a signal. Under the sticky override beside a main policy of the hash
-/// ring, whose binding lists no header, a label the override places adds
-/// the override's headers to the view.
+/// settings that set nothing, `manual` lists its header in the view
+/// and the rings write the view's key. `cache_aware` alone writes the
+/// index block, its model's own entry at the label's size and sweep.
+/// No label writes a signal. Under the sticky override beside a main
+/// policy of the hash ring, whose view lists no header, a label the
+/// override places adds the override's headers to the view.
 #[test]
-fn a_label_changes_the_view_for_its_headers_alone() {
+fn a_label_changes_the_view_for_its_headers_or_its_routing_key() {
     let mut changed = Vec::new();
     for name in PRESETS {
         let settings = config(main_beside(name));
@@ -352,17 +361,23 @@ fn a_label_changes_the_view_for_its_headers_alone() {
         let document = with_labels(&settings, &[("m", name)]).expect("a labelled one");
         assert_eq!(document.signals, own.signals, "{name}");
         assert_eq!(document.plans, own.plans, "{name}");
+        assert_eq!(document.view, preset(name).view, "{name}");
         if document.view != own.view {
-            let mut view = own.view.clone();
-            view.headers.clone_from(&document.view.headers);
-            assert_eq!(document.view, view, "{name}: the headers alone");
             changed.push(("view", name));
         }
         if document.index != own.index {
             changed.push(("index", name));
         }
     }
-    assert_eq!(changed, [("view", "manual"), ("index", "cache_aware")]);
+    assert_eq!(
+        changed,
+        [
+            ("view", "consistent_hashing"),
+            ("view", "prefix_hash"),
+            ("view", "manual"),
+            ("index", "cache_aware"),
+        ]
+    );
     let labelled = with_labels(
         &config(at_flag_defaults("round_robin")),
         &[("m", "cache_aware")],
@@ -575,11 +590,11 @@ type Way<'a> = (&'a str, &'a dyn Fn(&mut RoutingSettings));
 
 /// In a regular gateway of one router, a label's binding is the one its
 /// policy would get as the main policy of the same settings: its own
-/// profile, key sources and session rule, by the code that writes a main
-/// policy's, and none of the main binding's. So the warm-up settings
-/// land in a labelled `cache_aware` profile, configured headers lead a
-/// keyed label's sources, and under the sticky override a label carries
-/// the override's rule where the override places its policy. Where the
+/// profile and session rule. Here the main policy reads the override's
+/// key or none, so the label's policy supplies any sources beyond those.
+/// The warm-up settings land in a labelled `cache_aware` profile,
+/// configured headers lead the key's sources, and a label carries the
+/// override's rule where the override places its policy. Where the
 /// policy has no document as the main policy there, the label is refused
 /// by that sentence. A mode whose side takes the main policy is no such
 /// comparison: as the main policy the label's would place that side too.
@@ -655,6 +670,10 @@ fn a_labels_binding_is_the_one_its_policy_gets_as_the_main_policy() {
                 }
             }
             assert_eq!(document.view.headers, headers, "{name}, {way}");
+            assert_eq!(
+                document.view.routing_key, as_main.view.routing_key,
+                "{name}, {way}"
+            );
             assert!(validated(&document).is_ok(), "{name}, {way}");
         }
     }
@@ -780,14 +799,15 @@ fn a_label_is_refused_by_its_model_and_its_policy() {
     );
 }
 
-/// A refused label fails alone. Short of the document's bounds two labels
-/// never refuse one another, so each stands or falls beside the settings
-/// alone: the refusal names the one that falls, and every subset of the
-/// labels that build builds. A subset's document holds its labels'
-/// bindings as the whole one holds them, in their order, ahead of the
-/// settings' own, and no other.
+/// A refused label fails alone. Short of the document's bounds, two
+/// labels whose policies read one list of key sources never refuse one
+/// another, so each stands or falls beside the settings alone: the
+/// refusal names the one that falls, and every subset of the labels that
+/// build builds. A subset's document holds its labels' bindings as the
+/// whole one holds them, in their order, ahead of the settings' own, and
+/// no other.
 #[test]
-fn labels_stand_or_fall_alone_beside_the_settings() {
+fn labels_that_agree_on_the_key_stand_or_fall_alone_beside_the_settings() {
     let settings = config(cache_aware_over(48));
     let named = [
         ("a", "random"),
@@ -1010,8 +1030,7 @@ fn labelled_models_stand_in_id_order_each_under_a_profile_of_its_own() {
         let index = index_of(&twice, "another");
         assert_eq!(index, index_of(&once, "another"), "{name}");
         // The second model's binding is the first's but for its model
-        // and its profile: its key sources and its session rule are
-        // written again.
+        // and its profile. Its session rule is written again.
         assert_eq!(twice.bindings[0], once.bindings[0], "{name}");
         let mut second = twice.bindings[1].clone();
         assert_eq!(second.matcher.model, "b", "{name}");

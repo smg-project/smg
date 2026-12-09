@@ -201,8 +201,11 @@ Each refusal that prints "is not in this build" has an item here.
   Every other host refuses the field.
   In a host's own process the field stands beside `override: allowed`: a request that names its profile is estimated once, where the binding that takes it is looked up.
   The standalone service refuses `override: allowed` on a binding that matches by the estimate, and on a later binding that can take the same request.
-  It refuses two such bindings that name two keys, or whose profiles read a hash ring by two rules or one alone: a frame's key and its ring places are read where no estimate is taken.
-  It refuses a key or a hash ring's reading on such a binding that states `max`, unless a later binding takes every request.
+  Two bindings the estimate tells apart must read the same key sources.
+  If their sessions rules give them different sources, the service refuses the later binding at `bindings[N].sessions`.
+  Their profiles must also read the ring by the same rule or both leave it unread.
+  A binding with a `max` needs a later binding that takes every request it leaves if it reads a key or a ring.
+  For a key, the refusal names `view.routing_key` where the view writes the block, and `bindings[N].sessions` otherwise.
   Where a frame is made no estimate is taken: a prompt longer than `max` finds no binding there, so its frame states neither a key nor a ring's place.
   A gateway that decides a request itself, with no answer of the service in time, estimates it by its own index: that index hears no worker of the service's list, so the request counts whole.
   A frame's blocks are of the size its gateway cut them at: cut at another size than the workers', none matches the service's index, and the request counts whole.
@@ -217,8 +220,7 @@ Each refusal that prints "is not in this build" has an item here.
 - A binding that matches on a fact of the request, beside a shadow whose profile reads who holds a prompt and beside the things below.
   The fields are `match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority` and `match.header`.
   A document that states one is refused where a binding of it states a shadow whose profile reads who holds a prompt.
-  A target source in a routing key is taken where the key is.
-  It stays refused in a document a binding of which matches by `match.uncached_tokens`, under a host that states the estimate for that binding's plan.
+  Every host takes `view.routing_key` and its target source beside a request match on any plan, subject to the estimate rule below.
   Such a document's profiles that read a hash ring (`consistent-hash`) may read it by two rules for one model's requests: a prompt's heads at two depths, or its heads beside the routing key.
   That holds under a host whose requests state the places of the profile that decides them: one that lends no ring, and one that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), as an SMG gateway does.
   Each request is then stated the places of its own binding's profile, and a profile a request names is stated its own.
@@ -242,7 +244,9 @@ Each refusal that prints "is not in this build" has an item here.
 
 - Two session keys for the bindings one request can be taken by, under a host that reads a key's sources by the model: not planned.
   `AppliedSpec::key_sources_of` serves such a document, and no host of this repository reads a key's sources by the model.
-  The document matches on a fact of the request, and two such bindings name rules of different headers, or one alone names a rule that issues an id (`issue_session_id`), or one of them names none.
+  Here the spec matches on a fact of the request.
+  Without `view.routing_key`, their rules may name different headers, or one binding may name no rule.
+  With or without the block, one rule can add an issued id (`issue_session_id`) to its binding's sources.
   The engine takes that from a host whose stage catalog says it keys a request by the request's own binding: `StageRegistry::keying_by_binding`.
   Over any other catalog the validator holds such bindings to one key.
   It refuses two that name two keys by the later binding's path (`bindings[N].sessions`), and names the earlier binding.
@@ -251,17 +255,11 @@ Each refusal that prints "is not in this build" has an item here.
   The stock controller says it by its clients' word: a decision takes the key a client's frame states, and the controller derives none.
   So a client owes one thing: the key it states is read by the sources of the binding that takes the request.
   `InProcess::place_asked` keeps that.
-  A client that reads the sources by the model states the key a model's bindings name alike.
-  Where they name two keys it states none for a model whose first binding matches on such a fact.
+  A client that reads by the model states a key where the bindings read the same sources.
+  Where their rules give them different sources, it states none for a model whose first binding matches on such a fact.
   The controller pins no request of that model, and says no word of it.
   A host that links the library and asks the engine by the placing calls alone makes the same call.
   One whose own maker asks `AppliedSpec::key_sources_of` calls `StageRegistry::keying_by_binding` itself.
-
-- A routing key in a document that matches on a fact of the request, under a host that reads a key's sources by the model.
-  The engine takes the key, on a binding of any plan, from a host whose stage catalog says it keys a request by the request's own binding: `StageRegistry::keying_by_binding`.
-  Each of a pair's two decisions reads the key off the binding that takes its own request, and so does an encode request's pair.
-  The key places the pair's sides alone: each item's encoder is picked by the item's own key.
-  Over any other catalog the validator refuses it by its path (`bindings[N].routing_key`).
 
 - A `pd-pair` or `epd` side's shadow that reads who holds a prompt or a hash ring, beside a match on a fact of the request.
   No host takes such a shadow, wherever in the document the match stands.
@@ -270,18 +268,11 @@ Each refusal that prints "is not in this build" has an item here.
   A side's own profile may read the ring there on a binding that names no canary: what answers for a model's place on a lent ring names no side's shadow.
   Any other shadow of a side stands there: each of a pair's decisions, an encode request's too, asks the shadows of its request's own binding.
 
-- A target source in a document that matches on a fact of the request, under a host that reads a key's sources by the model.
-  The engine takes the source where it takes the key: from a host whose stage catalog says `StageRegistry::keying_by_binding`.
-  A request's number is then read off the key of the binding that takes the request, and off no other binding's.
-  A request whose own binding names no target source is placed as one that names no worker, also where another binding of its model names one.
-  Over any other catalog the validator refuses the key by its path (`bindings[N].routing_key`), and the target source goes with it.
-  No refusal names the source's own path there.
-
-- A target source that a request's estimate could choose where its whole prompt would not find it, in a document a binding of which matches by `match.uncached_tokens`.
-  The engine takes a target source in such a document: the number is read off the key of the binding that the request's whole prompt finds.
-  A request that carries the number takes no estimate, and one that carries none is decided by its one estimate.
-  The validator refuses a source on a binding that the estimate can give a request whose whole prompt finds a binding that does not name the same one, or no binding.
-  It names the source's path, in words that name the estimate.
+- A target source beside `match.uncached_tokens.max` where no later binding takes every request the bound leaves.
+  The host reads the target header only if the whole prompt finds a binding.
+  A request that names a worker takes no estimate.
+  Where the whole prompt finds no binding, an estimate could give the request to one without anyone reading its target header.
+  Every host that states the estimate refuses the source at `view.routing_key.sources[M].target` in that case.
 
 - A side of a `pd-pair` or an `epd` binding whose profile reads who holds a prompt, beside a match on a fact of the request.
   The encode side is among them, and the match may stand on any binding of the document.

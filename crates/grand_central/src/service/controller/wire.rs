@@ -275,7 +275,7 @@ impl Checked {
             rare,
             no_ticket: !holds,
             // Kept as the frame states it, whatever the frame's phase: a
-            // frame's decision reads it under a spec whose binding names a
+            // bound frame's decision reads it where the spec names a
             // target source, over one list, a pair's two or an encode
             // request's three.
             named: request.named_worker,
@@ -377,7 +377,7 @@ impl Checked {
 
     /// The number the frame's request names its worker by
     /// (`DecideRequest.named_worker`), as its host read it under the
-    /// target source of its binding's routing key
+    /// target source of its spec's routing key
     /// ([`KeySources::target`](crate::document::KeySources::target));
     /// `None` for a frame that names no worker. The widest number is a
     /// text that was no number: it reaches no worker of any list.

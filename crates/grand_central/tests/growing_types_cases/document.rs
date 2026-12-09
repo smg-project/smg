@@ -345,18 +345,12 @@ fn a_binding_starts_from_its_default_and_takes_a_field_by_assignment() {
         profile,
         plan,
         labels,
-        routing_key,
         sessions,
         ..
     } = binding;
     assert_eq!(
-        (
-            matcher.model.as_str(),
-            profile.as_ref().and_then(ProfileNames::one),
-            routing_key,
-            sessions
-        ),
-        ("a model", Some("p"), None, None)
+        (matcher.model.as_str(), profile.as_ref().and_then(ProfileNames::one), sessions),
+        ("a model", Some("p"), None)
     );
     assert!(plan.is_none() && labels.is_empty());
 }
@@ -399,7 +393,9 @@ fn a_routing_key_is_made_by_its_call_as_a_document_of_its_sources_alone_reads() 
     let mut source = KeySourceSpec::default();
     source.rid = true;
     let made = RoutingKeySpec::of(vec![source.clone()]);
-    let read = bound("{profile: p, routing_key: {sources: [{rid: true}]}}").routing_key;
+    let document =
+        read("profiles: {p: {pick: random}}\nview: {routing_key: {sources: [{rid: true}]}}");
+    let read = document.view.routing_key;
     assert_eq!(read.as_ref(), Some(&made));
     let RoutingKeySpec {
         sources,

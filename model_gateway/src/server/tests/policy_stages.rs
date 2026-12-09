@@ -253,16 +253,13 @@ async fn the_start_takes_a_spec_that_matches_by_a_tenant() {
     }
 }
 
-/// The gateway's catalog says the sum of the placing calls, which read a
-/// request's key off the binding that takes the request. So the start
-/// takes a spec that names a routing key, a sessions rule and a shadow
-/// beside a match on the request, over the stock table and over a host's
-/// own. A request is placed by the binding its prompt's size names: the
-/// first binding's shadow is counted once for each long prompt, and never
-/// for a short one. The start takes a target source beside such a match
-/// too. A long prompt goes to the worker its number counts, each time, and
-/// a number past the workers places it nowhere. A short prompt's binding
-/// names no target source: its number is not read.
+/// The gateway starts with a routing key in the view and a sessions rule
+/// and shadow on the long prompts' binding. It accepts the spec over
+/// both the stock table and a host's own. The first binding's shadow is
+/// counted once per long prompt and never for a short one. The start
+/// also takes a target source. A prompt of either size goes to the
+/// worker its number counts. A number past the workers places a long
+/// prompt nowhere.
 #[tokio::test]
 async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
     const KEY: &str = "x-smg-routing-key";
@@ -270,6 +267,7 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
         let document: PolicySpec = serde_json::from_value(serde_json::json!({
             "apiVersion": "smg.policy/v1",
             "generation": 1,
+            "view": { "routing_key": { "sources": sources } },
             "profiles": {
                 "default": { "pick": "random" },
                 "twin": { "pick": "round-robin" },
@@ -279,7 +277,6 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
                 {
                     "match": { "model": "*", "prompt_tokens": { "min": 8 } },
                     "profile": "default",
-                    "routing_key": { "sources": sources },
                     "sessions": "sticky",
                     "shadow": "twin",
                 },
@@ -297,7 +294,7 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
         let config = keyed(serde_json::json!([{ "header": KEY }]));
         let app = build_app_context(&ServerConfig::minimal(config), host)
             .await
-            .expect("the gateway keys a request by its binding");
+            .expect("the gateway accepts the view's key beside the shadow");
         let engine = app.policy_registry.engine().expect("the engine started");
         register_workers(&app);
         let shadowed = || {
@@ -339,7 +336,7 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
         let config = keyed(named.clone());
         let app = build_app_context(&ServerConfig::minimal(config), host)
             .await
-            .expect("the gateway reads a number off the request's binding");
+            .expect("the gateway reads the view's target source");
         register_workers(&app);
         let tokens = [7_u32; 8];
         // The worker a prompt that names `number` goes to, by its address.
@@ -368,13 +365,15 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
             for _ in 0..8 {
                 assert_eq!(placed(&tokens, number).as_ref(), Some(&first), "{number}");
             }
+            assert_eq!(
+                placed(&tokens[..7], number).as_ref(),
+                Some(&first),
+                "{number}"
+            );
             reached.insert(first);
         }
         assert_eq!(reached.len(), WORKERS.len(), "each number its own worker");
         assert_eq!(placed(&tokens, "3"), None, "a number past the workers");
-        let short = (0..32).map(|_| placed(&tokens[..7], "0"));
-        let short: std::collections::BTreeSet<_> = short.collect();
-        assert!(short.len() > 1, "a short prompt names no worker");
     }
 }
 

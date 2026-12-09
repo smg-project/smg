@@ -17,6 +17,9 @@ apiVersion: smg.policy/v1
 generation: 1
 view:
   boundaries: [256, 1024, 4096]
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
 profiles:
   prefix_hash:
     filter: [healthy, not-overloaded, not-tried]
@@ -30,7 +33,4 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: prefix_hash
-    routing_key:
-      sources:
-        - header: x-smg-routing-key
 ```

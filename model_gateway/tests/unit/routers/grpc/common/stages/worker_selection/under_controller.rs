@@ -14,7 +14,7 @@
 //! controller decodes a request by its own binding's profile, or by the
 //! profile the request names.
 //!
-//! Under a spec whose bindings state a routing key each, beside a match on
+//! Under a spec whose bindings state a sessions rule each, beside a match on
 //! the request, the controller places a request by the key of its own
 //! binding, which the gateway's ask states: the decode of an encode request
 //! and of a pair of the pair mode, and a single request's worker.
@@ -1032,27 +1032,29 @@ async fn a_controller_decodes_an_encode_request_by_its_bindings_profile_or_the_o
     served.stopped().await;
 }
 
-/// A spec whose two bindings of `plan` state a routing key each, told
+/// A spec whose two bindings of `plan` state a sessions rule each, told
 /// apart by the prompt's size. A prompt of 1024 token ids or more is keyed
 /// by the header `x-talk`, and every other request by `x-chat`. Each
 /// binding places by `ring`, which reads the hash ring by the request's
 /// key: a `single` binding its one worker, and a pair's binding its decode,
 /// with its other workers in turn.
 fn keyed_by_size(plan: &str) -> PolicySpec {
-    let sides = if plan == "single" {
-        r#""profile":"ring""#.to_owned()
+    let (sides, pinned) = if plan == "single" {
+        (r#""profile":"ring""#.to_owned(), "")
     } else {
         let encode = if plan == "epd" {
             r#""encode":"turns","#
         } else {
             ""
         };
-        format!(r#""plan":"{plan}","profile":{{{encode}"prefill":"turns","decode":"ring"}}"#)
+        let sides =
+            format!(r#""plan":"{plan}","profile":{{{encode}"prefill":"turns","decode":"ring"}}"#);
+        (sides, r#","sides":["decode"]"#)
     };
     let binding = |size: &str, header: &str| {
         format!(
             r#"{{"match":{{"model":"*"{size}}},{sides},
-                "routing_key":{{"sources":[{{"header":"{header}"}}]}}}}"#
+                "sessions":{{"sticky_header":"{header}","inflight_cap":65535{pinned}}}}}"#
         )
     };
     let text = format!(
@@ -1079,7 +1081,7 @@ fn stating(kept: &'static str, varied: &'static str, n: usize) -> HeaderMap {
     stated
 }
 
-/// Under a controller whose spec states a routing key on each of two `epd`
+/// Under a controller whose spec states a sessions rule on each of two `epd`
 /// bindings, beside a match on the prompt's size, the controller decodes
 /// an encode request by the key of the request's own binding. The
 /// gateway's ask states that key, read under the binding's own header: the
@@ -1183,7 +1185,7 @@ async fn the_controller_places_keyed(
     })
 }
 
-/// Under a controller whose spec states a routing key on each of two
+/// Under a controller whose spec states a sessions rule on each of two
 /// bindings, beside a match on the prompt's size, the controller places a
 /// request by the key of the request's own binding, in a stage of `mode`:
 /// a pair's decode in the pair mode, and a single request's worker. The
@@ -3527,8 +3529,7 @@ impl Draw {
 
     /// Lists what this rule reads in `spec`, including its tenant. A canary
     /// by a header reads one its spec's view lists. A share is drawn by a
-    /// request's session key, which the spec's one binding reads off a
-    /// listed header.
+    /// request's session key, which the view reads from a listed header.
     fn viewed_in(self, spec: &mut serde_json::Value) {
         let listed = |header: &str| serde_json::json!({ "headers": [header] });
         match self {
@@ -3537,7 +3538,7 @@ impl Draw {
             Self::Share => {
                 spec["view"] = listed(SESSION_HEADER);
                 let keyed = serde_json::json!({ "sources": [{ "header": SESSION_HEADER }] });
-                spec["bindings"][0]["routing_key"] = keyed;
+                spec["view"]["routing_key"] = keyed;
             }
         }
     }

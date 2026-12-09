@@ -145,6 +145,7 @@ The `view` block bounds what a decision reads of a request and of a worker.
 | `labels` | The worker labels a stage may read and a binding may list. | Up to 64 unique names. | Empty |
 | `zones` | The zones a stage may tell apart. | Up to 256 unique names. | Empty |
 | `runtimes` | The runtime families a stage may tell apart. | Up to 64 unique names. | Empty |
+| `routing_key` | Where a request's routing key is read from: one block for the spec. | One to eight sources. | Unset |
 
 Some fields have rules of their own:
 
@@ -176,6 +177,10 @@ Some fields have rules of their own:
   The standalone controller reads a registered runtime that way.
   An entry in another spelling names no worker.
   Unless the list holds that crate's name too, the runtime's workers read position 0, and `smg_grand_central_members_outside_list` counts them.
+
+- **`routing_key`.**
+  Every binding's requests read their key by it.
+  [The request's key](#the-requests-key) has its rules.
 
 - **`engines`.**
   The first name of `runtimes`, still read for one release, as the same list.
@@ -1038,7 +1043,7 @@ A [header match](#a-header) on a header that only the set-up carries, such as a 
 
 A binding holds more than its match.
 The sections below cover the five match fields beyond `model`: the prompt's size, the estimate, a header, the tenant and the band.
-Then come a binding's labels, `overload`, `sessions`, `routing_key`, `shadow`, `canary`, `override` and the reserved fields.
+Then come a binding's labels, `overload` and `sessions`, the spec's routing key, and a binding's `shadow`, `canary`, `override` and reserved fields.
 
 | Key | What it sets | Section |
 |---|---|---|
@@ -1048,7 +1053,6 @@ Then come a binding's labels, `overload`, `sessions`, `routing_key`, `shadow`, `
 | `admission` | The name of an entry in `admissions`. | [Admissions](#admissions) |
 | `overload` | The binding's settings for the overload check. | [Overload](#overload) |
 | `sessions` | The name of a rule under `sessions`. | [Sessions](#sessions) |
-| `routing_key` | Where the binding's requests take their routing key from. | [The request's key](#the-requests-key) |
 | `shadow` | A second profile that decides next to the live one, and is only counted. | [A shadow profile](#a-shadow-profile) |
 | `canary` | A second profile that decides a share of the requests. | [A canary profile](#a-canary-profile) |
 | `override` | Whether a request may name the profile that decides it. | [A request that names its profile](#a-request-that-names-its-profile) |
@@ -1122,7 +1126,7 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
   Every decision of that call reads the same number.
   A retry is a new call and takes a new estimate.
 
-- A request that carries a number under its binding's target entry takes no estimate.
+- A request that carries a number under the spec's target entry takes no estimate.
   Every decision of its call is matched by its whole prompt.
 
 - A request that an admission holds keeps the depth its estimate read with its ticket: the blocks of its prompt that a worker held.
@@ -1165,14 +1169,15 @@ It reads the frame's block hashes in its own index of cache events, over its own
 - A frame is made where no estimate is taken.
   Its key, its places on a hash ring and the profile it names are read off the binding that its whole prompt finds.
 
-- So two bindings that the estimate tells apart name the same key sources, and their profiles read a hash ring alike or not at all.
-  The controller refuses a spec where they differ, by the later binding's `routing_key`, `sessions` or `profile`.
+- So two bindings that the estimate tells apart read the same key sources, and their profiles read a hash ring alike or not at all.
+  The controller refuses a spec where they differ, by the later binding's `sessions` or `profile`.
 
 - Neither of two such bindings says `override: allowed`.
   The controller refuses that word by its own path, on a binding that states the field and on a later one that can take the same request.
 
 - A prompt over a binding's `max` finds no binding where its frame is made, unless a later binding takes every request.
-  Such a frame states no key and no ring place, so the controller refuses a key or a hash ring's reading on that binding.
+  Such a frame states no key and no ring place, so the controller refuses a key or a hash ring's reading for that binding.
+  It refuses a key by `view.routing_key` where the spec names the block, and by the binding's `sessions` where it does not.
 
 - A block is of the size the frame states, which is its gateway's.
   Under a controller, set `view.block_size` to the size of your workers' cache blocks where that is not 16.
@@ -1327,8 +1332,8 @@ Five fields read a fact of the request: `match.prompt_tokens`, `match.uncached_t
 - Each `single` binding of such a spec names a profile like the `power_of_two` preset's: its filters, the `least-load` scorer and the `power-of-two` picker.
   None of them states a `shadow`, a `canary` or a label.
 
-- No binding of such a spec states `sessions`, an admission or a `routing_key`.
-  Its `view` lists no header and it keeps no sample.
+- No binding of such a spec states `sessions` or an admission.
+  Its `view` lists no header and names no `routing_key`, and it keeps no sample.
   Where a binding says `override: allowed`, no profile of the spec reads who holds a prompt.
 
 - A second kind of spec keeps a plain request's one pick ahead of that decision.
@@ -1337,8 +1342,8 @@ Five fields read a fact of the request: `match.prompt_tokens`, `match.uncached_t
 - Each `single` binding of the second kind names a profile that one pick decides, like the `round_robin`, `random` and `passthrough` presets'.
   None of them states a `shadow`, a `canary` or a label, or names an admission that is on.
 
-- No binding of the second kind states `sessions` or a `routing_key`, and no stage of the spec counts sends or takes a lease's events.
-  Its `view` lists no header and it keeps no sample.
+- No binding of the second kind states `sessions`, and no stage of the spec counts sends or takes a lease's events.
+  Its `view` lists no header and names no `routing_key`, and it keeps no sample.
 
 - Neither kind of spec states `match.uncached_tokens`.
   The estimate is taken of a request that the engine makes, so every request of a spec with that field gets a whole decision.
@@ -1347,9 +1352,7 @@ In this build a spec that states one of the five is refused where it also holds 
 
 | Beside the field | The refusal names |
 |---|---|
-| A binding with a `routing_key`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].routing_key` |
-| A `routing_key` with a target entry, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].routing_key.sources[M].target`, behind the key's own refusal |
-| A target entry that a request's `match.uncached_tokens` estimate could choose where its whole prompt would not find it. The host states the estimate. | `bindings[N].routing_key.sources[M].target` |
+| A target entry of `view.routing_key`, beside a binding whose `match.uncached_tokens` states a `max` where no later binding takes every request it leaves. The host states the estimate. | `view.routing_key.sources[M].target` |
 | Two bindings of the same requests that do not name one key by `sessions`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions`, the later binding's |
 | A binding whose `shadow` profile has `prefix-affinity` or `warmup-slice`. | `bindings[N].shadow` |
 | A second `consistent-hash` profile of another rule for one model's requests, in a host that lends its ring and makes its own requests. An SMG gateway is no such host. | `profiles.NAME`, the later name |
@@ -1435,8 +1438,8 @@ A host whose catalog says `StageRegistry::keying_by_binding` lets bindings that 
 Any other host holds them to one key.
 [Sessions](#sessions) says how its keys and its pins go there, and which hosts say the word.
 
-A binding of such a spec can name a `routing_key` in such a host too.
-[The request's key](#the-requests-key) says whose sources read a request there.
+Such a spec can name a `view.routing_key` in every host.
+[The request's key](#the-requests-key) says how a request's key is read there.
 
 A `single` binding of such a spec can name a `shadow`.
 [A shadow profile](#a-shadow-profile) says whose shadow decides behind a request there.
@@ -1486,7 +1489,7 @@ Both pick their decode by `decode`.
 - The bindings that can take one model's requests state the same plan.
   Under `pd-pair` and `epd` they also state the same `overload` block.
 
-- So such bindings differ in what `match` asks of a request, in their labels, in their profiles, in `sessions`, in `routing_key` and in their canaries.
+- So such bindings differ in what `match` asks of a request, in their labels, in their profiles, in `sessions` and in their canaries.
   No fact of a request chooses an `overload` block yet.
 
 - A fact of a request can choose a pair's decode profile under either plan, beside a `canary` too.
@@ -1513,8 +1516,8 @@ Both pick their decode by `decode`.
 - A decode picked after its prefill asks the decode's shadow of the binding its call's request takes.
   Where no binding takes that request, it asks the shadow of the first binding that names the model.
 
-- A `pd-pair` or an `epd` binding can name a [`routing_key`](#the-requests-key) there, in a host whose catalog says `StageRegistry::keying_by_binding`.
-  Each decision of a pair reads the key off the binding its request takes: a decode picked after its prefill too.
+- The spec's [`view.routing_key`](#the-requests-key) reaches a `pd-pair` and an `epd` binding there, in every host.
+  Each decision of a pair reads the key by the sources of the binding its request takes: a decode picked after its prefill too.
 
 - The pair of a request with encode items reads the key so too.
   The key places that pair's sides alone: each item's encoder is picked by the item's own key.
@@ -1752,7 +1755,7 @@ Among what sends it elsewhere: the rule's cap (`inflight_cap`), a filter that re
 
 | `sessions.<name>` field | Default | Meaning |
 |---|---|---|
-| `sticky_header` | Required if a binding uses the rule without `routing_key` | A header that holds the key. It must be listed in `view.headers`. |
+| `sticky_header` | Required without `view.routing_key` | A header that holds the key. It must be listed in `view.headers`. |
 | `headers` | Empty: the sticky header alone | The headers looked up in order. A list that is not empty contains the sticky header. Each name is unique and listed in `view.headers`. |
 | `assignment` | `delegate` | How a key seen for the first time picks its worker. |
 | `ttl_s` | 14400 | Seconds an idle key stays pinned. Above zero. 4294967295 means no expiry. |
@@ -1877,8 +1880,8 @@ In a host whose catalog says `StageRegistry::keying_by_binding` the bindings one
 - The word says that the host keys a request by the request's own binding.
   The engine's own calls do: `InProcess::place` and `InProcess::place_overriding`.
 
-- A request's key is read off the binding that takes the request.
-  So two bindings of one model can read two headers.
+- A request's key is read by the sources of the binding that takes the request.
+  So two bindings of one model can read two headers, each by its own rule.
 
 - All rules share one session table in the engine.
   The pins are a model's.
@@ -1889,7 +1892,8 @@ In a host whose catalog says `StageRegistry::keying_by_binding` the bindings one
 - Each read goes by the rule of the binding that takes the request: its idle time, its cap and its assignment.
   So a pin written under one rule is read under another's idle time.
 
-- A request whose binding names no rule carries no key and moves no pin.
+- A request whose binding names no rule moves no pin.
+  It carries a key only where the spec names a `view.routing_key`.
 
 - A host that derives keys itself asks `AppliedSpec::key_sources_of` with the request's facts.
   For a model whose first binding matches on such a fact, `AppliedSpec::key_sources_for` answers the sources that model's bindings name alike, and none where they differ.
@@ -1938,10 +1942,10 @@ A rule's `issue_session_id` says whether a request that brings no key is issued 
   Neither is one that states its own id under a binding that reads it.
 
 - A request that brings a client's value alone is issued an id.
-  The binding's `client` entries are not read for it: the id is its key.
+  The spec's `client` entries are not read for it: the id is its key.
 
 - In an SMG gateway each request whose route hands its headers on bears an own id.
-  So under the word a binding's `client` entries key a realtime session's set-up alone, which is issued none.
+  So under the word the spec's `client` entries key a realtime session's set-up alone, which is issued none.
   A spec that wants a client's value to key its requests leaves the word out.
 
 - The id is a routing key and no credential.
@@ -2003,12 +2007,23 @@ A host that links the library says that it issues ids when it validates the spec
 
 ### The request's key
 
-A binding names the sources of its requests' key under `routing_key`.
-The host reads them in order, and the first that holds a value is the key.
+A spec names the sources of a request's key once, under `view.routing_key`.
+Every binding's requests read their key by that block.
+The host reads the sources in order, and the first that holds a value is the key.
 A ring places by that key, and a sessions rule pins it.
 
 ```yaml
 apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
+      - rid: true
+      - header: x-forwarded-for
+        client: true
+      - header: cookie
+        client: true
+    strip_lineage: true
 profiles:
   consistent_hashing:
     filter: [healthy, not-overloaded, not-tried]
@@ -2017,15 +2032,6 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: consistent_hashing
-    routing_key:
-      sources:
-        - header: x-smg-routing-key
-        - rid: true
-        - header: x-forwarded-for
-          client: true
-        - header: cookie
-          client: true
-      strip_lineage: true
 ```
 
 | Field | Default | Meaning |
@@ -2199,58 +2205,47 @@ bindings:
 - A key from a header that `view.headers` does not list, `cookie` for one, leaves the host as its fingerprint alone.
   So no stage, plugin or record of the engine sees its text.
 
-**A binding names its sources once.**
+**A spec names its sources once.**
 
-- With `routing_key`, a sessions rule names neither `sticky_header` nor `headers`: a name there is refused.
+- With `view.routing_key`, a sessions rule names neither `sticky_header` nor `headers`: a name there is refused.
+  The rule pins the key that the block reads.
 
-- Without it, the rule's own headers are the sources.
+- Without it, a rule's own headers are the sources of its binding's requests.
 
-- A binding with neither gives its requests no key.
+- A binding with no rule, in a spec with no `view.routing_key`, gives its requests no key.
   A `consistent-hash` scorer with no `prefix_tokens` scores every worker 0 for such a request.
 
-- A spec whose binding with neither names a profile of such a scorer gets one warning at its start, and a gateway's [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start) prints it.
+- A spec where such a binding names a profile of such a scorer gets one warning at its start, and a gateway's [`--check-policy-spec`](run-in-the-gateway.md#check-the-file-before-a-start) prints it.
   The `encode` side of an `epd` plan is not counted: a ring places an item there by the item's content.
 
 **Beside a match on the request.**
-A spec that [matches on a fact of the request](#what-a-match-on-the-request-changes) can name a `routing_key` in a host whose catalog says `StageRegistry::keying_by_binding`:
+A spec that [matches on a fact of the request](#what-a-match-on-the-request-changes) can name a `view.routing_key` in every host:
 
-- A request's key is read off the sources of the binding that takes the request.
-  So two bindings of one model can read two headers.
+- The block is every binding's.
+  So a request reads the same sources whichever binding takes it.
 
-- A request whose binding names no source carries no key, whichever of its model's bindings names one.
-
-- Over any other catalog the validator refuses the block by its path, `bindings[N].routing_key`.
-  Such a host reads one key by the model, and this build holds its bindings to that key by their `sessions` rules alone.
+- Two bindings of such a spec read two keys by their `sessions` rules alone.
+  [Sessions](#sessions) names the hosts that take such rules.
 
 - A target entry is taken with the block.
-  The number is read off the key of the binding that takes the request, and off no other binding's.
+  The number is read by the spec's one entry, whichever binding takes the request.
 
-- A request whose own binding names no target entry is placed as one that names no worker, also where another binding of its model names one.
-
-- Under a controller a later decode call is a request of its own.
-  It is held to the number only where the binding that its own facts find names a target entry.
-
-- Where a binding of the spec matches by `match.uncached_tokens`, the number is read off the key of the binding that the request's whole prompt finds.
+- Where a binding of the spec matches by `match.uncached_tokens`, the number is read ahead of the request's estimate.
 
 - A request that carries the number takes no estimate there: each of its decisions is matched by its whole prompt.
   No limit reads that estimate: a load limit of `sent.uncached_tokens` sizes such a request by its own rule, as it sizes any other.
 
 - A request that carries no number is decided by its one estimate, as under any other spec.
 
-- A target entry stays refused there where a request's estimate could choose its binding and the request's whole prompt would not find it.
+- A target entry is refused there beside a binding whose `max` leaves requests that no later binding takes.
+  A whole prompt over that `max` finds no binding, and the estimate could still give the request to that one.
   Such a request could carry a number that nobody reads.
-  The refusal names the entry's path, `bindings[N].routing_key.sources[M].target`.
+  The refusal names the entry's path, `view.routing_key.sources[M].target`.
 
-- Under `min`, each later binding of the same requests names the matching binding's target entry, or none.
-
-- Under `max`, the matching binding names the target entry of each later binding of the same requests, or none.
-  Where no binding takes what a `max` leaves, the matching binding names none.
-
-- A binding under `pd-pair` or `epd` can name the block there too.
-  Each of a pair's two decisions reads the key off the binding that takes its own request, and so does an encode request's pair.
+- The block reaches a binding under `pd-pair` or `epd` there too.
+  Each of a pair's two decisions reads the key by the sources of the binding that takes its own request.
+  So does an encode request's pair.
   The key places no item: an item's own key picks its encoder.
-
-- [Sessions](#sessions) names the hosts that say the word.
 
 ### A ring that holds a key across the overload veto
 
@@ -2546,7 +2541,7 @@ The sides are `prefill` and `decode`, with `encode` too under `epd`.
 
 - A raised share only moves keys to the canary, and a lowered one only moves keys back.
 
-- The binding's `sessions` rule, its pins, its `overload` block and its `routing_key` stand for both profiles.
+- The binding's `sessions` rule, its pins and its `overload` block stand for both profiles, and so does the spec's routing key.
 
 - A request that names another profile under [`override: allowed`](#a-request-that-names-its-profile) is decided by that profile.
   The canary draws none of those.
@@ -2636,7 +2631,7 @@ A canary can stand in a spec that [matches on a fact of the request](#what-a-mat
   A canary decides for its own binding alone.
 
 - A canary by `percent` draws a keyed request by its key there, read off the binding that takes the request.
-  The key comes of that binding's `routing_key`, or of its `sessions` rule's own headers.
+  The key comes of the spec's `view.routing_key`, or of that binding's `sessions` rule's own headers.
   So a session stays on one side.
 
 - A request that carries no key is drawn by its decision's seed.
@@ -2897,7 +2892,7 @@ A request that names no profile is decided by `chat`.
 
 - A named request is decided as the same spec would decide it with the binding's `profile` written as that name and its `canary` left out.
 
-- The binding's `sessions`, `routing_key`, `overload` and `shadow` stay.
+- The binding's `sessions`, `overload` and `shadow` stay, and so does the spec's routing key.
   A key keeps its pins under either profile.
 
 - A request may name any profile of the spec that the binding could name.

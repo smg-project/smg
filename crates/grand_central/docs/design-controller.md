@@ -155,9 +155,9 @@ The frame of a host older than that field says nothing, and under it the id's ke
 
 A frame may state the number its request names its worker by (`DecideRequest.named_worker`).
 Four kinds of frame do: a single request's, one that stands alone at a side's phase, a pair's and an encode request's.
-Its host reads the number under the target source of its binding (section 8.2) and states it.
+When a binding takes the request, its host reads the number from the spec's target header (section 8.2).
 A text that is no number crosses as the widest number, which reaches no worker.
-Under a document whose binding for the frame names that source, the controller counts as the one call does, by the same function.
+If the controller's spec names a target source and a binding takes the frame, the controller counts by the same function.
 
 For a frame decided over one list it counts from 0 and in the order of its own list, over the workers the asking gateway can be sent to.
 Those are the places the gateway may take by its reach and its wires, that none of its standing vetoes holds back, and whose worker object is available by its own test.

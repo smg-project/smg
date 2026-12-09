@@ -445,7 +445,7 @@ fn an_encode_request_is_placed_on_its_pair_and_on_each_items_encoder() {
         rid: true,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![rid],
         strip_lineage: false,
     });
@@ -1050,7 +1050,7 @@ fn an_id_keyed_requests_item_goes_where_its_key_goes_under_a_prefix_ring() {
         rid: true,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![rid],
         strip_lineage: false,
     });

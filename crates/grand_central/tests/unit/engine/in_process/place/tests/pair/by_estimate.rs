@@ -162,9 +162,9 @@ fn a_pairs_decode_decided_again_states_the_estimate_its_first_call_took() {
     }
 }
 
-/// A pair that carries its binding's number takes no estimate at either of
-/// its calls: each is matched by the pair's whole prompt. Both bindings
-/// name one routing key with a target source, and the one prefill holds
+/// A pair that names its worker takes no estimate at either of
+/// its calls: each is matched by the pair's whole prompt. The view
+/// names a routing key with a target source, and the one prefill holds
 /// the prompt whole. A pair with no number is estimated at nothing and is
 /// the stock binding's at both calls. The same pair with a number is the
 /// first binding's, which its whole prompt finds. Its decode decided again
@@ -176,8 +176,7 @@ fn a_pairs_decode_decided_again_states_the_estimate_its_first_call_took() {
 /// First the hash ring picks the prefills, and the prefill's side reads the
 /// number. Then a rotation picks them and no side reads it: the pair names
 /// no worker, so a number past every worker sheds nothing. It takes no
-/// estimate all the same: the binding that decides it is the one whose key
-/// its header was read under.
+/// estimate all the same: the binding that decides it is the one its whole prompt finds.
 #[test]
 fn a_pair_that_carries_its_number_takes_no_estimate_at_either_call() {
     let key =
@@ -187,9 +186,9 @@ fn a_pair_that_carries_its_number_takes_no_estimate_at_either_call() {
         document.generation = 1;
         document.plans.pd_pair.decode = DecodePick::AfterPrefill;
         document.view.labels = vec!["tier=gold".to_owned()];
-        // The ring brings the binding its key. A rotation brings none.
-        if document.bindings[0].routing_key.is_none() {
-            document.bindings[0].routing_key = serde_json::from_str(&key).ok();
+        // The ring preset sets the view's key. A rotation leaves it open.
+        if document.view.routing_key.is_none() {
+            document.view.routing_key = serde_json::from_str(&key).ok();
         }
         let mut cold = document.bindings[0].clone();
         cold.matcher.uncached_tokens = Some(Bounds {

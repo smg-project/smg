@@ -298,7 +298,7 @@ impl InProcess {
     ///   `objects` holds for the worker of that id in the request's list,
     ///   or in either of a pair's two;
     /// - the number the request names its worker by, under a document
-    ///   whose binding names a target source. An encode request's frame
+    ///   that names a target source. An encode request's frame
     ///   states its items, and no number.
     ///
     /// The future this call answers holds the frame and nothing of
@@ -866,10 +866,10 @@ fn frame<G: Generation>(
     } else {
         Some(DecisionUnavailable::Ended)
     };
-    // Whether a binding names a target source was decided when the
-    // document was applied: under one that names none, no header is read.
-    // The number is read off the binding that takes the request, as the
-    // host's own call reads it, and that binding's place is answered
+    // Applying the document records whether it names a target source.
+    // A request reads no target header if the spec names none or if no
+    // binding takes it. Otherwise the host's own call reads the same
+    // header for the number, and the binding's place is answered
     // beside it where the request found it. A fault of that lookup states
     // no cause: the call asks nobody, and the host's own engine answers the
     // request.

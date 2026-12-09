@@ -244,7 +244,7 @@ fn the_settings_of_the_other_policies_land_in_their_stages() {
     assert_eq!(
         prefix_hash.policy_document(),
         Ok(edited(preset("prefix_hash"), |document| {
-            document["view"] = json!({ "boundaries": [256, 1024, 4096] });
+            document["view"]["boundaries"] = json!([256, 1024, 4096]);
             document["profiles"]["prefix_hash"]["score"][0] = json!({ "consistent-hash": {
                 "weight": 8.0,
                 "prefix_tokens": 512,

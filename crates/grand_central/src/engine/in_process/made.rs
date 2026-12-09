@@ -101,9 +101,9 @@ pub(super) struct Made<'r, 'a> {
     /// ([`RequestMaker::states_client_key`],
     /// [`KeySources::client`](crate::document::KeySources::client)), which
     /// is asked behind a first word that found no routing value, under the
-    /// same document: the inner none where no client source of the binding
-    /// holds one. None where that word was not asked, and behind the
-    /// making that took it.
+    /// same document. The inner none means the request has no value
+    /// under the spec's client sources. None where that word was not
+    /// asked, and behind the making that took it.
     pub(super) said_client: Cell<Option<Option<&'a str>>>,
     /// The place the engine's lookup lends this request's decision, where
     /// the call's ask ahead of the making ran that lookup and named no
@@ -419,7 +419,7 @@ impl<'r, 'a> Made<'r, 'a> {
     /// which a kept decision is found by.
     ///
     /// Every other fact stands at its default, as a making under such a
-    /// place's binding states the keys: it names no source, so the request
+    /// place's binding states the keys: it reads no source, so the request
     /// has no routing value and no client's value. No header is read, no
     /// block is hashed and the lender of a ring is asked nothing. A plain
     /// request states no constraint, so none is stated here.
@@ -594,7 +594,7 @@ impl<'r, 'a> Made<'r, 'a> {
 
     /// The sources of the request's key in `spec`, for its making: those
     /// of the binding the request resolves to. Under a document none of
-    /// whose bindings names a source there are none, and no binding is
+    /// whose bindings reads a source there are none, and no binding is
     /// looked up ([`AppliedSpec::names_key_source`]). Else the model's own
     /// lookup answers first, as [`AppliedSpec::key_sources_for`] asks it,
     /// and a lookup that finds its binding runs nothing else. Where it
@@ -659,10 +659,10 @@ impl<'r, 'a> Made<'r, 'a> {
     }
 
     /// The place of the binding that the request's whole prompt finds
-    /// under `spec` ([`Self::matched_whole`]): the binding whose key
-    /// answers the number a request names its worker by
-    /// (`place::target::number`). That number is read ahead of the call's
-    /// one estimate, so its lookup takes none.
+    /// under `spec` ([`Self::matched_whole`]). A request that finds a
+    /// binding here can read the spec's target header
+    /// (`place::target::number`). That read precedes the call's one
+    /// estimate, so this lookup takes none.
     pub(super) fn taker_whole(&self, spec: &AppliedSpec) -> Option<u32> {
         let whole = self.matched_whole(spec);
         spec.engine().binding_position_of(&whole, whole.phase)
@@ -769,12 +769,10 @@ impl<'r, 'a> Made<'r, 'a> {
     /// own prefill has moved the record since. So the decode's decision
     /// finds the binding that the pair's first decision found.
     ///
-    /// A request that carries a number under its binding's target source
-    /// is asked no list either ([`Self::carries_number`]): it states the
-    /// count zero. That number was read off the key of the binding that
-    /// the request's whole prompt finds, ahead of any estimate. So every
-    /// statement of its call is matched by its whole prompt, and the
-    /// binding that decides it is the one its number was read under.
+    /// A request that carries a number under the spec's target source
+    /// is asked no list either ([`Self::carries_number`]). It states the
+    /// count zero. Its whole prompt found a binding before the number
+    /// was read. With no estimate, the same binding decides the request.
     ///
     /// The lookup is dated here, on the engine's clock: the list's table
     /// stands by that instant, as it does by a decision's.
@@ -835,13 +833,11 @@ impl<'r, 'a> Made<'r, 'a> {
         self.engine.tickets.held_blocks(ticket.id, own, model)
     }
 
-    /// Whether the request carries a number under the target source of
-    /// the binding that takes it under `spec`, a document a binding of
-    /// which matches by the estimate: the one binding that answers for its
-    /// model, or the one that its whole prompt finds
-    /// ([`Self::taker_whole`]). It is the lookup of the request's number
-    /// (`place::target::number`), asked where the estimate would be taken:
-    /// a request that carries one takes none.
+    /// Whether the request carries a number under the spec's target
+    /// source. The model or the whole prompt finds the binding
+    /// ([`Self::taker_whole`]). A request that finds none reads no
+    /// source. This is the lookup of `place::target::number`. A request
+    /// that carries a number takes no estimate.
     fn carries_number(&self, spec: &AppliedSpec) -> bool {
         let (bindings, request) = (spec.engine(), self.request);
         let found = bindings.binding_position(request.model, request.phase());
@@ -883,12 +879,12 @@ impl<'r, 'a> Made<'r, 'a> {
     }
 
     /// The request's routing value and its client's value, by the sources
-    /// its binding names in `spec`, the decision's document, with where the
+    /// its binding reads in `spec`, the decision's document, with where the
     /// value a ring places it by stands on a ring, as `place` answers for
     /// that value's text and its source, `None` for the client's value
     /// ([`KeySources::derive_keys`](crate::document::KeySources::derive_keys)).
     /// The routing value is the first source that holds one; none where
-    /// the binding names no source or none holds a value. The client's
+    /// the binding reads no source or none holds a value. The client's
     /// value is read only where the request has no routing value: it
     /// places where no session does. A request its call makes with no key
     /// has neither ([`Call::unkeyed`]).

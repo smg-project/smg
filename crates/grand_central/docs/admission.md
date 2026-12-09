@@ -2496,11 +2496,14 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 
     A frame is made where no estimate is taken: its key, its ring places and the profile it names are read off the binding that its whole prompt finds.
     So a controller refuses `override: allowed` on a binding that matches by the estimate, and on a later one that can take the same request.
-    It refuses two such bindings that differ in their key, or whose profiles read a hash ring by two rules or one alone.
+    If two such bindings read different key sources through their sessions rules, the controller refuses the later binding at `bindings[N].sessions`.
+    It also refuses profiles that read the ring by different rules or where only one reads a ring.
     It refuses the match on a `pd-pair` or an `epd` binding.
 
-    A prompt over a binding's `max` finds no binding where its frame is made, unless a later binding takes every request.
-    Such a frame states no key and no ring place, so a controller refuses a key or a hash ring's reading on that binding.
+    A prompt over a binding's `max` can find no binding where its frame is made, unless a later binding takes every request left.
+    Such a frame states no key and no ring place.
+    The controller refuses `view.routing_key` there, or `bindings[N].sessions` if the rule supplies the key.
+    It also refuses a profile that reads a ring on that binding.
 
     A frame that hashes text matches no block of that index.
     A gateway under a controller hears no cache event, so it hashes a prompt by `view.block_size`, or by 16 tokens where the spec states none.

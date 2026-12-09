@@ -42,7 +42,7 @@ fn the_headers_of_a_routing_key_land_where_the_policy_reads_its_key() {
     // block. The hash ring reads the routing key header behind them.
     let sources = |name: &str, sources: Value| {
         edited(preset(name), |document| {
-            document["bindings"][0]["routing_key"] = json!({ "sources": sources });
+            document["view"]["routing_key"] = json!({ "sources": sources });
         })
     };
     assert_eq!(
@@ -55,7 +55,7 @@ fn the_headers_of_a_routing_key_land_where_the_policy_reads_its_key() {
     assert_eq!(
         keyed("prefix_hash", &[]).policy_document(),
         Ok(edited(preset("prefix_hash"), |document| {
-            document["bindings"][0]["routing_key"] = Value::Null;
+            document["view"]["routing_key"] = Value::Null;
         }))
     );
     assert_eq!(
@@ -77,10 +77,14 @@ fn the_headers_of_a_routing_key_land_where_the_policy_reads_its_key() {
     // header.
     let eight: Vec<String> = (0..8).map(|n| format!("x-key-{n}")).collect();
     let eight: Vec<&str> = eight.iter().map(String::as_str).collect();
-    assert_eq!(
-        refusal(&keyed("consistent_hashing", &eight)).0,
-        "routing_key_override.headers"
-    );
+    assert!(matches!(
+        keyed("consistent_hashing", &eight).policy_document(),
+        Err(RoutingSettingsError::UnsupportedSetting {
+            setting: "routing_key_override.headers",
+            reason: "a spec names eight sources of its key at most",
+            ..
+        })
+    ));
     assert!(keyed("manual", &eight).policy_document().is_ok());
     // The hash ring's two client sources are counted apart: seven
     // configured headers and the routing key header are its eight.
@@ -133,7 +137,7 @@ fn the_override_adds_the_requests_id_where_a_policy_keeps_its_own_key() {
     assert_eq!(
         overridden("consistent_hashing").policy_document(),
         Ok(edited(preset("consistent_hashing"), |document| {
-            document["bindings"][0]["routing_key"] = json!({
+            document["view"]["routing_key"] = json!({
                 "sources": [
                     { "header": "x-smg-routing-key" },
                     { "rid": true },
@@ -147,12 +151,11 @@ fn the_override_adds_the_requests_id_where_a_policy_keeps_its_own_key() {
     );
 
     // The manual policy's rule says headers alone. The id and the strip
-    // take the binding's block, and the rule then names no header.
+    // take the view's block, and the rule then names no header.
     assert_eq!(
         overridden("manual").policy_document(),
         Ok(edited(preset("manual"), |document| {
-            let binding = &mut document["bindings"][0];
-            binding["routing_key"] = json!({
+            document["view"]["routing_key"] = json!({
                 "sources": [{ "header": "x-smg-routing-key" }, { "rid": true }],
                 "strip_lineage": true
             });
@@ -182,13 +185,9 @@ fn the_override_adds_the_requests_id_where_a_policy_keeps_its_own_key() {
         ..config(PolicySettings::RoundRobin)
     };
     plan.routing_key_override.enabled = true;
-    let sources = plan.policy_document().map(|document| {
-        document
-            .bindings
-            .first()
-            .and_then(|binding| binding.routing_key.as_ref())
-            .map(|key| key.sources.len())
-    });
+    let sources = plan
+        .policy_document()
+        .map(|document| document.view.routing_key.map(|key| key.sources.len()));
     assert_eq!(sources, Ok(Some(5)));
 }
 
@@ -204,12 +203,11 @@ fn the_override_lands_as_a_session_rule_beside_a_policy_that_reads_no_key() {
     for name in PLACED {
         let expected = edited(preset(name), |document| {
             document["view"]["headers"] = json!(["x-smg-routing-key"]);
-            let binding = &mut document["bindings"][0];
-            binding["routing_key"] = json!({
+            document["view"]["routing_key"] = json!({
                 "sources": [{ "header": "x-smg-routing-key" }, { "rid": true }],
                 "strip_lineage": true
             });
-            binding["sessions"] = json!("sticky");
+            document["bindings"][0]["sessions"] = json!("sticky");
             document["sessions"]["sticky"] = json!({
                 "ttl_s": 14_400,
                 "sweep_s": 60,
@@ -238,12 +236,11 @@ fn the_override_lands_as_a_session_rule_beside_a_policy_that_reads_no_key() {
 fn the_override_lands_as_a_session_rule_beside_the_prefix_ring() {
     let expected = edited(preset("prefix_hash"), |document| {
         document["view"]["headers"] = json!(["x-smg-routing-key"]);
-        let binding = &mut document["bindings"][0];
-        binding["routing_key"] = json!({
+        document["view"]["routing_key"] = json!({
             "sources": [{ "header": "x-smg-routing-key" }, { "rid": true }],
             "strip_lineage": true
         });
-        binding["sessions"] = json!("sticky");
+        document["bindings"][0]["sessions"] = json!("sticky");
         document["sessions"]["sticky"] = json!({
             "ttl_s": 14_400,
             "sweep_s": 60,
@@ -262,8 +259,7 @@ fn the_override_lands_as_a_session_rule_beside_the_prefix_ring() {
     bare.routing_key_override.headers.clear();
     let document = bare.policy_document().expect("a document");
     assert!(validated(&document).is_ok(), "{document:?}");
-    let binding = document.bindings.into_iter().next().expect("the binding");
-    let key = binding.routing_key.expect("the key's sources");
+    let key = document.view.routing_key.expect("the key's sources");
     assert_eq!(key.sources.len(), 1);
     assert!(key.sources[0].rid && key.strip_lineage);
     assert!(document.view.headers.is_empty());
@@ -389,8 +385,7 @@ fn the_overrides_settings_land_in_its_session_rule() {
         let document = sticky.policy_document().expect("a document");
         assert!(validated(&document).is_ok(), "{document:?}");
         let rule = document.rule(0).cloned().expect("the override's rule");
-        let binding = document.bindings.into_iter().next().expect("the binding");
-        let key = binding.routing_key.expect("the key's sources");
+        let key = document.view.routing_key.expect("the key's sources");
         (rule, key, document.view.headers)
     };
     for (assignment, recovery) in [
@@ -466,7 +461,7 @@ fn the_overrides_settings_land_in_its_session_rule() {
 /// `assign_encode_workers`).
 ///
 /// So the encode mode says its three sides under one binding, with the
-/// rule and the key's sources a pair mode's binding holds. It does under
+/// rule and the view's key sources as in the pair mode. It does under
 /// every policy the rule lands beside, the prefix ring among them. A
 /// gateway of many routers binds a single request behind that binding,
 /// with the rule too. A gateway's check takes each document.
@@ -478,7 +473,7 @@ fn the_override_lands_on_the_pair_of_a_plan_with_an_encode_side() {
             ..sticky(name)
         };
         let pair = pair.policy_document().expect("the pair mode's document");
-        let (rule, key) = (pair.rule(0), &pair.bindings[0].routing_key);
+        let (rule, key) = (pair.rule(0), &pair.view.routing_key);
         assert!(rule.is_some_and(|rule| rule.sides.is_none()));
         let encode = RoutingSettings {
             mode: ModeSettings::EncodePrefillDecode {
@@ -495,7 +490,8 @@ fn the_override_lands_on_the_pair_of_a_plan_with_an_encode_side() {
             assert_eq!(document.bindings.len(), bindings, "{row}");
             let sides = &document.bindings[0];
             assert_eq!(sides.plan, Some(PlanName::Epd), "{row}");
-            assert_eq!((document.rule(0), &sides.routing_key), (rule, key), "{row}");
+            let stated = (document.rule(0), &document.view.routing_key);
+            assert_eq!(stated, (rule, key), "{row}");
             let ruled = (0..bindings).all(|at| document.rule(at) == rule);
             assert!(ruled, "{row}: the rule stands on each binding");
             assert_eq!(validated(&document).err(), None, "{row}");
@@ -564,10 +560,8 @@ fn the_override_lands_as_a_session_rule_on_both_bindings_of_many_routers() {
     };
     by_id.routing_key_override.headers = Vec::new();
     let one_router = by_id.policy_document().expect("the pair mode's document");
-    for binding in &one_router.bindings {
-        let key = serde_json::to_value(&binding.routing_key).expect("a written form");
-        assert_eq!(key["sources"], json!([{ "rid": true }]));
-    }
+    let key = serde_json::to_value(&one_router.view.routing_key).expect("a written form");
+    assert_eq!(key["sources"], json!([{ "rid": true }]));
     let three = with_encode_side(one_router);
     assert_eq!(many_routers(by_id).policy_document(), Ok(three));
 }
@@ -627,8 +621,8 @@ fn the_overrides_rule_names_the_side_it_places_beside_a_side_that_reads_the_key(
 /// policy as the main policy, and a gateway of one router over gRPC or
 /// ZMQ, which plans the pair alone. The view lists the session's headers
 /// alone, as under the override on a single binding. The hash side's
-/// client sources stay in the binding's own list, where its ring reads
-/// them, and a gateway's check takes the document.
+/// client sources stay in the view's routing key block, where its ring
+/// reads them, and a gateway's check takes the document.
 #[test]
 fn a_mixed_pairs_view_lists_no_client_header_where_no_single_rule_stands_behind_it() {
     let placed = || Some(at_flag_defaults("round_robin"));
@@ -660,7 +654,7 @@ fn a_mixed_pairs_view_lists_no_client_header_where_no_single_rule_stands_behind_
         let rules = document.bindings.iter().filter(|b| b.sessions.is_some());
         assert_eq!(rules.count(), 1, "the pair's rule alone");
         assert_eq!(document.view.headers, headers);
-        let key = paired.routing_key.as_ref().expect("the pair's key");
+        let key = document.view.routing_key.as_ref().expect("the view's key");
         assert!(key.sources.iter().any(|source| source.client));
         validated(&document).expect("a gateway's check takes the document");
     }
@@ -1000,10 +994,10 @@ fn the_override_lands_where_it_places_a_policy_of_many_routers() {
 }
 
 /// Beside a pair whose two sides read no key the override lands as the
-/// same session rule on the pair's binding, over the same sources, and
-/// on the binding of single requests behind it. Nothing else of the
-/// pair mode's document moves. The gateway's sticky map places each
-/// role of a pair under the role's own key
+/// same session rule on the pair's binding and on the binding of single
+/// requests behind it, and the view names the sources they read. Nothing
+/// else of the pair mode's document moves. The gateway's sticky map
+/// places each role of a pair under the role's own key
 /// (`model_gateway/src/policies/registry.rs`, `select_sticky`), and the
 /// binding's rule places each side by its own session. A gateway's
 /// check takes the document, where each side of a pick states its own
@@ -1019,11 +1013,11 @@ fn the_override_lands_as_a_session_rule_on_a_pair_whose_sides_read_no_key() {
         let plain = paired(config(at_flag_defaults(name))).policy_document();
         let expected = edited(plain.expect("the pair mode's document"), |document| {
             document["view"]["headers"] = json!(["x-smg-routing-key"]);
+            document["view"]["routing_key"] = json!({
+                "sources": [{ "header": "x-smg-routing-key" }, { "rid": true }],
+                "strip_lineage": true
+            });
             for binding in document["bindings"].as_array_mut().expect("the bindings") {
-                binding["routing_key"] = json!({
-                    "sources": [{ "header": "x-smg-routing-key" }, { "rid": true }],
-                    "strip_lineage": true
-                });
                 binding["sessions"] = json!("sticky");
             }
             document["sessions"]["sticky"] = json!({

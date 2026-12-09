@@ -21,12 +21,12 @@ use crate::{
 };
 
 /// A document under the generation `number` that gets both warnings: its
-/// one binding names no source of a key for its ring, and matches by a
+/// view names no source of a key for its ring, and its binding matches by a
 /// request's estimated uncached tokens under a view of the default depth.
 fn both(number: u64) -> PolicySpec {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.generation = number;
-    document.bindings[0].routing_key = None;
+    document.view.routing_key = None;
     document.bindings[0].matcher.uncached_tokens = Some(Bounds {
         min: Some(1),
         max: None,
@@ -45,12 +45,12 @@ fn estimating() -> StageRegistry {
 fn each_warned(said: &str) -> [usize; 2] {
     let lines = |words: &str| said.lines().filter(|line| line.contains(words)).count();
     [
-        lines("names no source of a routing key"),
+        lines("reads no source of a routing key"),
         lines("estimated uncached tokens"),
     ]
 }
 
-/// A document is warned of once at its start where a binding names no
+/// A document is warned of once at its start where a binding's requests have no
 /// source of a routing key and a profile it names scores by a
 /// `consistent-hash` stage with no `prefix_tokens`: no request of that
 /// binding carries a key, and the stage scores every worker 0 for a request
@@ -66,9 +66,9 @@ fn each_warned(said: &str) -> [usize; 2] {
 /// binding places an item by the item's content, whatever keys the
 /// request.
 #[test]
-fn a_ring_whose_binding_names_no_key_source_is_warned_of_at_its_start() {
+fn a_ring_whose_requests_have_no_key_source_is_warned_of_at_its_start() {
     let warned = |said: &str| {
-        let of_ring = |line: &&str| line.contains("names no source of a routing key");
+        let of_ring = |line: &&str| line.contains("reads no source of a routing key");
         said.lines().filter(of_ring).count()
     };
     let preset = |name: &str| PolicySpec::preset(name).expect("a built-in preset");
@@ -79,7 +79,7 @@ fn a_ring_whose_binding_names_no_key_source_is_warned_of_at_its_start() {
     let started = |document: PolicySpec| logged(|| _ = InProcess::new(checked(document, 1)));
     let keyless = || {
         let mut document = preset("consistent_hashing");
-        document.bindings[0].routing_key = None;
+        document.view.routing_key = None;
         document
     };
 
@@ -103,8 +103,12 @@ fn a_ring_whose_binding_names_no_key_source_is_warned_of_at_its_start() {
     assert_eq!(warned(&said), 1, "a document a store applies: {said}");
     let pair = |prefill| PolicySpec::pair_presets(prefill, "round_robin").expect("two presets");
     let mut sided = pair("consistent_hashing");
-    assert_eq!(warned(&started(sided.clone())), 0, "a pair's own sources");
-    sided.bindings[0].routing_key = None;
+    assert_eq!(
+        warned(&started(sided.clone())),
+        0,
+        "the pair preset's sources"
+    );
+    sided.view.routing_key = None;
     assert_eq!(warned(&started(sided)), 1, "a pair's prefill side");
 
     // A ring that a shadow or a canary alone names.
@@ -144,7 +148,7 @@ fn a_ring_whose_binding_names_no_key_source_is_warned_of_at_its_start() {
     assert_eq!(warned(&started(by_prefix)), 0, "a ring keyed by a prefix");
     let encode_side = PolicySpec::epd_presets("consistent_hashing", "round_robin", "round_robin");
     let encode_side = encode_side.expect("three presets");
-    assert!(encode_side.bindings[0].routing_key.is_none(), "no source");
+    assert!(encode_side.view.routing_key.is_none(), "no source");
     assert_eq!(warned(&started(encode_side)), 0, "an encode side's ring");
 }
 
@@ -200,7 +204,7 @@ fn the_engines_door_says_of_a_checked_document_what_a_start_says() {
     let preset = |name| PolicySpec::preset(name).expect("a built-in preset");
     let presets = crate::document::PRESETS.map(preset);
     let mut keyless = preset("consistent_hashing");
-    keyless.bindings[0].routing_key = None;
+    keyless.view.routing_key = None;
     let both = both(1);
     let held = presets.iter().chain([&keyless]).map(|held| (held, &stock));
     let mut rows = 0;
