@@ -919,10 +919,12 @@ Decision 57 gave the block these three parts.
 
 - **A victim** is a placed request of the arrival's admission and model, of a band under the arrival's queue, that has sent no byte of its answer.
   Its end leaves the arrival its room on each load limit: the use with the arrival's part fits under its band's ceiling, and the use alone stands under it.
-  The look reads that end in whole numbers: the request leaves the counts of requests and tokens ahead of the load limit's coefficients, where they hold it whole.
+  The look reads that end in whole numbers: the request leaves the counts that the load limit reads ahead of its coefficients, where those counts hold it whole.
   So the look reads the sums that the booking behind that end reads, and a request of any size whose end empties the load limit serves.
   A request that no count holds, where a report already states its send, stands beside each bound with no slack: no count goes under 0, and none gives up another request's part.
-  From two to the 53rd times a ceiling on, a size beside it hides what else the workers hold: the look puts nobody out there, where a request could go for nothing.
+  From thousands of times a ceiling on, a size beside it can read a step off, either way.
+  The look can then pass a request over whose end leaves the room, or put one out whose end does not.
+  Whole counts of the sends that the workers hold would end both: none is kept yet.
   Under a `share` below 1 the host's other parts stand inside its share behind that end, by the booking's own test.
   A request whose end would leave the load limit at its ceiling is not put out: the booking closes there.
 

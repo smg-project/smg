@@ -717,7 +717,8 @@ impl Lack {
     /// stands.
     ///
     /// The counts give the request up where they hold it whole: its
-    /// request, its tokens and its tokens left to prefill. What is left of
+    /// request, its tokens, and its tokens left to prefill where the load
+    /// limit weighs them. What is left of
     /// them is weighed by the load limit's terms in the booking's order,
     /// and judged by the booking's tests ([`LoadLimits::book`]). A request
     /// that the counts do not hold is weighed alike, and stands beside
@@ -726,12 +727,14 @@ impl Lack {
     /// took other requests' tokens for it, and the two sizes that this
     /// left read a step off their decimal.
     ///
-    /// A size beside a bound is a double. From two to the 53rd times a
-    /// ceiling on, its own step is over that ceiling: what the workers
-    /// hold beside such a request cannot be told from nothing, and the
-    /// look puts nobody out there. A request that went for nothing would
-    /// be the worse error. Where the counts hold the request, every size
-    /// passes.
+    /// A size beside a bound is a double, and so is what the workers hold.
+    /// From thousands of times a ceiling on, the step of such a size is
+    /// over the bound's slack, and the look can read a step off either
+    /// way: it can pass a request over whose end leaves the room, and put
+    /// one out whose end does not. No cutoff by size ends that: no whole
+    /// count holds a send that a restate read, and such a count alone
+    /// lets the request leave as it leaves the host's own. Where the
+    /// host's counts hold the request, every size passes.
     fn ends_with(&self, limits: &LoadLimits, rule: &LoadLimitRule, freed: [i64; 3]) -> bool {
         if !self.sizes {
             return true;
@@ -946,14 +949,17 @@ fn ends_free(rule: &LoadLimitRule) -> bool {
 
 /// What the end of `part`, on the pools `pools`, takes out of the counts
 /// that `rule` reads, in whole numbers: its request, its tokens, and the
-/// tokens it leaves to prefill where its load limits read them. Nothing
-/// on a load limit of a pool the part is not on.
+/// tokens it leaves to prefill where the load limit weighs them. A load
+/// limit that gives those tokens no weight reads no count of them
+/// ([`LoadLimits::lacks`]): a request holds none there, whatever another
+/// load limit of its admission reads. Nothing on a load limit of a pool
+/// the part is not on.
 fn frees(rule: &LoadLimitRule, part: impl Booked, pools: u8) -> [i64; 3] {
     if pools & (1 << rule.pool) == 0 {
         return [0; 3];
     }
     let whole = part.whole();
-    let left = if part.sized() {
+    let left = if part.sized() && rule.uncached != 0.0 {
         i64::from(whole.uncached)
     } else {
         0

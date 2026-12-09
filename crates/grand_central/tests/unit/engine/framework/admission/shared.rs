@@ -15,7 +15,10 @@ use super::{
     LoadLimits, Part, Room, BETWEEN, COUNT_ONLY, FIRST, QUEUED,
 };
 use crate::{
-    engine::framework::admission::{booked::Under, BandTerms},
+    engine::framework::admission::{
+        booked::{Left, Under},
+        BandTerms,
+    },
     stages::cost_terms::CostTerm,
     tracking::{
         dispatch_credit::{DispatchCredit, SentSettings},
@@ -626,6 +629,11 @@ fn parts_that_fill_the_share_to_its_decimal_stand_inside_it() {
 /// its bands may put a request out. The worker is bounded by `rule`, and
 /// its report states `reports` at `start`.
 fn putting_out(rule: LoadLimitRule, reports: i32, start: Instant) -> Room {
+    putting_out_under(vec![rule], reports, start)
+}
+
+/// [`putting_out`], the worker bounded by each load limit of `rules`.
+fn putting_out_under(rules: Vec<LoadLimitRule>, reports: i32, start: Instant) -> Room {
     let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
         bands,
         ..BandTerms::default()
@@ -635,9 +643,25 @@ fn putting_out(rule: LoadLimitRule, reports: i32, start: Instant) -> Room {
         entries: BandEntries::of(entries).putting_out([true, false]),
         ..COUNT_ONLY
     };
-    let room = room_holding(hold, |_| vec![rule], 1);
+    let room = room_holding(hold, |_| rules, 1);
     room.staffed(&room.loads(&[(0, reports)], start), start);
     room
+}
+
+/// A load limit of the plan's one pool that reads the tokens left to
+/// prefill alone, at 1 a token, each worker holding `capacity`. Its count
+/// of sends keeps a floor of one token, so a part of its admission states
+/// those tokens ([`LoadLimits::sized`]).
+fn reading_left(capacity: f64) -> LoadLimitRule {
+    let settings = SentSettings {
+        uncached_floor: Some(1),
+        ..SentSettings::default()
+    };
+    LoadLimitRule {
+        uncached: 1.0,
+        left: Some(Arc::new(DispatchCredit::new(settings))),
+        ..load_limit(&[], capacity, None)
+    }
 }
 
 /// An arrival puts out a request of any size whose end empties the load
@@ -696,6 +720,45 @@ fn a_request_put_out_leaves_the_counts_ahead_of_the_terms() {
     room.load_limits.unbook(large, FIRST);
     let handed = room.load_limits.book_handed(sized(1), FIRST);
     assert!(handed, "the booking reads what the look read");
+}
+
+/// A load limit that gives the tokens left to prefill no weight asks none
+/// of a request put out. Beside a load limit that reads those tokens a
+/// listed request states them, and the look keeps no count of them for
+/// the first load limit. Asked for them there, no request stood whole in
+/// its counts: each stood beside the bound as a size, and the two that
+/// the counts give up in whole numbers were passed over. They are the
+/// request of 40,960 tokens under 0.2 at 0.1 a token, beside one booked
+/// token, and the request of two to the 53rd under a ceiling of 1.
+#[test]
+fn a_load_limit_that_weighs_no_tokens_left_asks_none_of_a_request_put_out() {
+    // A token's weight, the ceiling and its reopen mark, the tokens booked
+    // ahead, and the tokens of the listed request and of the arrival.
+    let rows = [
+        (0.1, 0.2, 0.9, 1, 40_960, 1),
+        (8_388_608.0, 1.0, 0.5, 0, 1 << 30, 1 << 30),
+    ];
+    for (weight, ceiling, reopen, ahead, listed, arrival) in rows {
+        let start = Instant::now();
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let tokens = LoadLimitRule {
+            reopen,
+            ..load_limit(&[(CostTerm::SentTokens, weight)], ceiling, Some(&tally))
+        };
+        let room = putting_out_under(vec![tokens, reading_left(1e12)], 0, start);
+        let load_limits = &room.load_limits;
+        assert!(load_limits.sized(), "{weight}: the second reads them");
+        if ahead > 0 {
+            assert!(load_limits.book(Left(sized(ahead)), FIRST), "{weight}");
+        }
+        let large = sized(listed);
+        assert!(load_limits.book(Left(large), FIRST), "{weight}: its mark");
+        let list = load_limits.put_out_list().expect("a right is stated");
+        assert!(list.list(large, FIRST, -50).is_some(), "{weight}: listed");
+        let out = load_limits.put_out(sized(arrival), FIRST, 0);
+        assert_eq!(out, Some(-50), "{weight}: the counts hold it whole");
+        assert_eq!(list.held(), (1, 0), "{weight}");
+    }
 }
 
 /// A listed request that no count holds stands beside each bound. A
