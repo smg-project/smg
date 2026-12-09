@@ -254,7 +254,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 - Under every spec, the task keeps the newest snapshot it has read from the host's channel.
   So a spec that starts to read load reports judges its first request on the snapshot the task kept last.
 
-- A snapshot that the host has published and the task has not kept yet is read by no decision.
+- A snapshot that the host has published and the task has not read yet is read by no decision whose request gives none.
 
 - A call that lands while the task tells a newer snapshot reads the one before until the task has kept the newer one.
   The spec's load limits read the newest at the task's next step: the next publication, or the next upkeep.
