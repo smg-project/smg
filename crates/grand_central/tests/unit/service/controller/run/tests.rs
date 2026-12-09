@@ -732,17 +732,18 @@ async fn the_bound_controller_dials_through_the_connector_the_run_is_handed() {
     let dials = Some(Arc::clone(&handed));
     let bound = bind(config, StageRegistry::builtin(), dials, &[], source).await;
     let held = bound.expect("binds").workers();
-    let connector = held.connector().expect("the handed connector");
-    assert!(Arc::ptr_eq(connector, &handed));
+    assert!(Arc::ptr_eq(&held.registration_connector(), &handed));
 
     let config = parse(&EPHEMERAL).config().expect("the flags are in order");
     let dir = tempfile::tempdir().expect("a temp dir");
     let source = SpecSource::Store(dir.path().to_owned());
     let bound = bind(config, StageRegistry::builtin(), None, &[], source).await;
     let held = bound.expect("binds").workers();
-    let connector = held.connector().expect("the stock bind's connector");
-    assert!(!Arc::ptr_eq(connector, &handed));
+    let connector = held.registration_connector();
+    assert!(!Arc::ptr_eq(&connector, &handed));
     assert_eq!(format!("{connector:?}"), "GrpcConnector");
+    // Two asks answer one allocation: the stock bind handed it.
+    assert!(Arc::ptr_eq(&connector, &held.registration_connector()));
 }
 
 /// A spec file's document names the stages the run is handed: a stage

@@ -1214,7 +1214,8 @@ async fn a_registration_asks_the_clients_its_rows_object_holds() {
     // No identity and no CA: the holder's own clients.
     let (store, objects, writer) = door(true);
     let jobs = jobs_over(&objects, writer, &ClientTls::default());
-    let own = objects.http_clients().expect("the replica's own clients");
+    let own = objects.registration_clients(false);
+    let own = own.expect("the replica's own clients");
     assert!(Arc::ptr_eq(&jobs.clients, own));
     let stated = WorkerFacts {
         key: URL.to_string(),
@@ -1250,7 +1251,8 @@ async fn a_registration_asks_the_clients_its_rows_object_holds() {
     // The same CA, and a holder that was handed none: the jobs' own.
     let (_store, objects, writer) = door(true);
     let jobs = jobs_over(&objects, writer, &dial);
-    let own = objects.http_clients().expect("the replica's own clients");
+    let own = objects.registration_clients(false);
+    let own = own.expect("the replica's own clients");
     assert!(!Arc::ptr_eq(&jobs.clients, own));
 }
 
@@ -1283,9 +1285,10 @@ async fn a_registration_dials_through_the_connector_its_rows_object_dials_throug
     // A stock holder: the engine clients' connector, its objects' own.
     let (_store, objects, writer) = door(true);
     let jobs = jobs_over(&objects, writer);
-    let held = objects.connector().expect("the stock holder's connector");
+    // Two asks answer one allocation: the stock holder was handed it.
+    let held = objects.registration_connector();
     assert_eq!(format!("{held:?}"), "GrpcConnector");
-    assert!(Arc::ptr_eq(&jobs.engine_connector(), held));
+    assert!(Arc::ptr_eq(&jobs.engine_connector(), &held));
 
     // A holder that a bind handed a host's connector.
     let handed: Arc<dyn EngineConnector> = Arc::new(Lines);

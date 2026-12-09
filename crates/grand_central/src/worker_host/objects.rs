@@ -889,29 +889,33 @@ impl<G: Generation> Objects<G> {
         self
     }
 
-    /// The host's own HTTP clients, where it handed them
-    /// ([`Self::with_http_clients`]). The stock controller's registrations
-    /// ask them too, so a registration's probe and its row's object hold
-    /// one client.
+    /// The HTTP clients that a registration of the stock controller probes
+    /// a worker with, so a registration's probe and its row's object hold
+    /// one client. Under `found` they are the host's found clients
+    /// ([`Self::with_found_http_clients`]): the controller's start gave an
+    /// identity or a CA. Else they are the host's own
+    /// ([`Self::with_http_clients`]). `None` where the host handed none of
+    /// that kind: the registrations build their own.
     #[cfg(feature = "discovery")]
-    pub(crate) fn http_clients(&self) -> Option<&Arc<WorkerHttpClientCache>> {
-        self.http_clients.as_ref()
+    pub(crate) fn registration_clients(&self, found: bool) -> Option<&Arc<WorkerHttpClientCache>> {
+        if found {
+            self.found_clients.as_ref()
+        } else {
+            self.http_clients.as_ref()
+        }
     }
 
-    /// The host's found HTTP clients, where it handed them
-    /// ([`Self::with_found_http_clients`]), for the same asker.
+    /// The connector that a registration of the stock controller reads a
+    /// worker through: the one the host handed for its objects' engine
+    /// connections ([`Self::with_connector`]), so a registration's reads of
+    /// a worker and that worker's object dial through one connector. Where
+    /// the host handed none, it is the engine clients' own.
     #[cfg(feature = "discovery")]
-    pub(crate) fn found_http_clients(&self) -> Option<&Arc<WorkerHttpClientCache>> {
-        self.found_clients.as_ref()
-    }
-
-    /// The connector the host handed for its objects' engine connections
-    /// ([`Self::with_connector`]), where it handed one. A controller's
-    /// registrations ask it too, so a registration's reads of a worker and
-    /// that worker's object dial through one connector.
-    #[cfg(feature = "discovery")]
-    pub(crate) fn connector(&self) -> Option<&Arc<dyn EngineConnector>> {
-        self.connector.as_ref()
+    pub(crate) fn registration_connector(&self) -> Arc<dyn EngineConnector> {
+        match &self.connector {
+            Some(handed) => Arc::clone(handed),
+            None => Arc::new(smg_grpc_client::engine_port::GrpcConnector),
+        }
     }
 
     /// Build each object with `settings`, the host's own breaker settings:

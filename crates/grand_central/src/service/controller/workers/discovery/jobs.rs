@@ -43,7 +43,6 @@ use std::{
 };
 
 use async_trait::async_trait;
-use smg_grpc_client::engine_port::GrpcConnector;
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::overload::OverloadThresholds,
@@ -423,11 +422,7 @@ impl Jobs {
         // found ones where the start gave an identity or a CA, else its
         // own. A holder that was handed none leaves the jobs a cache of
         // `dial`'s.
-        let held = if dial.is_empty() {
-            objects.http_clients()
-        } else {
-            objects.found_http_clients()
-        };
+        let held = objects.registration_clients(!dial.is_empty());
         Ok(Arc::new(Self {
             registry: Arc::clone(objects.registry()),
             clients: held.map_or_else(|| Arc::new(clients(dial)), Arc::clone),
@@ -564,10 +559,7 @@ impl WorkflowHost for Jobs {
     // and that worker's object dial through one connector. A holder that
     // was handed none leaves the jobs the engine clients' own.
     fn engine_connector(&self) -> Arc<dyn EngineConnector> {
-        match self.objects.connector() {
-            Some(handed) => Arc::clone(handed),
-            None => Arc::new(GrpcConnector),
-        }
+        self.objects.registration_connector()
     }
 }
 

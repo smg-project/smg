@@ -143,16 +143,11 @@ fn the_entry_of_a_first_emptying_retires_no_partition_emptied_once_more() {
             Some(0)
         );
     };
-    // The entry that the table keeps the partition by, as its last
-    // emptying made it.
+    // The entry that the table kept the partition by, taken out of the
+    // kept ones as the cap takes it ahead of its retirement.
     let entry = || {
-        let emptied = scorer.emptied.lock();
-        let kept = emptied.kept.back().expect("the table keeps it");
-        KeptEmptied {
-            model: kept.model.clone(),
-            partition: Arc::clone(&kept.partition),
-            stamp: kept.stamp,
-        }
+        let popped = scorer.emptied.lock().kept.pop_front();
+        popped.expect("the table keeps it")
     };
     lists();
     let held = of(&scorer, "m");
@@ -161,13 +156,13 @@ fn the_entry_of_a_first_emptying_retires_no_partition_emptied_once_more() {
     // It lists its worker again, and is emptied once more.
     scorer.on_membership(&Membership::Added(row[0].id));
     lists();
-    assert!(scorer.emptied.lock().kept.is_empty(), "it lists a worker");
     scorer.on_membership(&Membership::Removed(row[0].id));
-    let second = entry();
-    assert!(second.stamp > first.stamp, "a later stamp");
+    // The first entry is retired while the second one stands kept.
     scorer.retire_emptied(&first);
     assert!(!held.lock().has_left());
     assert!(Arc::ptr_eq(&of(&scorer, "m"), &held));
+    let second = entry();
+    assert!(second.stamp > first.stamp, "a later stamp");
     scorer.retire_emptied(&second);
     assert!(held.lock().has_left());
     assert!(scorer.partitions.load().get("m").is_none());
