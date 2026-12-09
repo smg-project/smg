@@ -3,11 +3,8 @@
 //! waits in the stage for its turn and is placed then, and the time on its
 //! ticket is no part of the queue bound. A wait that runs out answers the
 //! hold's 429. The encode mode's pair is that of a request with no item.
-//! One case ahead of the last asks an encode request with an item of its
-//! `epd` binding's limit in `enforce`.
-//!
-//! One case is of a pair that waits in the stage for a prefill's slot
-//! under an admission's limit in `enforce`.
+//! One case asks an encode request with an item of its `epd` binding's
+//! limit in `enforce`.
 //!
 //! A request with an item waits the same way under an admission of an
 //! `epd` binding, and the engine is asked for it once ahead of its turn.
@@ -174,63 +171,6 @@ async fn an_encode_request_over_its_bindings_limit_is_answered_429() {
     let mut late = pictured();
     let Err(refused) = stage.execute(&mut late).await else {
         panic!("a second request is over the budget");
-    };
-    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
-    let code = error::extract_error_code_from_response(&refused);
-    assert_eq!(code, POLICY_RATE_LIMIT_CODE);
-    assert!(refused.headers().contains_key(RETRY_AFTER));
-    assert!(late.state.workers.is_none());
-}
-
-/// A stage of the pair mode over one prefill and one decode of [`MODEL`].
-/// The prefill takes one send at a time, and one pair waits for it. The
-/// stage's engine runs the stock pair document under an admission whose
-/// one limit passes two requests a minute, in `enforce`.
-fn limiting_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
-    let registry = Arc::new(WorkerRegistry::new());
-    register_pd_workers(&registry, MODEL, 1);
-    let mut stage = round_robin_pd_stage(Arc::clone(&registry));
-    let wait = Duration::from_secs(5);
-    stage.prefill_admission = Some(Arc::new(PrefillAdmission::new(1, 1, wait)));
-    let presets = PolicySpec::pair_presets("round_robin", "round_robin");
-    let limits = serde_json::json!([
-        { "by": "admission", "requests_per_minute": 2, "mode": "enforce" }
-    ]);
-    let document = placement::hold::limited_spec(presets.expect("presets"), limits);
-    let spec = AppliedSpec::validate(&document).expect("a valid document");
-    engine_on(&stage.policy_registry, spec);
-    (stage, registry)
-}
-
-/// A pair that waits in the stage for a prefill's slot under a limit in
-/// `enforce` is placed when the slot opens: its own charge does not refuse
-/// it. The first pair takes the prefill's one send and keeps it with its
-/// context. The second takes the limit's last unit as it arrives, and
-/// waits. The stage asks the engine again at the queue's head and says so,
-/// and the pair is placed. A third pair is a new request's, over the
-/// budget: the stage answers it the limit's 429 with a `Retry-After`, and
-/// no worker.
-#[tokio::test]
-async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
-    let (stage, registry) = limiting_stage();
-    let mut first = accepted_now(&registry);
-    let placed = stage.execute(&mut first).await;
-    assert!(placed.is_ok(), "the budget and the prefill have room");
-    let mut waited = accepted_now(&registry);
-    {
-        let waiting = stage.execute(&mut waited);
-        tokio::pin!(waiting);
-        let polled = futures::poll!(waiting.as_mut());
-        assert!(polled.is_pending(), "the prefill is full");
-        drop(first);
-        let placed = waiting.await;
-        assert!(placed.is_ok(), "its own charge does not refuse the pair");
-    }
-    assert!(waited.state.workers.is_some(), "the stage placed the pair");
-
-    let mut late = accepted_now(&registry);
-    let Err(refused) = stage.execute(&mut late).await else {
-        panic!("a new pair is over the budget");
     };
     assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
     let code = error::extract_error_code_from_response(&refused);

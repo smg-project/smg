@@ -606,7 +606,7 @@ Under `enforce` they work with a hold like this:
 | The priority scheduler, `--priority-scheduler-enabled` | The gateway refuses the two together. |
 | The request queue, `--queue-size` and `--queue-timeout-secs` | It stays, ahead of the hold; the time a request is held does not count toward its timeout. |
 | The tenant rate limiter, `--tenant-rate-limit-enabled` | It stays, ahead of the hold: a request is charged, then held. |
-| The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | It stays, after the hold: a request whose turn has come waits for a prefill slot like any other. |
+| The limit of prefill requests in flight, `--prefill-max-inflight-requests-per-worker` | The gateway refuses the flag beside a spec. The spec writes that cap as a load limit of the role `prefill` on `candidate.in_flight`, and a request waits once. |
 
 A gateway alone refuses a spec whose `enforce` schedulers' caps add up to `--max-concurrent-requests` or more, where that bound is on.
 That bound is on by default: 1,024 requests for each core that the gateway can use, 4,096 at the least; a value of 0 switches it off.
@@ -614,8 +614,10 @@ Under a controller a scheduler's cap counts for all the gateways, so no gateway 
 Each gateway there keeps fewer held requests than `--max-concurrent-requests`.
 It refuses the next one with a 429 `policy_hold_full`, and a `Retry-After` of 1 second.
 
-A request whose turn has come can wait a second time, for a prefill slot under `--prefill-max-inflight-requests-per-worker`.
-That limit is off unless its flag is above zero, and it counts the requests in flight on each prefill worker.
+A request waits once, in the scheduler's queue.
+Beside `--policy-spec` and under `--grand-central-address` the gateway runs no prefill admission and no decode admission of its own, and its start refuses their five flags.
+Each refusal names the flag and says what the spec writes in its place.
+A gateway that runs no spec keeps the five flags and both admissions.
 
 ## Several gateways
 

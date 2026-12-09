@@ -3,12 +3,9 @@
 //! `admission-limit`, with a retry hint. Each case of an answer hands a
 //! judge the engine's answer as given and reads what the judge makes of
 //! it. The cases behind them run an engine under a limit of a spec. They
-//! read what a pair that waits for a prefill's slot is charged, what a
-//! request over a limit in `enforce` is answered (the limit's 429, whose
-//! message says the amount that had no room), and where a limit leaves a
-//! plain request to one pick.
-
-use std::sync::atomic::{AtomicUsize, Ordering};
+//! read what a request over a limit in `enforce` is answered (the limit's
+//! 429, whose message says the amount that had no room), and where a
+//! limit leaves a plain request to one pick.
 
 use axum::http::StatusCode;
 use smg_grand_central::{
@@ -22,12 +19,8 @@ use super::{
     *,
 };
 use crate::{
-    config::types::PolicyConfig,
-    middleware::test_support::json_of,
-    routers::common::{
-        prefill_admission::{acquire_prefill, PrefillAdmission},
-        retry::is_retryable_response,
-    },
+    config::types::PolicyConfig, middleware::test_support::json_of,
+    routers::common::retry::is_retryable_response,
 };
 
 /// The engine's shed for `reason` under `name`, with the hint `secs`.
@@ -188,111 +181,6 @@ fn pair_under(limits: serde_json::Value) -> (WorkerRegistry, PolicyRegistry) {
     let document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     engine_on(&policies, limited_by(document, limits));
     (registry, policies)
-}
-
-/// One request's selection as a pair route hands it to the prefill
-/// admission: the pair placement under `capacity`, with the route's
-/// inputs at that run ([`PlacementInputs::at_run`]).
-fn selection<'a>(
-    registry: &'a WorkerRegistry,
-    policies: &'a PolicyRegistry,
-    pairs: &'a PdPairIndex,
-) -> impl for<'c> FnMut(Option<&PrefillSelectionContext<'c>>) -> Result<PlacedPair, Box<PairFailure>>
-       + Send
-       + 'a {
-    let mut ran = false;
-    move |capacity| {
-        let inputs = PlacementInputs::default().at_run(&mut ran);
-        let stated = Stated::nothing;
-        select_pair(
-            registry, policies, MODEL, pairs, None, capacity, inputs, stated, None,
-        )
-    }
-}
-
-/// A pair that waits for a prefill's slot is charged once, and one that
-/// took its limit's last unit is placed when the slot opens. The prefill
-/// admission runs a route's selection as the request arrives and again
-/// at the queue's head, and each run asks Grand Central. The selection
-/// keeps its own word that it ran, so a run behind its first says that it
-/// asks again, and the limit counts the request once behind both runs.
-/// An ask that says nothing is a new request's.
-#[tokio::test]
-async fn a_pair_that_waits_for_a_prefills_slot_is_charged_once() {
-    let limits = serde_json::json!([{ "by": "admission", "requests_per_minute": 2 }]);
-    let (registry, policies) = pair_under(limits);
-    let pairs = pairs_of(&registry, &policies);
-    let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
-    let hand_on = |pair: PlacedPair| {
-        let (prefill, unsent) = pair.prefill.unsent();
-        ((prefill, pair.decode), unsent)
-    };
-    let first = acquire_prefill(
-        Some(&admission),
-        None,
-        |pair: &PlacedPair| &pair.prefill,
-        selection(&registry, &policies, &pairs),
-        hand_on,
-    );
-    let Ok(held) = first.await else {
-        panic!("the first pair is admitted");
-    };
-    assert_eq!(counted(&policies), [1, 0]);
-
-    // The one prefill is at its limit. The run at the second pair's
-    // arrival asks the engine, which charges the limit's last unit and
-    // answers the wait, and the pair queues.
-    let runs = AtomicUsize::new(0);
-    let mut select = selection(&registry, &policies, &pairs);
-    let waiting = acquire_prefill(
-        Some(&admission),
-        None,
-        |pair: &PlacedPair| &pair.prefill,
-        |capacity| {
-            runs.fetch_add(1, Ordering::Relaxed);
-            select(capacity)
-        },
-        hand_on,
-    );
-    tokio::pin!(waiting);
-    assert!(futures::poll!(waiting.as_mut()).is_pending());
-    assert_eq!(counted(&policies), [2, 0], "charged at its arrival");
-
-    // The slot opens, and the run at the queue's head asks again.
-    drop(held);
-    let Ok(second) = waiting.await else {
-        panic!("the released prefill takes the pair that waited");
-    };
-    assert_eq!(
-        runs.load(Ordering::Relaxed),
-        2,
-        "at the arrival and at the head"
-    );
-    assert_eq!(counted(&policies), [2, 0], "the later run charges nothing");
-    drop(second);
-
-    // The word alone decides. The limit's unit comes back in half a
-    // minute, so a new request's count is read on either side.
-    let ask = |asked_again: bool| {
-        let inputs = PlacementInputs {
-            asked_again,
-            ..Default::default()
-        };
-        let stated = Stated::nothing;
-        let placed = select_pair(
-            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
-        );
-        assert!(placed.is_ok(), "the pair is placed");
-    };
-    ask(true);
-    assert_eq!(
-        counted(&policies),
-        [2, 0],
-        "an ask that says so charges nothing"
-    );
-    ask(false);
-    let [passed, over] = counted(&policies);
-    assert_eq!(passed + over, 3, "and one that says nothing is counted");
 }
 
 /// One limit by admission in `enforce`, as a spec writes it: `amount` of
@@ -688,73 +576,4 @@ fn a_limit_of_tokens_beside_a_stage_that_hears_leases_takes_a_whole_decision() {
 #[test]
 fn a_limit_of_tokens_beside_a_count_of_sends_takes_a_whole_decision() {
     whole_beside("least_load");
-}
-
-/// Under a limit in `enforce` a pair that waits for a prefill's slot is
-/// not refused by its own charge. Two requests a minute pass, and the
-/// second pair takes the last unit as it arrives. The run at the queue's
-/// head says that it asks again, so the engine neither charges nor refuses
-/// it, and the pair is placed. A pair that arrives then is a new
-/// request's: it is over the budget, and is answered the limit's 429 for
-/// no side.
-#[tokio::test]
-async fn a_pair_that_waits_for_a_prefills_slot_is_not_refused_under_enforce() {
-    let (registry, policies) = pair_under(enforced("requests_per_minute", 2));
-    let pairs = pairs_of(&registry, &policies);
-    let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
-    let hand_on = |pair: PlacedPair| {
-        let (prefill, unsent) = pair.prefill.unsent();
-        ((prefill, pair.decode), unsent)
-    };
-    let admitted = || {
-        acquire_prefill(
-            Some(&admission),
-            None,
-            |pair: &PlacedPair| &pair.prefill,
-            selection(&registry, &policies, &pairs),
-            hand_on,
-        )
-    };
-    let Ok(held) = admitted().await else {
-        panic!("the first pair is admitted");
-    };
-    let waiting = admitted();
-    tokio::pin!(waiting);
-    assert!(futures::poll!(waiting.as_mut()).is_pending());
-    let spent = [2, 0];
-    assert_eq!(
-        counted_as(&policies, "refused"),
-        spent,
-        "charged as it arrives"
-    );
-
-    // The slot opens, and the run at the queue's head asks again with the
-    // budget spent.
-    drop(held);
-    let Ok(second) = waiting.await else {
-        panic!("the pair that waited is placed: its own charge does not refuse it");
-    };
-    assert_eq!(
-        counted_as(&policies, "refused"),
-        spent,
-        "the later run is not judged"
-    );
-    drop(second);
-
-    let inputs = PlacementInputs::default();
-    let stated = Stated::nothing;
-    let late = select_pair(
-        &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
-    );
-    let Err(failure) = late else {
-        panic!("a new pair is over the budget");
-    };
-    let PairFailure { role, verdict } = *failure;
-    assert_eq!(role, WorkerRole::Single);
-    let answer = refusal(verdict);
-    assert!(
-        hint(&answer).is_some(),
-        "the seconds until the limit has room"
-    );
-    assert_eq!(counted_as(&policies, "refused"), [2, 1]);
 }

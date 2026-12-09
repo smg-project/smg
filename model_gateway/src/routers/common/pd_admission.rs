@@ -46,6 +46,12 @@
 //! worker registers (`announce_decode_window`), and the window itself is
 //! published per worker, so a gate that is off is a value an operator can
 //! read rather than an absence of series.
+//!
+//! Under a spec the gate does not run (`runs_under`). Beside a supplied
+//! policy document, and under a controller, a load limit of the spec bounds
+//! a decode worker and the scheduler's queue holds a request that must wait:
+//! a wait here would hold it a second time. The start refuses the gate's two
+//! options there, and a decode worker's window is published as zero.
 
 use std::{
     sync::{
@@ -60,7 +66,7 @@ use smg_worker::identity::basic::{Worker, WorkerType};
 use tokio::{sync::Notify, time::Instant};
 use tracing::{debug, warn};
 
-use crate::{observability::metrics::Metrics, routers::common::overload};
+use crate::{observability::metrics::Metrics, policies::PolicyRegistry, routers::common::overload};
 
 /// Default seconds a PD dispatch may wait for decode rooms. Well under the
 /// engines' bootstrap deadline (120 s on one engine), so a request that does
@@ -100,6 +106,13 @@ fn admission_window(worker: &dyn Worker) -> Option<u16> {
     } else {
         worker.max_running_requests()
     }
+}
+
+/// Whether the gate runs in the gateway of `policies`: under no spec
+/// ([`PolicyRegistry::runs_supplied_document`]). The answer is one gateway's
+/// own, and no switch of the process: each caller of the gate asks it.
+pub(crate) fn runs_under(policies: &PolicyRegistry) -> bool {
+    !policies.runs_supplied_document()
 }
 
 /// Latch the admission wait. Called once at startup from the router config.
@@ -371,18 +384,21 @@ pub(crate) fn has_free_room(decode: &dyn Worker) -> bool {
 /// until it advertised `max_num_seqs`). Say it once where the worker joins,
 /// and publish the window (`smg_pd_admission_window`, 0 for none) so "off" is
 /// a number on the scrape. Workers of any other type are not the gate's.
-pub(crate) fn announce_decode_window(worker: &dyn Worker) {
+/// Where the gate does not run in the worker's gateway ([`runs_under`]), the
+/// window is published as zero and nothing is said, as with the gate off.
+pub(crate) fn announce_decode_window(worker: &dyn Worker, policies: &PolicyRegistry) {
     if !matches!(worker.worker_type(), WorkerType::Decode) {
         return;
     }
-    let window = admission_window(worker);
+    let runs = runs_under(policies);
+    let window = admission_window(worker).filter(|_| runs);
     Metrics::set_pd_admission_window(worker.url(), window);
     match window {
         Some(window) => debug!(
             worker = worker.redacted_url(),
             window, "PD admission bounds dispatch to this decode worker by its running window"
         ),
-        None if PD_ADMISSION_DISABLED.load(Ordering::Relaxed) => {}
+        None if !runs || PD_ADMISSION_DISABLED.load(Ordering::Relaxed) => {}
         None => warn!(
             worker = worker.redacted_url(),
             "PD admission is off for this decode worker: it reports no running window (no \

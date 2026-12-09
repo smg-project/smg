@@ -229,7 +229,7 @@ fn write_batch(
         // A decode worker's running window is the PD admission bound; one
         // that reports none leaves the gate off for it, which is said here
         // rather than inferred later from absent series.
-        pd_admission::announce_decode_window(worker.as_ref());
+        pd_admission::announce_decode_window(worker.as_ref(), &app_context.policy_registry);
         worker_ids.push(worker_id);
     }
 

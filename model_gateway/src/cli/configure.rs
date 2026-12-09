@@ -1643,11 +1643,19 @@ impl CliArgs {
     /// of whole blocks suits both. Its check refuses the uncached credit
     /// too (`--balance-uncached-credit`): its store keeps no pick's word of
     /// what a worker holds.
+    ///
+    /// The gateway's own admissions are no word of that document. A line
+    /// that states one of their five options gets no print: a gateway
+    /// started under the print would run without that bound
+    /// ([`Self::own_admissions_beside_the_print`]).
     pub(crate) fn policy_spec_print(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
         encode_urls: Vec<(String, Option<u16>)>,
     ) -> PolicySpecPrint {
+        if let Err(refusal) = self.own_admissions_beside_the_print() {
+            return PolicySpecPrint::Refused(refusal.to_string());
+        }
         let config = match self.routing_config(prefill_urls, encode_urls) {
             Ok(config) => config,
             Err(refusal) => return PolicySpecPrint::Refused(refusal.to_string()),
@@ -1669,6 +1677,26 @@ impl CliArgs {
                 refusal: refusal.to_string(),
             },
         }
+    }
+
+    /// The refusal of this gateway's own admissions beside
+    /// `--print-policy-spec`: the first of their five options that the line
+    /// states, in the words of a start under a spec
+    /// (`ConfigValidator::refuse_own_admissions`).
+    fn own_admissions_beside_the_print(&self) -> ConfigResult<()> {
+        use crate::config::validation::ConfigValidator;
+
+        let stated = RouterConfig {
+            prefill_max_inflight_requests_per_worker: self
+                .workers
+                .prefill_max_inflight_requests_per_worker,
+            prefill_queue_size: self.workers.prefill_queue_size,
+            prefill_queue_timeout_secs: self.workers.prefill_queue_timeout_secs,
+            pd_admission_wait_secs: self.workers.pd_admission_wait_secs,
+            disable_pd_admission: self.workers.disable_pd_admission,
+            ..RouterConfig::default()
+        };
+        ConfigValidator::refuse_own_admissions(&stated, ("beside --print-policy-spec", "A spec"))
     }
 }
 

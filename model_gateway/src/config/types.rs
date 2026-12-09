@@ -311,9 +311,12 @@ pub struct RouterConfig {
     /// out this budget and then dispatches still has the whole deadline ahead
     /// of it. `0` sheds immediately instead of waiting. Ignored for engines
     /// that report no running window.
+    /// Refused under a spec where it is not the default: a queue's
+    /// `timeout_ms` says the wait there, under a load limit of the role `decode`.
     #[serde(default = "default_pd_admission_wait_secs")]
     pub pd_admission_wait_secs: u64,
     /// Leave PD admission to the decode engine even when it reports a running window.
+    /// Refused under a spec, where the gateway's own decode admission does not run.
     #[serde(default)]
     pub disable_pd_admission: bool,
     /// Restore the conditional load-monitor poll gate: only poll worker groups
@@ -518,15 +521,18 @@ pub struct RouterConfig {
     /// selection after this long is refused with a 503, once per request.
     pub queue_timeout_secs: u64,
     /// Maximum in-flight Prefill requests per worker in PD or EPD mode.
-    /// A non-positive value disables the limit.
+    /// A non-positive value disables the limit. Refused under a spec, where
+    /// a load limit says the cap.
     #[serde(default = "default_disabled_limit")]
     pub prefill_max_inflight_requests_per_worker: i32,
     /// Maximum number of PD requests waiting for Prefill admission.
     /// `None` applies the built-in default when admission is enabled.
+    /// Refused under a spec, where a queue's `size` says the bound.
     #[serde(default)]
     pub prefill_queue_size: Option<usize>,
     /// Maximum time a PD request may wait for Prefill admission.
     /// `None` applies the built-in default when admission is enabled.
+    /// Refused under a spec, where a queue's `timeout_ms` says the wait.
     #[serde(default)]
     pub prefill_queue_timeout_secs: Option<u64>,
     /// Sustained admission rate (requests per second), bursting up to
@@ -2401,6 +2407,27 @@ impl RouterConfig {
     pub fn effective_prefill_queue_timeout_secs(&self) -> u64 {
         self.prefill_queue_timeout_secs
             .unwrap_or(DEFAULT_PREFILL_QUEUE_TIMEOUT_SECS)
+    }
+
+    /// The spec this gateway runs under, in a refusal's words: where the
+    /// gateway stands, and who writes in a refused option's place. Where
+    /// Grand Central places its requests, a gateway runs under a spec when
+    /// it follows a controller (`--grand-central-address`), which holds the
+    /// spec, and when a policy document is supplied to it (`--policy-spec`).
+    /// The document its own routing flags mean is no such spec: `None`.
+    pub(crate) fn spec_it_runs_under(&self) -> Option<(&'static str, &'static str)> {
+        if !self.engine_decides() {
+            None
+        } else if self.grand_central_address.is_some() {
+            Some((
+                "under a controller (--grand-central-address)",
+                "The controller's spec",
+            ))
+        } else if self.policy_spec.is_some() || self.policy_spec_path.is_some() {
+            Some(("beside a policy spec (--policy-spec)", "The spec"))
+        } else {
+            None
+        }
     }
 
     /// Compute the effective retry config considering disable flag

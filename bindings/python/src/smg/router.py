@@ -419,12 +419,18 @@ class Router:
             If not specified, uses the main policy. Default: None
         prefill_max_inflight_requests_per_worker: Maximum in-flight Prefill requests
             per worker in PD or EPD mode. A non-positive value disables the limit.
+            Refused beside --policy-spec and under --grand-central-address: a spec
+            writes the cap as a load limit of the role `prefill` on
+            `candidate.in_flight`.
             Default: -1
         prefill_queue_size: Maximum number of requests waiting for Prefill admission.
             Defaults to 100 when Prefill admission is enabled. Set to 0 to disable
-            waiting. Default: None
+            waiting. Refused beside --policy-spec and under --grand-central-address:
+            a spec writes the bound as a queue's `size`. Default: None
         prefill_queue_timeout_secs: Maximum time in seconds a request may wait for
             Prefill admission. Defaults to 60 when Prefill admission is enabled.
+            Refused beside --policy-spec and under --grand-central-address: a spec
+            writes the wait as a queue's `timeout_ms`.
             Default: None
         request_id_headers: List of HTTP headers to check for request IDs. If not
             specified, uses common defaults: ['x-request-id', 'x-correlation-id',

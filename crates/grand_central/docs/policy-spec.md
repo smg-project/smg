@@ -2112,7 +2112,7 @@ bindings:
   Unlike a single request it keeps its key.
 
 - Otherwise a number that reaches no worker on a side sheds the pair under `target-worker`, and so does a value that is no number.
-  Where the decode's side alone reads the number, a pair can first wait for a prefill at its admission limit.
+  Under no spec, where the decode's side alone reads the number, a pair can first wait for a prefill at its admission limit.
 
 - Where no decode can take the request and the binding does not shed, a decode that its overload thresholds alone hold back counts as a partner.
   The decode's number is then not read.

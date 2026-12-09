@@ -1649,7 +1649,11 @@ class RouterArgs:
         routing_group.add_argument(
             f"--{prefix}disable-pd-admission",
             action="store_true",
-            help="Let the decode engine admit PD requests without a gateway limit on its running window.",
+            help=(
+                "Let the decode engine admit PD requests without a gateway limit on its running window."
+                " Refused beside --policy-spec and under --grand-central-address:"
+                " the gateway's own decode admission does not run under a spec."
+            ),
         )
         routing_group.add_argument(
             f"--{prefix}pd-admission-wait-secs",
@@ -1660,7 +1664,10 @@ class RouterArgs:
                 " the decode engine's running window before shedding with 503"
                 " worker_overload_protection_shed. Keep it well under the"
                 " engine's bootstrap deadline. 0 sheds immediately; engines"
-                " that report no running window are never gated"
+                " that report no running window are never gated."
+                " Beside --policy-spec and under --grand-central-address any value"
+                " but the default is refused: a spec writes the wait as a queue's"
+                " `timeout_ms`, under a load limit of the role `decode`"
             ),
         )
         routing_group.add_argument(
@@ -1798,6 +1805,9 @@ class RouterArgs:
             help=(
                 "Maximum in-flight Prefill requests per worker in PD or EPD mode."
                 " A non-positive value disables the limit (default: -1)."
+                " Refused beside --policy-spec and under --grand-central-address:"
+                " a spec writes the cap as a load limit of the role `prefill` on"
+                " `candidate.in_flight`."
             ),
         )
         pd_group.add_argument(
@@ -1807,6 +1817,8 @@ class RouterArgs:
             help=(
                 "Maximum number of requests waiting for Prefill admission."
                 " Defaults to 100 when Prefill admission is enabled; 0 disables waiting."
+                " Refused beside --policy-spec and under --grand-central-address:"
+                " a spec writes the bound as a queue's `size`."
             ),
         )
         pd_group.add_argument(
@@ -1816,6 +1828,8 @@ class RouterArgs:
             help=(
                 "Maximum time in seconds a request may wait for Prefill admission."
                 " Defaults to 60 when Prefill admission is enabled."
+                " Refused beside --policy-spec and under --grand-central-address:"
+                " a spec writes the wait as a queue's `timeout_ms`."
             ),
         )
         parser.add_argument(

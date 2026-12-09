@@ -132,7 +132,7 @@ request ──> route (HTTP or gRPC, any family)
   A pick that the gateway gives up was charged by its controller: a second ask would state that request as the gateway's own, and its end would charge the gateway's limits of tokens.
   A pair that the placing call asks of no controller by its own rule is asked once too: its answer states no cause, and the gateway reads it as it reads a pick.
   A refusal that no veto caused is asked twice in that state too: a stage, a binding's labels or a hard demand that keeps nobody of a side.
-  A pair that the second ask places books no part of its admission's load limits ahead of its send, as a pair asked again behind a prefill's wait books none.
+  A pair that the second ask places books no part of its admission's load limits ahead of its send.
 
   The role's pool gives the verdict.
   A pool that the gateway sheds for overload keeps its overload answer, and the refusal's line names no stage of the engine.
@@ -183,9 +183,7 @@ request ──> route (HTTP or gRPC, any family)
   Under a controller that cap is the fleet's, so the gateway refuses no spec by it.
   It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
-  A pair that had its turn takes its prefill slot like any pair.
-  Where the slot comes later than the turn's five seconds ([a ticket's life](admission.md#a-tickets-life)), the pair asks again as a new arrival, inside its first ticket's wait.
-  With the prefill admission on, a pair that leaves that queue for a hold is counted there under `unavailable`.
+  A pair that had its turn waits for no prefill slot behind it: under a spec the gateway's start refuses its own prefill admission.
 
   The fourth placement function is the encode stage's own selection **[built]**.
   It takes the pair of a request with no item from `select_pair`.
@@ -250,7 +248,7 @@ request ──> route (HTTP or gRPC, any family)
   So classic places the request where the engine's reads the 503, or the two place it on two pairs.
 
   Four answers are not the classic lines'.
-  Prefills all at their admission limit make the route wait for a slot, as a pair's do.
+  Under no spec, prefills all at their admission limit make the route wait for a slot, as a pair's do.
   Where a prefill and a decode can pair and the document binds the model no encode plan, the engine declines the request under `binding`, behind a named worker's answer.
   That request is refused as a pair with no pair plan is: a 501 under the code `no_policy_plan_for_model`, with no retry hint.
   A decision the engine itself refused reads the 500 above, as a pair's does.
@@ -502,7 +500,8 @@ gateway                                           controller (leader)
   A decision can already refuse a request, with a reason and a time to retry.
   A lease's events say when a request starts and ends.
   A request states its tenant to the engine (`PlaceRequest::tenant`), and a binding may match by it under a host whose catalog says it states one; the gateway states the key its own check of the caller resolves, by the key's fingerprint (`PlaceRequest::tenant_hash`).
-  An admission is not the admission window of a pair's prefills, which stays the host's (section 8.2).
+  An admission is not the admission window of a pair's prefills, which is the host's own (section 8.2).
+  Under a spec the host's start refuses that window, and a load limit of the role `prefill` says its cap.
 
 - About the workers, the controller tells a gateway only their list, on `WatchWorkers`: each worker's address, role, models and status, with the facts a decision reads of it.
   A gateway reads those facts in two places: where a route applies its own rule for a worker, and where it decides by itself because no answer came in time (both below).
@@ -580,12 +579,10 @@ The ask states the request's plain facts and no rule of the stage.
 The stage's one selection then runs, handed the answer, and holds it to the stage's own rules over the pool as it stands behind the wait.
 
 The HTTP pair router asks the controller for both workers of a pair, once, with the same wait.
-The ask goes out ahead of the route's prefill admission, which selects under a lock and waits for nobody.
-The answer is read as the pair arrives at that admission, over the pair index as it stands then and under the admission's read.
-A refusal, by a shed or a queue, is the pair's answer there, and the pair takes no place in the queue.
-A pick is placed where a target holds and its prefill has a slot.
+The route holds no prefill admission under a controller: its start refuses one.
+The answer is read as the pair arrives at the route's selection, over the pair index as it stands then.
+A refusal, by a shed or a queue, is the pair's answer there.
 The first target both of whose workers hold is taken, and each side's dispatch and end are reported.
-No answer is held across the admission's wait.
 
 Under a document that picks the decode after the prefill, the pair's ask states the later decode, and the answer comes under the prefill's lease alone.
 Behind the prefill's answer the route asks the controller for that decode again: the decode call's two halves, with the same wait and under the body's own id.
@@ -596,17 +593,12 @@ A pair the gateway's own engine placed goes the same road: the first half asks n
 
 Where no target holds, the gateway's own engine decides the pair in the answer's placing.
 Under a session that stands such a pair tells the controller each side's end, as a single request does.
-A pair that must wait for a prefill's slot is the gateway's own too.
-Its controller's pick is given up as a commit that failed, and the gateway's own engine decides the pair at the queue's head: that pair tells the controller nothing.
-The admission hides its capacity from a pair that arrives while another waits, so no pick holds for such a pair.
-While a queue stands, every pair the controller picks for is the gateway's own, and costs the controller one decision and one release.
 The pair of the route's deep health probe is the gateway's own too.
 
 The gRPC pair stage asks alike, for a first attempt and for a retry, held to one runtime and transport or to none.
-It asks for both workers at once, ahead of its prefill admission, with the same wait.
+It asks for both workers at once, with the same wait.
 The wait stands inside the time its queue bound leaves the pair.
-The admission's first read places the answer.
-A pair that must wait for a slot is the gateway's own, as on the HTTP pair router.
+The stage's selection runs once, as the pair arrives, and places the answer.
 
 A gRPC pair's later decode is asked again too.
 Behind the prefill's answer the gRPC route makes the call's two halves around the same wait, as the HTTP pair router does.
@@ -616,7 +608,7 @@ The call states the body's own id: the pair stage and the encode stage of a gate
 The gateway's own engine is stated the same id where it decides a gRPC pair's or an encode request's decode again, as on the HTTP pair router.
 
 The gRPC encode stage asks the controller for an encode request that carries an item: its pair and each item's encoder in one ask, with the same wait.
-The ask goes out ahead of the stage's prefill admission, as a pair's does, and the admission's first selection places the answer.
+The stage's selection runs once, as the request arrives, and places the answer.
 The route's own rules of a pair, the encoders' places and the gateway's vetoes cross in no frame of the ask: each is read where the answer is placed, and a pair the rules refuse is passed over.
 A refusal, by a shed or a queue, is the request's answer, and the stage's classic lines name no gap behind it.
 Where the gateway's own engine decided the request and placed nobody, the stage may ask that engine once more, as it does under no controller, and never the controller: a controller is asked once for a request's first decision.
@@ -804,7 +796,7 @@ The decode call stands in two halves too (`Placement::decode_asked`, then `Place
 Its frame goes over a session of protocol 2 or later alone, which the link holds as it queues the frame.
 Where the frame left unanswered, or none of the answer's decodes can be sent to, the first decision's decode is sent and counted by nobody.
 So it is where the answer is past its dispatch deadline at the second half: its side is released as abandoned.
-What the gateway states beside a pair's lists crosses in no frame either, and is read of the answer's targets the same way: the places a side may take, the gateway's vetoes, its pair classes and its admission.
+What the gateway states beside a pair's lists crosses in no frame either, and is read of the answer's targets the same way: the places a side may take, the gateway's vetoes and its pair classes.
 An encode request is its pair's one ask and states its items.
 Each item's encoder is read against the gateway's own word of its encoders the same way.
 Where that word or the classes of its prefills are of another length than their list, a request with items is not asked.

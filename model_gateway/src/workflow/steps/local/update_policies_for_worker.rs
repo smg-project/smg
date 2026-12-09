@@ -47,7 +47,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
             UpdatePoliciesStep::register(app_context, updated_workers, hint).await;
             let connected = app_context.worker_registry.connect_signal_sender();
             for rank in updated_workers {
-                pd_admission::announce_decode_window(rank.as_ref());
+                pd_admission::announce_decode_window(rank.as_ref(), &app_context.policy_registry);
                 let _ = connected.send(
                     WorkerConnected {
                         url: rank.url().to_owned(),
