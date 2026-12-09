@@ -162,15 +162,19 @@ pub(super) fn taken_ahead(
 ) -> Option<Vec<u32>> {
     let takes = |worker: &Arc<dyn Worker>| admitted(request, worker.as_ref());
     let Some(stated) = stated else {
-        let mut asked = (0..).zip(&list.workers[..]);
-        // The first place the rule refuses: every place ahead of it is
-        // one the rule took.
-        let (refused, _) = asked.by_ref().find(|(_, worker)| !takes(worker))?;
+        let workers = &list.workers[..];
+        // The first worker the rule refuses: every place ahead of it is
+        // one the rule took. The walk counts no place: the refused one is
+        // where it stopped.
+        let refused = workers.iter().position(|worker| !takes(worker))?;
         // One worker is refused: the list less that one holds every place
         // the rule can take, so no place kept grows it.
-        let mut places = Vec::with_capacity(list.workers.len() - 1);
+        let mut places = Vec::with_capacity(workers.len() - 1);
+        let behind = workers.get(refused + 1..).unwrap_or_default();
+        let refused = refused as u32;
         places.extend(0..refused);
-        places.extend(asked.filter_map(|(place, worker)| takes(worker).then_some(place)));
+        let behind = (refused + 1..).zip(behind);
+        places.extend(behind.filter_map(|(place, worker)| takes(worker).then_some(place)));
         return Some(places);
     };
     let takes = |place: &&u32| list.workers.get(**place as usize).is_some_and(takes);
