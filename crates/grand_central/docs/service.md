@@ -338,7 +338,7 @@ The stock image holds neither command, so the provider cannot start there: run i
   A key flag with no provider is refused.
 
 - The controller calls every worker its discovery finds with the key: the registration's reads, the health probes and the load polls of an HTTP worker.
-  A gRPC call carries no key.
+  A gRPC worker's every call carries it too, as `authorization: Bearer KEY`: the registration's reads, the probes, the load reads and the cache feed.
   A worker that a `RegisterWorker` call registered is called with none.
 
 - A registration's first call carries the key too: its reach check of `/health`, as a gateway's registration sends it.
@@ -539,8 +539,8 @@ The controller asks the connector for each read of a worker whose row states the
 
 | Read | What the controller calls |
 |---|---|
-| A registration by the discovery | `dial_grpc` once, then `connect_grpc` for a runtime. On the connection: `health_answer`, `model_labels` and `server_labels`. |
-| A health probe | `health_answer`, on the connection that `connect_grpc` gave the worker's object. |
+| A registration by the discovery | `dial_grpc` once, then `connect_grpc_with` for a runtime, with the worker key. On the connection: `health_answer`, `model_labels` and `server_labels`. |
+| A health probe | `health_answer`, on the connection that `connect_grpc_with` gave the worker's object. |
 | A load read | `get_loads` on that connection at each poll, or `subscribe_load_records` where the connection serves the stream. |
 | The cache feed | `subscribe_kv_events` on that connection, for a worker whose cache events an index reads. |
 

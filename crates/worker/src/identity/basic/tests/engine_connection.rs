@@ -17,7 +17,11 @@ use crate::{
     connection::engine::{
         EngineConnection, EngineConnectionCache, EngineConnector, ZmqLink, NO_ENGINE_CONNECTOR,
     },
-    identity::{basic::Worker, builder::BasicWorkerBuilder, error::WorkerError},
+    identity::{
+        basic::{Worker, UNSENT_KEY},
+        builder::BasicWorkerBuilder,
+        error::WorkerError,
+    },
     test_support::{no_health_check, CountingConnector, NoEngine},
     worker::{ConnectionMode, RuntimeType},
 };
@@ -48,6 +52,56 @@ async fn a_grpc_worker_connects_once_through_its_connector() {
         .downcast_arc::<NoEngine>()
         .expect("the connector's own type");
     assert!(std::ptr::addr_eq(Arc::as_ptr(&typed), Arc::as_ptr(&first)));
+}
+
+/// A gRPC worker's connection is made with the worker's API key, which the
+/// connection sends on every call; a worker with no key brings none.
+#[tokio::test]
+async fn a_grpc_worker_connects_with_its_api_key() {
+    for key in [Some("made-up-key"), None] {
+        let connector = Arc::new(CountingConnector::default());
+        let mut builder =
+            grpc_worker().engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>);
+        if let Some(key) = key {
+            builder = builder.api_key(key);
+        }
+        let worker = builder.build();
+        let connected = worker.engine_connection().await.expect("the connection");
+        assert!(connected.is_some(), "a gRPC worker makes a connection");
+        assert_eq!(connector.keys(), [key.map(str::to_owned)]);
+    }
+}
+
+/// A gRPC worker whose key a gRPC header cannot carry (a space or tab at its
+/// end, a line break) is dialed with no key, as before keys were sent, and
+/// says so once, in words that name the worker and no part of the key.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_key_no_grpc_header_carries_is_not_sent_and_said_once() {
+    let keys = ["made-up-key ", "made-up-key\t", "made-up\nkey"];
+    for key in keys {
+        let connector = Arc::new(CountingConnector::default());
+        let worker = grpc_worker()
+            .engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>)
+            .api_key(key)
+            .build();
+        for _ in 0..2 {
+            let connected = worker.engine_connection().await.expect("the connection");
+            assert!(connected.is_some(), "the worker is dialed");
+        }
+        assert_eq!(connector.keys(), [None], "no key goes out");
+    }
+    assert!(!logs_contain("made-up"));
+    logs_assert(|lines: &[&str]| {
+        let said = lines
+            .iter()
+            .filter(|line| line.contains(UNSENT_KEY))
+            .count();
+        match said {
+            3 => Ok(()),
+            said => Err(format!("{said} warnings for three workers")),
+        }
+    });
 }
 
 /// A gRPC worker built without a connector refuses its connect and says so.

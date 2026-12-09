@@ -14,7 +14,10 @@ use crate::{
     service::{
         controller::{
             config::tests::valid,
-            workers::worker_objects::{tests::engine, WorkerObjects},
+            workers::worker_objects::{
+                tests::{engine, engine_asking},
+                WorkerObjects,
+            },
             Controller,
         },
         elector::{ElectError, ElectionSettings, Elector},
@@ -435,6 +438,83 @@ async fn a_controller_with_no_worker_key_registers_no_worker_that_asks_for_one(
     served?;
     assert!(asked.is_some(), "the engine refused no call");
     assert!(row.is_none(), "a row stands for the worker: {row:?}");
+    Ok(())
+}
+
+/// A controller started with a worker key registers a found gRPC worker
+/// whose engine asks for the key on every call, health included: the
+/// registration's reads carry it, the row stands with the engine's model,
+/// and the row's object reaches the engine with it.
+#[tokio::test]
+async fn a_leading_controller_calls_a_found_grpc_worker_with_its_worker_key(
+) -> Result<(), Box<dyn Error>> {
+    let (url, _stop, _engine) = engine_asking("served", Some(KEY)).await;
+    let url = url.replacen("http://", "grpc://", 1);
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish(&[url.as_str()])?;
+    let mut config = valid();
+    config.discovery = Some(DiscoverySettings::new(
+        file.settings(),
+        None,
+        Some(Credential::for_test(KEY)),
+    )?);
+    let controller = Controller::bind(config).await?;
+    let objects = controller.workers.holder();
+
+    let (stop, stopped) = oneshot::channel();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let passes = async {
+        let found = until(SERVED, || objects.read_row_under(&url)).await;
+        let _ = stop.send(());
+        found
+    };
+    let (served, found) = tokio::join!(serve, passes);
+    served?;
+    let row = found.expect("the leader registered the keyed gRPC engine's worker");
+    assert_eq!(row.facts.models, ["served"]);
+    let object = objects.registry().get_by_url(&row.facts.key);
+    let object = object.expect("the found row's object");
+    assert!(
+        object.check_health_async().await.is_ok(),
+        "the object's probe was refused"
+    );
+    assert!(!format!("{row:?}").contains(KEY), "the row holds the key");
+    Ok(())
+}
+
+/// The same gRPC engine before a controller started with no worker key, or
+/// with another: every call of the registration is refused, and no row is
+/// written.
+#[tokio::test]
+async fn a_controller_without_the_worker_key_registers_no_grpc_worker_that_asks_for_it(
+) -> Result<(), Box<dyn Error>> {
+    for credential in [None, Some(Credential::for_test("another-key"))] {
+        let (url, _stop, _engine) = engine_asking("served", Some(KEY)).await;
+        let url = url.replacen("http://", "grpc://", 1);
+        let file = ManifestFile(tempfile::tempdir()?);
+        file.publish(&[url.as_str()])?;
+        let mut config = valid();
+        config.discovery = Some(DiscoverySettings::new(file.settings(), None, credential)?);
+        let controller = Controller::bind(config).await?;
+        let objects = controller.workers.holder();
+
+        let (stop, stopped) = oneshot::channel();
+        let serve = controller.serve(async {
+            let _ = stopped.await;
+        });
+        let passes = async {
+            // Long enough for the registration's first run and its retries.
+            time::sleep(PASS * 4).await;
+            let row = objects.read_row_under(&url);
+            let _ = stop.send(());
+            row
+        };
+        let (served, row) = tokio::join!(serve, passes);
+        served?;
+        assert!(row.is_none(), "a row stands for the worker: {row:?}");
+    }
     Ok(())
 }
 

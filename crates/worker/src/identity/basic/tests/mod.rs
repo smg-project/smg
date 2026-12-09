@@ -1288,6 +1288,41 @@ fn replacement_adopts_the_backend_client_only_at_the_same_base_address() {
 }
 
 #[test]
+fn a_grpc_replacement_adopts_the_backend_client_only_under_the_same_api_key() {
+    // A gRPC connection sends the key it was made with on every call: a
+    // replacement whose key changed makes its own. A ZMQ link sends no key,
+    // so a changed key leaves its adoption as it stood.
+    let build = |mode: ConnectionMode, key: Option<&str>| {
+        let mut spec = WorkerSpec::new("grpc://engine:30000");
+        spec.connection_mode = mode;
+        spec.api_key = key.map(str::to_owned);
+        BasicWorkerBuilder::from_spec(spec)
+            .health_config(no_health_check())
+            .build()
+    };
+    let adopted = |old: &BasicWorker, new: &BasicWorker| {
+        assert!(new.inherit_shared_state_from(old));
+        Arc::ptr_eq(
+            &new.engine_connection.load_full(),
+            &old.engine_connection.load_full(),
+        )
+    };
+
+    let grpc = ConnectionMode::Grpc;
+    let bare = build(grpc, None);
+    assert!(adopted(&bare, &build(grpc, None)), "a worker with no key");
+    let keyed = build(grpc, Some("made-up-key"));
+    assert!(adopted(&keyed, &build(grpc, Some("made-up-key"))));
+    assert!(!adopted(&keyed, &build(grpc, Some("another-key"))));
+    assert!(!adopted(&keyed, &build(grpc, None)));
+    assert!(!adopted(&bare, &build(grpc, Some("made-up-key"))));
+
+    let zmq = ConnectionMode::Zmq;
+    let linked = build(zmq, Some("made-up-key"));
+    assert!(adopted(&linked, &build(zmq, Some("another-key"))));
+}
+
+#[test]
 fn output_silence_is_read_only_while_a_stream_that_produced_output_is_open() {
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://decode:30000").build());
     // Nothing in flight it has shown output on: nothing to judge.

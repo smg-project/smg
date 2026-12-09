@@ -46,7 +46,7 @@ use crate::{
     runtime::{
         routing_state_series, AVAILABLE_CODE, CIRCUIT_OPEN_CODE, ROUTING_STATE_SERIES, STALE_BIT,
     },
-    worker::{ProviderType, WorkerInfo, WorkerModels, WorkerStatus},
+    worker::{EngineDial, ProviderType, WorkerInfo, WorkerModels, WorkerStatus},
 };
 pub use crate::{
     load::inflight::{WorkerLoadGuard, WorkerRoutingKeyLoad},
@@ -84,6 +84,12 @@ pub const NIXL_CONNECTOR: &str = "NixlConnector";
 
 /// The MoRI-IO KV connector's name
 pub const MORIIO_CONNECTOR: &str = "MoRIIOConnector";
+
+/// The one warning of a gRPC worker whose API key a gRPC header cannot carry
+/// (a space or tab at its end, a control character): its engine is dialed
+/// with no key. The words name no part of the key.
+pub(crate) const UNSENT_KEY: &str =
+    "the worker's API key cannot travel in a gRPC header; its engine is dialed with no key";
 
 /// Worker label naming a MoRI-IO engine's transfer mode, `read` or `write`.
 pub const MORIIO_MODE_LABEL: &str = "moriio_mode";
@@ -1484,7 +1490,9 @@ impl BasicWorker {
     /// Only a replacement that dials the same base address adopts it. The
     /// URL alone does not say so: a host may key a worker by a URL of its own
     /// and state the engine's address beside it, and a replacement under that
-    /// key whose address moved reads another engine.
+    /// key whose address moved reads another engine. A gRPC replacement whose
+    /// API key changed adopts nothing either: the connection sends the key it
+    /// was made with on every call.
     ///
     /// `zmq_connect_started` is deliberately left cleared rather than copied:
     /// the shared cell already dedupes a handshake in flight, and a cleared
@@ -1497,6 +1505,8 @@ impl BasicWorker {
         if self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
             || self.metadata.base_url() != other.metadata.base_url()
+            || (self.metadata.spec.connection_mode == ConnectionMode::Grpc
+                && self.api_key() != other.api_key())
             || self.engine_connection.load_full().get().is_some()
         {
             return;
@@ -2293,10 +2303,26 @@ impl Worker for BasicWorker {
                             // DP-expanded workers carry a `{base}@{rank}` URL; connect to the base
                             let connected = match &self.engine_connector {
                                 Some(connector) => {
+                                    // The worker's key rides every call.
+                                    let dial =
+                                        self.api_key().map_or_else(EngineDial::default, |key| {
+                                            EngineDial::default().with_api_key(key.as_str())
+                                        });
+                                    // A key that a gRPC header cannot carry is
+                                    // not sent: said once, at the connect.
+                                    if self.api_key().is_some_and(|key| !key.is_empty())
+                                        && dial.api_key().is_none()
+                                    {
+                                        tracing::warn!(
+                                            worker = %self.metadata.redacted_url,
+                                            "{UNSENT_KEY}"
+                                        );
+                                    }
                                     connector
-                                        .connect_grpc(
+                                        .connect_grpc_with(
                                             self.metadata.base_url(),
                                             self.metadata.spec.runtime_type,
+                                            &dial,
                                         )
                                         .await
                                 }

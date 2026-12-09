@@ -14,7 +14,7 @@ use tonic::service::Routes;
 use super::*;
 use crate::{
     connection::client_factory::worker_client_builder,
-    test_support::{RefusedAddress, ScriptedAnswers, ScriptedConnector},
+    test_support::{CountingConnector, RefusedAddress, ScriptedAnswers, ScriptedConnector},
     worker::HttpPoolConfig,
     workflow::host::{
         testing::{worker_client, ProbingHost},
@@ -322,7 +322,7 @@ async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
     grpc_health_answer(&connector, url, 5, another)
         .await
         .expect_err("another runtime's service does not answer there");
-    let err = do_grpc_health_check(&connector, url, 5, runtime, None)
+    let err = do_grpc_health_check(&connector, url, 5, runtime, &EngineDial::default(), None)
         .await
         .expect_err("an engine reporting not healthy must not pass the probe");
     assert_eq!(
@@ -343,7 +343,7 @@ async fn an_engine_that_reports_not_healthy_is_not_reachable_yet() {
         healthy: true,
         message: String::new(),
     }));
-    do_grpc_health_check(&connector, url, 5, runtime, None)
+    do_grpc_health_check(&connector, url, 5, runtime, &EngineDial::default(), None)
         .await
         .expect("a healthy engine passes the probe");
     try_grpc_reachable(&connector, url, 5)
@@ -484,6 +484,7 @@ async fn grpc_health_probe_aborts_before_health_rpc_when_policy_revoked_during_c
         "grpc://10.0.0.9:50051",
         5,
         GRPC_RUNTIMES[0],
+        &EngineDial::default(),
         Some(&guard),
     )
     .await
@@ -498,13 +499,36 @@ async fn grpc_health_probe_aborts_before_health_rpc_when_policy_revoked_during_c
     // 2. Per-runtime fan-out in `try_grpc_reachable_guarded` (DetectConnectionModeStep).
     registry.replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
     let guard = PoolTlsPolicyGuard::plaintext(registry, pool_key);
-    let err = try_grpc_reachable_guarded(&connector, "grpc://10.0.0.9:50051", 5, Some(&guard))
-        .await
-        .expect_err("revoking plaintext during fan-out connect must abort before health_answer");
+    let err = try_grpc_reachable_guarded(
+        &connector,
+        "grpc://10.0.0.9:50051",
+        5,
+        &EngineDial::default(),
+        Some(&guard),
+    )
+    .await
+    .expect_err("revoking plaintext during fan-out connect must abort before health_answer");
     assert!(err.contains(POOL_TLS_SUPERSEDED), "{err}");
     assert_eq!(
         health_calls.load(Ordering::SeqCst),
         0,
         "no health_answer RPC may be sent during try_grpc_reachable_guarded after revocation"
     );
+}
+
+/// The keyed gRPC reach check makes each runtime's health connection with
+/// the worker's API key; the plain one, and the key-free transport dial,
+/// bring none.
+#[tokio::test]
+async fn the_keyed_grpc_reach_check_connects_with_the_key() {
+    let connector = CountingConnector::default();
+    let dial = EngineDial::default().with_api_key("made-up-key");
+    let _ = try_grpc_reachable_with(&connector, "grpc://10.0.0.9:50051", 5, &dial).await;
+    let keys = connector.keys();
+    assert_eq!(keys.len(), GRPC_RUNTIMES.len());
+    assert!(keys.iter().all(|key| key.as_deref() == Some("made-up-key")));
+
+    let connector = CountingConnector::default();
+    let _ = try_grpc_reachable(&connector, "grpc://10.0.0.9:50051", 5).await;
+    assert!(connector.keys().iter().all(Option::is_none));
 }
