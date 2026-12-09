@@ -492,8 +492,7 @@ pub(super) fn number(
 /// Whether `canary`, the canary of the binding that takes `request`, takes
 /// the request, asked ahead of the request's making: what [`number`]
 /// answers the binding's word by for a request that carries a number,
-/// where the canary's profile alone reads it
-/// ([`NumberHolds::Taken`](crate::engine::framework::NumberHolds::Taken)).
+/// where the canary's profile alone reads it ([`NumberHolds::Taken`]).
 /// The canary reads the request's tenant or a header of the view, as the
 /// facts stated with no request made hold them (`Made::taken_by`), so the
 /// request's decision asks it the same and is answered the same.
@@ -526,6 +525,7 @@ fn taken_ahead(
 /// # Errors
 ///
 /// Those of [`number`].
+#[cfg(feature = "follower")]
 pub(super) fn stated(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'_>,
@@ -606,8 +606,7 @@ fn holds_under<'s>(spec: &'s AppliedSpec, at: u32, request: &PlaceRequest<'_>) -
 ///
 /// `taken` says whether the binding's canary takes the request. It is
 /// asked only where the canary's profile alone reads the number and each
-/// request tells whether the canary takes it
-/// ([`NumberHolds::Taken`](crate::engine::framework::NumberHolds::Taken)),
+/// request tells whether the canary takes it ([`NumberHolds::Taken`]),
 /// and behind the header's read: a request that carries no number asks
 /// the canary nothing.
 ///
@@ -736,6 +735,7 @@ fn sides_reading(
 /// [`stated`] answered beside the number. The call that asks a
 /// controller asks it of an encode request with items: one that a side
 /// reads the number of stays with its host.
+#[cfg(feature = "follower")]
 pub(super) fn a_side_reads(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'_>,
