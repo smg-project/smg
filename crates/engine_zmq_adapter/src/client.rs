@@ -2339,14 +2339,15 @@ impl ZmqEngineClient {
             ZmqBackend::TokenSpeed(_) => {
                 ZmqServerInfo::TokenSpeed(Box::<tokenspeed_proto::GetServerInfoResponse>::default())
             }
-            // The handshake carries the version (as `vllm_version`) and the KV
-            // capacity. `server_args` holds only the adapter's own fact.
+            // The handshake carries the version (as `vllm_version`) and KV capacity.
             ZmqBackend::Sglang(_) => {
                 let ready = self.ready_response();
+                let mut fields = BTreeMap::from([cache_partition_fields_arg()]);
+                if self.sglang_supports_thinking_budget() {
+                    fields.insert("supports_thinking_token_budget".into(), true.into());
+                }
                 ZmqServerInfo::Sglang(Box::new(sglang_proto::GetServerInfoResponse {
-                    server_args: Some(prost_types::Struct {
-                        fields: BTreeMap::from([cache_partition_fields_arg()]),
-                    }),
+                    server_args: Some(prost_types::Struct { fields }),
                     // The plugin reports `sglang-<version>` in the shared
                     // field; the gRPC servicer reports the bare version.
                     sglang_version: ready
@@ -2865,10 +2866,22 @@ mod tests {
     #[tokio::test]
     async fn sglang_direct_and_managed_budgets_require_every_rank() {
         use engine_zmq_client::protocol::sglang::request::TokenizedGenerateReqInput;
+        use smg_grpc_client::engine_labels::ServerInfo;
 
         for supported in [false, true] {
             let (client, [mut rank0, mut rank1], _dir, binding) =
                 managed_prefill_ranks([true, supported]).await;
+            let ZmqServerInfo::Sglang(info) = client.server_info() else {
+                panic!("expected SGLang server info");
+            };
+            let labels = ServerInfo::Sglang(info).to_labels();
+            assert_eq!(
+                labels
+                    .get("supports_thinking_token_budget")
+                    .map(String::as_str),
+                supported.then_some("true")
+            );
+
             let mut req = managed_decode_request();
             req.tokenized.as_mut().unwrap().original_text = "test prompt".into();
             req.data_parallel_rank = Some(1);
