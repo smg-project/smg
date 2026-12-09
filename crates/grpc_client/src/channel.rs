@@ -189,9 +189,10 @@ pub async fn connect_channel_with_timeout(
 
 /// Same as [`connect_channel_with_timeout`], with what the dial brings
 /// beside the address: a worker's API key in `dial` rides every call of the
-/// channel as `authorization: Bearer KEY`, the header made once here. A key
-/// that is no valid header value is refused before the dial, in words that
-/// hold no part of it.
+/// channel as `authorization: Bearer KEY`, the header made once here
+/// ([`EngineDial::with_api_key`] keeps no key that is empty or that a header
+/// cannot carry). A key that is no valid header value all the same is
+/// refused before the dial, in words that hold no part of it.
 pub async fn connect_channel_with(
     endpoint: &str,
     connect_timeout: Duration,
@@ -378,9 +379,8 @@ fn origin_of(endpoint: &str) -> Result<Uri, BoxError> {
 /// names no part of the key.
 fn bearer(key: &str) -> Result<HeaderValue, BoxError> {
     const INVALID: &str = "the worker's API key is not a valid header value";
-    // A field value ends in no space or tab (RFC 9113 8.2.1), and an empty
-    // key would leave one behind `Bearer`.
-    if key.is_empty() || key.ends_with([' ', '\t']) {
+    // A field value ends in no space or tab (RFC 9113 8.2.1).
+    if key.ends_with([' ', '\t']) {
         return Err(INVALID.into());
     }
     let mut value = HeaderValue::try_from(format!("Bearer {key}")).map_err(|_| INVALID)?;

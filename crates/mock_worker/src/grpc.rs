@@ -3173,7 +3173,10 @@ mod tests {
             grpc_api_key: Some(ApiKey("made-up-key".to_owned())),
             ..Config::default()
         };
+        // A writable record file: the recorder would start but for the key.
+        let records = tempfile::tempdir().expect("a scratch folder");
         cfg.replay.record_upstream = Some("http://127.0.0.1:1".to_owned());
+        cfg.replay.record = Some(records.path().join("record.jsonl"));
         tokio::time::timeout(
             Duration::from_secs(5),
             serve_with_listener_until(Arc::new(cfg), listener, pending()),

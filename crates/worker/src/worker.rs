@@ -1213,10 +1213,14 @@ pub struct EngineDial {
 }
 
 impl EngineDial {
-    /// This dial with `key` as the worker's API key.
+    /// This dial with `key` as the worker's API key. The dial keeps none for
+    /// an empty key, which states no key, and none for a key that a gRPC
+    /// header cannot carry (a space or tab at its end, a control character):
+    /// such a worker is dialed with no key, as before keys were sent.
     #[must_use]
     pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
-        self.api_key = Some(key.into());
+        let key = key.into();
+        self.api_key = header_carries(&key).then_some(key);
         self
     }
 
@@ -1224,6 +1228,16 @@ impl EngineDial {
     pub fn api_key(&self) -> Option<&str> {
         self.api_key.as_deref()
     }
+}
+
+/// Whether `Bearer KEY` is a field value HTTP/2 carries: a key that is not
+/// empty, holds no control character and ends in no space or tab.
+fn header_carries(key: &str) -> bool {
+    !key.is_empty()
+        && !key.ends_with([' ', '\t'])
+        && key
+            .bytes()
+            .all(|byte| byte == b'\t' || (byte >= 0x20 && byte != 0x7f))
 }
 
 impl std::fmt::Debug for EngineDial {
@@ -3027,6 +3041,22 @@ mod debug_tests {
         let bare = EngineDial::default();
         assert_eq!(bare.api_key(), None);
         assert_eq!(format!("{bare:?}"), "EngineDial { api_key: None }");
+        // An empty key, and keys a gRPC header cannot carry, leave no key.
+        for key in [
+            "",
+            "made-up-key ",
+            "made-up-key\t",
+            "made-up\nkey",
+            "made-up\u{7f}key",
+        ] {
+            assert_eq!(EngineDial::default().with_api_key(key).api_key(), None);
+        }
+        let inner = EngineDial::default().with_api_key("made up\tkey");
+        assert_eq!(
+            inner.api_key(),
+            Some("made up\tkey"),
+            "inner blanks are carried"
+        );
     }
 
     #[test]
