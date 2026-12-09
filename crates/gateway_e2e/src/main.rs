@@ -133,6 +133,10 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
             env::temp_dir().join(format!("gateway-e2e-{seconds}-{}", process::id()))
         }
     };
+    // The run folder as the run writes to it. The path given may go through
+    // a folder that does not stand: no reader of the first line could follow
+    // that path to the cells' logs.
+    let out = suite::whole(&out)?;
     suite::apart(&out, &args.cells.cells)?;
     let jobs = args.jobs.unwrap_or_else(|| {
         let cores = thread::available_parallelism().map_or(1, usize::from);

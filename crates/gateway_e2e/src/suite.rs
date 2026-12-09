@@ -2,13 +2,16 @@
 //! outcome a cell.
 
 use std::{
+    collections::HashMap,
     fs,
+    hash::Hash,
+    io::{self, ErrorKind::NotFound},
     path::{self, Component, Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::Client;
 use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 
@@ -80,9 +83,9 @@ pub fn exit_code(outcomes: &[Outcome]) -> u8 {
 /// itself, which empties it.
 pub fn apart(out: &Path, cells: &Path) -> Result<()> {
     let (whole_out, whole_cells) = (whole(out)?, whole(cells)?);
-    let meet = same(&whole_out, &whole_cells)
-        || within(&whole_out, &whole_cells)
-        || within(&whole_cells, &whole_out);
+    let meet = same(&whole_out, &whole_cells)?
+        || within(&whole_out, &whole_cells)?
+        || within(&whole_cells, &whole_out)?;
     ensure!(
         !meet,
         "the run folder {} and the cells folder {} are not apart: a run writes its logs and a \
@@ -97,24 +100,49 @@ pub fn apart(out: &Path, cells: &Path) -> Result<()> {
 /// `path` is `folder`. The two are held together by what they are on the
 /// file system, not by their spelling: a file system that folds case knows
 /// one folder by several.
-fn within(path: &Path, folder: &Path) -> bool {
-    path.ancestors().skip(1).any(|above| same(above, folder))
+fn within(path: &Path, folder: &Path) -> Result<bool> {
+    for above in path.ancestors().skip(1) {
+        if same(above, folder)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether two paths name one file or folder that stands.
-#[cfg(unix)]
-fn same(one: &Path, other: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    let known = |path: &Path| fs::metadata(path).map(|is| (is.dev(), is.ino()));
-    known(one).is_ok_and(|one| known(other).is_ok_and(|other| one == other))
+fn same(one: &Path, other: &Path) -> Result<bool> {
+    let (one, other) = (identity(one)?, identity(other)?);
+    Ok(one.is_some() && one == other)
 }
 
-/// Whether two paths name one file or folder that stands.
-#[cfg(not(unix))]
-fn same(one: &Path, other: &Path) -> bool {
-    let known = |path: &Path| path.canonicalize();
-    known(one).is_ok_and(|one| known(other).is_ok_and(|other| one == other))
+/// What stands at `path`, by what it is on the file system and under
+/// whatever name, or none where nothing stands there: its device and its
+/// file number, or its whole path where the system gives no other name.
+fn identity(path: &Path) -> Result<Option<impl Eq + Hash>> {
+    #[cfg(unix)]
+    let read = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).map(|is| (is.dev(), is.ino()))
+    };
+    #[cfg(not(unix))]
+    let read = path.canonicalize();
+    standing(path, read)
+}
+
+/// Whether a link stands at `path`, wherever it leads.
+fn link(path: &Path) -> Result<bool> {
+    Ok(standing(path, path.symlink_metadata())?.is_some_and(|is| is.is_symlink()))
+}
+
+/// What a read of `path` gave, or none where nothing stands there. A read
+/// that fails for another reason is an error: it says nothing of what
+/// stands, and a guard that took it for nothing would let a run through.
+fn standing<T>(path: &Path, read: io::Result<T>) -> Result<Option<T>> {
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(error) if error.kind() == NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
 }
 
 /// Refuses a cell's run folder that is not the folder of the cell's name
@@ -132,14 +160,29 @@ fn inside(name: &str, out: &Path) -> Result<()> {
     let mut dir = out.to_path_buf();
     for part in Path::new(name).components() {
         dir.push(part);
-        let link = dir.symlink_metadata().is_ok_and(|is| is.is_symlink());
         ensure!(
-            !link,
+            !link(&dir)?,
             "its run folder {} does not stand in the run folder {} itself: {} is a link",
             out.join(name).display(),
             out.display(),
             dir.display()
         );
+    }
+    Ok(())
+}
+
+/// Refuses two cells that have one run folder. Each of `made` is a cell's
+/// name and its run folder, made already: only a folder that stands says
+/// what it is on the file system. Each is read once, and a read that fails
+/// ends the run: a folder that was not read is not taken for the cell's own.
+fn unshared(made: &[(&str, PathBuf)]) -> Result<()> {
+    let mut read = HashMap::new();
+    for (name, dir) in made {
+        let gone = || format!("the run folder {} does not stand", dir.display());
+        if let Some(twin) = read.insert(identity(dir)?.with_context(gone)?, name) {
+            let dir = dir.display();
+            bail!("the cells `{twin}` and `{name}` have one run folder, {dir}");
+        }
     }
     Ok(())
 }
@@ -158,9 +201,9 @@ fn outside(cells: &[Loaded], out: &Path) -> Result<()> {
             let reading = || format!("reading {}", file.display());
             let way = path::absolute(&file).with_context(reading)?;
             let mut at = PathBuf::new();
-            let linked = walked(&mut at, &way, out, &mut 0)?;
+            let leads = walked(&mut at, &way, out, &mut 0)? || within(&at, out)?;
             ensure!(
-                !linked && !within(&at, out),
+                !leads,
                 "the file {} of the cell {} leads into the run folder {}: a link stands on its way",
                 file.display(),
                 cell.name,
@@ -185,12 +228,14 @@ fn walked(at: &mut PathBuf, way: &Path, out: &Path, links: &mut usize) -> Result
             }
             _ => at.push(part),
         }
-        if let Ok(to) = fs::read_link(at.as_path()) {
+        if link(at)? {
             *links += 1;
             ensure!(*links <= LINKS, "over {LINKS} links stand on one way");
-            if within(at, out) {
+            if within(at, out)? {
                 return Ok(true);
             }
+            let to = fs::read_link(at.as_path());
+            let to = to.with_context(|| format!("reading {}", at.display()))?;
             at.pop();
             if walked(at, &to, out, links)? {
                 return Ok(true);
@@ -203,8 +248,10 @@ fn walked(at: &mut PathBuf, way: &Path, out: &Path, links: &mut usize) -> Result
 /// `path` made absolute, part by part: the links of every part that stands
 /// are followed, and a part that does not stand yet is taken as written,
 /// with a `..` behind it leading back out of it. So the folder a run would
-/// write to is the folder this names, whether it stands yet or not.
-fn whole(path: &Path) -> Result<PathBuf> {
+/// write to is the folder this names, whether it stands yet or not. A link
+/// that leads to nothing is refused: what its path will name is not known
+/// until something stands behind the link.
+pub fn whole(path: &Path) -> Result<PathBuf> {
     let absolute = path::absolute(path).with_context(|| format!("reading {}", path.display()))?;
     let mut whole = PathBuf::new();
     for part in absolute.components() {
@@ -212,13 +259,21 @@ fn whole(path: &Path) -> Result<PathBuf> {
             Component::CurDir => continue,
             // The parent of a folder that does not stand is the path that
             // led to it. A folder that stands names its parent itself.
-            Component::ParentDir if !whole.exists() => {
+            Component::ParentDir if identity(&whole)?.is_none() => {
                 whole.pop();
             }
             _ => whole.push(part),
         }
-        if let Ok(real) = whole.canonicalize() {
-            whole = real;
+        match standing(&whole, whole.canonicalize())? {
+            Some(real) => whole = real,
+            // Nothing stands here yet, unless a link does: one that leads
+            // to nothing, which a `..` behind it must not fold away.
+            None => ensure!(
+                !link(&whole)?,
+                "the link {} on the path {} leads to nothing",
+                whole.display(),
+                path.display()
+            ),
         }
     }
     Ok(whole)
@@ -259,23 +314,21 @@ pub async fn run(
     outside(&cells, &settings.out)?;
     cells.retain(|cell| named(cell, names));
     ensure!(!cells.is_empty(), "no cell to run");
-    // Each named cell's run folder is made here, ahead of every cell: two
-    // names are one where the file system of the run folder knows them as
-    // one folder, and only the folders that stand say so.
-    let mut made: Vec<(&str, PathBuf)> = Vec::new();
     for cell in &cells {
         let of = || format!("the cell {}", cell.name);
         inside(&cell.name, &settings.out).with_context(of)?;
+    }
+    // Each named cell's run folder is made here, ahead of every cell: two
+    // names are one where the file system of the run folder knows them as
+    // one folder, and only the folders that stand say so. None is made
+    // where a link refuses a cell: such a run writes nothing.
+    let mut made = Vec::with_capacity(cells.len());
+    for cell in &cells {
         let dir = settings.out.join(&cell.name);
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        if let Some((twin, _)) = made.iter().find(|(_, other)| same(other, &dir)) {
-            let (name, dir) = (&cell.name, dir.display());
-            return Err(anyhow!(
-                "the cells `{twin}` and `{name}` have one run folder, {dir}"
-            ));
-        }
-        made.push((&cell.name, dir));
+        made.push((cell.name.as_str(), dir));
     }
+    unshared(&made)?;
     let client = http::client()?;
     let settings = Arc::new(settings);
     let slots = Arc::new(Semaphore::new(settings.jobs.max(1)));

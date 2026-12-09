@@ -52,6 +52,8 @@ A gateway that took one would shut its worker list to the harness.
 The harness follows no redirect: a cell reads the answer of the program it asked.
 Its run folder holds each program's log, the spec the gateway ran, and `seen.json`: every answer the cell read.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
+The first line names the run folder as the run writes to it, with every link on its path followed.
+A link on that path that leads to nothing refuses the run: the folder such a path will name is not known yet.
 The run folder stands apart from the cells folder: one that is the cells folder, lies inside it or holds it is refused.
 A cell's run folder is the folder of its name in the run folder itself.
 No cell runs where a link stands on that path of a cell the run names: its files would land somewhere else.
@@ -63,6 +65,7 @@ Every cell of the cells folder is read for this before the first one runs, which
 A folder is known there by what it is on the file system, not by the spelling of its path.
 Each named cell's run folder is made before the first cell runs.
 Two cells that have one folder there refuse the run: a file system that folds case holds two such names for one.
+A path that these checks cannot read refuses the run as well: a read that fails is not taken for a pass.
 A run that is refused so ends with exit code 2, and so does a run with a name that no cell carries.
 
 ## A failed cell

@@ -138,6 +138,119 @@ async fn a_run_of_no_cell_or_of_two_cells_in_one_folder_is_refused() {
     assert_eq!(made.count(), 0);
 }
 
+// On a unix alone: there a file is known by its device and file number
+// under each of its names, and a path through a file is a read that fails.
+#[cfg(unix)]
+#[test]
+fn a_run_folder_is_one_by_what_it_is_and_a_read_that_fails_is_no_answer() {
+    let root = tempfile::tempdir().unwrap();
+    let at = |name: &str| root.path().join(name);
+    let (one, other) = (at("one"), at("other"));
+    fs::create_dir(&one).unwrap();
+    fs::create_dir(&other).unwrap();
+    // Two folders are two cells' own.
+    unshared(&[("plans/one", one.clone()), ("plans/other", other)]).unwrap();
+    // One thing under two names that no spelling holds together. A folder
+    // has two such names only on a file system that folds them, which not
+    // every host of these cases has; a file has two by a hard link, and the
+    // read of what stands is the same read.
+    let (first, second) = (at("first"), at("second"));
+    fs::write(&first, "").unwrap();
+    fs::hard_link(&first, &second).unwrap();
+    assert!(same(&first, &second).unwrap());
+    let twins = [("plans/only", first.clone()), ("plans/ONLY", second)];
+    let refused = format!("{:#}", unshared(&twins).unwrap_err());
+    let said = "the cells `plans/only` and `plans/ONLY` have one run folder, ";
+    assert!(refused.starts_with(said), "{refused}");
+    // A read that fails says nothing of what stands there: it ends the run,
+    // and is taken neither for a folder of the cell's own nor for no link.
+    // Here the path leads through a file. Nor is a folder that does not
+    // stand a cell's own.
+    let unread = first.join("beneath");
+    let failed = unshared(&[("plans/one", one.clone()), ("plans/other", unread.clone())]);
+    let failed = format!("{:#}", failed.unwrap_err());
+    let reading = format!("reading {}: ", unread.display());
+    assert!(failed.starts_with(&reading), "{failed}");
+    assert!(same(&one, &unread).is_err());
+    let failed = format!("{:#}", inside("beneath", &first).unwrap_err());
+    assert!(failed.starts_with(&reading), "{failed}");
+    let gone = format!("{:#}", unshared(&[("plans/one", at("gone"))]).unwrap_err());
+    assert!(gone.ends_with("does not stand"), "{gone}");
+}
+
+#[tokio::test]
+async fn two_names_that_differ_by_case_run_as_two_cells_or_refuse_the_run() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = cells_under(root.path());
+    let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
+    let upper = Loaded {
+        name: "plans/ONLY".to_string(),
+        ..only.clone()
+    };
+    // What an earlier run of the cell saw stands in the run folder.
+    let out = root.path().join("out");
+    let kept = out.join("plans/only").join(SEEN_FILE);
+    fs::create_dir_all(out.join("plans/only")).unwrap();
+    fs::write(&kept, "kept").unwrap();
+    // A file system that folds case holds that file under the other name too.
+    let folds = out.join("plans/ONLY").join(SEEN_FILE).exists();
+    let ran = run(vec![only, upper], &[], stand_ins(out.clone())).await;
+    if folds {
+        // Both names are one folder: the run is refused ahead of every
+        // cell, and the earlier run's file reads as it did.
+        let refused = format!("{:#}", ran.unwrap_err());
+        let said = "the cells `plans/only` and `plans/ONLY` have one run folder, ";
+        assert!(refused.starts_with(said), "{refused}");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
+    } else {
+        // Two folders: each cell runs in its own, and the earlier run's
+        // file made way for this run's.
+        let out = whole(&out).unwrap();
+        let dirs: Vec<PathBuf> = ran.unwrap().into_iter().map(|ran| ran.dir).collect();
+        assert_eq!(dirs, [out.join("plans/only"), out.join("plans/ONLY")]);
+        assert!(dirs.iter().all(|dir| dir.join("worker-only.log").is_file()));
+        assert!(!kept.exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_folder_through_a_link_that_leads_to_nothing_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let cells = cells_under(root.path());
+    let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
+    // A link that leads to nothing, and beside it a folder with what an
+    // earlier run saw. The system reads no path through such a link. With
+    // the link folded away by the `..` behind it, the path would name the
+    // folder beside it, and a run would write over that folder's files.
+    let kept = root.path().join("results/plans/only").join(SEEN_FILE);
+    fs::create_dir_all(root.path().join("results/plans/only")).unwrap();
+    fs::write(&kept, "kept").unwrap();
+    symlink(root.path().join("nowhere"), root.path().join("current")).unwrap();
+    for out in ["current/../results", "current/new", "current"] {
+        let out = root.path().join(out);
+        let refusal = format!("{:#}", apart(&out, &cells).unwrap_err());
+        assert!(refusal.ends_with("leads to nothing"), "{refusal}");
+        let refused = run(vec![only.clone()], &[], stand_ins(out)).await;
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.ends_with("leads to nothing"), "{refused}");
+    }
+    // No run was made: the file reads as it did, and nothing stands behind
+    // the link.
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
+    assert!(!root.path().join("nowhere").exists());
+
+    // A link that leads to a folder is followed as the system follows it:
+    // a `..` behind it is the parent of that folder, not of the link.
+    fs::create_dir_all(root.path().join("deep/real")).unwrap();
+    symlink(root.path().join("deep/real"), root.path().join("linked")).unwrap();
+    let deep = whole(&root.path().join("deep")).unwrap();
+    let through = whole(&root.path().join("linked/../new")).unwrap();
+    assert_eq!(through, deep.join("new"));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
@@ -157,8 +270,15 @@ async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
     // The run folder is read as the folder its path will name: by its own
     // path, and by one through a folder that does not stand yet, which a
     // run would make on its way.
+    // A cell is named ahead of it whose own run folder would stand: no
+    // folder is made for that cell either, since the run is refused.
+    let beside = Loaded {
+        name: "beside/only".to_string(),
+        ..only.clone()
+    };
     for out in [out, root.path().join("not-there/../out")] {
-        let refused = run(vec![only.clone()], &[], stand_ins(out)).await;
+        let both = vec![beside.clone(), only.clone()];
+        let refused = run(both, &[], stand_ins(out)).await;
         let refused = format!("{:#}", refused.unwrap_err());
         assert!(
             refused.starts_with("the cell plans/only: its run folder ")
@@ -167,6 +287,7 @@ async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
         );
     }
     assert!(!root.path().join("not-there").exists());
+    assert!(!root.path().join("out/beside").exists());
     // No cell ran: its spec is whole, and no log stands beside it.
     assert_eq!(
         fs::read_to_string(own.join(SPEC_FILE)).unwrap(),
