@@ -46,8 +46,9 @@
 //!
 //! A frame decided over one list may name its request's worker by a number
 //! (`DecideRequest.named_worker`) if the spec names a target source and
-//! a binding takes the request. Its decision is held to the worker the
-//! number reaches. The count is the same as in a host's own process
+//! a binding takes the request whose profile for the frame's phase is the
+//! plain hash ring. Its decision is held to the worker the number
+//! reaches. The count is the same as in a host's own process
 //! ([`decide_named`]). A pair's frame may state the number too, one for
 //! its two sides: its decision is held to the places the pair's count
 //! reaches, or counts the decode's number itself ([`decide_named_pair`]).
@@ -1016,10 +1017,14 @@ struct Named<'a> {
 ///   session.
 ///
 /// If the spec names no target source or no binding takes the frame, the
-/// controller decides it as a frame that names no worker. Its host may
-/// have read the number under another spec. The frame finds its binding
-/// by its model or, where a binding matches by a fact of the request,
-/// by the frame's own facts ([`taker_sources`]).
+/// controller decides it as a frame that names no worker. So it does
+/// where the profile that decides the frame is not the plain hash ring
+/// ([`Engine::names_worker_alone_at`](crate::engine::framework::Engine::names_worker_alone_at)):
+/// the number holds a frame of one list as it holds a side of a pair
+/// ([`sides_named`]), and a host's own call reads no number there. Its
+/// host may have read the number under another spec. The frame finds its
+/// binding by its model or, where a binding matches by a fact of the
+/// request, by the frame's own facts ([`taker_sources`]).
 ///
 /// Out of line and cold: a frame that names no worker holds no part of it.
 ///
@@ -1045,8 +1050,15 @@ fn decide_named(
         read,
         asker,
     } = named;
-    let (sources, _) = taker_sources(spec, frame, phase, || found_by(spec, frame, read, phase));
-    if !sources.is_some_and(KeySources::names_target) {
+    let (sources, taken) = taker_sources(spec, frame, phase, || found_by(spec, frame, read, phase));
+    // The frame's binding: the place its own facts found, or the place
+    // the model's lookup answers. Its profile says whether the number
+    // holds the frame.
+    let bindings = spec.engine();
+    let at = taken.or_else(|| bindings.binding_position(frame.model(), phase));
+    let held_by_number = sources.is_some_and(KeySources::names_target)
+        && at.is_some_and(|at| bindings.names_worker_alone_at(at, phase));
+    if !held_by_number {
         let (decision, said) = front.decide_without_lease_asked(&maker, &asker, now)?;
         return Ok(booked(decision, said, frame, read, true));
     }

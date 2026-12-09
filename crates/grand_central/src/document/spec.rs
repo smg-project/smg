@@ -1459,9 +1459,11 @@ pub struct KeySourceSpec {
     /// not text names no worker. One entry a block,
     /// beside the eight and never without one of them: a header alone,
     /// so `rid`, `max_bytes` and `client` are refused beside it. It is
-    /// read for a request a program places in process: a single request,
-    /// and a pair under the `pd-pair` plan, on each side whose profile
-    /// scores by `consistent-hash` with no `prefix_tokens`. A pair's
+    /// read for a request a program places in process, where the profile
+    /// that decides it scores by `consistent-hash` with no
+    /// `prefix_tokens`: a single request, and a pair under the `pd-pair`
+    /// plan on each side whose profile scores so. Under any other
+    /// profile the header is carried for nothing. A pair's
     /// prefill is counted among the prefills that have a decode to pair
     /// with. Its decode is counted among the partners of its prefill: the
     /// one the request names, or the one the prefill's own profile picks.

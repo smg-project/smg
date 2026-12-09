@@ -11529,12 +11529,33 @@ impl Engine {
     /// which of them is the hash ring keyed by no prefix.
     #[cfg(feature = "in-process")]
     fn plain_sides(&self, (prefill, decode): RingProfiles) -> [bool; 2] {
-        let plain = |at: Option<usize>| {
-            let marks = at.and_then(|at| self.marks.get(at));
-            marks.is_some_and(|marks| marks.key_place())
-        };
         // A binding that pairs names a decode profile: no other has sides.
-        [decode.is_some() && plain(prefill), plain(decode)]
+        [decode.is_some() && self.plain(prefill), self.plain(decode)]
+    }
+
+    /// Whether the profile at `at` is the hash ring keyed by no prefix: it
+    /// holds a scorer that places by the routing value's own text
+    /// ([`Scorer::places_by_key_text`]). `false` for no profile.
+    #[cfg(feature = "in-process")]
+    fn plain(&self, at: Option<usize>) -> bool {
+        let marks = at.and_then(|at| self.marks.get(at));
+        marks.is_some_and(|marks| marks.key_place())
+    }
+
+    /// Whether the spec's target source holds a request that the binding
+    /// at `at` decides alone at `phase` to the worker it names: a single
+    /// request, and a frame decided over one list. It does where the
+    /// profile that decides the request is the hash ring keyed by no
+    /// prefix, as it holds a side of a pair ([`Self::names_worker_on`]):
+    /// that is the policy that reads the header in a gateway. Under any
+    /// other profile the request carries the header for nothing, and the
+    /// profile's pick stands. `false` where the binding's plan has no side
+    /// for the phase. Asked for a request that carries the header alone.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn names_worker_alone_at(&self, at: u32, phase: Phase) -> bool {
+        let entry = self.bindings.get(at as usize);
+        let own = entry.and_then(|entry| profile_index(&entry.binding, phase));
+        self.plain(own.map(usize::from))
     }
 
     /// [`Self::resolve`] at a pair's prefill for a request that found its

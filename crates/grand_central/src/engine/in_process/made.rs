@@ -833,17 +833,18 @@ impl<'r, 'a> Made<'r, 'a> {
         self.engine.tickets.held_blocks(ticket.id, own, model)
     }
 
-    /// Whether the request carries a number under the spec's target
-    /// source. The model or the whole prompt finds the binding
+    /// Whether the request names its worker by a number under the spec's
+    /// target source. The model or the whole prompt finds the binding
     /// ([`Self::taker_whole`]). A request that finds none reads no
-    /// source. This is the lookup of `place::target::number`. A request
-    /// that carries a number takes no estimate.
+    /// source. This is the lookup of `place::target::number`, and the
+    /// number is read by the same function (`place::target::named_under`):
+    /// a single request whose profile is not the plain hash ring names no
+    /// worker. A request that names one takes no estimate.
     fn carries_number(&self, spec: &AppliedSpec) -> bool {
         let (bindings, request) = (spec.engine(), self.request);
         let found = bindings.binding_position(request.model, request.phase());
         let at = found.or_else(|| self.taker_whole(spec));
-        let sources = at.and_then(|at| spec.key_sources_at(at));
-        sources.is_some_and(|sources| sources.target_by(&ByKeptName::of(request)).is_some())
+        at.is_some_and(|at| super::place::target::named_under(spec, at, request).is_some())
     }
 
     /// The headers of `spec`'s view that the request carries, each read

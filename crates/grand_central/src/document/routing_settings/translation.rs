@@ -1452,8 +1452,11 @@ const CLIENT_HEADERS: [&str; 2] = ["x-forwarded-for", "cookie"];
 /// whole as a client's.
 ///
 /// A `consistent_hashing` side supplies the spec's target header
-/// ([`target_source`]). Every binding reads the same target source.
-/// On a pair, the side's profile decides whether the number holds it.
+/// ([`target_source`]). Every binding reads the same target source, and
+/// a request's profile decides whether the number holds it: a single
+/// request's own, and each side's of a pair. So the number holds the
+/// requests of a `consistent_hashing` side alone, as the gateway's
+/// policies read the header.
 fn key_sources(
     policy: &PolicySettings,
     config: &RoutingSettings,

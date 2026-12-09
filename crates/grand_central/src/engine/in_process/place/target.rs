@@ -22,9 +22,12 @@
 //! the one binding that answers for its model, or, under a document one of
 //! whose bindings matches by a fact of the request, the binding the
 //! request's own facts find. A request that finds no binding reads no
-//! source and names no worker. For a pair, the binding's two profiles
-//! say which sides read the number. Its rule for workers that are all
-//! vetoed counts it.
+//! source and names no worker. The binding's profile says whether the
+//! number holds the request: a single request names its worker where
+//! its profile uses the plain hash ring ([`named_under`]), and for a
+//! pair the binding's two profiles say which sides read the number. A
+//! request of any other profile carries the header for nothing. The
+//! binding's rule for workers that are all vetoed counts the number.
 //!
 //! Where no worker of the list can be sent to, there is no worker to
 //! count. The request then leaves its worker's hold and is placed by the
@@ -106,11 +109,13 @@ use super::{admitted, hold_to_rule, Call, Made, PlaceRequest, Unplaced};
 #[cfg(feature = "controller")]
 use crate::engine::decision::{Decision, Shed};
 use crate::{
+    document::spec::AppliedSpec,
     engine::{
         decision::{PairSide, ShedReason, ADMITS, PLACES, TARGET_WORKER},
         decision_engine::DecisionRefused,
         framework::{EncodeItems, ShedOver},
         in_process::{call::ASKS, lists::LentList, pair::shed_over, request::WorkerRule, Loaded},
+        view::Phase,
         Demands, EncodeLists, PairLists, WorkerLists,
     },
     tracking::Placement,
@@ -373,7 +378,9 @@ pub(crate) fn reached(
 /// ([`AppliedSpec::names_target`](crate::document::spec::AppliedSpec::names_target)).
 /// A request that names no worker is placed as under any other document
 /// ([`super::single`]). It reads no source if no binding takes it.
-/// A bound request names no worker where its target header holds no text.
+/// A bound request names no worker where its target header holds no
+/// text, and where its profile is not the plain hash ring
+/// ([`named_under`]).
 ///
 /// One that names a worker has the list walked once, as far as the worker
 /// its number reaches: each worker on the way is read by its own test of
@@ -456,7 +463,7 @@ pub(super) type Named = (Option<u32>, Option<u32>);
 
 /// The number `request` names its worker by, read once from the spec's
 /// target header when a binding takes it. `None` where it names none
-/// ([`KeySources::target`](crate::document::KeySources::target)).
+/// ([`named_under`]).
 ///
 /// The model's own lookup answers for the binding first, and a lookup that
 /// finds one runs nothing else. Where it finds none, under a document a
@@ -475,16 +482,44 @@ pub(super) fn number(
 ) -> Result<Option<Named>, DecisionRefused> {
     let spec = &engine.document.spec;
     let bindings = spec.engine();
-    let (sources, taken) = match bindings.binding_position(request.model, request.phase()) {
-        Some(at) => (spec.key_sources_at(at), None),
+    let (at, taken) = match bindings.binding_position(request.model, request.phase()) {
+        Some(at) => (Some(at), None),
         None if bindings.matches_requests() => {
             let at = taken(engine, request)?;
-            (at.and_then(|at| spec.key_sources_at(at)), at)
+            (at, at)
         }
         None => (None, None),
     };
-    let named = sources.and_then(|sources| sources.target_by(&super::ByKeptName::of(request)));
+    let named = at.and_then(|at| named_under(spec, at, request));
     Ok(named.map(|number| (number, taken)))
+}
+
+/// The number `request` names its worker by under the binding at `at`,
+/// by the spec's target source
+/// ([`KeySources::target`](crate::document::KeySources::target)): `None`
+/// where the binding reads no target source, and where the request
+/// carries no text under its header.
+///
+/// `None` too for a single request whose binding's profile is not the
+/// hash ring keyed by no prefix
+/// ([`Engine::names_worker_alone_at`](crate::engine::framework::Engine::names_worker_alone_at)).
+/// The spec states its target source once, and every binding reads it.
+/// The number holds a request where its profile places by the routing
+/// key's own text, as it holds a side of a pair ([`held_sides`]). Under
+/// any other profile the header is carried for nothing: the request
+/// names no worker, takes its estimate and is placed by its profile's
+/// pick. The profile is looked up for a request that carries the header
+/// alone.
+pub(in crate::engine::in_process) fn named_under(
+    spec: &AppliedSpec,
+    at: u32,
+    request: &PlaceRequest<'_>,
+) -> Option<Option<u32>> {
+    let sources = spec.key_sources_at(at)?;
+    let named = sources.target_by(&super::ByKeptName::of(request))?;
+    let phase = request.phase();
+    let held = phase != Phase::Single || spec.engine().names_worker_alone_at(at, phase);
+    held.then_some(named)
 }
 
 /// The place of the binding that takes `request` under the engine's
