@@ -697,9 +697,10 @@ fn keyed_by_size(mut document: PolicySpec) -> InProcess {
     let mut long = document.bindings[0].clone();
     long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":8}"#).ok();
     document.bindings.insert(0, long);
-    for (binding, header) in document.bindings.iter_mut().zip(["x-talk", "x-chat"]) {
+    for (at, header) in ["x-talk", "x-chat"].into_iter().enumerate() {
         let rule = format!(r#"{{"sticky_header":"{header}"}}"#);
-        binding.sessions = Some(serde_json::from_str(&rule).expect("a sessions rule"));
+        let rule = serde_json::from_str(&rule).expect("a sessions rule");
+        document.set_rule(at, Some(rule));
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);

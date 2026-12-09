@@ -225,9 +225,10 @@ fn a_pairs_decode_side_walks_the_lent_ring_from_its_sessions_key() {
     let mut document = by_ring("pd-pair", BY_KEY, [sides, sides], "");
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document.view.headers.push("x-chat".to_owned());
-    for (binding, header) in document.bindings.iter_mut().zip(["x-talk", "x-chat"]) {
+    for (at, header) in ["x-talk", "x-chat"].into_iter().enumerate() {
         let rule = format!(r#"{{"sticky_header":"{header}","sides":["prefill"]}}"#);
-        binding.sessions = Some(serde_json::from_str(&rule).expect("a sessions rule"));
+        let rule = serde_json::from_str(&rule).expect("a sessions rule");
+        document.set_rule(at, Some(rule));
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
