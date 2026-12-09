@@ -261,6 +261,11 @@ A spec that writes one of these words is refused at the word's path, and the ref
 The words stay known for one release.
 An eighth old word stands outside an admission: the `capacity` of a `has-room` rule, refused the same way and written `capacity_per_worker`.
 
+A queue's `reserved_share` is refused the same way, and its refusal names `limit_percent`.
+The two are not the same number.
+`reserved_share` was the part of each load limit that the bands under the queue left free.
+`limit_percent` is the percent of each load limit under which the queue's own requests pass.
+
 An admission of the old layout that wrote no `priority` held the bands under 0: its queue writes `priority: { max: -1 }`.
 The refusal of `queue_size` says so, and `queue_timeout_ms` moves into that same queue.
 
@@ -275,6 +280,7 @@ The reader refuses `enabled` on an admission as an unknown field.
 | `admissions.<name>.retry_after_s` | null | A value is refused | `scheduler.retry_after_s` |
 | `admissions.<name>.bands` | null | A value is refused | `scheduler.queues`: an entry's `queue_size`, `queue_timeout_ms` and `queue_order` are a queue's `size`, `timeout_ms` and `order`. |
 | `admissions.<name>.load_limits[].capacity` | null | A value is refused | `capacity_per_worker` |
+| `admissions.<name>.scheduler.queues[].reserved_share` | null | A value is refused | A queue's own `limit_percent`, which is another number: 100 less the percent that the queues above it reserved. |
 
 ## `tenants.<id>`
 

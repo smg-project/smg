@@ -147,6 +147,10 @@ const OLD_WORDS: [(&str, &str); 6] = [
 /// told, and a rule of `has-room` that does.
 pub(super) const CAPACITY_LEFT: &str = "left out: the word is written `capacity_per_worker`";
 
+/// What a queue that still writes the old word of the room it reserved is
+/// told. Its new word is another number, and the refusal says so.
+const RESERVED_SHARE_LEFT: &str = "left out: a queue states its own ceiling as `limit_percent`, which is not the same number: `reserved_share` was the part of each load limit that the bands under the queue left free, and `limit_percent` is the percent of it under which the queue's own requests pass";
+
 /// What a load limit that leaves its capacity out is held to, and a rule of
 /// `has-room` that does: the word has no default.
 pub(super) const NO_CAPACITY: &str =
@@ -407,7 +411,8 @@ fn check_admission(
 }
 
 /// The words that left the layout, in an admission that still writes one
-/// ([`OLD_WORDS`], then a load limit's `capacity`): the first is refused by
+/// ([`OLD_WORDS`], then a load limit's `capacity`, then a queue's
+/// `reserved_share`): the first is refused by
 /// its old path, with the value as the document writes it, in a sentence
 /// that names the word's new place. It is refused wherever it is written,
 /// at its old default too. The check stands ahead of every check of the
@@ -431,6 +436,13 @@ fn check_old_words(admission: &Admission, at: &At) -> Result<(), SpecError> {
         if let Some(Written(written)) = &load_limit.capacity {
             let at = At::new(format!("{}.load_limits[{index}]", at.0));
             return Err(at.bad("capacity", written, CAPACITY_LEFT));
+        }
+    }
+    let queues = admission.scheduler.iter().flat_map(|held| &held.queues);
+    for (index, queue) in queues.enumerate() {
+        if let Some(Written(written)) = &queue.reserved_share {
+            let at = At::new(format!("{}.scheduler.queues[{index}]", at.0));
+            return Err(at.bad("reserved_share", written, RESERVED_SHARE_LEFT));
         }
     }
     Ok(())

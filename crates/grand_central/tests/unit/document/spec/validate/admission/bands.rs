@@ -369,20 +369,35 @@ fn an_admission_with_no_load_limit_that_lists_a_queue_is_refused() {
     assert_eq!(refused.field_path(), "admissions.held.scheduler");
 }
 
-/// A queue takes no word but its seven. `reserved_share` is none of them:
-/// it is refused as any unknown word is.
+/// A queue takes no word but its seven: any other is refused as an
+/// unknown word is.
 #[test]
 fn a_queue_takes_no_unknown_word() {
-    for word in ["reserved_per_slot", "reserved_share"] {
-        let unknown = queue_with(json!({ "max": -1 }), json!({ word: 0.25 }));
-        let written = json!({
-            "apiVersion": "smg.policy/v1",
-            "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
-            "admissions": { "held": scheduled(json!({ "queues": [unknown] })) }
-        });
-        let refused = serde_json::from_value::<PolicySpec>(written).expect_err("an unknown word");
-        assert!(refused.to_string().contains(word), "{refused}");
-    }
+    let word = "reserved_per_slot";
+    let unknown = queue_with(json!({ "max": -1 }), json!({ word: 0.25 }));
+    let written = json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
+        "admissions": { "held": scheduled(json!({ "queues": [unknown] })) }
+    });
+    let refused = serde_json::from_value::<PolicySpec>(written).expect_err("an unknown word");
+    assert!(refused.to_string().contains(word), "{refused}");
+}
+
+/// A queue that still writes `reserved_share` is refused by that word's
+/// path, with the value as written, and the refusal names `limit_percent`.
+/// The two are not the same number: the old word was the part that the
+/// bands under a queue left free, and the new one is the queue's own
+/// ceiling. So the refusal says that no value moves over as it stands.
+#[test]
+fn a_queue_that_writes_reserved_share_is_told_its_limit_percent() {
+    let old = queue_with(json!({ "max": -1 }), json!({ "reserved_share": 0.25 }));
+    let written = queues(json!([old]));
+    let path = "admissions.held.scheduler.queues[0].reserved_share";
+    assert_eq!(refused_field(&written), bad(path, "0.25"));
+    let told = refusal(&written).to_string();
+    assert!(told.contains("`limit_percent`"), "{told}");
+    assert!(told.contains("not the same number"), "{told}");
 }
 
 /// A queue may say that its bands put a placed request of a lower band

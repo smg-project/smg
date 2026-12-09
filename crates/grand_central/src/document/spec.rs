@@ -1922,6 +1922,12 @@ pub struct AdmissionQueue {
     /// could be put out. It acts under `enforce` alone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub can_preempt: bool,
+    /// The word left the layout: a queue states its own ceiling as
+    /// `limit_percent`, which is another number. A queue that still
+    /// writes it is refused by this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "()")]
+    pub(crate) reserved_share: Option<Written>,
 }
 
 impl AdmissionQueue {

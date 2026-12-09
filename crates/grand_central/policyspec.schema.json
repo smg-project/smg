@@ -1874,6 +1874,10 @@
         "can_preempt": {
           "description": "Whether a request of the queue's bands that would wait may put one\nplaced request of a lower band out, where that request has sent no\nbyte of its answer (default `false`). Written `true` only where\nanother queue's band lies under the queue: with none there, nobody\ncould be put out. It acts under `enforce` alone.",
           "type": "boolean"
+        },
+        "reserved_share": {
+          "description": "The word left the layout: a queue states its own ceiling as\n`limit_percent`, which is another number. A queue that still\nwrites it is refused by this path.",
+          "type": "null"
         }
       },
       "additionalProperties": false
