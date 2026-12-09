@@ -661,15 +661,11 @@ fn a_part_is_judged_alike_with_it_booked_and_with_nothing_booked() {
     let fit = "super::fits(above + with, top)";
     assert_eq!(stands(fit), 1, "one fit of a room");
     assert_eq!(
-        stands("- (1.0 - share) * sent"),
+        stands("+ (1.0 - share) * sent"),
         1,
         "one bound under a share"
     );
-    assert_eq!(
-        stands("self.own_bound(room, sent)"),
-        2,
-        "the booking and the look"
-    );
+    assert_eq!(stands("self.own_sides("), 2, "the booking and the look");
 }
 
 /// A look judges a part beside every part that stands booked, and writes
@@ -820,6 +816,58 @@ fn a_part_over_the_whole_ceiling_is_judged_with_its_size_on_the_marks_side() {
         let booked = room.load_limits.book(of(40_960), FIRST);
         assert_eq!(booked, holds, "{reopen}: the others at 0.1");
     }
+}
+
+/// A host at its share is judged on two sums. Under a share of 0.75 a
+/// worker bounded at 6.6 leaves the host 4.95. Five of its requests
+/// weighted 0.99 stand in what the worker holds: the host is at its
+/// share, and one part more is held. Worked as the room's part less the
+/// host's sends, the share's bound reads a step under 0 there, and that
+/// part waited. A second part beside the first waits. So it is with three
+/// booked requests at 0.1 under half of 0.6, whose sum reads a step over
+/// 0.3.
+#[test]
+fn a_host_at_its_share_is_judged_on_two_sums() {
+    let of = |tokens| Part {
+        tokens,
+        uncached: 0,
+    };
+    let shared = |share: f64, weight: f64, limit: f64| {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let sends = Arc::clone(&tally);
+        let hold = Hold {
+            share,
+            ..COUNT_ONLY
+        };
+        let rules = move |_: &mut Admitted| {
+            let terms = [(CostTerm::SentRequests, weight)];
+            vec![load_limit(&terms, limit, Some(&tally))]
+        };
+        let room = room_holding(hold, rules, 1);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, 0)], start), start);
+        (room, sends, start)
+    };
+    // Five sends that a restate read.
+    let (room, sends, start) = shared(0.75, 0.99, 6.6);
+    let at = start + Duration::from_secs(1);
+    for _ in 0..5 {
+        room.send(&sends, 0, 1, at);
+    }
+    room.admitted.swept(&room.clock, at);
+    assert!(room.load_limits.candidate(of(1), FIRST), "at its share");
+    assert!(room.load_limits.book(of(1), FIRST), "one part over it");
+    assert!(!room.load_limits.candidate(of(1), FIRST), "and no second");
+
+    // Three parts booked since the last report.
+    let (room, _, _) = shared(0.5, 0.1, 0.6);
+    for _ in 0..3 {
+        assert!(room.load_limits.book(of(1), FIRST), "inside its share");
+    }
+    assert!(room.first().0 > 0.3, "their sum reads a step over");
+    assert!(room.load_limits.candidate(of(1), FIRST), "at its share");
+    assert!(room.load_limits.book(of(1), FIRST), "one part over it");
+    assert!(!room.load_limits.candidate(of(1), FIRST), "and no second");
 }
 
 #[test]

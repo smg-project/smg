@@ -604,8 +604,10 @@ No other request reads a load limit.
 A load limit is *crossed* from the moment its use reaches its ceiling.
 It clears when its use is at or under `reopen_at_percent` percent of the ceiling, and under the ceiling.
 So at `reopen_at_percent: 100` it stays crossed at its ceiling, and clears under it.
-A use within one part in two to the 40th of a ceiling or a mark is at it: sums of decimals round, and a bound that a spec's decimals name is met at that decimal. Where a multiplier under zero takes what the workers hold under 0, that size counts with the bound: the part is taken of both.
+A use within one part in two to the 40th of a ceiling or a mark is at it: sums of decimals round, and a bound that a spec's decimals name is met at that decimal.
 So a worker bounded at 2.97 stands at its bound with three requests weighted 0.99, whose sum reads a step under 2.97.
+Where a multiplier under zero takes what the workers hold under 0, that size counts with the bound: the part is taken of both.
+A gateway's part under `share` is such a bound too.
 An empty pool's crossing ends with its first counted worker instead: the load limit is then read against its ceiling.
 No ticket gets a turn under a crossed load limit, but for one that takes the room of a request put out.
 

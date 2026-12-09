@@ -509,6 +509,8 @@ pub(crate) fn percent_of(value: f64, percent: u8) -> f64 {
 /// bound's side, so that each side is a sum and the slack is taken of the
 /// size that was added. So a part that a request's end frees stands with
 /// the bound, and so does what the workers hold under 0 ([`by_sign`]).
+/// The same holds of the bound's side: under a share, what lowers the
+/// bound goes to the use's side ([`LoadLimits::own_sides`]).
 const UNDER_SLACK: f64 = 2.0 - SLACK;
 
 /// Whether `total` is at or under `bound`: a request's fit, and a use
@@ -1058,8 +1060,8 @@ pub(crate) struct LoadLimits {
     /// number. Where the hold follows the count of hosts
     /// ([`Hold::FOLLOWS`]) the word is that count itself, as the engine
     /// stated it last ([`Admitted::turn`]), and zero until it states one.
-    /// A judgment under a share reads it, and divides by a count
-    /// ([`Self::own_bound`]).
+    /// A judgment under a share reads it: under a count it takes this
+    /// host's side that many times ([`Self::own_sides`]).
     share: AtomicU64,
     /// The admission's name in its document: a ticket stays with it.
     name: Box<str>,
@@ -2417,8 +2419,9 @@ impl Admitted {
     /// States the amounts of the admissions that follow the count of
     /// hosts anew, for the hosts that decide alone as `stated` reads
     /// them, this one among them: each such admission's part is 1 over
-    /// that count, and each amount is divided by the count itself
-    /// ([`Limit::turn`], [`LoadLimits::own_bound`]). A count the amounts
+    /// that count. A limit's amount is divided by the count itself
+    /// ([`Limit::turn`]), and a load limit's test takes this host's side
+    /// that many times ([`LoadLimits::own_sides`]). A count the amounts
     /// stand at already changes nothing,
     /// and neither does a document none of whose admissions follows.
     /// Zero says that no count is stated, and changes nothing either:
