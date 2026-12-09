@@ -10210,7 +10210,7 @@ impl Engine {
     /// the rows of the standing count under the same settings, and the
     /// standing engine told that count each end, under a document that
     /// stated a load limit too. Such a count takes ends on as the count
-    /// before it did ([`DispatchCredit::ends_carried`]). So does a load
+    /// before it did ([`DispatchCredit::ends_behind`]). So does a load
     /// limit's count that took a copy of the count its load limit read: the
     /// copy holds that count's ended sends, and is handed each later word
     /// ([`Self::copy_before`]).
@@ -10228,10 +10228,7 @@ impl Engine {
         if !self.ends_sends() {
             return;
         }
-        match stood.filter(|_| standing.ends_sends()) {
-            Some(since) => credit.ends_carried(since),
-            None => credit.ends_from(self.generation),
-        }
+        credit.ends_behind(stood.filter(|_| standing.ends_sends()), self.generation);
     }
 
     /// Keeps the standing engine's profile objects where nothing they were
