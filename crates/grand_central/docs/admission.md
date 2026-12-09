@@ -1055,7 +1055,8 @@ An order's reach is 32 tickets of one band, and no ticket passes one that has wa
 Under `best-fit`, `smallest-first` and `tenant-fair` the order's pass goes first at every turn.
 Behind it the band's earliest tickets take their turns by arrival, each while it fits: behind the order's reach the band goes by arrival.
 The first one that does not fit ends the turn: no lower band goes, and the ticket is tried again at the next turn.
-Once the band's earliest ticket has waited half the queue's `timeout_ms`, the pass gives no turn, and the band goes by arrival.
+While the band's earliest ticket has waited half the queue's `timeout_ms`, the pass gives no turn, and that ticket goes by arrival.
+Behind its turn the order chooses again among the tickets behind it, in the same turn.
 
 An order of one ticket has nothing to choose among: where it is woken, `first-fit`, `best-fit` and `smallest-first` run no pass over it.
 Its ticket is tried by arrival, and takes the turn that a pass would give it.
@@ -1153,8 +1154,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   The band goes by arrival while its earliest ticket has waited half the queue's `timeout_ms` or is not filed by size.
   Behind a first ticket filed by size, no ticket has waited longer.
 
-- Behind the turn by arrival of a ticket not filed by size, the band's next tickets go by arrival too, each while it fits.
-  No pass by size follows those turns: the next one goes at the band's next turn.
+- Behind the turn by arrival of a ticket not filed by size, the pass by size goes again, in the same turn.
 
 - At a filing the order of arrival is searched twice: for a ticket behind the new one, and for the one just ahead, whose record is looked up.
   One insert into the second order follows where none stands behind.
@@ -1199,7 +1199,8 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   A ticket's record keeps no tenant: a ticket of any other order grows by nothing.
 
 - Its cost is one lookup of the tenant's line at a filing, and at a leave by the ticket's number.
-  A filing also reads its band's arrivals once, to see whether a ticket stands behind the new one.
+  A filing also reads its band's arrivals twice: to see whether a ticket stands behind the new one, and for the one just ahead, whose record is looked up.
+  A ticket counts its wait from no earlier than that one's: two requests that file at once may read their clocks the other way round.
 
 - A pass first looks up whether the band's earliest ticket stands in a line.
   A pass's looks are its turns and 32 more at the most: a ticket that does not fit is looked at once.
@@ -1213,9 +1214,8 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   Such a ticket goes by its arrival, as under `fifo`.
   Behind a first ticket in a line, no ticket has waited longer.
 
-- A band's pass goes once a turn.
-  Behind the turn by arrival of a ticket in no line, the band's next tickets go by arrival too, each while it fits.
-  The ring gives turns again at the next turn.
+- A band's pass goes once a turn, behind the tickets that hold it back.
+  A first ticket in no line goes by arrival, and the ring gives its turns again behind it, in the same turn.
 
 - **The two ages are independent.**
   The validator accepts each order with or without `starvation_threshold_ms`.

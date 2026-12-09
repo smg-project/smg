@@ -285,6 +285,27 @@ fn nobody_passes_a_ticket_that_waited_half_its_wait() {
     );
 }
 
+/// A ticket that waited half its longest wait holds the pass back, and
+/// goes by its arrival. Behind its turn the order chooses again, in the
+/// same turn: the third ticket fills the room that is left, and the
+/// second one, which came earlier and is smaller, waits. By arrival the
+/// two small ones went, and 24 tokens stayed free.
+#[test]
+fn the_order_chooses_again_behind_a_ticket_that_is_passed_no_more() {
+    let spec = packing();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = filed_at(&tickets, &spec, 8, 1, now);
+    let second = filed_at(&tickets, &spec, 8, 2, now + AGE);
+    let third = filed_at(&tickets, &spec, 32, 3, now + AGE);
+
+    spec.pool().free.set(40);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now), "by its arrival");
+    assert_eq!(stands(&tickets, third), Some(Wait::Now), "the best fit");
+    assert_eq!(stands(&tickets, second), None, "the room is full");
+    assert_eq!(spec.pool().booked.get(), 40);
+}
+
 /// The second ticket waited half its longest wait and ends the reach.
 /// The first takes the turn. The third would fill the room but gets no look.
 #[test]

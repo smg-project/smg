@@ -527,6 +527,31 @@ fn nobody_passes_a_ticket_that_waited_half_its_wait_behind_an_older_leaders_numb
     assert_eq!(stands(&tickets, second), None, "it does not fit");
 }
 
+/// A ticket that is not filed by size holds the pass by size back while
+/// it stands first, and goes by its arrival. Behind its turn the band
+/// goes by size again, in the same turn: with room for two, the smaller
+/// of the two tickets behind it takes the place that is left. By arrival
+/// the larger one went, which came earlier.
+#[test]
+fn the_band_goes_by_size_again_behind_a_ticket_that_is_not_filed_by_size() {
+    let spec = smallest_first();
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let six = filed(&tickets, &spec, &under_a_term(of_size(-100, 1, 6)), now);
+    let came_back = Asked {
+        ticket: Some(OLDER),
+        ..under_a_term(of_size(-100, 2, 4))
+    };
+    let first = filed(&tickets, &spec, &came_back, now);
+    assert_eq!(first, OLDER, "it keeps its number, ahead of the other");
+    let two = filed(&tickets, &spec, &under_a_term(of_size(-100, 3, 2)), now);
+
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now), "by its arrival");
+    assert_eq!(stands(&tickets, two), Some(Wait::Now), "the smallest");
+    assert_eq!(stands(&tickets, six), None, "the room is full");
+}
+
 /// An older leader's number that comes back with no ticket of its band
 /// behind it is filed by size as any other ticket: none behind it waited
 /// longer, so the band goes by size.

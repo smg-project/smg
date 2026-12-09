@@ -260,6 +260,14 @@ impl Chooses for TenantFair {
         }
     }
 
+    /// The band's earliest ticket stands in no line: the ring gives no
+    /// turn while it stands first ([`Self::start`]), so the pass is owed
+    /// again behind that ticket's own turn.
+    #[inline(always)]
+    fn held_back(&self) -> bool {
+        !self.more
+    }
+
     /// The earliest ticket of the ring's next tenant, where its part
     /// would fit: a look ([`Room::candidate`]), which writes no sum. A
     /// tenant whose ticket would not fit is passed, and keeps its place.

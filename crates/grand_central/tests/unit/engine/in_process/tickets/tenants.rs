@@ -497,6 +497,90 @@ fn no_tenant_passes_the_bands_earliest_ticket_once_it_has_waited_half_its_wait()
     );
 }
 
+/// Two requests that file at once read their clocks ahead of the file's
+/// lock, so the later number may bear the earlier instant. A ticket filed
+/// under the word counts its wait from no earlier than the issue of the
+/// ticket just ahead of it in its band. So number and issue agree along
+/// the band, and the earliest ticket's age answers for every age behind
+/// it. Neither of the first two tickets fits. A third tenant passes
+/// neither once the first one waited half its wait, and passes both
+/// under that: the second one waited no longer.
+#[test]
+fn a_filing_counts_its_wait_from_no_earlier_than_the_ticket_ahead() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let later = Duration::from_millis(2);
+    let first = file_one(&tickets, &spec, now + later, large(1, A));
+    let second = file_one(&tickets, &spec, now, large(2, B));
+    let third = file_one(&tickets, &spec, now + later, of_tenant(3, 0xC));
+    let issued = |id| {
+        let file = tickets.file.lock();
+        file.tickets.get(&id).map(|ticket| ticket.issued)
+    };
+    assert_eq!(issued(first), Some(now + later));
+    assert_eq!(issued(second), issued(first), "raised to the one ahead");
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + later + AGE);
+    for id in [first, second, third] {
+        assert_eq!(stands(&tickets, id), None, "both waited half their wait");
+    }
+
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(
+        stands(&tickets, third),
+        Some(Wait::Now),
+        "under half the wait"
+    );
+}
+
+/// A request that a later document lends files ahead of that document's
+/// push, under its own entries. Here they say `fifo`, so its ticket joins
+/// no line: its filing raises its issue to the issue of the ticket just
+/// ahead of it, where the order keeps rings. So the band's earliest
+/// ticket answers for its age too. Its longest wait still counts from its
+/// own filing.
+#[test]
+fn a_later_documents_filing_counts_its_wait_from_no_earlier_than_the_ticket_ahead() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let fifo = ordered(&[((BAND, BAND), QueueOrder::Fifo)]).later();
+    let later = Duration::from_millis(2);
+    let first = file_one(&tickets, &spec, now + later, large(1, A));
+    let second = file_one(&tickets, &fifo, now, large(2, B));
+    let read = |id| {
+        let file = tickets.file.lock();
+        let ticket = file.tickets.get(&id).expect("the ticket waits");
+        (ticket.issued, ticket.waiter.deadline)
+    };
+    assert_eq!(read(second).0, read(first).0, "raised to the one ahead");
+    assert_eq!(read(second).1 + later, read(first).1, "its own deadline");
+    assert_eq!(lined(&tickets), Some(1), "it joins no line");
+}
+
+/// A ticket that stands in no line holds the ring's pass back while it is
+/// the band's earliest, and goes by its arrival. Behind its turn the ring
+/// gives its turns again, in the same turn. With room for three, the
+/// second tenant's ticket goes ahead of the first tenant's second one,
+/// which came earlier: by arrival that one went, and the second tenant
+/// waited.
+#[test]
+fn the_ring_gives_its_turns_again_behind_a_ticket_in_no_line() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let unlined = filed_in_no_line(&tickets, now, BAND, 1);
+    let lines = [of_tenant(2, A), of_tenant(3, A), of_tenant(4, B)];
+    let [first, second, other] = filed(&tickets, &spec, now, lines);
+
+    spec.pool().free.set(3);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, unlined), Some(Wait::Now), "by its arrival");
+    assert_eq!(
+        stands(&tickets, first),
+        Some(Wait::Now),
+        "its tenant's turn"
+    );
+    assert_eq!(stands(&tickets, other), Some(Wait::Now), "by the ring");
+    assert_eq!(stands(&tickets, second), None, "its tenant took a turn");
+}
+
 /// The entry's first ticket is starved at 500 ms. It takes the room
 /// before the ring gives a turn. Its tenant keeps its place with its next
 /// ticket, ahead of the other tenant. Half the wait is five seconds.

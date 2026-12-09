@@ -20,7 +20,7 @@ use std::cmp::Reverse;
 use rustc_hash::FxHashMap;
 
 use super::{
-    order::{Asks, Chooses, Key, Look, Order, Waited, REACH},
+    order::{AgeCut, Asks, Chooses, Key, Look, Order, REACH},
     Part, Room, Ticket,
 };
 
@@ -69,9 +69,9 @@ pub(super) struct BestFit {
     /// How many bookings lost their room.
     gone: usize,
     /// Which tickets are passed no more at the pass's instant
-    /// ([`Waited`]): taken at the pass's first fill, the first to hear
+    /// ([`AgeCut`]): taken at the pass's first fill, the first to hear
     /// its asks.
-    waited: Option<Waited>,
+    waited: Option<AgeCut>,
 }
 
 impl BestFit {
@@ -98,7 +98,7 @@ impl BestFit {
             return;
         }
         let (band, ..) = asks;
-        let waited = *self.waited.get_or_insert_with(|| Waited::of(asks));
+        let waited = *self.waited.get_or_insert_with(|| AgeCut::of(asks));
         let mut next = if self.behind == u64::MIN {
             debug_assert!(
                 order.first().is_none_or(|at| at.0 == Reverse(band)),

@@ -33,14 +33,15 @@ pub(super) const REACH: usize = 32;
 /// ([`BandEntries::order_of`](crate::engine::framework::admission::BandEntries::order_of)).
 pub(super) type Asks = (i32, Instant, Duration);
 
-/// Which tickets waited an age at a pass's instant: those issued at that
-/// instant less the age, or earlier. An order that asks each ticket of
+/// The cut of an age at a pass's instant: the tickets issued at that
+/// instant less the age, or earlier, waited the age. A test of an age,
+/// and no end of a ticket's whole wait. An order that asks each ticket of
 /// its reach its age takes this once a pass, and compares two times a
 /// ticket: the clock's own subtraction is a call a ticket. The pass of
 /// the starved tickets asks an entry's first ticket the same way, by the
 /// age that its queue states.
 #[derive(Clone, Copy)]
-pub(super) struct Waited {
+pub(super) struct AgeCut {
     /// Whether the age is no time at all: every ticket waited it.
     all: bool,
     /// The latest issue time of a ticket that waited the age. `None`
@@ -48,7 +49,7 @@ pub(super) struct Waited {
     by: Option<Instant>,
 }
 
-impl Waited {
+impl AgeCut {
     /// By a pass's asks: its instant less the age.
     #[inline(always)]
     pub(super) fn of((_, now, age): Asks) -> Self {
@@ -184,7 +185,11 @@ impl Order {
     /// stand as the band's earliest ticket that the ring's pass asks its
     /// age ([`super::File::pass`]), and a tenant would pass an older
     /// ticket behind it. It joins none, and the ring gives no turn while
-    /// it is the band's earliest. So every ticket behind a band's
+    /// it is the band's earliest. A ticket that joins a line counts its
+    /// wait from no earlier than the issue of the ticket just ahead of
+    /// it: its filing raises its issue to that one's, where two requests
+    /// that filed at once read their clocks the other way round
+    /// ([`super::File::issued_behind`]). So every ticket behind a band's
     /// earliest one that stands in a line waited no longer than it.
     ///
     /// Apart from [`Self::join`], which keeps the one call of the
@@ -395,6 +400,13 @@ impl Order {
         self.by_size.is_some()
     }
 
+    /// Whether the order keeps rings of `tenant-fair`: from the first
+    /// ticket that joined a line ([`Self::join_line`]).
+    #[inline(always)]
+    pub(super) fn keeps_lines(&self) -> bool {
+        self.tenants.is_some()
+    }
+
     /// The tickets that wait under `smallest-first`, by band and size,
     /// where the order keeps any.
     #[inline(always)]
@@ -478,6 +490,16 @@ pub(super) trait Chooses: Sized {
     /// Where a pass over `band` of `order` starts. It is read ahead of
     /// the pass's turns: a turn takes its key out of the order.
     fn start(order: &Order, band: i32) -> Self;
+
+    /// Whether the band's earliest ticket holds the pass back, asked once
+    /// at its start: the order gives no turn while that ticket stands
+    /// first, and the pass is owed again behind it
+    /// ([`super::File::pass`]). No order but `tenant-fair` knows such a
+    /// ticket.
+    #[inline(always)]
+    fn held_back(&self) -> bool {
+        false
+    }
 
     /// The band's next ticket by the order: one look. The order reads the
     /// ticket in `tickets` and hands it back in hand, so a look is one

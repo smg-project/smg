@@ -9,7 +9,7 @@
 //! looks of a turn sets the count to nothing behind its filings.
 
 use super::*;
-use crate::engine::{framework::admission::BandTerms, in_process::tickets::order::Waited};
+use crate::engine::{framework::admission::BandTerms, in_process::tickets::order::AgeCut};
 
 /// Half the one-second wait. From this age no ticket of the band passes
 /// one that waited it.
@@ -436,7 +436,7 @@ fn a_tickets_age_is_one_compare_of_two_times() {
     let step = Duration::from_nanos(1);
     let ages = [Duration::ZERO, step, AGE - step, AGE, AGE + step];
     for age in [Duration::ZERO, AGE, Duration::MAX] {
-        let waited = Waited::of((-100, now, age));
+        let waited = AgeCut::of((-100, now, age));
         let issues = ages
             .map(|offset| now - offset)
             .into_iter()
