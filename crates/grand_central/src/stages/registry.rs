@@ -698,6 +698,7 @@ impl StageRegistry {
     }
 
     /// Whether the host states the count of hosts that decide alone.
+    #[cfg(feature = "in-process")]
     pub(crate) fn states_hosts(&self) -> bool {
         self.states_hosts
     }
@@ -1310,6 +1311,7 @@ impl StageRegistry {
     }
 
     /// Whether the host reads an admission's `share`.
+    #[cfg(feature = "in-process")]
     pub(crate) fn reads_share(&self) -> bool {
         self.reads_share
     }
