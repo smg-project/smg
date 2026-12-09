@@ -652,7 +652,8 @@ A queue states what the scheduler keeps for a range of bands:
 | `can_preempt` | Whether a request of those bands that would wait puts one placed request of a lower band out, before its first data frame. `true` only over another queue's band. | `false` |
 
 - `used` names no value of a request or of a candidate.
-  No coefficient is zero, and none is under zero on a `sent.` term.
+  Every coefficient is above zero: each value adds to the load limit's use, and none takes from it.
+  A signal's value under 0 reads as 0 there.
 
 - A load limit of the `single` side takes one name more, `sent.uncached_tokens`.
   A send counts there at the tokens its worker still has to compute, and a held request at its estimate of that.

@@ -275,7 +275,7 @@ A load limit has these keys:
 | `limit` | The most for one worker. | A number above 0, `signal.<name>` or `load.max_running`. | Required |
 | `metrics` | What is measured against the limit. | At least one metric. | Required |
 | `metrics[].name` | One value of a worker, or of the request. | One name of the table below. | Required |
-| `metrics[].multiplier` | What one unit of that value counts. | A number that is not 0, and above 0 on a metric that moves at a send: a `sent.` metric or `candidate.in_flight`. | `1` |
+| `metrics[].multiplier` | What one unit of that value counts. | A number above 0: each metric adds to the load. | `1` |
 | `reopen_at_percent` | A worker that reached the limit is overloaded until its load has fallen to this percent of it and stands under the limit. | Above 0, at most 100. | `100` |
 | `headroom_percent` | The percent of the limit that is kept free. | 0 to under 100. | `0` |
 

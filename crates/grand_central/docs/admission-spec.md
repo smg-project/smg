@@ -33,7 +33,7 @@ An admission's fields:
 |---|---|---|---|
 | `load_limits` | The load limits. With none, the admission holds no request. | At most 4. | None |
 | `load_limits[].pool` | The side whose pool the load limit reads. | A side of the plan of each binding that names the admission. | The one side of `single` |
-| `load_limits[].used` | Named values and their coefficients, as in `has-room`, and one name of a load limit's own: `sent.uncached_tokens`. | No `request.` or `candidate.` name. No zero coefficient, and none under zero on a `sent.` term. | Required |
+| `load_limits[].used` | Named values and their coefficients, as in `has-room`, and one name of a load limit's own: `sent.uncached_tokens`. | No `request.` or `candidate.` name. Every coefficient above zero. | Required |
 | `load_limits[].capacity_per_worker` | One worker's capacity: a number, or `signal.<name>`. | Above zero. | Required |
 | `load_limits[].headroom` | The share of the capacity kept free. | 0 to under 1. | 0 |
 | `load_limits[].reopen` | The share of the ceiling at which a crossed load limit clears. | Above 0, at most 1. | 0.9 |

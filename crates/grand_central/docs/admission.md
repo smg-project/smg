@@ -858,10 +858,11 @@ Decision 57 gave the block these three parts.
   A rate limit's bucket takes the same slack.
   So a queue of 60 percent closes at a held 0.186 of a load limit of 0.31.
   A request that counts as 0.315 fits under 45 percent of 0.7.
-  No side of such a test subtracts: what lowers a use stands beside the bound.
-  So a use that a load term of a negative weight took under 0 stands beside the ceiling, and two sizes that cancel leave no rounding against the ceiling alone.
-  The slack is the bound's own, and a size beside it takes none: a load limit in no use is open, whatever sizes cancel in it.
-  A request over a load limit's whole ceiling is judged beside what the other requests try, with its own size on no side.
+  A load is a sum of parts that are not negative: every coefficient of a load limit is above 0, and a signal's value under 0 reads as 0.
+  So nothing cancels in a use, and no side of such a test subtracts.
+  A request stands on no side of a test by its size: it leaves the whole counts ahead of the load limit's coefficients.
+  So a booking reads the numbers that its look read, and a request over a load limit's whole ceiling is judged beside what the other requests try.
+  The slack is the bound's own: the one size that stands beside a bound, a request put out that no count holds, takes none.
   A request fits under its band's ceiling, and a load limit is crossed and clears for a band by it.
   No queue states more than the queue above it, so what a queue leaves over its ceiling stays free for the bands above.
   `headroom` stays what every held band leaves free.
@@ -917,9 +918,10 @@ Decision 57 gave the block these three parts.
   The priority scheduler cancels a lower class's request that has sent no byte, and this is its twin.
 
 - **A victim** is a placed request of the arrival's admission and model, of a band under the arrival's queue, that has sent no byte of its answer.
-  Its end leaves the arrival its room on each load limit: the use with the arrival's part fits under its band's ceiling and the part that the end frees, and the use stands under that sum.
-  No amount is held against what the end frees: a sum that reads a step off its decimal would pass the one request that serves.
-  The part that the end frees takes no slack, so a request of any size whose end empties the load limit serves.
+  Its end leaves the arrival its room on each load limit: the use with the arrival's part fits under its band's ceiling, and the use alone stands under it.
+  The look reads that end in whole numbers: the request leaves the counts of requests and tokens ahead of the load limit's coefficients, as far as they hold it.
+  So the look reads the sums that the booking behind that end reads, and a request of any size whose end empties the load limit serves.
+  What no count holds of the request, where a report already states its send, stands beside each bound with no slack: no count goes under 0.
   Under a `share` below 1 the host's other parts stand inside its share behind that end, by the booking's own test.
   A request whose end would leave the load limit at its ceiling is not put out: the booking closes there.
 

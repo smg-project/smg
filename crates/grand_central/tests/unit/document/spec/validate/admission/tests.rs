@@ -386,7 +386,8 @@ fn each_range_of_an_admission_is_held_at_its_edge() {
 
 /// A load limit's fields, each at an edge. A load limit reads the workers
 /// of a pool: a name of a request's own value or of a candidate's is
-/// refused, and so is a `sent.` term under zero. One worker's capacity has
+/// refused. So is a coefficient at or under zero, on every name: each
+/// field adds to the load limit's use. One worker's capacity has
 /// no default: a load limit that leaves it out is refused by its path. One
 /// load limit of an admission at least names a `sent.` term.
 #[test]
@@ -437,6 +438,16 @@ fn each_field_of_a_load_limit_is_held_at_its_edge() {
             "0",
         ),
         (
+            counted(json!({ "load.queued": -1.0 })),
+            "used.load.queued",
+            "-1",
+        ),
+        (
+            counted(json!({ "load.queued": 1.1e15 })),
+            "used.load.queued",
+            "1100000000000000",
+        ),
+        (
             json!({ "capacity_per_worker": null }),
             "capacity_per_worker",
             "unset",
@@ -466,9 +477,14 @@ fn each_field_of_a_load_limit_is_held_at_its_edge() {
         let document = listing(load_limit(changed.clone()));
         assert_eq!(refused_field(&document), bad(&path, value), "{changed}");
     }
+    // A coefficient under zero is told why, on a name that counts no send.
+    let under = listing(load_limit(counted(json!({ "load.queued": -1.0 }))));
+    let told = refusal(&under).to_string();
+    let why = "each field adds to a load limit's use, and none takes from it";
+    assert!(told.contains(why), "{told}");
     let at_the_edge = [
         json!({ "pool": "single" }),
-        counted(json!({ "load.queued": -1.0 })),
+        counted(json!({ "load.queued": 1e15 })),
         counted(json!({ "sent.tokens": 0.001 })),
         json!({ "capacity_per_worker": 0.001 }),
         json!({ "headroom": 0.0 }),

@@ -622,19 +622,10 @@ fn parts_that_fill_the_share_to_its_decimal_stand_inside_it() {
     assert_eq!(both(load_limits, sized(1)), [false; 2], "the fifth waits");
 }
 
-/// An arrival puts out a request of any size whose end empties the load
-/// limit. One worker is bounded at 1, and a part of 1,073,741,824 tokens
-/// at 2,048 a token adds two to the 41st: over the whole ceiling, so it
-/// books on the empty load limit. An arrival of that size lacks the whole
-/// use. The end of the listed request frees it all, and the slack is the
-/// ceiling's own: the use stands under the 1 beside what the end frees.
-/// A slack of the two sizes together was 2 there, the ceiling's whole and
-/// more, and passed that request over.
-#[test]
-fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_ceiling() {
-    let start = Instant::now();
-    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
-    // Two entries, the higher first: its bands may put a request out.
+/// A room of one worker under a hold of two entries, the higher first:
+/// its bands may put a request out. The worker is bounded by `rule`, and
+/// its report states `reports` at `start`.
+fn putting_out(rule: LoadLimitRule, reports: i32, start: Instant) -> Room {
     let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
         bands,
         ..BandTerms::default()
@@ -644,14 +635,119 @@ fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_ceiling() {
         entries: BandEntries::of(entries).putting_out([true, false]),
         ..COUNT_ONLY
     };
-    let rule = load_limit(&[(CostTerm::SentTokens, 2048.0)], 1.0, Some(&tally));
     let room = room_holding(hold, |_| vec![rule], 1);
-    room.staffed(&room.loads(&[(0, 0)], start), start);
-    let large = sized(1 << 30);
-    assert!(room.load_limits.book(large, FIRST), "an empty load limit");
+    room.staffed(&room.loads(&[(0, reports)], start), start);
+    room
+}
+
+/// An arrival puts out a request of any size whose end empties the load
+/// limit. One worker is bounded at 1, and a part of 1,073,741,824 tokens
+/// adds two to the 41st at 2,048 a token, and two to the 53rd at
+/// 8,388,608: over the whole ceiling, so it books on the empty load
+/// limit. An arrival of that size lacks the whole use. The listed request
+/// leaves the counts in whole numbers, so the load limit reads empty
+/// behind its end, at either size. As a size beside the ceiling, a slack
+/// of the two sizes together passed that request over at the first, and
+/// the second took the ceiling's 1 in its own rounding.
+#[test]
+fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_ceiling() {
+    for weight in [2048.0, 8_388_608.0] {
+        let start = Instant::now();
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule = load_limit(&[(CostTerm::SentTokens, weight)], 1.0, Some(&tally));
+        let room = putting_out(rule, 0, start);
+        let large = sized(1 << 30);
+        assert!(room.load_limits.book(large, FIRST), "{weight}: empty");
+        let list = room.load_limits.put_out_list().expect("a right is stated");
+        assert!(list.list(large, FIRST, -50).is_some(), "{weight}: listed");
+        let out = room.load_limits.put_out(large, FIRST, 0);
+        assert_eq!(out, Some(-50), "{weight}: its end empties the load limit");
+        assert_eq!(list.held(), (1, 0), "{weight}");
+    }
+}
+
+/// A request put out leaves the counts ahead of the load limit's terms.
+/// One worker is bounded at 0.2 and reopens at 0.18, at 0.1 a token. One
+/// token is booked, and a listed request of 40,960 tokens beside it: over
+/// the whole ceiling, it booked under the mark. An arrival of one token
+/// lacks room. The end of the listed request leaves two tokens with it,
+/// which read 0.2: the ceiling to the digit, as the booking behind that
+/// end reads them. As sizes, the use with the arrival read
+/// 4096.200000000001 against 4096.2 on the ceiling's side, and the one
+/// request that serves was passed over.
+#[test]
+fn a_request_put_out_leaves_the_counts_ahead_of_the_terms() {
+    let start = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        reopen: 0.9,
+        ..load_limit(&[(CostTerm::SentTokens, 0.1)], 0.2, Some(&tally))
+    };
+    let room = putting_out(rule, 0, start);
+    assert!(room.load_limits.book(sized(1), FIRST), "one token");
+    let large = sized(40_960);
+    assert!(room.load_limits.book(large, FIRST), "under its mark");
     let list = room.load_limits.put_out_list().expect("a right is stated");
     assert!(list.list(large, FIRST, -50).is_some(), "listed");
-    let out = room.load_limits.put_out(large, FIRST, 0);
+    let out = room.load_limits.put_out(sized(1), FIRST, 0);
+    assert_eq!(out, Some(-50), "its end leaves 0.2 of 0.2");
+    assert_eq!(list.held(), (1, 0));
+    // The end of the request put out, and the booking that takes its room.
+    room.load_limits.unbook(large, FIRST);
+    let handed = room.load_limits.book_handed(sized(1), FIRST);
+    assert!(handed, "the booking reads what the look read");
+}
+
+/// A listed request that no count holds stands beside each bound. A
+/// restate read its send, so its part stands in what the workers hold,
+/// and the host's counts never held it. One worker is bounded at 1, and
+/// its report states 1,073,741,824 requests at 2,048 each: two to the
+/// 41st. A listed request of as many tokens, at 2,048 a token, is that
+/// use. An arrival of that size lacks all of it. No count goes under 0
+/// for the listed request: its size stands beside the ceiling and beside
+/// the reopen mark as it is, with no slack, and the one request serves.
+#[test]
+fn a_listed_request_that_no_count_holds_stands_beside_each_bound() {
+    const MANY: u32 = 1 << 30;
+    let start = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let terms = [(QUEUED, 2048.0), (CostTerm::SentTokens, 2048.0)];
+    let rule = load_limit(&terms, 1.0, Some(&tally));
+    let reports = i32::try_from(MANY).expect("under two to the 31st");
+    let room = putting_out(rule, reports, start);
+    let list = room.load_limits.put_out_list().expect("a right is stated");
+    assert!(list.list(sized(MANY), FIRST, -50).is_some(), "listed");
+    let out = room.load_limits.put_out(sized(MANY), FIRST, 0);
     assert_eq!(out, Some(-50), "its end empties the load limit");
     assert_eq!(list.held(), (1, 0));
+}
+
+/// A booking reads the share as its look reads it. One worker is bounded
+/// at 999,999 tokens, and its host keeps 1.000001 millionths of that
+/// room: a hair under one token. One booked token stands over it, so a
+/// part of 32,768 tokens waits at its look. Its booking puts the part
+/// among the tried ones, and the part leaves their counts in whole
+/// numbers: the share's test reads the one token again, and the booking
+/// waits too. With the part's size on both sides of that test, the
+/// share's side read 32,769 to the last digit of a double, and the
+/// booking passed what the look refused.
+#[test]
+fn a_booking_reads_the_share_as_its_look_reads_it() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let hold = Hold {
+        enforce: true,
+        share: 1.000_001e-6,
+        ..COUNT_ONLY
+    };
+    let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 999_999.0, Some(&tally));
+    let room = room_holding(hold, |_| vec![rule], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let load_limits = &room.load_limits;
+    assert!(
+        load_limits.book(sized(1), FIRST),
+        "one part above its share"
+    );
+    let large = sized(32_768);
+    assert_eq!(both(load_limits, large), [false; 2], "one token is over it");
 }

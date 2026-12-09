@@ -43,7 +43,7 @@ use parking_lot::Mutex;
 
 use super::{
     booked::{Booked, Left, Under},
-    by_sign, fits, under, BandEntries, LoadLimitRule, LoadLimits, Part, WAITS,
+    fits, under, BandEntries, LoadLimitRule, LoadLimits, Part, WAITS,
 };
 
 /// How many locks a list stands under: a listing takes the one of its
@@ -655,75 +655,84 @@ impl List {
 }
 
 /// What an arrival lacks on one load limit ([`LoadLimits::lacks`]): the
-/// tests of the booking's rule that it may fail there, each kept as its
-/// two sides and read through a test of a bound. Behind a request's end
-/// the load limit must stand under its ceiling ([`under`]), since
-/// the booking closes at it, and the part must fit ([`fits`]):
-/// under the ceiling of its band, or at the reopen mark for a part over
-/// the whole ceiling. Under a share the host's other parts must stand
-/// inside it too ([`LoadLimits::own_sides`]). No side subtracts. A part
-/// that an end frees stands beside each bound, and so does what the
-/// workers hold where a load term of a negative weight took it under 0:
-/// a difference would meet a sum that reads a step off its decimal, and
-/// two sizes that cancel. The slack stays each bound's own, whatever
-/// stands beside it: a request of any size that ends is read as gone.
+/// numbers of the booking's rule there, kept so that the look reads the
+/// booking's own tests behind the end of a listed request
+/// ([`Self::ends_with`]). Behind that end the load limit must stand under
+/// its ceiling ([`under`]), since the booking closes at it, and the part
+/// must fit ([`fits`]): under the ceiling of its band, or at the reopen
+/// mark for a part over the whole ceiling. Under a share the host's other
+/// parts must stand inside it too ([`LoadLimits::own_sides`]).
+///
+/// No side subtracts. The request that ends leaves the whole counts of
+/// what this host added, ahead of the load limit's terms, as far as they
+/// hold it: no count goes under 0. The sums are then the ones that the
+/// booking behind that end reads. What the counts do not hold of the
+/// request stands in what the workers hold, where a restate read its
+/// send: that size stands beside each bound, with no slack.
 #[derive(Clone, Copy, Debug)]
 struct Lack {
-    /// This host's side of the share's test: what it added, with its part
-    /// of what the workers hold ([`LoadLimits::own_sides`]).
-    mine: f64,
-    /// What that side must fit under: the share's bound. No share bounds
-    /// a part over the whole ceiling.
-    share: f64,
-    /// What stands beside the share's bound: the share's part of what the
-    /// workers hold under 0.
-    beside: f64,
-    /// What one freed part adds beside the share's bound: 1, or the count
-    /// of hosts where the share follows it.
-    each: f64,
-    /// The load limit's use: what this host added, with what the workers
-    /// hold where that is above 0.
-    used: f64,
+    /// What this host added, in whole numbers: its requests, their tokens
+    /// and their tokens left to prefill ([`LoadLimits::counted`]).
+    added: [i64; 3],
+    /// What the workers hold.
+    held: f64,
+    /// The host's own sends in what the workers hold: the share's rule
+    /// reads them.
+    sent: f64,
     /// The ceiling of the part's band.
     ceiling: f64,
-    /// The sum that must fit: the use with the part, or the use alone
-    /// for a part over the whole ceiling.
-    total: f64,
+    /// What the part adds to the sum that must fit: nothing for a part
+    /// over the whole ceiling, which waits for the use alone.
+    asked: f64,
     /// What that sum must fit under: the ceiling of the part's band, or
     /// the reopen mark.
     bound: f64,
-    /// The size of what the workers hold under 0: it stands beside the
-    /// ceiling and beside the bound.
-    below: f64,
+    /// Whether the host's other parts must stand inside its share. No
+    /// share bounds a part over the whole ceiling.
+    shared: bool,
 }
 
 impl Lack {
     /// A load limit that sizes no request lacks nothing.
     const NONE: Self = Self {
-        mine: 0.0,
-        share: f64::INFINITY,
-        beside: 0.0,
-        each: 1.0,
-        used: 0.0,
+        added: [0; 3],
+        held: 0.0,
+        sent: 0.0,
         ceiling: f64::INFINITY,
-        total: 0.0,
+        asked: 0.0,
         bound: f64::INFINITY,
-        below: 0.0,
+        shared: false,
     };
 
-    /// Whether the arrival lacks room on the load limit: its tests fail
-    /// with nothing freed.
-    fn stands(self) -> bool {
-        !self.ends_with(0.0)
-    }
-
-    /// Whether the end of a request that adds `freed` to the load limit
-    /// leaves the arrival its room.
-    fn ends_with(self, freed: f64) -> bool {
-        let beside = self.below + freed;
-        fits(self.mine, self.share, self.beside + self.each * freed)
-            && under(self.used, self.ceiling, beside)
-            && fits(self.total, self.bound, beside)
+    /// Whether the end of a request leaves the arrival its room on `rule`,
+    /// a load limit of `limits`. `freed` is that request in whole numbers,
+    /// as the load limit counts it ([`frees`]). With nothing freed the
+    /// answer is whether the arrival has its room as the load limit
+    /// stands.
+    ///
+    /// Each count gives up what it holds of the request, and no more.
+    /// What is left of the counts is weighed by the load limit's terms in
+    /// the booking's order, and judged by the booking's tests
+    /// ([`LoadLimits::book`]). What the counts did not hold of the request
+    /// is weighed alike, and stands beside each bound: under a share, as
+    /// many times as one part of the host's side counts there.
+    fn ends_with(&self, limits: &LoadLimits, rule: &LoadLimitRule, freed: [i64; 3]) -> bool {
+        let taken = [0, 1, 2].map(|at| freed[at].min(self.added[at].max(0)));
+        let weigh = |[requests, tokens, left]: [i64; 3]| {
+            let terms = &rule.terms;
+            let whole = requests as f64 * terms.sent_requests + tokens as f64 * terms.sent_tokens;
+            whole + left as f64 * rule.uncached
+        };
+        let added = weigh([0, 1, 2].map(|at| self.added[at] - taken[at]));
+        let beside = weigh([0, 1, 2].map(|at| freed[at] - taken[at]));
+        let inside = !self.shared || {
+            let (mine, share, each) = limits.own_sides(added, self.held, self.sent, self.ceiling);
+            fits(mine, share, each * beside)
+        };
+        let with = added + self.asked;
+        inside
+            && under(self.held + added, self.ceiling, beside)
+            && fits(self.held + with, self.bound, beside)
     }
 }
 
@@ -741,11 +750,10 @@ impl LoadLimits {
     }
 
     /// What an arrival of `part` on the pools `pools` lacks on each load
-    /// limit, under the ceiling of the part's band ([`Lack`]): the load
-    /// limit's use with the part against that ceiling, read as the
-    /// booking's own rule reads them ([`Self::book`]). A host that keeps
-    /// to a share lacks by the booking's two tests: its other parts
-    /// against its share ([`Self::own_sides`]), and what the
+    /// limit, under the ceiling of the part's band ([`Lack`]): the numbers
+    /// of the booking's own rule there ([`Self::book`]), read once. A
+    /// host that keeps to a share lacks by the booking's two tests: its
+    /// other parts against its share ([`Self::own_sides`]), and what the
     /// room lacks for the part beside them. A request put out serves
     /// where both tests pass behind its end. At the whole share the first
     /// follows from the second. A part over a load limit's whole ceiling
@@ -762,7 +770,14 @@ impl LoadLimits {
                 continue;
             }
             let asked = asks(rule, part, pools);
-            let added = self.added(rule) + self.added_left(rule);
+            // The whole counts, in the order the booking reads them: the
+            // host's parts first, then what the workers hold.
+            let (requests, tokens) = self.counted(rule);
+            let left = if rule.uncached == 0.0 {
+                0
+            } else {
+                self.left_counted()
+            };
             let (held, whole, sent) = if shared {
                 sums.whole_and_sent()
             } else {
@@ -770,33 +785,19 @@ impl LoadLimits {
                 (held, whole, 0.0)
             };
             let ceiling = self.hold.entries.ceiling_of(part.level(), whole);
-            // What the workers hold, by its sign: at or above 0 it stands
-            // with the use, and under 0 its size beside each bound.
-            let (above, below) = by_sign(held);
-            let used = above + added;
-            *lack = if fits(asked, whole, 0.0) {
-                let (mine, share, beside, each) =
-                    self.own_sides(added, (above, below), sent, ceiling);
-                Lack {
-                    mine,
-                    share,
-                    beside,
-                    each,
-                    used,
-                    ceiling,
-                    total: used + asked,
-                    bound: ceiling,
-                    below,
-                }
-            } else {
-                Lack {
-                    used,
-                    ceiling,
-                    total: used,
-                    bound: rule.reopen * ceiling,
-                    below,
-                    ..Lack::NONE
-                }
+            let within = fits(asked, whole, 0.0);
+            *lack = Lack {
+                added: [requests, tokens, left],
+                held,
+                sent,
+                ceiling,
+                asked: if within { asked } else { 0.0 },
+                bound: if within {
+                    ceiling
+                } else {
+                    rule.reopen * ceiling
+                },
+                shared: shared && within,
             };
         }
         lacks
@@ -832,7 +833,9 @@ impl LoadLimits {
     /// request ([`Self::lacks`]): where the arrival lacks nothing by size,
     /// any listed request serves. The lacks are read once, behind the
     /// list's counts: an arrival that finds every count at zero reads no
-    /// load limit.
+    /// load limit. A listed request is read in whole numbers ([`frees`]):
+    /// it leaves the counts that the lacks keep, as far as they hold it
+    /// ([`Lack::ends_with`]).
     ///
     /// Nobody is put out for a lack on a load limit whose count of sends
     /// takes no end ([`ends_free`]). No send's end frees room there, so a
@@ -858,20 +861,22 @@ impl LoadLimits {
         } else {
             self.lacks(Under { part, level }, pools)
         };
-        let mut limits = self.rules.iter().zip(lacks);
-        if limits.any(|(rule, lack)| lack.stands() && !ends_free(rule)) {
+        // A load limit whose sends take no end frees nothing: the arrival
+        // must fit there as it stands.
+        let mut limits = self.rules.iter().zip(&lacks);
+        if limits.any(|(rule, lack)| !ends_free(rule) && !lack.ends_with(self, rule, [0; 3])) {
             return None;
         }
         let sized = self.sized();
         let serves = |listed: Part, on: u8| {
-            let limits = self.rules.iter().zip(lacks);
-            limits.into_iter().all(|(rule, lack)| {
-                let frees = if sized {
-                    asks(rule, Left(listed), on)
+            let mut limits = self.rules.iter().zip(&lacks);
+            limits.all(|(rule, lack)| {
+                let freed = if sized {
+                    frees(rule, Left(listed), on)
                 } else {
-                    asks(rule, listed, on)
+                    frees(rule, listed, on)
                 };
-                lack.ends_with(frees)
+                lack.ends_with(self, rule, freed)
             })
         };
         let out = list.put_out(floor, band, serves)?;
@@ -914,6 +919,23 @@ fn sizes(rule: &LoadLimitRule) -> bool {
 fn ends_free(rule: &LoadLimitRule) -> bool {
     let counts = [&rule.sent, &rule.untold, &rule.left];
     counts.into_iter().flatten().all(|count| count.takes_ends())
+}
+
+/// What the end of `part`, on the pools `pools`, takes out of the counts
+/// that `rule` reads, in whole numbers: its request, its tokens, and the
+/// tokens it leaves to prefill where its load limits read them. Nothing
+/// on a load limit of a pool the part is not on.
+fn frees(rule: &LoadLimitRule, part: impl Booked, pools: u8) -> [i64; 3] {
+    if pools & (1 << rule.pool) == 0 {
+        return [0; 3];
+    }
+    let whole = part.whole();
+    let left = if part.sized() {
+        i64::from(whole.uncached)
+    } else {
+        0
+    };
+    [1, i64::from(whole.tokens), left]
 }
 
 /// What `part`, on the pools `pools`, adds to the use of `rule`: its

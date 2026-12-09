@@ -1636,8 +1636,8 @@ pub struct AdmissionLoadLimit {
     pub pool: Option<String>,
     /// What the pool holds: named values and their coefficients, summed
     /// as `has-room` sums them. No value of a request or of a candidate
-    /// is read, no coefficient is zero, and none is under zero on a
-    /// `sent.` term. A load limit of the `single` side takes one name more,
+    /// is read, and every coefficient is above zero: each value adds to
+    /// the sum. A load limit of the `single` side takes one name more,
     /// `sent.uncached_tokens`: a send counts there at the prompt left to
     /// prefill, and a request at its estimate of that. A load limit of the
     /// `prefill` or `decode` side takes it too in a host's own process,

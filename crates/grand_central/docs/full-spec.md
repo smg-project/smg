@@ -155,8 +155,7 @@ admissions:                        # at most 16
                                    # the worker's own running window (a worker that states none is not bound)
           metrics:                 # required; what is measured: each metric times its multiplier, added up
             - name: load.waiting_uncached_tokens   # required; one name of the list below
-              multiplier: 1        # what one unit of the metric counts; not 0, and above 0 on a metric that moves
-                                   # at a send: a sent. name, or candidate.in_flight
+              multiplier: 1        # what one unit of the metric counts; above 0: each metric adds to the load
             - name: sent.tokens    # a second metric: what the gateway sent since the worker's last report
           reopen_at_percent: 100   # a worker that reached the limit is overloaded until its load falls to this percent of it;
                                    # at 100, the default, it has capacity again as soon as its load is under the limit

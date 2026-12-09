@@ -135,6 +135,28 @@ fn a_load_limit_sums_a_signals_term_and_scales_its_bound_by_a_signals_capacity()
     );
 }
 
+/// A signal's value under 0 reads as 0 in a load limit's sum: a load is a
+/// sum of parts that are not negative, and a worker that states less than
+/// nothing takes nothing from what the others hold. Two workers state 30
+/// and -50 at a coefficient of a half, each with one request waiting: the
+/// load limit reads 15 and the two requests, where the plain products
+/// read 8 under zero.
+#[test]
+fn a_signals_value_under_zero_reads_as_zero_in_a_load_limits_sum() {
+    let rules = vec![reading(&[(QUEUED, 1.0)], Some(0.5), 100.0, false)];
+    let room = naming(rules, 2);
+    let start = Instant::now();
+    let values = |held| vec![stated("held", held)];
+    let first = [(0, values(30.0)), (1, values(-50.0))];
+    room.staffed(&stating(&room, &first, start), start);
+    assert_eq!(told(&room), [(17.0, 200.0, 2)], "15, nothing, two waiting");
+    // The worker's next report states a value above 0: it counts.
+    let later = start + Duration::from_secs(1);
+    let next = stating(&room, &[(1, values(50.0))], later);
+    room.admitted.reported(&next, &room.clock, later);
+    assert_eq!(told(&room), [(42.0, 200.0, 2)]);
+}
+
 /// A load limit that names a signal counts a worker under a fresh value of it
 /// alone. A worker whose report states none is not counted, nor is one
 /// that states the value in another unit, and a worker leaves the load limit at

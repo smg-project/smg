@@ -183,7 +183,7 @@ A load limit and a scheduler come together: a spec that writes one without the o
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `pool` | string | A side of the plan of each binding that names the admission | The one side of `single` | The side whose pool the load limit reads. |
-| `used` | map of value name to coefficient | At least one; no coefficient of 0 | Required | The pool's used amount, summed as `has-room` sums it. A `sent.` term leaves out each send whose request ended, where its host tells that end and no `sent_ttl_ms` is set. |
+| `used` | map of value name to coefficient | At least one; each coefficient above 0, at most 1e15 | Required | The pool's used amount, summed as `has-room` sums it. A `sent.` term leaves out each send whose request ended, where its host tells that end and no `sent_ttl_ms` is set. |
 | `capacity_per_worker` | number, or `signal.<name>` | A number above 0 | Required | One worker's capacity, in the units of `used`. |
 | `headroom` | number | 0 to under 1 | `0` | The share of the capacity kept free. |
 | `reopen` | number | Above 0, at most 1 | `0.9` | The share of the ceiling at which a crossed load limit clears. |
@@ -191,6 +191,8 @@ A load limit and a scheduler come together: a spec that writes one without the o
 One value name of `used` is a load limit's own: `sent.uncached_tokens`, on the `single` side, in a host's own process and in the standalone service.
 A load limit of the `prefill` or `decode` side takes it too in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
 Every other load limit refuses it.
+
+Each value adds to a load limit's used amount: a coefficient at or under 0 is refused, and a signal's value under 0 reads as 0.
 
 ### `admissions.<name>.scheduler`
 

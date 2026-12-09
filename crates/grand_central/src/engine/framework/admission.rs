@@ -508,10 +508,11 @@ pub(crate) fn percent_of(value: f64, percent: u8) -> f64 {
 ///
 /// A test of a bound never subtracts: what lowers the use stands beside
 /// the bound, so that each side is a sum. So a part that a request's end
-/// frees stands there, and so does what the workers hold under 0
-/// ([`by_sign`]). The slack is the bound's own: a size beside it takes
-/// none. A slack of that size would grow with it, and a size two to the
-/// 40th times a ceiling would pass a use over that ceiling's whole.
+/// frees stands there where no count holds it, and nothing else does: a
+/// load is a sum of parts that are not negative. The slack is the bound's
+/// own: a size beside it takes none. A slack of that size would grow with
+/// it, and a size two to the 40th times a ceiling would pass a use over
+/// that ceiling's whole.
 const UNDER_SLACK: f64 = 2.0 - SLACK;
 
 /// Whether `total` is at or under `bound`, with `beside` on the bound's
@@ -530,20 +531,6 @@ pub(crate) fn reaches(used: f64, bound: f64, beside: f64) -> bool {
 /// bound's side: a worker that stands under its limit again.
 pub(crate) fn under(used: f64, bound: f64, beside: f64) -> bool {
     used < bound * UNDER_SLACK + beside
-}
-
-/// What a load limit's workers hold, as the two sides of a test of a
-/// bound take it: at or above 0 it stands with the use, and under 0 its
-/// size stands beside the bound. A load term of a negative weight takes
-/// it under 0. One sum of it and of what this host added would cancel
-/// two sizes there, and keep their rounding against the bound alone.
-#[inline(always)]
-pub(crate) fn by_sign(held: f64) -> (f64, f64) {
-    if held < 0.0 {
-        (0.0, -held)
-    } else {
-        (held, 0.0)
-    }
 }
 
 /// One load limit as its document writes it.
@@ -724,7 +711,11 @@ impl LoadLimitRule {
             ..RequestFacts::default()
         };
         for (signal, coefficient) in &*self.signals {
-            used += signal.among(cells, signal.oldest(&facts))? * coefficient;
+            // A value under 0 reads as 0: a load is a sum of parts that
+            // are not negative.
+            let value = signal.among(cells, signal.oldest(&facts))?;
+            let value = if value < 0.0 { 0.0 } else { value };
+            used += value * coefficient;
         }
         let Some(signal) = &self.capacity else {
             return Some((used, self.bound, sends));
@@ -1140,8 +1131,9 @@ impl LoadLimits {
     /// finds them gone finds that part too: a request reads a send once
     /// or twice, and never in neither. What the workers held and the
     /// ceiling are read as one restate left the two
-    /// ([`LoadLimitSums::whole`]). A test of a bound takes the workers'
-    /// part by its sign ([`by_sign`]).
+    /// ([`LoadLimitSums::whole`]). No worker's part is under 0: every
+    /// coefficient is above 0, and a value under 0 reads as 0. Their sum
+    /// is a running one, and its rounding alone can read a step under 0.
     fn parts(&self, rule: &LoadLimitRule, sums: &LoadLimitSums) -> (f64, f64, f64) {
         let added = self.added(rule) + self.added_left(rule);
         let (held, ceiling) = sums.whole();
@@ -1163,8 +1155,15 @@ impl LoadLimits {
         if rule.uncached == 0.0 {
             return 0.0;
         }
-        let left = self.left.booked.load(Acquire) + self.left.since.load(Acquire);
-        left as f64 * rule.uncached
+        self.left_counted() as f64 * rule.uncached
+    }
+
+    /// The whole count behind [`Self::added_left`]: the tokens left to
+    /// prefill of the parts booked, read first, and of the sends counted
+    /// since.
+    #[inline(always)]
+    fn left_counted(&self) -> i64 {
+        self.left.booked.load(Acquire) + self.left.since.load(Acquire)
     }
 
     /// Whether a load limit of these reads the tokens left to prefill
@@ -1193,11 +1192,22 @@ impl LoadLimits {
     /// its worker's part from there, and the load limit keeps the sum of
     /// such sends apart ([`LoadLimitSums::whole_and_sent`]).
     fn added(&self, rule: &LoadLimitRule) -> f64 {
+        let (requests, tokens) = self.counted(rule);
+        requests as f64 * rule.terms.sent_requests + tokens as f64 * rule.terms.sent_tokens
+    }
+
+    /// The whole counts behind [`Self::added`], in its order: the requests
+    /// and the tokens of the parts booked, read first, and of the sends
+    /// counted since. The look for a request to put out takes that
+    /// request out of them ahead of the load limit's terms
+    /// ([`Self::put_out`]).
+    #[inline(always)]
+    fn counted(&self, rule: &LoadLimitRule) -> (i64, i64) {
         let (since, booked) = (&self.since[rule.pool], &self.booked[rule.pool]);
         let ahead = (booked.requests.load(Acquire), booked.tokens.load(Acquire));
         let requests = ahead.0 + since.requests.load(Acquire);
         let tokens = ahead.1 + since.tokens.load(Acquire);
-        requests as f64 * rule.terms.sent_requests + tokens as f64 * rule.terms.sent_tokens
+        (requests, tokens)
     }
 
     /// Whether the admission holds the band `priority`.
@@ -1282,8 +1292,7 @@ impl LoadLimits {
     /// its ceiling, and until its use is at or under its reopen mark and
     /// under its ceiling: at a mark of the whole ceiling a use at the
     /// ceiling stays crossed. Each compare is a test of a bound
-    /// ([`reaches`], [`fits`], [`under`]), with what the workers hold
-    /// under 0 on the bound's side ([`by_sign`]). A
+    /// ([`reaches`], [`fits`], [`under`]), with nothing beside it. A
     /// load limit of the encoders is not crossed by the first of those
     /// while its pool holds no list with a worker
     /// ([`Self::encoders_absent`]). Its flag clears there, so it opens at
@@ -1312,8 +1321,7 @@ impl LoadLimits {
             // behind this read stands.
             let was = sums.crossed.load(Relaxed);
             let (held, added, ceiling) = self.parts(rule, sums);
-            let (above, below) = by_sign(held);
-            let used = above + added;
+            let used = held + added;
             let mut is = 0;
             if sums.workers.load(Relaxed) == 0 {
                 // A load limit that counts no worker is crossed. A load
@@ -1330,13 +1338,13 @@ impl LoadLimits {
                 for level in 0..entries.levels() {
                     let ceiling = entries.ceiling_of(level, ceiling);
                     over |= if was & crossed_for(level) == 0 {
-                        reaches(used, ceiling, below)
+                        reaches(used, ceiling, 0.0)
                     } else {
                         // The way back takes two tests: at or under the
                         // mark, and under the ceiling.
                         let mark = rule.reopen * ceiling;
-                        let at_mark = fits(used, mark, below);
-                        let back = at_mark && under(used, ceiling, below);
+                        let at_mark = fits(used, mark, 0.0);
+                        let back = at_mark && under(used, ceiling, 0.0);
                         !back
                     };
                     is |= if over { crossed_for(level) } else { 0 };

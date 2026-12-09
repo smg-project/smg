@@ -151,6 +151,10 @@ pub(super) const CAPACITY_LEFT: &str = "left out: the word is written `capacity_
 /// told. Its new word is another number, and the refusal says so.
 const RESERVED_SHARE_LEFT: &str = "left out: a queue states its own ceiling as `limit_percent`, which is not the same number: `reserved_share` was the part of each load limit that the bands under the queue left free, and `limit_percent` is the percent of it under which the queue's own requests pass";
 
+/// What a load limit's coefficient is, on every name.
+const ABOVE_ZERO: &str =
+    "a number above zero, at most 1e15: each field adds to a load limit's use, and none takes from it";
+
 /// What a load limit that leaves its capacity out is held to, and a rule of
 /// `has-room` that does: the word has no default.
 pub(super) const NO_CAPACITY: &str =
@@ -771,14 +775,10 @@ fn check_load_limit(
             Some(Named::Field(field)) => field.reads_sent(),
             Some(Named::Signal(_)) => false,
         };
-        let limit = COST_PARAMETER_LIMIT;
-        if coefficient == 0.0 || !(-limit..=limit).contains(&coefficient) {
-            let reason = "a finite number other than zero, of magnitude at most 1e15";
-            return Err(at.sub("used").bad(name, coefficient, reason));
-        }
-        if sends && coefficient < 0.0 {
-            let reason = "a number above zero: a `sent.` term counts sends";
-            return Err(at.sub("used").bad(name, coefficient, reason));
+        // Every field adds to a load limit's use: a load is a sum of parts
+        // that are not negative, so no coefficient is at or under zero.
+        if !(coefficient > 0.0 && coefficient <= COST_PARAMETER_LIMIT) {
+            return Err(at.sub("used").bad(name, coefficient, ABOVE_ZERO));
         }
         match term {
             Some(Named::Field(field)) if field.reads_load() => needs_view_age(spec)?,
