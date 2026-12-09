@@ -7,7 +7,8 @@
 //!
 //! The tool server is rmcp's own, served in process over a pipe, and its one
 //! tool answers at once, so a row holds the client's work, not a server's.
-//! Rows, each in microseconds a call:
+//! A call's clock starts once its input is built, as a caller hands in a call
+//! it already holds. Rows, each in microseconds a call:
 //!
 //! 1. `bare`: the protocol call on the configured server's connection;
 //! 2. `configured`: the same tool through a request's session, on that
@@ -226,28 +227,37 @@ impl<'a> Bench<'a> {
     }
 
     /// Times `calls` calls of `row`, in whole turns for a turn's row:
-    /// microseconds a call.
+    /// microseconds a call. Each call, or each turn of a turn's row, is timed
+    /// alone, from once its input is built to once its answers are checked.
     async fn micros_a_call(&self, row: Row, calls: u32) -> f64 {
-        let start = Instant::now();
+        let mut elapsed = Duration::ZERO;
         let made = match row {
             Row::Bare => {
                 for _ in 0..calls {
                     let request =
                         CallToolRequestParams::new(TOOL).with_arguments(serde_json::Map::new());
+                    let start = Instant::now();
                     let answer = self.connection.call_tool(request).await;
                     assert_ne!(answer.unwrap().is_error, Some(true), "the tool answers");
+                    elapsed += start.elapsed();
                 }
                 calls
             }
             Row::Configured => {
                 for _ in 0..calls {
-                    answered(self.configured.execute_tool(input(TURN[0])).await);
+                    let call = input(TURN[0]);
+                    let start = Instant::now();
+                    answered(self.configured.execute_tool(call).await);
+                    elapsed += start.elapsed();
                 }
                 calls
             }
             Row::Named => {
                 for _ in 0..calls {
-                    answered(self.named.execute_tool(input(TURN[0])).await);
+                    let call = input(TURN[0]);
+                    let start = Instant::now();
+                    answered(self.named.execute_tool(call).await);
+                    elapsed += start.elapsed();
                 }
                 calls
             }
@@ -255,25 +265,29 @@ impl<'a> Bench<'a> {
                 let turns = calls / 4;
                 for _ in 0..turns {
                     let turn = Vec::from(TURN.map(input));
-                    self.configured
-                        .execute_tools(turn)
-                        .await
-                        .into_iter()
-                        .for_each(answered);
+                    let start = Instant::now();
+                    let outputs = self.configured.execute_tools(turn).await;
+                    // A call the turn dropped would be timed as a faster one.
+                    assert_eq!(outputs.len(), TURN.len(), "each call of the turn answers");
+                    outputs.into_iter().for_each(answered);
+                    elapsed += start.elapsed();
                 }
                 turns * 4
             }
             Row::TurnOneByOne => {
                 let turns = calls / 4;
                 for _ in 0..turns {
-                    for call_id in TURN {
-                        answered(self.configured.execute_tool(input(call_id)).await);
+                    let turn = TURN.map(input);
+                    let start = Instant::now();
+                    for call in turn {
+                        answered(self.configured.execute_tool(call).await);
                     }
+                    elapsed += start.elapsed();
                 }
                 turns * 4
             }
         };
-        start.elapsed().as_secs_f64() * 1e6 / f64::from(made)
+        elapsed.as_secs_f64() * 1e6 / f64::from(made)
     }
 
     /// Warms every row up, then times each twice: in the rows' order, then in
