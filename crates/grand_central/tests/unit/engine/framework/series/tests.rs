@@ -15,6 +15,24 @@ use super::*;
 mod limits;
 mod put_out;
 
+/// A load limit that is crossed reads a ratio of 1 at the least. Three
+/// requests weighted 0.99 stand a step under a ceiling of 2.97 and cross
+/// it, as the latch reads them: the ratio is 1, where the division reads a
+/// step under it. Two requests read the division, and so does a use over
+/// the ceiling. The latch's word is the one that the use's reader tells
+/// beside it.
+#[test]
+fn a_crossed_load_limit_reads_a_ratio_of_one_at_the_least() {
+    let ceiling = 3.0 * 99.0 / 100.0;
+    let (two, three) = (2.0 * 0.99, 3.0 * 0.99);
+    assert!(three / ceiling < 1.0, "the division reads a step under 1");
+    let reached = |used| admission::reaches(used, ceiling);
+    assert!(reached(three) && !reached(two));
+    assert_eq!(ratio(three, ceiling, true), 1.0);
+    assert_eq!(ratio(two, ceiling, false), two / ceiling);
+    assert_eq!(ratio(4.0, 2.0, true), 2.0);
+}
+
 /// One count as the engine tells it.
 fn count(
     admission: &str,
@@ -64,7 +82,8 @@ fn page(
         text.tickets(told, *waiting);
     }
     for (names, (used, limit), workers) in load_limits {
-        text.load_limit(*names, ratio(*used, *limit), *workers);
+        let reached = admission::reaches(*used, *limit);
+        text.load_limit(*names, ratio(*used, *limit, reached), *workers);
     }
     let mut out = String::from(earlier);
     text.write(&mut out);

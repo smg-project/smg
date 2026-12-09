@@ -47,6 +47,7 @@ fn the_measure_is_the_tightest_load_limit_that_sizes_a_request() {
     let requests = Measure {
         room: 10.0,
         whole: 10.0,
+        below: 0.0,
         request: 1.0,
         token: 0.0,
         uncached: 0.0,
@@ -55,6 +56,7 @@ fn the_measure_is_the_tightest_load_limit_that_sizes_a_request() {
     let tokens = Measure {
         room: 600.0,
         whole: 1000.0,
+        below: 0.0,
         request: 0.0,
         token: 1.0,
         uncached: 0.0,
@@ -151,6 +153,7 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
     let tokens = Measure {
         room: 600.0,
         whole: 1000.0,
+        below: 0.0,
         request: 0.0,
         token: 1.0,
         uncached: 0.0,
@@ -213,6 +216,21 @@ fn a_part_leaves_the_measures_room_less_what_it_adds_there() {
     assert_eq!(lifted.left_by(of(1100), FIRST), Some(0.0), "in the room");
     assert_eq!(lifted.left_by(of(2100), FIRST), Some(0.0), "over it");
 
+    // What the workers hold far under 0 stands with each bound of the
+    // judgment, whose slack is taken of it too: a part that stands
+    // within that of the room is left to the look.
+    let far = Measure {
+        room: 0.5,
+        whole: 1.0,
+        below: 1e6,
+        request: 0.5 + 5e-7,
+        token: 0.0,
+        ..tokens
+    };
+    assert_eq!(far.left_by(of(1), FIRST), Some(0.0));
+    let none = Measure { below: 0.0, ..far };
+    assert_eq!(none.left_by(of(1), FIRST), None, "nothing under 0");
+
     assert_eq!(Measure::NONE.left_by(of(800), FIRST), Some(0.0));
 }
 
@@ -235,6 +253,7 @@ fn a_part_over_the_whole_ceiling_leaves_none_where_the_room_is_lifted() {
     // The worker's queue of three reads 300 under nothing: 1,300 of room.
     let measure = load_limits.measure(0);
     assert_eq!((measure.room, measure.whole), (1300.0, 1000.0));
+    assert_eq!(measure.below, 300.0, "the queue's part, as a size");
     assert_eq!(measure.left_by(of(900), FIRST), Some(400.0));
     for over in [1100, 1400] {
         assert_eq!(measure.left_by(of(over), FIRST), Some(0.0), "{over}");

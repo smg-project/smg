@@ -223,6 +223,7 @@ impl Room for Pool {
         Measure {
             room: ceiling - f64::from(self.booked.get()),
             whole: ceiling,
+            below: 0.0,
             request: if by_tokens { 0.0 } else { 1.0 },
             token: if by_tokens { 1.0 } else { 0.0 },
             uncached: 0.0,

@@ -836,15 +836,17 @@ impl LoadLimits {
             if terms.sent_requests == 0.0 && terms.sent_tokens == 0.0 && rule.uncached == 0.0 {
                 continue;
             }
-            let (used, whole) = self.used(rule, sums);
+            let (held, added, whole) = self.parts(rule, sums);
             let ceiling = self.hold.entries.ceiling_of(level, whole);
             if ceiling <= 0.0 {
                 continue;
             }
-            // The test goes first: a use at its ceiling leaves no room,
-            // whatever the difference reads.
-            let room = ceiling - used;
-            let room = if super::reaches(used, ceiling) {
+            // The test goes first, on its two sides: a use at its ceiling
+            // leaves no room, whatever the difference reads. The room is
+            // an amount, which a pass orders its parts by.
+            let room = ceiling - (held + added);
+            let (above, below) = super::by_sign(held);
+            let room = if super::reaches(above + added, ceiling + below) {
                 room.min(0.0)
             } else {
                 room
@@ -854,6 +856,7 @@ impl LoadLimits {
                 measure = Measure {
                     room,
                     whole,
+                    below,
                     request: terms.sent_requests,
                     token: terms.sent_tokens,
                     uncached: rule.uncached,
@@ -994,15 +997,23 @@ impl LoadLimits {
             // the reserves of the entries over the band. A part that states
             // no level reads the load limit's own, and multiplies nothing.
             let ceiling = self.hold.entries.ceiling_of(part.level(), whole);
+            // No test here subtracts. What the workers hold stands with
+            // the use at or above 0, and its size with each bound where a
+            // load term of a negative weight took it under 0
+            // ([`super::by_sign`]). Each side then keeps its own size: two
+            // that cancel would leave their rounding in a sum against the
+            // ceiling alone.
+            let (above, below) = super::by_sign(held);
+            let top = ceiling + below;
             // The load limit's use, as the judge reads it: no tried part.
-            let used = held + added;
+            let used = above + added;
             // A full load limit ends its own pass out of line and cold
             // ([`Self::closes_full`]): no word of the load limit is read
             // behind that call, so the loop keeps none across it. In line,
             // the test of an encoders' load limit laid the loop anew, and
             // each load limit of a judged request paid 3 instructions for
             // it, counted with Callgrind.
-            if super::reaches(used, ceiling) {
+            if super::reaches(used, top) {
                 holds &= !self.closes_full(rule, sums, ceiling, part.level());
                 continue;
             }
@@ -1014,10 +1025,8 @@ impl LoadLimits {
                 // or sent, with the part judged.
                 let others = added + tried;
                 let with = if among { others } else { others + asked };
-                // The room holds the part: the use with it is tested
-                // against the ceiling, and no room that a difference
-                // leaves.
-                let roomy = super::fits(held + with, ceiling);
+                // The room holds the part, beside what the workers hold.
+                let roomy = super::fits(above + with, top);
                 if shared {
                     // Two tests. The host's parts beside the one judged
                     // stand inside its share ([`Self::own_bound`]), and
@@ -1044,13 +1053,13 @@ impl LoadLimits {
                     roomy
                 }
             } else {
-                // The parts that the other requests try.
-                let others = if among {
-                    used + tried - asked
-                } else {
-                    used + tried
-                };
-                super::fits(others, percent_of(ceiling, rule.reopen))
+                // The use stands at or under the reopen mark, with the
+                // parts that requests try. The part judged stands among
+                // the tried ones where its booking put it there: its size
+                // then goes to the mark's side.
+                let mark = percent_of(ceiling, rule.reopen) + below;
+                let mark = if among { mark + asked } else { mark };
+                super::fits(used + tried, mark)
             };
         }
         holds
@@ -1105,6 +1114,10 @@ pub(crate) struct Measure {
     /// The load limit's whole ceiling, in that unit. A part that asks
     /// more books only where the load limit stands low enough.
     pub(crate) whole: f64,
+    /// What the load limit's workers hold under 0, as a size. The
+    /// judgment's tests take it with each bound ([`super::by_sign`]), so
+    /// a rounding is taken of it too ([`Self::left_by`]).
+    pub(crate) below: f64,
     /// What one request adds to the load limit's sum (`sent.requests`).
     pub(crate) request: f64,
     /// What a token of a prompt adds (`sent.tokens`).
@@ -1122,17 +1135,19 @@ impl Measure {
     pub(crate) const NONE: Self = Self {
         room: 0.0,
         whole: 0.0,
+        below: 0.0,
         request: 0.0,
         token: 0.0,
         uncached: 0.0,
         pool: 0,
     };
 
-    /// What a sum of the judgment may be off by, as a share of the load
-    /// limit's whole ceiling and the part: far over what its few additions
-    /// round by, and far under any part. It stands over the slack of the
-    /// judgment's own tests ([`super::fits`]) too, so no part that the
-    /// look holds is told away here.
+    /// What a sum of the judgment may be off by, as a share of the sizes
+    /// that it adds: the load limit's whole ceiling, what its workers
+    /// hold under 0, and the part. It is far over what those few
+    /// additions round by. It stands over the slack of the judgment's own
+    /// tests ([`super::fits`]) too, which is taken of the same sizes, so
+    /// no part that the look holds is told away here.
     const ROUNDING: f64 = 1e-9;
 
     /// Whether the measure load limit stands at its band's ceiling, or
@@ -1172,7 +1187,7 @@ impl Measure {
         if left >= 0.0 && asked <= self.whole {
             return Some(left);
         }
-        let rounding = Self::ROUNDING * (self.whole + asked);
+        let rounding = Self::ROUNDING * (self.whole + self.below + asked);
         (-left <= rounding || asked > self.whole - rounding).then_some(0.0)
     }
 }

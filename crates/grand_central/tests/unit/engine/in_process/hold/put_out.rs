@@ -176,6 +176,122 @@ fn an_arrival_puts_a_request_out_of_a_pool_whose_sum_reads_a_step_under() {
     drop(placed);
 }
 
+/// An arrival puts out the one request whose end frees the whole pool.
+/// Under a limit of 0.1 at 0.1 a token, an idle worker takes a request of
+/// 40,960 tokens: a part over the whole ceiling books on a quiet pool. An
+/// arrival of one token then lacks its room, and that request's end leaves
+/// it: 4096.1 stands against 0.1 and the 4096 that the end frees. No side
+/// of the test subtracts: the sum less the freed part reads a step over
+/// 0.1, and would pass that request over.
+#[test]
+fn an_arrival_puts_out_the_one_request_that_holds_the_whole_pool() {
+    let load_limits = json!({
+        "single": [{ "limit": 0.1, "metrics": [{ "name": "sent.tokens", "multiplier": 0.1 }] }],
+    });
+    let document = holding(stock("round_robin"), 1, load_limits, 4);
+    let engine = hosted(&putting_out(document));
+    let members = PublishedList::new(pool(1));
+    let ids = vec![7_u32; 40_960];
+    let place = |priority: i32, tokens: usize| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let lists = WorkerLists::Single(members.lent());
+        let request = PlaceRequest {
+            prompt,
+            ..request(priority, 0, None, lists)
+        };
+        engine.preemptible(|| engine.place(&request))
+    };
+    let (large, wait) = place(-100, 40_960);
+    let large = large.expect("a part over the whole ceiling, on a quiet pool");
+    let wait = wait.expect("a band under the queue is listed");
+    assert_eq!(counted_out(engine), None, "nobody was put out yet");
+    let (arrival, _) = place(-5, 1);
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "the pool is full: the arrival takes a ticket"
+    );
+    assert_eq!(counted_out(engine), Some(1), "its end frees the pool");
+    assert!(put_out(&wait).is_some(), "the request is put out");
+    drop((large, wait));
+}
+
+/// An arrival over the whole ceiling puts nobody out whose end leaves the
+/// load limit at its ceiling. One worker under a limit of 0.3 clears at 100
+/// percent. Its report states three requests in its queue at 0.1 each, and
+/// one token is booked at 0.1: the use is 0.4. An arrival of four tokens is
+/// over the whole ceiling. The end of the one-token request would leave a
+/// use of 0.3: at the mark, and at the ceiling, where the booking closes.
+/// So that request stands.
+#[test]
+fn an_arrival_puts_nobody_out_whose_end_leaves_the_ceiling_reached() {
+    let load_limits = json!({
+        "single": [{
+            "limit": 0.3,
+            "metrics": [
+                { "name": "load.queued", "multiplier": 0.1 },
+                { "name": "sent.tokens", "multiplier": 0.1 },
+            ],
+            "reopen_at_percent": 100,
+        }],
+    });
+    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
+    // A spec whose load limit reads a report states a report's oldest age.
+    document.view.max_report_age_ms = Some(15_000);
+    let engine = hosted(&document);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    // The worker's report, sampled now: it states `waiting` requests in its
+    // queue.
+    let report = |waiting: i32| {
+        thread::sleep(Duration::from_millis(2));
+        let sampled = Instant::now();
+        let stated = list.iter().map(|worker| {
+            let mut load = one_rank_load_reqs_only(waiting, 0.0, 0.0);
+            load.sampled_at = Some(sampled);
+            (worker.url().to_owned(), load)
+        });
+        let loads = LoadSnapshot::from_loads_for_test(stated.collect());
+        engine.admitted_loads(&loads, sampled);
+        thread::sleep(Duration::from_millis(2));
+    };
+    let ids = [7_u32; 4];
+    let place = |priority: i32, tokens: usize| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let lists = WorkerLists::Single(members.lent());
+        let request = PlaceRequest {
+            prompt,
+            ..request(priority, 0, None, lists)
+        };
+        engine.preemptible(|| engine.place(&request))
+    };
+    // The first ask enters the worker in the load limits: a request of a
+    // band that the admission holds none of, given up unsent.
+    drop(place(0, 1).0.expect("a placement"));
+    report(0);
+    let (small, wait) = place(-100, 1);
+    let small = small.expect("one token under a ceiling of three");
+    let wait = wait.expect("a band under the queue is listed");
+    report(3);
+    let (arrival, _) = place(-5, 4);
+    assert!(
+        matches!(arrival.map(|_| ()), Err(Unplaced::Held(_))),
+        "the load limit is crossed: the arrival takes a ticket"
+    );
+    assert_eq!(
+        counted_out(engine),
+        None,
+        "its end leaves the ceiling reached"
+    );
+    assert!(put_out(&wait).is_none(), "the request stands");
+    drop((small, wait));
+}
+
 /// One request put out hands one room on, once, at the end of its
 /// placement: whether its host lets the wait go ahead of that end or behind
 /// it. Two tickets wait here, and one takes a turn. The load limit stands
