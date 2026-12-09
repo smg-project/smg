@@ -278,7 +278,9 @@ fn a_request_over_its_bucket_has_room_at_the_exact_instant_its_counter_is_full()
 
 /// Ahead of an estimate a limit that awaits its first count says so, of
 /// every request and whatever it asks. With a count it says that it has
-/// room, or that an amount keeps the request out.
+/// room, or that an amount keeps the request out. A limit that awaits
+/// answers ahead of one that keeps the request out, behind it in the
+/// list too.
 #[test]
 fn a_look_ahead_of_an_estimate_says_that_a_limit_awaits_its_count() {
     let limit = awaiting(60_000, 60);
@@ -290,6 +292,14 @@ fn a_look_ahead_of_an_estimate_says_that_a_limit_awaits_its_count() {
     assert_eq!(look(30_000), Look::Room);
     assert_eq!(hint(&limit, 30_000, MINUTE), None);
     assert_eq!(look(1), Look::KeptOut, "the tokens are spent");
+
+    let spent = Limit::new(RateLimitBy::Admission, Some(1), None, 1.0);
+    let spent = spent.enforcing(true);
+    assert_eq!(hint(&spent, 0, MINUTE), None, "the minute's one request");
+    let only = std::slice::from_ref(&spent);
+    assert_eq!(look_ahead(only, NOBODY, 1, MINUTE), Look::KeptOut);
+    let list = [spent, awaiting(60_000, 60)];
+    assert_eq!(look_ahead(&list, NOBODY, 1, MINUTE), Look::Awaits);
 }
 
 /// The slack of a bucket among hosts holds no whole request more: the

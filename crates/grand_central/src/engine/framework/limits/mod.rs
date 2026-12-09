@@ -2129,13 +2129,12 @@ pub(crate) enum Look {
 
 /// What the limits of `limits` that enforce say at `now` of one request
 /// of `tenant` with `tokens` tokens, ahead of an estimate of its cached
-/// part: the answer of the first that has no room for it, and
-/// [`Look::Room`] where each has. A limit has no room where an amount
-/// that needs no estimate lacks, the requests or the tokens of every kind
-/// together, or a kind's budget is in debt ([`Ahead`]). Such a request is
-/// refused whatever its estimate says ([`Look::KeptOut`]). So its caller
-/// takes none, and judges the request as with no estimate
-/// ([`judge_marking`]).
+/// part: [`Look::Room`] where each has room for it. A limit has no room
+/// where an amount that needs no estimate lacks, the requests or the
+/// tokens of every kind together, or a kind's budget is in debt
+/// ([`Ahead`]). Such a request is refused whatever its estimate says
+/// ([`Look::KeptOut`]). So its caller takes none, and judges the request
+/// as with no estimate ([`judge_marking`]).
 ///
 /// A limit that awaits its first count of hosts has room for no request,
 /// which says nothing of the request's size ([`Look::Awaits`]). Judged
@@ -2144,6 +2143,12 @@ pub(crate) enum Look {
 /// amount, though it passes once a count stands. So its caller takes the
 /// estimate. The limit answers under the lock it looked under: a count
 /// that lands behind the look turns nothing of the answer.
+///
+/// A limit that awaits answers ahead of one that keeps the request out,
+/// wherever the two stand in the list: a turn states a list's limits one
+/// at a time, so a limit that stands at the count and is spent may stand
+/// ahead of one that awaits it still. Every limit that enforces is
+/// looked at until one awaits.
 ///
 /// Each limit is read under its own lock, one at a time, with nothing
 /// counted and nothing taken. The judge that follows is the request's one
@@ -2157,9 +2162,15 @@ pub(crate) fn look_ahead(limits: &[Limit], tenant: u64, tokens: u32, now: u64) -
         tokens: Ahead(f64::from(tokens)),
         now,
     };
-    let enforcing = limits.iter().filter(|limit| limit.enforces);
-    let mut looks = enforcing.map(|limit| limit.keeps_out(ask));
-    looks.find(|look| *look != Look::Room).unwrap_or(Look::Room)
+    let mut said = Look::Room;
+    for limit in limits.iter().filter(|limit| limit.enforces) {
+        match limit.keeps_out(ask) {
+            Look::Awaits => return Look::Awaits,
+            Look::KeptOut => said = Look::KeptOut,
+            Look::Room => {}
+        }
+    }
+    said
 }
 
 /// Asks each limit of `limits` that enforces, in the list's order,
