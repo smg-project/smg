@@ -1913,15 +1913,17 @@ impl File {
     /// of a band whose entry says another order joins none.
     ///
     /// A ticket filed under `tenant-fair` counts its wait from no earlier
-    /// than the latest issue of a ticket that joined a line of its band
-    /// ahead of it, which the rings keep ([`Order::join_line`]): the
-    /// ring's pass asks the band's earliest ticket alone its age
-    /// ([`Self::pass`]). Its record is looked up again only where that
-    /// issue is later than its own. Its own issue is `now`, its filing's.
-    /// A request that a later document lends may bear a later one, which
-    /// its filing raised just ahead of this call
-    /// ([`Self::files_behind`]): the rings are handed that issue, read
-    /// off the record, and keep it as their band's latest.
+    /// than the issue of the nearest ticket ahead of it in its band that
+    /// waits in a line: the ring's pass asks the band's earliest ticket
+    /// alone its age ([`Self::pass`]). The rings keep each band's latest
+    /// issue, and say whether such a ticket may bear a later one than
+    /// this ticket's own ([`Order::join_line`]). Only then is that ticket
+    /// searched for ([`Order::lined_ahead`]) and its record read: a
+    /// ticket that waits no more raises nobody, though the rings bore its
+    /// issue. This ticket's own issue is `now`, its filing's. A request
+    /// that a later document lends may bear a later one, which its
+    /// filing raised just ahead of this call ([`Self::files_behind`]):
+    /// the rings are handed that issue, read off the record.
     ///
     /// Out of line, and beside the filing's pass, not ahead of it: a
     /// filing under any other document calls [`Self::fits_behind`] as if
@@ -1950,9 +1952,18 @@ impl File {
                     let filed = self.tickets.get(&id);
                     filed.map_or(now, |ticket| ticket.issued)
                 };
-                if let Some(later) = order.join_line(&key, asked.tenant, issued) {
-                    if let Some(ticket) = self.tickets.get_mut(&id) {
-                        ticket.issued = later;
+                if order.join_line(&key, asked.tenant, issued) {
+                    // A ticket of the band in a line bore a later issue.
+                    // It raises this one where it waits ahead of it
+                    // still: the nearest such ticket answers for those
+                    // ahead of it.
+                    let ahead = order.lined_ahead(&key);
+                    let ahead = ahead.and_then(|at| self.tickets.get(&at.1));
+                    let later = ahead.map(|ticket| ticket.issued);
+                    if let Some(later) = later.filter(|&at| at > issued) {
+                        if let Some(ticket) = self.tickets.get_mut(&id) {
+                            ticket.issued = later;
+                        }
                     }
                 }
             }

@@ -255,43 +255,44 @@ fn rings_that_dropped_every_ticket_take_a_tenant_again() {
 }
 
 /// Each band keeps a latest issue of its own. A ticket that joins a line
-/// is raised to the latest issue of its band, and a line of another band
-/// raises nothing.
+/// is told whether its band's latest is later than its own issue, and a
+/// line of another band says nothing.
 #[test]
 fn each_band_keeps_a_latest_issue_of_its_own() {
     let now = Instant::now();
     let later = now + Duration::from_millis(2);
     let mut rings = Rings::default();
     rings.file(LOWER, 1, A);
-    assert_eq!(rings.issued(LOWER, later), None, "its band's first");
+    assert!(!rings.issued(LOWER, later), "its band's first");
     rings.file(BAND, 2, A);
-    assert_eq!(rings.issued(BAND, now), None, "another band's line");
+    assert!(!rings.issued(BAND, now), "another band's line");
     rings.file(LOWER, 3, B);
-    assert_eq!(rings.issued(LOWER, now), Some(later), "its own band's");
-    assert_eq!(rings.later_than(BAND, now), None);
-    assert_eq!(rings.later_than(LOWER, now), Some(later));
-    assert_eq!(
-        rings.later_than(LOWER, later),
-        None,
-        "no later than its own"
-    );
+    assert!(rings.issued(LOWER, now), "its own band's is later");
+    assert!(!rings.later_than(BAND, now));
+    assert!(rings.later_than(LOWER, now));
+    assert!(!rings.later_than(LOWER, later), "no later than its own");
 }
 
-/// A band whose ring holds no line keeps its latest issue until another
-/// band's first ticket joins, and no longer. So the rings keep one for the
-/// bands that hold a line and for the band that joined last, whatever
-/// bands their tickets came in.
+/// A band's latest issue goes with the last line of its ring: the band's
+/// next ticket files behind no ticket in a line. So the rings keep one
+/// for no more bands than hold a line, whatever bands their tickets came
+/// in, and a band's first filing searches no other band.
 #[test]
-fn a_band_whose_ring_holds_no_line_keeps_no_latest_issue() {
+fn a_bands_latest_issue_goes_with_the_last_line_of_its_ring() {
     let now = Instant::now();
+    let later = now + Duration::from_millis(2);
     let mut rings = Rings::default();
     rings.file(BAND, 1, A);
     rings.issued(BAND, now);
     for (band, id) in (1..=8).zip(2..) {
         rings.file(band, id, A);
-        rings.issued(band, now);
+        rings.file(band, id + 100, B);
+        assert!(!rings.issued(band, later), "its band's first");
         rings.leave(band, id);
-        assert_eq!(rings.latest.len(), 2, "the one with a line, and the last");
+        assert!(rings.later_than(band, now), "a line stands in its ring");
+        rings.leave(band, id + 100);
+        assert!(!rings.later_than(band, now), "its last line left");
+        assert_eq!(rings.latest.len(), 1, "the one band with a line");
     }
     assert!(rings.latest.contains_key(&BAND), "its ring holds a line");
 }

@@ -1201,9 +1201,11 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   A ticket's record keeps no tenant: a ticket of any other order grows by nothing.
 
 - Its cost is one lookup of the tenant's line at a filing, and at a leave by the ticket's number.
-  A filing also reads its band's arrivals once, to see whether a ticket stands behind the new one, and the latest issue of a ticket in a line of its band, which the ring keeps for each band.
-  A ticket counts its wait from no earlier than that issue: two requests that file at once may read their clocks the other way round.
-  A line of another band raises no issue.
+  A filing also reads its band's arrivals once, to see whether a ticket stands behind the new one, and the latest issue of a ticket in a line of its band, which the ring keeps while a line stands in the band's ring.
+  Two requests that file at once may read their clocks the other way round.
+  So where that issue is later than the ticket's own, the filing looks for the nearest ticket ahead of it that waits in a line, and the ticket counts its wait from no earlier than that one's issue.
+  A line of another band raises no issue, and nor does a ticket that waits no more.
+  A line that leaves its ring searches the band's ring once: the band's latest issue goes with its last line.
 
 - A pass first looks up whether the band's earliest ticket stands in a line.
   It looks again behind a turn that took the band's earliest ticket.

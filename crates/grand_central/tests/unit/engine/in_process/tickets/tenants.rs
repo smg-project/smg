@@ -785,6 +785,67 @@ fn the_rings_keep_an_issue_that_a_later_documents_filing_raised() {
     );
 }
 
+/// The first ticket of a band whose lines all left keeps its own clock:
+/// the band's latest issue went with its last line. A ticket files on the
+/// later clock and is given up. The next one files on the earlier clock,
+/// behind no ticket, and no tenant passes it once it waited half its wait
+/// by that clock.
+#[test]
+fn a_ticket_keeps_its_own_clock_behind_no_ticket_in_a_line() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let later = Duration::from_millis(2);
+    let gone = file_one(&tickets, &spec, now + later, large(1, A));
+    tickets.give_up(gone, &spec, now + later);
+    let first = file_one(&tickets, &spec, now, large(2, B));
+    let small = file_one(&tickets, &spec, now, of_tenant(3, 0xC));
+    let issued = {
+        let file = tickets.file.lock();
+        file.tickets.get(&first).map(|ticket| ticket.issued)
+    };
+    assert_eq!(issued, Some(now), "its own clock");
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
+    assert_eq!(stands(&tickets, small), None, "half the wait");
+}
+
+/// A ticket that went in the order's own turns stands in its line still,
+/// and raises nobody: the rings hear nothing of that turn, and a filing is
+/// raised by a ticket that waits ahead of it alone. Two bands say the
+/// word. The higher band's ticket files on the later clock, and takes its
+/// turn between two lists of its host, with nothing booked. The band's
+/// next ticket files on the earlier clock and keeps it.
+#[test]
+fn a_ticket_that_waits_no_more_raises_no_issue() {
+    const HIGHER: i32 = BAND + 50;
+    let entries = [
+        ((HIGHER, HIGHER), QueueOrder::TenantFair),
+        ((BAND, BAND), QueueOrder::TenantFair),
+    ];
+    let (tickets, spec, now) = (Tickets::default(), ordered(&entries), Instant::now());
+    let later = Duration::from_millis(2);
+    let higher = |seed, tenant| Asked {
+        part: LARGE,
+        tenant,
+        ..asked(HIGHER, seed)
+    };
+    let went = file_one(&tickets, &spec, now + later, higher(1, A));
+    file_one(&tickets, &spec, now, large(2, A));
+    file_one(&tickets, &spec, now, large(3, B));
+    spec.pool().unlisted.set(true);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now + later);
+    spec.pool().unlisted.set(false);
+    assert_eq!(stands(&tickets, went), Some(Wait::Now), "one turn a word");
+    assert_eq!(lined(&tickets), Some(3), "its line keeps it");
+
+    let next = file_one(&tickets, &spec, now, higher(4, B));
+    let issued = {
+        let file = tickets.file.lock();
+        file.tickets.get(&next).map(|ticket| ticket.issued)
+    };
+    assert_eq!(issued, Some(now), "no ticket in a line waits ahead");
+}
+
 /// A filing's pass may end at a ticket in no line that its own turn left
 /// first. The filing then goes on as a turn does: that ticket goes by its
 /// arrival, and the ring gives its turns again behind it. A ticket in a
