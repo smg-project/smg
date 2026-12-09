@@ -9,8 +9,9 @@
 //! (tests/unit/engine/framework/admission).
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
+    rc::Rc,
     sync::{atomic::Ordering, Arc},
     thread,
     time::{Duration, Instant},
@@ -31,15 +32,21 @@ use super::{admitting, counted, pool, side, stock, Open};
 use crate::{
     document::spec::{Admission, AppliedSpec, FilterSpec, PolicySpec},
     engine::{
-        framework::{AloneAsks, InTheWay, Place, ADMISSIONS},
+        decision::Targets,
+        framework::{AloneAsks, InTheWay, Picker, Place, TieBand, ADMISSIONS},
         in_process::{
-            document::SingleFirst, lists::PublishedList, task::tests::MODEL, InProcess, WorkerLists,
+            document::SingleFirst,
+            lists::PublishedList,
+            membership::tests::{handed, registry},
+            task::tests::MODEL,
+            InProcess, WorkerLists,
         },
-        view::Phase,
+        view::{Candidate, Phase, RequestFacts},
         PairAdmission, PairLists, PartnerClasses, PlaceRequest, Prompt, Unplaced,
     },
-    stages::registry::StageRegistry,
-    tracking::lease::Side,
+    policies::random::Random,
+    stages::{registry::StageRegistry, Lifecycle},
+    tracking::lease::{Membership, Side},
 };
 
 mod amount;
@@ -598,6 +605,118 @@ fn a_pushed_amount_pays_no_time_its_counter_idled_ahead_of_the_push() {
         assert_eq!(
             limits_of(engine),
             [([4, 1, 0], held)],
+            "{tenant:?}: one request a minute behind the push"
+        );
+    }
+}
+
+/// How long [`SpendsAtTheList`] waits at the word of the workers that
+/// stand, behind its step.
+const LIST_WORD: Duration = Duration::from_millis(20);
+
+thread_local! {
+    /// What [`SpendsAtTheList`] runs at the word of the workers that
+    /// stand, ahead of its wait: a case's step, on the thread that applies.
+    static AT_THE_LIST: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// A picker of a host's own build, the stock random pick. At the word of
+/// the workers that stand it runs the case's step ([`AT_THE_LIST`]) and
+/// then waits [`LIST_WORD`].
+#[derive(Debug)]
+struct SpendsAtTheList;
+
+impl Lifecycle for SpendsAtTheList {
+    fn on_membership(&self, change: &Membership<'_>) {
+        if matches!(change, Membership::Snapshot(_)) {
+            AT_THE_LIST.with(|step| {
+                if let Some(step) = &*step.borrow() {
+                    step();
+                }
+            });
+            thread::sleep(LIST_WORD);
+        }
+    }
+}
+
+impl Picker for SpendsAtTheList {
+    fn name(&self) -> &'static str {
+        "spends-at-the-list"
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        Random.pick(facts, candidates, kept, scores, band, out);
+    }
+}
+
+/// A push settles its limits behind the last word it tells a stage: the
+/// time a stage takes over a word is paid by the standing amounts. Here
+/// the pushed document, of one request a minute, builds a picker that
+/// spends three requests under the standing document at the word of the
+/// workers that stand, and then waits twenty milliseconds. The standing
+/// amount fills three again in ten. The first request under the pushed
+/// document finds its counter full.
+#[test]
+fn a_push_settles_its_limits_behind_its_last_word_to_a_stage() {
+    for tenant in [None, Some("a")] {
+        let standing = json!([{ "requests_per_minute": 18_000 }]);
+        let engine = hosted(&limiting(stock("round_robin"), 1, standing));
+        engine.set_registry(handed(&registry(2)));
+        let members: &'static PublishedList = Box::leak(Box::new(PublishedList::new(pool(2))));
+        let place = move || {
+            let request = asked(tenant, 0, WorkerLists::Single(members.lent()));
+            engine.place(&request).map(drop)
+        };
+
+        let mut catalog = StageRegistry::builtin()
+            .stating_tenants()
+            .stating_priorities();
+        let make = || -> Box<dyn Picker> { Box::new(SpendsAtTheList) };
+        catalog
+            .picker("spends-at-the-list", make)
+            .expect("a free name");
+        let pushed = json!([{ "requests_per_minute": 1 }]);
+        let mut narrower = limiting(stock("round_robin"), 2, pushed);
+        for profile in narrower.profiles.values_mut() {
+            profile.pick = "spends-at-the-list".into();
+        }
+        let narrower = AppliedSpec::validate_in(&narrower, &catalog, &[]);
+        let narrower = narrower.expect("the stages hold the picker");
+
+        // The stage's word holds a panic of its step, so the step counts
+        // what it spent and the case reads the count behind the push.
+        let spent = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&spent);
+        let spend = move || {
+            for _ in 0..3 {
+                counted.set(counted.get() + u32::from(place().is_ok()));
+            }
+        };
+        AT_THE_LIST.with(|step| *step.borrow_mut() = Some(Box::new(spend)));
+        engine
+            .apply(narrower)
+            .expect("a number above the standing one");
+        AT_THE_LIST.with(|step| *step.borrow_mut() = None);
+        assert_eq!(
+            spent.get(),
+            3,
+            "{tenant:?}: three were spent under the standing document"
+        );
+        assert_eq!(
+            place(),
+            Ok(()),
+            "{tenant:?}: the standing amount paid the stage's word"
+        );
+        assert!(
+            place().is_err(),
             "{tenant:?}: one request a minute behind the push"
         );
     }

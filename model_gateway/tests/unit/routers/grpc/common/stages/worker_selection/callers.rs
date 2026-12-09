@@ -32,6 +32,7 @@ use crate::{
                 unmatched_engine_on, Said, OWN_TENANT,
             },
             placement::{hold::limited_spec, tests::engine_on, RequestEnd, POLICY_RATE_LIMIT_CODE},
+            rate_limit_cell::RateLimitCell,
         },
         grpc::backend_client::BasicWorkerBuilder,
     },
@@ -372,11 +373,14 @@ fn tokens_limited_stage(budget: u32) -> (WorkerSelectionStage, Arc<WorkerRegistr
 }
 
 /// What the stage makes of one request of no tenant whose prompt is twelve
-/// token ids: its placement, or the stage's refusal.
+/// token ids: its placement, or the stage's refusal. Its route handed the
+/// tenant rate limiter a cell, so the missing tenant alone keeps the size
+/// from the ask.
 async fn asked_by_no_tenant(
     (stage, registry): &(WorkerSelectionStage, Arc<WorkerRegistry>),
 ) -> Result<Placed, Box<Response>> {
     let mut ctx = prepared_ctx(Arc::clone(registry), None);
+    ctx.input.rate_limit_cell = Some(Arc::new(RateLimitCell::new()));
     ctx.input.tenant_request_meta = None;
     ctx.state.preparation = Some(PreparationOutput::Generate {
         original_text: None,

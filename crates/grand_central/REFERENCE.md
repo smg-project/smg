@@ -197,8 +197,7 @@ The limit logs this once per document.
 A limit keeps its counters and counts across an applied document by its admission's name and place in the list.
 The new amounts apply at once.
 A list position with no earlier limit or an admission with a new name starts with full budgets.
-When the limit gains its first output budget or loses its last, each tenant keeps what it spent of requests and tokens.
-A new output budget starts full.
+When the limit gains its first output budget or loses its last, on the limit or on any tenant entry, every budget of the limit starts full.
 The limit's rows start from zero there, as a new limit's do, and a scrape reads that as a counter reset.
 
 A binding names an entry of `admissions` or leaves `admission` out.

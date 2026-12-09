@@ -599,7 +599,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - Where a pushed spec adds a limit's first output budget or removes its last, the limit's rows start from zero.
   A scrape reads that as a counter reset.
-  Each tenant keeps what it spent on requests and total tokens, and a new output budget starts full.
+  Every budget of the limit starts full there too, as a new limit's does.
 
 - A classic gateway publishes no such family.
   Neither does an engine under a spec whose bindings name no admission.
