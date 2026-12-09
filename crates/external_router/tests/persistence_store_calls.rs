@@ -4,7 +4,10 @@
 //! at least one round trip, awaited before the next one starts, so the count
 //! is what a non-streamed answer waits for. The calls of each operation and
 //! one `RESULT` line are printed (`-- --nocapture`), and the total is pinned
-//! as a ceiling: a change that adds a call fails here.
+//! as a ceiling: a change that adds a call the hook runs around fails here.
+//! The hook layer passes three operations to the store without the hook, and
+//! the count does not see them: `expire_response`, the sweep of unstored
+//! records, and a `find_response_by_output_item` that finds nothing.
 #![expect(
     clippy::expect_used,
     clippy::print_stderr,
@@ -96,7 +99,10 @@ fn response(outputs: usize) -> Value {
 }
 
 /// The operations one persist of the turn ran, each into fresh stores; the
-/// stored rows are checked, so a count cannot drop by leaving one out.
+/// stored rows are checked, so a count cannot drop by leaving one out, and so
+/// are the calls the hook noted before and after the persist, one on each of
+/// the three stores, so a count cannot drop by a store the hook no longer
+/// wraps.
 async fn persist_one_turn() -> Vec<StorageOperation> {
     let calls = Arc::new(Calls::default());
     let stores = create_storage(StorageFactoryConfig {
@@ -159,6 +165,17 @@ async fn persist_one_turn() -> Vec<StorageOperation> {
         .await
         .expect("the response read back")
         .is_some());
+    let ran = calls.ran();
+    assert_eq!(
+        ran[..before],
+        [StorageOperation::CreateConversation],
+        "the hook notes the conversation store's calls"
+    );
+    assert_eq!(
+        ran[before + persisted.len()..],
+        [StorageOperation::ListItems, StorageOperation::GetResponse],
+        "the hook notes the item and response stores' calls"
+    );
     persisted
 }
 
@@ -172,11 +189,14 @@ async fn persisting_a_turn_of_sixteen_items_makes_at_most_thirty_four_store_call
     let mut by_operation = BTreeMap::new();
     for _ in 0..3 {
         let persisted = persist_one_turn().await;
-        by_operation.clear();
-        for operation in &persisted {
-            *by_operation
-                .entry(format!("{operation:?}"))
-                .or_insert(0usize) += 1;
+        // The calls by operation are kept from the run with the most calls.
+        if persisted.len() >= counts.iter().copied().max().unwrap_or_default() {
+            by_operation.clear();
+            for operation in &persisted {
+                *by_operation
+                    .entry(format!("{operation:?}"))
+                    .or_insert(0usize) += 1;
+            }
         }
         counts.push(persisted.len());
     }
