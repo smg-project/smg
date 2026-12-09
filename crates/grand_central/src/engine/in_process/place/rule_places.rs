@@ -106,6 +106,11 @@ pub(super) fn hold_to_rule(
 /// The call is marked with it ([`Call::held_by_rotation`]). A list of no
 /// worker has none to refuse: its request goes on to a decision.
 ///
+/// Built into each of its two callers. `ruled` runs the scan as its own
+/// lines, entered from the model's answer alone, and the hold of a
+/// request that answers for itself runs a copy of them
+/// (`hold_by_request`).
+///
 /// # Errors
 ///
 /// What [`taken_by_none`] answers for a request whose rule takes no
@@ -113,6 +118,7 @@ pub(super) fn hold_to_rule(
 /// fault of the read of the list's records.
 ///
 /// [`taken_by_none`]: super::taken_by_none
+#[inline(always)]
 pub(super) fn hold_ahead(
     engine: Loaded<'static, '_>,
     request: &PlaceRequest<'_>,

@@ -587,7 +587,8 @@ It narrows its lists by the route's filter ahead of every judgment of a worker (
 
 A call's later decision is given what the call has left of the request's budget, and a request with none left when a decision is due is shed under `budget`.
 Where a call holds its request to its rule's workers ahead of the first decision, the budget is counted from that hold, and the first decision is given what is left.
-Under a document that matches by a request's estimated uncached tokens, the budget of a ruled request whose binding its own facts find is counted from ahead of that estimate, whether or not a hold follows.
+The budget of a ruled request whose binding its own facts find is counted from ahead of those facts, whether or not a hold follows: stating them reads its headers by the host's reader, and under a match by its estimated uncached tokens it hashes the prompt and reads the list's index.
+A panic while they are stated costs that request alone and is counted, as a panic in a decision is.
 A pair's call and an encode request's count as a single request's does: one budget a call.
 A pair's shed under `budget` names no side.
 

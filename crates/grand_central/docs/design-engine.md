@@ -721,9 +721,10 @@ So does every request under the prefix form of the ring, under a bounded-load ru
    A build with debug assertions asks both lists again and panics there.
 
    The picker's word and the scorers' are read by the request's model, ahead of the request's facts, where one binding takes the model's every request.
+   They are read of that binding's profile and of its canary's: a canary decides the requests it takes, and the hold is asked ahead of the key and the seed that say which of the two decides one.
    For a pair and an encode request it is read of every pair binding the model's requests can take, and of each one's canary: the call is held where any of those pickers takes turns.
    A request that is then decided under pickers that keep no order is decided among its rule's workers all the same.
-   A single request of a model whose first binding states a fact of the request (section 3.1) has no one profile: the call states the facts a binding's match reads, once for the hold, and reads the two words of the profile of the binding they find.
+   A single request of a model whose first binding states a fact of the request (section 3.1) has no one profile: the call states the facts a binding's match reads, once for the hold, and reads the two words of the profiles of the binding they find, its own and its canary's.
    The decision behind the hold states the same facts, so the hold and the decision find one binding.
 2. If no stage of the document needs lease events, that is all.
    No request is built, no clock is read, no lease exists, and the host owes the engine nothing more.

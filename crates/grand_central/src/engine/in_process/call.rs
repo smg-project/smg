@@ -237,7 +237,7 @@ pub(super) struct Call {
     /// [`target`]: super::place::target
     /// [`Constraints::target_worker`]: crate::engine::view::Constraints::target_worker
     pub(super) named_decode: Option<u32>,
-    /// The instant of the call's first ask, or of a hold or an estimate
+    /// The instant of the call's first ask, or of what the call does
     /// ahead of it ([`Call::begin`]), for a request that states a budget:
     /// the budget is counted from it ([`Call::left`]). `None` for a
     /// request that states no budget: no clock is read for its budget.
@@ -249,8 +249,8 @@ impl Call {
     /// decision, for what the call does ahead of it: a rule asked of the
     /// list there spends the request's time (`hold_ahead`), and so does
     /// one asked of a pair's two lists (`pair::Ahead::of`), and the
-    /// estimate that finds a ruled request's binding
-    /// (`turns_by_request`). The first decision is then given what is
+    /// facts that find a ruled request's binding where its model names
+    /// none (`hold_by_request`). The first decision is then given what is
     /// left ([`Self::left`]), and a second start keeps the first one's
     /// instant. No clock is read for a request that states no budget.
     pub(super) fn begin(&mut self, request: &PlaceRequest<'_>) {

@@ -140,6 +140,7 @@ The record writer and its tests are 3,354 more.
   A side that its binding's canary picks by another picker reads no word of the first decision either, nor does one that another pair binding of its model picks by another picker.
   A pair nobody can take takes that list's turn there, whichever profile decides it.
   A ruled single request of a model whose first binding states a fact of the request (section 3.1) is held to its rule's workers too, by the word of its own binding's profile: 600 such requests go 300 and 300 over three workers with the first refused, as under a document that states no such fact.
+  A ruled single request is held where the profile of its binding's canary holds one too, on both roads: under an own profile that draws beside a canary whose picker takes turns, 600 requests the canary takes go 300 and 300.
   Under `least_load`, `power_of_two`, `cache_aware` and `prefix_hash` a single request that states a route's rule is held to its rule's workers ahead of its first decision too, by its scorers' word (`Scorer::orders_by_its_rows`, section 5.6).
   A figure such a scorer takes over the rows it is handed then counts no worker the rule refuses, as classic's candidates hold none.
   Under `power_of_two` a first attempt that states no demand and no budget is drawn among its rule's workers, over 16 workers or more with no data-parallel ranks (section 5.6).
