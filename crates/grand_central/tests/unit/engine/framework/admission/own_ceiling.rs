@@ -138,17 +138,20 @@ fn a_part_over_its_bands_ceiling_alone_takes_no_room_over_it() {
     }
 }
 
-/// A percent that gives a whole number of a load limit's ceiling gives
-/// exactly that number, with decimal places too: it is read as the decimal
-/// number that the spec wrote. So a part of that many tokens of the
-/// entry's band books on an idle load limit, and one token more does not.
-/// As floats each row reads a hair under its whole number one way: 29
-/// percent of 100 by the percent divided first, the other two by the
-/// product first.
+/// A whole percent that makes a whole number of a load limit's ceiling
+/// gives exactly that number: the ceiling is multiplied by the percent
+/// ahead of the division. So a part of that many tokens of the entry's
+/// band books on an idle load limit, and one token more does not. The
+/// percent divided first reads each row a hair under its whole number.
 #[test]
 fn a_percent_that_gives_a_whole_number_of_a_ceiling_holds_that_number() {
     // The entry's percent, the load limit's tokens, and the band's.
-    let rows = [(29.0, 100, 29), (5.1, 100_000, 5_100), (4.6, 1_500, 69)];
+    let rows = [
+        (29.0, 100, 29),
+        (57.0, 100, 57),
+        (58.0, 50, 29),
+        (41.0, 300, 123),
+    ];
     for (percent, ceiling, whole) in rows {
         let entries = BandEntries::of([entry((-100, -11), percent)]);
         let read = entries.ceiling_of(1, f64::from(ceiling));
@@ -177,35 +180,78 @@ fn a_percent_that_gives_a_whole_number_of_a_ceiling_holds_that_number() {
         assert!(books(whole), "{percent} percent of {ceiling}: {whole}");
         assert!(!books(whole + 1), "one token over {whole}");
     }
-    // A float that no decimal number of few places gives is taken as it
-    // is: a third of 100.
-    let third = 100.0 / 3.0;
-    let entries = BandEntries::of([entry((-100, -11), third)]);
-    let read = entries.ceiling_of(1, 3.0);
-    assert_eq!(read.to_bits(), (3.0 * third / 100.0).to_bits());
 }
 
-/// Every percent of one decimal place, from 0.1 to 100, gives each whole
-/// number that it makes of a ceiling from 1 to 2,000 exactly: 17,000
-/// pairs. The float's own product gives 268 of them a hair off.
+/// Every whole percent gives each whole number that it makes of a ceiling
+/// exactly: 104,000 pairs with the whole ceilings from 1 to 20,000, and
+/// 12,000 with the ceilings of one decimal place from 0.1 to 2,000. A
+/// ceiling that is no exact float makes no whole number with a whole
+/// percent, so each ceiling of the 12,000 is a whole number or ends on a
+/// half.
 #[test]
-fn every_percent_of_one_decimal_place_holds_its_whole_numbers() {
-    let mut pairs = 0;
-    for tenths in 1..=1000_u32 {
-        let percent = f64::from(tenths) / 10.0;
-        let entries = BandEntries::of([entry((-100, -11), percent)]);
-        for ceiling in 1..=2000_u32 {
-            let thousandths = ceiling * tenths;
-            if !thousandths.is_multiple_of(1000) {
-                continue;
+fn every_whole_percent_holds_its_whole_numbers() {
+    let (mut wholes, mut tenths) = (0, 0);
+    for percent in 1..=100_u32 {
+        let entries = BandEntries::of([entry((-100, -11), f64::from(percent))]);
+        for ceiling in 1..=20_000_u32 {
+            let hundredths = ceiling * percent;
+            if hundredths.is_multiple_of(100) {
+                wholes += 1;
+                let read = entries.ceiling_of(1, f64::from(ceiling));
+                let whole = f64::from(hundredths / 100);
+                assert_eq!(read.to_bits(), whole.to_bits(), "{percent} of {ceiling}");
             }
-            pairs += 1;
-            let whole = f64::from(thousandths / 1000);
-            let read = entries.ceiling_of(1, f64::from(ceiling));
-            assert_eq!(read.to_bits(), whole.to_bits(), "{percent} of {ceiling}");
+            // The same number as tenths: a ceiling of one decimal place.
+            if hundredths.is_multiple_of(1000) {
+                tenths += 1;
+                assert!(ceiling.is_multiple_of(5), "{ceiling} tenths");
+                let read = entries.ceiling_of(1, f64::from(ceiling) / 10.0);
+                let whole = f64::from(hundredths / 1000);
+                assert_eq!(read.to_bits(), whole.to_bits(), "{percent} of {ceiling}");
+            }
         }
     }
-    assert_eq!(pairs, 17_000);
+    assert_eq!((wholes, tenths), (104_000, 12_000));
+}
+
+/// A queue's own ceiling is a level by band and asks no entry. Under a
+/// hold with no entry, the bands at or under the queue's highest read its
+/// percent: a part at that ceiling books, and one over it does not. A
+/// band over the queue reads the load limit whole.
+#[test]
+fn a_band_reads_its_queues_ceiling_with_no_entry() {
+    let entries = BandEntries::NONE.lowering([((-100, -11), 50.0)]);
+    assert!(entries.is_empty(), "no entry");
+    assert!(
+        entries.lowers() && entries.banded(),
+        "one level under the whole"
+    );
+    assert_eq!(entries.level_of(-11), 1);
+    assert_eq!(entries.level_of(-10), 0);
+    assert_eq!(entries.top_of(1), Some(-11));
+    // The part's tokens of a load limit of 1,000, its band, and whether
+    // it books.
+    for (tokens, band, holds) in [(500, -100, true), (501, -100, false), (1000, -5, true)] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let hold = Hold {
+            entries,
+            ..COUNT_ONLY
+        };
+        let rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&tally));
+        let room = room_holding(hold, |_| vec![rule], 1);
+        let start = Instant::now();
+        room.staffed(&room.loads(&[(0, 0)], start), start);
+        let level = room.load_limits.hold().entries.level_of(band);
+        let part = Under {
+            part: Part {
+                tokens,
+                uncached: 0,
+            },
+            level,
+        };
+        let booked = room.load_limits.book(part, FIRST);
+        assert_eq!(booked, holds, "{tokens} tokens in the band {band}");
+    }
 }
 
 /// A ceiling too large to multiply by a percent is divided first: the

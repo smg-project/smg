@@ -62,7 +62,7 @@ fn one_queue_of_its_required_words_alone_is_a_hold_with_no_entry() {
 
 /// A queue that says one word more than the hold's own two is an entry of
 /// the hold, with its own words: a size under the cap, a threshold, an
-/// order that is not `fifo`, a ceiling of its own under the whole.
+/// order that is not `fifo`.
 #[test]
 fn a_queue_that_says_more_than_the_holds_own_words_is_an_entry() {
     let retry = json!({ "min": 1, "max": 5 });
@@ -95,17 +95,61 @@ fn a_queue_that_says_more_than_the_holds_own_words_is_an_entry() {
         of(json!(8), fits),
         hold(1000, 8, BandEntries::of([first_fit]))
     );
+}
 
-    let lower = json!({ "size": 8, "timeout_ms": 1000, "limit_percent": 80 });
-    let four_fifths = BandTerms {
-        limit_percent: 80.0,
-        ..entry(every, 8, 1000)
+/// A queue's own ceiling asks no entry: it is a word of the queue's bands,
+/// and a band reads it by its level. So a queue that says the hold's own
+/// two words and a ceiling under the whole is the hold itself, with one
+/// level under the whole. A queue that is an entry for another word gives
+/// its level beside a queue that is none. Written at the whole, the word
+/// makes no level.
+#[test]
+fn a_queues_own_ceiling_is_a_level_and_asks_no_entry() {
+    let retry = json!({ "min": 1, "max": 5 });
+    let of = |queues: Value| {
+        let written = json!({
+            "mode": "enforce", "retry_after_s": retry, "size": 8, "queues": queues,
+        });
+        hold_of(&scheduler(written), 1.0).1
     };
-    let built = hold(1000, 8, BandEntries::of([four_fifths]));
-    assert_eq!(of(json!(8), lower), built);
+    let every = (i32::MIN, i32::MAX);
+
+    let lower = json!([{ "size": 8, "timeout_ms": 1000, "limit_percent": 80 }]);
+    let built = of(lower);
+    let levelled = BandEntries::NONE.lowering([(every, 80.0)]);
+    assert_eq!(built, hold(1000, 8, levelled));
+    assert!(built.entries.is_empty());
+    assert_eq!(built.entries.level_of(0), 1);
+    let read = built.entries.ceiling_of(1, 10.0);
+    assert_eq!(read.to_bits(), 8.0_f64.to_bits());
+
+    // The higher queue is an entry for its threshold, and the lower one is
+    // none: each states a ceiling.
+    let two = json!([
+        {
+            "priority": { "min": 0 },
+            "size": 8,
+            "timeout_ms": 1000,
+            "limit_percent": 80,
+            "starvation_threshold_ms": 400,
+        },
+        { "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000, "limit_percent": 50 },
+    ]);
+    let aged = BandTerms {
+        starvation_threshold_ms: 400,
+        limit_percent: 80.0,
+        ..entry((0, i32::MAX), 8, 1000)
+    };
+    let ceilings = [((0, i32::MAX), 80.0), ((i32::MIN, -1), 50.0)];
+    let built = of(two);
+    let levelled = BandEntries::of([aged]).lowering(ceilings);
+    assert_eq!(built, hold(1000, 8, levelled));
+    assert_eq!(built.entries.level_of(0), 1);
+    assert_eq!(built.entries.level_of(-1), 2);
+
     // Written at the whole, the word says no more than the hold's own two.
-    let whole = json!({ "size": 8, "timeout_ms": 1000, "limit_percent": 100 });
-    assert_eq!(of(json!(8), whole), hold(1000, 8, BandEntries::NONE));
+    let whole = json!([{ "size": 8, "timeout_ms": 1000, "limit_percent": 100 }]);
+    assert_eq!(of(whole), hold(1000, 8, BandEntries::NONE));
 }
 
 /// A spec of the old layout with one entry and a stretch that no entry
