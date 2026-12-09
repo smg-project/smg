@@ -540,7 +540,10 @@ pub struct RouterConfig {
     pub max_background_responses: usize,
     /// Enable the priority-aware admission scheduler. When false (default),
     /// the legacy concurrency-limit middleware stays wired — zero behavior
-    /// change for existing deployments.
+    /// change for existing deployments. Refused where Grand Central places
+    /// this gateway's requests by the document of its own flags and those
+    /// flags make a pair wait
+    /// (`ConfigValidator::validate_scheduler_beside_a_waiting_pair`).
     #[serde(default)]
     pub priority_scheduler_enabled: bool,
     /// Max priority class applied to tenants not listed in the scheduler

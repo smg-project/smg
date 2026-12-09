@@ -530,6 +530,7 @@ impl ConfigValidator {
         .map_err(|error| ConfigError::ValidationFailed {
             reason: error.to_string(),
         })?;
+        Self::validate_scheduler_beside_a_waiting_pair(config)?;
         Self::validate_rl(config)?;
         Self::validate_prefill_admission(config)?;
         Self::validate_priority_scheduler(config)?;
@@ -633,6 +634,67 @@ impl ConfigValidator {
             }
         }
         Ok(())
+    }
+
+    /// The refusal of the priority scheduler's switch beside Grand Central
+    /// (`--priority-scheduler-enabled` with `--grand-central on`) where this
+    /// gateway's flags make a pair wait. It reads the configuration alone,
+    /// and no file.
+    ///
+    /// The switch is refused where all three hold:
+    ///
+    /// - Grand Central places this gateway's requests by the document that
+    ///   its own flags mean (`RouterConfig::engine_decides`, and no policy
+    ///   spec is supplied).
+    /// - That document plans a pair: the gateway is in a pair mode, or it
+    ///   is one of many routers.
+    /// - A pair can wait: a prefill cap is set, or the decode admission
+    ///   runs. The decode admission runs for a pair over gRPC or ZMQ and in
+    ///   a gateway of many routers, unless `disable_pd_admission` is set.
+    ///
+    /// A request waits in one hold alone, and the scheduler holds it for
+    /// its class already: the reason a document's holding admission is
+    /// refused beside the scheduler (`RouterConfig::stage_table`). The
+    /// refusal names the flag that makes the pair wait, and three ways out.
+    ///
+    /// Every other gateway starts as it did. A gateway of single workers
+    /// takes both switches, and so does a pair gateway with no cap and no
+    /// decode admission. Beside a supplied policy spec this rule reads
+    /// nothing. With Grand Central off it reads nothing either, and a
+    /// prefill cap beside the scheduler keeps the prefill admission's own
+    /// refusal ([`Self::validate_prefill_admission`]). This rule stands
+    /// ahead of that one, so under Grand Central a cap is refused in these
+    /// words.
+    pub(crate) fn validate_scheduler_beside_a_waiting_pair(
+        config: &RouterConfig,
+    ) -> ConfigResult<()> {
+        let supplied = config.policy_spec.is_some() || config.policy_spec_path.is_some();
+        if !config.priority_scheduler_enabled || supplied || !config.engine_decides() {
+            return Ok(());
+        }
+        let pair_mode = matches!(
+            config.mode,
+            RoutingMode::PrefillDecode { .. } | RoutingMode::EncodePrefillDecode { .. }
+        );
+        if !pair_mode && !config.enable_igw {
+            return Ok(());
+        }
+        let decodes_wait = !config.disable_pd_admission
+            && (config.enable_igw || config.connection_mode != ConnectionMode::Http);
+        let waits = if config.prefill_max_inflight_requests_per_worker > 0 {
+            "--prefill-max-inflight-requests-per-worker sets a prefill cap"
+        } else if decodes_wait {
+            "the decode admission runs, as it does for a pair over gRPC or ZMQ and in a gateway of many routers"
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::invalid_value(
+            "priority_scheduler_enabled",
+            true,
+            format!(
+                "--priority-scheduler-enabled is refused together with --grand-central on where this gateway's flags make a pair wait, and here {waits}. A request waits in one hold alone. Switch the scheduler off; or set no prefill cap and state --disable-pd-admission; or write a policy spec (--policy-spec) whose admission holds requests by priority in its `queues`, in the scheduler's place"
+            ),
+        ))
     }
 
     fn validate_prefill_admission(config: &RouterConfig) -> ConfigResult<()> {
@@ -2243,6 +2305,10 @@ impl ConfigValidator {
 #[cfg(test)]
 #[path = "../../tests/unit/config/validation/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/validation/scheduler_beside_a_waiting_pair.rs"]
+mod scheduler_beside_a_waiting_pair;
 
 #[cfg(test)]
 #[path = "../../tests/unit/config/validation/grand_central_address.rs"]
