@@ -68,6 +68,7 @@ It pins no session, and it does not exempt the request from [the overload check]
 ### Choosing a worker by number
 
 A target entry names a worker by a number, as `x-smg-target-worker` does in the `consistent_hashing` preset.
+The number holds a request only where its profile scores by `consistent-hash` with no `prefix_tokens`, as that preset's does.
 The number counts the workers that can take the request when it arrives, from 0, in the order of the request's worker list.
 So while a worker ahead of it is down, the same number names another worker.
 

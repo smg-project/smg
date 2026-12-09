@@ -66,9 +66,9 @@
 //! caller is answered a [`Placement`], which it keeps with the request, or
 //! the reason there is none ([`Unplaced`]).
 //!
-//! A single request that names its worker, under a document whose binding
-//! says which header names it, is held to that one worker and goes to no
-//! other ([`target`]). A pair that names its worker is held so on each
+//! A single request names its worker by the spec's target source only
+//! where its profile uses the hash ring keyed by no prefix, and then goes
+//! to no other ([`target`]). A pair that names its worker is held so on each
 //! side whose profile is the hash ring keyed by no prefix. Where its
 //! prefill's is another, each decision counts the decode's number behind
 //! the prefill it picks.
@@ -1422,7 +1422,8 @@ impl InProcess {
     /// request that states a hard demand, as under every document. For
     /// a held request that decision judged the rule's workers alone.
     ///
-    /// A single request may name its worker. Under a document that names
+    /// A single request may name its worker only where its profile uses
+    /// the hash ring keyed by no prefix. Under a document that names
     /// a target source
     /// ([`KeySourceSpec::target`](crate::document::spec::KeySourceSpec::target)),
     /// the header's number counts, from 0 and in the list's order, the

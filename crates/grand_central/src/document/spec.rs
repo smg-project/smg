@@ -1450,8 +1450,8 @@ pub struct KeySourceSpec {
     /// no key. The header's value is a number that counts, from 0 and in
     /// the order of the request's list of workers, the workers that can
     /// take the request when it arrives: so a number names another worker
-    /// while one ahead of it is down. A request that carries it goes to
-    /// that worker and to no other. Where the value is no number, or
+    /// while one ahead of it is down. A request that names a worker by it
+    /// goes to that worker and to no other. Where the value is no number, or
     /// fewer workers can take the request, it is shed under
     /// `target-worker`. Where no worker at all can take it, it is placed
     /// as a request that names none: a single request then carries no

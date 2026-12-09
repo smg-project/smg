@@ -1305,7 +1305,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// request that names no worker, which is asked as [`Self::asked`]
     /// asks it.
     ///
-    /// The frame states the number (`DecideRequest.named_worker`). The
+    /// The frame states the number (`DecideRequest.named_worker`). It
+    /// holds a pair on each side whose profile is the plain hash ring, and
+    /// a frame of one list where the profile that decides it is: under any
+    /// other profile the controller decides the frame as one that states
+    /// no number. The
     /// controller counts it over its own list, from 0 and in that list's
     /// order, among the workers this gateway can be sent to: by its reach
     /// and wires, its standing vetoes, and each worker's own test of being

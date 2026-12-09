@@ -276,8 +276,9 @@ impl Checked {
             no_ticket: !holds,
             // Kept as the frame states it, whatever the frame's phase: a
             // bound frame's decision reads it where the spec names a
-            // target source, over one list, a pair's two or an encode
-            // request's three.
+            // target source, over one list only if its profile is the
+            // plain hash ring, and on each side of a pair that reads it,
+            // an encode request's pair too.
             named: request.named_worker,
             demands,
             // Kept as the frame states it, whatever the frame's phase: the

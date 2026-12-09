@@ -630,14 +630,16 @@ impl KeySources {
         self.target.is_some()
     }
 
-    /// The number a request names its worker by, under the block's target
-    /// source: `Some(None)` where the request names a worker and its text
-    /// is no number, so it reaches no worker of any list. `None` where the
-    /// request names no worker: the block has no target source, or the
+    /// The number a request carries under the block's target source:
+    /// `Some(None)` where its text is no number, so it reaches no worker of
+    /// any list. `None` where the block has no target source, or the
     /// request carries no text under its header, a value that is empty or
     /// not visible ASCII among them. A number is decimal digits, with one
     /// `+` ahead of them or none. Which workers it counts, and so which
-    /// worker it reaches, is its reader's to say.
+    /// worker it reaches, is its reader's to say. So is whether it holds
+    /// the request: the engine's own call names a worker by it only where
+    /// the profile that decides the request is the hash ring keyed by no
+    /// prefix.
     pub fn target<'a>(&self, header: impl Fn(&str) -> Option<&'a [u8]>) -> Option<Option<u32>> {
         self.target_by(&header)
     }

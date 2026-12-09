@@ -1,9 +1,8 @@
-//! The cases of a frame whose request names its worker by a number
-//! (`DecideRequest.named_worker`): its ask [`decide`](super::decide) as a
-//! deciding thread asks it, under the stock hash ring document, whose
-//! view names a target source, and
-//! [`decide_alone`](super::decide_alone) for a frame that stands alone. A
-//! pair's frame has its cases in a file of their own.
+//! Frames that state a worker's number (`DecideRequest.named_worker`).
+//! A deciding thread asks [`decide`](super::decide) or, for a frame that
+//! stands alone, [`decide_alone`](super::decide_alone). The plain ring
+//! holds a frame to its number where the view names a target source.
+//! A pair's frame has its cases in a file of their own.
 
 use std::{
     collections::BTreeSet,
@@ -378,17 +377,19 @@ fn a_number_is_not_read_under_a_view_that_names_no_target_source() {
     assert_eq!(named(None).len(), 4);
 }
 
-/// Long and short frames take different bindings and read the same
-/// target from the view. Each goes to the worker at its number. A number
-/// past the workers sheds it under `target-worker`.
+/// Long and short frames take different bindings under one target source.
+/// The ring holds a long frame to its worker and sheds one past the list.
+/// Short frames take the rotation's turns whatever number they state.
 #[test]
-fn a_frames_number_is_read_under_either_binding_its_own_facts_find() {
+fn a_frames_number_holds_it_where_its_own_facts_find_the_ring() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"routing_key":{"sources":[{"header":"x-talk"},
           {"header":"x-smg-target-worker","target":true}]}},
-        "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "profiles":{
+          "ring":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"},
+          "turns":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns"},
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"ring"},
           {"match":{"model":"*"},"profile":"turns"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let catalog = StageRegistry::builtin().keying_by_binding();
@@ -407,26 +408,35 @@ fn a_frames_number_is_read_under_either_binding_its_own_facts_find() {
     let members = ["s0", "s1", "s2", "s3"].map(member);
     let order = list_order(&objects, Role::Single, &members);
     let now = Instant::now();
-    // Sixteen frames of `tokens` token ids that name `number`, answered.
-    let sixteen = |tokens: u32, number: u32| -> Vec<Decision> {
-        let turns = (1..=16).map(|n| {
-            let mut frame = naming(frame_for(PAIRED, n, u64::from(n)), number);
-            let facts = frame.facts.as_mut().expect("the frame's facts");
-            facts.prompt_tokens = tokens;
-            served(&store, &objects, frame, GATEWAY, (now, now), None)
-        });
-        turns.collect()
+    let reached = |id: u8, tokens: u32, number: Option<u32>| {
+        let mut frame = frame_for(PAIRED, id, u64::from(id));
+        frame.named_worker = number;
+        let facts = frame.facts.as_mut().expect("the frame's facts");
+        facts.prompt_tokens = tokens;
+        reached_by(&served(&store, &objects, frame, GATEWAY, (now, now), None))
     };
-    for tokens in [8, 7] {
+    for id in 1..=16 {
         for (place, &worker) in (0..).zip(&order) {
-            let frames = sixteen(tokens, place);
-            let held = frames.iter().all(|answer| first(answer) == Some(worker));
-            assert!(held, "{tokens} tokens, names {place}");
+            assert_eq!(reached(id, 8, Some(place)), Ok(worker), "{id}, {place}");
         }
-        let past = sixteen(tokens, 4);
-        let missed = past.iter().all(|answer| shed_of(answer) == MISSED);
-        assert!(missed, "{tokens} tokens, past the workers");
+        assert_eq!(reached(id, 8, Some(4)), Err(MISSED), "{id}");
     }
+
+    let turns = |number| -> Vec<_> {
+        (1..=16)
+            .map(|id| reached(id, 7, number).expect("a turn"))
+            .collect()
+    };
+    let plain = turns(None);
+    let start = order.iter().position(|&id| id == plain[0]);
+    let start = start.expect("a member");
+    for (turn, &worker) in plain.iter().enumerate().skip(1) {
+        assert_eq!(worker, order[(start + turn) % order.len()]);
+    }
+    for number in 0..4 {
+        assert_eq!(turns(Some(number)), plain, "{number}");
+    }
+    assert_eq!(turns(Some(4)), plain, "a number past the list");
 }
 
 /// A frame that stands alone at a side's phase counts over the list of its

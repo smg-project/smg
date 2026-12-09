@@ -733,10 +733,11 @@ impl AppliedSpec {
     /// bindings one request can be taken by to one key. So a host that
     /// reads by this call under such a document states each request's key.
     ///
-    /// A bound request reads its worker's number from the spec's target
-    /// header ([`KeySources::target`]). The host first looks up the
-    /// binding by model, then by the request's facts if the model alone
-    /// cannot answer. A request that finds no binding reads no source.
+    /// A bound request reads the spec's target header
+    /// ([`KeySources::target`]), and its profile decides whether the number
+    /// holds it. The host first looks up the binding by model, then by the
+    /// request's facts if the model alone cannot answer. A request that
+    /// finds no binding reads no source.
     #[must_use]
     pub fn key_sources_for(&self, model: &str, phase: Phase) -> Option<&KeySources> {
         match self.engine.binding_position(model, phase) {

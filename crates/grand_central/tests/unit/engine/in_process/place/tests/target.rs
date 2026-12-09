@@ -1,10 +1,11 @@
-//! The cases of a single request that names its worker. A pair's stand
-//! with the pair's cases ([`super::pair`]).
+//! The cases of a single request that names its worker, and of one that
+//! carries the target header under a profile that reads no number. A
+//! pair's stand with the pair's cases ([`super::pair`]).
 
 use super::*;
 use crate::{
     engine::in_process::place::target::{reached, Reached},
-    policies::consistent_hashing::target_source,
+    policies::consistent_hashing::{self, target_source},
 };
 
 /// The header the stock hash ring document names as its target source.
@@ -48,6 +49,17 @@ fn naming(name: &str) -> &'static InProcess {
     document.generation = 1;
     names_target(&mut document);
     hosted(engine_of(&document))
+}
+
+/// [`names_target`], with the plain ring's scorer in each profile of the
+/// document: the number holds a request whose profile scores by it,
+/// whatever picks behind it. The profile keeps its own picker, which
+/// hears each decision.
+fn names_target_on_a_ring(document: &mut PolicySpec) {
+    names_target(document);
+    for profile in document.profiles.values_mut() {
+        profile.score = consistent_hashing::profile().score;
+    }
 }
 
 /// A request's headers that count how often the target header is read,
@@ -283,14 +295,15 @@ fn the_number_counts_among_the_workers_the_routes_rule_takes() {
     assert_eq!(asked.borrow().len(), 6, "each worker once, and no pick");
 }
 
-/// A request that names its worker keeps that worker's one place under a
-/// picker that takes turns too. Its call holds the place from ahead of its
-/// first ask, and the hold such a picker lays on a ruled request keeps
-/// what a call holds: the rule is asked of the count's workers and of the
-/// pick, and of the list at no other time. Four requests that name the
-/// second worker their rule takes all go to it.
+/// A request that carries the target header under a profile that reads
+/// no key names no worker: the profile's pick stands. Under the stock
+/// rotation with the target source in its view, a number in the list,
+/// one past it, a text that is no number and no header at all take the
+/// list's turns together, and none is shed. The header is read once a
+/// call. Under a route's rule the turns run among the workers the rule
+/// takes: it is asked of the list and of the pick, as for any request.
 #[test]
-fn a_named_worker_keeps_its_place_under_a_picker_that_takes_turns() {
+fn requests_with_the_target_header_take_the_lists_turns() {
     let engine = naming("round_robin");
     let list = pool(6);
     let members = PublishedList::new(Arc::clone(&list));
@@ -300,18 +313,37 @@ fn a_named_worker_keeps_its_place_under_a_picker_that_takes_turns() {
         asked.borrow_mut().push(worker_id(worker));
         worker_id(worker) != id(1) && worker_id(worker) != id(2)
     };
-    let headers = [(TARGET, "1")];
-    let request = PlaceRequest {
-        headers: &headers,
-        admits: Some(&admits),
-        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-    };
-    let calls: Vec<_> = [0, 1, 2, 3, 3].map(id).to_vec();
-    for turn in 0..4 {
-        asked.borrow_mut().clear();
-        let placed = engine.place(&request).map(|placement| placement.id());
-        assert_eq!(placed, Ok(id(3)), "turn {turn}");
-        assert_eq!(*asked.borrow(), calls, "turn {turn}: the count, the pick");
+    let carried: &[&[(&str, &str)]] =
+        &[&[], &[(TARGET, "1")], &[(TARGET, "6")], &[(TARGET, "one")]];
+    for ruled in [false, true] {
+        let places: &[usize] = if ruled {
+            &[0, 3, 4, 5]
+        } else {
+            &[0, 1, 2, 3, 4, 5]
+        };
+        let mut next = None;
+        for &fields in carried.iter().cycle().take(2 * list.len()) {
+            asked.borrow_mut().clear();
+            let headers = Counted::of(fields);
+            let request = PlaceRequest {
+                headers: &headers,
+                admits: ruled.then_some(&admits),
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+            };
+            let placed = engine.place(&request).expect("a turn");
+            let at = places.iter().position(|&at| id(at) == placed.id());
+            let at = at.expect("a worker the request can take");
+            if let Some(next) = next {
+                assert_eq!(at, next, "{fields:?}");
+            }
+            next = Some((at + 1) % places.len());
+            assert_eq!(headers.reads.get(), 1, "{fields:?}");
+            if ruled {
+                let mut calls: Vec<_> = (0..list.len()).map(id).collect();
+                calls.push(placed.id());
+                assert_eq!(*asked.borrow(), calls, "{fields:?}");
+            }
+        }
     }
 }
 
@@ -421,7 +453,7 @@ fn a_list_refused_at_the_count_is_answered_a_fault() {
 /// A request whose header's text is no number, or whose number is past
 /// the workers it can be sent to, is shed with no endpoint under
 /// `target-worker`, and no decision is made for it: the picker hears
-/// nothing.
+/// nothing. Its profile scores by the plain ring, so the number holds it.
 ///
 /// The classic policy misses a text it cannot read as a number and a
 /// number outside its workers
@@ -429,7 +461,7 @@ fn a_list_refused_at_the_count_is_answered_a_fault() {
 /// no other worker (`:191`).
 #[test]
 fn a_number_that_reaches_no_worker_is_shed_with_no_decision() {
-    let (engine, heard, _) = in_order_edited(false, names_target);
+    let (engine, heard, _) = in_order_edited(false, names_target_on_a_ring);
     let list = pool(6);
     let members = PublishedList::new(Arc::clone(&list));
     let shed = |named: &str| {
@@ -528,7 +560,7 @@ fn where_no_worker_can_be_sent_to_the_request_leaves_its_workers_hold() {
 /// (`model_gateway/src/policies/consistent_hashing.rs:156-160`).
 #[test]
 fn a_named_worker_that_cannot_take_the_request_after_all_is_shed() {
-    let (engine, heard, _) = in_order_edited(false, names_target);
+    let (engine, heard, _) = in_order_edited(false, names_target_on_a_ring);
     let list = pool(6);
     let members = PublishedList::new(Arc::clone(&list));
     let third = worker_id(list[2].as_ref());
@@ -603,37 +635,6 @@ fn a_retry_that_names_its_worker_is_handed_it_again() {
     };
     let placement = engine.place(&retry).expect("a placement");
     assert!(Arc::ptr_eq(&placement.worker, &list[5]));
-}
-
-/// A request that names its worker is never plain: under a document whose
-/// one pick decides a plain request with no request made, it is made and
-/// held to its place. Sixteen requests that name one place all go there,
-/// and sixteen that name none rotate over the list.
-#[test]
-fn a_request_that_names_its_worker_is_not_plain() {
-    let engine = naming("round_robin");
-    let list = pool(8);
-    let members = PublishedList::new(Arc::clone(&list));
-    let headers = [(TARGET, "5")];
-    let named = PlaceRequest {
-        headers: &headers,
-        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-    };
-    let plain = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
-    for turn in 0..16 {
-        let placement = engine.place(&named).expect("a placement");
-        assert!(Arc::ptr_eq(&placement.worker, &list[5]), "turn {turn}");
-    }
-    let rotated = (0..16).map(|_| engine.place(&plain).expect("a placement").id());
-    let rotated: BTreeSet<WorkerId> = rotated.collect();
-    assert_eq!(rotated.len(), 8, "a request that names none rotates");
-
-    let held = Made {
-        places: Some(&[5]),
-        ..Made::new(engine, &named, &[])
-    };
-    assert!(held.plain().is_none(), "held to a place");
-    assert!(Made::new(engine, &named, &[]).plain().is_some());
 }
 
 /// The target header is read once a call, ahead of the call's decision,

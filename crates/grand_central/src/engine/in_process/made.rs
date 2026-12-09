@@ -769,7 +769,7 @@ impl<'r, 'a> Made<'r, 'a> {
     /// own prefill has moved the record since. So the decode's decision
     /// finds the binding that the pair's first decision found.
     ///
-    /// A request that carries a number under the spec's target source
+    /// A request that names its worker by the spec's target source
     /// is asked no list either ([`Self::carries_number`]). It states the
     /// count zero. Its whole prompt found a binding before the number
     /// was read. With no estimate, the same binding decides the request.
@@ -800,7 +800,7 @@ impl<'r, 'a> Made<'r, 'a> {
             WorkerLists::Encode(lists) => Some(lists.pair.prefill),
             WorkerLists::None => None,
         };
-        // A request that carries its binding's number is asked no list.
+        // A request that names its worker by number is asked no list.
         let lent = lent.filter(|_| !(spec.names_target() && self.carries_number(spec)));
         let members = lent.and_then(|lent| self.engine.members_under(spec, lent));
         let held = members.map_or(0, |members| {

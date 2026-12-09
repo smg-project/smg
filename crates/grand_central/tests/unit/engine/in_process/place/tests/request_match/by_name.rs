@@ -189,16 +189,12 @@ fn one_estimate_stands_for_a_named_requests_call_beside_a_target_source() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A request that names its profile and its worker takes no estimate. The
-/// binding that its whole prompt finds says whether its name counts, and
-/// the view supplies its number. Here the binding of cold prompts lets a
-/// request name its profile, and a worker's events store the prompt whole.
-/// With no number the request is estimated at nothing: it is the locked
-/// binding's, whatever it names. With a number it is decided by the
-/// profile it names, under the first binding, on the worker its number
-/// counts.
+/// A target header leaves the estimate in force under a profile with no
+/// ring. A worker holds the prompt whole. With or without the header the
+/// estimate finds the locked warm binding. Its rotation places the
+/// request even when the number is past the list.
 #[test]
-fn a_named_request_that_names_its_worker_is_matched_by_its_whole_prompt() {
+fn a_named_request_with_the_target_header_follows_its_estimated_binding() {
     let (engine, index) = named_by_estimate(ALLOWED, "", NUMBERED);
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
@@ -208,7 +204,8 @@ fn a_named_request_that_names_its_worker_is_matched_by_its_whole_prompt() {
         named(engine, &members, None, &long, "held"),
         ("warm", Some(1))
     );
-    for (turn, number) in ["3", "0", "1"].into_iter().enumerate() {
+    let mut turns = Vec::new();
+    for (turn, number) in ["3", "0", "1", "4"].into_iter().enumerate() {
         let id = format!("numbered-{turn}");
         let carried = [(TARGET, number)];
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
@@ -216,14 +213,13 @@ fn a_named_request_that_names_its_worker_is_matched_by_its_whole_prompt() {
         request.request_id = Some(&id);
         request.headers = &carried;
         let placed = engine.place_overriding(&request, b"turns");
-        let placed = placed.expect("a placement");
-        let taken = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placed.worker);
-        let at = list.iter().position(taken);
+        let (at, profile) = overriding::went(&list, placed);
+        turns.push(at);
         let record = engine.explained(id.as_bytes());
         let binding = record.expect("the decision is kept").binding;
-        let named = ("turns", Some(0), number.parse().ok());
-        assert_eq!((placed.profile, binding, at), named, "{number}");
+        assert_eq!((profile, binding), ("warm", Some(1)), "{number}");
     }
+    assert!(overriding::rotates(&turns), "{turns:?}");
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 

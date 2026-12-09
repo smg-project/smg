@@ -107,10 +107,12 @@ async fn the_frame_states_the_request_as_a_controller_reads_it() {
 }
 
 /// The stock hash ring's view names a target source. The frame states
-/// the number the request names its worker by.
+/// the number the request carries, whatever profile decides it: under
+/// the stock rotation with the same source in its view, the frame states
+/// the number too. Its controller says whether the profile reads it.
 #[tokio::test(start_paused = true)]
 async fn the_frame_states_the_number_a_request_names_its_worker_by() {
-    let mut peer = Peer::new(2);
+    let mut peer = Peer::new(3);
     peer.read_hello().await;
     let host = Host::of(preset("consistent_hashing"), 3, &peer);
     assert!(host.engine.spec().names_target());
@@ -126,6 +128,17 @@ async fn the_frame_states_the_number_a_request_names_its_worker_by() {
         ..host.request()
     };
     assert_eq!(host.frame(&mut peer, &unnamed).named_worker, None);
+
+    let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
+    target::names_target(&mut document);
+    let turns = Host::of(engine_of(&document), 3, &peer);
+    assert!(turns.engine.spec().names_target());
+    let carried = PlaceRequest {
+        request_id: Some("\u{3}"),
+        headers: &headers,
+        ..turns.request()
+    };
+    assert_eq!(turns.frame(&mut peer, &carried).named_worker, Some(2));
 }
 
 /// The frame of a request that lends its host's ring states the places

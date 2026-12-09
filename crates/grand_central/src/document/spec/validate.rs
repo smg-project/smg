@@ -1066,9 +1066,10 @@ const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the re
 /// binding of which matches by a request's estimated uncached tokens
 /// ([`matches_estimate`]) that binding is the one the request's whole
 /// prompt finds: the number is read ahead of the call's one estimate, and
-/// a request that carries it takes none. A source that the estimate
-/// could choose where the whole prompt finds no binding stays refused, by
-/// its own path and in words of its own ([`check_estimated_targets`]).
+/// a request that names its worker by it takes none. A source that the
+/// estimate could choose where the whole prompt finds no binding stays
+/// refused, by its own path and in words of its own
+/// ([`check_estimated_targets`]).
 ///
 /// The shadow of a binding of one profile is taken: the engine asks it of
 /// a request behind the decision that finds the request's binding. One
@@ -1744,8 +1745,8 @@ fn target_of(view: &ViewSpec) -> Option<usize> {
 /// estimated uncached tokens. The number a request names its worker by is
 /// read ahead of the call's one estimate, off the key of the binding that
 /// the request's whole prompt finds: the spec's one block, whichever
-/// binding that is. A request that carries it takes no estimate, and that
-/// binding decides it.
+/// binding that is. A request that names its worker by it takes no
+/// estimate, and that binding decides it.
 ///
 /// Where a binding states an upper end of the estimate and no binding
 /// takes what it leaves ([`BesideAPair::leaves_to_none`]), a whole prompt

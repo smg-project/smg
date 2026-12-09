@@ -257,19 +257,19 @@ async fn the_start_takes_a_spec_that_matches_by_a_tenant() {
 /// and shadow on the long prompts' binding. It accepts the spec over
 /// both the stock table and a host's own. The first binding's shadow is
 /// counted once per long prompt and never for a short one. The start
-/// also takes a target source. A prompt of either size goes to the
-/// worker its number counts. A number past the workers places a long
-/// prompt nowhere.
+/// also takes a target source, read under a profile of the plain hash
+/// ring. A prompt of either size goes to the worker its number counts.
+/// A number past the workers places a long prompt nowhere.
 #[tokio::test]
 async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
     const KEY: &str = "x-smg-routing-key";
-    let keyed = |sources: serde_json::Value| {
+    let keyed = |sources: serde_json::Value, default: serde_json::Value| {
         let document: PolicySpec = serde_json::from_value(serde_json::json!({
             "apiVersion": "smg.policy/v1",
             "generation": 1,
             "view": { "routing_key": { "sources": sources } },
             "profiles": {
-                "default": { "pick": "random" },
+                "default": default,
                 "twin": { "pick": "round-robin" },
             },
             "sessions": { "sticky": { "ttl_s": 600 } },
@@ -291,7 +291,8 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
         }
     };
     for host in tables() {
-        let config = keyed(serde_json::json!([{ "header": KEY }]));
+        let random = serde_json::json!({ "pick": "random" });
+        let config = keyed(serde_json::json!([{ "header": KEY }]), random);
         let app = build_app_context(&ServerConfig::minimal(config), host)
             .await
             .expect("the gateway accepts the view's key beside the shadow");
@@ -333,7 +334,9 @@ async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
         { "header": "x-smg-target-worker", "target": true },
     ]);
     for host in tables() {
-        let config = keyed(named.clone());
+        // The number holds a request whose profile is the plain hash ring.
+        let ring = serde_json::json!({ "score": ["consistent-hash"], "pick": "best" });
+        let config = keyed(named.clone(), ring);
         let app = build_app_context(&ServerConfig::minimal(config), host)
             .await
             .expect("the gateway reads the view's target source");

@@ -102,17 +102,19 @@ fn a_key_of_the_matched_header_leaves_its_lineage() {
 }
 
 /// A target source stands in a key under a match by the model alone, over
-/// the catalog that keys by the binding too, and is read as before: a
-/// request that names a worker by its number goes to that worker, and one
-/// that names none takes the list's turns. A document that matches by a
-/// fact of the request has cases of its own (`targets`).
+/// the catalog that keys by the binding too, and is read as before: under
+/// the plain hash ring a request that names a worker by its number goes
+/// to that worker, and one that names none keeps its key's one owner. A
+/// document that matches by a fact of the request has cases of its own
+/// (`targets`).
 #[test]
 fn a_target_source_under_a_match_by_the_model_alone_places_as_before() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"},
           {"header":"x-smg-target-worker","target":true}]}},
-        "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
-        "bindings":[{"match":{"model":"*"},"profile":"turns"}]}"#;
+        "profiles":{"ring":{"filter":["healthy"],"score":["consistent-hash"],
+          "pick":"best"}},
+        "bindings":[{"match":{"model":"*"},"profile":"ring"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let engine = keyed_by_binding(&document, StageRegistry::builtin());
     let list = pool(4);
@@ -130,6 +132,9 @@ fn a_target_source_under_a_match_by_the_model_alone_places_as_before() {
         let named = [("x-smg-target-worker", number)];
         assert_eq!(placed(&named).to_string(), number);
     }
-    let turns: BTreeSet<usize> = (0..4).map(|_| placed(&())).collect();
-    assert_eq!(turns.len(), 4);
+    let keyed = [("x-talk", "t-1")];
+    let owner = placed(&keyed);
+    for turn in 0..4 {
+        assert_eq!(placed(&keyed), owner, "turn {turn}: the key's owner");
+    }
 }

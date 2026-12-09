@@ -158,13 +158,14 @@ Four kinds of frame do: a single request's, one that stands alone at a side's ph
 When a binding takes the request, its host reads the number from the spec's target header (section 8.2).
 A text that is no number crosses as the widest number, which reaches no worker.
 If the controller's spec names a target source and a binding takes the frame, the controller counts by the same function.
+A frame of one list is counted only where the profile for its phase is the plain hash ring: under any other profile the controller decides it as one that states no number.
 
 For a frame decided over one list it counts from 0 and in the order of its own list, over the workers the asking gateway can be sent to.
 Those are the places the gateway may take by its reach and its wires, that none of its standing vetoes holds back, and whose worker object is available by its own test.
 The frame's one decision is held to the worker the number reaches.
 The request goes to that worker or is shed with no endpoint, under `target-worker`: where the number reaches no worker, or that worker cannot take the request after all.
 Where the gateway can be sent to no worker of the list, the request is decided as one that names none, and carries neither its session key nor its client's key.
-It reads no place its frame states either: under `prefix_hash` the controller's own ring places its prompt.
+It reads no place its frame states either.
 
 A frame that states no number is decided as it was, and the frame of a host older than the field states none.
 

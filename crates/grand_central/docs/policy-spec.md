@@ -1126,7 +1126,7 @@ Every other `chat-` request uses `warm`: a short prompt, and a long one that a w
   Every decision of that call reads the same number.
   A retry is a new call and takes a new estimate.
 
-- A request that carries a number under the spec's target entry takes no estimate.
+- A request that names its worker by the spec's target entry takes no estimate.
   Every decision of its call is matched by its whole prompt.
 
 - A request that an admission holds keeps the depth its estimate read with its ticket: the blocks of its prompt that a worker held.
@@ -2079,6 +2079,9 @@ bindings:
 - The header hands no key.
   Its value is a number that counts the workers that can take the request when it arrives, from 0 and in the order of the request's list.
 
+- The number holds a request only where the profile that decides it scores by `consistent-hash` with no `prefix_tokens`.
+  Under any other profile the header is carried for nothing: the request names no worker, and its profile places it.
+
 - For this count a worker can take the request where it is ready and under no veto.
   It also meets the hard demands its role is held to, and passes its host's rule for the route.
 
@@ -2096,7 +2099,7 @@ bindings:
 
 - A block with no plain entry is refused, so a target entry stands beside one of the one to eight.
 
-- It is read for a request a program places in its own process: a single request, and each side of a pair whose profile scores by `consistent-hash` with no `prefix_tokens`.
+- It is read for a request a program places in its own process: a single request, and each side of a pair, whose profile scores by `consistent-hash` with no `prefix_tokens`.
 
 - A request placed with an encode side, under `epd`, names its pair's workers by it, on each side that reads it, and no encoder.
 
@@ -2229,14 +2232,14 @@ A spec that [matches on a fact of the request](#what-a-match-on-the-request-chan
   [Sessions](#sessions) names the hosts that take such rules.
 
 - A target entry is taken with the block.
-  The number is read by the spec's one entry, whichever binding takes the request.
+  The number is read by the spec's one entry, whichever binding takes the request, and holds the request where that binding's profile reads it.
 
 - Where a binding of the spec matches by `match.uncached_tokens`, the number is read ahead of the request's estimate.
 
-- A request that carries the number takes no estimate there: each of its decisions is matched by its whole prompt.
+- A request that names its worker by the number takes no estimate there: each of its decisions is matched by its whole prompt.
   No limit reads that estimate: a load limit of `sent.uncached_tokens` sizes such a request by its own rule, as it sizes any other.
 
-- A request that carries no number is decided by its one estimate, as under any other spec.
+- A request that names no worker is decided by its one estimate, as under any other spec.
 
 - A target entry is refused there beside a binding whose `max` leaves requests that no later binding takes.
   A whole prompt over that `max` finds no binding, and the estimate could still give the request to that one.

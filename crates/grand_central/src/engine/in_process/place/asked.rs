@@ -297,9 +297,10 @@ impl InProcess {
     ///   ([`PlaceRequest::tried`]), each by the id of its record: the one
     ///   `objects` holds for the worker of that id in the request's list,
     ///   or in either of a pair's two;
-    /// - the number the request names its worker by, under a document
-    ///   that names a target source. An encode request's frame
-    ///   states its items, and no number.
+    /// - the number the request carries under the spec's target source,
+    ///   whatever profile decides it: the controller says whether it
+    ///   holds the request. An encode request's frame states its items,
+    ///   and no number.
     ///
     /// The future this call answers holds the frame and nothing of
     /// `request`: it is [`Send`] where the request is not. It sends the
@@ -870,14 +871,16 @@ fn frame<G: Generation>(
     // A request reads no target header if the spec names none or if no
     // binding takes it. Otherwise the host's own call reads the same
     // header for the number, and the binding's place is answered
-    // beside it where the request found it. A fault of that lookup states
-    // no cause: the call asks nobody, and the host's own engine answers the
-    // request.
+    // beside it where the request found it. The frame states the number as
+    // the request carries it: its controller says whether the profile
+    // that decides the frame reads it, as it says which sides of a pair
+    // do. A fault of that lookup states no cause: the call asks nobody,
+    // and the host's own engine answers the request.
     let names = |own: Loaded<'static, '_>| {
         if !own.document.spec.names_target() {
             return Ok(None);
         }
-        target::number(own, request).map_err(|_| None::<DecisionUnavailable>)
+        target::stated(own, request).map_err(|_| None::<DecisionUnavailable>)
     };
     // No frame of an encode request states the number: the host's engine
     // holds the pair of one that names its worker to that worker.

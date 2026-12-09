@@ -334,13 +334,20 @@ fn an_id_is_issued_behind_every_source_of_the_key() {
 /// whose target's header hands a session's key too, the id is asked under
 /// the next header of the key. The request that brings it back there names
 /// no worker and follows its pin. Under the target's header an id is no
-/// number, and a request that bears one there reaches no worker.
+/// number, and a request that bears one there reaches no worker: the
+/// binding's profile is the plain hash ring, whose requests the number
+/// holds.
 #[test]
 fn an_issued_id_comes_back_under_no_header_that_names_a_worker() {
     let list = pool(8);
     let members = PublishedList::new(Arc::clone(&list));
+    let mut document = spec(r#""sessions": { "inflight_cap": 65535, "issue_session_id": true }"#);
+    let key = serde_json::from_str(BESIDE_A_TARGET).expect("the routing key parses");
+    document.view.routing_key = Some(key);
+    let ring = crate::policies::consistent_hashing::profile();
+    document.profiles.insert("turns".to_owned(), ring);
     let stated = Stated {
-        engine: issuing_by(BESIDE_A_TARGET),
+        engine: issuing(&document),
         list: &list,
         members: &members,
         request_id: None,

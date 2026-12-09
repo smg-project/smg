@@ -25,7 +25,7 @@ use tokio::time::sleep;
 
 use crate::{
     document::spec::{
-        Admission, AppliedSpec, FilterSpec, KeySourceSpec, PolicySpec, RoutingKeySpec, TenantSpec,
+        Admission, AppliedSpec, FilterSpec, PolicySpec, TenantSpec,
     },
     engine::{
         decision::Targets,
@@ -40,7 +40,6 @@ use crate::{
         view::{Candidate, Phase, RequestFacts, WireModes},
         PairAdmission, PairLists, PartnerClasses, PlaceRequest,
     },
-    policies::consistent_hashing::target_source,
     stages::{pickers::push_drawn, registry::StageRegistry, Lifecycle},
     store::GatewayId,
     tracking::{lease::Side, Placement},
@@ -1071,16 +1070,7 @@ fn a_pairs_call_that_decides_again_judges_its_pair_once() {
 #[test]
 fn a_request_that_names_its_worker_is_judged_once() {
     let load_limits = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 100 }]);
-    let mut document = stock("round_robin");
-    let keyed = KeySourceSpec {
-        header: Some("x-session".to_owned()),
-        ..KeySourceSpec::default()
-    };
-    document.view.routing_key = Some(RoutingKeySpec {
-        sources: vec![keyed, target_source()],
-        strip_lineage: false,
-    });
-    let engine = hosted(&admitting(document, 1, load_limits));
+    let engine = hosted(&admitting(stock("consistent_hashing"), 1, load_limits));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let request = PlaceRequest {

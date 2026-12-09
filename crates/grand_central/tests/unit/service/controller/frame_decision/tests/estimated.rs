@@ -42,15 +42,15 @@ type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>, Arc<KvTables>);
 /// 512 block hashes of a request, a case's whole prompt. The document is
 /// validated over the catalog that the standalone service serves under.
 fn by_estimate(held: bool) -> AppliedSpec {
-    estimating(held, "")
+    estimating(held, "", r#"{ "pick": "random" }"#)
 }
 
 /// A routing key with a target source for the view of [`estimating`].
 const NUMBERED: &str = r#", "routing_key": { "sources": [
     { "header": "x-routing-key" }, { "header": "x-target", "target": true }] }"#;
 
-/// [`by_estimate`] with `key` in the view.
-fn estimating(held: bool, key: &str) -> AppliedSpec {
+/// [`by_estimate`] with `key` in the view and `profile` under each name.
+fn estimating(held: bool, key: &str, profile: &str) -> AppliedSpec {
     let (admissions, admission) = if held {
         let admissions = r#""admissions": { "batch": {
             "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
@@ -60,13 +60,12 @@ fn estimating(held: bool, key: &str) -> AppliedSpec {
     } else {
         ("", "")
     };
-    let pick = r#"{ "pick": "random" }"#;
     let text = format!(
         r#"{{
           "apiVersion": "smg.policy/v1",
           "generation": 1,
           "view": {{ "max_block_hashes": 512{key} }},
-          "profiles": {{ "cold": {pick}, "part": {pick}, "warm": {pick} }},
+          "profiles": {{ "cold": {profile}, "part": {profile}, "warm": {profile} }},
           {admissions}
           "bindings": [
             {{ "match": {{ "model": "{BOOKED}", "uncached_tokens": {{ "min": 6144 }} }},
@@ -161,18 +160,15 @@ fn a_frame_is_decided_by_the_binding_its_estimate_finds() {
     assert_eq!(decided_under(&bed, stateless), Some(PART), "by the view's");
 }
 
-/// A frame that names its worker takes no estimate: it is decided under
-/// the binding that its whole prompt finds, where its gateway read the
-/// number. Here the view names one routing key with a target source,
-/// and the controller's index says that its one worker holds 256 blocks. A
-/// prompt of 512 blocks whose first 256 are those is estimated at 4,096
-/// tokens and goes by `part`. The same prompt with a number counts whole,
-/// at 8,192 tokens: `cold` decides it, on the worker the number counts. A
-/// number past that worker sheds the request under the name of a named
-/// worker: the number is read under such a document.
+/// A frame that names its worker under the plain ring takes no estimate.
+/// The one worker holds the first 256 of the prompt's 512 blocks. A frame
+/// with no number goes by `part` for its 4,096 uncached tokens. With a
+/// number the whole prompt of 8,192 tokens goes by `cold`. A number past
+/// the worker sheds the frame under `target-worker`.
 #[test]
 fn a_frame_that_names_its_worker_is_decided_by_its_whole_prompt() {
-    let (bed, _) = holding_a_head(estimating(false, NUMBERED));
+    let ring = r#"{ "score": ["consistent-hash"], "pick": "best" }"#;
+    let (bed, _) = holding_a_head(estimating(false, NUMBERED, ring));
     let naming = |id: u8, number: u32| {
         let mut frame = prompt_of(id, 512);
         frame.named_worker = Some(number);
