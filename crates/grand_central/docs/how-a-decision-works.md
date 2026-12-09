@@ -131,8 +131,8 @@ The gateway's answers:
 - Where every usable worker is overloaded and the binding sets `overload.shed_when_all_vetoed: true`, the answer is the overload refusal: 503 `worker_overload_protection_shed`, with `Retry-After`.
   With that setting on every binding, a request whose chosen worker became overloaded before the gateway sent it gets the same answer.
 - A pair over gRPC gets the overload refusal too, whatever the binding sets, when its decode worker frees no room for the request in time.
-- A full hold answers 429 `policy_hold_full`, as does a queue at its own `size`, and a wait that ran out answers 429 `policy_hold_timeout`.
-  Both carry `Retry-After`.
+- A full hold answers 503 `policy_hold_full`, as does a queue at its own `size`, and a wait that ran out answers 503 `policy_hold_timeout`.
+  Both carry `Retry-After`, and the status and the headers of the scheduler's `refusal` block where the spec writes one.
 - A placed request that a queue with `can_preempt` puts out ahead of its answer's head answers 503 `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
   An answer put out behind its 200 head ends there with no data frame: a stream ends with no event, and no header marks it.
 - A request over a rate limit answers 429 `policy_rate_limit_exceeded`, with `Retry-After`.

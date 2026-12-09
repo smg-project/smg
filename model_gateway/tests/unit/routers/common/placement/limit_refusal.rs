@@ -133,7 +133,7 @@ fn a_pair_a_limit_refused_is_answered_429_for_no_side() {
     let inputs = PlacementInputs::default();
     let refused = limited(3);
     let PairFailure { role, verdict } = *pair_unplaced(
-        &registry, &policies, MODEL, &pairs, None, &inputs, &refused, None, None, None,
+        &registry, &policies, MODEL, &pairs, None, &inputs, &refused, None, None, None, None,
     );
     assert_eq!(role, WorkerRole::Single);
     let answer = answer(verdict);

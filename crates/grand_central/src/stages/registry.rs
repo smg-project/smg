@@ -1022,8 +1022,9 @@ impl StageRegistry {
     /// placing call a cell that holds none
     /// (`PlaceRequest::refusal_block_kept`), reads the block beside the
     /// refusal (`PlaceRequest::refusal_block`), and answers with the
-    /// block's status and its headers. It keeps the cell of the call that
-    /// held a request, for the wait that runs out (`Turn::Waited`).
+    /// block's status and its headers. It keeps the last block that a call
+    /// wrote beside `Unplaced::Held`, for the wait that runs out
+    /// (`Turn::Waited`).
     ///
     /// A written block is for such a host: under any other, the answer
     /// would keep the host's own status and drop the block's headers. So
@@ -1031,23 +1032,17 @@ impl StageRegistry {
     /// at the block's path, under a catalog that does not say this. A
     /// place that writes no block asks no word.
     ///
-    /// The word is of the requests that the host's own engine decides. A
-    /// call that asks a controller hands no block of its controller's
-    /// answer. The standalone controller answers no request and says no
-    /// such word, whatever catalog it is handed: it refuses a written
-    /// block, as any such catalog does.
+    /// The word covers a request that the host's controller refuses too.
+    /// That answer carries no block: the call that asked names the block
+    /// off the host's own document, for the binding that the request finds
+    /// there (`InProcess::place_asked`). The standalone controller answers
+    /// no request, and says the word for the hosts that ask it: it takes a
+    /// written block, and holds two bindings that its estimate of a
+    /// request's uncached tokens tells apart to one answer of a refusal.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn answering_refusal_blocks(mut self) -> Self {
         self.answers_refusal_blocks = true;
-        self
-    }
-
-    /// The catalog less that word, whatever it was handed: the standalone
-    /// controller's ([`Self::answering_refusal_blocks`]).
-    #[cfg(feature = "controller")]
-    pub(crate) fn answering_no_refusal_blocks(mut self) -> Self {
-        self.answers_refusal_blocks = false;
         self
     }
 

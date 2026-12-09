@@ -43,35 +43,31 @@ pub(crate) fn admitting(load_limit: &str, bindings: &str) -> AppliedSpec {
         .expect("a controller's catalog takes an admission under count-only")
 }
 
-/// A controller answers no request, so it says no word of a `refusal`
-/// block, whatever catalog it is handed. Over the catalog a controller
-/// serves, a document whose admission that is on writes one is refused at
-/// the block's path, as under any host that answers by none: over the
-/// stock catalog, and over one that came saying the word.
+/// The catalog a controller serves takes a written `refusal` block, on a
+/// rate limit and on a scheduler. The controller answers no request: the
+/// gateway that asked answers by the block of its own copy of the
+/// document, which it checks over its own catalog.
 #[test]
-fn a_controllers_catalog_refuses_a_written_refusal_block() {
-    use crate::document::spec::SpecError;
-
+fn a_controllers_catalog_takes_a_written_refusal_block() {
     let document = r#"{
           "apiVersion": "smg.policy/v1",
           "generation": 1,
           "profiles": { "p": { "pick": "random" } },
-          "admissions": { "batch": { "rate_limits": [
-            { "requests_per_minute": 600, "refusal": { "status": 529 } }
-          ] } },
+          "admissions": { "batch": {
+            "rate_limits": [{ "requests_per_minute": 600, "refusal": { "status": 529 } }],
+            "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 64 }],
+            "scheduler": {
+              "retry_after_s": { "min": 1, "max": 2 },
+              "queues": [{ "priority": { "max": 0 }, "size": 8, "timeout_ms": 1000 }],
+              "refusal": { "status": 529, "headers": { "x-busy": "queue" } }
+            }
+          } },
           "bindings": [{ "profile": "p", "admission": "batch" }]
         }"#;
     let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
-    let path = "admissions.batch.rate_limits[0].refusal";
-    let said = StageRegistry::builtin().answering_refusal_blocks();
-    for handed in [StageRegistry::builtin(), said] {
-        let catalog = Controller::served_catalog(handed);
-        let refused = document.validate_in(&catalog, &[]).err();
-        assert!(
-            matches!(&refused, Some(SpecError::NotInBuild { path: at, .. }) if at == path),
-            "{refused:?}"
-        );
-    }
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let refused = document.validate_in(&served, &[]).err();
+    assert!(refused.is_none(), "{refused:?}");
 }
 
 /// What the bed's admission counted of band 0: the requests that passed,

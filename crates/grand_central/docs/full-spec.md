@@ -461,7 +461,7 @@ No release has shipped that format, so nothing reads the old layout: a spec is r
 | `rate_limits[].uncached_tokens_per_minute` and `rate_limits[].cached_tokens_per_minute` | Removed | The amounts of requests, of tokens and of output tokens stay. |
 | No key | `rate_limits[].tenants` | New: amounts of their own for named tenants. |
 | `rate_limits[].mode` and `scheduler.mode` | Removed | What is written is enforced. |
-| No key: the status of a refusal is fixed | `refusal`, with `status` and `headers`, in a rate limit, in the scheduler and in `has-capacity` | New. A queue's refusal is 503 by default, where main answers 429. |
+| `refusal`, with `status` and `headers`, in a rate limit and in the scheduler | `refusal`, in `has-capacity` too | New at the filter: main fixes the status of an overload's refusal. |
 | `load_limits`, a list | `load_limits`, a map by role | A role's limits stand under the role's name. |
 | `load_limits[].pool` | The map's key: `single`, `prefill`, `decode` or `encode` | The word `pool` goes. |
 | A load limit, added up over its pool's workers | A load limit, tested on each worker by itself | A worker that reaches any of its limits is overloaded. A spec with two limits can hold requests that it never held. |

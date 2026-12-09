@@ -25,17 +25,25 @@
 //! a refusal's amount is left ([`PlaceRequest::refusal_amount_kept`]): a
 //! host lends each call a cell that holds none, and reads it beside the
 //! refusal that a block answers. So a request that is placed pays nothing
-//! for the cell. The call that asks a controller writes no block of its
-//! controller's answer: no step of the host's own engine refused that
-//! request. Where its controller gives no answer, the host holds the
-//! request on a ticket of its own, or sheds it at the admission's cap:
-//! those are the host's own answers, and each names the scheduler's block
-//! as its own step does.
+//! for the cell.
+//!
+//! A controller's answer carries no block and names no binding: no step
+//! of the host's own engine refused that request. The call that asked
+//! names the block off the host's own document, where the request finds
+//! its binding as a decision of the host's own engine finds it
+//! ([`told_asked`]). The validator holds the bindings that a controller's
+//! estimate tells apart to one answer, so the binding that the host finds
+//! answers as the controller's does. Where its controller gives no
+//! answer, the host holds the request on a ticket of its own, or sheds it
+//! at the admission's cap: those are the host's own answers, and each
+//! names the scheduler's block as its own step does.
 
 use std::{cell::Cell, sync::Arc};
 
 use http::{HeaderName, HeaderValue, StatusCode};
 
+#[cfg(feature = "follower")]
+use super::made::Made;
 use super::{loaded::Loaded, request::PlaceRequest};
 use crate::{
     document::spec::{Admission, AdmissionMode, AdmissionRateLimit, PolicySpec, RefusalSpec},
@@ -256,6 +264,16 @@ impl Refusals {
         };
         found.map_or_else(|| self.limit.clone(), |(_, block)| block.clone())
     }
+
+    /// The block that answers a scheduler's refusal of a request of the
+    /// binding at `binding`: a full queue's, and that of a wait that ran
+    /// out. The call that asks a controller reads it so: its controller's
+    /// answer names no admission.
+    #[cfg(feature = "follower")]
+    fn of_scheduler(&self, binding: Option<u32>) -> RefusalBlock {
+        let blocks = self.at(binding);
+        blocks.map_or_else(|| self.scheduler.clone(), |blocks| blocks.scheduler.clone())
+    }
 }
 
 /// Writes the scheduler's block of the admission `admission` in the cell
@@ -343,5 +361,66 @@ fn written_in(
 ) {
     if let Some(kept) = request.refusal_block_kept {
         kept.set(Some(own.document.spec.refusals().of_limit(binding, amount)));
+    }
+}
+
+/// The place of the spec that a controller's answer refused a request at,
+/// as that answer says it.
+#[cfg(feature = "follower")]
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Asked {
+    /// A rate limit, with the amount that the controller's shed names. A
+    /// shed of a controller older than the amount's word names none.
+    Limit(Option<LimitAmount>),
+    /// The scheduler: a full queue's shed, or a ticket that the request
+    /// keeps, whose wait may run out.
+    Scheduler,
+}
+
+/// Writes in the cell that `request` lends the block that answers a
+/// controller's refusal of it at `place`
+/// ([`PlaceRequest::refusal_block_kept`]), under the document `own` reads,
+/// the host's own: the block of the admission that the request's binding
+/// names there. The controller's answer carries no block and names no
+/// binding, so the call that asked says it, and the request finds its
+/// binding as a decision of the host's own engine finds it. A request
+/// that lends no cell pays one test of that, in line.
+#[cfg(feature = "follower")]
+#[inline(always)]
+pub(super) fn told_asked(own: Loaded<'_, '_>, request: &PlaceRequest<'_>, place: Asked) {
+    if request.refusal_block_kept.is_some() {
+        told_asked_lent(own, request, place);
+    }
+}
+
+/// [`told_asked`] for a request that lends a cell: the binding is found by
+/// the facts that the request states of itself. Under a document that
+/// writes no block it is not looked up: the kind's own answers.
+#[cfg(feature = "follower")]
+#[cold]
+#[inline(never)]
+fn told_asked_lent(own: Loaded<'_, '_>, request: &PlaceRequest<'_>, place: Asked) {
+    let spec = &own.document.spec;
+    let refusals = spec.refusals();
+    let binding = refusals.written.then(|| {
+        // The band the bindings match by is the one the call decided in.
+        // The call counted its cut: this copy counts none.
+        let cut;
+        let matched = if own.cuts_bands() && !request.band_cut {
+            cut = own.cut_copy(request, false);
+            &cut
+        } else {
+            request
+        };
+        let maker = Made::new(own.object, matched, &[]);
+        let facts = maker.matched(spec);
+        spec.engine().binding_position_of(&facts, facts.phase)
+    });
+    let block = match place {
+        Asked::Limit(amount) => refusals.of_limit(binding.flatten(), amount),
+        Asked::Scheduler => refusals.of_scheduler(binding.flatten()),
+    };
+    if let Some(kept) = request.refusal_block_kept {
+        kept.set(Some(block));
     }
 }

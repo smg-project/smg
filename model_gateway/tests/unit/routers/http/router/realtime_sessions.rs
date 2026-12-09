@@ -528,19 +528,19 @@ async fn a_set_up_an_admission_holds_waits_for_its_turn_and_is_placed() {
     assert_eq!(placed.url(), A);
 }
 
-/// A set-up whose wait runs out is answered the hold's 429 under its own
+/// A set-up whose wait runs out is answered the hold's 503 under its own
 /// code, with the admission's retry hint. The session ahead of it was
 /// sent at its placement. Its send stands in the count of sends until a
 /// load report, and none comes here: the load limit reads it behind three
 /// upkeeps of the engine.
 #[tokio::test(start_paused = true)]
-async fn a_set_up_whose_wait_runs_out_is_answered_429() {
+async fn a_set_up_whose_wait_runs_out_is_answered_503() {
     let router = router(vec![worker(A, true)]);
     holding_on(&router, 50).await;
     let first = router.select_realtime_worker(MODEL, None, || None).await;
     let _first = first.expect("the load limit has room");
     let late = refusal(&router, MODEL).await;
-    assert_eq!(late.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(late.status(), StatusCode::SERVICE_UNAVAILABLE);
     let code = extract_error_code_from_response(&late);
     assert_eq!(code, placement::HOLD_TIMEOUT_CODE);
     let hint = late.headers().get(RETRY_AFTER);

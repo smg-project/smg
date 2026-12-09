@@ -327,12 +327,14 @@ impl RouterConfig {
     }
 
     /// `own`, the table a build of the host's own handed in, or the stock
-    /// one, with the gateway's four words: that it lends its ring
+    /// one, with the gateway's five words: that it lends its ring
     /// ([`StageRegistry::lending_rings`]), that it asks the engine by its
     /// placing calls alone ([`StageRegistry::asking_by_placing_calls`]),
     /// that it holds a binding's requests to its labels
-    /// ([`StageRegistry::holding_labels`]), and that it issues session ids
-    /// ([`StageRegistry::issuing_session_ids`]).
+    /// ([`StageRegistry::holding_labels`]), that it issues session ids
+    /// ([`StageRegistry::issuing_session_ids`]), and that it answers a
+    /// refused request by the `refusal` block of the place that refused it
+    /// ([`StageRegistry::answering_refusal_blocks`]).
     ///
     /// The first word is the gateway's to say. It hands the engine the model's
     /// hash ring with every request whose decision places by a ring (the
@@ -368,8 +370,15 @@ impl RouterConfig {
     /// the binding reads it from (the placement's `with_single_request`,
     /// `with_pair_request` and `insert_issued_session`).
     ///
+    /// The fifth word is a host's own to say as well. The gateway lends
+    /// each request the crate's cell for the block of a refusal, and
+    /// answers a rate limit's refusal, a full hold's and a wait that ran
+    /// out by that block: its status, and its headers added (the
+    /// placement's `refusal_answer` and `hold_ended`). So a document may
+    /// write a `refusal` block on a rate limit and on a scheduler.
+    ///
     /// The table this gateway checks a document over is
-    /// [`Self::stage_table`]'s, which says these four words first. This
+    /// [`Self::stage_table`]'s, which says these five words first. This
     /// form is kept, with its answer, for a caller outside this package.
     pub fn hosted_stages(own: Option<StageRegistry>) -> StageRegistry {
         own.unwrap_or_else(StageRegistry::builtin)
@@ -377,16 +386,18 @@ impl RouterConfig {
             .asking_by_placing_calls()
             .holding_labels()
             .issuing_session_ids()
+            .answering_refusal_blocks()
     }
 
     /// The table of stages this gateway checks a policy document over:
     /// `own`, the table a build of the host's own handed in, or the stock
     /// one, with the gateway's words. It lends its ring, asks the engine by
-    /// its placing calls alone, holds a binding's requests to its labels and
-    /// issues session ids ([`Self::hosted_stages`]). It states a request's
-    /// caller and says what a caller can be, and it hands the engine the
-    /// profile a request names. It holds a request on an admission's ticket
-    /// where its priority scheduler is off, and it judges a hold's fit.
+    /// its placing calls alone, holds a binding's requests to its labels,
+    /// issues session ids and answers a refusal by its place's `refusal`
+    /// block ([`Self::hosted_stages`]). It states a request's caller and
+    /// says what a caller can be, and it hands the engine the profile a
+    /// request names. It holds a request on an admission's ticket where its
+    /// priority scheduler is off, and it judges a hold's fit.
     ///
     /// The gateway hands the engine the profile a request names
     /// ([`StageRegistry::naming_profiles`]): the value of the request

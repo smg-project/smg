@@ -251,6 +251,7 @@ The retry hint of a refusal stays computed, and the code in the answer's body st
 A limit in `count-only` refuses nobody, so its block answers nothing and no other limit's block is held to it.
 
 A host says on its stage registry that it answers by the block: `StageRegistry::answering_refusal_blocks`.
+The SMG gateway says it, and so does the standalone service for the gateways that ask it.
 Under any other host a block in an admission that a binding names is refused.
 The refusal names the block's path: `admissions.<name>.rate_limits[N].refusal`, or `admissions.<name>.scheduler.refusal`.
 The engine hands such a host the block of the place that refused, beside the refusal: [Admissions](policy-spec.md#admissions) has the rules.

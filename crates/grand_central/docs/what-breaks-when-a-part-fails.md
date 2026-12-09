@@ -170,7 +170,7 @@ What a new leader does not keep:
 | Failed-probe counts | They start from nothing. |
 | Kept decision records | They can no longer be read. |
 | The place of a [held request](#a-held-request) whose gateway has not asked yet | Until its gateway asks, another request can go ahead of it when the workers are no longer too busy: a new arrival, or a held request that asked first. |
-| A held request's ticket at a full hold | New arrivals can fill the hold before its gateway asks: the request, if it would still wait, then gets 429 with the code `policy_hold_full`. |
+| A held request's ticket at a full hold | New arrivals can fill the hold before its gateway asks: the request, if it would still wait, then gets 503 with the code `policy_hold_full`. |
 
 In the minute that a budget takes to refill, a tenant can spend five budgets with no `burst_s` written, as [after a restart](#the-controller-restarts).
 Requests that ask more than one gateway's `share` of a budget can raise that sum, as the same list says.
@@ -237,8 +237,8 @@ The controller tells the gateway when a request's turn has come, and the gateway
 | The controller does not answer in time, or is not connected, for a new request in a band that the gateway's own spec covers by a hold | The gateway keeps it waiting on its own ticket. Where its first ask is still out, the gateway waits for that answer. Where none is out, it asks again. |
 | The controller answers `Busy` | The gateway keeps a held request waiting, and asks again. |
 | Asking again would not help: for example, the controller's version cannot read a part of the request, or the gateway cannot read the controller's answer | It drops the ticket, and decides the request by itself. |
-| The ticket's wait runs out | The request gets 429 with the code `policy_hold_timeout`, and a `Retry-After` header. |
-| The hold is full, or a queue has as many requests as its `size` allows | The next request that would wait, or that queue's next, gets 429 with the code `policy_hold_full`. |
+| The ticket's wait runs out | The request gets 503 with the code `policy_hold_timeout`, and a `Retry-After` header. |
+| The hold is full, or a queue has as many requests as its `size` allows | The next request that would wait, or that queue's next, gets 503 with the code `policy_hold_full`. |
 
 - For a request that has a ticket, the gateway waits for the controller's answer as long as the ticket's wait has left, not 5 ms.
 - Where the gateway reaches its workers over gRPC, `--queue-timeout-secs` also bounds the request's whole wait for a worker: 60 seconds by default, counted from the request queue's permit.
@@ -252,7 +252,7 @@ The controller tells the gateway when a request's turn has come, and the gateway
 - Under a controller, that number counts the held requests of all its gateways together.
 - Each gateway also counts the requests that wait on tickets of its own, separately and up to the same number: its `smg_policy_admission_held` can read up to twice that cap.
 - Each held request uses one of its gateway's `--max-concurrent-requests` places.
-- A gateway under a controller keeps at most one request fewer than that limit waiting: the next one gets 429 `policy_hold_full`, with `Retry-After: 1`.
+- A gateway under a controller keeps at most one request fewer than that limit waiting: the next one gets 503 `policy_hold_full`, with `Retry-After: 1`.
 
 ## A worker fails
 

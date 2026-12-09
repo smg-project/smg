@@ -516,7 +516,9 @@ Such a request is in no load limit from that decision to its send.
 The counts are `passed`, `held`, `full` and `closed`, and `band-full` where a queue is at its own `size` while the scheduler has room.
 
 An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
-A full hold answers 429 under `policy_hold_full`, and a wait that ran out 429 under `policy_hold_timeout`, each with `Retry-After`.
+A full hold answers 503 under `policy_hold_full`, and a wait that ran out 503 under `policy_hold_timeout`, each with `Retry-After`.
+The scheduler's `refusal` block states another status for both, and headers.
+
 A shutdown answers each held request 503 under `server_shutting_down`.
 A placed request that a queue with `can_preempt` puts out ahead of its answer's head answers 503 under `policy_preempted`, with `X-SMG-Preempted: true` and `Retry-After: 1`.
 An answer put out behind its 200 head ends there with no data frame: a stream ends with no event, and no header marks it.
@@ -627,13 +629,15 @@ refusal:
 
 The engine hands the block to the request's host beside the refusal, and the host answers by it.
 The host lends each placing call a cell that holds none, `PlaceRequest::refusal_block_kept`, and reads the block with `PlaceRequest::refusal_block`.
-It keeps the cell of the call that held a request, for the wait that runs out.
+It keeps the last block that a call wrote beside a ticket, for the wait that runs out.
 
 A limit's refusal reads the block of the limit whose amount had no room.
 A request that the scheduler holds reads the scheduler's block with its ticket, for the refusal that its wait may end in.
 A place that writes no block hands its own status and no header.
 A request that another place refuses reads none: a host reads the block behind the refusal that it answers.
-A request that a controller refuses reads none either: a controller says no such word, and refuses a spec that writes a block.
+
+A controller's refusal carries no block: the host that asked reads the block off its own copy of the spec, for the binding that its request finds there.
+So a controller holds two bindings that its estimate of a request's uncached tokens tells apart to one answer, and refuses the later one's `admission` where they answer apart.
 
 A host that answers by the block says `answering_refusal_blocks` on its catalog: [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog).
 Under any other host the validator refuses a block in an admission that a binding names, at the block's path.
@@ -1199,11 +1203,18 @@ It reads the frame's block hashes in its own index of cache events, over its own
 - So two bindings that the estimate tells apart name the same key sources, and their profiles read a hash ring alike or not at all.
   The controller refuses a spec where they differ, by the later binding's `routing_key`, `sessions` or `profile`.
 
+- Two such bindings answer a refusal alike: by status and headers, for each amount that an `enforce` limit of either states, and for the scheduler.
+  The gateway answers by the block of the binding that its estimate finds.
+  The controller refuses the later binding's `admission` where they answer apart.
+
 - Neither of two such bindings says `override: allowed`.
   The controller refuses that word by its own path, on a binding that states the field and on a later one that can take the same request.
 
 - A prompt over a binding's `max` finds no binding where its frame is made, unless a later binding takes every request.
   Such a frame states no key and no ring place, so the controller refuses a key or a hash ring's reading on that binding.
+
+- The gateway finds no binding for such a prompt either, and answers a refusal by each place's own status.
+  So the controller refuses that binding's `admission` where a block of it states another answer.
 
 - A block is of the size the frame states, which is its gateway's.
   Under a controller, set `view.block_size` to the size of your workers' cache blocks where that is not 16.

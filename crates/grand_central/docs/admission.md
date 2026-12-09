@@ -1543,9 +1543,9 @@ Under `--grand-central on`, a spec that holds meets them so:
   The gateway keeps a held one on a ticket as it keeps a pair, with an item or with none.
 
 **The HTTP answer.**
-A full hold and a wait that ran out answer 429 with `Retry-After`, each under a code of its own.
-The caller marked the request as one that may wait, so the refusal is a limit and no fault.
-The gateway's own queues answer 503 at a timeout, so this is a decision.
+A full hold and a wait that ran out answer 503 with `Retry-After`, each under a code of its own.
+The workers cannot take the request now, and the gateway's own queues answer 503 at a timeout too.
+A spec whose callers should read another status writes it in the scheduler's block, below.
 
 **The scheduler's block.**
 A scheduler may state how its refusal is answered, in a block `refusal`: a `status` from 400 to 599, and `headers` added as written.
@@ -1554,7 +1554,8 @@ It hands it with the ticket of a held request too, for the refusal that the wait
 A scheduler that writes none hands 503 and no header.
 A request that a queue with `can_preempt` puts out reads no block, and neither does one that is shed behind a close.
 The host reads the block with `PlaceRequest::refusal_block`, and says `answering_refusal_blocks` on its catalog.
-The SMG gateway does not say it: its start refuses a spec whose admission that is on writes a block, and its answer stays the 429 above.
+The SMG gateway says it: a full hold and a wait that ran out answer by the block's status and with its headers, under the same codes and with the same `Retry-After`.
+Under a controller the gateway reads the block off its own copy of the spec, for the binding that its request finds there.
 
 **At a shutdown.**
 Main already answers a request that still waits for its handler when the drain gives up: 503, under the code `server_shutting_down`.
@@ -1605,11 +1606,11 @@ A flag passes three steps, each in a release of its own:
 - **Each clock has its answer.**
   Past the first: 503 `admission_queue_timeout`.
   Past the second: 503 `selection_queue_timeout`, which the gateway does not retry.
-  Past its queue's `timeout_ms`: 429 `policy_hold_timeout`.
+  Past its queue's `timeout_ms`: 503 `policy_hold_timeout`, or the status of the scheduler's `refusal` block.
   Each carries `Retry-After`.
 
 - **A take-over changes answers.**
-  The priority scheduler's wait that ran out answers 503, and the hold's answers 429, by decision 14.
+  The priority scheduler's wait that ran out answers 503, and so does the hold's, where the scheduler's `refusal` block states no other status.
   The release that takes a row's first step says so.
 
 ## Count-only
@@ -2232,6 +2233,7 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
 14. The HTTP answer of a full hold and of a wait that ran out.
     Recommended: 429 with `Retry-After`, under two codes: `policy_hold_full` and `policy_hold_timeout`.
     The gateway's own queues answer 503 at a timeout.
+    Built since: both answer 503 too, under those codes, and the scheduler's `refusal` block states another status.
 
 15. The answer to a held request at a shutdown, and to one refused behind the close.
     Main answers a request that waits at its drain's end 503, `server_shutting_down`.

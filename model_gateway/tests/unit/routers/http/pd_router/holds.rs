@@ -3,7 +3,7 @@
 //! count is a single request over the prefill pool. Each waits in its
 //! route for its ticket's turn, with no byte sent. A prefill worker counts
 //! the count then, and both workers answer the pair. A wait that runs out
-//! answers the hold's 429.
+//! answers the hold's 503.
 
 use std::time::Duration;
 
@@ -79,15 +79,15 @@ async fn a_held_token_count_waits_for_its_turn_and_is_counted() {
     assert_eq!(sent(), 1, "the worker counts it at its turn");
 }
 
-/// A held count whose wait runs out is answered the hold's 429 under its
+/// A held count whose wait runs out is answered the hold's 503 under its
 /// own code, with the admission's retry hint. Nothing listens at its
 /// prefill worker's address: no byte is sent.
 #[tokio::test(start_paused = true)]
-async fn a_held_token_count_whose_wait_runs_out_is_answered_429() {
+async fn a_held_token_count_whose_wait_runs_out_is_answered_503() {
     let router = holding_router("http://127.0.0.1:9720", 50);
     let _ahead = ahead_of(&router);
     let late = count(&router).await;
-    assert_eq!(late.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(late.status(), StatusCode::SERVICE_UNAVAILABLE);
     let code = error::extract_error_code_from_response(&late);
     assert_eq!(code, HOLD_TIMEOUT_CODE);
     let hint = late.headers().get(RETRY_AFTER);
@@ -167,15 +167,15 @@ async fn a_held_pair_waits_for_its_turn_and_reaches_both_workers() {
     assert_eq!(sent(), (1, 1), "both workers answer it at its turn");
 }
 
-/// A held pair whose wait runs out is answered the hold's 429 under its
+/// A held pair whose wait runs out is answered the hold's 503 under its
 /// own code, with the admission's retry hint, with the prefill admission
 /// on. Nothing listens at its workers' addresses: no byte is sent.
 #[tokio::test(start_paused = true)]
-async fn a_held_pair_whose_wait_runs_out_is_answered_429() {
+async fn a_held_pair_whose_wait_runs_out_is_answered_503() {
     let router = holding_pair_router("http://127.0.0.1:9720", DECODE, 50);
     let _ahead = pair_ahead_of(&router).await;
     let late = generate(&router).await;
-    assert_eq!(late.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(late.status(), StatusCode::SERVICE_UNAVAILABLE);
     let code = error::extract_error_code_from_response(&late);
     assert_eq!(code, HOLD_TIMEOUT_CODE);
     let hint = late.headers().get(RETRY_AFTER);

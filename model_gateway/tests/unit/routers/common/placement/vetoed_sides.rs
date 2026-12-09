@@ -133,7 +133,7 @@ fn answered(
         side,
     };
     let failure = pair_unplaced(
-        registry, &policies, MODEL, &pairs, wire, &inputs, &refusal, None, None, None,
+        registry, &policies, MODEL, &pairs, wire, &inputs, &refusal, None, None, None, None,
     );
     (failure.role, kind(&failure.verdict))
 }
@@ -492,7 +492,7 @@ fn a_replaced_worker_is_asked_for_its_own_circuit_as_the_default_asks() {
             side,
         };
         let failure = pair_unplaced(
-            &registry, &policies, MODEL, &kept, None, &inputs, &refusal, None, None, None,
+            &registry, &policies, MODEL, &kept, None, &inputs, &refusal, None, None, None, None,
         );
         let read = (failure.role, kind(&failure.verdict));
         assert_eq!(read, decodes, "{side:?}");

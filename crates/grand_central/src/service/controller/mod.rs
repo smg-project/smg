@@ -461,13 +461,6 @@ impl Controller {
     /// So the validator holds through it each prefix depth to the view's
     /// blocks.
     ///
-    /// It takes a third word off: that the host answers a refused request
-    /// by the `refusal` block of the place that refused it. A controller
-    /// answers no request, and its answer to the gateway that asked
-    /// carries no status and no header. So the validator refuses through
-    /// it a written block of an admission that is on, at the block's
-    /// path, over whatever catalog it is handed.
-    ///
     /// It says of itself that its requests are made of frames. A frame
     /// states one list of ring places, by the word of the profile that
     /// decides its request (its binding's own, or the one the request
@@ -510,9 +503,19 @@ impl Controller {
     /// under `enforce` through it, over whatever catalog it is handed,
     /// on a binding of the plan `epd` too: an encode request's frame
     /// takes the pair's step where it is decided.
+    ///
+    /// It takes a written `refusal` block. The controller answers no
+    /// request: the gateway that asked answers by the block of its own
+    /// copy of the spec, for the binding that its request finds there, and
+    /// checks that copy over its own catalog. A frame's binding is found
+    /// by the controller's estimate where a binding matches by one, and
+    /// the gateway takes an estimate of its own. So the validator holds
+    /// each two bindings that the estimate tells apart to one answer of a
+    /// refusal, through this catalog.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
             .holding_requests()
+            .answering_refusal_blocks()
             .stating_tenants()
             .stating_priorities()
             .holding_labels()
@@ -523,7 +526,6 @@ impl Controller {
             .reading_no_share()
             .reading_no_holders_by_profile()
             .lending_no_rings()
-            .answering_no_refusal_blocks()
             .stating_places_by_frames()
     }
 

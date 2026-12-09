@@ -87,13 +87,14 @@ Over any other it refuses the field as not in this build.
 Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`.
 `naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests`, `answering_refusal_blocks` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
 
-The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids`, `stating_tenants` and `stating_priorities`, and `holding_requests` where its priority scheduler is off.
-It does not say `answering_refusal_blocks`, so its start refuses a spec whose admission that is on writes a `refusal` block.
+The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids`, `answering_refusal_blocks`, `stating_tenants` and `stating_priorities`, and `holding_requests` where its priority scheduler is off.
 
-The standalone service says `stating_tenants`, `stating_priorities`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids` and `holding_requests` of itself, over every catalog it is bound over.
+The standalone service says `stating_tenants`, `stating_priorities`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids`, `holding_requests` and `answering_refusal_blocks` of itself, over every catalog it is bound over.
 Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
-It answers no request itself and does not say `answering_refusal_blocks`: it refuses a spec that writes such a block too.
-A call that asks it hands no block of its answer.
+
+It answers no request itself: the host that asks it answers by the block of its own copy of the spec, and checks that copy over its own catalog.
+The service's answer carries no block, so the call that asked reads it off that copy, for the binding that the request finds there.
+So the service holds two bindings that its estimate of a request's uncached tokens tells apart to one answer of a refusal.
 
 `stating_tenants` and `stating_priorities` are said of every request the host places, under any plan.
 A pair's request and an encode request state their tenant and their band too, and a `pd-pair` or an `epd` binding matches by them.

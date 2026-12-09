@@ -96,7 +96,7 @@ use self::holds::{
 use super::{picked, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced};
 use crate::{
     engine::{
-        decision::{Decision, Target, ADMISSION_LIMIT},
+        decision::{Decision, Target, ADMISSION, ADMISSION_LIMIT},
         decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
         in_process::{
             document::InForce,
@@ -608,6 +608,35 @@ fn own<'a>(
     } else {
         engine.place_overriding(request, named)
     }
+}
+
+/// `miss`, an answer that the asked call makes for `request` with no
+/// decision of the host's own engine: its controller's refusal, or a
+/// ticket that the request keeps. Where the scheduler's `refusal` block
+/// answers it, a full queue's shed and a ticket, the block is named to
+/// the request off the host's own document in force
+/// ([`refusal::told_asked`]): the controller's answer carries none, and
+/// the host holds the spec. A limit's shed named its block where it named
+/// its amount, and no other answer writes one. A ticket that the host
+/// mints itself behind an ask with no answer, and its own shed at the
+/// admission's cap, named the block where they were made
+/// (`InProcess::asked_own`).
+///
+/// [`refusal::told_asked`]: super::super::refusal::told_asked
+#[cold]
+#[inline(never)]
+fn names_block(engine: &'static InProcess, request: &PlaceRequest<'_>, miss: Unplaced) -> Unplaced {
+    let scheduler = match miss {
+        Unplaced::Held(_) => true,
+        Unplaced::Shed { emptied_by, .. } => emptied_by == ADMISSION,
+        _ => false,
+    };
+    if scheduler {
+        let document = engine.in_force();
+        let place = super::super::refusal::Asked::Scheduler;
+        super::super::refusal::told_asked(engine.under(&document), request, place);
+    }
+    miss
 }
 
 /// The pause before a request that keeps its ticket asks again, where its
@@ -1535,7 +1564,7 @@ impl<G: Generation> Asked<'_, G> {
                     // states: the request keeps it, and asks again.
                     let kept = again.and_then(|again| engine.asked_kept(stated.id, again));
                     if let Some(kept) = kept {
-                        return Err(Unplaced::Held(kept));
+                        return Err(names_block(engine, request, Unplaced::Held(kept)));
                     }
                     // A ticket that no later ask would mend is given up
                     // by name, and so is one behind the close. One of the
@@ -1618,7 +1647,7 @@ impl<G: Generation> Asked<'_, G> {
             // answer says: a pick, a shed and a queue are each given up.
             (_, WorkerLists::Encode(lists)) if !columns_fit(lists, request.encode.as_ref()) => None,
             (Err(unplaced), _) => {
-                return Err(match held.decision() {
+                let miss = match held.decision() {
                     // The controller holds the request: a host that holds
                     // requests keeps it on the ticket. The file takes the
                     // queue's ticket from here: it files it, or gives it
@@ -1632,13 +1661,19 @@ impl<G: Generation> Asked<'_, G> {
                     // A limit's shed names the amount with no room, for a
                     // host that lent the request a cell for it. A shed of
                     // a controller older than the wire's field names none,
-                    // and the cell then reads none.
+                    // and the cell then reads none. The limit's `refusal`
+                    // block is named by that amount, off the host's own
+                    // document.
                     refused @ Decision::Shed(shed) if shed.emptied_by == ADMISSION_LIMIT => {
                         super::single::names_amount(request, refused);
+                        let document = engine.in_force();
+                        let place = super::super::refusal::Asked::Limit(shed.amount);
+                        super::super::refusal::told_asked(engine.under(&document), request, place);
                         unplaced
                     }
                     _ => unplaced,
-                });
+                };
+                return Err(names_block(engine, request, miss));
             }
             (Ok(pick), WorkerLists::Single(list)) => {
                 holds(objects, link, request, *list, pick).map(no_item)

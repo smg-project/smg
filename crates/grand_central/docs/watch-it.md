@@ -153,7 +153,7 @@ These alerts follow from what the series mean; set the thresholds for your fleet
   The line holds the request's id, the model, the pools' state and the refusal's reason, where it names one.
 - Each of the four answers writes at most 10 such lines a second for one model, and 10 for every unknown model name together.
   A line past that is counted, and the next one written carries the count as `suppressed`.
-- A 429 of a hold or of a rate limit gets no such line: the admission series count it.
+- A refusal of a hold or of a rate limit gets no such line: the admission series count it.
 - The controller warns once in a gateway's session when the failed requests that gateway decided by itself reach their cap for one worker.
   The warning names the gateway and the worker.
 - That cap is one failure fewer than the controller's own circuit breaker for the worker needs to open: four in a row by default.

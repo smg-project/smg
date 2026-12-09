@@ -7,7 +7,7 @@
 //! and its send counts as much.
 //!
 //! A wave of pairs waits in the stage and goes in turn, each at the end of
-//! the pair ahead. A wait that runs out and a full queue answer 429, each
+//! the pair ahead. A wait that runs out and a full queue answer 503, each
 //! under its own code. Behind a wave's end the limit counts nothing of it.
 
 use axum::http::StatusCode;
@@ -178,12 +178,12 @@ async fn a_wave_of_pairs_waits_for_its_prefills_tokens_and_goes_in_turn() {
 }
 
 /// A pair held by a prefill's tokens whose wait runs out is answered the
-/// hold's 429 under its own code, with the admission's retry hint, and no
+/// hold's 503 under its own code, with the admission's retry hint, and no
 /// worker. The answer ends the gateway's own retries. A ticket waits
 /// fifty milliseconds at the longest here, and the first pair keeps the
 /// prefill's tokens past them.
 #[tokio::test(start_paused = true)]
-async fn a_pair_held_by_its_prefills_tokens_whose_wait_runs_out_is_answered_429() {
+async fn a_pair_held_by_its_prefills_tokens_whose_wait_runs_out_is_answered_503() {
     let (stage, registry) = token_stage(50, 4);
     let mut first = sized(&registry, LARGE);
     let placed = stage.execute(&mut first).await;
@@ -192,18 +192,18 @@ async fn a_pair_held_by_its_prefills_tokens_whose_wait_runs_out_is_answered_429(
     let Err(late) = stage.execute(&mut held).await else {
         panic!("no turn came");
     };
-    let limit = StatusCode::TOO_MANY_REQUESTS;
-    assert_eq!(read(&late), (limit, HOLD_TIMEOUT_CODE, Some("3")));
+    let own = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(read(&late), (own, HOLD_TIMEOUT_CODE, Some("3")));
     assert!(held.state.workers.is_none(), "a refused pair has no worker");
 }
 
-/// A pair that comes behind a full queue is answered the hold's 429 under
+/// A pair that comes behind a full queue is answered the hold's 503 under
 /// its own code, with the hint, and no worker. The admission keeps one
 /// ticket here. The first pair keeps the prefill's tokens, the second
 /// takes the one ticket, and the third finds the queue full. The refusal
 /// costs the waiting pair nothing: it is placed at the first one's end.
 #[tokio::test(start_paused = true)]
-async fn a_pair_behind_a_full_queue_of_its_prefills_tokens_is_answered_429() {
+async fn a_pair_behind_a_full_queue_of_its_prefills_tokens_is_answered_503() {
     let (stage, registry) = token_stage(60_000, 1);
     let mut first = sized(&registry, LARGE);
     let placed = stage.execute(&mut first).await;
@@ -217,8 +217,8 @@ async fn a_pair_behind_a_full_queue_of_its_prefills_tokens_is_answered_429() {
     let Err(full) = stage.execute(&mut late).await else {
         panic!("the queue is full");
     };
-    let limit = StatusCode::TOO_MANY_REQUESTS;
-    assert_eq!(read(&full), (limit, HOLD_FULL_CODE, Some("3")));
+    let own = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(read(&full), (own, HOLD_FULL_CODE, Some("3")));
     assert!(late.state.workers.is_none(), "a refused pair has no worker");
 
     drop(first);

@@ -788,12 +788,17 @@ impl<'a> PlaceRequest<'a> {
     /// ([`Self::refusal_amount`]). A request that is held again under a
     /// later document reads that document's block.
     ///
-    /// The host's own engine names the block. A call that asks a
-    /// controller (`InProcess::place_asked`) writes none of its
-    /// controller's answer, a refusal or a ticket that the request keeps.
-    /// Where its controller gives no answer, the host answers the request
-    /// itself, by a ticket of its own or by a shed at the admission's cap,
-    /// and that call names the scheduler's block.
+    /// A controller's answer carries no block. The call that asked
+    /// (`InProcess::place_asked`) names it off the host's own document in
+    /// force, for the binding that the request finds there: beside its
+    /// controller's refusal under a limit, beside its full hold, and
+    /// beside a ticket that the request keeps. Where its controller gives
+    /// no answer, the host answers the request itself, by a ticket of its
+    /// own or by a shed at the admission's cap, and names the scheduler's
+    /// block of that admission. Each later ask that keeps a ticket names
+    /// the scheduler's block again, off the document in force at that
+    /// call, so a host keeps the last block that a call wrote beside
+    /// [`Unplaced::Held`].
     ///
     /// No other answer writes in the cell, and no call clears it, as the
     /// cell of a refusal's amount is left ([`Self::refusal_amount_kept`]).

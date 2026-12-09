@@ -1067,6 +1067,79 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
     assert_eq!(checked([near, ""], cold, cold), Ok(()));
 }
 
+/// A controller answers no request. The gateway that asked answers a
+/// refusal by the `refusal` block of the binding that its own estimate
+/// finds, in its own copy of the document. So a controller holds each two
+/// bindings that the estimate tells apart to one answer of a refusal: a
+/// rate limit's, by each amount that a limit in `enforce` of either
+/// states, and the scheduler's. Two that answer apart are refused by the
+/// later binding's `admission`, with the place of the earlier one. A block
+/// that writes the place's own status answers as a place that writes none,
+/// and a binding that names no admission answers by each place's own. So
+/// does the end where no binding takes the request: a binding whose
+/// estimate leaves a request to none is refused a written block by its own
+/// `admission`.
+#[test]
+fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_one_answer_of_a_refusal() {
+    // A document of two admissions, each of one limit of requests in
+    // `enforce` with what `blocks` writes behind its budget. Its first
+    // binding takes a model's requests by the estimate's `range` under the
+    // first admission, and `behind` is the binding behind it, or nothing.
+    // Its last binding takes another model's under the second admission.
+    let shaped = |blocks: [&str; 2], range: &str, behind: &str| {
+        let limited = |block: &str| {
+            let limit = format!(r#"{{ "requests_per_minute": 600, "mode": "enforce"{block} }}"#);
+            format!(r#"{{ "rate_limits": [{limit}] }}"#)
+        };
+        let [first, second] = blocks.map(limited);
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "profiles": {{ "p": {{ "pick": "random" }} }},
+              "admissions": {{ "first": {first}, "second": {second} }},
+              "bindings": [
+                {{ "match": {{ "model": "m", "uncached_tokens": {range} }},
+                  "profile": "p", "admission": "first" }},
+                {behind}
+                {{ "match": {{ "model": "n" }}, "profile": "p", "admission": "second" }}
+              ]
+            }}"#
+        );
+        serde_json::from_str::<PolicySpec>(&text).expect("a policy document")
+    };
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let checked = |blocks, range: &str, behind: &str| {
+        let checked = shaped(blocks, range, behind).validate_in(&served, &[]);
+        checked.map(|_| ()).map_err(|refusal| match refusal {
+            SpecError::NotAlikeInBuild { path, what, other } => (path, what, Some(other)),
+            SpecError::NotInBuild { path, what } => (path, what, None),
+            other => panic!("not refused by the estimate's rule: {other:?}"),
+        })
+    };
+    let what = "the answer of a refusal chosen by a request's estimated uncached tokens";
+    let (none, busy) = ("", r#", "refusal": { "status": 529 }"#);
+    let own = r#", "refusal": { "status": 429 }"#;
+    let lower = r#"{ "min": 4096 }"#;
+    let under = r#"{ "match": { "model": "m" }, "profile": "p", "admission": "second" },"#;
+    let bare = r#"{ "match": { "model": "m" }, "profile": "p" },"#;
+
+    // One answer: the same block on both, or the place's own on both.
+    assert_eq!(checked([busy, busy], lower, under), Ok(()));
+    assert_eq!(checked([none, own], lower, under), Ok(()));
+    assert_eq!(checked([none, busy], lower, bare), Ok(()));
+    let apart = || Err(("bindings[1].admission".to_owned(), what, Some(0)));
+    assert_eq!(checked([busy, none], lower, under), apart());
+    assert_eq!(checked([none, busy], lower, under), apart());
+    assert_eq!(checked([busy, none], lower, bare), apart());
+
+    // The end where no binding takes the request answers by each place's
+    // own.
+    let upper = r#"{ "max": 4096 }"#;
+    assert_eq!(checked([none, busy], upper, ""), Ok(()));
+    let alone = Err(("bindings[0].admission".to_owned(), what, None));
+    assert_eq!(checked([busy, none], upper, ""), alone);
+}
+
 /// A request's whole prompt may find no binding where its frame is made: a
 /// binding states an upper end of the estimate, and no binding takes what
 /// it leaves. That frame states no key and no place on a ring, and the

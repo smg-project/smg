@@ -639,7 +639,7 @@ async fn an_asked_set_up_is_taken_by_the_binding_its_caller_names() {
 /// controller places one, and the gateway reads no load limit for it. This
 /// spec's load limit reads a load report. The set-up takes a ticket
 /// of the gateway's own, whose turn never comes, waits its whole wait and
-/// is answered the hold's 429 with the admission's retry hint.
+/// is answered the hold's 503 with the admission's retry hint.
 #[tokio::test]
 async fn a_set_up_no_controller_answers_waits_its_whole_wait() {
     let spec = holding_spec_by(true, 300, false);
@@ -650,7 +650,7 @@ async fn a_set_up_no_controller_answers_waits_its_whole_wait() {
     let answer = router.select_realtime_worker(MODEL, None, || None).await;
     let waited = asked.elapsed();
     let late = answer.expect_err("a held set-up gets no turn");
-    assert_eq!(late.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(late.status(), StatusCode::SERVICE_UNAVAILABLE);
     let hint = late.headers().get(RETRY_AFTER);
     assert_eq!(hint.and_then(|sent| sent.to_str().ok()), Some("3"));
     assert!(waited >= Duration::from_millis(300), "{waited:?}");

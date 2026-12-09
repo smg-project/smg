@@ -828,26 +828,29 @@ async fn a_controllers_refusal_under_a_limit_names_its_amount() {
     assert!(silent(&mut peer), "a refusal holds no lease");
 }
 
-/// A controller's refusal writes no block. No step of the host's own
-/// engine refused that request, so the asked call names none in the cell
-/// that the request lends ([`PlaceRequest::refusal_block`]), though the
-/// host's own document writes a block on the limit of that amount. The
-/// host's own engine writes it where it refuses the request itself. The
-/// host reads none beside its controller's limit, its controller's full
-/// hold and a shed under any other name.
+/// A controller's refusal carries no block: its host answers by the block
+/// of its own document, which the asked call names in the cell that the
+/// request lends ([`PlaceRequest::refusal_block`]). A limit's shed reads
+/// the block of the host's limit that states the amount the shed names,
+/// and the place's own answer where that limit writes none. A limit's
+/// shed that names no amount, as a controller older than the field sends
+/// it, reads the place's own where the host's limits answer apart. A shed
+/// under the hold's name reads the scheduler's own answer, and a shed
+/// under any other name reads no block.
 #[tokio::test(start_paused = true)]
-async fn a_controllers_refusal_writes_no_block() {
+async fn a_controllers_refusal_reads_its_block_off_the_hosts_own_document() {
     use crate::{
         document::spec::AppliedSpec,
         engine::{decision::ADMISSION, RefusalBlock},
         stages::registry::StageRegistry,
     };
 
-    // The host's own document: its binding names an admission of one
-    // request a minute, under a written block.
-    let written = serde_json::json!({ "status": 529, "headers": { "x-busy": "requests" } });
+    // The host's own document: its binding names an admission of two
+    // limits in `enforce`, the tokens' under a written block.
+    let written = serde_json::json!({ "status": 529, "headers": { "x-busy": "tokens" } });
     let admission = serde_json::json!({ "rate_limits": [
-        { "by": "admission", "requests_per_minute": 1, "mode": "enforce", "refusal": written },
+        { "by": "admission", "tokens_per_minute": 1000, "mode": "enforce", "refusal": written },
+        { "by": "admission", "requests_per_minute": 1000, "mode": "enforce" },
     ]});
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.generation = 1;
@@ -860,26 +863,33 @@ async fn a_controllers_refusal_writes_no_block() {
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = InProcess::new(applied.expect("the document validates"));
 
-    // A window for the case's three asks.
-    let mut peer = Peer::new(3);
+    // A window for the case's five asks.
+    let mut peer = Peer::new(5);
     peer.read_hello().await;
     let host = Host::of(engine, 2, &peer);
-    let kept: [Cell<Option<RefusalBlock>>; 2] = Default::default();
-    let mut request = host.request();
-    // The host's own engine places the minute's one request, and its
-    // limit refuses the next under its block.
-    request.refusal_block_kept = Some(&kept[0]);
-    drop(host.engine.place(&request).expect("a placement"));
-    assert!(host.engine.place(&request).is_err(), "the host's limit");
-    let own = request.refusal_block().map(|block| block.status().as_u16());
-    assert_eq!(own, Some(529), "the block of the host's own limit");
-    // Each ask lends a cell that holds none.
-    request.refusal_block_kept = Some(&kept[1]);
-    for (name, sent) in [
-        (ADMISSION_LIMIT, proto::LimitAmount::Requests),
-        (ADMISSION, proto::LimitAmount::Unspecified),
-        ("capacity", proto::LimitAmount::Unspecified),
+    // A block's status, and how many headers it adds.
+    let answer = |block: Option<RefusalBlock>| {
+        block.map(|block| (block.status().as_u16(), block.headers().len()))
+    };
+    for (name, sent, read) in [
+        (ADMISSION_LIMIT, proto::LimitAmount::Tokens, Some((529, 1))),
+        (
+            ADMISSION_LIMIT,
+            proto::LimitAmount::Requests,
+            Some((429, 0)),
+        ),
+        (
+            ADMISSION_LIMIT,
+            proto::LimitAmount::Unspecified,
+            Some((429, 0)),
+        ),
+        (ADMISSION, proto::LimitAmount::Unspecified, Some((503, 0))),
+        ("capacity", proto::LimitAmount::Unspecified, None),
     ] {
+        // Each ask lends a cell that holds none.
+        let kept: Cell<Option<RefusalBlock>> = Cell::new(None);
+        let mut request = host.request();
+        request.refusal_block_kept = Some(&kept);
         let shed = proto::Shed {
             reason: proto::ShedReason::FlowLimit.into(),
             emptied_by: name.to_owned(),
@@ -893,8 +903,9 @@ async fn a_controllers_refusal_writes_no_block() {
         });
         let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
         assert!(asked.place(&request).is_err(), "a shed");
-        assert_eq!(request.refusal_block(), None, "{name}: {sent:?}");
+        assert_eq!(answer(request.refusal_block()), read, "{name}: {sent:?}");
     }
+    assert_eq!(host.request().refusal_block(), None, "no cell is lent");
     assert!(silent(&mut peer), "a refusal holds no lease");
 }
 

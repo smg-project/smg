@@ -116,11 +116,11 @@ With a policy spec or a controller, an SMG gateway can also answer a request in 
 | 400 | `unknown_policy_profile` | The request's `x-smg-policy-profile` header names a profile that its binding cannot use. |
 | 409 | `WORKER_CONTROLLER_OWNED` | A caller adds, changes or removes a worker on a gateway under a controller, which owns the worker list. |
 | 409 | `LOADS_CONTROLLER_OWNED` | A caller reads `/loads` or `/get_loads` on a gateway under a controller, which polls no worker's load. |
-| 429 | `policy_hold_full` | The hold that the request would wait in is full, or the request's queue holds as many requests as its `size` allows. |
-| 429 | `policy_hold_timeout` | A held request waited longer than its queue's `timeout_ms`. |
-| 429 | `policy_rate_limit_exceeded` | The request is over a rate limit of the spec. |
+| 429 | `policy_rate_limit_exceeded` | The request is over a rate limit of the spec. The limit's `refusal` block states another status. |
 | 500 | `grand_central_decision_failed` | Grand Central could not decide the request: a fault of the gateway, not a state of its workers. |
 | 501 | `no_policy_plan_for_model` | No binding takes the request: none matches it, or each that matches is passed over. A pair's request is refused too where a `single` binding matches it first. |
+| 503 | `policy_hold_full` | The hold that the request would wait in is full, or the request's queue holds as many requests as its `size` allows. The scheduler's `refusal` block states another status. |
+| 503 | `policy_hold_timeout` | A held request waited longer than its queue's `timeout_ms`. The scheduler's `refusal` block states another status. |
 | 503 | `policy_preempted` | A request of a queue with `can_preempt` put this placed request out before its answer's head. The answer bears `X-SMG-Preempted: true` and `Retry-After: 1`. Behind the head it ends instead. |
 | 503 | `server_shutting_down` | At shutdown, a request that waits in a hold or would have waited in one gets the gateway's usual shutdown answer. |
 

@@ -681,7 +681,7 @@ Three places refuse a request, and each may write this block:
 | Place | It refuses when | Default status |
 |---|---|---|
 | A rate limit | The request is over a budget. | 429 |
-| The scheduler | A queue is full, or a request waited its queue's `timeout_ms`. | 503, where main answers 429 |
+| The scheduler | A queue is full, or a request waited its queue's `timeout_ms`. | 503 |
 | The filter `has-capacity` | Every worker is overloaded, under `refuse_when_all_overloaded: true`. | 503 |
 
 A rate limit's refusal says that the caller sent too much.
@@ -915,7 +915,7 @@ The interfaces that a gateway or a plugin builds on stay.
 | A tenant that writes no `max_priority` | Its requests have no cap. | Its cap is that of the entry `"*"`, and the table's `default` where `"*"` writes none. |
 | A rate limit | `by` names whose budget it is, and a limit states up to five amounts. | Each tenant's own budget, with up to three amounts. A named tenant may have amounts of its own. |
 | A request of no tenant, at a rate limit | It passes a limit by tenant uncounted. | It counts under one budget that such requests share. |
-| A refusal's status | Fixed: 429 for a rate limit and for a queue, 503 for overload. | A block `refusal` at each place. A queue's default is 503. |
+| A refusal's status | A block `refusal` at a rate limit and at the scheduler, where a queue's default is 503. Fixed for overload: 503. | A block `refusal` at each place: at the filter `has-capacity` too. |
 | Several gateways with no controller | `share` is `auto` by default, and a gateway states no count of gateways: under `auto` each takes the whole. | Under `share: auto` a gateway takes one part in as many as there are gateways. |
 | Refusing where every worker is overloaded | A binding's `overload.shed_when_all_vetoed`. | `refuse_when_all_overloaded`, on the filter. |
 | A request that is sent anyway, where every worker is overloaded | The engine picks the worker with the fewest requests in flight, by a rule of its own. | The filter steps aside, and the profile's scorers and picker choose. |

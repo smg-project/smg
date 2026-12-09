@@ -118,6 +118,46 @@ fn stated(limit: &AdmissionRateLimit) -> impl Iterator<Item = &'static str> {
     amounts.filter_map(|(name, amount)| amount.map(|_| name))
 }
 
+/// Whether the admissions `one` and `other` answer one refusal apart: a
+/// rate limit's that names an amount which a limit in `enforce` of either
+/// states, or the scheduler's. `None` is a binding that names no
+/// admission. A refusal is read by its own word, as a host reads it: the
+/// answer of the first limit in `enforce` that states the amount, and the
+/// scheduler's. A place that writes no block, and one that the admission
+/// does not have, answers by the place's own status and no header.
+///
+/// A host that asks a controller reads the block of the binding that its
+/// own estimate of a request's uncached tokens finds, where the document
+/// matches by that estimate. So two bindings that the estimate tells apart
+/// are held to this under a controller.
+pub(super) fn answer_apart(one: Option<&Admission>, other: Option<&Admission>) -> bool {
+    type Answer<'a> = (u16, &'a BTreeMap<String, String>);
+    static NO_HEADER: BTreeMap<String, String> = BTreeMap::new();
+    fn enforced(admission: Option<&Admission>) -> impl Iterator<Item = &AdmissionRateLimit> {
+        let limits = admission.map_or(&[][..], |admission| &admission.rate_limits[..]);
+        limits
+            .iter()
+            .filter(|limit| limit.mode == AdmissionMode::Enforce)
+    }
+    fn of_amount<'a>(admission: Option<&'a Admission>, amount: &str) -> Answer<'a> {
+        let own = RefusalSpec::RATE_LIMIT_STATUS;
+        let first = enforced(admission).find(|limit| stated(limit).any(|name| name == amount));
+        first.map_or((own, &NO_HEADER), |limit| {
+            (limit.refusal.status_or(own), &limit.refusal.headers)
+        })
+    }
+    fn of_scheduler(admission: Option<&Admission>) -> Answer<'_> {
+        let own = RefusalSpec::SCHEDULER_STATUS;
+        let scheduler = admission.and_then(|admission| admission.scheduler.as_ref());
+        scheduler.map_or((own, &NO_HEADER), |scheduler| {
+            (scheduler.refusal.status_or(own), &scheduler.refusal.headers)
+        })
+    }
+    let mut amounts = enforced(one).chain(enforced(other)).flat_map(stated);
+    amounts.any(|amount| of_amount(one, amount) != of_amount(other, amount))
+        || of_scheduler(one) != of_scheduler(other)
+}
+
 /// The path of the first `refusal` block that `admission`, under `at`,
 /// writes: a rate limit's, in the list's order, ahead of the scheduler's.
 /// `None` where no place of it writes one. A host that does not answer by

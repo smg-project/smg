@@ -132,6 +132,18 @@
 //! request's rule. Only a single request's cell on the gRPC route takes
 //! it, with token ids and no `--end`.
 //!
+//! `--refused FORM` makes every request of a minute but its first one a
+//! refusal of the policy spec, answered. The engine's document gains an
+//! admission of one request a minute, in `enforce`, and the cell's stage
+//! answers a request that the limit refuses as the gRPC stage's regular
+//! turn answers it. `own` leaves the limit's answer its own, a 429.
+//! `written` writes a `refusal` block on the limit, a status and one
+//! header, and the answer bears both. The cell counts a refusal with its
+//! answer: the engine's refusal, the miss that carries the block's handle,
+//! and the answer's making. Only a single request's cell on the engine's
+//! path and the gRPC route takes it, with token ids, no rule, no key and
+//! no `--end`.
+//!
 //! `--keys N` gives each request one of `N` routing keys in turn, in the
 //! header `x-smg-routing-key`: a policy that places by a key places by it.
 //! `0`, the default, sends no key.
@@ -362,6 +374,10 @@ struct Cell {
     /// Every request states a rule of its route that refuses the fleet's
     /// first worker and takes every other.
     ruled: bool,
+    /// A rate limit of the engine's document refuses every request of a
+    /// minute but its first, and the stage answers it; `None` for a cell
+    /// whose document states no admission.
+    refused: Option<Refused>,
     /// The routing keys the requests carry in turn; `0` for none.
     keys: usize,
     /// The sticky routing-key override is on.
@@ -395,6 +411,48 @@ struct Cell {
     hashed: bool,
 }
 
+/// How a refused cell's limit answers its refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refused {
+    /// By the limit's own status, a 429: the limit writes no block.
+    Own,
+    /// By a written `refusal` block: the status 529, and one header.
+    Written,
+}
+
+impl Refused {
+    /// The status of the answer.
+    fn status(self) -> u16 {
+        match self {
+            Self::Own => 429,
+            Self::Written => 529,
+        }
+    }
+
+    /// Puts every binding of the document that `config`'s routing settings
+    /// mean under an admission of one request a minute, in `enforce`, and
+    /// hands `config` that document as its policy spec.
+    fn limit(self, config: &mut RouterConfig) {
+        // A block that states nothing is no block: the limit's own answer.
+        let block = match self {
+            Self::Own => serde_json::json!({}),
+            Self::Written => serde_json::json!({ "status": 529, "headers": { "x-busy": "limit" } }),
+        };
+        let limit = serde_json::json!({
+            "by": "admission", "requests_per_minute": 1, "mode": "enforce", "refusal": block,
+        });
+        let admission = serde_json::json!({ "rate_limits": [limit] });
+        config.grand_central = true;
+        let mut document = config.policy_document().unwrap();
+        let admission = serde_json::from_value(admission).unwrap();
+        document.admissions.insert("bench".to_owned(), admission);
+        for binding in &mut document.bindings {
+            binding.admission = Some("bench".to_owned());
+        }
+        config.policy_spec = Some(document);
+    }
+}
+
 fn cell() -> Cell {
     let mut cell = Cell {
         path: "classic".to_owned(),
@@ -415,6 +473,7 @@ fn cell() -> Cell {
         doubted: false,
         admitted: false,
         ruled: false,
+        refused: None,
         keys: 0,
         sticky: false,
         prompts: 1,
@@ -462,6 +521,13 @@ fn cell() -> Cell {
             "--doubted" => cell.doubted = value.parse().unwrap(),
             "--admitted" => cell.admitted = value.parse().unwrap(),
             "--ruled" => cell.ruled = value.parse().unwrap(),
+            "--refused" => {
+                cell.refused = Some(match value.as_str() {
+                    "own" => Refused::Own,
+                    "written" => Refused::Written,
+                    other => panic!("no refusal {other}"),
+                });
+            }
             "--keys" => cell.keys = value.parse().unwrap(),
             "--override" => cell.sticky = value.parse().unwrap(),
             "--prompts" => cell.prompts = value.parse().unwrap(),
@@ -525,6 +591,18 @@ fn cell() -> Cell {
     assert!(
         !cell.ruled || (!cell.text && cell.end.is_none()),
         "a ruled cell sends token ids and takes no --end"
+    );
+    // A refused cell's answer is the gRPC stage's, of a single request that
+    // the engine's own limit refuses.
+    let single = cell.route == Route::Grpc && !cell.pair && !cell.encode;
+    assert!(
+        cell.refused.is_none() || (cell.path == "engine" && single),
+        "a refused cell is a single request's on the engine's path and the gRPC route"
+    );
+    let plain = !cell.text && !cell.ruled && cell.keys == 0 && cell.grow == 0;
+    assert!(
+        cell.refused.is_none() || (plain && cell.end.is_none()),
+        "a refused cell sends token ids, and takes no rule, no key, no conversation and no --end"
     );
     cell
 }
@@ -1160,6 +1238,10 @@ fn build(cell: &Cell) -> Built {
         };
         config.connection_mode = ConnectionMode::Grpc;
     }
+    // A refused cell's document: the settings' own, under a limit.
+    if let Some(refused) = cell.refused {
+        refused.limit(&mut config);
+    }
     let policies = match cell.path.as_str() {
         "classic" => {
             let policies = if cell.sticky {
@@ -1372,6 +1454,35 @@ fn build(cell: &Cell) -> Built {
                 let model = &models[(turn % models.len() as u64) as usize];
                 route_ruled(&registry, &policies, model, route, Some(tokens), None)
             }),
+            feed,
+            runtime,
+        };
+    }
+    if let Some(refused) = cell.refused {
+        // A closure of its own: every other cell runs the code it ran
+        // before this flag. The stage's requests are the cell's prompts of
+        // 1,024 tokens, with a small completion budget.
+        let stage_of = |model: &String| {
+            let (registry, policies) = (Arc::clone(&registry), Arc::clone(&policies));
+            SelectionBench::regular(registry, policies, model, 1_024, 16)
+        };
+        let stages: Vec<SelectionBench> = models.iter().map(stage_of).collect();
+        let status = refused.status();
+        let routing: Routing = Box::new(move |tokens, turn| {
+            let stage = &stages[(turn % stages.len() as u64) as usize];
+            match stage.place_or_answer(Some(tokens)) {
+                // A minute's first request: the limit has room for it.
+                Ok(worker) => Some(Arc::as_ptr(&worker).addr()),
+                // Every other is answered, and the answer is let go as a
+                // route lets it go that sent it.
+                Err(answer) => {
+                    assert_eq!(answer.status().as_u16(), status, "the limit's answer");
+                    Some(usize::from(status))
+                }
+            }
+        });
+        return Built {
+            routing,
             feed,
             runtime,
         };
@@ -1600,6 +1711,10 @@ fn main() {
     if cell.ruled {
         // The route's rule on a line of its own too.
         println!("rule=first-refused");
+    }
+    if let Some(refused) = cell.refused {
+        // The limit's answer on a line of its own too.
+        println!("refused={}", format!("{refused:?}").to_lowercase());
     }
     if cell.path == "controller" {
         // What the controller's answer placed, of every decision the cell

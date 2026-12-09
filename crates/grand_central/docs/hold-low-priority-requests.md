@@ -579,8 +579,8 @@ So as many held requests as the scheduler's cap allows are placed together, and 
 
 | Event | Answer |
 |---|---|
-| The hold is full, or the request's queue is at its `size`. | 429, code `policy_hold_full`, with `Retry-After`. |
-| The request waited past its queue's `timeout_ms`. | 429, code `policy_hold_timeout`, with `Retry-After`. |
+| The hold is full, or the request's queue is at its `size`. | 503, code `policy_hold_full`, with `Retry-After`. The scheduler's `refusal` block states another status, and headers. |
+| The request waited past its queue's `timeout_ms`. | 503, code `policy_hold_timeout`, with `Retry-After`, or the status and the headers of that block. |
 | A request of a queue with `can_preempt` put this placed request out, before the head of its answer. | 503, code `policy_preempted`, with `X-SMG-Preempted: true` and a `Retry-After` of 1 second. |
 | The same, behind the head of a stream and before its first data frame. | The stream ends with no event behind its 200 head. No header marks it: the head has left. |
 | The gateway shuts down. | 503, code `server_shutting_down`, with `Retry-After`. |
@@ -612,7 +612,7 @@ A gateway alone refuses a spec whose `enforce` schedulers' caps add up to `--max
 That bound is on by default: 1,024 requests for each core that the gateway can use, 4,096 at the least; a value of 0 switches it off.
 Under a controller a scheduler's cap counts for all the gateways, so no gateway refuses a spec by it.
 Each gateway there keeps fewer held requests than `--max-concurrent-requests`.
-It refuses the next one with a 429 `policy_hold_full`, and a `Retry-After` of 1 second.
+It refuses the next one with a 503 `policy_hold_full`, and a `Retry-After` of 1 second.
 
 A request whose turn has come can wait a second time, for a prefill slot under `--prefill-max-inflight-requests-per-worker`.
 That limit is off unless its flag is above zero, and it counts the requests in flight on each prefill worker.
@@ -695,7 +695,7 @@ The gateway also writes a log entry where a load limit crosses or clears, and a 
 | `sent_report_delay_ms` is longer than that lag. | The load limit counts a send beside the report that states it, and reads high by each such send until a report sampled past the delay: requests that fit wait. |
 | One worker fills while others have room. | A load limit counts the pool, and the profile chooses the worker. Add `has-room` to the profile: [Keep each worker under its size](#keep-each-worker-under-its-size). |
 | Higher bands keep arriving, and the lowest never gets its turn. | The queue's `timeout_ms` bounds the wait; the counts by band show it. A `starvation_threshold_ms` in the band's queue lets the queue's first request go ahead. |
-| The hold fills. | A new request that would wait is refused: 429 `policy_hold_full`, counted as `full`. Alert on `full` rising, or on `smg_policy_admission_held` near its cap: the controller's series, where there is one. |
+| The hold fills. | A new request that would wait is refused: 503 `policy_hold_full`, counted as `full`. Alert on `full` rising, or on `smg_policy_admission_held` near its cap: the controller's series, where there is one. |
 | A queue reaches its `size`. | Its next request is refused the same way and counted as `band-full` under its band, while the other queues still take tickets. |
 | A proxy ahead of the gateway ends idle requests. | It ends held ones too; keep each queue's `timeout_ms` under that proxy's idle time. |
 | One request is larger than a load limit's whole ceiling. | By an exception, the load limit has room for it while its use is at most `reopen` times the ceiling. Until then it waits. |
@@ -703,7 +703,7 @@ The gateway also writes a log entry where a load limit crosses or clears, and a 
 | Work that nobody marked floods the workers. | A queue of the bands below 0 does not hold band 0; widen its `priority`, or mark the batch work `bulk`. |
 | A controller gives no answer. | The gateway holds a request that may wait, to its longest wait at most: it waits for an answer still due, or asks again. [Under a controller](admission.md#under-a-controller) has the exceptions. |
 | The controller's leader changes. | Gateways ask the new leader again for their held requests. Once asked, an old leader's ticket keeps its place: by band, then by number, ahead of the new leader's own. |
-| A gateway has not asked the new leader yet. | Until it asks, another request can go ahead of its held one. New arrivals can also fill the hold: a held request that would still wait then gets 429 `policy_hold_full`. |
+| A gateway has not asked the new leader yet. | Until it asks, another request can go ahead of its held one. New arrivals can also fill the hold: a held request that would still wait then gets 503 `policy_hold_full`. |
 
 [The leader changes](what-breaks-when-a-part-fails.md#the-leader-changes) says what else a new leader keeps, and what it does not keep.
 

@@ -170,8 +170,9 @@ request ──> route (HTTP or gRPC, any family)
   A new leader keeps an older leader's order **[built]**: it files such a ticket by band, then by number, ahead of its own.
 
   The hold's refusals carry `Retry-After`, the hint the engine drew for the request.
-  A hold at its cap answers 429 under the code `policy_hold_full`.
-  A wait that ran out answers 429 under `policy_hold_timeout`.
+  A hold at its cap answers 503 under the code `policy_hold_full`.
+  A wait that ran out answers 503 under `policy_hold_timeout`.
+  The scheduler's `refusal` block states another status for both, and headers.
   A shutdown closes the step ahead of its drain.
   Each held request then answers the shutdown's 503 under `server_shutting_down`, and so does a request that would take a ticket behind the close.
   Each is a limit and no pool's state: the gateway writes no refusal line for it, and its retry layer does not ask again.

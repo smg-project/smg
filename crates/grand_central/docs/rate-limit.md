@@ -548,9 +548,10 @@ The host lends a cell on its request, `PlaceRequest::refusal_block_kept`, and re
 A limit that writes none hands 429 and no header.
 A refusal names an amount and no limit, so the limits in `enforce` of one admission that state one amount answer alike.
 
-That is built in the crate, for a host that says `answering_refusal_blocks` on its catalog.
-The SMG gateway does not say it: its start refuses a spec whose admission that is on writes a block.
-A controller does not say it either, and a call that asks a controller hands no block of that controller's refusal.
+That is built, for a host that says `answering_refusal_blocks` on its catalog.
+The SMG gateway says it: the 429 above bears the block's status in its place, and the block's headers, under the same code and with the same `Retry-After`.
+A controller's refusal carries no block: the gateway that asked reads it off its own copy of the spec, for the binding that its request finds there.
+So a controller holds two bindings that its estimate of a request's uncached tokens tells apart to one answer of a refusal.
 
 **The refusal names the amount that had no room.**
 It is requests, tokens, output tokens, uncached tokens or cached tokens, and the first in that order where several had none.

@@ -1608,6 +1608,8 @@ const RING_BY_ESTIMATE: &str =
     "a reading of a hash ring chosen by a request's estimated uncached tokens";
 const NAME_BESIDE_AN_ESTIMATE: &str =
     "a profile that a request names where its estimated uncached tokens choose its binding";
+const REFUSAL_BY_ESTIMATE: &str =
+    "the answer of a refusal chosen by a request's estimated uncached tokens";
 
 /// Holds the bindings that a request's estimated uncached tokens tell
 /// apart to what a frame states of its request, under a host whose
@@ -1632,9 +1634,17 @@ const NAME_BESIDE_AN_ESTIMATE: &str =
 /// finds, and the request would be decided by the profile of another. The
 /// binding that says the word is refused by the word's own path.
 ///
+/// The two answer a refusal alike too ([`refusal::answer_apart`]). Such a
+/// host answers no request: the host that asked reads the `refusal` block
+/// of the binding that its own estimate finds, in its own copy of the
+/// document. Two that answer apart are refused by the later binding's
+/// `admission`.
+///
 /// A request's whole prompt may find no binding at all, where the earlier
 /// one states an upper end of the estimate and no binding takes what it
-/// leaves. That end is held alike too ([`check_estimated_alone`]).
+/// leaves. That end is held alike too ([`check_estimated_alone`]), and
+/// the earlier binding's admission answers there as a binding that names
+/// none does.
 ///
 /// `document`'s bindings stand place for place with the built ones
 /// `beside` asks and with `asked`, what each asks of a request. `rings`
@@ -1665,6 +1675,11 @@ fn check_estimated_alike(
         let place = positions.get(name).copied();
         place.and_then(|place| rings.get(usize::from(place))?.as_ref())
     };
+    // The admission that a binding names, where it names one.
+    let admitted = |binding: &BindingSpec| {
+        let name = binding.admission.as_ref()?;
+        document.admissions.get(name)
+    };
     // A binding's sources are built where it is compared, a rule's own list
     // once: a refusal keeps no name of a binding that it did not reach.
     let mut sources = BindingSources::of(document);
@@ -1677,10 +1692,16 @@ fn check_estimated_alike(
         }
         let own = sources.of_binding(earlier);
         // The end where no binding takes the request states no key and no
-        // place on a ring.
+        // place on a ring, and answers a refusal by no admission's block.
         if most != u32::MAX && beside.leaves_to_none(first) {
             let reads_ring = |name: &str| ring(name).is_some();
             check_estimated_alone(first, earlier, own.is_some(), reads_ring)?;
+            if refusal::answer_apart(admitted(earlier), None) {
+                return Err(SpecError::NotInBuild {
+                    path: format!("bindings[{first}].admission"),
+                    what: REFUSAL_BY_ESTIMATE,
+                });
+            }
         }
         // No binding behind `last` shares a request with this one.
         let last = beside.reach_of_a_request(first).min(specs.len() - 1);
@@ -1701,6 +1722,9 @@ fn check_estimated_alike(
                 let keyed = earlier.routing_key.is_some() || later.routing_key.is_some();
                 let field = if keyed { "routing_key" } else { "sessions" };
                 return differs(at.field(field), KEY_BY_ESTIMATE);
+            }
+            if refusal::answer_apart(admitted(earlier), admitted(later)) {
+                return differs(at.field("admission"), REFUSAL_BY_ESTIMATE);
             }
             let (Some(one), Some(other)) = (own_profile(earlier), own_profile(later)) else {
                 continue;

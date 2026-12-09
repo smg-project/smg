@@ -2899,7 +2899,7 @@ fn put_as_pushed(app: &AppContext, settings: &RouterConfig, mut spec: PolicySpec
 /// limit for it. The load limit of this spec reads a load report. The
 /// request of `kind` takes a ticket of the gateway's own, whose turn no
 /// controller tells: it waits its whole wait in its route, is answered the
-/// hold's 429, and its worker is sent nothing.
+/// hold's 503, and its worker is sent nothing.
 async fn a_request_no_controller_answers_waits_its_whole_wait(kind: Sent) {
     // No body is kept for a retry, so a request with a length streams.
     let settings = RouterConfig {
@@ -2913,7 +2913,7 @@ async fn a_request_no_controller_answers_waits_its_whole_wait(kind: Sent) {
     let router = Router::new(&app).await.expect("the HTTP router");
     let asked = Instant::now();
     let answered = kind.through(&router).await;
-    assert_eq!(answered, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(answered, StatusCode::SERVICE_UNAVAILABLE);
     let waited = asked.elapsed();
     assert!(waited >= Duration::from_millis(300), "{waited:?}");
     let reached = sent.load(Ordering::SeqCst);
@@ -2943,7 +2943,7 @@ async fn a_transcription_no_controller_answers_waits_its_whole_wait() {
 /// controller places a request of a held band, whatever a load limit reads.
 /// The request takes a ticket of the gateway's own, whose turn no
 /// controller tells. It waits its whole wait in its route, is answered the
-/// hold's 429, and no byte of it reaches the worker.
+/// hold's 503, and no byte of it reaches the worker.
 #[tokio::test]
 async fn a_request_no_controller_answers_waits_though_its_line_has_room() {
     let spec = holding_spec(300, false);
@@ -2953,7 +2953,7 @@ async fn a_request_no_controller_answers_waits_though_its_line_has_room() {
     let router = Router::new(&app).await.expect("the HTTP router");
     let asked = Instant::now();
     let answered = generate(&router).await;
-    assert_eq!(answered, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(answered, StatusCode::SERVICE_UNAVAILABLE);
     let waited = asked.elapsed();
     assert!(waited >= Duration::from_millis(300), "{waited:?}");
     let reached = sent.load(Ordering::SeqCst);
@@ -2965,7 +2965,7 @@ async fn a_request_no_controller_answers_waits_though_its_line_has_room() {
 /// for a minute, and its queue gives the band -100 three tenths of a
 /// second ([`banded_spec`]). No controller answers, so a request of the
 /// class `bulk`, that band, takes a ticket of the gateway's own. It waits
-/// the queue's time in its route and is answered 429 under the wait's own
+/// the queue's time in its route and is answered 503 under the wait's own
 /// code, with the admission's hint. A request of no class, the band zero,
 /// still waits a second later: its queue waits a minute. No byte of either
 /// reaches the worker.
@@ -2979,8 +2979,8 @@ async fn a_request_no_controller_answers_waits_its_bands_own_wait() {
     let asked = Instant::now();
     let refusal = generate_asking(&router, "bulk").await;
     let waited = asked.elapsed();
-    let limit = StatusCode::TOO_MANY_REQUESTS;
-    let late = (limit, placement::HOLD_TIMEOUT_CODE, Some("3"));
+    let own = StatusCode::SERVICE_UNAVAILABLE;
+    let late = (own, placement::HOLD_TIMEOUT_CODE, Some("3"));
     assert_eq!(placement::hold::read(&refusal), late);
     let at_its_time = (Duration::from_millis(300)..WITHIN).contains(&waited);
     assert!(at_its_time, "the band's own wait: {waited:?}");
@@ -2995,7 +2995,7 @@ async fn a_request_no_controller_answers_waits_its_bands_own_wait() {
 /// its queue gives the band -100 one ([`banded_spec`]). No controller
 /// answers, so each request takes a ticket of the gateway's own. The first
 /// request of the class `bulk` waits. The next one of that class is
-/// refused: its route answers 429 under the full hold's own code, with the
+/// refused: its route answers 503 under the full hold's own code, with the
 /// admission's hint. A request of no class, the band zero, still takes a
 /// ticket and waits. No byte of the three reaches the worker.
 #[tokio::test]
@@ -3010,8 +3010,8 @@ async fn a_request_no_controller_answers_is_refused_at_its_bands_own_cap() {
     assert!(waits.is_err(), "the band's first request is held");
     let next = tokio::time::timeout(WITHIN, generate_asking(&router, "bulk")).await;
     let refusal = next.expect("the band's next request is answered");
-    let limit = StatusCode::TOO_MANY_REQUESTS;
-    let full = (limit, placement::HOLD_FULL_CODE, Some("3"));
+    let own = StatusCode::SERVICE_UNAVAILABLE;
+    let full = (own, placement::HOLD_FULL_CODE, Some("3"));
     assert_eq!(placement::hold::read(&refusal), full);
     let other = tokio::time::timeout(HELD, generate(&router)).await;
     assert!(other.is_err(), "a band of another queue takes a ticket");
@@ -3025,7 +3025,7 @@ async fn a_request_no_controller_answers_is_refused_at_its_bands_own_cap() {
 /// No controller answers. That tenant's request asks the class
 /// `interactive`, the band 100, and the gateway's own engine cuts it to
 /// zero: it takes a ticket of the gateway's own, waits its whole wait and
-/// is answered 429 under the wait's own code. No byte of it reaches the
+/// is answered 503 under the wait's own code. No byte of it reaches the
 /// worker. Another tenant's request of the same class is held by nothing:
 /// the gateway's own engine places it, and the worker answers it.
 #[tokio::test]
@@ -3042,8 +3042,8 @@ async fn a_request_no_controller_answers_is_cut_to_its_tenants_highest_band() {
     let asked = Instant::now();
     let refusal = generate_asking(&router, "interactive").await;
     let waited = asked.elapsed();
-    let limit = StatusCode::TOO_MANY_REQUESTS;
-    let late = (limit, placement::HOLD_TIMEOUT_CODE, Some("3"));
+    let own = StatusCode::SERVICE_UNAVAILABLE;
+    let late = (own, placement::HOLD_TIMEOUT_CODE, Some("3"));
     assert_eq!(placement::hold::read(&refusal), late);
     assert!(waited >= Duration::from_millis(300), "{waited:?}");
     let reached = sent.load(Ordering::SeqCst);
@@ -3061,7 +3061,7 @@ async fn a_request_no_controller_answers_is_cut_to_its_tenants_highest_band() {
 /// so a request of the class `bulk` takes a ticket and waits on it: the
 /// controller's, or one of the gateway's own where the controller's
 /// answer came late. Either states the queue's time. At that time the
-/// request's route answers 429 under the wait's own code, with the
+/// request's route answers 503 under the wait's own code, with the
 /// admission's hint, and no byte of it reaches the worker.
 #[tokio::test]
 async fn a_request_its_controller_holds_waits_its_bands_own_wait() {
@@ -3086,8 +3086,8 @@ async fn a_request_its_controller_holds_waits_its_bands_own_wait() {
     let (_, held) = until_one_waits(through).await;
     let answered = tokio::time::timeout(WITHIN, held).await;
     let (refusal, waited) = answered.expect("the band's wait ends");
-    let limit = StatusCode::TOO_MANY_REQUESTS;
-    let late = (limit, placement::HOLD_TIMEOUT_CODE, Some("3"));
+    let own = StatusCode::SERVICE_UNAVAILABLE;
+    let late = (own, placement::HOLD_TIMEOUT_CODE, Some("3"));
     assert_eq!(placement::hold::read(&refusal), late);
     let at_its_time = (Duration::from_secs(1)..WITHIN).contains(&waited);
     assert!(at_its_time, "the band's own wait: {waited:?}");
@@ -3105,7 +3105,7 @@ async fn a_request_its_controller_holds_waits_its_bands_own_wait() {
 /// `interactive` is cut to the band zero and takes a ticket: the
 /// controller's, or one of the gateway's own where the controller's
 /// answer came late. Either reads the cut band. The request waits its
-/// wait, its route answers 429 under the wait's own code, and no byte of
+/// wait, its route answers 503 under the wait's own code, and no byte of
 /// it reaches the worker.
 #[tokio::test]
 async fn a_request_its_controller_holds_is_cut_to_its_tenants_highest_band() {
@@ -3134,8 +3134,8 @@ async fn a_request_its_controller_holds_is_cut_to_its_tenants_highest_band() {
     let (_, held) = until_one_waits(through).await;
     let answered = tokio::time::timeout(WITHIN, held).await;
     let (refusal, waited) = answered.expect("the request's wait ends");
-    let limit = StatusCode::TOO_MANY_REQUESTS;
-    let late = (limit, placement::HOLD_TIMEOUT_CODE, Some("3"));
+    let own = StatusCode::SERVICE_UNAVAILABLE;
+    let late = (own, placement::HOLD_TIMEOUT_CODE, Some("3"));
     assert_eq!(placement::hold::read(&refusal), late);
     let at_its_time = (Duration::from_secs(1)..WITHIN).contains(&waited);
     assert!(at_its_time, "the request's wait: {waited:?}");
@@ -3294,13 +3294,13 @@ async fn a_request_its_controller_holds_waits_for_its_turn(kind: Sent, takes: bo
         let router = Router::new(&app).await.expect("the HTTP router");
         let ahead = kept_by_the_controller(&app).await;
         // A streamed request that the router hands back was refused a
-        // ticket: its buffered route would answer it 429.
+        // ticket: its buffered route would answer it 503.
         let through = || {
             Box::pin(async {
                 match kind {
                     Sent::Streamed => {
                         let streamed = streamed_as(&router, "test-tenant").await;
-                        streamed.unwrap_or(StatusCode::TOO_MANY_REQUESTS)
+                        streamed.unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
                     }
                     kind => kind.through(&router).await,
                 }
@@ -4068,7 +4068,7 @@ impl Apart {
 /// its first ask, and asks again with the ticket: no frame leaves, and
 /// it waits for the first one's answer for as long as the ticket has
 /// left. It keeps its place all that time. So the next request of band
-/// zero is one too many and reads the full hold's 429 at once, and the
+/// zero is one too many and reads the full hold's 503 at once, and the
 /// front door keeps a place: a request of the band 100, which the
 /// gateway's own engine places, is answered by its worker.
 #[tokio::test]
@@ -4101,7 +4101,7 @@ async fn a_controller_that_answers_nothing_holds_no_request_past_the_gateways_ro
     assert!(waits.is_err(), "the first request is held");
     // One too many, while the first one asks again.
     let next = tokio::time::timeout(HELD, generate_at_the_front_door(&app, None)).await;
-    let full = Some(StatusCode::TOO_MANY_REQUESTS);
+    let full = Some(StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(next.ok(), full, "the first request keeps the one place");
     assert!(futures::poll!(first.as_mut()).is_pending());
     let higher = generate_at_the_front_door(&app, Some("interactive"));
@@ -4192,7 +4192,7 @@ const HOLDS_BY_A_REPORT: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
 /// band that its own spec holds. The request takes a ticket of the
 /// gateway's own, whatever the admission's load limits read, and no controller
 /// tells its turn: it waits its whole wait in its route and is answered
-/// the hold's 429, and its worker is sent nothing. The controller is
+/// the hold's 503, and its worker is sent nothing. The controller is
 /// stopped here, so the ask finds no answer.
 #[tokio::test]
 async fn a_held_request_no_controller_answers_waits_its_whole_wait() {
@@ -4233,7 +4233,7 @@ async fn a_held_request_no_controller_answers_waits_its_whole_wait() {
         stop.send(()).expect("the controller still serves");
         until("the session's end", || !link(&app).stands()).await;
         let asked = Instant::now();
-        assert_eq!(generate(&router).await, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(generate(&router).await, StatusCode::SERVICE_UNAVAILABLE);
         let waited = asked.elapsed();
         assert!(waited >= Duration::from_millis(300), "{waited:?}");
         let reached = sent.load(Ordering::SeqCst);
@@ -6171,6 +6171,45 @@ async fn a_refusal_of_a_limit_its_controller_counts_says_the_amount_with_no_room
         let named = "A rate limit of the policy spec in force refused this request: \
                      no room in its requests";
         assert_eq!(said.as_deref(), Some(named));
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// The refusal of a limit its controller counts is answered by the limit's
+/// `refusal` block. The controller's answer carries no block: the gateway
+/// reads it off its own copy of the pushed spec, for the binding that its
+/// request finds there, and answers by the block's status under the limit's
+/// own code, with the limit's hint. The controller's spec takes one request
+/// a minute by admission, in `enforce`, under a block that states 529, and
+/// the refusal the case reads is the controller's
+/// ([`generated_until_refused`]).
+#[tokio::test]
+async fn a_refusal_of_a_limit_its_controller_counts_is_answered_by_the_limits_block() {
+    let mut spec = limited_to("requests_per_minute", 1);
+    let batch = spec.admissions.get_mut("batch").expect("the admission");
+    let written = serde_json::json!({ "status": 529, "headers": { "x-busy": "limit" } });
+    batch.rate_limits[0].refusal = serde_json::from_value(written).expect("a block");
+    let (controller, [address, _], _file) = controller_limiting(&spec).await;
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, _) = counting_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        let (app, router) = gateway_under_the_limit(address, &url).await;
+
+        let (((status, code, hint), _), _) = generated_until_refused(&router, &app, None).await;
+        let read = (status.as_u16(), code.as_str());
+        assert_eq!(read, (529, placement::POLICY_RATE_LIMIT_CODE));
+        assert!(hint.is_some(), "the limit's hint");
 
         stop.send(()).expect("the controller still serves");
     };

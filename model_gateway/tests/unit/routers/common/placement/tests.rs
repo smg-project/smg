@@ -4614,15 +4614,18 @@ fn a_decision_the_engine_refuses_is_written_at_warn() {
     }
 }
 
-/// The fronts' answer is as large with a miss in it as it was with
-/// none: a placement, the gateway's own or the engine's, writes no word
-/// more for it. The miss is two words.
+/// The fronts' answer is one word larger with a miss in it than it was
+/// with none, and no more: a placement, the gateway's own or the
+/// engine's, writes that one word for it. The miss is three words. A
+/// typed refusal's miss carries a shared handle to the `refusal` block of
+/// the place that refused, beside the two words that every miss holds.
 #[test]
-fn the_fronts_answer_keeps_its_size_with_a_miss_in_it() {
-    assert_eq!(size_of::<SingleMiss>(), 2 * size_of::<usize>());
+fn the_fronts_answer_is_one_word_larger_with_a_miss_in_it() {
+    let word = size_of::<usize>();
+    assert_eq!(size_of::<SingleMiss>(), 3 * word);
     assert_eq!(
         size_of::<Result<Placed, SingleMiss>>(),
-        size_of::<Option<Placed>>()
+        size_of::<Option<Placed>>() + word
     );
 }
 
@@ -4691,8 +4694,13 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
     let unbound = SingleMiss::Unnamed(Unnamed::Unbound);
     let refused = SingleMiss::Unnamed(Unnamed::Refused);
     let shed = SingleMiss::Shed("a-filter");
-    for miss in [SingleMiss::UNSAID, unbound, refused, shed] {
-        let verdict = miss_failure(miss, &[], MODEL, false);
+    for miss in [
+        SingleMiss::UNSAID,
+        unbound.clone(),
+        refused.clone(),
+        shed.clone(),
+    ] {
+        let verdict = miss_failure(miss.clone(), &[], MODEL, false);
         assert!(
             matches!(verdict, PlacementFailure::NoCandidates),
             "{miss:?}: {verdict:?}"
@@ -4703,12 +4711,12 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
         matches!(verdict, PlacementFailure::Unavailable),
         "{verdict:?}"
     );
-    let verdict = miss_failure(shed, pool, MODEL, false);
+    let verdict = miss_failure(shed.clone(), pool, MODEL, false);
     assert!(
         matches!(verdict, PlacementFailure::ShedUnder("a-filter")),
         "{verdict:?}"
     );
-    let refusal = match miss_failure(unbound, pool, MODEL, false) {
+    let refusal = match miss_failure(unbound.clone(), pool, MODEL, false) {
         PlacementFailure::NoPlanBound(refusal) => refusal,
         other => panic!("{other:?}"),
     };
@@ -4717,7 +4725,7 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
         refusal_reason(&refusal),
         Some("the policy spec in force binds no single-request plan for model 'm'")
     );
-    let verdict = miss_failure(refused, pool, MODEL, false);
+    let verdict = miss_failure(refused.clone(), pool, MODEL, false);
     assert!(
         matches!(verdict, PlacementFailure::DecisionFailed(_)),
         "{verdict:?}"
@@ -4725,12 +4733,12 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
     // The engine's own verdict, whatever the pool's state and the shed's
     // switch.
     let engines_own = |state: &str, shedding: bool| {
-        let verdict = miss_failure(unbound, pool, MODEL, shedding);
+        let verdict = miss_failure(unbound.clone(), pool, MODEL, shedding);
         assert!(
             matches!(verdict, PlacementFailure::NoPlanBound(_)),
             "{state}: {verdict:?}"
         );
-        let verdict = miss_failure(refused, pool, MODEL, shedding);
+        let verdict = miss_failure(refused.clone(), pool, MODEL, shedding);
         assert!(
             matches!(verdict, PlacementFailure::DecisionFailed(_)),
             "{state}: {verdict:?}"
@@ -4745,7 +4753,7 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
         matches!(verdict, PlacementFailure::Unavailable),
         "{verdict:?}"
     );
-    let verdict = miss_failure(shed, pool, MODEL, false);
+    let verdict = miss_failure(shed.clone(), pool, MODEL, false);
     assert!(
         matches!(verdict, PlacementFailure::ShedUnder("a-filter")),
         "{verdict:?}"
@@ -4756,7 +4764,7 @@ fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
     }
     engines_own("a pool overloaded whole", true);
     for miss in [SingleMiss::UNSAID, shed] {
-        let verdict = miss_failure(miss, pool, MODEL, true);
+        let verdict = miss_failure(miss.clone(), pool, MODEL, true);
         assert!(
             matches!(verdict, PlacementFailure::AllOverloaded(_)),
             "{miss:?}: {verdict:?}"
@@ -5788,7 +5796,7 @@ fn a_decline_by_name_takes_the_engines_side_and_the_pairs_whole_where_it_names_n
         };
         let inputs = PlacementInputs::default();
         let failure = pair_unplaced(
-            &registry, &policies, MODEL, &pairs, None, &inputs, &refusal, None, None, None,
+            &registry, &policies, MODEL, &pairs, None, &inputs, &refusal, None, None, None, None,
         );
         let by = matches!(
             failure.verdict,

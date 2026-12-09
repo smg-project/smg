@@ -2150,7 +2150,7 @@ fn accepted_now(app: &AppContext) -> RequestContext {
 /// itself: only the controller places one, and the gateway reads no load limit
 /// for it. The load limit of this spec reads a load report. The request takes
 /// a ticket of the gateway's own, whose turn no controller tells, waits
-/// its whole wait and is answered the hold's 429 under its own code, with
+/// its whole wait and is answered the hold's 503 under its own code, with
 /// the admission's retry hint, and no worker.
 async fn waits_its_whole_wait_where_no_controller_answers(mode: WorkerSelectionMode) {
     let pair = !matches!(mode, WorkerSelectionMode::Regular);
@@ -2162,7 +2162,7 @@ async fn waits_its_whole_wait_where_no_controller_answers(mode: WorkerSelectionM
     };
     let waited = asked.elapsed();
     assert!(waited >= Duration::from_millis(300), "{waited:?}");
-    assert_eq!(late.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(late.status(), StatusCode::SERVICE_UNAVAILABLE);
     let code = error::extract_error_code_from_response(&late);
     assert_eq!(code, HOLD_TIMEOUT_CODE);
     let hint = late.headers().get(RETRY_AFTER);
@@ -2195,7 +2195,7 @@ async fn a_pair_of_the_encode_mode_no_controller_answers_waits_its_whole_wait() 
 /// a ticket of the gateway's own and waits on it two seconds, past the
 /// queue bound of one. The stage moves the request's acceptance on by the
 /// wait, in the single mode too: a ticket's time is no part of the bound.
-/// So the request is answered the hold's 429 under its own code at its
+/// So the request is answered the hold's 503 under its own code at its
 /// longest wait, and no worker.
 #[tokio::test]
 async fn a_single_request_no_controller_answers_waits_past_the_queue_bound() {
@@ -2209,7 +2209,7 @@ async fn a_single_request_no_controller_answers_waits_past_the_queue_bound() {
     };
     let waited = asked.elapsed();
     assert!(waited >= Duration::from_secs(2), "{waited:?}");
-    assert_eq!(late.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(late.status(), StatusCode::SERVICE_UNAVAILABLE);
     let code = error::extract_error_code_from_response(&late);
     assert_eq!(code, HOLD_TIMEOUT_CODE);
     assert!(held.state.workers.is_none());

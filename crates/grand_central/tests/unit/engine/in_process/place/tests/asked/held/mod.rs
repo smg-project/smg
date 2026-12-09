@@ -15,7 +15,8 @@
 //! host reads ahead of that ticket. They cover the wait and the size that
 //! a queue of the admission's scheduler states for that ticket's band.
 //! They cover the scheduler's `refusal` block, which a host reads beside
-//! its own ticket and beside its own shed at the admission's cap.
+//! its own ticket and beside its own shed at the admission's cap, and off
+//! its own document beside its controller's ticket and its full hold.
 
 use serde_json::json;
 

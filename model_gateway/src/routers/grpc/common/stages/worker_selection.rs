@@ -5171,6 +5171,39 @@ impl SelectionBench {
             .map(Placed::into_worker)
     }
 
+    /// [`Self::place`] with the stage's own answer for a request placed
+    /// nowhere: what a first attempt's turn makes of the selection's miss
+    /// ([`WorkerSelectionStage::context_selection_failure`]). A bench of a
+    /// request that the spec in force refuses counts the refusal with its
+    /// answer by it.
+    pub fn place_or_answer(&self, tokens: Option<&[u32]>) -> Result<Arc<dyn Worker>, Response> {
+        let (media, admits, wire) = std::hint::black_box((MediaDemands::NONE, None, None));
+        let (stage, model, context) = (&self.stage, self.model.as_str(), self.context);
+        let placed = stage.select_regular(
+            model,
+            context,
+            media,
+            admits,
+            None,
+            None,
+            tokens,
+            None,
+            None,
+            None,
+            None,
+            wire,
+            &[],
+            placement::Stated::nothing,
+            placement::OwnPlacer(stage.policy_registry.engine()),
+            None,
+            None,
+        );
+        placed.map(Placed::into_worker).map_err(|miss| {
+            let partition = CachePartitionDemand::default();
+            stage.context_selection_failure(model, wire, media, partition, context, miss, None)
+        })
+    }
+
     /// One pair placement of a request carrying `tokens`, as the stage runs
     /// a first attempt's: the prefill and the decode paired with it. The
     /// turn's own read stands ahead of the selection, as the pair's
@@ -21374,7 +21407,7 @@ mod tests {
         let secs = std::num::NonZeroU16::new(5);
         let refused = || PairFailure {
             role: WorkerRole::Single,
-            verdict: PlacementFailure::Refused(placement::rate_limited(secs, None)),
+            verdict: PlacementFailure::Refused(placement::rate_limited(secs, None, None)),
         };
         assert!(placement_answers(&refused()));
         assert!(!refused().is_at_capacity());

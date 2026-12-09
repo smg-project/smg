@@ -2077,7 +2077,7 @@ async fn two_pairs_of_one_session_at_once_are_each_asked_under_their_own_id() {
 /// itself: only the controller places one, and the gateway reads no load
 /// limit for it. This spec's load limit reads a load report of the prefill
 /// pool. The pair takes a ticket of the gateway's own, whose turn never
-/// comes, waits its whole wait and is answered the hold's 429. Neither
+/// comes, waits its whole wait and is answered the hold's 503. Neither
 /// worker is sent a byte: no worker stands at either address.
 #[tokio::test]
 async fn a_pair_no_controller_answers_waits_its_whole_wait() {
@@ -2089,7 +2089,7 @@ async fn a_pair_no_controller_answers_waits_its_whole_wait() {
     let asked = Instant::now();
     let answered = one_chat(&router).await;
     let waited = asked.elapsed();
-    assert_eq!(answered, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(answered, StatusCode::SERVICE_UNAVAILABLE);
     assert!(waited >= Duration::from_millis(300), "{waited:?}");
 }
 

@@ -68,13 +68,6 @@ impl RefusalSpec {
 
     /// The status of a scheduler's refusal whose block states none: the
     /// workers cannot take the request now.
-    #[cfg_attr(
-        all(not(test), not(feature = "in-process")),
-        expect(
-            dead_code,
-            reason = "the engine over worker lists hands a scheduler's block, and no other build has one"
-        )
-    )]
     pub(crate) const SCHEDULER_STATUS: u16 = 503;
 
     /// The header names that no block states, because the answer's host

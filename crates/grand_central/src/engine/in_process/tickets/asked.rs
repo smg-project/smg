@@ -514,7 +514,9 @@ impl InProcess {
     /// ([`PlaceRequest::refusal_block_kept`]), as where the host's own
     /// engine files a request: for the wait that runs out, and for the
     /// full queue. The close's shed is no refusal of the scheduler's, and
-    /// names none.
+    /// names none. A later ask that keeps the ticket names the block
+    /// again, off the document in force at that call (the asked placing
+    /// call says it, behind [`Self::asked_kept`]).
     ///
     /// A host that holds no request decides by itself. So does one whose
     /// document names no such admission for the model, or names it by

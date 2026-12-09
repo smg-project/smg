@@ -1,7 +1,9 @@
 //! A route's hold for an admission of the policy spec, over the gateway's
 //! own engine. A request that an admission holds waits on its ticket and
 //! is asked again at its turn. A wait that runs out and a full hold answer
-//! 429, each under its own code, and the close answers the shutdown's 503.
+//! 503, each under its own code, and the close answers the shutdown's 503.
+//! Under a written `refusal` block the first two answer by the block's
+//! status and with its headers, and so does a rate limit's refusal.
 //! Every ticket here is the engine's own: its spec holds the bands up to
 //! zero behind one load limit of one send a worker.
 //!
@@ -369,30 +371,136 @@ async fn a_held_pair_waits_for_its_turn_and_is_placed_with_its_ticket() {
 }
 
 /// A ticket whose longest wait passes ahead of its turn is refused: its
-/// route answers 429 under the wait's own code, with the admission's retry
+/// route answers 503 under the wait's own code, with the admission's retry
 /// hint.
 #[tokio::test(start_paused = true)]
-async fn a_wait_that_runs_out_answers_429_under_its_own_code() {
+async fn a_wait_that_runs_out_answers_503_under_its_own_code() {
     let (registry, policies) = single(50);
     let (_first, wait) = held_behind(&registry, &policies);
     let refusal = wait.await.err().expect("no turn came");
-    let limit = StatusCode::TOO_MANY_REQUESTS;
-    assert_eq!(read(&refusal), (limit, HOLD_TIMEOUT_CODE, Some("3")));
+    let own = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(read(&refusal), (own, HOLD_TIMEOUT_CODE, Some("3")));
 }
 
 /// The admission keeps one ticket. A request that would take a second is
-/// refused by the engine's typed word: every route answers 429 under the
+/// refused by the engine's typed word: every route answers 503 under the
 /// hold's own code, with the hint, and the request's hold keeps nothing.
 #[tokio::test(start_paused = true)]
-async fn a_full_hold_answers_429_under_its_own_code() {
+async fn a_full_hold_answers_503_under_its_own_code() {
     let (registry, policies) = single(60_000);
     let (_first, _wait) = held_behind(&registry, &policies);
     let hold = RequestHold::default();
     let miss = ask(&registry, &policies, Some(&hold)).expect_err("the hold is full");
     assert!(!hold.waits(), "a refusal is no ticket");
     let refusal = judged(&registry, miss);
-    let limit = StatusCode::TOO_MANY_REQUESTS;
-    assert_eq!(read(&refusal), (limit, HOLD_FULL_CODE, Some("3")));
+    let own = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(read(&refusal), (own, HOLD_FULL_CODE, Some("3")));
+}
+
+/// A spec that holds ([`holding_spec`]) whose scheduler writes a `refusal`
+/// block: the status 529, and the header `x-busy`.
+fn refusing_spec(wait_ms: u32, pair: bool) -> PolicySpec {
+    let mut document = holding_spec(wait_ms, pair);
+    let batch = document.admissions.get_mut("batch").expect("the admission");
+    let scheduler = batch.scheduler.as_mut().expect("a scheduler");
+    let written = serde_json::json!({ "status": 529, "headers": { "x-busy": "queue" } });
+    scheduler.refusal = serde_json::from_value(written).expect("a block");
+    document
+}
+
+/// The policies of a gateway over `registry` whose engine runs `document`.
+fn under(registry: &Arc<WorkerRegistry>, document: &PolicySpec) -> PolicyRegistry {
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    policies.set_engine(engine_under(registry, document));
+    policies
+}
+
+/// What a refusal bears of a `refusal` block that writes the header
+/// `x-busy`: its status, its own code and hint ([`read`]), and the
+/// header's text.
+fn read_block(refusal: &Response) -> (u16, &str, Option<&str>, Option<&str>) {
+    let (status, code, hint) = read(refusal);
+    let busy = refusal.headers().get("x-busy");
+    let busy = busy.map(|text| text.to_str().expect("a printable text"));
+    (status.as_u16(), code, hint, busy)
+}
+
+/// The scheduler's `refusal` block answers a full hold and a wait that
+/// runs out: each bears the block's status and its header, under its own
+/// code, with the admission's retry hint. The wait is answered by the
+/// block that the ask which held the request read, kept beside its
+/// ticket.
+#[tokio::test(start_paused = true)]
+async fn a_schedulers_refusal_block_answers_a_full_hold_and_a_wait_that_runs_out() {
+    let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
+    let policies = under(&registry, &refusing_spec(50, false));
+    let (_first, wait) = held_behind(&registry, &policies);
+    let hold = RequestHold::default();
+    let miss = ask(&registry, &policies, Some(&hold)).expect_err("the hold is full");
+    let full = judged(&registry, miss);
+    let written = (529, HOLD_FULL_CODE, Some("3"), Some("queue"));
+    assert_eq!(read_block(&full), written);
+    let late = wait.await.err().expect("no turn came");
+    let written = (529, HOLD_TIMEOUT_CODE, Some("3"), Some("queue"));
+    assert_eq!(read_block(&late), written);
+}
+
+/// A pair's full hold is answered by the scheduler's block too: the
+/// pair's judge is handed the block that the pair's request read.
+#[tokio::test(start_paused = true)]
+async fn a_schedulers_refusal_block_answers_a_pairs_full_hold() {
+    let registry = Arc::new(one_pair());
+    let policies = under(&registry, &refusing_spec(60_000, true));
+    let pairs = pairs_of(&registry, &policies);
+    let ask = |hold: Option<&RequestHold>| ask_pair(&registry, &policies, &pairs, hold);
+    let _first = ask(None).expect("the load limit has room");
+    let held = RequestHold::default();
+    assert!(ask(Some(&held)).is_err(), "the load limit is full");
+    assert!(held.waits(), "the pair takes the hold's one ticket");
+    let next = RequestHold::default();
+    let PairFailure { role, verdict } = *ask(Some(&next)).err().expect("the hold is full");
+    assert_eq!(role, WorkerRole::Single);
+    let PlacementFailure::Refused(full) = verdict else {
+        panic!("{verdict:?}");
+    };
+    let written = (529, HOLD_FULL_CODE, Some("3"), Some("queue"));
+    assert_eq!(read_block(&full), written);
+}
+
+/// A rate limit's `refusal` block answers the limit's refusal: the answer
+/// bears the block's status and its header, under the limit's own code,
+/// with the limit's retry hint, and its message names the amount that had
+/// no room.
+#[tokio::test]
+async fn a_limits_refusal_block_answers_its_refusal() {
+    let registry = Arc::new(pd_registry(&[("http://w:1", WorkerType::Regular, None)]));
+    let written = serde_json::json!({ "status": 529, "headers": { "x-busy": "limit" } });
+    let limits = serde_json::json!([
+        { "by": "admission", "requests_per_minute": 1, "mode": "enforce", "refusal": written },
+    ]);
+    let document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let policies = under(&registry, &limited_spec(document, limits));
+    let ask = || {
+        let inputs = PlacementInputs::default();
+        select_single(
+            &registry,
+            &policies,
+            MODEL,
+            POOL,
+            None,
+            inputs,
+            Stated::nothing,
+        )
+    };
+    drop(ask().expect("the minute's one request"));
+    let refusal = judged(&registry, ask().expect_err("the limit refuses the next"));
+    let (status, code, hint, busy) = read_block(&refusal);
+    assert_eq!(
+        (status, code, busy),
+        (529, POLICY_RATE_LIMIT_CODE, Some("limit"))
+    );
+    assert!(hint.is_some(), "the limit's hint");
+    assert_eq!(amount_with_no_room(refusal).await, "requests");
 }
 
 /// The close of the step, a shutdown's first act, ends a wait: the route
@@ -512,7 +620,7 @@ fn ask_in_band_zero(
 /// ticket waits on. The admission holds every band up to zero for a
 /// minute, and its queue of the band -100 alone gives it a twentieth of
 /// a second. A request of that band and one of the band zero each take a
-/// ticket. The first one's route answers 429 under the wait's own code,
+/// ticket. The first one's route answers 503 under the wait's own code,
 /// with the admission's hint, at that queue's time. The other still waits,
 /// and it is placed once room opens.
 #[tokio::test(start_paused = true)]
@@ -525,8 +633,8 @@ async fn a_bands_own_wait_refuses_its_ticket_while_another_bands_waits_on() {
     let mut other = turn(other, &policies).expect("the band zero waits");
     let began = tokio::time::Instant::now();
     let refusal = own.await.err().expect("no turn came");
-    let limit = StatusCode::TOO_MANY_REQUESTS;
-    assert_eq!(read(&refusal), (limit, HOLD_TIMEOUT_CODE, Some("3")));
+    let own = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(read(&refusal), (own, HOLD_TIMEOUT_CODE, Some("3")));
     let waited = began.elapsed();
     let band = Duration::from_millis(BAND_WAIT_MS.into());
     let at_its_time = (band..Duration::from_secs(1)).contains(&waited);
@@ -543,7 +651,7 @@ async fn a_bands_own_wait_refuses_its_ticket_while_another_bands_waits_on() {
 /// takes a ticket. The admission keeps two tickets, and its queue of the
 /// band -100 alone keeps one. A request of that band takes it. The
 /// next one of that band is refused by the engine's typed word: its route
-/// answers 429 under the hold's own code, with the admission's hint, and
+/// answers 503 under the hold's own code, with the admission's hint, and
 /// its hold keeps nothing. The band zero's request comes behind that
 /// refusal, so that queue's cap alone refused: its own queue has room,
 /// and it still takes a ticket.
@@ -555,8 +663,8 @@ async fn a_bands_own_cap_refuses_its_next_request_while_another_band_still_takes
     let miss = ask(&registry, &policies, Some(&hold)).expect_err("the band's hold is full");
     assert!(!hold.waits(), "a refusal is no ticket");
     let refusal = judged(&registry, miss);
-    let limit = StatusCode::TOO_MANY_REQUESTS;
-    assert_eq!(read(&refusal), (limit, HOLD_FULL_CODE, Some("3")));
+    let own = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(read(&refusal), (own, HOLD_FULL_CODE, Some("3")));
     let other = RequestHold::default();
     assert!(ask_in_band_zero(&registry, &policies, &other).is_err());
     assert!(other.waits(), "a band of another queue takes a ticket");
@@ -953,20 +1061,20 @@ fn held_once(registry: &WorkerRegistry, policies: &PolicyRegistry) -> Turning {
 }
 
 /// One more request that the engine holds is one too many for the gateway:
-/// its route answers a full hold's 429 at once, with the hint of one
+/// its route answers a full hold's 503 at once, with the hint of one
 /// second.
 async fn one_too_many(registry: &WorkerRegistry, policies: &PolicyRegistry) {
     let std::task::Poll::Ready(Err(refusal)) = futures::poll!(held_once(registry, policies)) else {
         panic!("one held request too many is refused at once");
     };
-    let limit = StatusCode::TOO_MANY_REQUESTS;
-    assert_eq!(read(&refusal), (limit, HOLD_FULL_CODE, Some("1")));
+    let own = StatusCode::SERVICE_UNAVAILABLE;
+    assert_eq!(read(&refusal), (own, HOLD_FULL_CODE, Some("1")));
 }
 
 /// Under a controller's address a gateway keeps fewer held requests than
 /// its bound on requests in flight: one, at a bound of two. The first held
 /// request waits. The next takes a ticket too and would be one too many:
-/// its route answers a full hold's 429 at once, with the hint of one
+/// its route answers a full hold's 503 at once, with the hint of one
 /// second, and its hold's drop gives the ticket up, so the engine issues
 /// the request behind it a ticket again. The first request keeps its place
 /// behind its turn, while its route asks again: the next is still
@@ -1015,7 +1123,7 @@ async fn a_request_held_again_waits_on_the_place_it_took() {
     drop(futures::poll!(&mut between));
     let ticket = hold.stated().expect("the ticket is stated");
     let engine = policies.engine().expect("an engine");
-    RequestHold::keep(Some(&hold), engine, &Unplaced::Held(ticket));
+    RequestHold::keep(Some(&hold), engine, &Unplaced::Held(ticket), None);
     assert!(hold.waits(), "the request is held again");
     let mut again = turn(hold, &policies).expect("the request waits again");
     if let std::task::Poll::Ready(Err(refusal)) = futures::poll!(&mut again) {
@@ -1071,7 +1179,7 @@ fn a_pair_the_hold_refused_is_answered_for_no_side() {
         retry_after_secs: 5,
         side: None,
     };
-    let full = StatusCode::TOO_MANY_REQUESTS;
+    let full = StatusCode::SERVICE_UNAVAILABLE;
     let down = StatusCode::SERVICE_UNAVAILABLE;
     for (refused, status, code) in [
         (shed(ShedReason::FlowLimit, ADMISSION), full, HOLD_FULL_CODE),
@@ -1082,7 +1190,7 @@ fn a_pair_the_hold_refused_is_answered_for_no_side() {
         ),
     ] {
         let PairFailure { role, verdict } = *pair_unplaced(
-            &registry, &policies, MODEL, &pairs, None, &inputs, &refused, None, None, None,
+            &registry, &policies, MODEL, &pairs, None, &inputs, &refused, None, None, None, None,
         );
         assert_eq!(role, WorkerRole::Single);
         let PlacementFailure::Refused(answer) = verdict else {
