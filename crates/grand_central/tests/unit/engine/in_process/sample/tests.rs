@@ -22,7 +22,9 @@ use super::{
     *,
 };
 use crate::{
-    document::spec::{AppliedSpec, KeySourceSpec, PolicySpec, RoutingKeySpec, ShadowSpec},
+    document::spec::{
+        AppliedSpec, KeySourceSpec, PolicySpec, ProfileNames, RoutingKeySpec, ShadowSpec,
+    },
     engine::{
         decision_engine::{Decided, Decides},
         framework::Place,
@@ -503,8 +505,11 @@ fn a_whole_decision_is_kept_as_it_was_answered() {
 #[test]
 fn a_singles_record_holds_what_its_shadow_said() {
     let mut document = sampling("power_of_two", 1);
-    let live = document.bindings[0].profile.clone();
-    let twin = document.profiles[&live.expect("a binding of one profile")].clone();
+    let live = document.bindings[0]
+        .profile
+        .as_ref()
+        .and_then(ProfileNames::one);
+    let twin = document.profiles[live.expect("a binding of one profile")].clone();
     document.profiles.insert("twin".into(), twin);
     document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
     let engine = hosted(&document);

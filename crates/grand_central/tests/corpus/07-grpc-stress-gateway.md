@@ -47,9 +47,9 @@ profiles:
     pick:
       best: { sample: 16 }
 bindings:
-  - match: { model: "*", phase: [encode, prefill, decode] }
+  - match: { model: "*" }
     plan: epd
-    profiles: { encode: encode, prefill: prefill, decode: decode }
+    profile: { encode: encode, prefill: prefill, decode: decode }
   - match: { model: "*" }
     profile: cache_aware
 ```

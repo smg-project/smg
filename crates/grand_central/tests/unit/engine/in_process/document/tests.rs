@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 
 use super::{InForce, Loaded, SpecHandle};
 use crate::{
-    document::spec::{AppliedSpec, BindingSpec, Match, Pairing, PolicySpec},
+    document::spec::{AppliedSpec, BindingSpec, Match, Pairing, PolicySpec, ProfileNames},
     engine::{
         decision::{Decision, Target, Targets},
         decision_engine::{Decides, DecisionEngine, DecisionRefused, Request, RequestMaker},
@@ -707,10 +707,8 @@ fn a_requests_profile_is_read_by_the_header_its_host_names() {
 /// Whether some decision of one of a request's phases places by a ring
 /// under the document in force ([`InProcess::needs_ring`]). The whole
 /// document's word is read first: under a document with no ring picker no
-/// phase needs one. Where a ring picker stands under the single phase
-/// alone, a single request needs the ring and a pair's two phases need
-/// none: a ring that another phase's profile alone needs is not read for
-/// them. A request of several phases needs it where one of them does. The
+/// phase needs one. Here the pair uses round robin and the single binding
+/// uses a ring. A request needs a ring if any of its phases does. The
 /// word is the document's in force. An engine says it as the document it
 /// was made with says it, and it turns each way where one is applied. A
 /// refused apply leaves the word.
@@ -728,13 +726,12 @@ fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
     assert!(!engine.needs_ring(&single), "no ring picker");
     assert!(!engine.needs_ring(&pair), "no ring picker");
 
-    // A ring picker under the single phase alone, ahead of a plain
-    // binding of every phase.
+    // Pair requests take the plain binding ahead of the ring picker.
     let ringed = || {
-        let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
-        let mut rest = plain();
+        let pair = PolicySpec::pair_presets("round_robin", "round_robin");
+        let mut document = pair.expect("the pair presets");
+        let mut rest = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
         document.profiles.append(&mut rest.profiles);
-        document.bindings[0].matcher.phase = vec![Phase::Single];
         document.bindings.append(&mut rest.bindings);
         document
     };
@@ -1184,7 +1181,7 @@ fn a_document_holds_each_profile_once_whatever_generations_made_them() {
                         model: name.clone(),
                         ..Match::default()
                     },
-                    profile: Some(name),
+                    profile: Some(ProfileNames::One(name)),
                     ..BindingSpec::default()
                 };
                 document.bindings.insert(0, elsewhere);

@@ -35,8 +35,8 @@ fn admitting(pair: bool, generation: u64, admission: &Value) -> PolicySpec {
                 "decodes": { "filter": ["healthy"], "pick": "random" }
             }),
             json!([
-                { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-                  "profiles": { "prefill": "prefills", "decode": "decodes" },
+                { "plan": "pd-pair",
+                  "profile": { "prefill": "prefills", "decode": "decodes" },
                   "admission": "batch" },
                 { "profile": "prefills" }
             ]),
@@ -538,7 +538,7 @@ fn encoding(generation: u64, limits: &Value) -> PolicySpec {
             "decodes": { "filter": ["healthy"], "pick": "random" }
         },
         "admissions": { "batch": { "rate_limits": limits } },
-        "bindings": [{ "plan": "epd", "profiles": sides, "admission": "batch" }]
+        "bindings": [{ "plan": "epd", "profile": sides, "admission": "batch" }]
     });
     serde_json::from_value(written).expect("a well-formed document")
 }

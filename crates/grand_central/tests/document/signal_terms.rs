@@ -568,9 +568,8 @@ profiles:
       - least-cost: {{terms: {{signal.{PENDING}: 1}}, unreported: missing-as-zero}}
     pick: best
 bindings:
-  - match: {{ phase: [prefill, decode] }}
-    plan: pd-pair
-    profiles: {{ prefill: side, decode: side }}
+  - plan: pd-pair
+    profile: {{ prefill: side, decode: side }}
 "
     ))
     .expect("a policy document")

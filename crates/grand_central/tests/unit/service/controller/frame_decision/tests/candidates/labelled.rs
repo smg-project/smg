@@ -1,5 +1,5 @@
 //! The cases of a frame whose model's binding holds its workers to labels
-//! (`match.labels`): the served decision is made among the workers whose
+//! (`labels`): the served decision is made among the workers whose
 //! registrations carry them, a single request's and a pair's.
 
 use super::*;
@@ -33,7 +33,7 @@ fn held_to(tier: &str, generation: u64) -> AppliedSpec {
             "view":{{"labels":["tier={tier}"]}},
             "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "bindings":[
-              {{"match":{{"model":"*","labels":["tier={tier}"]}},"profile":"turns"}}]}}"#
+              {{"match":{{"model":"*"}},"labels":["tier={tier}"],"profile":"turns"}}]}}"#
     );
     let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
     staged(
@@ -111,8 +111,8 @@ fn pair_held_to(tier: &str, generation: u64) -> AppliedSpec {
               "prefills":{{"filter":["healthy"],"pick":"random"}},
               "decodes":{{"filter":["healthy"],"pick":"random"}}}},
             "bindings":[
-              {{"match":{{"phase":["prefill","decode"],"labels":["tier={tier}"]}},
-                "plan":"pd-pair","profiles":{{"prefill":"prefills","decode":"decodes"}}}},
+              {{"labels":["tier={tier}"],
+                "plan":"pd-pair","profile":{{"prefill":"prefills","decode":"decodes"}}}},
               {{"profile":"prefills"}}]}}"#
     );
     let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
@@ -172,11 +172,11 @@ fn long_pairs_held_to_gold() -> AppliedSpec {
           "prefills":{"filter":["healthy"],"pick":"random"},
           "decodes":{"filter":["healthy"],"pick":"random"}},
         "bindings":[
-          {"match":{"phase":["prefill","decode"],"prompt_tokens":{"min":1024},
-                    "labels":["tier=gold"]},
-           "plan":"pd-pair","profiles":{"prefill":"prefills","decode":"decodes"}},
-          {"match":{"phase":["prefill","decode"]},
-           "plan":"pd-pair","profiles":{"prefill":"prefills","decode":"decodes"}},
+          {"match":{"prompt_tokens":{"min":1024}},
+           "labels":["tier=gold"],
+           "plan":"pd-pair","profile":{"prefill":"prefills","decode":"decodes"}},
+          {
+           "plan":"pd-pair","profile":{"prefill":"prefills","decode":"decodes"}},
           {"profile":"prefills"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     staged(

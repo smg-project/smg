@@ -29,7 +29,7 @@ use smg_worker::{
 
 use super::{admitting, counted, pool, side, stock, Open};
 use crate::{
-    document::spec::{Admission, AppliedSpec, BindingAdmission, FilterSpec, PolicySpec},
+    document::spec::{Admission, AppliedSpec, FilterSpec, PolicySpec},
     engine::{
         framework::{AloneAsks, InTheWay, Place, ADMISSIONS},
         in_process::{
@@ -60,7 +60,7 @@ fn limiting(mut document: PolicySpec, number: u64, limits: Value) -> PolicySpec 
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 
@@ -957,7 +957,7 @@ fn capped_beside_a_load_limit() -> PolicySpec {
     });
     let capped: Admission = serde_json::from_value(capped).expect("a well-formed admission");
     document.admissions.insert("capped".to_owned(), capped);
-    document.bindings[0].admission = Some(BindingAdmission::Named("capped".to_owned()));
+    document.bindings[0].admission = Some("capped".to_owned());
     document
 }
 
@@ -1220,7 +1220,7 @@ fn labelled_picked(pick: &str, limits: &str) -> (&'static InProcess, Arc<[Arc<dy
           PICK}},
         "admissions":{"batch":{"rate_limits":[LIMITS]}},
         "bindings":[
-          {"match":{"model":"*","labels":["tier=gold"]},"profile":"gold",
+          {"match":{"model":"*"},"labels":["tier=gold"],"profile":"gold",
            "admission":"batch"}]}"#;
     let text = text.replace("PICK", pick).replace("LIMITS", limits);
     let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");

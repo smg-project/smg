@@ -852,7 +852,9 @@ async fn a_spec_file_that_names_a_stage_in_need_of_the_lifecycle_starts() {
 async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join("policy.yaml");
-    let pair = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  q:\n    pick: random\nbindings:\n  - plan: pd-pair\n    profiles:\n      prefill: q\n      decode: q\n";
+    let pair = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\n\
+        profiles:\n  q:\n    pick: random\nbindings:\n  \
+        - plan: pd-pair\n    profile:\n      prefill: q\n      decode: q\n";
     let rule = "    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n";
     let untold = format!("{rule}      rule_placed: untold\n");
     let start = |document: String| {
@@ -1378,10 +1380,13 @@ async fn a_document_whose_bindings_differ_on_the_overload_switch_ends_the_start(
 #[tokio::test]
 async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
     let dir = tempfile::tempdir().expect("a directory");
-    let head = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\n  r:\n    pick: random\nbindings:\n";
+    let head = "apiVersion: smg.policy/v1\ntenants: {acme: {}}\n\
+        view:\n  headers: [x-session-id]\nprofiles:\n  \
+        p:\n    pick: random\n  q:\n    pick: random\n  \
+        r:\n    pick: random\nbindings:\n";
     let long = "  - match:\n      prompt_tokens:\n        min: 4096\n";
-    let pair = "plan: pd-pair\n    profiles:\n      prefill: p\n      decode: q\n";
-    let epd = "plan: epd\n    profiles:\n      encode: r\n      prefill: p\n      decode: q\n";
+    let pair = "plan: pd-pair\n    profile:\n      prefill: p\n      decode: q\n";
+    let epd = "plan: epd\n    profile:\n      encode: r\n      prefill: p\n      decode: q\n";
     let paired = format!("{head}{long}    {pair}  - {pair}");
     let start = |source: SpecSource| {
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
@@ -1399,7 +1404,7 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
         "      tenant: acme\n",
         "      priority:\n        min: 100\n",
     );
-    let canary = "    canary:\n      percent: 5\n      profiles:\n        prefill: r\n";
+    let canary = "    canary:\n      percent: 5\n      profile:\n        prefill: r\n";
     // A binding of one profile, keyed with a target source.
     let named = "  - match:\n      model: other\n    profile: r\n    routing_key:\n      sources:\n        - header: x-routing-key\n        - header: x-target\n          target: true\n";
     // Two bindings of one profile, the first of which matches by the

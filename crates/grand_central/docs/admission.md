@@ -444,7 +444,7 @@ Each names a pool, a sum of named values (`used`) and one worker's capacity (`ca
   `view.max_report_age_ms` says what fresh is.
 
 - **Under labels.**
-  Where the admission's bindings list `match.labels`, a pool is the workers of its side that carry every label.
+  Where the admission's bindings list `labels`, a pool is the workers of its side that carry every label.
   No report and no send of another worker moves a load limit.
   A worker whose labels change joins or leaves the pool as one that registers or leaves does.
 
@@ -888,7 +888,7 @@ Decision 57 gave the block these three parts.
 
 - **Who is bound.**
   `"*"` bounds every request that no id names, one of no tenant too: a caller lifts no bound by leaving a fact out.
-  Only a host that states tenants and bands takes the section.
+  A `max_priority` needs a host that states tenants and bands.
   The gateway's own bound stays, so the lower of the two holds.
 
 - **Who reads the cut band.**
@@ -2267,10 +2267,8 @@ They cover the class, a load limit's number in a spec, stale reports, a gateway 
     One name is one hold, and its bindings agree as [The spec](#the-spec) says.
     Under a binding, two bindings of one model would keep two orders.
 
-26. What a binding's `admission` still reads.
-    Recommended: a name, and the form main reserves.
-    `{ enabled: false }` names none, and `{ enabled: true }` stays refused.
-    So no spec that validates today is refused.
+26. What a binding's `admission` reads.
+    A binding names an entry of `admissions` or leaves the field out.
     The cost: the field's type changes, this design's fifth break.
 
 27. A request that the hold refuses keeps its tenant's charge in the gateway's rate limiter.
@@ -2517,7 +2515,7 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 11, 12 and 13 are bui
 15. **The three blocks**: one piece, a marked break of the spec's format, and no word of the wire.
 
     Built: the block `scheduler` with `mode`, `retry_after_s`, the cap `size` and the list `queues`, a load limit's `capacity_per_worker`, and an admission that is on where a binding names it.
-    A spec that writes one of the eight old words is refused for one release, in a text that names its new place.
+    A spec that writes one of the seven old words is refused for one release, in a text that names its new place.
     No series, no label and no name of the engine turned.
 
     Built behind it, by a piece of its own: the rule of `has-room` writes `capacity_per_worker`, and refuses `capacity` for one release in a text that names the new word.

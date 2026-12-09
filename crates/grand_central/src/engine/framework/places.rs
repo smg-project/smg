@@ -3,7 +3,7 @@
 //! A request's host can hold it to a part of its pool: the one worker a
 //! request names, the workers that meet its route's rule. The engine over
 //! worker lists holds a request so itself, to the workers that carry the
-//! labels its binding lists (`match.labels`). A retry's
+//! `labels` its binding lists. A retry's
 //! history is not stated so: it is the workers the request tried. The
 //! places are the request's own fact
 //! ([`Constraints::places`]) and no veto of a worker. A document chooses

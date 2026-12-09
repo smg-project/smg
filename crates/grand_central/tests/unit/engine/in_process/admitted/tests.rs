@@ -25,8 +25,7 @@ use tokio::time::sleep;
 
 use crate::{
     document::spec::{
-        Admission, AppliedSpec, BindingAdmission, FilterSpec, KeySourceSpec, PolicySpec,
-        RoutingKeySpec, TenantSpec,
+        Admission, AppliedSpec, FilterSpec, KeySourceSpec, PolicySpec, RoutingKeySpec, TenantSpec,
     },
     engine::{
         decision::Targets,
@@ -67,7 +66,7 @@ fn admitting(mut document: PolicySpec, number: u64, load_limits: Value) -> Polic
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = number;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 

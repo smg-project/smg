@@ -9,43 +9,43 @@ fn shadow_absent_keeps_every_preset_digest() {
     let expected = [
         (
             "random",
-            "sha256:12f28a338634ac96fb8d5883f9e354341329ffb8cf23417c4b6ace700d03d3ec",
+            "sha256:d34bd2d5763c072033a5e66548bdfa2508c0c985b9e518c43dbdde35d785c10e",
         ),
         (
             "round_robin",
-            "sha256:62e5652e4940b185ed50b247c68b27c4a3f7ac43683f66b97404d449669720fc",
+            "sha256:71361bde790455954fa7fc12896f5ea244da0c7687b026b219aabe96606d5c6d",
         ),
         (
             "passthrough",
-            "sha256:3defa376775031aa71f5d87b1dd2c7dbdaf7eaf42f7f0f0616ac345cdddd6f1d",
+            "sha256:159dac78c3ed8aeafedee07de3cdf2d9793dd04495e96c0b9a8feb00925d5046",
         ),
         (
             "power_of_two",
-            "sha256:4c4b153064585f5e23a4b62e1fd4cf2d6b07c0dea6340c24834260d2e4281f66",
+            "sha256:5e3151ad534d67c11e84b870c5519326aa55b35666bbe3fb6ebb9bd6a1ef46ec",
         ),
         (
             "least_load",
-            "sha256:80d7fcef3d2df7ee25aa79c1ccfa784cad0dbc91785194d48e108e660e8cda88",
+            "sha256:8d460384b073bf4d2a6a0300daf7c380171be8e88e81216169f197f1c83602ce",
         ),
         (
             "consistent_hashing",
-            "sha256:c9bb5fdc96f68381ac99700d79a793499cdf915ab2ce590ffb82942b398e6745",
+            "sha256:c5ceb9bce69c7c6b1c51d7f7b405d7f7eb7f7c58c535fbbc203416b129e8f2a4",
         ),
         (
             "prefix_hash",
-            "sha256:f5bc21e35bb782d5ee2a559ece6b18c0905cebcd20c354b294ecf1c1e1c5d871",
+            "sha256:b08fd0a4e4341c913c369d587690050eca04a69376dbe5a185e748a201a1e8c8",
         ),
         (
             "manual",
-            "sha256:d12dd3db8aa8ece3fbb62bd354c3db14d97d92e57079dc191ac3546ccd04593e",
+            "sha256:b95285e4c8bcc097db70515c0d41b96615e57455f07d275bb3bc95deca914f22",
         ),
         (
             "cache_aware",
-            "sha256:864958791685f8894b437e698f0bcee6ad48a81b56d248b230c93dd75b9b0513",
+            "sha256:ef2055259ce292376a2a6401b7dbef722c9d490da6632916732d82f3ce43e29e",
         ),
         (
             "bucket",
-            "sha256:168a1e9a62410e6bba35226e96c40715392d7fe5e73b88cf242e2c48a0686f3c",
+            "sha256:5585058c810caf68ded15d32664c9bcaa753effbbfd48b0062036052fd88de8a",
         ),
     ];
     assert_eq!(expected.map(|(name, _)| name), PRESETS);
@@ -96,10 +96,10 @@ fn shadow_refuses_an_unknown_profile_at_the_field() {
 fn shadow_refuses_a_profile_named_live_anywhere() {
     for (bindings, name) in [
         (r#"{"profile":"p","shadow":"p"}"#, "p"),
-        (r#"{"profiles":{"single":"p"},"shadow":"p"}"#, "p"),
         (r#"{"profile":"p","shadow":"q"},{"profile":"q"}"#, "q"),
         (
-            r#"{"profile":"p","shadow":"q"},{"plan":"pd-pair","profiles":{"prefill":"p","decode":"q"}}"#,
+            r#"{"profile":"p","shadow":"q"},
+               {"plan":"pd-pair","profile":{"prefill":"p","decode":"q"}}"#,
             "q",
         ),
         (
@@ -124,7 +124,7 @@ fn shadow_refuses_a_profile_named_live_anywhere() {
 #[test]
 fn shadow_on_a_pair_refuses_a_single_name_at_the_field() {
     let spec = spec_with_binding(
-        r#"{"plan":"pd-pair","profiles":{"prefill":"p","decode":"p"},"shadow":"q"}"#,
+        r#"{"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"shadow":"q"}"#,
     );
     let error = spec.validate().expect_err("a pair names its sides");
     assert!(
@@ -144,7 +144,7 @@ fn shadow_on_a_pair_refuses_a_single_name_at_the_field() {
 fn a_pairs_shadow_map_names_a_profile_a_side() {
     let pair = |shadow: &str| {
         spec_with_binding(&format!(
-            r#"{{"plan":"pd-pair","profiles":{{"prefill":"p","decode":"p"}},"shadow":{shadow}}}"#,
+            r#"{{"plan":"pd-pair","profile":{{"prefill":"p","decode":"p"}},"shadow":{shadow}}}"#,
         ))
     };
     let sides = |shadow: &str| {
@@ -278,7 +278,7 @@ fn a_shadow_takes_a_stage_that_opens_a_plugin_scope_under_a_single_and_on_a_pair
         .and_then(|catalog| catalog.scorer("scoped-scorer", || Box::new(Scoped)))
         .and_then(|catalog| catalog.picker("scoped-picker", || Box::new(Scoped)))
         .expect("the stage names are available");
-    let pair = r#"{"plan":"pd-pair","profiles":{"prefill":"p","decode":"p"},"shadow":"#;
+    let pair = r#"{"plan":"pd-pair","profile":{"prefill":"p","decode":"p"},"shadow":"#;
     for profile in [
         r#"{"filter":["scoped-filter"],"pick":"best"}"#,
         r#"{"score":["scoped-scorer"],"pick":"best"}"#,

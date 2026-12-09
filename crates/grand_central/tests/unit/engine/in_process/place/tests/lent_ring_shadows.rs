@@ -5,6 +5,7 @@
 //! lender is asked for a pair's two sides' shadows.
 
 use super::*;
+use crate::document::spec::ProfileNames;
 
 /// A shadow profile is lent the request's ring only where it reads a ring
 /// by the live profile's kind of place. Beside a live `consistent_hashing`
@@ -351,7 +352,10 @@ fn an_encode_requests_sides_shadows_walk_the_ring_its_call_lends() {
         document.profiles.insert("encode".into(), encode);
         let binding = &mut document.bindings[0];
         binding.plan = Some(PlanName::Epd);
-        binding.profiles.insert("encode".into(), "encode".into());
+        let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+            panic!("expected profiles by side");
+        };
+        sides.insert("encode".into(), "encode".into());
         let engine = hosted(engine_of(&document));
         let list = pool(2);
         let members = PublishedList::new(Arc::clone(&list));

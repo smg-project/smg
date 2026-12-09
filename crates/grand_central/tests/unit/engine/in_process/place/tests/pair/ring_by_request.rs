@@ -54,9 +54,9 @@ pub(in super::super) fn by_ring(
               "turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "bindings":[
               {{"match":{{"model":"*","prompt_tokens":{{"min":512}}}},"plan":"{plan}",
-                "profiles":{{{long}}}{rule}}},
+                "profile":{{{long}}}{rule}}},
               {{"match":{{"model":"*"}},"plan":"{plan}",
-                "profiles":{{{short}}}{rule}}}]}}"#
+                "profile":{{{short}}}{rule}}}]}}"#
     );
     serde_json::from_str(&text).expect("a well-formed document")
 }
@@ -340,7 +340,7 @@ fn a_canarys_pair_decided_again_under_a_ring_binding_walks_the_lent_ring() {
     let sides = r#""prefill":"turns","decode":"ring""#;
     let mut document = by_ring("pd-pair", BY_HEADS, [sides, UNREAD], "");
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
-    let canary = r#"{"profiles":{"decode":"turns"},"percent":100}"#;
+    let canary = r#"{"profile":{"decode":"turns"},"percent":100}"#;
     document.bindings[1].canary = serde_json::from_str(canary).ok();
     assert!(document.bindings[1].canary.is_some(), "{canary}");
     let catalog = StageRegistry::builtin().following_first_decisions();

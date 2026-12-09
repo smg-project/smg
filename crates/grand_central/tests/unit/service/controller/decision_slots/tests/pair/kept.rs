@@ -35,8 +35,8 @@ async fn a_kept_decodes_issue_its_decider_takes_back_ends_its_part() {
       "view": { "headers": ["x-session-id"] },
       "profiles": { "p": { "pick": "random" } },
       "bindings": [
-        { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-          "profiles": { "prefill": "p", "decode": "p" },
+        { "plan": "pd-pair",
+          "profile": { "prefill": "p", "decode": "p" },
           "sessions": { "sticky_header": "x-session-id", "inflight_cap": 65535 } },
         { "profile": "p" }
       ]

@@ -185,10 +185,9 @@ pub(in crate::engine) struct InForce {
     pub(super) signals: bool,
     /// Whether a made single request that is asked a word ahead is
     /// decided by the labels' road ([`super::binding_labels::decide`]),
-    /// read once, here. A binding of the document holds its workers to
-    /// labels (`match.labels`,
-    /// [`Engine::hold_to_labels`](crate::engine::Engine::hold_to_labels)):
-    /// the request is held to the workers that carry its binding's labels
+    /// read once, here. A binding of the document lists `labels`
+    /// ([`Engine::hold_to_labels`](crate::engine::Engine::hold_to_labels)).
+    /// The request is held to the workers that carry its binding's labels
     /// ahead of its decision. Or a binding names an admission that is on
     /// ([`Self::admits`]): the request is judged first, and that road
     /// decides one whose binding lists no label as it stands.

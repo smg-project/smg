@@ -70,13 +70,13 @@ fn canaried_by_size() -> PolicySpec {
             "items-in-turn":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[
             {"match":{"model":"*","prompt_tokens":{"min":1024}},"plan":"epd",
-             "profiles":{"encode":"first","prefill":"first","decode":"first"},
+             "profile":{"encode":"first","prefill":"first","decode":"first"},
              "canary":{"header":{"name":"x-canary","values":["long"]},
-                       "profiles":{"encode":"items-in-turn","decode":"decodes-in-turn"}}},
+                       "profile":{"encode":"items-in-turn","decode":"decodes-in-turn"}}},
             {"match":{"model":"*"},"plan":"epd",
-             "profiles":{"encode":"first","prefill":"first","decode":"decodes-in-turn"},
+             "profile":{"encode":"first","prefill":"first","decode":"decodes-in-turn"},
              "canary":{"header":{"name":"x-canary","values":["rest"]},
-                       "profiles":{"encode":"items-in-turn","decode":"first"}}}]}"#;
+                       "profile":{"encode":"items-in-turn","decode":"first"}}}]}"#;
     serde_json::from_str(text).expect("a policy spec")
 }
 

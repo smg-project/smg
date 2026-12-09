@@ -63,37 +63,35 @@ fn every_refusal_names_its_field() {
             },
             "bindings[2].profile",
         ),
-        (SpecError::ProfileTwice { index: 2 }, "bindings[2].profile"),
+        (
+            SpecError::ProfileUnderPlan {
+                index: 2,
+                plan: "single",
+            },
+            "bindings[2].profile",
+        ),
         (
             SpecError::SideUnnamed {
                 index: 2,
                 plan: "pd-pair",
                 side: "decode",
             },
-            "bindings[2].profiles.decode",
+            "bindings[2].profile.decode",
         ),
         (
             SpecError::UnknownSide {
                 index: 2,
                 side: "left".to_owned(),
             },
-            "bindings[2].profiles.left",
+            "bindings[2].profile.left",
         ),
         (
             SpecError::SideNotInPlan {
                 index: 2,
-                plan: "single",
-                side: "decode".to_owned(),
-            },
-            "bindings[2].profiles.decode",
-        ),
-        (
-            SpecError::PlanPhases {
-                index: 2,
                 plan: "pd-pair",
-                side: "decode",
+                side: "encode".to_owned(),
             },
-            "bindings[2].match.phase",
+            "bindings[2].profile.encode",
         ),
         (
             SpecError::BadModelGlob {

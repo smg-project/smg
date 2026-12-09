@@ -118,7 +118,6 @@ fn native_engine() -> Engine {
 
 fn engine_of(profile: Profile) -> Engine {
     let mut binding = Binding::of("*".into(), 0);
-    binding.phases = vec![];
     binding.plan = Plan::Single;
     binding.decode_profile = None;
     binding.shadow = None;

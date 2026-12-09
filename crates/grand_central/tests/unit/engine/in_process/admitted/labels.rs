@@ -1,5 +1,5 @@
 //! The cases of an admission whose bindings hold their workers to labels
-//! (`match.labels`): its load limits count the workers of a list that carry the
+//! (`labels`): its load limits count the workers of a list that carry the
 //! labels, and no other worker of it.
 
 use std::time::Instant;
@@ -19,7 +19,7 @@ use crate::{
 /// `tier=gold`.
 fn gold(mut document: PolicySpec) -> PolicySpec {
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     document
 }
 
@@ -155,7 +155,7 @@ fn long_held(load_limits: Value) -> PolicySpec {
           "long":{"filter":["healthy","not-tried"],"pick":"round-robin"},
           "short":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"model":"*","prompt_tokens":{"min":8},"labels":["tier=gold"]},
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"labels":["tier=gold"],
            "profile":"long"},
           {"match":{"model":"*"},"profile":"short"}]}"#;
     let document = serde_json::from_str(text).expect("a well-formed document");
@@ -257,7 +257,7 @@ async fn a_send_to_a_worker_ahead_of_its_labels_is_stated_by_its_report() {
     let mut document = beside_a_plain_model(gold(admitting(stock("round_robin"), 1, load_limits)));
     document.view.max_report_age_ms = Some(15_000);
     // The plain model's binding lists no label: it decides over its list.
-    document.bindings[0].matcher.labels.clear();
+    document.bindings[0].labels.clear();
     let engine = holding(&document);
     assert!(engine.loaded().document.first_ask.sends_serve_load_limits);
     let (feed, channel) = monitor(&queued(&[0, 0]));
@@ -407,7 +407,7 @@ fn long_held_pairs(load_limits: Value) -> PolicySpec {
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let mut document = gold(admitting(presets, 1, load_limits));
     let mut rest = document.bindings[0].clone();
-    rest.matcher.labels.clear();
+    rest.labels.clear();
     rest.admission = None;
     document.bindings[0].matcher.prompt_tokens = Some(Bounds {
         min: Some(8),

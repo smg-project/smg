@@ -2011,9 +2011,8 @@ impl SpecHandle {
     /// matches names the place's profile. The answer is that profile where
     /// one pick of its picker is its whole decision ([`Place::Alone`]),
     /// what asks more where it is not, a stage, a sessions rule or a shadow
-    /// ([`Place::NotAlone`]), [`Place::Unbound`] where no binding names
-    /// the model for the phase, and [`Place::NoSide`] where the binding
-    /// that names it plans no request of the phase. A policy that serves
+    /// ([`Place::NotAlone`]), and [`Place::Unbound`] where no binding
+    /// takes a request of the model at the phase. A policy that serves
     /// every model is asked for with the empty model id, which the
     /// bindings of every model alone match.
     ///

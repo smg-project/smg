@@ -100,7 +100,7 @@ fn limiting(mut document: PolicySpec, limits: Value) -> PolicySpec {
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 

@@ -10,7 +10,7 @@ use smg_worker::identity::basic::WorkerLoadGuard;
 
 use super::*;
 use crate::{
-    document::spec::Bounds,
+    document::spec::{Bounds, ProfileNames, TenantSpec},
     engine::view::fingerprint,
     tracking::{Placed, PlacedPair, Stated},
 };
@@ -38,9 +38,10 @@ fn sized_pairs() -> PolicySpec {
         min: Some(8),
         max: None,
     });
-    first
-        .profiles
-        .insert("prefill".to_owned(), "long".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut first.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "long".to_owned());
     document.bindings.insert(0, first);
     document
 }
@@ -94,6 +95,9 @@ fn pairs_by_caller() -> &'static InProcess {
     document.explain.sample = 1;
     let prefill = document.profiles["prefill"].clone();
     let mut by_tenant = document.bindings[0].clone();
+    document
+        .tenants
+        .insert("acme".to_owned(), TenantSpec::default());
     by_tenant.matcher.tenant = Some("acme".to_owned());
     let mut by_band = document.bindings[0].clone();
     by_band.matcher.priority = Some(Bounds {
@@ -102,9 +106,10 @@ fn pairs_by_caller() -> &'static InProcess {
     });
     for (binding, name) in [(&mut by_tenant, "tenants"), (&mut by_band, "banded")] {
         document.profiles.insert(name.to_owned(), prefill.clone());
-        binding
-            .profiles
-            .insert("prefill".to_owned(), name.to_owned());
+        let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+            panic!("expected profiles by side");
+        };
+        sides.insert("prefill".to_owned(), name.to_owned());
     }
     document.bindings.insert(0, by_band);
     document.bindings.insert(0, by_tenant);
@@ -325,9 +330,10 @@ fn sized_decodes() -> PolicySpec {
     let mut document = sized_pairs();
     let turned = document.profiles["prefill"].clone();
     document.profiles.insert("turned".to_owned(), turned);
-    document.bindings[0]
-        .profiles
-        .insert("decode".to_owned(), "turned".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut document.bindings[0].profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("decode".to_owned(), "turned".to_owned());
     document
 }
 
@@ -392,7 +398,7 @@ fn gold_for_long_prompts() -> &'static InProcess {
     };
     let mut long = document.bindings[0].clone();
     long.matcher.prompt_tokens = from(8);
-    long.matcher.labels = vec!["tier=gold".to_owned()];
+    long.labels = vec!["tier=gold".to_owned()];
     document.bindings[0].matcher.prompt_tokens = from(4);
     document.bindings.insert(0, long);
     let catalog = StageRegistry::builtin().holding_labels();

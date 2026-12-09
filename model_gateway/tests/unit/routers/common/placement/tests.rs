@@ -10,7 +10,10 @@ use openai_protocol::{
     worker::{HealthCheckConfig, WorkerStatus},
 };
 use smg_grand_central::{
-    document::{AppliedSpec, DecodePick, KeySourceSpec, OverloadSpec, PolicySpec, RoutingKeySpec},
+    document::{
+        AppliedSpec, DecodePick, KeySourceSpec, OverloadSpec, PolicySpec, ProfileNames,
+        RoutingKeySpec,
+    },
     engine::{
         Candidate, Constraints, Decision, DecisionRefused, Filter, RequestFacts, Scorer, Target,
         TieBand,
@@ -7535,7 +7538,7 @@ fn a_pair_names_its_profile_by_its_header() {
               "first":{"filter":["healthy"],"pick":"passthrough"},
               "turns":{"filter":["healthy"],"pick":"round-robin"}},
             "bindings":[{"match":{"model":"*"},"plan":"pd-pair",
-              "profiles":{"prefill":"first","decode":"first"},
+              "profile":{"prefill":"first","decode":"first"},
               "override":"allowed"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
     let policies = supplied_with(&document, true);
@@ -7659,7 +7662,10 @@ fn with_sides_renamed(stock: &PolicySpec) -> PolicySpec {
         let profile = renamed.profiles.remove(side).expect("the side's profile");
         renamed.profiles.insert(name.to_owned(), profile);
         for binding in &mut renamed.bindings {
-            if let Some(of_side) = binding.profiles.get_mut(side) {
+            let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+                continue;
+            };
+            if let Some(of_side) = sides.get_mut(side) {
                 name.clone_into(of_side);
             }
         }

@@ -25,8 +25,8 @@ use super::super::{
 };
 use crate::{
     document::spec::{
-        AffinitySource, AppliedSpec, Assignment, ConsistentHashParams, Needs, PolicySpec,
-        PrefixAffinityParams, ProfileSpec, ScoreStage, SpecError, WarmupSliceParams,
+        AffinitySource, AppliedSpec, Assignment, CanarySpec, ConsistentHashParams, Needs,
+        PolicySpec, PrefixAffinityParams, ProfileSpec, ScoreStage, SpecError, WarmupSliceParams,
     },
     engine::{
         decision::{Decision, ShadowKind},
@@ -165,25 +165,6 @@ fn a_canary_decides_the_seeds_its_draw_takes() {
         "{taken} of 1000 at a share of 20"
     );
     assert!(turned.iter().all(|&turns| turns > 0), "{turned:?}");
-}
-
-/// A canary names its profile as its binding does: under the `single` plan
-/// by `profile`, or by `profiles` with the key `single`. The two spellings
-/// decide alike, each over a list of its own: every seed on the same side,
-/// by the same pick.
-#[test]
-fn a_canary_named_under_profiles_decides_as_one_named_by_profile() {
-    let mut spelled = document(20, "");
-    let canary = serde_json::json!({ "profiles": { "single": "next" }, "percent": 20 });
-    spelled.bindings[0].canary = serde_json::from_value(canary).ok();
-    assert!(spelled.bindings[0].canary.is_some(), "the canary reads");
-    let spelled = AppliedSpec::validate(&spelled).expect("the document validates");
-    let engines = [engine(20, ""), InProcess::new(spelled)];
-    let lists = [list(), list()].map(PublishedList::new);
-    for seed in 0..200 {
-        let decide = |at: usize| whole(&engines[at], &lists[at], stated(seed, None));
-        assert_eq!(decide(0), decide(1), "seed {seed}");
-    }
 }
 
 /// A request that carries a session key is the canary's by its key, at
@@ -743,8 +724,11 @@ fn document_by(form: &str, rest: &str) -> PolicySpec {
     let mut document = document(1, rest);
     document.view.headers.push("x-canary".to_owned());
     let canary = format!(r#"{{ "profile": "next", {form} }}"#);
-    document.bindings[0].canary = serde_json::from_str(&canary).ok();
-    assert!(document.bindings[0].canary.is_some(), "{canary}");
+    let canary: CanarySpec = serde_json::from_str(&canary).expect("a canary");
+    for tenant in &canary.tenants {
+        document.tenants.entry(tenant.clone()).or_default();
+    }
+    document.bindings[0].canary = Some(canary);
     document
 }
 
@@ -1302,7 +1286,7 @@ fn a_pairs_canary_profile_that_shows_its_rows_is_taken_and_its_place_says_so() {
             let profile = document.profiles.get_mut(shows);
             profile.expect("a profile").filter.push("shown".into());
         }
-        let share = serde_json::json!({ "profiles": { side: "zz-next" }, "percent": 5 });
+        let share = serde_json::json!({ "profile": { side: "zz-next" }, "percent": 5 });
         document.bindings[0].canary = serde_json::from_value(share).ok();
         assert!(document.bindings[0].canary.is_some());
         document.generation = 1;
@@ -1350,7 +1334,7 @@ fn an_epd_bindings_canary_profile_is_held_to_its_side_as_a_pairs_is() {
             next.filter.push("shown".into());
         }
         document.profiles.insert("zz-next".into(), next);
-        let share = serde_json::json!({ "profiles": { side: "zz-next" }, "percent": 5 });
+        let share = serde_json::json!({ "profile": { side: "zz-next" }, "percent": 5 });
         document.bindings[0].canary = serde_json::from_value(share).ok();
         assert!(document.bindings[0].canary.is_some());
         document.generation = 1;
@@ -1368,7 +1352,7 @@ fn an_epd_bindings_canary_profile_is_held_to_its_side_as_a_pairs_is() {
         ("decode", [false, true, false]),
         ("encode", [false, false, true]),
     ] {
-        let path = format!("bindings[0].canary.profiles.{side}");
+        let path = format!("bindings[0].canary.profile.{side}");
         for (of, what) in [
             (
                 "cache_aware",

@@ -19,7 +19,7 @@ use serde_json::json;
 
 use super::*;
 use crate::{
-    document::spec::{Admission, BindingAdmission, Bounds},
+    document::spec::{Admission, Bounds},
     engine::{
         decision::{LimitAmount, ADMISSION, ADMISSION_CLOSED},
         framework::admission::edges::tests::logged,
@@ -76,7 +76,7 @@ fn admitting(mode: &str) -> PolicySpec {
     });
     let admission: Admission = serde_json::from_value(written).expect("an admission");
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     document
 }
 

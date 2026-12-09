@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use http::HeaderMap;
 use serde_json::json;
-use smg_grand_central::document::{AppliedSpec, BindingAdmission, PolicySpec};
+use smg_grand_central::document::{AppliedSpec, PolicySpec};
 use smg_worker::test_support::ready_worker;
 
 use super::*;
@@ -250,7 +250,7 @@ async fn a_scrape_shows_the_admission_series_of_the_engine_it_was_started_with()
     });
     let admission = serde_json::from_value(admission).expect("an admission");
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     let spec = config.hosted_policy(&document, &config.stage_table(None));
     let policies = PolicyRegistry::for_engine(
         PolicyConfig::RoundRobin,

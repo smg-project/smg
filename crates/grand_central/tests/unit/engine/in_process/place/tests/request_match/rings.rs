@@ -137,11 +137,13 @@ fn a_ring_profile_and_a_holders_profile_decide_one_models_requests() {
         .profiles
         .insert("ring".to_owned(), ring.expect("the preset's profile"));
     let rest = document.bindings[0].clone();
-    let held = rest.profile.clone().expect("the preset's profile");
+    let Some(ProfileNames::One(held)) = rest.profile.clone() else {
+        panic!("expected one profile");
+    };
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":128}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(rest);
-    document.bindings[1].profile = Some("ring".to_owned());
+    document.bindings[1].profile = Some("ring".into());
     let engine = hosted(engine_of(&document));
 
     let list = pool(4);
@@ -366,7 +368,7 @@ fn a_ring_by_the_routing_key_and_one_by_heads_are_each_stated_their_own_place() 
 #[test]
 fn a_shadow_whose_ring_places_by_the_routing_key_is_lent_it_beside_a_request_match() {
     let mut document = by_key_ring("idle");
-    document.bindings[0].profile = Some("idle".to_owned());
+    document.bindings[0].profile = Some("idle".into());
     document.bindings[0].shadow = serde_json::from_str(r#""ring""#).ok();
     assert!(document.bindings[0].shadow.is_some());
     let engine = keyed_by_binding(&document, StageRegistry::builtin());

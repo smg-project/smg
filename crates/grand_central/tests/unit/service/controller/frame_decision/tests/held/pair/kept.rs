@@ -35,8 +35,8 @@ fn kept_under(generation: u64, load_limits: serde_json::Value) -> AppliedSpec {
         "decodes": { "filter": ["healthy"], "pick": "random" }
       },
       "bindings": [
-        { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-          "profiles": { "prefill": "prefills", "decode": "decodes" },
+        { "plan": "pd-pair",
+          "profile": { "prefill": "prefills", "decode": "decodes" },
           "sessions": { "sticky_header": "x-session-id", "inflight_cap": 65535 } },
         { "profile": "prefills" }
       ]

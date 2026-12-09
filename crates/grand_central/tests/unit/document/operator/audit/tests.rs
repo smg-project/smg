@@ -15,7 +15,13 @@ use crate::document::{
 const STANDING: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    score: [least-load]\n    pick: best\nbindings:\n  - match: { model: \"*\" }\n    profile: default\n";
 
 /// A pair beside a binding of one profile.
-const PAIRED: &str = "apiVersion: smg.policy/v1\nprofiles:\n  pre:\n    filter: [healthy]\n    pick: round-robin\n  dec:\n    filter: [healthy]\n    pick: round-robin\n  one:\n    filter: [healthy]\n    pick: random\nbindings:\n  - match: { model: \"*\", phase: [prefill, decode] }\n    plan: pd-pair\n    profiles: { prefill: pre, decode: dec }\n  - match: { model: \"*\" }\n    profile: one\n";
+const PAIRED: &str = "apiVersion: smg.policy/v1\nprofiles:\n  \
+    pre:\n    filter: [healthy]\n    pick: round-robin\n  \
+    dec:\n    filter: [healthy]\n    pick: round-robin\n  \
+    one:\n    filter: [healthy]\n    pick: random\nbindings:\n  \
+    - match: { model: \"*\" }\n    plan: pd-pair\n    \
+    profile: { prefill: pre, decode: dec }\n  \
+    - match: { model: \"*\" }\n    profile: one\n";
 
 fn read(document: &str) -> PolicySpec {
     Format::Yaml
@@ -176,7 +182,7 @@ fn an_audit_that_differs_in_more_than_its_profiles_is_refused_by_the_first_path(
         ("bindings[1].match", format!("bindings[1].match: {twin}"))
     );
     let (path, _) = refused(|spec| spec.bindings.swap(0, 1));
-    assert_eq!(path, "bindings[0].match");
+    assert_eq!(path, "bindings[0].plan");
     let (path, _) = refused(|spec| spec.bindings[1].profile_override = Override::Allowed);
     assert_eq!(path, "bindings[1].override");
     let (path, _) = refused(|spec| {

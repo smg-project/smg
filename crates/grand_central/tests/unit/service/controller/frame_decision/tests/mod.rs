@@ -363,8 +363,8 @@ fn pair_plan(catalog: &StageRegistry, filter: &str, picks: [&str; 2]) -> Applied
             "decodes": {{ "filter": {filter}, "pick": "{decode}" }}
           }},
           "bindings": [
-            {{ "match": {{ "phase": ["prefill", "decode"] }}, "plan": "pd-pair",
-              "profiles": {{ "prefill": "prefills", "decode": "decodes" }} }},
+            {{ "plan": "pd-pair",
+              "profile": {{ "prefill": "prefills", "decode": "decodes" }} }},
             {{ "profile": "prefills" }}
           ]
         }}"#
@@ -390,8 +390,8 @@ fn least_load_pair_plan() -> AppliedSpec {
         "side": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" }
       },
       "bindings": [
-        { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-          "profiles": { "prefill": "side", "decode": "side" } }
+        { "plan": "pd-pair",
+          "profile": { "prefill": "side", "decode": "side" } }
       ]
     }"#;
     let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");

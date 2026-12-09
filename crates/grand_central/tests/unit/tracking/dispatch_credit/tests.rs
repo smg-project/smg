@@ -1070,7 +1070,7 @@ fn a_profiles_limit_does_not_end_another_profiles_sends() {
             "brief": { "sent_ttl_ms": 23, "score": ["avoid-sent"], "pick": "best" },
             "long": { "sent_ttl_ms": 3719, "score": ["avoid-sent"], "pick": "best" }
         },
-        "bindings": [{ "match": { "model": "*" }, "profiles": { "single": "brief" } }]
+        "bindings": [{ "match": { "model": "*" }, "profile": "brief" }]
     }))
     .expect("a document");
     let engine = document.validate_in(&catalog, &[]).expect("validates");

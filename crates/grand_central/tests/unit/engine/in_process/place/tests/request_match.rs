@@ -8,7 +8,10 @@
 use kv_index::ChainIndex;
 
 use super::*;
-use crate::engine::{framework::InTheWay, view::fingerprint};
+use crate::{
+    document::spec::ProfileNames,
+    engine::{framework::InTheWay, view::fingerprint},
+};
 
 mod by_name;
 mod held;
@@ -297,6 +300,7 @@ fn a_request_is_placed_by_the_binding_its_tenant_band_or_header_names() {
         "profiles":{
           "reserved":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
           "shared":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
+        "tenants":{"acme":{}},
         "bindings":[
           {"match":{"model":"*","tenant":"acme"},"profile":"reserved"},
           {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},
@@ -376,11 +380,13 @@ fn a_request_is_named_its_holders_under_the_binding_whose_profile_reads_them() {
     let plain = serde_json::from_str(plain).expect("a profile");
     document.profiles.insert("plain".to_owned(), plain);
     let aware = document.bindings[0].clone();
-    let held = aware.profile.clone().expect("the preset's profile");
+    let Some(ProfileNames::One(held)) = aware.profile.clone() else {
+        panic!("expected one profile");
+    };
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":128}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(aware);
-    document.bindings[1].profile = Some("plain".to_owned());
+    document.bindings[1].profile = Some("plain".into());
     let engine = hosted(engine_of(&document));
 
     let list = pool(4);
@@ -461,14 +467,16 @@ fn two_profiles_named_alike_read_and_write_one_table_of_a_models_holders() {
     document.generation = 1;
     let mut document = keyed_by_block(document);
     let rest = document.bindings[0].clone();
-    let held = rest.profile.clone().expect("the preset's profile");
+    let Some(ProfileNames::One(held)) = rest.profile.clone() else {
+        panic!("expected one profile");
+    };
     let mut alike = document.profiles[&held].clone();
     assert!(alike.score.pop().is_some());
     document.profiles.insert("alike".to_owned(), alike);
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":128}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(rest);
-    document.bindings[1].profile = Some("alike".to_owned());
+    document.bindings[1].profile = Some("alike".into());
     let two_models = document.clone();
     let with_canary = document.clone();
     let engine = hosted(engine_of(&document));
@@ -549,7 +557,7 @@ fn two_profiles_named_alike_read_and_write_one_table_of_a_models_holders() {
     document.profiles.insert("apart".to_owned(), apart);
     document.bindings[0].matcher.model = MODEL.to_owned();
     document.bindings[1].matcher.model = other.to_owned();
-    document.bindings[1].profile = Some("apart".to_owned());
+    document.bindings[1].profile = Some("apart".into());
     let engine = hosted(engine_of(&document));
     for (model, decides) in [(MODEL, held.as_str()), (other, "apart")] {
         let serving = |at: usize| ready_worker(&format!("http://{model}-{at}:8000"), model);
@@ -698,7 +706,9 @@ fn two_profiles_that_read_rows_of_their_own_each_place_by_their_own_table() {
     let mut document = keyed_by_block(document);
     document.view.headers = vec!["x-talk".to_owned()];
     let rest = document.bindings[0].clone();
-    let held = rest.profile.clone().expect("the preset's profile");
+    let Some(ProfileNames::One(held)) = rest.profile.clone() else {
+        panic!("expected one profile");
+    };
     let mut indexed = document.profiles[&held].clone();
     for stage in &mut indexed.score {
         if let ScoreSpec::Params(ScoreStage::PrefixAffinity(params)) = stage {
@@ -719,8 +729,8 @@ fn two_profiles_that_read_rows_of_their_own_each_place_by_their_own_table() {
     // the placing calls holds it.
     let bound = |long: &str, short: &str| {
         let mut document = document.clone();
-        document.bindings[0].profile = Some(long.to_owned());
-        document.bindings[1].profile = Some(short.to_owned());
+        document.bindings[0].profile = Some(long.into());
+        document.bindings[1].profile = Some(short.into());
         document
     };
     let sum = StageRegistry::builtin().asking_by_placing_calls();

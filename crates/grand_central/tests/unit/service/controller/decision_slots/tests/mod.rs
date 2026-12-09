@@ -315,8 +315,7 @@ pub(crate) fn holding_at(
     });
     let admission = serde_json::from_value(written).expect("a well-formed admission");
     document.admissions.insert("batch".to_owned(), admission);
-    let named = spec::BindingAdmission::Named("batch".to_owned());
-    document.bindings[0].admission = Some(named);
+    document.bindings[0].admission = Some("batch".to_owned());
     let catalog = catalog.stating_priorities().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     applied.expect("the document validates for a host that holds requests")

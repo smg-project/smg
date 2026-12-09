@@ -300,7 +300,7 @@ fn a_pair_whose_binding_names_a_canary_is_asked_by_no_draw() {
             document.profiles.insert(format!("{side}-next"), twin);
             sides.insert(side, format!("{side}-next"));
         }
-        let canary = serde_json::json!({ "profiles": sides, "percent": 5 });
+        let canary = serde_json::json!({ "profile": sides, "percent": 5 });
         document.bindings[0].canary = serde_json::from_value(canary).ok();
         assert!(document.bindings[0].canary.is_some());
         let says = StageRegistry::builtin().following_first_decisions();

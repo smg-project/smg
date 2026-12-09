@@ -61,7 +61,7 @@ fn ruled_encode_plan_in(
           }},
           "bindings": [
             {{ "plan": "epd",
-              "profiles": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }},
+              "profile": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }},
               "sessions": {{ "sticky_header": "x-session-id", "inflight_cap": 65535 }} }}
           ]
         }}"#

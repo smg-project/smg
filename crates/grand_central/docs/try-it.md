@@ -50,7 +50,7 @@ The gateway prints the spec that your current flags mean:
 ./target/debug/smg launch --worker-urls http://127.0.0.1:39411 http://127.0.0.1:39412 --policy round_robin --print-policy-spec > policy.yaml
 ```
 
-This starts nothing and opens no port: it writes 15 lines and exits.
+The command writes 14 lines and exits without starting the gateway or opening a port.
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -66,7 +66,6 @@ profiles:
 bindings:
 - match:
     model: '*'
-    phase: []
   profile: round_robin
 ```
 
@@ -191,7 +190,6 @@ Make the key choose the worker: change three places of `policy.yaml`.
  bindings:
  - match:
      model: '*'
-     phase: []
    profile: round_robin
 +  routing_key:
 +    sources:
@@ -215,7 +213,6 @@ profiles:
 bindings:
 - match:
     model: '*'
-    phase: []
   profile: round_robin
   routing_key:
     sources:

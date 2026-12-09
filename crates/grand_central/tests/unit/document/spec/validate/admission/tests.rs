@@ -6,10 +6,7 @@
 use serde_json::{json, Value};
 
 use super::*;
-use crate::{
-    document::spec::{tests::doc, AdmissionSpec},
-    stages::registry::StageRegistry,
-};
+use crate::stages::registry::StageRegistry;
 
 mod bands;
 
@@ -816,13 +813,13 @@ fn a_kinds_budget_under_an_epd_binding_is_counted_under_each_host() {
     let epd = json!({
         "match": { "model": "m" },
         "plan": "epd",
-        "profiles": { "encode": "p", "prefill": "p", "decode": "d" },
+        "profile": { "encode": "p", "prefill": "p", "decode": "d" },
         "admission": "held"
     });
     let pair = json!({
         "match": { "model": "n" },
         "plan": "pd-pair",
-        "profiles": { "prefill": "p", "decode": "d" },
+        "profile": { "prefill": "p", "decode": "d" },
         "admission": "held"
     });
     let single = json!({ "profile": "p", "admission": "held" });
@@ -941,18 +938,6 @@ fn a_load_limit_and_a_scheduler_come_together() {
 fn each_word_that_left_the_layout_is_refused_by_its_old_path() {
     let left = [
         (
-            json!({ "enabled": true }),
-            "enabled",
-            "true",
-            "where a binding names it",
-        ),
-        (
-            json!({ "enabled": false }),
-            "enabled",
-            "false",
-            "where a binding names it",
-        ),
-        (
             json!({ "mode": "count-only" }),
             "mode",
             "count-only",
@@ -1021,8 +1006,8 @@ fn each_word_that_left_the_layout_is_refused_by_its_old_path() {
     let copy: PolicySpec = serde_json::from_str(&printed).expect("a well-formed copy");
     assert_eq!(refused_field(&copy), bad(path, "4"), "{printed}");
     // The first of several, in the order the old layout listed them.
-    let several = admission(json!({ "bands": [], "queue_size": 8, "enabled": true }));
-    let told = bad("admissions.held.enabled", "true");
+    let several = admission(json!({ "bands": [], "queue_size": 8 }));
+    let told = bad("admissions.held.queue_size", "8");
     assert_eq!(refused_field(&listing(several)), told);
     // An old word inside a queue is a word no queue has: the reader
     // refuses it as any unknown one.
@@ -1067,50 +1052,8 @@ fn the_old_caps_refusal_names_the_range_that_holds_the_old_bands() {
     assert_eq!(bands_of(&queue("")), (i32::MIN, i32::MAX));
 }
 
-/// An admission of the old layout that wrote `enabled: false` was off, also
-/// where a binding named it. A binding's name now turns an admission on, so
-/// that admission is on once the word is out. Its refusal says so in that
-/// case alone, with what keeps the admission off: its name taken out of
-/// each binding. Every other writing of the word is told where an admission
-/// is on and off, and no more: one written `true` stays on under its
-/// binding's name, and one that no binding names stays off.
-#[test]
-fn an_old_switch_off_under_a_bindings_name_is_told_what_keeps_it_off() {
-    let off = admission(json!({ "enabled": false }));
-    // The sentence of where an admission is on: every writing of the word
-    // is told it.
-    let plain = "is not left out: an admission is on where a binding names it, and off where none \
-                 does";
-    // Under a binding's name `false` is told it with one clause more. The
-    // longer sentence is built over the plain one, so that the two keep
-    // one text.
-    let clause = "this one was off, and a binding names it: it turns on when the word goes, so \
-                  take its name out of each binding to keep it off";
-    let told = format!("admissions.held.enabled = false {plain}; {clause}");
-    assert_eq!(refusal(&holding(off.clone())).to_string(), told);
-    let on = admission(json!({ "enabled": true }));
-    for (document, value) in [
-        (listing(off), "false"),
-        (holding(on.clone()), "true"),
-        (listing(on), "true"),
-    ] {
-        let words = refusal(&document).to_string();
-        assert_eq!(words, format!("admissions.held.enabled = {value} {plain}"));
-    }
-    // With the word out and the name kept the admission is on: the stock
-    // catalog states no band, and a build without the engine over worker
-    // lists runs none, so it is refused as not in this build. With the name
-    // out too it is off, and the document is taken.
-    let kept = holding(least()).validate();
-    assert!(matches!(kept, Err(SpecError::NotInBuild { .. })));
-    assert!(listing(least()).validate().is_ok());
-}
-
-/// An admission of rate limits alone that a binding names is on, whatever
-/// it wrote before the layout turned, and is judged by every rule of one
-/// that is on: a limit by tenant under a host that states no tenant is told
-/// so. The same admission that no binding names is off, and asks nothing
-/// of its host.
+/// A named admission with only rate limits needs a host that states tenants
+/// for a limit by tenant. If no binding names it, the host can omit that fact.
 #[test]
 fn an_admission_of_rate_limits_alone_that_a_binding_names_is_on() {
     let limits = json!({ "rate_limits": [{ "tokens_per_minute": 2_000_000 }] });
@@ -1293,8 +1236,7 @@ fn an_admission_with_no_load_limit_keeps_no_order() {
     assert!(taken_where_built(&tallies, &StageRegistry::builtin()));
 }
 
-/// The bindings of one admission with no load limit state other `match.labels`:
-/// one budget may span different workers.
+/// One admission with no load limit can span bindings with different worker labels.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_bindings_of_an_admission_with_no_load_limit_state_other_labels() {
@@ -1307,19 +1249,20 @@ fn the_bindings_of_an_admission_with_no_load_limit_state_other_labels() {
         "admissions": { "first": limit },
         "bindings": [
             {
-                "match": { "model": "m", "prompt_tokens": { "max": 100 }, "labels": ["tier"] },
+                "match": { "model": "m", "prompt_tokens": { "max": 100 } },
+                "labels": ["tier"],
                 "profile": "p",
                 "admission": "first"
             },
-            { "match": { "model": "m", "labels": ["zone"] }, "profile": "p", "admission": "first" }
+            { "match": { "model": "m" }, "labels": ["zone"], "profile": "p", "admission": "first" }
         ]
     });
     let labelled: PolicySpec = serde_json::from_value(written).expect("a well-formed document");
     assert!(labelled.validate_in(&catalog, &[]).is_ok());
 }
 
-/// A document lists sixteen admissions at the most, and each name is
-/// written as a signal's.
+/// A document lists at most sixteen admissions. Their names follow the rules for
+/// signal names. Each binding can name a listed admission.
 #[test]
 fn the_section_lists_sixteen_admissions_each_named_as_a_signal() {
     let listed = |count: usize| {
@@ -1342,81 +1285,19 @@ fn the_section_lists_sixteen_admissions_each_named_as_a_signal() {
         let misnamed = document(Value::Object(admissions), json!([{ "profile": "p" }]));
         assert_eq!(refused_field(&misnamed), bad("admissions", name), "{name}");
     }
-}
-
-/// A binding's `admission` reads a name of the section, and the forms
-/// main reserved: `{ enabled: false }`, an empty block and the key with
-/// nothing under it each name no admission. The block switched on keeps
-/// its refusal's kind and its path, and its words name the new form. A
-/// name the section does not list is refused at the binding's
-/// `admission`, and so is the empty name.
-#[test]
-fn a_binding_writes_a_name_or_the_block_v1_reserved() {
-    let bound = |admission: Value| {
-        let binding = json!({ "profile": "p", "admission": admission });
-        document(json!({ "held": least() }), json!([binding]))
-    };
-    let reserved = Some(BindingAdmission::Reserved(AdmissionSpec::default()));
-    let forms = [
-        (json!({ "enabled": false }), reserved.clone()),
-        (json!({}), reserved),
-        (Value::Null, None),
-    ];
-    for (written, read) in forms {
-        let document = bound(written.clone());
-        assert_eq!(document.bindings[0].admission, read, "{written}");
-        assert!(document.validate().is_ok(), "{written}");
-    }
-    assert_eq!(
-        refusal(&bound(json!({ "enabled": true }))),
-        SpecError::Reserved {
-            path: "bindings[0].admission.enabled".to_owned(),
-            reason: RESERVED_ADMISSION_ON,
-        }
-    );
-    let named = bound(json!("held"));
-    let read = Some(BindingAdmission::Named("held".to_owned()));
-    assert_eq!(named.bindings[0].admission, read);
+    let named = holding(least());
+    assert_eq!(named.bindings[0].admission.as_deref(), Some("held"));
     assert!(taken_where_built(&named, &banded_host()));
     for name in ["other", ""] {
-        let unlisted = bound(json!(name));
+        let mut unlisted = named.clone();
+        unlisted.bindings[0].admission = Some(name.to_owned());
         let told = bad("bindings[0].admission", &format!("{name:?}"));
         assert_eq!(refused_field(&unlisted), told, "{name}");
     }
-    // Neither a name nor a block: refused where the document is read.
     let binding = r#"{"profile":"p","admission":5}"#;
-    let written = format!(
-        r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"random"}}}},"bindings":[{binding}]}}"#
-    );
-    let unread = serde_json::from_str::<PolicySpec>(&written).expect_err("refused");
-    let said = unread.to_string();
-    assert!(said.contains("the name of an admission"), "{said}");
+    let unread = serde_json::from_str::<BindingSpec>(binding).expect_err("a name is required");
+    assert!(unread.to_string().contains("expected a string"), "{unread}");
 }
-
-/// A document of today writes the bytes it wrote before the section: no
-/// `admissions` key, and the reserved block as it was written. So its
-/// digest stands, and a gateway and its controller of two releases read
-/// one digest.
-#[test]
-fn a_document_of_today_keeps_its_bytes_and_its_digest() {
-    let written = r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"random"}},"bindings":[{"match":{"model":"*"},"profile":"p","admission":{"enabled":false}}]}"#;
-    let document = doc(written);
-    assert!(document.validate().is_ok());
-    assert_eq!(
-        serde_json::to_string(&document).expect("JSON"),
-        TODAYS_BYTES
-    );
-    let digest = document.digest().expect("a digest").to_string();
-    assert_eq!(digest, TODAYS_DIGEST);
-}
-
-/// The bytes of [`a_document_of_today_keeps_its_bytes_and_its_digest`]'s
-/// document, as the release before the section wrote them.
-const TODAYS_BYTES: &str = r#"{"apiVersion":"smg.policy/v1","generation":0,"profiles":{"p":{"filter":[],"score":[],"pick":"random"}},"bindings":[{"match":{"model":"*","phase":[]},"profile":"p","admission":{"enabled":false}}]}"#;
-
-/// That document's digest, as the release before the section stated it.
-const TODAYS_DIGEST: &str =
-    "sha256:72bb2d22da5453a37eb318d326feef8fbd6819143233be7eabf17e8d1d5a52d3";
 
 /// A load limit reads a side of the plan of each binding that names its
 /// admission: a pair's load limits name its sides, and a load limit that
@@ -1425,7 +1306,7 @@ const TODAYS_DIGEST: &str =
 fn a_load_limit_reads_a_side_of_each_plan_that_names_its_admission() {
     let pair = json!({
         "plan": "pd-pair",
-        "profiles": { "prefill": "p", "decode": "d" },
+        "profile": { "prefill": "p", "decode": "d" },
         "admission": "held"
     });
     let single = json!({ "profile": "p", "admission": "held" });
@@ -1445,10 +1326,7 @@ fn a_load_limit_reads_a_side_of_each_plan_that_names_its_admission() {
 
 /// The bindings of one plan that take requests of one model name one
 /// admission among them: each names it, or names none. Two names are
-/// refused at the later binding, with the earlier one's place. A binding
-/// that asks nothing takes each request of its model at the phases it
-/// covers, so one behind it shares a model's requests with it at another
-/// phase alone.
+/// refused at the later binding, with the earlier binding's position.
 #[test]
 fn the_bindings_of_one_plan_name_one_admission_among_them() {
     let two = json!({ "first": least(), "second": least() });
@@ -1477,14 +1355,8 @@ fn the_bindings_of_one_plan_name_one_admission_among_them() {
     // request of `m`.
     let own = bound(json!({ "model": "m" }), json!("first"));
     let any = bound(json!({ "model": "*" }), json!("second"));
-    let apart_by_model = document(two.clone(), json!([own, any]));
+    let apart_by_model = document(two, json!([own, any]));
     assert!(taken_where_built(&apart_by_model, &banded_host()));
-    // It covers one phase: the one behind it takes the model's requests
-    // of the other phases.
-    let of_a_phase = bound(json!({ "model": "m", "phase": ["single"] }), json!("first"));
-    let of_the_rest = bound(json!({ "model": "m" }), json!("second"));
-    let by_phase = document(two, json!([of_a_phase, of_the_rest]));
-    refused_where_built(&by_phase, &host, &apart);
 }
 
 /// One model with a pair binding and a single binding: each names its own
@@ -1499,9 +1371,9 @@ fn a_pair_binding_and_a_single_binding_of_one_model_each_name_their_own() {
         "singles": least()
     });
     let pair = json!({
-        "match": { "model": "m", "phase": ["prefill", "decode"] },
+        "match": { "model": "m" },
         "plan": "pd-pair",
-        "profiles": { "prefill": "p", "decode": "d" },
+        "profile": { "prefill": "p", "decode": "d" },
         "admission": "pairs"
     });
     for own in [json!("singles"), Value::Null] {
@@ -1563,28 +1435,29 @@ fn the_profiles_of_one_admission_keep_one_tally_a_side() {
 fn the_pair_bindings_of_one_admission_state_the_same_labels() {
     let catalog = banded_host().holding_labels();
     let under = |plan: &str, admission: Option<&str>, later: &str| -> PolicySpec {
-        let pair = |matcher: Value| {
+        let pair = |matcher: Value, label: &str| {
             let mut binding = json!({
                 "match": matcher,
+                "labels": [label],
                 "plan": plan,
-                "profiles": { "prefill": "p", "decode": "d" }
+                "profile": { "prefill": "p", "decode": "d" }
             });
             if plan == "epd" {
-                binding["profiles"]["encode"] = json!("p");
+                binding["profile"]["encode"] = json!("p");
             }
             if let Some(name) = admission {
                 binding["admission"] = json!(name);
             }
             binding
         };
-        let sized = json!({ "model": "m", "prompt_tokens": { "max": 100 }, "labels": ["tier"] });
-        let rest = json!({ "model": "m", "labels": [later] });
+        let sized = json!({ "model": "m", "prompt_tokens": { "max": 100 } });
+        let rest = json!({ "model": "m" });
         // A pair's admission reads a side of its plan: the prefills here.
         let admissions = match admission {
             Some(name) => json!({ name: load_limit(json!({ "pool": "prefill" })) }),
             None => json!({}),
         };
-        let mut written = document(admissions, json!([pair(sized), pair(rest)]));
+        let mut written = document(admissions, json!([pair(sized, "tier"), pair(rest, later)]));
         written.view.labels = vec!["tier".to_owned(), "zone".to_owned()];
         written
     };
@@ -1603,7 +1476,7 @@ fn the_pair_bindings_of_one_admission_state_the_same_labels() {
 }
 
 /// The bindings of one admission that take requests of one model state
-/// the same `match.labels`: they read the same workers. The labels are a
+/// the same `labels`: they read the same workers. The labels are a
 /// set, so the order they are listed in says nothing.
 #[cfg(feature = "in-process")]
 #[test]
@@ -1617,11 +1490,12 @@ fn the_bindings_of_one_admission_state_the_same_labels() {
             "admissions": { "held": least() },
             "bindings": [
                 {
-                    "match": { "model": "m", "prompt_tokens": { "max": 100 }, "labels": first },
+                    "match": { "model": "m", "prompt_tokens": { "max": 100 } },
+                    "labels": first,
                     "profile": "p",
                     "admission": "held"
                 },
-                { "match": { "model": "m", "labels": later }, "profile": "p", "admission": "held" }
+                { "match": { "model": "m" }, "labels": later, "profile": "p", "admission": "held" }
             ]
         });
         serde_json::from_value(written).expect("a well-formed document")
@@ -1675,11 +1549,11 @@ fn a_load_limit_of_the_single_side_or_of_a_pairs_names_the_tokens_left_to_prefil
     let binding = |plan: &str| {
         let mut binding = json!({
             "plan": plan,
-            "profiles": { "prefill": "p", "decode": "d" },
+            "profile": { "prefill": "p", "decode": "d" },
             "admission": "held"
         });
         if plan == "epd" {
-            binding["profiles"]["encode"] = json!("p");
+            binding["profile"]["encode"] = json!("p");
         }
         binding
     };

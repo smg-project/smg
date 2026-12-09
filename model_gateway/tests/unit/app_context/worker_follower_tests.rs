@@ -1120,15 +1120,12 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
 /// that takes every other request.
 fn matching_the_tenant(tenant: &str) -> String {
     format!(
-        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\nbindings:\n- match: {{tenant: \"{tenant}\"}}\n  profile: default\n- match: {{model: \"*\"}}\n  profile: default\n"
+        "apiVersion: smg.policy/v1\ntenants: {{ \"{tenant}\": {{}} }}\n\
+         profiles:\n  default:\n    filter: [healthy]\n    pick: random\n\
+         bindings:\n- match: {{tenant: \"{tenant}\"}}\n  profile: default\n\
+         - match: {{model: \"*\"}}\n  profile: default\n"
     )
 }
-
-/// A spec whose first binding is scoped to the decode phase and names a
-/// shadow by one profile, with a binding behind it that takes every
-/// request. A gateway asks a single request at the `single` phase alone, so
-/// it would load that shadow and never run it.
-const SHADOW_OUTSIDE_THE_SINGLE_PHASE: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n  beside:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n- match: {model: \"*\", phase: [decode]}\n  profile: default\n  shadow: beside\n- match: {model: \"*\"}\n  profile: default\n";
 
 /// A pushed spec is checked over the table the start checks its own spec
 /// over (`RouterConfig::stage_table`). So a spec that matches by a tenant
@@ -1138,10 +1135,6 @@ const SHADOW_OUTSIDE_THE_SINGLE_PHASE: &str = "apiVersion: smg.policy/v1\nprofil
 /// resolves to is refused as a start refuses it, by what the table says of
 /// a caller. The controller holds the gateway's words, and the spec before
 /// stands. The answer is one over the stock table and over a host's own.
-///
-/// A spec whose shadow by one profile stands outside the `single` phase is
-/// refused the same, in the words a start refuses it by: the check over the
-/// table says them at a push too.
 ///
 /// A judge the host's table brought stays ahead of what the gateway's table
 /// says: a pushed spec it refuses is refused in the host's words, and the
@@ -1233,22 +1226,6 @@ async fn a_push_meets_the_starts_check(own: Option<StageRegistry>, judged: bool)
         assert_eq!(
             refusal,
             "bindings[0].match.tenant = header:acme is not a key any request resolves to while tenant_resolution.trust_tenant_header is off: trust the header, or name an `auth:` key, an `ip:` key or `anonymous`"
-        );
-        assert_eq!(in_force(&app), standing);
-
-        // A shadow by one profile outside the `single` phase: this gateway
-        // would load it and never run it. Its start refuses such a spec,
-        // and the check over its table refuses the push in the same words.
-        std::fs::write(file.path(), SHADOW_OUTSIDE_THE_SINGLE_PHASE)
-            .expect("the spec with the shadow is written");
-        let shadows = |acks: &[GatewayAckRow]| match acks {
-            [row] if !row.accepted && row.error.contains("shadow") => Some(row.error.clone()),
-            _ => None,
-        };
-        let refusal = acks_the_controller_holds(control, "the shadow's refusal", shadows).await;
-        assert_eq!(
-            refusal,
-            "bindings[0].shadow: a shadow outside the single phase is not in this build"
         );
         assert_eq!(in_force(&app), standing);
 
@@ -1501,7 +1478,10 @@ fn spec_of(pairing: Option<&str>, pair_sheds: Option<bool>, single_sheds: Option
         })
     };
     format!(
-        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy, not-overloaded]\n    pick: random\n{plans}bindings:\n  - match: {{ model: \"*\", phase: [prefill, decode] }}\n    plan: pd-pair\n    profiles: {{ prefill: default, decode: default }}\n{}  - match: {{ model: \"*\" }}\n    profile: default\n{}",
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy, not-overloaded]\
+         \n    pick: random\n{plans}bindings:\n  - match: {{ model: \"*\" }}\n    plan: pd-pair\
+         \n    profile: {{ prefill: default, decode: default }}\n\
+         {}  - match: {{ model: \"*\" }}\n    profile: default\n{}",
         block(pair_sheds),
         block(single_sheds),
     )
@@ -3239,6 +3219,7 @@ async fn kept_stating(app: &AppContext, stated: Stated) -> placement::Placed {
 /// resolves no request to such a key, and refuses the spec by that binding.
 fn bound_by_a_header_key(spec: PolicySpec) -> PolicySpec {
     let mut text = serde_json::to_value(spec).expect("the spec's text");
+    text["tenants"]["header:team-a"] = serde_json::json!({});
     let bindings = text["bindings"].as_array_mut();
     let bindings = bindings.expect("the spec's bindings");
     let mut first = bindings[0].clone();
@@ -5267,7 +5248,9 @@ async fn the_gateways_off_switch_reaches_a_followed_workers_breaker() {
 /// any other caller is bound to nothing.
 pub(crate) fn binding_the_tenant_alone(tenant: &str) -> String {
     format!(
-        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\nbindings:\n- match: {{tenant: \"{tenant}\"}}\n  profile: default\n"
+        "apiVersion: smg.policy/v1\ntenants: {{ \"{tenant}\": {{}} }}\n\
+         profiles:\n  default:\n    filter: [healthy]\n    pick: random\n\
+         bindings:\n- match: {{tenant: \"{tenant}\"}}\n  profile: default\n"
     )
 }
 
@@ -5987,16 +5970,16 @@ pub(crate) fn shadowed_pair(epd: bool, canary: Option<serde_json::Value>) -> ser
     let mut binding = serde_json::json!({
         "match": { "model": "*" },
         "plan": if epd { "epd" } else { "pd-pair" },
-        "profiles": on_each_side("live"),
+        "profile": on_each_side("live"),
         "shadow": on_each_side("twin"),
     });
     if epd {
-        binding["profiles"]["encode"] = "live".into();
+        binding["profile"]["encode"] = "live".into();
     }
     if let Some(rule) = canary {
         profiles["next"] = in_turn();
         binding["canary"] = rule;
-        binding["canary"]["profiles"] = on_each_side("next");
+        binding["canary"]["profile"] = on_each_side("next");
     }
     serde_json::json!({
         "apiVersion": "smg.policy/v1",

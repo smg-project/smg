@@ -15,11 +15,10 @@ use crate::{
     document::spec::{
         Assignment, BindingSpec, BoundedLoadParams, BucketParams, ConsistentHashParams, IndexKind,
         IndexSpec, KeySourceSpec, KvPressureParams, LeastLoadParams, OverloadSpec, PolicySpec,
-        PrefixAffinityParams, ProfileSpec, Recovery, RoutingKeySpec, RulePlaced, ScoreSpec,
-        ScoreStage, SessionsSpec, SpecError, SpillParams, ViewSpec, WarmupSliceParams,
+        PrefixAffinityParams, ProfileNames, ProfileSpec, Recovery, RoutingKeySpec, RulePlaced,
+        ScoreSpec, ScoreStage, SessionsSpec, SpecError, SpillParams, ViewSpec, WarmupSliceParams,
         MANUAL_SESSION_HEADER, MAX_HEADERS, MAX_KEY_SOURCES,
     },
-    engine::view::Phase,
     policies::{
         bucket,
         cache_aware::{
@@ -132,8 +131,8 @@ pub(super) fn presets(config: &RoutingSettings) -> Result<Planned<'_>, RoutingSe
 }
 
 /// The document that binds pairs and single requests side by side: the pair
-/// binding first, over the prefill and decode phases, and the single binding
-/// behind it for every other request. Two configurations say it. A gateway
+/// binding first, which a single request passes over, and the single
+/// binding behind it for every other request. Two configurations say it. A gateway
 /// of many routers serves pairs and single workers. A gateway in the pair
 /// mode, of many routers or of one, places one single request beside its
 /// pairs over HTTP: a token count takes one prefill worker, and the
@@ -147,8 +146,8 @@ pub(super) fn presets(config: &RoutingSettings) -> Result<Planned<'_>, RoutingSe
 /// and its document plans the pair alone: a binding no request reaches
 /// would still add the main policy's needs to the document's. A gateway of
 /// many routers serves single workers however it reaches them, in the
-/// encode mode too: there the first binding is the mode's own, its three
-/// sides over their three phases.
+/// encode mode too: there the first binding is the mode's own, with its
+/// three sides.
 ///
 /// `None` where the document plans one family: a regular configuration of
 /// one router, the encode mode of one router, and a pair mode of one router
@@ -188,8 +187,8 @@ pub(super) fn both_families(
 }
 
 /// The document of a gateway of many routers outside the encode mode, with
-/// an encode side: the three sides under one binding over their three
-/// phases, and the single binding behind it. Such a gateway mounts the
+/// an encode side: the three sides under one binding, and the single
+/// binding behind it. Such a gateway mounts the
 /// three-sided router in every mode, and a model with an encode pool goes
 /// to it. Its encode side runs under the encode side's default policy, and
 /// its pair's two sides under the mode's side policies, as the pair plan's
@@ -222,9 +221,10 @@ pub(super) fn three_sided<'a>(
     families(mode, main, Some(&ENCODE_DEFAULT)).map(Some)
 }
 
-/// The plan of two families: the pair's sides under one binding over their
-/// phases, with `encode` as a third side ahead of them where one is named,
-/// and the main policy's single binding behind it. The sides' policies are
+/// The plan of two families: the pair's sides under one binding, with
+/// `encode` as a third side ahead of them where one is named, and the main
+/// policy's single binding behind it. A single request passes over the
+/// first binding, whose plan has no side for it. The sides' policies are
 /// the mode's own, or `main` where the mode names none.
 fn families<'a>(
     mode: &'a ModeSettings,
@@ -233,18 +233,13 @@ fn families<'a>(
 ) -> Result<Planned<'a>, RoutingSettingsError> {
     let (prefill, decode) = (mode.prefill_policy(main), mode.decode_policy(main));
     let mut sides = vec![("prefill", prefill), ("decode", decode)];
-    let mut phases = vec![Phase::Prefill, Phase::Decode];
     let mut document = match encode {
         Some(encode) => {
             sides.insert(0, (ENCODE_SIDE, encode));
-            phases.insert(0, Phase::Encode);
             PolicySpec::epd_presets(encode.name(), prefill.name(), decode.name())?
         }
         None => PolicySpec::pair_presets(prefill.name(), decode.name())?,
     };
-    for binding in &mut document.bindings {
-        binding.matcher.phase.clone_from(&phases);
-    }
     let single = PolicySpec::preset(main.name())?;
     document.profiles.extend(single.profiles);
     document.bindings.extend(single.bindings);
@@ -385,7 +380,8 @@ fn label_binding(
                 part: "binding",
             })?;
     model.clone_into(&mut binding.matcher.model);
-    binding.profile = Some(RoutingSettings::label_profile(name, model));
+    let named = RoutingSettings::label_profile(name, model);
+    binding.profile = Some(ProfileNames::One(named));
     // A side lists each of its headers once. The ones the view holds stay
     // where they stand, and a list the settings' own sides took past the
     // bound is theirs: a label that adds no header is not refused for it.

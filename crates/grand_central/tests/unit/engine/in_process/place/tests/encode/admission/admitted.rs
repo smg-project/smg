@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::{
-    document::spec::{Admission, BindingAdmission},
+    document::spec::Admission,
     engine::{decision::ADMISSION_LIMIT, framework::admission::AdmissionResult},
     tracking::lease::Side,
 };
@@ -30,7 +30,7 @@ pub(super) fn admitting(mut document: PolicySpec, written: Value) -> &'static In
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
-    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document.bindings[0].admission = Some("batch".to_owned());
     // The host holds a binding's labels too: one case lists them.
     let catalog = StageRegistry::builtin()
         .stating_priorities()
@@ -170,7 +170,7 @@ fn a_labelled_epd_bindings_load_limits_count_the_workers_that_carry_its_labels()
     ]);
     let mut document = by_turns();
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     let engine = admitting(document, load_limited(load_limits));
     // Prefills 0 and 2 carry the label, decode 1 and the one encoder.
     let three = named::gold_lists([&[true, false, true], &[false, true], &[true]]);

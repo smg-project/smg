@@ -20,7 +20,7 @@ use super::{super::InProcess, *};
 use crate::{
     document::spec::{
         AppliedSpec, Assignment, Capacity, FilterStage, HasRoomParams, IndexKind, IndexSpec,
-        KvPressureParams, PolicySpec, RulePlaced, ScoreSpec, ScoreStage, ShadowSpec,
+        KvPressureParams, PolicySpec, ProfileNames, RulePlaced, ScoreSpec, ScoreStage, ShadowSpec,
         WarmupSliceParams,
     },
     engine::{
@@ -167,12 +167,15 @@ pub(crate) enum Also {
 pub(crate) fn lent(name: &str, also: Also) -> (InProcess, Arc<TokenTree>) {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;
-    let live = document.bindings[0].profile.clone();
+    let live = document.bindings[0]
+        .profile
+        .as_ref()
+        .and_then(ProfileNames::one);
     let live = live.expect("a binding of one profile");
     match also {
         Also::Nothing => {}
         Also::Shadow => {
-            let twin = document.profiles[&live].clone();
+            let twin = document.profiles[live].clone();
             document.profiles.insert("twin".into(), twin);
             document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
         }
@@ -181,7 +184,7 @@ pub(crate) fn lent(name: &str, also: Also) -> (InProcess, Arc<TokenTree>) {
             document.signals.insert("held".into(), tokens);
             let cost =
                 r#"{"least-cost":{"terms":{"signal.held":1},"unreported":"missing-as-zero"}}"#;
-            let profile = document.profiles.get_mut(&live);
+            let profile = document.profiles.get_mut(live);
             let profile = profile.expect("the binding's profile");
             profile
                 .score
@@ -1806,7 +1809,7 @@ fn a_heads_holders_are_asked_the_test_of_the_profile_whose_rows_they_are() {
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":4096}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(rest);
-    document.bindings[1].profile = Some("roomed".to_owned());
+    document.bindings[1].profile = Some("roomed".into());
     let sum = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
     assert_eq!(spec.engine().most_rows(), 2, "the later profile's rows");
@@ -1850,7 +1853,7 @@ fn a_heads_holders_are_asked_that_profiles_test_beside_a_shadow_too() {
     document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":4096}"#).ok();
     assert!(document.bindings[0].matcher.prompt_tokens.is_some());
     document.bindings.push(rest);
-    document.bindings[1].profile = Some("roomed".to_owned());
+    document.bindings[1].profile = Some("roomed".into());
     document.bindings[1].shadow = Some(ShadowSpec::Profile("plain".to_owned()));
     let sum = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");

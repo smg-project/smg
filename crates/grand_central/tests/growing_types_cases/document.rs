@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 use smg_grand_central::document::{
     BestParams, BestWithTemperatureParams, BindingSpec, Bounds, BucketParams, CanarySpec, Capacity,
     CostMargin, FilterSpec, FilterStage, HasRoomParams, HeaderMatch, IndexSpec, KeySourceSpec,
-    LeastCostParams, Match, OverloadSpec, PickSpec, PickStage, PolicySpec, ProfileSpec,
-    ResidentWorkParams, RoutingKeySpec, ScoreSpec, ScoreStage, SessionsSpec, SignalSpec,
-    API_VERSION,
+    LeastCostParams, Match, OverloadSpec, PickSpec, PickStage, PolicySpec, ProfileNames,
+    ProfileSpec, ResidentWorkParams, RoutingKeySpec, ScoreSpec, ScoreStage, SessionsSpec,
+    SignalSpec, API_VERSION,
 };
 
 /// The document that `rest` states under this build's version, read from
@@ -202,7 +202,7 @@ fn a_canary_is_read_from_a_documents_text() {
     else {
         panic!("the binding's canary");
     };
-    assert_eq!((profile.as_str(), percent, header), ("q", Some(5), None));
+    assert_eq!((profile.one(), percent, header), (Some("q"), Some(5), None));
     assert!(tenants.is_empty());
 }
 
@@ -283,15 +283,8 @@ fn a_matcher_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut matcher = Match::default();
     assert_eq!(matcher.model, "*");
     matcher.model = "a model".to_owned();
-    let Match {
-        model,
-        phase,
-        tenant,
-        labels,
-        ..
-    } = matcher;
+    let Match { model, tenant, .. } = matcher;
     assert_eq!((model.as_str(), tenant), ("a model", None));
-    assert!(phase.is_empty() && labels.is_empty());
 }
 
 /// An overload block starts from its default, which is on and sheds
@@ -341,12 +334,13 @@ fn a_key_source_starts_from_its_default_and_takes_a_field_by_assignment() {
 #[test]
 fn a_binding_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut binding = BindingSpec::default();
-    binding.profile = Some("p".to_owned());
+    binding.profile = Some("p".into());
     binding.matcher.model = "a model".to_owned();
     let BindingSpec {
         matcher,
         profile,
         plan,
+        labels,
         routing_key,
         sessions,
         ..
@@ -354,13 +348,13 @@ fn a_binding_starts_from_its_default_and_takes_a_field_by_assignment() {
     assert_eq!(
         (
             matcher.model.as_str(),
-            profile.as_deref(),
+            profile.as_ref().and_then(ProfileNames::one),
             routing_key,
             sessions
         ),
         ("a model", Some("p"), None, None)
     );
-    assert!(plan.is_none());
+    assert!(plan.is_none() && labels.is_empty());
 }
 
 /// A profile is made by its call from the picker alone, the one field a

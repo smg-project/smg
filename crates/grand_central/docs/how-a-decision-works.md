@@ -29,7 +29,9 @@ The rest of the page names each step and its rules.
 
 A *binding* is a rule that says which requests use which profile.
 Grand Central reads the bindings in order, and the first one that matches decides.
-A binding can match on the model, the phase, the prompt's size, its estimated uncached tokens, a header, the tenant and the priority.
+A binding can match on the model, the prompt's size, its estimated uncached tokens, a header, the tenant and the priority.
+A single request passes over a binding of `pd-pair` or `epd`.
+
 A request that no binding takes is refused.
 A spec with one profile and no bindings sends every request that one worker answers alone to that profile, whatever its model.
 
@@ -61,8 +63,8 @@ The binding's *plan* says which kinds of worker one decision chooses:
 | Plan | What one decision picks | The profiles the binding names |
 |---|---|---|
 | `single` (the default) | One worker, with alternates. | `profile` |
-| `pd-pair` | A prefill worker and a decode worker that can pair. | `profiles.prefill` and `profiles.decode` |
-| `epd` | A prefill-decode pair, then an encode worker for each encode item. | `profiles.encode`, `profiles.prefill` and `profiles.decode` |
+| `pd-pair` | A prefill worker and a decode worker that can pair. | `profile.prefill` and `profile.decode` |
+| `epd` | A prefill-decode pair, then an encode worker for each encode item. | `profile.encode`, `profile.prefill` and `profile.decode` |
 
 A *prefill* worker reads the prompt, and a *decode* worker writes the answer from it.
 An *encode* worker turns an image or other media item into input for the prefill.

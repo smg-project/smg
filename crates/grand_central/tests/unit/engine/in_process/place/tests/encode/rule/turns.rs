@@ -195,7 +195,7 @@ fn a_ruled_encode_request_is_held_ahead_where_its_bindings_canary_takes_turns() 
     let next = next.expect("the preset's profile");
     document.profiles.insert("next-prefill".into(), next);
     let sides = r#"{ "prefill": "next-prefill" }"#;
-    let canary = format!(r#"{{ "profiles": {sides}, "header": {{ "name": "x-canary" }} }}"#);
+    let canary = format!(r#"{{ "profile": {sides}, "header": {{ "name": "x-canary" }} }}"#);
     document.bindings[0].canary = serde_json::from_str(&canary).ok();
     assert!(document.bindings[0].canary.is_some(), "{canary}");
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);

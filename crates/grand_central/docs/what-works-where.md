@@ -47,7 +47,7 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | `match.priority` | Yes | Yes on a `single` and on a `pd-pair` binding, over gRPC and over HTTP | Yes | `stating_priorities` |
 | A tenant's highest band, [`tenants`](policy-spec.md#tenants) | Yes on a `single` and on a `pd-pair` binding. On an `epd` binding: not yet proved | Yes over HTTP and over gRPC, on a `single` binding. On a `pd-pair` or `epd` binding: not yet proved | Yes | `stating_tenants` and `stating_priorities` |
 | [`match.uncached_tokens`](policy-spec.md#the-estimated-uncached-tokens) | Yes on a `single` binding and on a `pd-pair` binding over HTTP, each beside `override: allowed` too. Yes on a `pd-pair` or `epd` binding over gRPC, not yet proved beside `override: allowed`. | Yes over gRPC on a `single` binding; over HTTP not yet proved. No on a `pd-pair` or an `epd` binding, and beside `override: allowed`: the controller refuses the spec | Yes, on a `single` binding, by the controller's own index of cache events. No on a `pd-pair` or an `epd` binding, and beside `override: allowed`: it refuses the spec | `asking_by_placing_calls` |
-| [`match.labels`](policy-spec.md#the-workers-labels) | Yes | Yes | Yes | `holding_labels` |
+| [`labels`](policy-spec.md#the-workers-labels) | Yes | Yes | Yes | `holding_labels` |
 | [`override: allowed`](policy-spec.md#a-request-that-names-its-profile) | Yes | Yes | Yes | `naming_profiles` |
 | [`issue_session_id`](policy-spec.md#a-session-id-the-engine-issues) | Yes | Yes | Yes: it uses the id that a gateway issued | `issuing_session_ids` |
 | A [`routing_key`](policy-spec.md#the-requests-key) on a `single` binding, in a spec with a match on the request | Yes | Yes | Yes | `keying_by_binding` |
@@ -81,10 +81,8 @@ A match on an estimate of the prompt's uncached tokens has a row of its own: no 
 | An [audit](guarantees.md#an-audit) of a whole spec | No | The controller runs it | Yes | No |
 | A spec change without a restart | Yes: the gateway watches its spec file | Yes: the controller pushes its spec | Yes | Yes, by `InProcess::apply` |
 
-A gateway, alone or under a controller, also refuses two things as not in this build:
-
-- `issue_session_id` where the id would return under `x-request-id`: the gateway writes its own id of the request under that header.
-- `shadow: NAME` on a binding whose `match.phase` list leaves `single` out: the gateway would never run that shadow.
+A gateway, alone or under a controller, refuses `issue_session_id` as not in this build where the id would return under `x-request-id`.
+The gateway writes its own id of the request under that header.
 
 A gateway's start refuses some more specs for what its own settings are: [What the start refuses](run-in-the-gateway.md#what-the-start-refuses) lists them.
 

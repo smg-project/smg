@@ -1316,7 +1316,16 @@ async fn a_request_in_flight_keeps_its_lease_at_the_standby_that_takes_the_lead(
 
 /// A document whose one binding decides a request at either phase of a
 /// pair under the pair plan, each side in its turn.
-const PAIRED: &str = "apiVersion: smg.policy/v1\nprofiles:\n  side:\n    filter: [healthy]\n    score: []\n    pick: round-robin\nbindings:\n  - match: { phase: [prefill, decode] }\n    plan: pd-pair\n    profiles: { prefill: side, decode: side }\n";
+const PAIRED: &str = "apiVersion: smg.policy/v1
+profiles:
+  side:
+    filter: [healthy]
+    score: []
+    pick: round-robin
+bindings:
+  - plan: pd-pair
+    profile: { prefill: side, decode: side }
+";
 
 /// A pair in flight crosses a change of leader. The gateway's link took a
 /// pair's lease at the leader, a side for its prefill and one for its

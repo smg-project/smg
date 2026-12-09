@@ -495,7 +495,7 @@ fn reading_no_holder(mut document: PolicySpec) -> PolicySpec {
     let plain = serde_json::from_value(plain).expect("a well-formed profile");
     document.profiles.clear();
     document.profiles.insert("plain".to_owned(), plain);
-    document.bindings[0].profile = Some("plain".to_owned());
+    document.bindings[0].profile = Some("plain".into());
     document
 }
 

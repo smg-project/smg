@@ -46,8 +46,8 @@ admissions:
           size: 100
           timeout_ms: 30000
 bindings:
-  - match: { model: "*", phase: [prefill, decode] }
+  - match: { model: "*" }
     plan: pd-pair
-    profiles: { prefill: prefill, decode: decode }
+    profile: { prefill: prefill, decode: decode }
   - match: { model: "*" }
     profile: single

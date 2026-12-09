@@ -494,9 +494,6 @@ pub struct StageRegistry {
     /// What the host says of the callers its requests have, where it said
     /// so ([`Self::resolving_callers`]).
     callers: Option<Box<dyn Callers>>,
-    /// Whether the host asks a lone request at the `single` phase alone
-    /// ([`Self::asking_singles_at_the_single_phase`]).
-    asks_singles_at_the_single_phase: bool,
     /// Zero while the table holds the stock stages alone. Else a number
     /// no other table of the process has, taken anew at each stage a host
     /// adds. Two tables under one number build the same stage under each
@@ -597,7 +594,6 @@ impl StageRegistry {
             reads_share: true,
             judge: None,
             callers: None,
-            asks_singles_at_the_single_phase: false,
             own: 0,
         }
     }
@@ -855,29 +851,6 @@ impl StageRegistry {
         self.callers.as_deref()
     }
 
-    /// The catalog of a host that asks a lone request at the `single`
-    /// phase alone. Under such a host a binding's shadow by one profile,
-    /// whose phase list is not empty and leaves out `single`, would load
-    /// and never run. Over this catalog the validator refuses that shadow
-    /// as not in this build, by its path ([`PolicySpec::shadows_run`]).
-    ///
-    /// The check is made behind the host's judge and its callers'
-    /// questions ([`Self::resolving_callers`]), ahead of every check of
-    /// the document's content. Over a catalog that does not say the word
-    /// the validator takes such a document: the engine asks that shadow at
-    /// whichever phase a lone request is asked in. A host says the word by
-    /// this call alone: no sum of words says it.
-    #[must_use]
-    pub fn asking_singles_at_the_single_phase(mut self) -> Self {
-        self.asks_singles_at_the_single_phase = true;
-        self
-    }
-
-    /// Whether the host asks a lone request at the `single` phase alone.
-    pub(crate) fn asks_singles_at_the_single_phase(&self) -> bool {
-        self.asks_singles_at_the_single_phase
-    }
-
     /// The table with one more stage of a host's own: under a number of
     /// its own from here on.
     fn added(&mut self) -> &mut Self {
@@ -994,7 +967,7 @@ impl StageRegistry {
     /// itself. A host that hands the engine rows of its own has no door
     /// to a binding's labels in this build, and does not say the word.
     ///
-    /// The validator takes a binding that states `match.labels` over this
+    /// The validator takes a binding that states `labels` over this
     /// catalog. Over any other it refuses the field as not in this build:
     /// under a host that does not hold it, such a binding's requests would
     /// be placed on workers the binding leaves out. A build without the
@@ -1648,10 +1621,6 @@ impl fmt::Debug for StageRegistry {
             .field("reads_share", &self.reads_share)
             .field("judged", &self.judge.is_some())
             .field("resolves_callers", &self.callers.is_some())
-            .field(
-                "asks_singles_at_the_single_phase",
-                &self.asks_singles_at_the_single_phase,
-            )
             .field("own", &self.own)
             .finish()
     }

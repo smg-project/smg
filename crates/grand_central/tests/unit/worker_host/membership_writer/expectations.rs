@@ -25,7 +25,8 @@ fn prefill_reads_the_index() -> AppliedSpec {
             "decode": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" }
           },
           "bindings": [
-            { "match": { "model": "pd/*", "phase": ["prefill", "decode"] }, "plan": "pd-pair", "profiles": { "prefill": "prefill", "decode": "decode" } },
+            { "match": { "model": "pd/*" }, "plan": "pd-pair",
+              "profile": { "prefill": "prefill", "decode": "decode" } },
             { "match": { "model": "*" }, "profile": "default" }
           ]
         }"#;

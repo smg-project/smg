@@ -303,6 +303,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "ScoreStage",
         "PickSpec",
         "BindingSpec",
+        "ProfileNames",
         "Match",
         "OverloadSpec",
         "SessionsSpec",
@@ -314,7 +315,6 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "AdmissionQueue",
         "AdmissionRateLimit",
         "RateLimitBy",
-        "BindingAdmission",
         "TenantSpec",
     ] {
         assert!(defs.contains_key(name), "{name} missing from $defs");
@@ -421,6 +421,14 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     let profiles = &root["properties"]["profiles"];
     assert_eq!(profiles["minProperties"], 1);
     assert_eq!(profiles["maxProperties"], u16::MAX);
+    // A map of profiles by side names one side at least, and no key but
+    // a side's name, as the validator takes it.
+    let by_side = &defs["ProfileNames"]["anyOf"][1];
+    assert_eq!(by_side["minProperties"], 1);
+    assert_eq!(
+        by_side["propertyNames"]["enum"],
+        serde_json::json!(["prefill", "decode", "encode"])
+    );
     // An admission's name and the count of admissions: a name is written
     // as a signal's.
     let admissions = &root["properties"]["admissions"];
@@ -470,7 +478,6 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     assert_eq!(field("AdmissionScheduler", "queues")["maxItems"], 4);
     // A word that left the layout names no value: its schema is null alone.
     let left = [
-        "enabled",
         "mode",
         "priority",
         "queue_size",
@@ -497,11 +504,10 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     );
     assert_eq!(field("AdmissionLoadLimit", "reopen")["exclusiveMinimum"], 0);
     assert_eq!(field("AdmissionLoadLimit", "reopen")["maximum"], 1);
-    // A binding names an admission, or writes the block v1 reserved.
-    let forms = defs["BindingAdmission"]["anyOf"].as_array();
-    let forms = forms.expect("the two forms");
-    assert_eq!(forms[0]["type"], "string");
-    assert_eq!(forms[1]["$ref"], "#/$defs/AdmissionSpec");
+    assert_eq!(
+        field("BindingSpec", "admission")["type"],
+        serde_json::json!(["string", "null"])
+    );
 }
 
 /// A property of one of the schema's definitions.
@@ -582,7 +588,7 @@ fn the_schema_refuses_a_name_listed_twice() {
         ("ViewSpec", "engines"),
         ("SessionsSpec", "headers"),
         ("RoutingKeySpec", "sources"),
-        ("Match", "labels"),
+        ("BindingSpec", "labels"),
         ("HeaderMatch", "values"),
         ("CanarySpec", "tenants"),
     ] {

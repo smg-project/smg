@@ -3,7 +3,7 @@ use super::{
     *,
 };
 #[cfg(feature = "in-process")]
-use crate::engine::sticky_sessions::SessionVerdict;
+use crate::{document::spec::ProfileNames, engine::sticky_sessions::SessionVerdict};
 use crate::{
     document::spec::{PolicySpec, ProfileSpec, ShadowSpec},
     engine::{
@@ -800,8 +800,11 @@ type Undrawn = (&'static str, fn(&mut ProfileSpec));
 /// their size.
 #[cfg(feature = "in-process")]
 fn sized(mut document: PolicySpec) -> PolicySpec {
-    let named = document.bindings[0].profile.clone();
-    let long = document.profiles[&named.expect("a binding of one profile")].clone();
+    let named = document.bindings[0]
+        .profile
+        .as_ref()
+        .and_then(ProfileNames::one);
+    let long = document.profiles[named.expect("a binding of one profile")].clone();
     document.profiles.insert("long".into(), long);
     let mut first = document.bindings[0].clone();
     first.matcher.prompt_tokens = serde_json::from_str(r#"{"min":8}"#).ok();
@@ -1066,7 +1069,7 @@ fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
         turned.push((format!("a canary on binding {at}"), canaried));
         let mut labelled = document.clone();
         labelled.view.labels = vec!["tier=gold".to_owned()];
-        labelled.bindings[at].matcher.labels = vec!["tier=gold".to_owned()];
+        labelled.bindings[at].labels = vec!["tier=gold".to_owned()];
         turned.push((format!("a label on binding {at}"), labelled));
         let load_limit = serde_json::json!({
             "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 2 }],

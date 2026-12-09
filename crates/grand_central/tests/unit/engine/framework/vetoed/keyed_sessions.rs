@@ -130,7 +130,6 @@ fn a_kept_keys_pool_is_put_to_no_rule() {
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -256,7 +255,6 @@ fn an_engine_built_by_hand_lifts_nothing_for_a_key() {
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -460,7 +458,6 @@ fn scoped_ring(picker: Box<dyn Picker>) -> (Engine, Arc<Scope>) {
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,

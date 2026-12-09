@@ -696,7 +696,7 @@ fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
     });
     let whole: Admission = serde_json::from_value(whole).expect("a well-formed admission");
     document.admissions.insert("whole".to_owned(), whole);
-    document.bindings[1].admission = Some(BindingAdmission::Named("whole".to_owned()));
+    document.bindings[1].admission = Some("whole".to_owned());
     let engine = kept(InProcess::new(validated(&document)));
     assert!(engine.in_force().sizes_encode, "the other model's names it");
     let three = Three::new();

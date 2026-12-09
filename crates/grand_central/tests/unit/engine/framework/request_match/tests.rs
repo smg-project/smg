@@ -35,7 +35,14 @@ fn document(bindings: &str) -> PolicySpec {
             "third":{{"filter":["healthy"],"pick":"random"}}}},
             "bindings":[{bindings}]}}"#
     );
-    serde_json::from_str(&text).expect("a well-formed document")
+    let mut document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+    for binding in &document.bindings {
+        let canary = binding.canary.iter().flat_map(|canary| &canary.tenants);
+        for tenant in binding.matcher.tenant.iter().chain(canary) {
+            document.tenants.entry(tenant.clone()).or_default();
+        }
+    }
+    document
 }
 
 fn engine_of(bindings: &str) -> Engine {
@@ -326,8 +333,8 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
         Some((estimate_field(1), "the uncached-tokens matcher"))
     );
     // A pair's binding takes the field, and so does an encode request's.
-    let pair = r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"second"}"#;
-    let epd = r#""plan":"epd","profiles":{"encode":"first","prefill":"second","decode":"third"}"#;
+    let pair = r#""plan":"pd-pair","profile":{"prefill":"first","decode":"second"}"#;
+    let epd = r#""plan":"epd","profile":{"encode":"first","prefill":"second","decode":"third"}"#;
     let sided =
         |plan: &str| format!(r#"{{"match":{{"model":"m","uncached_tokens":{{"min":1}}}},{plan}}}"#);
     for plan in [pair, epd] {
@@ -855,8 +862,8 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
 /// request is refused by its own path, on whichever binding states it. A
 /// profile that reads a hash ring has its own cases ([`rings`]). Each of the
 /// four request fields is such a match, a tenant and a band under a host
-/// that states them. A canary is taken beside such a match. One of one
-/// profile under a pair's plan is still refused by the canary's own word.
+/// that states them. A canary is taken beside such a match. A pair's
+/// canary must name its profiles by side.
 /// A pair's that names its sides is taken beside such a match over a
 /// catalog that says a later decode's word, and refused by the canary's
 /// own word over any other. A sessions rule is taken
@@ -894,18 +901,20 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
         let word = engine.list_word_at(at, "m", Phase::Single);
         assert_eq!(word, Some(Engine::SECOND_BY_REQUEST), "{bindings}");
     }
-    // A canary of one profile under a pair's plan beside the size is
-    // refused by the canary's own word, the first one noted of its binding.
+    // A pair's canary must name its profiles by side.
     let paired = concat!(
-        r#"{"plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},"#,
+        r#"{"plan":"pd-pair","profile":{"prefill":"second","decode":"second"},"#,
         r#""canary":{"profile":"third","percent":5}}"#
     );
     assert_eq!(
-        beside(paired),
-        (
-            "bindings[1].canary".to_owned(),
-            "a canary of one profile under a pair plan"
-        )
+        taken(&format!("{sized},{paired}")),
+        Err(SpecError::CanaryProfiles {
+            path: "bindings[1].canary".to_owned(),
+            fault: Box::new(SpecError::ProfileUnderPlan {
+                index: 1,
+                plan: "pd-pair",
+            }),
+        })
     );
     // A pair's canary that names its sides is taken under `pd-pair` over a
     // catalog that says a later decode's word, and beside a pair's binding
@@ -916,18 +925,18 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     // that does not say the word it is refused by the canary's own word,
     // there as elsewhere.
     let sided = concat!(
-        r#"{"plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},"#,
-        r#""canary":{"profiles":{"decode":"third"},"percent":5}}"#
+        r#"{"plan":"pd-pair","profile":{"prefill":"second","decode":"second"},"#,
+        r#""canary":{"profile":{"decode":"third"},"percent":5}}"#
     );
     let says = StageRegistry::builtin().following_first_decisions();
     assert!(document(sided).validate_in(&says, &[]).is_ok());
     let sized_pair = concat!(
         r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"#,
-        r#""plan":"pd-pair","profiles":{"prefill":"first","decode":"second"}}"#
+        r#""plan":"pd-pair","profile":{"prefill":"first","decode":"second"}}"#
     );
     let prefill_sided = concat!(
-        r#"{"plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},"#,
-        r#""canary":{"profiles":{"prefill":"third"},"percent":5}}"#
+        r#"{"plan":"pd-pair","profile":{"prefill":"second","decode":"second"},"#,
+        r#""canary":{"profile":{"prefill":"third"},"percent":5}}"#
     );
     let over = document(&format!("{sized_pair},{prefill_sided}")).validate_in(&says, &[]);
     assert!(over.is_ok(), "{:?}", over.err());
@@ -1353,7 +1362,7 @@ fn a_models_bindings_are_kept_where_each_asks_a_size_or_a_band_alone() {
         {"match":{"model":"chat-a"},"profile":"second"},
         {"match":{"model":"other","prompt_tokens":{"min":8}},"profile":"first"},
         {"match":{"model":"other"},"profile":"third"}"#;
-    let by_tenant = engine(BY_TENANT, "");
+    let by_tenant = engine(BY_TENANT, r#","tenants":{"acme":{}}"#);
     let asked = by_tenant.takers_of("chat-a", Phase::Single);
     assert_eq!(asked, None, "a binding asks a tenant");
     let others = by_tenant.takers_of("other", Phase::Single);

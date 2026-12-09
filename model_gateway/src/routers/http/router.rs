@@ -5515,7 +5515,7 @@ mod tests {
         const HOLDS_MODEL_A: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
             "view":{"labels":["tier=gold"]},
             "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
-            "bindings":[{"match":{"model":"model-a","labels":["tier=gold"]},"profile":"p"},
+            "bindings":[{"match":{"model":"model-a"},"labels":["tier=gold"],"profile":"p"},
                         {"match":{"model":"*"},"profile":"p"}]}"#;
         let document: PolicySpec = serde_json::from_str(HOLDS_MODEL_A).expect("a policy document");
         let stages = RouterConfig::default().stage_table(None);

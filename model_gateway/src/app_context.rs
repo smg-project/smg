@@ -2973,7 +2973,7 @@ mod tests {
         // A document the check refuses: the start ends by the refusal alone.
         // Its first binding names a profile the document does not write.
         let mut unwritten = document.clone();
-        unwritten.bindings[0].profile = Some("unwritten".to_owned());
+        unwritten.bindings[0].profile = Some("unwritten".into());
         let refused = RouterConfig {
             policy_spec: Some(unwritten),
             ..hashed.clone()

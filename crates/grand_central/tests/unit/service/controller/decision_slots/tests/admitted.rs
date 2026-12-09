@@ -129,8 +129,8 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
 async fn a_pair_of_a_held_band_is_judged_at_a_controllers_decider() {
     let load_limit =
         r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
-    let bindings = r#"{ "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-                        "profiles": { "prefill": "p", "decode": "p" }, "admission": "batch" },
+    let bindings = r#"{ "plan": "pd-pair",
+                        "profile": { "prefill": "p", "decode": "p" }, "admission": "batch" },
                       { "profile": "p" }"#;
     let mut bed = bed(Some(admitting(load_limit, bindings)), true, (2, 8), []);
     let answer = bed.ask(phased(frame(1, 101), proto::Phase::Prefill)).await;
@@ -152,8 +152,8 @@ fn limiting_pairs() -> AppliedSpec {
             "rate_limits": [{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]
           } },
           "bindings": [
-            { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-              "profiles": { "prefill": "p", "decode": "p" }, "admission": "batch" },
+            { "plan": "pd-pair",
+              "profile": { "prefill": "p", "decode": "p" }, "admission": "batch" },
             { "profile": "p" }
           ]
         }"#;

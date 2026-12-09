@@ -6,7 +6,7 @@
 use super::*;
 use crate::{
     document::{
-        spec::{Assignment, ShadowSpec},
+        spec::{Assignment, ProfileNames, ShadowSpec},
         PRESETS,
     },
     stages::registry::StageRegistry,
@@ -36,10 +36,13 @@ fn joined(mut document: PolicySpec, other: &str) -> PolicySpec {
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
     let mut binding = second.bindings[0].clone();
+    let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+        panic!("expected profiles by side");
+    };
     for (side, profile) in second.profiles {
         let name = format!("z-{side}");
         document.profiles.insert(name.clone(), profile);
-        binding.profiles.insert(side, name);
+        sides.insert(side, name);
     }
     binding.matcher.model = OTHER.into();
     document.bindings[0].matcher.model = MINE.into();
@@ -221,7 +224,7 @@ fn a_binding_whose_canary_scores_does_not_rest() {
         let twin = PolicySpec::preset(preset).expect("a built-in preset");
         let twin = twin.profiles[preset].clone();
         document.profiles.insert("twin".into(), twin);
-        let canary = serde_json::json!({ "profiles": { "decode": "twin" }, "percent": 5 });
+        let canary = serde_json::json!({ "profile": { "decode": "twin" }, "percent": 5 });
         document.bindings[1].canary = serde_json::from_value(canary).ok();
         assert!(document.bindings[1].canary.is_some(), "the canary reads");
         let says = StageRegistry::builtin().following_first_decisions();
@@ -273,7 +276,7 @@ fn a_canarys_encode_profile_that_scores_takes_an_encode_requests_rest() {
             _ => plain.profiles[named].clone(),
         };
         document.profiles.insert("twin".to_owned(), twin);
-        let canary = serde_json::json!({ "profiles": { named: "twin" }, "percent": 5 });
+        let canary = serde_json::json!({ "profile": { named: "twin" }, "percent": 5 });
         document.bindings[0].canary = serde_json::from_value(canary).ok();
         assert!(document.bindings[0].canary.is_some(), "the canary reads");
         if beside {
@@ -498,8 +501,10 @@ fn a_request_under_a_match_rests_by_the_binding_it_takes() {
         min: Some(4_096),
         max: None,
     });
-    long.profiles
-        .insert("prefill".to_owned(), "long".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut long.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "long".to_owned());
     sized.bindings.insert(0, long);
     let (engine, words) = built(&sized);
     assert_eq!(words, (false, [true; 2]));

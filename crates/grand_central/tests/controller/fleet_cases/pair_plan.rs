@@ -65,9 +65,8 @@ const PAIR_PLAN: &str = r#"{
   },
   "bindings": [
     {
-      "match": { "phase": ["prefill", "decode"] },
       "plan": "pd-pair",
-      "profiles": { "prefill": "side", "decode": "side" }
+      "profile": { "prefill": "side", "decode": "side" }
     }
   ]
 }"#;

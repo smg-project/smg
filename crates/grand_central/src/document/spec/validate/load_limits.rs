@@ -33,8 +33,8 @@ use super::{
 use crate::{
     document::spec::{
         AdmissionLoadLimit, AdmissionMode, AdmissionQueue, AdmissionRateLimit, AdmissionScheduler,
-        BindingAdmission, BindingSpec, PolicySpec, QueueOrder, SpecError,
-        MAX_ADMISSION_LOAD_LIMITS, MAX_ADMISSION_QUEUES,
+        BindingSpec, PolicySpec, QueueOrder, SpecError, MAX_ADMISSION_LOAD_LIMITS,
+        MAX_ADMISSION_QUEUES,
     },
     engine::framework::{
         admission::{put_out, Admitted, BandEntries, BandTerms, Hold, LoadLimitRule},
@@ -67,7 +67,7 @@ const _: () = assert!(put_out::RULES >= MAX_ADMISSION_LOAD_LIMITS);
 
 /// Whether `binding` names the admission `name`.
 fn names(binding: &BindingSpec, name: &str) -> bool {
-    matches!(&binding.admission, Some(BindingAdmission::Named(named)) if named == name)
+    binding.admission.as_deref() == Some(name)
 }
 
 /// How a host reads an admission's `share`, by its catalog's two words
